@@ -36,12 +36,15 @@ export const coverageLine = (unpriced, unresolved, limit) => [incompletePriceCov
 
 /** Dates in the zone a month's money turns in, wherever they are read: `January 1`, or the parts asked for. '' when this
  *  engine does not know the zone: a date of another one could be a day off. */
-const datesIn = (timeZone) => (iso, parts = { month: 'long', day: 'numeric' }) => {
+export const datesIn = (timeZone) => (iso, parts = { month: 'long', day: 'numeric' }) => {
     try { return new Date(iso).toLocaleDateString('en-US', { ...parts, timeZone }); } catch { return ''; }
 };
 
+/** Whether the month that starts at this instant starts at this device's midnight too, so its dates need no zone beside them. */
+export const turnsHere = (starts) => { const at = new Date(starts); return at.getDate() === 1 && !at.getHours() && !at.getMinutes(); };
+
 // A narrow card breaks the sentence between words, never a date between its month and its day.
-const DATE_SPACE = /(\p{L}) (?=\d)|(\d) (?=\p{L})/gu;
+export const DATE_SPACE = /(\p{L}) (?=\d)|(\d) (?=\p{L})/gu;
 
 /** This month's money from the page's state body (`accounting.month`); null from a server that sends none. `lead` is the first
  *  card's view while a monthly sum is the limit, null while none is; `line` is what the monthly row says before there is one,
@@ -57,8 +60,7 @@ export function monthPresentation(facts, unresolved = 0) {
         const counting = spent === null && facts.counting === true;
         const { amount, lessThan } = limitUsdParts(spent, limit);
         // The first sum turns the month at this device's midnight: money counted from another one is not what it would count.
-        const own = new Date(starts), ownMonth = own.getDate() === 1 && !own.getHours() && !own.getMinutes();
-        return { counting, lead: null, line: counting ? 'Counting this month…' : spent === null || !since || !ownMonth ? ''
+        return { counting, lead: null, line: counting ? 'Counting this month…' : spent === null || !since || !turnsHere(starts) ? ''
             : fmt(lessThan ? 'Less than {amount} spent since {date}' : '{amount} spent since {date}', { amount, date: { own: since } }) };
     }
     // The server's forecast never passes the reset: standing there, the rest is enough.

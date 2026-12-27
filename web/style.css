@@ -8187,6 +8187,146 @@ html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .s
         padding-block-end: max(0px, calc((var(--touch-target-min) - var(--type-meta) * var(--line-meta)) / 2));
     }
 }
+/* Costs while a monthly limit rules has two levels in its one body: the month's calendar and Full breakdown (costs.js). */
+.costs-level { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.costs-level:focus { outline: none; }
+.costs-set-month { align-self: flex-start; }
+/* The month (cost_month.js): what is left in the largest size of the product, with the limit as a number to press; one row
+   of Consciousness on the tray; then the days, each filled from below by its share of the month's dearest day, today in the
+   crimson, the day the money runs out in the owner's amber, days to come standing white and empty. A press on a day dims
+   the others while its sheet is open. Below 30rem a day keeps its number and fill, and the last days are listed under them
+   with their sums. */
+.costs-month { --sum-words: calc(var(--sum-size) * 5 / 12); max-width: 48rem; padding-top: var(--space-2); }
+.costs-month :is(p, h3) { margin: 0; }
+.costs-month-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: var(--space-4); padding-inline: var(--space-1); }
+.costs-month-sum { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--space-3); min-height: calc(var(--sum-size) * 1.125); min-width: 0; }
+.costs-month-figure { color: var(--text-primary); font-size: var(--sum-size); line-height: 1.1; font-weight: 650; letter-spacing: -0.022em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.costs-month:not([data-lead="available"]):not([data-elsewhere]) .costs-month-figure { font-size: var(--type-page); letter-spacing: 0; }
+.costs-month-of { color: var(--text-meta); font-size: var(--sum-words); font-weight: 600; }
+.costs-month[data-elsewhere] .costs-month-sum > .costs-number { display: none; }  /* another month's limit is not changed here */
+.costs-month-turns { display: flex; align-items: center; gap: var(--space-2); justify-self: end; }
+.costs-month-turn { --control-pad-x: 0; width: var(--control-h); }
+.costs-month-name { min-width: 5.75rem; color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; text-align: center; }
+.costs-month-line { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-3); min-height: 2rem; min-width: 0; color: var(--text-meta); font-size: var(--type-section); line-height: var(--line-title); }
+.costs-month-line > .ui-status { font-size: inherit; line-height: inherit; }
+.costs-month-side { justify-self: end; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); font-variant-numeric: tabular-nums; }
+.costs-month-side:empty { display: none; }
+/* A limit in the text: the capsule of its number, and the field in the same place and of the same height. */
+.costs-number { display: inline-flex; }
+.costs-number-now { --control-h: 38px; --control-pad-x: var(--space-4); font-size: var(--sum-words); font-variant-numeric: tabular-nums; }
+.costs-number-field { display: inline-flex; align-items: center; gap: 1px; box-sizing: border-box; height: 38px; padding-inline: var(--space-4) var(--space-3); border-radius: var(--pill-radius); background: var(--surface-capsule);
+    box-shadow: 0 0 0 1px var(--focus-accent-border), 0 0 0 4px var(--focus-accent-ring); color: var(--text-primary); font-size: var(--sum-words); font-weight: 600; }
+.costs-number-field > input { width: 5.5em; min-width: 0; padding: 0; border: 0; outline: 0; background: none; color: inherit; font: inherit; font-variant-numeric: tabular-nums; }
+.costs-number-result { font-size: var(--type-body); line-height: var(--line-body); }
+.costs-number-result:empty { display: none; }
+.costs-mind { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; column-gap: var(--space-3); row-gap: 2px; align-items: center; padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
+    border-radius: var(--radius-object); background: var(--surface-tray); }
+.costs-mind-glyph { display: grid; grid-row: 1 / 3; color: var(--text-secondary); }
+.costs-mind-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-3); color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); }
+.costs-mind-name > b { font-weight: 600; }
+.costs-mind-name > .ui-status { font-size: var(--type-body); font-weight: 500; }
+.costs-mind-name > .ui-status::before, .costs-month-line > .ui-status::before { content: none; }  /* the words are the state here; the number beside them is its subject */
+.costs-mind-sum { display: flex; grid-column: 3; grid-row: 1 / 3; align-items: center; gap: var(--space-2); color: var(--text-meta); font-size: var(--type-section); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.costs-mind :is(.costs-number-now, .costs-number-field) { --control-h: 34px; --control-pad-x: 14px; height: 34px; font-size: var(--type-section); }
+.costs-mind-line { display: flex; flex-wrap: wrap; grid-column: 2; gap: 0 var(--space-3); color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-title); font-variant-numeric: tabular-nums; }
+.costs-calendar { display: grid; gap: var(--space-2); min-width: 0; }
+.costs-week, .costs-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: var(--space-2); }
+.costs-week { color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 600; text-align: center; }
+.costs-day { position: relative; box-sizing: border-box; display: flex; flex-direction: column; justify-content: space-between; height: clamp(58px, calc((min(900px, 100dvh - 96px) - 398px) / 5), 92px); min-width: 0;
+    padding: 10px var(--space-3); border: 0; border-radius: var(--radius-object); background: none; color: var(--text-primary); font: inherit; font-size: var(--type-body); line-height: 1.2; text-align: start; overflow: hidden; transition: opacity var(--motion-fade) ease; }
+.costs-day:first-child { grid-column-start: var(--day-start, 1); }
+.costs-day > :is(b, span) { position: relative; }
+.costs-day > b { font-weight: 600; }
+.costs-day > span { font-weight: 600; font-variant-numeric: tabular-nums; }
+button.costs-day { cursor: pointer; }
+.costs-day[data-kind="none"] { color: var(--text-disabled); }
+.costs-day[data-kind="none"] > b { font-weight: 400; }
+.costs-day[data-kind="spent"] { --fill: calc(5px + var(--share) * (100% - 30px)); background: var(--surface-tray); }
+.costs-day[data-kind="spent"] > b { color: var(--text-meta); font-weight: 500; }
+.costs-day[data-kind="spent"] > i { position: absolute; inset: auto 0 0; height: var(--fill); background: var(--tone-crimson-soft); }
+.costs-day[data-kind="spent"] > span { position: absolute; inset: auto auto 6px var(--space-3); white-space: nowrap; }
+.costs-day[data-kind="spent"][data-low] > span { bottom: calc(var(--fill) + 3px); }  /* a low fill carries its sum on its back */
+.costs-day[data-kind="open"] { background: var(--surface-object); box-shadow: var(--elev-rest); }
+.costs-day[data-kind="today"] { background: var(--tone-crimson); color: var(--tone-crimson-ink); box-shadow: var(--elev-rest); }
+.costs-day:is([data-kind="ends"], [data-kind="out"]) { background: var(--tone-amber); color: var(--status-warn-fg); box-shadow: var(--elev-rest); }
+.costs-day[data-kind="dry"] { background: var(--surface-tray); color: var(--text-secondary); }
+.costs-day[data-kind="dry"] > b { font-weight: 500; }
+button.costs-day:focus-visible, .costs-last-day:focus-visible, .costs-day-row:focus-visible, .costs-full:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+button.costs-day:active { filter: var(--press); }
+.costs-day[aria-expanded="true"] { outline: 2px solid var(--focus-accent-border); outline-offset: 0; }
+.costs-month[data-day-open] .costs-day:not([aria-expanded="true"]) { opacity: 0.35; }
+.costs-key { display: none; flex-wrap: wrap; gap: var(--space-1) 14px; padding-top: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.costs-key > span { display: inline-flex; align-items: center; gap: 6px; }
+.costs-key > span::before { content: ''; width: 10px; height: 10px; border-radius: 3px; background: var(--tone-crimson-soft); }
+.costs-key > [data-key="today"]::before { background: var(--tone-crimson); }
+.costs-key > [data-key="ends"]::before { background: var(--tone-amber); }
+.costs-month:not([data-ends]) .costs-key > [data-key="ends"], .costs-month[data-elsewhere] .costs-key > :not([data-key="spent"]) { display: none; }
+.costs-last { display: none; padding: var(--space-2); }
+.costs-last-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) var(--space-2) var(--space-1); color: var(--text-meta); font-size: var(--type-section); font-weight: 500; font-variant-numeric: tabular-nums; }
+.costs-last-head > h3 { color: var(--text-primary); font-size: inherit; line-height: var(--line-title); font-weight: 600; }
+.costs-last-day { display: grid; grid-template-columns: 4rem minmax(0, 1fr) auto; align-items: center; gap: var(--space-3); box-sizing: border-box; width: 100%; min-height: var(--touch-target-min); padding: 0 var(--space-2); border: 0; border-radius: var(--radius-inner);
+    background: none; color: var(--text-primary); font: inherit; font-size: var(--type-body); font-variant-numeric: tabular-nums; text-align: start; cursor: pointer; }
+.costs-last-date { color: var(--text-meta); }
+.costs-last-date > b { color: var(--text-primary); font-weight: 600; }
+.costs-last-bar > i { display: block; width: calc(var(--share) * 100%); min-width: min(4px, calc(var(--share) * 1000px)); height: 8px; border-radius: var(--pill-radius); background: var(--tone-crimson-soft); }
+.costs-last-sum { min-width: 3.5rem; font-weight: 600; text-align: end; }
+.costs-month-note, .costs-month-status { padding-inline: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.costs-month-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4); padding-inline: var(--space-1); color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); }
+.costs-full { display: inline-flex; align-items: center; gap: 2px; min-height: var(--control-h); padding: 0; border: 0; border-radius: var(--radius-inner); background: none; color: var(--text-primary); font: inherit; font-weight: 600; cursor: pointer; }
+/* A pressed day, on the one sheet of the window (model_sheet.js): its date and sum, then its works, the largest first. */
+.ui-popup.costs-day-sheet:not([data-sheet]) { width: min(22rem, var(--ui-popup-max-width)); padding: var(--space-4); }
+.costs-day-sheet { overflow-y: auto; }
+.costs-day-sheet[data-sheet] { padding-inline: var(--space-4); padding-bottom: var(--space-4); }
+.costs-day-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-variant-numeric: tabular-nums; }
+.costs-day-head:focus { outline: none; }
+.costs-day-head > h3 { margin: 0; font-size: inherit; font-weight: 600; }
+.costs-day-head > b { font-weight: 600; }
+.costs-day-rows { margin: 0; padding: 0; list-style: none; }
+.costs-day-row { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: start; gap: var(--space-3); box-sizing: border-box; width: calc(100% + 2 * var(--space-2)); margin-inline: calc(-1 * var(--space-2)); padding: var(--space-2); border: 0; border-radius: var(--radius-inner);
+    background: none; color: var(--text-primary); font: inherit; font-size: var(--type-body); line-height: var(--line-body); text-align: start; }
+button.costs-day-row { cursor: pointer; }
+.costs-day-row > b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.costs-day-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.costs-day-glyph { padding-top: 1px; color: var(--text-secondary); }
+.costs-day-glyph > svg { display: block; }
+.costs-day-row[data-more], .costs-day-row[data-more] > b { color: var(--text-meta); font-weight: 400; }
+.costs-day-note { margin: var(--space-2) 0 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+@media (hover: hover) {
+    button.costs-day[data-kind="spent"]:hover > i { filter: var(--press); }
+    :is(button.costs-day-row, .costs-last-day):hover { background: var(--tone-quiet-hover); }
+    .costs-full:hover { color: var(--tone-crimson-word); }
+}
+@media (pointer: coarse) {
+    .costs-full, button.costs-day-row { min-height: var(--touch-target-min); }
+    .costs-month-turn { --control-h: var(--touch-target-min); }
+}
+@container dashboard (max-width: 38rem) {
+    .costs-week, .costs-days { gap: 6px; }
+    .costs-day { padding-inline: var(--space-2); }
+    .costs-day[data-kind="spent"] > span { inset-inline-start: var(--space-2); }
+}
+@container dashboard (max-width: 30rem) {
+    .costs-month { --sum-words: 1.0625rem; gap: var(--space-3); padding-top: 0; }
+    .costs-month-head { grid-template-columns: minmax(0, 1fr); row-gap: var(--space-1); }
+    .costs-month-turns { order: -1; justify-self: stretch; justify-content: space-between; margin-bottom: var(--space-1); }
+    .costs-month-name { font-size: var(--type-page); }
+    .costs-month-sum { column-gap: var(--space-2); }
+    .costs-month-figure { font-size: calc(var(--sum-size) * 5 / 6); }
+    .costs-number-now, .costs-number-field { --control-h: 34px; --control-pad-x: var(--space-3); height: 34px; }
+    .costs-month-line { min-height: 0; font-size: var(--type-body); line-height: var(--line-body); }
+    .costs-month-side { justify-self: start; }
+    .costs-mind { grid-template-columns: 20px minmax(0, 1fr); row-gap: 6px; padding-block: 14px; }
+    .costs-mind-glyph { grid-row: 1; align-self: start; }
+    .costs-mind-sum { flex-wrap: wrap; grid-column: 2; grid-row: 2; }
+    .costs-week > span { font-size: 0; }
+    .costs-week > span::before { content: attr(data-letter); font-size: var(--type-meta); }
+    .costs-day { height: 46px; padding: 6px var(--space-2); border-radius: var(--radius-inner); }
+    .costs-day > span { display: none; }
+    .costs-day[data-kind="spent"] { --fill: calc(4px + var(--share) * (100% - 4px)); }
+    .costs-day[data-kind="spent"] > b { color: var(--text-primary); }
+    .costs-key { display: flex; }
+    .costs-last { display: block; }
+}
 /* Costs "By period" (cost_period.js): a period's cost per model as one thin bar of four classes (and a fifth part
    outside them: by tokens the input in no class, by money the cost not split) with their amounts
    listed under it (identity is never colour alone), then the cache writes by what they followed. Neither the

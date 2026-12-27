@@ -23,6 +23,8 @@
     --type-body: 14px;
     --type-section: 16px;
     --type-page: 24px;
+    /* No size of text: the one sum the money page opens on (Costs' month; DESIGN.md §1). */
+    --sum-size: 48px;
     /* Not UI sizes: the chat reading ladder, relative to the bubble's reading
        text (20px and 18px over the 16px bubble; DESIGN.md §1). */
     --md-heading-major: 1.25em;

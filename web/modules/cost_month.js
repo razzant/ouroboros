@@ -1,0 +1,413 @@
+/** Dashboard › Costs while a monthly limit rules: the month as a calendar (docs/DESIGN.md "The month's calendar").
+ *
+ *  First what is left and until when, then Consciousness in one row, then every day of the month with its sum. Both limits
+ *  are the rows of settings_rows.js drawn as numbers in the text: a press turns the number into its field, and what is
+ *  typed is saved, refused and undone by settings_controls.js, as in Full breakdown. A pressed day opens a sheet with its
+ *  largest works.
+ *
+ *  The amounts of the running month and its limit are the word of the app's state (costs.js hands them over); the days are
+ *  this module's own read (`GET /api/cost-breakdown?view=month`, one day `?view=day`), asked when the page is shown, when
+ *  another month is turned to and when the day itself has changed. Nothing is polled. Every date is said in the zone the
+ *  month turns in, and an amount nobody knows is never $0. Every sentence is composed here, so a language change says the
+ *  same facts again without a read (`paint`). */
+import { apiFetch } from './api_client.js';
+import { heldWake, heldWakeState } from './consciousness_words.js';
+import { fmt, tr, tx } from './i18n.js';
+import { patchMarkupRows, writeText } from './kept_rows.js';
+import { isCoarsePointer, isStackLayout } from './layout.js';
+import { DATE_SPACE, datesIn, optionalFiniteNumber, turnsHere } from './limit_words.js';
+import { openSheet } from './model_sheet.js';
+import { controlIcon, fluentIcon } from './page_icons.js';
+import { bindSettingRows } from './settings_controls.js';
+import { rowById } from './settings_rows.js';
+import { formatLimitUsd, limitUsdParts, number, plural } from './storage_format.js';
+import { openTask } from './task_reference.js';
+import { bindPopoverPosition } from './ui_interactions.js';
+import { escapeHtmlAttr as esc } from './ui_primitives.js';
+
+const MONTH_KEY = 'OUROBOROS_MONTHLY_BUDGET_USD';
+const MIND_KEY = 'OUROBOROS_CONSCIOUSNESS_DAILY_USD';
+const WEEK = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const LAST_DAYS = 7;
+const sentence = (...parts) => parts.filter(Boolean).join(' ').replace(DATE_SPACE, '$1$2\u00a0');
+
+/* ---- Months and days as `2026-12` and `2026-12-08`: names on a calendar, so read in UTC wherever the reader is. ------- */
+const sayDay = datesIn('UTC');
+const instant = (day) => `${day}T00:00:00Z`;
+const monthName = (key) => sayDay(instant(`${key}-01`), { month: 'long' });
+const dayName = (day) => sayDay(instant(day));
+const daysIn = (key) => new Date(Date.UTC(Number(key.slice(0, 4)), Number(key.slice(5)), 0)).getUTCDate();
+const weekday = (day) => (new Date(instant(day)).getUTCDay() + 6) % 7;  // Monday first
+const monthAfter = (key, step) => new Date(Date.UTC(Number(key.slice(0, 4)), Number(key.slice(5)) - 1 + step, 1)).toISOString().slice(0, 7);
+/** The calendar day an instant falls on in the zone the month turns in; '' for no instant or a zone this engine lacks. */
+export function dayIn(zone, at = Date.now()) {
+    if (!at || !zone) return '';
+    try { return new Date(at).toLocaleDateString('en-CA', { timeZone: zone }); } catch { return ''; }
+}
+
+/** The unit a month's days are said in: whole dollars once a day of it costs a hundred, else cents. */
+const unitFor = (values) => (Math.max(0, ...values) >= 100 ? 1 : 0.01);
+function money(value, unit) {
+    if (value === null) return '—';
+    if (value > 0 && value < unit / 2) return unit === 1 ? '<$1' : '<$0.01';
+    const digits = unit === 1 ? 0 : 2;
+    return `$${(Math.round(value / unit) * unit).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+}
+/** Amounts rounded so that their words add up to the rounded total: what rounding down leaves goes to the parts it cut most. */
+export function roundedParts(values, total, unit) {
+    const steps = values.map((value) => (value || 0) / unit), whole = steps.map((step) => Math.floor(step + 1e-9));
+    let owed = Math.round(total / unit) - whole.reduce((sum, step) => sum + step, 0);
+    const byLoss = steps.map((step, at) => [step - whole[at], at]).filter(([loss]) => loss > 1e-9).sort((a, b) => b[0] - a[0]);
+    for (const [, at] of byLoss) if (owed > 0) { whole[at] += 1; owed -= 1; }
+    // A part too small for the unit keeps its own amount, which `money` says as less than one.
+    return values.map((value, at) => (value === null ? null : whole[at] ? whole[at] * unit : value));
+}
+
+/** The running month's first lines, from the state's `accounting.month`: `{ state, figure, of, line, tone, side, ends, out }`.
+ *  `ends` is the day its money runs out ('' while that is not foreseen), `out` that nothing is left now. The zone is named
+ *  where the month turns at another midnight than this device's. */
+export function monthLead(facts) {
+    const none = { of: '', line: '', tone: '', side: '', ends: '', out: false };
+    if (!facts) return { ...none, state: 'loading', figure: tx('Reading…') };
+    const { zone, starts_at: starts, resets_at: resets, lasts_until: lasts } = facts, date = datesIn(zone);
+    const [limit, spent] = [facts.limit_usd, facts.spent_usd].map(optionalFiniteNumber);
+    const again = date(resets);
+    const over = !again ? '' : turnsHere(starts) ? fmt('Starts over on {date}.', { date: { own: again } })
+        : fmt('Starts over on {date} ({zone}).', { date: { own: again }, zone });
+    if (spent === null || limit === null) return { ...none, state: 'unavailable', figure: tx('Unavailable'), line: sentence(over) };
+    const left = Math.max(0, optionalFiniteNumber(facts.left_usd) ?? limit - spent), out = spent >= limit;
+    const n = Math.trunc(optionalFiniteNumber(facts.waiting) || 0);
+    const short = Boolean(lasts) && Date.parse(lasts) < Date.parse(resets);
+    const lasting = !lasts || !again ? '' : short ? fmt('Lasts until about {date}.', { date: { own: date(lasts, { month: 'short', day: 'numeric' }) } })
+        : fmt('Enough for all of {month}.', { month: { own: date(starts, { month: 'long' }) } });
+    const waits = n <= 0 ? '' : out ? plural(n, '{n} paid task waits and goes on by itself then.', '{count} paid tasks wait and go on by themselves then.')
+        : plural(n, '{n} stopped task goes on by itself.', '{count} stopped tasks go on by themselves.');
+    const passed = out && spent > limit ? fmt('Over the limit by {amount}.', { amount: formatLimitUsd(spent - limit, limit) }) : '';
+    const { amount, lessThan } = limitUsdParts(left, limit, 'left'), whole = limitUsdParts(spent, limit);
+    const line = sentence(out ? passed : lasting, over, waits);
+    return { state: 'available', figure: lessThan ? fmt('Less than {amount}', { amount }) : amount, of: tx('left of'), out, tone: out ? 'warn' : '',
+        line: waits ? line : line.replace(/\.$/, ''), ends: out || !short ? '' : dayIn(zone, lasts),
+        side: fmt(whole.lessThan ? 'Less than {amount} spent so far' : 'Spent {amount} so far', { amount: whole.amount }) };
+}
+
+/** Consciousness in one row, from its own snapshot (consciousness_api.js): its state `{ text, tone }`, the spend of its last
+ *  24 hours, and what its day can take of a month. `room` is the time its allowance has room again, as costs.js says it. */
+export function mindRow(snapshot, { out = false, facts = null, key = '', room = '' } = {}) {
+    const daily = snapshot?.dailyUsd ?? null, limit = optionalFiniteNumber(facts?.limit_usd);
+    const spent = snapshot && snapshot.spentUsd !== null ? formatLimitUsd(snapshot.spentUsd, daily) : '—';
+    const most = daily && limit && key ? daily * daysIn(key) : 0, of = formatLimitUsd(limit, limit, 'limit');
+    const share = !most || snapshot.enabled === false ? '' : most >= limit ? fmt('Could take all of the {limit} a month', { limit: of })
+        : fmt('At most {most} of the {limit} a month', { most: formatLimitUsd(most, daily, 'limit'), limit: of });
+    const say = (text, tone = '') => ({ spent, share, text, tone });
+    if (!snapshot) return say(tx('Not checked'));
+    if (snapshot.enabled === false) return say(tx('Off'));
+    if (snapshot.enabled === null) return say(tr('task.phase.unknown', 'State unknown'));
+    if (out || snapshot.status === 'month_exhausted') {
+        const again = datesIn(facts?.zone)(facts?.resets_at);
+        return say(facts && again ? fmt('Rests with the month until {date}', { date: { own: again } }) : tx('Rests with the month'), 'warn');
+    }
+    if (daily === 0) return say(tx('Does not wake by itself'));
+    if (heldWake(snapshot)) { const { word, mark } = heldWakeState(snapshot); return say(word, mark.hue === 'owner' ? 'warn' : ''); }
+    if (snapshot.allowanceStatus === 'exhausted' || snapshot.status === 'allowance_exhausted') return say(room ? fmt('Resting until about {time}', { time: room }) : tx('Resting: its 24 hours are spent'), 'warn');
+    if (daily === null || snapshot.spentUsd === null) return say(tx('Awake'));
+    return say(fmt('Awake, {amount} left now', { amount: formatLimitUsd(Math.max(0, daily - snapshot.spentUsd), daily, 'left') }));
+}
+
+/** The days of a month to draw: `{ day, n, kind, value, unit, share, words }`. `kind` is spent, none (nothing that day),
+ *  today, out (today with nothing left), open (to come), ends (the money runs out) or dry (after that). */
+export function monthDays(key, { days = null, today = '', lead = null } = {}) {
+    const known = new Map((days || []).map((row) => [row.day, row]));
+    const values = [...known.values()].map((row) => optionalFiniteNumber(row.spent_usd) || 0);
+    const peak = Math.max(0, ...values), unit = unitFor(values);
+    const kindOf = (day, row, value) => {
+        if (day === today) return lead?.out ? 'out' : 'today';
+        if (today && day < today) return row && value !== 0 ? 'spent' : 'none';
+        return lead?.out || (lead?.ends && day > lead.ends) ? 'dry' : day === lead?.ends ? 'ends' : 'open';
+    };
+    return Array.from({ length: daysIn(key) }, (_, at) => {
+        const day = `${key}-${String(at + 1).padStart(2, '0')}`, row = known.get(day), value = row ? optionalFiniteNumber(row.spent_usd) : null;
+        const kind = kindOf(day, row, value);
+        const words = { spent: money(value, unit), today: day === lead?.ends ? tx('Runs out') : tx('Today'), out: tx('Out'), ends: tx('Runs out') }[kind] || '';
+        return { day, n: at + 1, kind, value, unit, words, share: peak > 0 ? (value || 0) / peak : 0 };
+    });
+}
+
+function cellHtml({ day, n, kind, words, share, value, unit }) {
+    const start = n === 1 ? `--day-start:${weekday(day) + 1};` : '', date = { own: dayName(day) };
+    const inside = `<b>${n}</b><span>${esc(words)}</span>`;
+    if (!['spent', 'today', 'out'].includes(kind)) return `<div class="costs-day" data-row-key="${day}" data-kind="${kind}" style="${start}">${inside}</div>`;
+    const label = kind !== 'spent' ? fmt('{date}, today', { date }) : value === null ? fmt('{date}, no price known', { date }) : fmt('{date}, {amount}', { date, amount: money(value, unit) });
+    return `<button type="button" class="costs-day" data-row-key="${day}" data-day="${day}" data-kind="${kind}"${kind === 'spent' && share < 0.42 ? ' data-low' : ''}`
+        + ` style="${start}--share:${share.toFixed(3)}" aria-haspopup="dialog" aria-label="${esc(label)}"><i aria-hidden="true"></i>${inside}</button>`;
+}
+const lastDayHtml = ({ day, n, value, unit, share }) => `<button type="button" class="costs-last-day" data-row-key="${day}" data-day="${day}" aria-haspopup="dialog">`
+    + `<span class="costs-last-date"><b>${esc(tx(WEEK[weekday(day)]))}</b> ${n}</span><span class="costs-last-bar" aria-hidden="true"><i style="--share:${share.toFixed(3)}"></i></span>`
+    + `<span class="costs-last-sum">${esc(money(value, unit))}</span></button>`;
+
+const BRAIN = controlIcon('brain', 20), WORK = controlIcon('chat', 20), REST = controlIcon('list', 20);
+/** What a pressed day says, from the server's `cost_day`: rows whose words add up to the day's own. */
+export function dayRows(view, unit) {
+    const amount = (part) => optionalFiniteNumber(part?.spent_usd);
+    const rows = [...(view.works || []).map((part) => ({ part, icon: WORK, name: part.name || '', say: part.name ? '' : tx('A task without a name'), chat: part.chat_id, task: part.chat_id ? part.task_id : '' })),
+        ...(view.consciousness ? [{ part: view.consciousness, icon: BRAIN, say: tx('Consciousness') }] : []),
+        ...(view.outside ? [{ part: view.outside, icon: REST, say: tx('Outside any task') }] : [])]
+        .sort((a, b) => (amount(b.part) ?? -1) - (amount(a.part) ?? -1));
+    if (view.more) rows.push({ part: view.more, icon: '', more: true, say: fmt('and {count} more', { n: view.more.works, count: number(view.more.works) }) });
+    const rounded = roundedParts(rows.map(({ part }) => amount(part)), amount(view) || 0, unit);
+    return rows.map((row, at) => ({ ...row, sum: rounded[at] === null ? tx('No price') : money(rounded[at], unit) }));
+}
+function dayRowHtml({ icon, name, say, task, chat, more, sum }) {
+    const words = `<span class="costs-day-glyph" aria-hidden="true">${icon}</span><span class="costs-day-name"${say ? '' : ' data-i18n-authored'}>${esc(say || name)}</span><b>${esc(sum)}</b>`;
+    return task ? `<li><button type="button" class="costs-day-row" data-day-work="${esc(task)}" data-day-chat="${esc(chat)}">${words}</button></li>`
+        : `<li class="costs-day-row"${more ? ' data-more' : ''}>${words}</li>`;
+}
+const DAY_REFUSED = Object.freeze({ not_counted: 'This day is not counted yet.', ledger_unavailable: 'The usage ledger could not be read, so this day is unknown.' });
+
+// A limit as a number in the text: the number, and its field, which stands in its place while it is being changed.
+const numberHtml = (key, label, name) => `<span class="costs-number"><button type="button" class="btn btn-default costs-number-now" data-costs-number title="${label}">—</button>`
+    + `<span class="costs-number-field" data-costs-field hidden><span aria-hidden="true">$</span><input id="costs-month-${key}" data-setting-control inputmode="decimal" autocomplete="off" type="text" aria-label="${name}" aria-describedby="costs-month-${key}-result"></span></span>`;
+const resultHtml = (key) => `<span class="ui-result costs-number-result" id="costs-month-${key}-result" data-setting-result role="status" aria-live="polite"></span>`;
+const turnHtml = (step, label) => `<button type="button" class="btn btn-default costs-month-turn" data-costs-turn="${step}" aria-label="${label}">${fluentIcon(step < 0 ? 'chevron-left' : 'chevron-right', 16, 'regular')}</button>`;
+const PAGE = `
+        <header class="costs-month-head" data-setting-row="${MONTH_KEY}">
+            <p class="costs-month-sum"><b class="costs-month-figure" data-costs-figure data-i18n-fmt=""></b> <span class="costs-month-of" data-costs-of data-i18n-fmt=""></span> ${numberHtml(MONTH_KEY, 'Change the monthly limit', 'Limit for each month')}</p>
+            <div class="costs-month-turns">${turnHtml(-1, 'Previous month')}<h3 class="costs-month-name" data-costs-name data-i18n-fmt="" aria-live="polite"></h3>${turnHtml(1, 'Next month')}</div>
+            <div class="costs-month-line"><p class="ui-status" data-costs-line data-i18n-fmt=""></p>${resultHtml(MONTH_KEY)}<span data-costs-lift hidden><button type="button" class="consciousness-inline-link ui-hit-area" data-setting-no-limit>Remove the monthly limit</button></span></div>
+            <p class="costs-month-side" data-costs-side data-i18n-fmt=""></p>
+        </header>
+        <section class="costs-mind" data-setting-row="${MIND_KEY}" aria-label="Consciousness, limit for a day">
+            <span class="costs-mind-glyph" aria-hidden="true">${BRAIN}</span>
+            <p class="costs-mind-name"><b>Consciousness</b> <span class="ui-status" data-costs-mind data-i18n-fmt=""></span></p>
+            <p class="costs-mind-sum"><span data-costs-mind-spent data-i18n-fmt=""></span> ${numberHtml(MIND_KEY, 'Change the daily limit', 'Consciousness limit for a day')} <span>a day</span></p>
+            <div class="costs-mind-line"><p data-costs-mind-share data-i18n-fmt=""></p>${resultHtml(MIND_KEY)}</div>
+        </section>
+        <p class="ui-status costs-month-status" role="status" hidden><span data-costs-status data-i18n-fmt=""></span> <button type="button" class="consciousness-inline-link ui-hit-area" data-costs-again>Try again</button></p>
+        <div class="costs-calendar">
+            <div class="costs-week" aria-hidden="true">${WEEK.map((name) => `<span data-letter="${name[0]}">${name}</span>`).join('')}</div>
+            <div class="costs-days" data-costs-days data-i18n-fmt=""></div>
+            <p class="costs-key" aria-hidden="true"><span data-key="spent">spent</span><span data-key="today">today</span><span data-key="ends">runs out</span></p>
+        </div>
+        <section class="ui-card costs-last" data-costs-last hidden>
+            <div class="costs-last-head"><h3 data-costs-last-name data-i18n-fmt=""></h3><span data-costs-last-sum data-i18n-fmt=""></span></div>
+            <div data-costs-last-days data-i18n-fmt=""></div>
+        </section>
+        <p class="costs-month-note" data-costs-note data-i18n-fmt="" hidden></p>
+        <div class="costs-month-foot"><button type="button" class="costs-full" data-costs-full>Full breakdown${fluentIcon('chevron-right', 16, 'regular')}</button><span>Subscriptions are not counted here</span></div>`;
+
+const readView = async (query, signal) => (await apiFetch(`/api/cost-breakdown?${query}`, { signal })).json();
+
+/**
+ * Draws the page into `host` (one level of costs.js). `onFull(opener)` opens Full breakdown. Answers `{ paint, show, leave,
+ * paintLimits, focusLimit, destroy }`: `paint(word)` takes the state's month (`facts`) and Consciousness (`snapshot`, `room`)
+ * and says the page again; `show({ again })` reads the days that are not known yet, or anew; `leave()` ends what is out,
+ * closes the sheet and the fields and comes back to the running month.
+ */
+export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}) {
+    host.innerHTML = PAGE;
+    const parts = Object.fromEntries(['figure', 'of', 'name', 'line', 'side', 'mind', 'mind-spent', 'mind-share', 'status', 'again', 'days', 'last', 'last-name',
+        'last-sum', 'last-days', 'note'].map((name) => [name, host.querySelector(`[data-costs-${name}]`)]));
+    const [monthNode, mindNode] = [MONTH_KEY, MIND_KEY].map((key) => host.querySelector(`[data-setting-row="${key}"]`));
+    const [back, on] = host.querySelectorAll('[data-costs-turn]');
+    let word = { facts: null, snapshot: null, room: '' };
+    let chosen = '';          // the month turned to, '' for the running one
+    const views = new Map();  // a month's answer by its key, null for a read that failed; '' is the newest of all
+    let out = null;           // the read of a month under way: `{ key, control }`
+    let askedOn = '';         // the day the last read was asked on
+    let sheet = null;
+
+    /* The two numbers. A field is open while it is typed in or holds a refused text, else its number stands. */
+    const rows = [MONTH_KEY, MIND_KEY].map((key) => { const row = rowById(key); return { ...row, control: { ...row.control, blankKeeps: true } }; });
+    const refused = new Set();
+    const pieces = (node) => ({ now: node.querySelector('[data-costs-number]'), field: node.querySelector('[data-costs-field]'),
+        input: node.querySelector('[data-setting-control]'), lift: node.querySelector('[data-costs-lift]') });
+    function sayNumber(node) {
+        const { now, field, input } = pieces(node), value = Number(input.value);
+        if (!field.hidden) return;
+        writeText(now, input.value === '' || !Number.isFinite(value) ? '—' : formatLimitUsd(value, value, 'limit'));
+        now.disabled = Boolean(input.disabled && !input.dataset.settingBusy);  // not read yet; under a save it keeps the focus
+    }
+    function turnField(node, open) {
+        const { now, field, input, lift } = pieces(node);
+        if (field.hidden === !open) return;
+        const at = document.activeElement, free = !at || at === document.body || at === now;
+        now.hidden = open;
+        field.hidden = !open;
+        if (lift) lift.hidden = !open;
+        node.toggleAttribute('data-editing', open);
+        if (open && free) { input.focus({ preventScroll: true }); input.select?.(); }
+        if (!open) sayNumber(node);
+    }
+    const nodeOf = (event) => event.target?.closest?.('[data-setting-row]');
+    const inField = (event) => Boolean(event.target?.matches?.('[data-setting-control]'));
+    const limits = bindSettingRows(host, { rows, onPaint: (_settings, _row, node) => sayNumber(node), onTyped(row, outcome) {
+        const node = row.id === MONTH_KEY ? monthNode : mindNode;
+        if (outcome?.state !== 'refused') { refused.delete(node); return; }
+        refused.add(node);  // the text stands in its field again, with why it was not saved beside it
+        turnField(node, true);
+    } });
+    host.addEventListener('input', (event) => { if (inField(event)) refused.delete(nodeOf(event)); });
+    // After settings_controls.js, which takes an unsaved text back at Escape: that press is spent on the number.
+    host.addEventListener('keydown', (event) => {
+        if (!inField(event) || event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
+        const node = nodeOf(event), { now } = pieces(node);
+        event.preventDefault();
+        if (event.key === 'Escape') refused.delete(node);
+        if (refused.has(node)) return;
+        now.hidden = false;
+        now.focus({ preventScroll: true });  // leaving the field saves what was typed in it
+        turnField(node, false);
+    });
+    host.addEventListener('focusout', (event) => { if (inField(event) && !refused.has(nodeOf(event))) turnField(nodeOf(event), false); });
+    // The act beside an open field is pressed before the field is left, which would take it away under the press.
+    host.addEventListener('pointerdown', (event) => { if (event.target?.closest?.('[data-costs-lift]')) event.preventDefault(); });
+
+    /* The month. */
+    const facts = () => word.facts || views.get('')?.now || null;
+    const running = () => facts()?.key || '';
+    const shown = () => chosen || running();
+
+    function paint(next = {}) {
+        word = { ...word, ...next };
+        const month = facts(), key = shown(), view = views.get(key), lead = monthLead(month), limit = optionalFiniteNumber(month?.limit_usd);
+        const past = Boolean(key) && key < running(), ahead = Boolean(key) && key > running(), here = !past && !ahead;
+        const today = views.get('')?.today || dayIn(month?.zone), name = key ? { own: monthName(key) } : '', spent = optionalFiniteNumber(view?.spent_usd);
+        const tone = (node, value) => { if (value) node.dataset.tone = value; else delete node.dataset.tone; };
+        host.dataset.lead = lead.state;
+        host.toggleAttribute('data-elsewhere', !here);
+        mindNode.hidden = past;
+        writeText(parts.name, name && tx(name.own));
+        writeText(parts.figure, here ? lead.figure : ahead ? formatLimitUsd(limit, limit, 'limit') : view === undefined ? tx('Reading…') : formatLimitUsd(spent, 0));
+        writeText(parts.of, here ? lead.of : ahead ? fmt('for {month}', { month: name }) : fmt('spent in {month}', { month: name }));
+        writeText(parts.line, here ? lead.line : ahead ? fmt('Starts over on {date}, whatever is left before it', { date: { own: dayName(`${key}-01`) } }) : '');
+        tone(parts.line, here && lead.tone);
+        writeText(parts.side, here ? lead.side : '');
+        const since = month?.since || '';
+        back.disabled = !key || !since || key <= since;
+        on.disabled = !key || ahead;
+        const mind = mindRow(word.snapshot, { out: lead.out, facts: month, key, room: word.room });
+        writeText(parts.mind, mind.text);
+        tone(parts.mind, mind.tone);
+        writeText(parts['mind-spent'], fmt('{amount} of', { amount: mind.spent }));
+        writeText(parts['mind-share'], mind.share);
+        // The days, and on a phone the last of them again with their sums.
+        const days = key ? monthDays(key, { days: view?.days, today, lead: here ? lead : null }) : [];
+        patchMarkupRows(parts.days, days.map(cellHtml));
+        host.toggleAttribute('data-ends', days.some(({ kind }) => kind === 'ends' || kind === 'out'));
+        const last = view?.days ? days.filter(({ kind }) => kind === 'spent' || kind === 'none').slice(-LAST_DAYS).reverse() : [];
+        const most = Math.max(0, ...last.map(({ value }) => value || 0));
+        parts.last.hidden = !last.length;
+        writeText(parts['last-name'], !last.length ? '' : past ? fmt('Last days of {month}', { month: name }) : tx(last.length === LAST_DAYS ? 'Last 7 days' : 'Days before today'));
+        writeText(parts['last-sum'], last.length ? money(last.reduce((sum, { value }) => sum + (value || 0), 0), last[0].unit) : '');
+        patchMarkupRows(parts['last-days'], last.map((row) => lastDayHtml({ ...row, share: most ? (row.value || 0) / most : 0 })));
+        // What the sums leave out, and where the days begin.
+        const unpriced = Math.trunc(optionalFiniteNumber(ahead ? 0 : (past ? view : month)?.unpriced) || 0), earlier = optionalFiniteNumber(view?.earlier_usd);
+        const first = view?.days && key === since;
+        const note = sentence(unpriced > 0 && plural(unpriced, '{n} call without a price.', '{count} calls without a price.'),
+            first && fmt('Counted by day from {date}.', { date: { own: dayName(`${since}-01`) } }),
+            first && earlier > 0 && fmt('{amount} was spent before that.', { amount: formatLimitUsd(earlier, 0) }));
+        writeText(parts.note, note);
+        parts.note.hidden = !note;
+        const failed = view === null || view?.available === false;
+        const status = ahead ? '' : view === undefined ? (out ? tx('Reading the days…') : '') : failed ? tx('The days could not be read.')
+            : view.no_days === 'counting' ? tx('Counting this month…') : view.no_days ? tx('This month is not counted by day yet.') : '';
+        writeText(parts.status, status);
+        parts.status.parentElement.hidden = !status;
+        parts.again.hidden = !failed;
+        // A day's end is noticed at the state's next word: the day that has just ended has no sum here yet.
+        const turned = askedOn && !out && dayIn(month?.zone);
+        if (turned && turned > askedOn) void show({ again: true });
+    }
+
+    /** Read the days of the month on screen: those not known yet, or anew (`again`: the page is shown, a limit has moved). */
+    async function show({ again = false } = {}) {
+        const key = shown();
+        if (again) [...views.keys()].forEach((known) => { if (known && known !== key) views.delete(known); });
+        if ((key && key > running()) || (!again && (views.has(key) || (out && out.key === key)))) { paint(); return; }
+        out?.control.abort();
+        const mine = out = { key, control: new AbortController() };
+        askedOn = dayIn(facts()?.zone);
+        paint();
+        let view = null;
+        try { view = (await read(`view=month${chosen ? `&month=${encodeURIComponent(chosen)}` : ''}`, mine.control.signal))?.cost_month || null; } catch { view = null; }
+        if (out !== mine) return;
+        out = null;
+        // A read that failed leaves the days it had: they are still what was spent.
+        if (view?.available === true || !views.get(key)?.available) views.set(view?.month || key, view);
+        if (view?.now) { views.set('', view); askedOn = view.today || askedOn; }
+        paint();
+    }
+
+    function turn(step) {
+        const next = monthAfter(shown(), step);
+        chosen = next === running() ? '' : next;
+        sheet?.close({ focus: false });
+        void show();
+    }
+
+    /* A pressed day. */
+    function openDay(day, anchor) {
+        if (sheet?.anchor === anchor) { sheet.close({ focus: true }); return; }
+        const cell = monthDays(shown(), { days: views.get(shown())?.days }).find((each) => each.day === day);
+        const [head, body] = ['costs-day-head', 'costs-day-body'].map((name) => Object.assign(document.createElement('div'), { className: name }));
+        const control = new AbortController();
+        head.tabIndex = -1;
+        [head, body].forEach((node) => node.setAttribute('data-i18n-fmt', ''));
+        const say = (words) => `<p class="costs-day-note" role="status">${esc(words)}</p>`;
+        let answer;
+        const paintDay = () => {
+            const view = answer?.available === true ? answer : null, value = view ? optionalFiniteNumber(view.spent_usd) : cell?.value ?? null, unit = cell?.unit || 1;
+            head.innerHTML = `<h3>${esc(`${tx(sayDay(instant(day), { weekday: 'long' }))}, ${tx(dayName(day))}`)}</h3><b>${esc(money(value, unit))}</b>`;
+            if (!view) { body.innerHTML = say(tx(answer === undefined ? 'Reading this day…' : DAY_REFUSED[answer?.error_code] || 'This day could not be read.')); return; }
+            const unpriced = Math.trunc(view.unpriced || 0), pending = optionalFiniteNumber(view.pending_usd) || 0;
+            const notes = sentence(unpriced > 0 && plural(unpriced, '{n} call without a price.', '{count} calls without a price.'),
+                pending >= unit && fmt('Still being counted: up to {amount} more.', { amount: money(pending, unit) }));
+            const listed = dayRows(view, unit);
+            body.innerHTML = (listed.length ? `<ul class="costs-day-rows">${listed.map(dayRowHtml).join('')}</ul>` : say(tx('Nothing was spent.'))) + (notes ? say(notes) : '');
+        };
+        const mine = sheet = openSheet({ anchor, label: dayName(day), name: 'costs-day-sheet', parts: [head, body], returnFocus: anchor, paint: paintDay,
+            start: () => head, stack: isStackLayout, coarse: isCoarsePointer, place: (el, by) => bindPopoverPosition(el, { anchor: by }),
+            onClose() {
+                control.abort();
+                anchor.removeAttribute('aria-expanded');
+                sheet = null;  // a sheet opened over this one closes it first, before it is this module's own
+                host.toggleAttribute('data-day-open', false);
+            } });
+        anchor.setAttribute('aria-expanded', 'true');
+        host.toggleAttribute('data-day-open', true);
+        body.addEventListener('click', (event) => {
+            const door = event.target.closest?.('[data-day-work]');
+            if (!door) return;
+            mine.close({ focus: false });
+            openTask(door.dataset.dayWork, door.dataset.dayChat, anchor);
+        });
+        void read(`view=day&day=${encodeURIComponent(day)}`, control.signal).then((said) => said?.cost_day || null, () => null).then((view) => {
+            if (!mine.isOpen()) return;
+            answer = view;
+            paintDay();
+            mine.reposition();
+        });
+    }
+
+    host.addEventListener('click', (event) => {
+        const hit = (selector) => event.target?.closest?.(selector);
+        if (hit('[data-costs-number]')) turnField(nodeOf(event), true);
+        else if (hit('[data-setting-no-limit]')) { refused.delete(monthNode); turnField(monthNode, false); }
+        else if (hit('[data-costs-turn]')) turn(Number(hit('[data-costs-turn]').dataset.costsTurn));
+        else if (hit('[data-costs-again]')) void show({ again: true });
+        else if (hit('[data-day]')) openDay(hit('[data-day]').dataset.day, hit('[data-day]'));
+        else if (hit('[data-costs-full]')) onFull(hit('[data-costs-full]'));
+    });
+
+    function leave() {
+        limits.leave();
+        refused.clear();
+        [monthNode, mindNode].forEach((node) => turnField(node, false));
+        out?.control.abort();
+        out = null;
+        sheet?.close({ focus: false });
+        chosen = '';
+    }
+    paint();
+    return { paint, show, leave, paintLimits: limits.paint, focusLimit: () => pieces(monthNode).now.focus({ preventScroll: true }),
+        destroy() { leave(); limits.dispose(); } };
+}
