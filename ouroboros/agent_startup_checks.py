@@ -179,6 +179,9 @@ def _automatic_predecessor_authority_projection(
     from ouroboros.contracts.task_contract import bounded_continuation_envelope
 
     authority = task_result_authority_projection(row, drive_root=drive_root)
+    opening = ((row.get("metadata") or {}).get("origin_message_snapshot") or {}).get("input") or {}
+    if opening.get("source") == "owner_forward" and authority.get("origin_message_text"):
+        authority["origin_message_text"] = opening["content"]  # the brief says whose words opened that work
     if isinstance(authority.get("plan_review_state"), dict):
         from ouroboros.task_results import plan_review_authority_core
 

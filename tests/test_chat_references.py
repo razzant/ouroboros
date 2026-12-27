@@ -1075,6 +1075,7 @@ def test_c4_room_binding_discards_turn_and_root_marks():
     bridge = message_bus.LocalChatBridge()
     bridge.activate_update_transport({"chat_id": 42, "source": "skill:telegram", "transport": {
         "kind": "telegram", "conversation_id": "42", "host_address": "reply", "exact_reply": {},
+        "message": {"forward_origin": {"type": "hidden_user", "sender_user_name": "Quiet Writer"}},
         "telegram_root": {"kind": "telegram", "host_address": "root"}}})
     assert bridge.chat_transport(42) == {"kind": "telegram", "conversation_id": "42"}
 

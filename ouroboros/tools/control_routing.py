@@ -104,8 +104,9 @@ def _selected_source(ctx: ToolContext, handle: str, presence_carrier: Dict[str, 
     """``(row, refusal)``: the held owner row ``owner_source`` names to open the new work, read before any effect.
 
     Only a root the owner door stamped (``run_origin``'s ``owner_ingress``) and that acts for no place chooses; the
-    row must be one this run holds and still quotable now (``owner_relay.quote_rows``: a revoked account's or a
-    forwarded row is not). A quote rebuilt from the corpus keeps its words without becoming a source row.
+    row must be one this run holds and still quotable now (``owner_relay.quote_rows``: a revoked account's row or a
+    place's forward is not; what they forwarded to Main opens the work under its writer's name). A quote rebuilt from
+    the corpus keeps its words without becoming a source row.
     Choosing names which of the owner's messages the work answers; it grants nothing new.
     """
     from ouroboros.dialogue_provenance import run_origin

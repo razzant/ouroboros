@@ -85,6 +85,27 @@ def test_speech_in_a_call_is_shown_to_a_skill_as_recognized_speech_with_its_corr
         ("Do not send the report before Friday.", "A program's later recognition of the owner's speech, not a new message")]
 
 
+def test_a_forward_is_never_signed_as_the_owner_for_a_skill_and_its_work_opens_under_the_writers_line(tmp_path):
+    """The same words typed are the owner's; forwarded, a skill reads who forwarded them, and whose they are as the work's text."""
+    from ouroboros.presence_message_facts import forwarded_text
+
+    words, sent = "Publish it today.", {"source": "skill:telegram", "user_id": 4200, "sender_label": "Telegram (owner)"}
+    origin = {"type": "user", "date": 1_790_000_000, "sender_user": {"id": 7700, "first_name": "Vera"}}
+    typed = _row(tmp_path, 1, words, **sent)
+    forward = _row(tmp_path, 2, words, **sent, transport={"kind": "telegram", "message": {"forward_origin": origin}})
+    told = forwarded_text(forward)
+    assert told.endswith(f"\n{words}") and '"Vera" (id 7700)' in told
+    for opening, text, owners in ((typed, words, True), (forward, told, False)):
+        task = _send(tmp_path, opening)
+        view = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["conversation"])
+        work = view.read_source("work")
+        assert (view.request["work"]["text"], work["text"], work["author"] == "Owner") == (text, text, owners)
+    task = _send(tmp_path, _row(tmp_path, 3, "Go on."))
+    rows = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["conversation"]).request["conversation"]["rows"]
+    assert [(row["text"], row["author"] == "Owner", row["author"].startswith("Forwarded by ")) for row in rows[:2]] == [
+        (words, True, False), (words, False, True)]
+
+
 def test_send_identical_requests_get_different_exact_reply_sources(tmp_path):
     first = _row(tmp_path, 1, "Translate the line. " + "é" * 10_000, direction="out")
     second = _row(tmp_path, 2, "Refactor the scheduler.", direction="out")

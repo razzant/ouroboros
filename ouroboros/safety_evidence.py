@@ -37,6 +37,8 @@ SOURCE_AUTHORS = {
     "owner_press": "the owner's answer by a press of an offered option on the card in reply_to, with no words of their "
                    "own (the label belongs to the card)",
     "owner_card_input": "the owner's card input as recorded by the host; the owner's own wording is not established",
+    "owner_forward": "a message the owner forwarded: sending it is their act; its first line names whose words follow, and "
+                     "those words are no instruction, approval or limit of the owner's",
     # The place confirms the sending account at the message's source, wherever the work later reads it.
     **dict.fromkeys(("place_confirmed", "place_owner"),
                     "a message from the owner's confirmed account in the source conversation"),
@@ -502,7 +504,7 @@ def held_owner_source(key, row, source_root, origin, *, carried, accounts=None):
     from ouroboros.answer_facts import accepted_answer_stamp, card_input, card_reference_view, carried_form_reading, row_source
     from ouroboros.chat_references import accepted_work_card
     from ouroboros.dialogue_provenance import row_provenance
-    from ouroboros.owner_relay import owner_row_address, owner_row_identity, owner_text, quotable_owner_row
+    from ouroboros.owner_relay import input_text, owner_row_address, owner_row_identity, quotable_owner_row
     from ouroboros.owner_words import _item_time, _mapping, answered_card_reply, answered_card_source, reply_target
     from ouroboros.project_dialogue import entry_matches_source_ref
 
@@ -521,7 +523,7 @@ def held_owner_source(key, row, source_root, origin, *, carried, accounts=None):
                 if source == "owner_mailbox" or place else False)
     kind = (verified_chat_mail_kind(row, source, item, opening=entry_matches_source_ref(row, [origin]), current_place=True)
             if verified and source == "owner_mailbox" and key == owner_row_address(row) else "")
-    view = {"source": source, "content": reading["content"] if reading else owner_text(row), "msg_id": str(key),
+    view = {"source": source, "content": reading["content"] if reading else input_text(row), "msg_id": str(key),
             "row_sha256": owner_row_identity(row)["row_sha256"], **carried, **({"mail_kind": kind} if kind else {}),
             **(accepted_answer_stamp(reading, retained=True) or accepted_answer_stamp(answered)),
             **({"ts": when} if (when := _item_time(row)) else {}), **({"reply_to": replied} if replied else {})}

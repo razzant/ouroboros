@@ -260,6 +260,8 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
     (``_folded_letter_reply``); a part several messages here reply to is printed whole once
     (``_letter_once``).
     """
+    from ouroboros.presence_message_facts import opening_told
+
     projection: Dict[str, Any] = {}
     predecessor = task.get("predecessor_authority")
     contract = task.get("task_contract")
@@ -275,10 +277,12 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
             projected_contract["predecessor_authority"] = _beside_printed(project_helper_predecessor_authority(nested),
                                                                           owner_rows)
         objective = projected_contract.get("objective")
+        given = task.get("description") or task.get("text")  # as the task keeps it; its contract tells it (``with_told_objective``)
+        given = given if _assignment_form(opening_told(task, given)) == objective else objective
         if (isinstance(objective, str) and _assignment_form(objective)
-                and _assignment_form(objective) == _assignment_form(task.get("text"))):
+                and _assignment_form(given) == _assignment_form(task.get("text"))):
             projected_contract["objective"] = _assignment_reference(objective, task)
-        elif isinstance(objective, str) and _composed_assignment_lead(objective, task):
+        elif isinstance(objective, str) and _composed_assignment_lead(given, task):
             projected_contract["objective"] = _shown_elsewhere(objective, "assignment_lead", (
                 "The objective is the task description that precedes the host's workspace or attachment blocks "
                 "in this task's opening assignment; when a tight start delivers a source pointer instead, it "
@@ -300,7 +304,8 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
             opening = opening_words({"ref": dict(origin_ref), "text": origin_text, "source_input": typed})
         projection["task_authority_origin"] = {
             "ref": copy.deepcopy(dict(origin_ref)),
-            **({"display_text": origin_text, "input": opening} if opening else
+            **({"input": opening} if opening.get("source") == "owner_forward" else  # its content holds the words, marked
+               {"display_text": origin_text, "input": opening} if opening else
                {"text": origin_text} if isinstance(origin_text, str) and origin_text else {}),
         }
     # A drafter or the schedule's host-owned definition supplies these words separately from the objective.

@@ -13,11 +13,14 @@ from typing import Any, Mapping, Optional
 
 OWNER_PRESS = "owner_press"
 OWNER_CARD_INPUT = "owner_card_input"  # retired submission: the input still reached this work, its words are unknown
+OWNER_FORWARD = "owner_forward"  # an act too: my human forwarded a message, and its words are whoever wrote them
 # How the line over a carried row begins and what stands under it: for its writer and for the texts that promise it.
 QUOTE_HEADINGS = {"": ("Owner words quoted verbatim", "their words, with call speech marked as recognized by a program"),
                   OWNER_PRESS: ("Owner card press", "an option they pressed"),
-                  OWNER_CARD_INPUT: ("Owner card input", "a card they submitted, its typed words unknown")}
-QUOTE_LINES = "{}, {} or {}".format(*(f'"[{heading}" ({under})' for heading, under in QUOTE_HEADINGS.values()))
+                  OWNER_CARD_INPUT: ("Owner card input", "a card they submitted, its typed words unknown"),
+                  OWNER_FORWARD: ("Owner forward", "a message they forwarded, under the host's line naming its writer")}
+# Saved work orders are proved by these bytes, so a forward, whose line explains itself, is not named among them.
+QUOTE_LINES = "{}, {} or {}".format(*(f'"[{heading}" ({under})' for kind, (heading, under) in QUOTE_HEADINGS.items() if kind != OWNER_FORWARD))
 AFTER_ANSWER = "post_answer_owner_context"  # restrictive evidence, never a corpus entry of its own
 ANSWER_INTERVAL = "_update_quiz_post_answer"  # one captured interval, in both the task record and a working checkpoint
 WAITING_ANSWER_SEQ = "_update_quiz_opening_seq"
@@ -668,6 +671,7 @@ def row_source(row: Any, words_source: str, root: Any = None) -> str:
     shows exactly that press, ``owner_quiz_answer`` for a quiz answer row's words, else ``words_source``."""
     from ouroboros.owner_quiz import late_answer_owner_text
     from ouroboros.owner_relay import owner_text
+    from ouroboros.places import forwarded_row
 
     if isinstance(row, Mapping) and isinstance(answer := row.get("corpus_answer"), Mapping):
         if answer.get("source") in (OWNER_CARD_INPUT, OWNER_PRESS, "owner_quiz_answer", "owner_mailbox", "initial_user", "origin_message"):
@@ -677,7 +681,8 @@ def row_source(row: Any, words_source: str, root: Any = None) -> str:
     block = answered_card_source(row)[0]
     if wordless_press(block) and owner_text(row) == late_answer_owner_text(block):
         return OWNER_PRESS
-    return "owner_quiz_answer" if isinstance(row, Mapping) and row.get("type") == "quiz_answer" else words_source
+    return ("owner_quiz_answer" if isinstance(row, Mapping) and row.get("type") == "quiz_answer"
+            else OWNER_FORWARD if forwarded_row(row) else words_source)
 
 
 def _submitted_words(submitted: Mapping) -> str:

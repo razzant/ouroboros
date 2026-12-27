@@ -121,7 +121,7 @@ def _owner_content(entry: Dict[str, Any], drive_root: Any, task_id: str, *, atta
                 f"{type(exc).__name__}: {exc}; any attached files remain as listed]").strip()
 
 
-def _append_owner_mail_input(messages, owner_ctx, entry, content, fact, *, wordless=False) -> int:
+def _append_owner_mail_input(messages, owner_ctx, entry, content, fact, *, wordless=False, forward=False) -> int:
     """Speech and Host evidence are distinct; a file without a caption is an arrival, not speech."""
     if wordless:
         # The arrival fact replaces only the caption, leaving the files in this delivery.
@@ -135,7 +135,7 @@ def _append_owner_mail_input(messages, owner_ctx, entry, content, fact, *, wordl
         content[0]["text"] = noted_owner_text(owner_ctx, entry, content[0]["text"])
     else:
         content = noted_owner_text(owner_ctx, entry, content)
-    _loop()._append_or_merge_user_content(messages, _loop()._owner_marked_content(content), slot=owner_ctx,
+    _loop()._append_or_merge_user_content(messages, content if forward else _loop()._owner_marked_content(content), slot=owner_ctx,
                                           kind=OWNER_WORDS_KIND)
     pos = len(messages) - 1
     if fact:
@@ -150,7 +150,8 @@ def _append_mail_dialogue(messages, owner_ctx, drive_root, task_id, entry, livin
     from ouroboros.chat_uploads import attachment_delivery_block, delivery_manifest_refs
     from ouroboros.delegated_owner_projection import copy_fields
     from ouroboros.owner_held_state import stamp_input
-    from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, reply_target
+    from ouroboros.loop_messages import mail_model_text
+    from ouroboros.owner_words import OWNER_FORWARD, OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, reply_target
 
     held = _stamp_row(owner_ctx, entry)  # the corpus row names the same room and time as its held source
     live_source = entry.get("origin_message_row") is not None
@@ -161,25 +162,12 @@ def _append_mail_dialogue(messages, owner_ctx, drive_root, task_id, entry, livin
 
     chats = str(getattr(owner_ctx, "budget_drive_root", "") or "") or drive_root  # the room's rows
     dmsg = entry.get("text") or ""
-    model_msg, card_files = dmsg, False
-    if entry.get("late_answer") is not None:
-        from ouroboros.owner_quiz import late_answer_model_text, late_answer_ref, resolved_late_quiz
-        from ouroboros.server_owner_routing import mailbox_attachment_note
-
-        model_msg = late_answer_model_text(chats, entry.get("late_answer"), dmsg)
-        # A readable card's frame names a Reply's files and why any never arrived; where this work reads the
-        # staged ones is the letter's typed manifest, through the owner-mail renderer.
-        late = late_answer_ref(entry.get("late_answer"))
-        if card_files := bool(late) and resolved_late_quiz(chats, late).get("state") == "answered":
-            model_msg += mailbox_attachment_note(entry)
-    elif entry.get("card_press") is not None:  # a press on a finished author's card: its card frame
-        from ouroboros.gateway.card_decision import card_press_model_text
-
-        model_msg = card_press_model_text(chats, entry.get("card_press"), dmsg)
+    model_msg, card_files = mail_model_text(entry, held, chats)
     attachment_facts = {}
     owner_content = _owner_content({**entry, "text": model_msg}, drive_root, task_id,
                                    attachment_facts=attachment_facts)
     source = living.get("source") or row_source(entry, "owner_mailbox", chats)
+    forward = model_msg if source == OWNER_FORWARD else ""  # another author's words under the host's line, in every copy
     reference = (delivery_reply(held.get("reply_to"), entry.get("reply_reference"))
                  if live_source else entry.get("reply_reference"))
     with acquisition_budget(0) if live_source else nullcontext():
@@ -195,9 +183,9 @@ def _append_mail_dialogue(messages, owner_ctx, drive_root, task_id, entry, livin
     fact = "" if card_files else attachment_delivery_block(entry.get("attachment_manifest"))  # its frame names them
     _loop()._record_owner_directive(
         owner_ctx, source=source,
-        content=living["content"] if living else dmsg if fact else (
-            owner_content if model_msg == dmsg else _owner_content(entry, drive_root, task_id)),
-        words=None if living else dmsg,
+        content=living["content"] if living else forward or (dmsg if fact else (
+            owner_content if model_msg == dmsg else _owner_content(entry, drive_root, task_id))),
+        words=None if living or forward else dmsg,
         msg_id=str(entry.get("msg_id") or ""),
         # Keep the physical identity, the card fields and the writer's typed kind apart from the mailbox delivery id.
         origin={**_arrival(held or {"ts": accepted}, entry.get("ts"), held=bool(held)), "client_message_id": entry.get("client_message_id"),
@@ -210,7 +198,7 @@ def _append_mail_dialogue(messages, owner_ctx, drive_root, task_id, entry, livin
     with acquisition_budget(0) if live_source else nullcontext():
         append_reply_source(messages, owner_ctx, target, chats, owner_row=owner_row, owner=True)  # in the corpus now
     wordless = bool(fact and not model_msg)
-    pos = _append_owner_mail_input(messages, owner_ctx, entry, owner_content, fact, wordless=wordless)
+    pos = _append_owner_mail_input(messages, owner_ctx, entry, owner_content, fact, wordless=wordless, forward=bool(forward))
     stamp_input(owner_ctx, messages[pos], held, addressed=True)
     _note_owner_contribution(owner_ctx, messages[pos], "mailbox_input", attachment_facts, owner_words=not wordless)
     if source == OWNER_PRESS:

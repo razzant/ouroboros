@@ -15,7 +15,7 @@ import pathlib
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ouroboros.answer_facts import (
-    OWNER_CARD_INPUT, OWNER_PRESS, accepted_answer_stamp, form_reading_adds_facts, has_living_card, is_answered_card,
+    OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, accepted_answer_stamp, form_reading_adds_facts, has_living_card, is_answered_card,
     press_record, pressed_option_record, retained_card_input, retained_reads_more, submitted_fields_line,
     unavailable_submission, unrecorded_entry_input,
 )
@@ -322,10 +322,21 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     return rows
 
 
+def opening_forward(row: Any, retained: Any = None) -> Dict[str, Any]:
+    """The forward a bound opening is, as a corpus takes it: from its physical row, else as its start retained it; else {}."""
+    from ouroboros.presence_message_facts import forwarded_text
+
+    kept = retained if isinstance(retained, dict) and retained.get("source") == OWNER_FORWARD else {}
+    told = forwarded_text(row) or kept.get("content")
+    return {"source": OWNER_FORWARD, "content": told} if told and isinstance(told, str) else {}
+
+
 def opening_input(row: Optional[Dict[str, Any]], root: Any, *, retained: Any = None) -> Dict[str, Any]:
-    """A bound opening's card fact, not its display text; ``retained`` must name that same opening."""
+    """A bound opening's card or forward as the host reads it, not its display text; ``retained`` names that same opening."""
     from copy import deepcopy
 
+    if forward := opening_forward(row, retained):
+        return forward
     saved = {}
     if isinstance(retained, dict) and retained.get("source") in (OWNER_PRESS, OWNER_CARD_INPUT, "owner_quiz_answer", "owner_mailbox"):
         saved = {key: retained[key] for key in ("source", "source_task_id", "quiz_id", "card_id", "pressed", "content")

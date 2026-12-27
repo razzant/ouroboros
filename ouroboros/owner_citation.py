@@ -59,17 +59,20 @@ def _by_them(root: Any, events: list[tuple[Mapping[str, Any], Iterable[tuple[str
     return result
 
 
-def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None) -> Tuple[Optional[Dict[str, Any]], bool, str]:
+def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None, *,
+            forwards: bool = False) -> Tuple[Optional[Dict[str, Any]], bool, str]:
     """``(row, app, refusal)`` for the words my human wrote or pressed at ``address``, as they stand. Read now,
     every time: this focus's own right to that exact ``memory_read``, the row, whose it is (``quotable_owner_row``: a place
     row by the account its place confirms now, never a program's, a post of mine, a forward or a secret's outcome) and what
-    the chat stored of that message since (``message_now``). Speech heard in a call is a recognition, not their written word."""
+    the chat stored of that message since (``message_now``). Speech heard in a call is a recognition, not their written word.
+    ``forwards``: a message they forwarded to Main opens too, for a quote that says whose words it holds."""
     from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
     from ouroboros.dialogue_provenance import row_provenance
     from ouroboros.held_notes import tool_restriction
     from ouroboros.owner_relay import owner_text, quotable_owner_row
     from ouroboros.place_arrivals import RevisionReadBound, message_now
     from ouroboros.place_message_recent import since_it_was_sent
+    from ouroboros.places import forwarded_row
     from ouroboros.presence_message_facts import posted_via_app, sent_by_program
     from ouroboros.tool_access import canonical_data_root
 
@@ -87,7 +90,8 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None) -> 
             return None, False, f"no stored row has that address ({found['status']})"
         if row_provenance(row) == "place" and not str(row.get("text") or "").strip():  # a bare photo is no stranger's for that
             return None, False, "that message holds no words, only a file or a gesture"
-        if row.get("source") == "live_call" or not quotable_owner_row(row, root, accounts=accounts) or sent_by_program(row):
+        if (row.get("source") == "live_call" or forwarded_row(row) and not forwards
+                or not quotable_owner_row(row, root, accounts=accounts) or sent_by_program(row)):
             return None, False, _NOT_THEIRS
         linked, posts = (None if cache is not None else since_it_was_sent(root, row, found["seq"])) or (None, None)
         told = message_now(root, row, found["seq"], cache, linked)
@@ -109,10 +113,10 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None) -> 
     return row, any(posted_via_app(event) for event in (row, original, now)), ""
 
 
-def row_at(ctx: Any, address: str) -> Tuple[Optional[Dict[str, Any]], str]:
+def row_at(ctx: Any, address: str, *, forwards: bool = False) -> Tuple[Optional[Dict[str, Any]], str]:
     """``(row, "")`` for a word of my human's an act may stand on (``_opened``), else ``(None, why)``. A post an app made for
     their account is none: Safety may be shown it and told so, an order has nobody to weigh that."""
-    row, app, refusal = _opened(ctx, address, _accounts(ctx))
+    row, app, refusal = _opened(ctx, address, _accounts(ctx), forwards=forwards)
     if row is not None and app:
         return None, ("an app posted that message for their account, and nothing stored proves that they wrote it; "
                       "call_tool's owner_evidence can still show it to Safety")
@@ -239,7 +243,7 @@ def quotable_at(ctx: Any, handles: Iterable[Any], held: Dict[str, Any]) -> Tuple
                 return None, (f"QUOTE_NOT_HELD: {handle!r} is neither one of owner_quote_handles nor the row address of a message "
                               f"of my human's, as memory_read shows it. Listed now: "
                               + json.dumps(list(dict.fromkeys([*held, *opening_address(ctx)])), ensure_ascii=False))
-            row, refusal = row_at(ctx, handle)
+            row, refusal = row_at(ctx, handle, forwards=True)
             if row is not None and answered_card_source(row, root)[0]:
                 row, refusal = None, ("that row answers a question card, and only the work that received the answer quotes it; "
                                       "tell it in your note")

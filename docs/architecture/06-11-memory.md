@@ -107,7 +107,7 @@ No other words of a person count in these ways. What cannot be taken stays where
 2. My own telling or page names it in `told`, and I have read it. A telling with `told` and no `over` does this afterwards, in every room that shows the message. A helper cannot close a message by naming it.
 3. I named it when I finished the work that held it (`finish_task(summary=…, told=…)`), and a record then stands over it. Work that was stopped, cut off by a limit, failed or was cancelled names nothing.
 
-When a record with such a whole quote leaves the view, the quote stays beside what replaces it until it is quoted or named again. In a messenger only words from an account confirmed as my human's are theirs, and never what they forwarded; while the list of these accounts cannot be read, every person's words stay open too.
+When a record with such a whole quote leaves the view, the quote stays beside what replaces it until it is quoted or named again. In a messenger only words from an account confirmed as my human's are theirs, and never what they forwarded; while the list of these accounts cannot be read, every person's words stay open too. What they forward to me in Main stays open as their message does, under its writer's name.
 
 **Offers.** A helper's telling over rows, notes, old memory or its own drafts acts at once. If it stands over even one page, part, account or telling of mine or of another helper, all of it is an offer. It takes nothing until an integrating focus of mine has read and accepted it, by a decision or in a telling of mine (`accept`, with a `reason`). The helper puts its id into the report, and my next wake gets a line about it.
 

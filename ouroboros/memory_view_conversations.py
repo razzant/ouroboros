@@ -285,9 +285,9 @@ def _capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_roo
                    and room != str(spec.room_id) and (engaged or cls["author"]["kind"] == "host"
                                                       or (cls["author"]["kind"] == "place_fact"
                                                           and entry[1].get("direction") == "out"))]
-        # My human's words stay whole, and so does a relay row, which may carry them quoted (``relay_quotes``):
+        # What my human told me stays whole, and so does a relay row, which may carry their words quoted (``relay_quotes``):
         # a fold of what a finish read stands for its room's other words only. One walk of the folds per room.
-        foldable = [n for n, (entry, cls) in enumerate(visible) if not owner_speech(entry[1], cls["author"])
+        foldable = [n for n, (entry, cls) in enumerate(visible) if not owner_speech(entry[1], cls["author"], forwards=True)
                     and cls["author"]["kind"] != "host" and entry[1].get("type") != "relay_entry"] if folding else []
         claims = folding.claims([visible[n][0] for n in foldable]) if foldable else {}
         claimed = {foldable[k]: act for k, act in claims.items()}
@@ -297,7 +297,7 @@ def _capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_roo
                 continue
             author = cls["author"]
             host = author["kind"] == "host"
-            owner = not host and owner_speech(entry[1], author)
+            owner = not host and owner_speech(entry[1], author, forwards=True)
             # Under the room's route, an untransported row says so. Program and standalone host rows also
             # travel apart from that heading; a transport they actually record stays explicit in both views.
             alone = host or author["kind"] == AGENT_AUTHOR
@@ -525,7 +525,7 @@ def _unconsidered(entry: Entry, author: Mapping[str, Any], considered: Any) -> b
     room's count, ``F6w``'s last rank). ``considered``: whether an act counted it, the room's acts
     (``memory_reading.Acts``), or a position (every row at or before it). A reaction, a row with no recorded speaker,
     my words and my account's are not."""
-    if not recorded_person(author) or owner_speech(entry[1], author):
+    if not recorded_person(author) or owner_speech(entry[1], author, forwards=True):
         return False
     return not (considered if isinstance(considered, bool) else considered.considers(entry)
                 if hasattr(considered, "considers") else entry[2] <= considered)

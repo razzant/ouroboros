@@ -385,6 +385,7 @@ def _reply_author(row: dict, *, role: str | None = None) -> tuple[str, bool]:
     from ouroboros.dialogue_provenance import (author_words, declared_author, dialogue_speaker, place_machine_actor,
                                                recorded_speaker_name, row_author, row_provenance)
     from ouroboros.host_notice import project_notice_skill
+    from ouroboros.presence_message_facts import feed_facts
 
     if author := declared_author(row):
         return author_words(author), False
@@ -392,6 +393,8 @@ def _reply_author(row: dict, *, role: str | None = None) -> tuple[str, bool]:
         return row_author(row)["label"], False
     if place_machine_actor(row):
         return dialogue_speaker(row), False
+    if told := feed_facts(row):  # what they forwarded, by its writer first
+        return f"{told['forwarded_from'] or 'an unnamed author'}, forwarded by {recorded_speaker_name(row)}", False
     role = role or reply_role(row)
     # Older Place replies copied the participant into sender_label. Only user rows
     # identify their speaker by that field. Signed notices were handled above.
