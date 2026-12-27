@@ -600,6 +600,10 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         if refusal := release_refusal(observed_control_stop(
                 q.DRIVE_ROOT, task, budget=q.BUDGET_ROOT_FENCES), resume_author()):
             return refusal
+        if resume_author().get("actor") == "host":  # the monthly limit's own press: the sum may be gone since its look
+            from supervisor.month_return import still_due
+            if not still_due(q, task):
+                return {"ok": False, "error": "selection_authority_changed"}
         pause = task.get("_budget_pause") if isinstance(task.get("_budget_pause"), dict) else None
         if pause and pause.get("exact_continuation"):
             if task is not located or (task != located_state and not confirmed_during_resume_observation(

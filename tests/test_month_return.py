@@ -45,7 +45,7 @@ def month(tmp_path, monkeypatch):
     _idle_worker(workers, sent)
     monkeypatch.setattr(workers, "load_state", lambda: {**state.load_state(), "owner_chat_id": 1})
     monkeypatch.setattr(workers, "send_with_budget", lambda _chat, text, **kw: notes.append(text))
-    monkeypatch.setattr(month_return, "_REFUSED", {})
+    monkeypatch.setattr(month_return, "_TRIED", {})
 
     def save(limit=20, *, since=None, raised=None):
         document = {"TOTAL_BUDGET": 1, "OUROBOROS_MODEL": "openai::gpt-5.2"}
@@ -217,15 +217,39 @@ def test_a_helper_follows_its_root(month):
     assert [month.tick()["task_id"], month.tick()["task_id"]] == ["root", "helper"]
 
 
-def test_a_helper_waits_for_a_root_that_was_refused_and_not_for_one_that_sleeps(month):
+def _refusing(month, monkeypatch, task_id, error):
+    """The door refuses this one work with ``error`` until the returned set is emptied."""
+    real, refused = month.queue.resume_budget_paused_task, {task_id}
+    monkeypatch.setattr(month.queue, "resume_budget_paused_task", lambda tid, **kw: (
+        {"ok": False, "error": error} if tid in refused else real(tid, **kw)))
+    return refused
+
+
+def _returning(month):
+    return set(month_return.returning(month.workers.PENDING))
+
+
+@pytest.mark.parametrize("error, promised", [("update_in_progress", {"root", "helper"}), ("lifetime_exhausted", set())])
+def test_a_helper_waits_for_a_refused_root_and_not_for_one_that_sleeps(month, monkeypatch, error, promised):
     month.queued("helper", root_task_id="root", parent_task_id="root")
     month.assign()
-    root = month.parked("root", extra={"deadline_at": _iso(time.time() - 60)})
+    root = month.parked("root")
     month.first()
-    assert month.tick()["error"] == "deadline_passed"
-    assert month.tick() is None and month.held("helper")
+    _refusing(month, monkeypatch, "root", error)
+    assert month.tick()["error"] == error
+    assert month.tick() is None and month.held("helper") and _returning(month) == promised
     root["_budget_pause"] = {**root["_budget_pause"], "reason": "sleep", "rail": budget_pause.RAIL_MODEL_SLEEP}
     assert month.tick()["task_id"] == "helper"  # the root sleeps until this helper ends
+
+
+def test_a_work_past_its_deadline_is_promised_nothing_and_never_pressed(month, monkeypatch):
+    """Its helper neither: it follows a root that will not go."""
+    month.queued("helper", root_task_id="late", parent_task_id="late")
+    month.assign()
+    month.parked("late", extra={"deadline_at": _iso(time.time() - 60)})
+    month.first()
+    monkeypatch.setattr(month.queue, "resume_budget_paused_task", lambda *_a, **_k: pytest.fail("pressed"))
+    assert _returning(month) == set() and month.tick() is None
 
 
 # ---- what stays ---------------------------------------------------------------------------------------------------
@@ -306,6 +330,33 @@ def test_an_unconfirmed_panic_receipt_starts_nothing(month):
     assert month.tick() is None and month_return.returning(month.workers.PENDING) == {}
 
 
+@pytest.mark.parametrize("unreadable", [True, False])
+def test_a_panic_whose_holds_were_not_saved_starts_nothing(month, monkeypatch, unreadable):
+    """The start that should have received the Panic could not save its holds: its input still stands, so nothing goes
+    on, for the pass and for the card, whatever kind of stop."""
+    from ouroboros import installation_stop
+    from supervisor import queue, worker_chat_lane
+
+    month.parked("thinking")
+    month.queued("never")
+    month.assign()
+    month.queue.persist_queue_snapshot(reason="test")
+    month.workers.PENDING[:] = []
+    month.first()
+    if unreadable:
+        monkeypatch.setattr(installation_stop, "panic_input", lambda _root: (_ for _ in ()).throw(OSError("test")))
+    else:
+        installation_stop.write_panic_input(month.root)
+    assert month.queue.restore_pending_from_snapshot() == 2
+    with monkeypatch.context() as failing:
+        failing.setattr(queue, "publish_queue_snapshot", lambda **_kw: False)
+        worker_chat_lane.auto_resume_after_restart()
+    for _ in range(3):
+        month.assign()
+    assert month.sent == [] and _returning(month) == set()
+    assert "_budget_pause" in month.row("thinking") and "_budget_pause" in month.row("never")
+
+
 def test_a_stop_from_before_the_sum_was_set_waits_for_resume(month):
     month.parked("work")
     month.save(since=time.time() + 1)
@@ -362,35 +413,81 @@ def test_an_empty_month_presses_nothing_and_says_nothing(month):
     assert len(month.notes) == 1 and month.row("never")["_budget_pause"]["paused_at"] == stopped
 
 
-def test_an_unreadable_ledger_presses_nothing(month, monkeypatch):
+def test_an_unreadable_ledger_presses_nothing_and_is_asked_once(month, monkeypatch):
+    """One payer, one question, for the pass and for the card: many works do not make many waits for a held ledger."""
+    from ouroboros import usage_admission
+
+    for name in ("one", "two", "three"):
+        month.parked(name)
+    month.first()
+    asked = []
+
+    def broken(_root, *, display=False):
+        asked.append(display)
+        raise ua.UsageAccountingError("test")
+
+    monkeypatch.setattr(usage_admission, "global_limit_reached", broken)
+    assert month.tick() is None and month.held("one") and asked == [False]
+    # No money known: the cards name the next month, which is still true.
+    assert set(month_return.returning(month.workers.PENDING).values()) == {_iso(next_reset(contract.time.time(), ZONE))}
+    assert asked == [False, True]
+
+
+def test_the_card_never_waits_for_the_exact_read(month, monkeypatch):
     from ouroboros import usage_admission
 
     month.parked("work")
     month.first()
-
-    def broken(_root):
-        raise ua.UsageAccountingError("test")
-
-    monkeypatch.setattr(usage_admission, "global_limit_reached", broken)
-    assert month.tick() is None and month.held("work")
+    monkeypatch.setattr(usage_admission, "_deciding_read", lambda *_a, **_k: pytest.fail("the exact read"))
+    assert month_return.returning(month.workers.PENDING) == {"work": _iso(month_bounds(contract.budget_month(), ZONE)[0])}
 
 
-def test_a_refused_work_is_asked_again_after_ten_minutes_and_is_a_persons_turn_meanwhile(month, monkeypatch):
+def test_a_refusal_the_clock_heals_is_tried_again_and_its_card_keeps_the_promise(month, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(month_return, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    task = month.parked("late", extra={"deadline_at": _iso(time.time() - 60)})
-    month.queued("never")
+    month.queued("work")
     month.assign()
     month.first()
-    assert set(month_return.returning(month.workers.PENDING)) == {"late", "never"}
-    assert month.tick()["error"] == "deadline_passed"
-    assert set(month_return.returning(month.workers.PENDING)) == {"never"}
-    assert month.tick()["task_id"] == "never"  # the next work does not wait for it
+    refused = _refusing(month, monkeypatch, "work", "update_in_progress")
+    assert month.tick()["error"] == "update_in_progress"
+    returns, turn, asks, controls = _shown(month)
+    assert returns and turn == [] and asks is False and "pause" in controls  # ``Pause`` keeps it from the next try
     clock[0] += 599
     assert month.tick() is None
-    task.pop("deadline_at")
+    refused.clear()
     clock[0] += 2
     assert month.tick()["ok"] is True
+
+
+def test_a_refusal_only_a_person_can_settle_makes_an_ordinary_stopped_work_of_it(month, monkeypatch):
+    """For this stop, after a restart as well; a person's Resume then takes the word away with the pause."""
+    month.queued("work")
+    month.queued("next")
+    month.assign()
+    month.first()
+    refused = _refusing(month, monkeypatch, "work", "pause_record_unreadable")
+    assert month.tick()["error"] == "pause_record_unreadable" and month.tick()["task_id"] == "next"
+    month.workers.PENDING.remove(month.row("next"))
+    returns, turn, asks, controls = _shown(month)
+    assert returns is None and turn and asks is True and controls == {"resume", "stop"}
+    month.workers.PENDING[:] = []
+    assert month.queue.restore_pending_from_snapshot() == 2
+    assert month.tick() is None and _returning(month) == set()
+    refused.clear()
+    assert month.queue.resume_budget_paused_task("work")["ok"] is True and "_budget_pause" not in month.row("work")
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_a_sum_removed_during_the_press_starts_nothing(month, monkeypatch, started):
+    """The total would pay for a work that only the month was to bring back."""
+    from supervisor import sleep_wake
+
+    month.parked("work") if started else month.queued("work")
+    month.assign()
+    month.first()
+    monkeypatch.setattr(contract, "_total_budget", lambda *_a: 1000.0)
+    monkeypatch.setattr(sleep_wake, "_vetoed", lambda _q, _task: month.save(None) or "")
+    assert month.tick()["error"] == "selection_authority_changed" and month.held("work")
 
 
 def test_a_work_whose_resume_breaks_holds_up_no_other(month, monkeypatch):
@@ -542,7 +639,7 @@ def test_a_first_call_refused_before_anything_was_sent_bears_the_time_of_the_ref
 
 
 @pytest.mark.parametrize("limit, returns, said", [
-    (20, True, "go on by themselves when the month starts over or the limit is raised."),
+    (20, True, "go on by themselves when the month starts over or you raise the limit above what is spent."),
     (20, False, "go on by themselves when the month starts over; after a raise of the limit, Resume continues each one."),
     (None, True, "Raising the limit does not resume them automatically: Resume continues each one."),
 ])

@@ -276,10 +276,11 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
             _gap(activity_availability, explained=True)
     decision_owners, work_facts, park_limits = [], {}, []
     observed_at = time.time()
+    room = accounting.get("remaining_known_usd")  # None: no limit, or not known now
     activities = _chat_activities_snapshot_safe(
         drive_root, task_bindings, direct_turns=direct_turns, availability=activity_availability, authors=authors,
         decision_owners=decision_owners, work_facts=work_facts, park_clock=(observed_at, park_limits),
-        folder_waits=folder_waits,
+        folder_waits=folder_waits, spent={str(drive_root): None if room is None else room <= 0},
     )
     accounting["month"]["waiting"] = sum(bool((row.get("stop") or {}).get("returns_on")) for row in decision_owners)
     panic_recovery, panic_complete = _panic_recovery(decision_owners, work_facts)
@@ -892,8 +893,9 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
 def _chat_activities_snapshot_safe(drive_root: Any, task_bindings: Any = None, *, direct_turns=None, availability=None,
                                   decision_owners=None, owners_only: bool = False, question_details: bool = True,
                                   work_facts=None, park_clock=None, copied=None, synthesis=None, authors=None,
-                                  folder_waits=None) -> list:
-    """Copy live owners first, then read their control/phase facts in one store transaction."""
+                                  folder_waits=None, spent=None) -> list:
+    """Copy live owners first, then read their control/phase facts in one store transaction. ``spent``: whether a
+    payer's limit is reached, as the caller has already read it."""
     from ouroboros.store_hot_facts import snapshot
 
     direct_rows, pending_rows, fence_rows, running_rows, late_owners, presence_rows = copied if copied is not None else (
@@ -903,7 +905,7 @@ def _chat_activities_snapshot_safe(drive_root: Any, task_bindings: Any = None, *
     if not owners_only:
         from supervisor.month_return import told_when
 
-        pending_rows = told_when(pending_rows)
+        pending_rows = told_when(pending_rows, spent)
     owners = [(str(row.get("activity_id") or ""), row) for row in direct_rows]
     owners += [(str(row.get("id") or ""), row) for row in pending_rows]
     owners += [(tid, row) for tid, row, _started in running_rows]
