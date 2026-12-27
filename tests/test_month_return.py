@@ -139,6 +139,22 @@ def test_every_kind_of_stop_goes_on_one_a_pass_and_once(month, monkeypatch):
     assert month.tick() is None
 
 
+def test_saved_work_held_for_days_goes_on_with_the_time_it_had(month, monkeypatch):
+    """Its clock starts at its first start: the days it stood at the limit are not execution, or its lifetime
+    would end it before its next call."""
+    from ouroboros.model_wait import execution_elapsed_seconds
+
+    row, days, ran = _saved_work(month, monkeypatch), 4 * 86_400, 120
+    month.save(since=time.time() - 2 * days)
+    month.assign()
+    row["_working_recovery"]["started_at"] = time.time() - days - ran
+    row["_budget_pause"]["paused_at"] = _iso(time.time() - days)
+    month.first()
+    assert month.tick()["ok"] is True and "_budget_pause" not in row
+    clock = {**row["_working_recovery"], "task": row}  # what its next start hands its worker
+    assert ran <= execution_elapsed_seconds(clock, time.time()) < ran + 60
+
+
 def test_the_assignment_pass_itself_sends_a_returned_work_to_a_worker(month):
     month.queued("never")
     month.assign()

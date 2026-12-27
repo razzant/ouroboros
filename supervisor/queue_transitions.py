@@ -684,12 +684,13 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
                 return {"ok": False, "error": "not_a_budget_paused_descendant"}
             return select_held_budget_row(q, task, hold, selected_by=selected_by, observation=observation, current=current)
         else:
+            from ouroboros.model_wait import end_queue_pause
             from ouroboros.presence_carrier import owner_resume_lift
             if refusal := owner_resume_lift(task, result_root):  # the owner's Resume of a moved Presence turn (#2566)
                 return refusal
             resumed_at = utc_now_iso()
             prior_pause = dict(pause)
-            task.pop("_budget_pause", None)
+            end_queue_pause(task)
             task.pop("_budget_pause_hold", None)
             clear_refusal(task)
             if budget_resume_dispatch_allowed(q, task) is False:  # dispatch's own check: only a stale choice leaves

@@ -415,6 +415,19 @@ def fold_running_clock(task: dict, meta: dict) -> None:
         handoff["budget_paused_sec"] = budget_paused_seconds({"budget_paused_sec": meta.get("budget_paused_sec")})
 
 
+def end_queue_pause(task: dict, now: float | None = None) -> None:
+    """Take a money stop off a queue row that a Resume releases. Saved work continues on its first start's clock, so the
+    time it stood stopped is closed there as paused, as an exact pause's grant closes its own: counted as execution, a
+    work held past its lifetime would end before its next call."""
+    from ouroboros.deadline_utils import parse_deadline_ts
+
+    pause, handoff = task.pop("_budget_pause", None), task.get("_working_recovery")
+    stopped = parse_deadline_ts(pause.get("paused_at")) if isinstance(pause, dict) else None
+    if stopped is not None and isinstance(handoff, dict):
+        waited = max(0.0, (time.time() if now is None else now) - stopped.timestamp())
+        task["_working_recovery"] = {**handoff, "budget_paused_sec": budget_paused_seconds(handoff) + waited}
+
+
 def adopt_handoff_clock(model_state: dict, handoff: Any) -> dict:
     """The worker side of ``fold_running_clock``: on a preserved origin, the handoff's newer
     folded facts outrank the checkpoint's own; a fresh origin keeps the checkpoint reset."""
