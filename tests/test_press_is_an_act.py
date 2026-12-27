@@ -340,7 +340,7 @@ def test_safety_still_reads_a_press_as_my_humans_answer_to_the_card():
     without words is still such an answer, a non-owner row carrying the same card is not, and a card that only names
     the person in its sentence answers nothing."""
     from ouroboros import safety
-    from ouroboros.safety_evidence import with_author
+    from ouroboros.safety_evidence import locate_safety_quote, with_author
     from ouroboros.owner_words import answered_card_reply
     from ouroboros.safety_records import card_recipient
 
@@ -356,9 +356,12 @@ def test_safety_still_reads_a_press_as_my_humans_answer_to_the_card():
     said = {**card, "question": "Send to @alice:\nThanks, taking it up."}
     sentence = {**row, "reply_to": answered_card_reply(said, "a")}
     assert safety._owner_yes(SimpleNamespace(_owner_directives=[sentence]), subject) == ""
-    evidence = with_author(row, {})["author"]
-    assert "answer" in evidence and "press" in evidence and "no words of their own" in evidence
-    assert "press" not in with_author({**row, "source": "owner_quiz_answer"}, {})["author"]
+    # Pressed or typed, the same answer has two authors for the Supervisor, and only the typed one is quoted as their words.
+    press, typed = (with_author({**row, "source": source}, {}) for source in ("owner_press", "owner_quiz_answer"))
+    assert press["author"] != typed["author"]
+    found = [locate_safety_quote(row["content"], {"occasion": {"retained_host_sources": True, "sources": [shown]}})
+             for shown in (press, typed)]
+    assert ["owner" in (hit["kind"], *hit.get("sources", ())) for hit in found] == [False, True]
 
 
 @pytest.mark.parametrize("block", [PRESS, WORDED], ids=["press", "press_with_words"])

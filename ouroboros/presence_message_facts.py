@@ -210,9 +210,17 @@ def _links(message: Mapping[str, Any], text: str) -> list[str]:
         for entity in message.get(key) if isinstance(message.get(key), list) else []:
             entity = _mapping(entity)
             start, length, url = entity.get("offset"), entity.get("length"), _first(entity, "url")
-            if entity.get("type") == "text_link" and url and type(start) is int and type(length) is int and start >= 0:
-                words = wire[2 * start:2 * (start + length)].decode("utf-16-le", errors="replace")
-                lines.append(f"Link behind {_quoted(words)}: {_quoted(url)}.")
+            if entity.get("type") != "text_link" or not url:
+                continue
+            if type(start) is type(length) is int and start >= 0 and length > 0 and 2 * (start + length) <= len(wire):
+                try:
+                    words = wire[2 * start:2 * (start + length)].decode("utf-16-le")
+                except UnicodeDecodeError:
+                    pass  # A boundary splits a surrogate pair.
+                else:
+                    lines.append(f"Link behind {_quoted(words)}: {_quoted(url)}.")
+                    continue
+            lines.append(f"Link (text unknown due to invalid UTF-16 range): {_quoted(url)}.")
     return lines
 
 
@@ -707,11 +715,14 @@ def place_call_message(ctx, metadata, name, args, place, ext_tool):
     presence = _mapping(metadata.get("presence"))
     event = _mapping(presence.get("event"))
     route = exact_route(event) if presence.get("binding_id") and event.get("source_event_id") else None
-    routes = {exact_route(found) for row in place.get("places", ()) for found in row.get("routes", ())}
-    same = bool(route and place.get("attributable") is True and routes == {route})
+    # Auxiliary reads neither identify the action's target nor compete with it.
+    attributable = place.get("writes_attributable", place.get("attributable")) is True
+    routes = {exact_route(found) for row in place.get("places", ()) if row.get("effects") != [EFFECT_READ]
+              for found in row.get("routes", ())}
+    same = bool(route and attributable and routes == {route})
     # An automatic reply can land outside the conversation it answers: its retained destination is then a separate
     # route, the one the place facts name. The source stays the event's own, where an anchor is read and matched alone.
-    if not same and name == "place_reply" and route and place.get("attributable") is True:
+    if not same and name == "place_reply" and route and attributable:
         same = bool((landing := _landing(event)) and landing != route and {
             tuple(str(_mapping(found).get(key) or "") for key in _ROUTE_FIELDS)
             for row in place.get("places", ()) for found in row.get("routes", ())} == {landing})
@@ -731,7 +742,8 @@ def place_call_message(ctx, metadata, name, args, place, ext_tool):
     ident = argument_value(args, effect.message) if effect.declared and effect.message else None
     if type(ident) not in (str, int) or not (identity := str(ident).strip()):
         return {}
-    if (not same and route and not (place.get("problem") or place.get("places_unreadable"))
+    if (not same and route and (attributable or not (place.get("places") or place.get("touches")))
+            and not (place.get("problem") or place.get("places_unreadable"))
             and effect.effect != EFFECT_READ and not argument_value(args, effect.thread)
             and (connector := connector_of(name, ext_tool)) and connector == presence.get("transport_skill")
             and (_gesture_on_waking_message(metadata, effect, args) if effect.effect == EFFECT_GESTURE
@@ -742,7 +754,7 @@ def place_call_message(ctx, metadata, name, args, place, ext_tool):
         untargeted_thread = (*route[:3], "")
         same = ((not routes or routes == {untargeted_thread})
                 and (str(args.get("account_id") or "") == route[1]
-                     or (place.get("attributable") is True and routes == {untargeted_thread})))
+                     or (attributable and routes == {untargeted_thread})))
     return {"addressed_message": captured_target(event, identity, same_route=same, waking_text=presence.get("observed_text"),
                                                   delivered=getattr(ctx, "_presence_delivered", None) or ())}
 

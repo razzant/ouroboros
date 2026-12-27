@@ -22,9 +22,10 @@ from ouroboros import browser_policy, safety, safety_gates, secret_masking, tool
 from ouroboros.owner_mailbox import KIND_QUIZ_CLOSED
 from ouroboros.owner_words import OWNER_CARD_INPUT
 from ouroboros.tool_access_types import ResolvedResourceBinding
-from tests._safety_fixtures import supervisor as supervisor_fixture
+from tests._safety_fixtures import settings_install as settings_install_fixture, supervisor as supervisor_fixture
 
 supervisor = supervisor_fixture
+settings_install = settings_install_fixture
 REAL_EFFECT_OF = tool_effects.effect_of
 
 
@@ -481,6 +482,28 @@ def test_framed_arguments_preserve_a_quoted_documentation_example():
     assert closing == opening.replace("<", "</", 1)
     assert "</untrusted_tool_call" not in body and "\u2028" not in body
     assert json.loads(body) == args
+
+
+@pytest.mark.parametrize("document", [None, "{}", '{"OPENAI_API_KEY":"fixture-private",'],
+                         ids=["absent", "empty", "unreadable"])
+def test_owner_check_requires_one_readable_mask_inventory(supervisor, settings_install, monkeypatch, document):
+    from unittest.mock import Mock
+
+    h = supervisor
+    if document is not None:
+        settings_install.write_text(document)
+    inventory = Mock(wraps=secret_masking.configured_secret_values)
+    monkeypatch.setattr(safety, "configured_secret_values", inventory)
+    ok, message = safety.check_safety("run_script", {"script": "echo fixture-script"}, ctx=h.ctx)
+    inventory.assert_called_once_with(strict=True)
+    if document in (None, "{}"):
+        assert ok and len(h.calls) == 1 and "fixture-script" in h.calls[0]["user_prompt"]
+        assert settings_install.exists() == (document is not None)
+    else:
+        assert not ok and "SAFETY_UNAVAILABLE" in message and "configured mask is unavailable" in message
+        assert not h.calls and not any(e["type"] == "safety_verdict" for e in h.events)
+        assert "wake_observation" not in next(e for e in h.events if e["type"] == "safety_hold")
+        assert "fixture-private" not in message + str(h.events) and settings_install.read_text() == document
 
 
 def test_untrusted_call_nonce_escaping_configured_secrets_and_scope_sources(supervisor, monkeypatch):
@@ -1083,7 +1106,7 @@ def test_kept_editor_reading_and_card_are_bound_to_the_resolved_target(superviso
 
     h = supervisor
     private = "fixture-path-secret-6a1428"
-    monkeypatch.setattr(safety, "configured_secret_values", lambda: (private,))
+    monkeypatch.setattr(safety, "configured_secret_values", lambda *, strict=False: (private,))
     args = {"path": "notes.md", "content": "fixture", "root": "active_workspace"}
     a = replace(_binding(tmp_path, "active_workspace", tmp_path / private / "first.md"), checked_write_entry=True)
     b = replace(a, target_path=tmp_path / private / "second.md")

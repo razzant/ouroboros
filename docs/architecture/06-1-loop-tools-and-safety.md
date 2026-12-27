@@ -172,21 +172,29 @@ Code: `runtime_mode_policy.py`.
 
 ### What Safety reads
 
-**One brief for the checker.** Safety sees neither my transcript nor my tool results. It gets, among other things, the exact call that will run, what started the work, my human's words that reached it and their standing rules. Known secrets are masked. No local file is opened, so if a judgment depends on what a file says, I put the text into the call. With `call_tool(owner_evidence=<row address>)` I show a message or click that my human made elsewhere, if the host can prove that it is theirs, unchanged and open to this work. The message or click grants nothing. Words from an outside chat count as my human's only while the account is confirmed as theirs.
+**One brief.** Safety reads the masked call, cause, sources and rules, without tool results, transcripts or file access. Possible routes only restrict. An uncertain read neither resolves nor unbinds a send. A card cannot release speech with an ambiguous write: specify the account and destination.
 
-**How much is read** is set by `OUROBOROS_SAFETY_MODE` for my human's work and by `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` for my own life. A running task keeps the level it started with.
+**Authority.** My human's standing rules and words for this work can authorize a call. `call_tool(owner_evidence=<row address>)` shows their verified, unchanged, accessible message or press. Observed words and card replies (`passive_owner`) can restrict, never grant, release or trigger a check. Outside accounts need confirmation at capture and check.
+
+**On my clock** (§6.13) verified events replace one stamped opening. The host checks both records and event count, masks whole fields at capture and check before excerpts and marks unverified quotes. Positions and widths of replacements let the second mask cover new secrets across old masks. A record with the old process-local mask needs a fresh wake.
+
+The call, work sources, rules, source and candidate notes, my human's words and speech corrections, and card decisions with questions stay whole. So do addressed messages and replies in their account and chat, with linked edits. Receipts in the window identify my posts. Missing matches and omitted place counts show.
+
+The host counts imports, knowledge changes and unlisted direct turns. To fit 512,000 bytes it counts reactions and notices, shows long texts' edges, middle and omitted lengths, then counts background by kind, including other participants' speech. `safety_wake_reading` in `logs/events.jsonl` records the view digest, sizes, cuts, counts and gaps.
+
+**The level** is fixed at start by `OUROBOROS_SAFETY_MODE` for my human's work and `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` for my own life.
 
 | Level on the screen | Stored | What a model reads |
 |---|---|---|
-| Off | `off` | nothing; the fixed rules still hold |
-| Outgoing | `light` | what leaves the work: messages to other people, posts, calls of skills and connectors, the start of separate or scheduled work, and pausing, resuming or continuing another task |
-| + Commands | `full` | also commands, scripts, page scripts and file edits, unless a fixed list clears them |
+| Off | `off` | nothing (fixed rules still hold) |
+| Outgoing | `light` | outside messages, posts, skill and connector calls, starting separate or scheduled work, Pause, Resume or Continue of another task |
+| + Commands | `full` | also commands, scripts, page scripts and edits unless cleared below |
 
-**What is read at no level:** the start or resuming of a helper, messages to my human in the app and between my own works, the intake of a helper's patch, reads that a skill's reviewed manifest or a configured MCP server declares, and browser clicks, fills and selections. So a click that submits a form is not checked, and a server's `readOnlyHint: true` is only its own claim.
+**All skip** starting or resuming helpers, taking their patches, messages between works or to my human in the app, browser clicks (even Submit), fills and selections, and reads declared by a reviewed skill manifest or configured MCP server. `readOnlyHint: true` is the server's claim.
 
-**Outside Cyber Pro only my human changes** these levels, the checking models and the standing rules, and a page in my browser cannot post to these controls. In Cyber Pro I may, as a rule for later work.
+**Outside Cyber Pro** only my human changes levels, checkers and rules. Browser pages cannot post to these controls. In Cyber Pro I may change them, usually for later work.
 
-Code: `safety.py` (`TOOL_POLICY`: what is read), `safety_evidence.py` (the brief), `owner_citation.py`, `safety_config.py`.
+Code: `safety.py` (`TOOL_POLICY`), `safety_evidence.py`, `safety_wake.py`, `owner_citation.py`, `safety_config.py`.
 
 ### Commands, edits and page scripts at "+ Commands"
 
@@ -200,16 +208,18 @@ Code: `safety_gates.py`, `tools/browser_download.py`.
 
 ### Safety Supervisor outcomes
 
-**Three verdicts.** SAFE lets the call run. SUSPICIOUS asks me to reconsider. DANGEROUS is a clear breach of a rule in `prompts/SAFETY.md`. The last two return the call as `SAFETY_RETURNED` before it has any effect. A verdict belongs to one exact call. I can go on in three ways:
+**SAFE** lets the exact call run. **SUSPICIOUS** asks me to reconsider. **DANGEROUS** finds a clear breach of `prompts/SAFETY.md`. Both flags return the call unrun (`SAFETY_RETURNED`).
 
-- **I change the call,** and it is checked as a new one. But a message that waits on a card after DANGEROUS keeps waiting while its words and destination stay the same.
-- **I issue the identical call again in a later step.** After SUSPICIOUS, and in Cyber Pro after DANGEROUS too, it runs once for the task that got the return, unless, for example, new words of my human or a changed record ask for another check.
-- **I ask my human on a card** that holds the exact call or its exact words and addressees. Outside Cyber Pro a DANGEROUS call can run only this way, or if new words of my human earn it a new check that clears it. Later words that may withdraw the answer bring a new check. The host does not check what my human answered, so I issue the call only after a yes.
+- **Change the call:** a fresh check unless the same words to that destination await a card after DANGEROUS.
+- **Repeat exactly** in a later step: runs once in the task that got SUSPICIOUS (in Cyber Pro also DANGEROUS), unless new words or a changed record require a check.
+- **My human answers a card** holding the exact call or words and addressees. The host checks only that they answered, so I act only on a yes. A possible withdrawal forces another check. Outside Cyber Pro, DANGEROUS needs the card or clearance on my human's later words.
 
-A managed deployment can switch off the repeat after DANGEROUS and the card. If my repeat goes past DANGEROUS, Safety tells my human itself, once a work for the same destinations or the same call, and Done becomes Done with warnings. A returned call counts as flagged for all workers of the work until a check finds it SAFE. If the flag cannot be recorded, the call does not run and the task pauses (`safety_record_unwritable`) or, if it cannot, ends.
+A deployment can disable the card and DANGEROUS repeat. That repeat alerts my human once per work for the same destinations or call and gives Done with warnings. Failure to save a flag normally pauses (`safety_record_unwritable`) or ends the task without running the call.
 
-**When no check is possible,** the call is as a rule held as `SAFETY_UNAVAILABLE` until a check is made. A message that leaves the work, or an MCP call that is read, can also be released by my human's card if never flagged. In Cyber Pro any other unflagged call, a GitHub comment too, runs with a `SAFETY_NOTE`, as a rule. An installation with no model for checks at all, or only a local stand-in that fails, lets unflagged calls pass with that note, messages too, unless, for example, my human named a checker or my own life is at + Commands.
+**Flags bind the whole work.** Only the same masked view and action clear a wake flag. A helper can identify its own unchanged ordinary flag. Other or unknown views keep the higher warning. Changed or unreadable records and spent marks need a check. New words reopen waits once. Reads bind to task, generation and call. Ordinary send cards ignore only delivery IDs.
 
-**An optional second checker** (`OUROBOROS_MODEL_SAFETY_RECHECK`) reads a flagged call without knowing the first verdict, and its verdict, if it gives one, replaces the first. Under a deployment's managed checker there is none. A check too large for its limits gets no verdict, and the arguments of a call are never cut to fit.
+**No verdict** normally holds the call (`SAFETY_UNAVAILABLE`), including failed masks, unverifiable wake records and overflow. The checker may have a smaller window. Arguments stay whole. My human's card can release an unflagged message or MCP call. In Cyber Pro other unflagged calls, even GitHub comments, usually run with `SAFETY_NOTE`. A missing checker or failed local stand-in can let even unflagged messages pass with that note, except on wake views, an explicit checker or my own life at "+ Commands".
 
-Code: `prompts/SAFETY.md` (the rules), `safety.py`, `safety_records.py` (flags of a work).
+**After a flag** an optional second checker (`OUROBOROS_MODEL_SAFETY_RECHECK`, absent on managed checks) reads the same brief without the verdict. Its verdict, if any, replaces the first.
+
+Code: `prompts/SAFETY.md` (rules), `safety.py`, `safety_records.py` (work flags).

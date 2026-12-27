@@ -331,6 +331,14 @@ def test_safety_prompt_protected_path_list_mirrors_runtime_policy():
     assert listed == expected, listed ^ expected
 
 
+def test_safety_prompt_names_the_key_of_the_owners_passive_words():
+    """A wake's observation (``ouroboros/safety_wake.py``) gives the Supervisor the owner's words from other
+    conversations under one key, and only the rule that names it keeps them from reading as consent. Renamed on one
+    side alone, an answer on another work's card would pass as an answer to this call."""
+    safety_md = (REPO / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
+    assert "`occasion.wake_observation.passive_owner`" in safety_md
+
+
 # Siblings of a protected module family that stay editable in Advanced, each with its reason. Every other
 # sibling on disk must be protected: a split of a protected module then records whether its new leaf keeps
 # the label, instead of dropping it from the list unnoticed, as earlier gaps were (the label-parity blocks
