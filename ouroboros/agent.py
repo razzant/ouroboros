@@ -1372,7 +1372,9 @@ class OuroborosAgent:
             self._last_activity_ts = None  # WS3: turn finished — no longer a wedge candidate
             try:
                 from ouroboros.tools.browser import cleanup_browser
-                cleanup_browser(self.tools._ctx)
+                fresh = cleanup_browser(self.tools._ctx)
+                if getattr(fresh, "_last_cleanup_confirmed", True) is False:
+                    log.warning("browser cleanup unconfirmed after one retry; recorded in browser_custody.jsonl")
             except Exception:
                 log.debug("Failed to cleanup browser", exc_info=True)
             mcp_task_session.close_context_sessions(self.tools._ctx, reason="its task turn ended")  # never raises
