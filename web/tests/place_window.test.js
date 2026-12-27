@@ -229,11 +229,15 @@ test('pressed in the phone\'s drawer, the focus goes to what the drawer owed it'
 
 test('a window that opened as a sheet stays one for the rooms under it, whatever the layout does meanwhile', async (t) => {
     const s = shell(t), root = s.doc.documentElement;
+    const tell = (layout, telegram) => {
+        root.dataset.layout = layout;
+        if (telegram) root.dataset.telegramFullscreen = telegram; else delete root.dataset.telegramFullscreen;
+    };
     for (const [layout, telegram, sheet] of [['docked', undefined, false], ['stack', undefined, true], ['docked', 'expanded', true]]) {
-        root.dataset.layout = layout; root.dataset.telegramFullscreen = telegram;
+        tell(layout, telegram);
         s.open('settings');
         assert.equal(s.w.asSheet(), sheet, `${layout}, Telegram ${telegram}`);
-        root.dataset.layout = sheet ? 'docked' : 'stack'; root.dataset.telegramFullscreen = undefined;
+        tell(sheet ? 'docked' : 'stack');
         s.open('files');
         assert.equal(s.w.asSheet(), sheet, 'turned or resized under it');
         await s.w.close(); await s.released();
