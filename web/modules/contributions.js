@@ -264,7 +264,7 @@ export function draftPort(room) {
     };
 }
 
-/** The Widgets page at a skill's card (app.js listens): a contribution's `open.tab` names the skill, a placed card's
+/** The Widgets page at a skill's card (widgets.js listens): a contribution's `open.tab` names the skill, a placed card's
  *  door also its own `key` (`<skill>:<tab_id>`). */
 export function openSkillWidgets(skill, key = '') {
     globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:open-widgets', { detail: { skill: String(skill || ''), key: String(key || '') } }));
