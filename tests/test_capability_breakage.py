@@ -401,9 +401,11 @@ def test_a_servers_line_names_its_card_with_a_sign_in_only_where_the_server_aske
 
 
 def test_only_a_server_that_did_not_answer_is_said_with_the_command_that_asks_it_again(tmp_path):
+    from ouroboros import mcp_catalog
+
     manager, command = _manager(("demo", True), ("later", True)), "mcp refresh --server-id"
-    runtime = manager._servers["later"]
-    runtime.catalog = None  # its first listing has not come
+    mcp_catalog.catalog_path("later").unlink()  # its first listing has not come
+    manager._servers["later"].catalog = None
 
     def error(server):
         note = [{"surface": "mcp", "reason": "catalog_provenance", "servers": [{"id": server}], "error": "noted"}]
