@@ -1133,10 +1133,11 @@ function parseTyped(row, text, unit = null) {
     if (control.kind !== 'number') return { value: text };
     const trimmed = String(text ?? '').trim();
     const factor = unit?.factor || 1;
-    // In a larger unit one decimal comma reads as the point (a phone's decimal key types it in many languages), so
-    // every second stays reachable by its keypad; a field in its stored unit reads its text as before.
+    // One decimal comma reads as the point in a larger unit and before a sum's cents (a phone's decimal key types it in
+    // many languages); `1,000` dollars stays unread, and any other field in its stored unit reads its text as before.
+    const comma = factor !== 1 ? /^[^.,]*,[^.,]*$/ : control.unit === '$' ? /^\d*,\d{1,2}$/ : null;
     const number = trimmed === '' ? NaN : control.integer === 'exact' ? exactInteger(trimmed) ?? NaN
-        : Number(factor !== 1 && /^[^.,]*,[^.,]*$/.test(trimmed) ? trimmed.replace(',', '.') : trimmed);
+        : Number(comma?.test(trimmed) ? trimmed.replace(',', '.') : trimmed);
     const [min, max] = [bound(control.min), bound(control.max)].map((limit) => (limit === null ? null : limit / factor));
     const unbounded = trimmed === '' || ['unlimited', 'inf', '\u221e'].includes(trimmed.toLowerCase());  // settings_scales.UNLIMITED_ALIASES
     if (control.noLimit && (unbounded || (min === null && max === null))) return { value: Number.isFinite(number) ? number : trimmed };
@@ -1152,12 +1153,12 @@ export const doorSign = (to = '') => doorSignHtml(isDoorId(to));
 function controlHtml(row, control, ctx) {
     const id = rowDomId(row);
     const described = [`${id}-meta`, `${id}-result`, ctx.describedBy?.(row) || ''].filter(Boolean).join(' ');
-    // An empty text/number field says its state in its own word ("None"); a `noLimit` field has its adjacent "No limit" button instead.
+    // An empty text/number field says its state in its own word ("None"); a field beside the "No limit" button leaves it to that button.
     const wordOf = (index) => ['text', 'number', 'pair'].includes(control.kind) ? emptyOf(control, index).replace(/^./, (letter) => letter.toUpperCase()) : '';
     const input = (index, label = '', emptyWord = wordOf(index)) => `<input ${index ? '' : `id="${id}" `}class="ui-control" data-setting-control autocomplete="off"`
         + ` type="${control.kind === 'secret' ? 'password' : 'text'}"`
-        + `${control.kind === 'number' || control.kind === 'pair' ? ` inputmode="${control.noLimit ? 'numeric' : 'decimal'}"` : ''}`
-        + `${!control.noLimit && emptyWord ? ` placeholder="${escapeHtmlAttr(emptyWord)}"` : ''}`
+        + `${control.kind === 'number' || control.kind === 'pair' ? ` inputmode="${control.noLimit === true ? 'numeric' : 'decimal'}"` : ''}`
+        + `${control.noLimit !== true && emptyWord ? ` placeholder="${escapeHtmlAttr(emptyWord)}"` : ''}`
         + `${control.kind !== 'text' && emptyWord && !control.noLimit ? ` size="${emptyWord.length + 1}"` : ''}`  // room for its own word
         + `${label ? ` aria-label="${escapeHtmlAttr(label)}"` : ''} aria-describedby="${described}">`;
     const shown = control.units && unitOf(control, currentValue(row));  // the unit its fields read in (paintRow keeps it)
@@ -1169,7 +1170,7 @@ function controlHtml(row, control, ctx) {
     const options = control.options || [];
     switch (control.kind) {
     case 'number': return field(input(0))
-        + (control.noLimit ? '<button type="button" class="ui-segment settings-row-no-limit" data-setting-no-limit aria-pressed="false">No limit</button>' : '');
+        + (control.noLimit === true ? '<button type="button" class="ui-segment settings-row-no-limit" data-setting-no-limit aria-pressed="false">No limit</button>' : '');
     case 'text': case 'secret': return input(0);
     case 'pair': return field(input(0, labels?.[0] || `${row.name}, first`) + '<span class="settings-row-unit">to</span>'
         + input(1, labels?.[1] || `${row.name}, second`));
@@ -1189,9 +1190,9 @@ function controlHtml(row, control, ctx) {
     }
 }
 
-/** One row as HTML: its name, one meta line, its control at the end, the row's result under them, and its More.
- *  `ctx.describedBy(row)` adds ids to the control's description, `ctx.custom(row, named)` draws a `custom` control
- *  (`named` ties it to that name and description) and `ctx.fact(row)` a status after the line (Interface size's note). */
+/** One row as HTML: its name, one meta line, its control at the end, the row's result under them, and its More. A `noLimit` given
+ *  in words is an act and ends the meta line. `ctx.describedBy(row)` adds ids to the control's description, `ctx.custom(row, named)` draws
+ *  a `custom` control (`named` ties it to that name and description), `ctx.fact(row)` a status after the line (Interface size's note). */
 export function settingsRow(row, ctx = {}) {
     const control = controlOf(row);
     const id = rowDomId(row);
@@ -1203,8 +1204,8 @@ export function settingsRow(row, ctx = {}) {
     // A wide control (a strip, a list, a longer field, a number that names "No limit", a row's own buttons) goes under
     // the words sooner than a door, a switch, a key's state or a short number (settings.css `[data-wide]`).
     const kind = control.as || control.kind || 'custom';
-    const wide = !['door', 'switch', 'secret', 'choices'].includes(kind) && (kind !== 'number' || control.noLimit);
-    const attrs = `class="ui-row settings-row" data-setting-row="${escapeHtmlAttr(row.id)}" data-kind="${escapeHtmlAttr(kind)}"${control.noLimit ? ' data-no-limit' : ''}${wide ? ' data-wide' : ''}${row.meta ? '' : ' data-no-meta'}`;
+    const wide = !['door', 'switch', 'secret', 'choices'].includes(kind) && (kind !== 'number' || control.noLimit === true);
+    const attrs = `class="ui-row settings-row" data-setting-row="${escapeHtmlAttr(row.id)}" data-kind="${escapeHtmlAttr(kind)}"${control.noLimit === true ? ' data-no-limit' : ''}${wide ? ' data-wide' : ''}${row.meta ? '' : ' data-no-meta'}`;
     if (control.kind === 'door') {  // the whole row is the press: phrasing content only, so its More stands under it
         return `<button type="button" ${attrs} data-setting-door${isDoorId(control.to) ? ` aria-label="${escapeHtmlAttr(settingsDoorName(row.name, control.to))}"` : ''}><span class="ui-row-title">${name}</span>`
             + `<span class="ui-row-meta">${meta}</span><span class="ui-row-actions">${controlHtml(row, control, ctx)}</span></button>${more}`;
@@ -1212,7 +1213,7 @@ export function settingsRow(row, ctx = {}) {
     const labelled = ['number', 'text', 'secret', 'select'].includes(control.kind);
     return `<div ${attrs}>
         ${labelled ? `<label class="ui-row-title" for="${id}">${name}</label>` : `<p class="ui-row-title" id="${id}-name">${name}</p>`}
-        <div class="ui-row-meta">${meta}${ctx.fact?.(row) || ''}</div>
+        <div class="ui-row-meta">${meta}${typeof control.noLimit === 'string' ? `<button type="button" class="consciousness-inline-link ui-hit-area" data-setting-no-limit hidden>${escapeHtmlAttr(control.noLimit)}</button>` : ''}${ctx.fact?.(row) || ''}</div>
         <div class="ui-row-actions">${controlHtml(row, control, ctx)}</div>
         <span class="ui-result settings-row-result" id="${id}-result" data-setting-result role="status" aria-live="polite"></span>
         ${more}
@@ -1261,7 +1262,7 @@ function paintRow(node, row, ctx) {
     const waits = running !== undefined && stored !== undefined && !sameValue(running, stored);
     const unread = (state.readbackUnknown ? 'Could not read the current value' : '')
         || (row.keys.length && row.writer !== 'host' ? settingsReadMessage() : '')  // host rows read separately
-        || (row.writer === 'safetyMode' && stored === undefined && !row.pendingCoverage ? row.meta : '');
+        || (row.locked || (row.writer === 'safetyMode' && stored === undefined && !row.pendingCoverage) ? row.meta : '');  // `locked`: its page's own word for "not yet"
     if (row.hiddenWhen) node.hidden = Boolean(HIDDEN_WHEN[row.hiddenWhen]?.(lastSettings));
     if (isTyped(row)) {
         // A field the owner is in, or has typed into, is never rewritten under them, nor is the unit its row reads in:
@@ -1283,9 +1284,9 @@ function paintRow(node, row, ctx) {
             controls.forEach((input, i) => input.setAttribute('aria-label', state.unit.labels[i]));
         }
         const none = node.querySelector('[data-setting-no-limit]');
-        if (none && shown !== undefined) {
-            none.setAttribute('aria-pressed', String(isUnlimited(shown)));
-            none.classList.toggle('active', isUnlimited(shown));
+        if (none && shown !== undefined) {  // a state ("No limit") is pressed or not; an act in its row's own words is there while it can lift one
+            if (control.noLimit === true) none.setAttribute('aria-pressed', String(none.classList.toggle('active', isUnlimited(shown))));
+            else none.hidden = isUnlimited(shown);
         }
     } else if (control.kind === 'select') {
         if (shown !== undefined && controls[0] && controls[0].value !== String(shown ?? '')) controls[0].value = String(shown ?? '');

@@ -73,6 +73,7 @@ def durable_literals(value: Any, key: str = "") -> Any:
 
 CASH_KEYS = ("settled_usd", "confirmed_usd", "estimated_usd", "reserved_usd",
              "unresolved_upper_bound_usd")
+CASH_COLUMNS = ("settled", "confirmed", "estimated", "reserved", "unresolved")  # the same in the store's ``summaries``
 ZERO_CASH = (Decimal(0),) * len(CASH_KEYS)
 
 

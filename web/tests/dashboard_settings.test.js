@@ -1105,7 +1105,8 @@ test('the Dashboard owns only its list level; a jump keeps its return while its 
     saved.restore();
     assert.equal(state.dashboardActiveSubtab, 'logs');
     const panel = dashboard.page.querySelector('#dashboard-panel-costs');
-    panel.innerHTML = '<details><summary>More</summary><div data-setting-row="rounds"><input data-setting-control></div></details>';
+    // An act the row's line holds stands before its control and never takes the landing (Costs' "Remove the monthly limit").
+    panel.innerHTML = '<details><summary>More</summary><div data-setting-row="rounds"><button>Lift it</button><input data-setting-control></div></details>';
     let view;
     panel.querySelector('[data-setting-row]').scrollIntoView = () => { view = dashboard.page.dataset.sectionView; };
     dashboard.activateTab('costs', { row: 'rounds' });

@@ -1177,22 +1177,21 @@ def _limit_may_be_reached(root: pathlib.Path) -> Optional[bool]:
 
 @_ledger_read
 def _deciding_read(root: pathlib.Path, decide: Callable[[Any, bool], Any], wait: Optional[float] = None) -> Any:
-    """One exact snapshot decides with the live limit, as the reservation does: ``decide(txn, reached)``. The limit is
-    read before the snapshot is pinned and again inside it; a change (an owner's save between the two) pins again
-    within this read's one deadline (``wait`` seconds when its caller narrows it, else the store's), so a limit is
-    never paired with spend from another moment. A limit that keeps moving past that deadline is
-    ``UsageLockUnavailable``, each door's typed retry (#5062, D2)."""
+    """One exact snapshot decides with the live limit, as the reservation does: ``decide(txn, reached)``. The limit and
+    the month it counts are read before the snapshot is pinned and again inside it; a change (an owner's save between
+    the two, a month that turned) pins again within this read's one deadline (``wait`` seconds when its caller narrows
+    it, else the store's), so a limit is never paired with spend from another moment. A limit that keeps moving past
+    that deadline is ``UsageLockUnavailable``, each door's typed retry (#5062, D2)."""
     from ouroboros import usage_store
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.settings_setup_contract import limit_identity
 
     deadline = time.monotonic() + (USAGE_LOCK_TIMEOUT_SEC if wait is None else wait)
     while time.monotonic() < deadline:
-        before = resolve_total_budget_usd()
+        before = limit_identity()
         with usage_store.hold(root, write=False, remaining_sec=lambda: max(0.0, deadline - time.monotonic())) as txn:
-            configured = resolve_total_budget_usd()
-            if configured == before:
-                return decide(txn, configured is not None and txn.exceeds_limit(max(0.0, configured)))
-    raise UsageLockUnavailable("the total budget changed while the deciding read was pinned", reason="contention")
+            if limit_identity() == before:
+                return decide(txn, before[0] is not None and txn.exceeds_limit(max(0.0, before[0])))
+    raise UsageLockUnavailable("the spending limit changed while the deciding read was pinned", reason="contention")
 
 
 @_ledger_read

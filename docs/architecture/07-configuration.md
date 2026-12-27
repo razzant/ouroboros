@@ -196,6 +196,10 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_PRESENCE_MAX_ACTIVE | 2 | Turns in outside chats at once |
 | OUROBOROS_GC_RETENTION_DAYS | 7 | Days until what may be deleted is, as a rule, deleted, 1–365 (`retention.py`, PERSISTENCE) |
 | TOTAL_BUDGET | 200.0 | Known spending of the installation, checked before every paid call but those of a contributor's separate review (§6.4); zero is no limit, but Settings refuses to save zero |
+| OUROBOROS_MONTHLY_BUDGET_USD | unlimited | A sum in dollars for each month. While set, it alone limits the money of the whole installation, counts only this month's spending and starts over on the first. `unlimited` is no month; Settings refuses a blank and zero |
+| OUROBOROS_BUDGET_TIMEZONE | "" | The zone whose midnight turns that month, written by the save of the first sum: the saving page's, else the ledger's, else this computer's, else UTC. It stays until the sum is removed |
+| OUROBOROS_MONTHLY_BUDGET_SINCE | "" | When the first sum was saved; Settings writes it |
+| OUROBOROS_MONTHLY_BUDGET_RAISED_AT | "" | When the sum was last raised; Settings writes it |
 | OUROBOROS_PER_TASK_COST_USD | 50.0 | A new work with its helpers; zero is no limit; requests under way may end above it; once spent, no delegated run starts either |
 | OUROBOROS_MANUAL_PRICING | "" | My human's prices, JSON per million tokens (`manual_pricing.py`) |
 | OUROBOROS_PRICING_TTL_SEC | 21600 | Life of a price catalog, at least 60 |

@@ -372,11 +372,11 @@ caps with `text-transform`.
 **A secondary page orders by meaning, not paint** (audit №9, owner
 2026-10-28T22:09Z). Costs leads with the known spend and, in that card,
 whether it is final, its unresolved upper bound and what is unknown; composition,
-hold and technical counts follow, quieter. Budget leads with Total budget and Consciousness, last 24 hours (§5 "A
-limit's card"), then the three limits' edit rows; a card whose limit holds a wake names it with its door and “If its
+hold and technical counts follow, quieter. Budget leads with the limit in force (Total budget, or This month under a monthly
+limit) and Consciousness, last 24 hours (§5 "A limit's card"), then the limits' edit rows; a card whose limit holds a wake names it with its door and “If its
 charges stay as they are, there is room again by HH:MM ZONE” (rounded up, zone named, else unknown). New own-clock
-wakes that hit Total budget or the 24 h consciousness allowance end cleanly as `Stopped` (keeping their unseen
-observation window for the next scheduled wake once budget or allowance returns); if a pre-upgrade or per-task-cap wake
+wakes that hit the limit in force or the 24 h consciousness allowance end cleanly as `Stopped` (keeping their unseen
+observation window for the next scheduled wake once there is room again); if a pre-upgrade or per-task-cap wake
 is held on a budget card, that card names it with its door, no control, since raising the budget alone resumes nothing
 and Resume and Stop now stay on its card and block. Activity names a
 work whole in primary ink above its facts; a duration reads in seconds below a minute, then minutes, hours or days;
@@ -1130,7 +1130,7 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
   restart, crash or Panic, grant access, a skill review that must run first, local
   changes before an update, an Evolution chip, the consciousness chip or a Consciousness sentence that needs the owner
   or was stopped by a spending limit (new starts refused by its allowance, or its own wake proven held by a limit: its
-  allowance, the limit it started with, the total budget, a cap or limit of its own work), or whose own wake a stop of
+  allowance, the limit it started with, the total or monthly limit, a cap or limit of its own work), or whose own wake a stop of
   the app or Panic holds for Resume; (2) a warning worth reading — warn toasts and sentences,
   Settings and onboarding notes, warnings inside task timelines and reviews,
   account quota, and a work that went to a fallback route by itself, until that is resolved
@@ -2595,9 +2595,9 @@ The Safety row opens Permissions and checks. The + Commands caption names select
 
 A held own wake is its own block, apart from the switch: a tray directly under the headline card's head, which keeps
 the position, money and Turn off and leaves the held wake's state to the block (`consciousness_held_wake.js`; the chip's
-Shade draws the same block under its header). New own-clock wakes stopped by Total budget or the 24 h consciousness
-allowance end cleanly as `Stopped` without parking here (preserving their unseen observation window for the next wake
-once budget or allowance returns), while explicit owner Pause, Restart, Panic, per-task cost caps, sleeps, technical
+Shade draws the same block under its header). New own-clock wakes stopped by the total or monthly limit or the 24 h
+consciousness allowance end cleanly as `Stopped` without parking here (preserving their unseen observation window for the
+next wake once there is room again), while explicit owner Pause, Restart, Panic, per-task cost caps, sleeps, technical
 holds, and pre-upgrade held wakes render here. Its head is “Own time”, the wake's start in the viewer's clock and its
 mark and word by the cause its records prove: a spending limit, or a stop of the app or Panic that only the owner's
 Resume releases, is the owner's amber dot (Paused), a Pause two bars, a sleep or a wake queued for a worker the still
@@ -2606,14 +2606,14 @@ past its hard deadline the shared “Deadline expired”. Then the host's senten
 it, every proven cause named (only an unproven one keeps “paused or waiting in the queue”), and beneath it, quieter,
 its next step (that raising a limit alone resumes nothing; that Stop now frees the clock; that only the next own wake
 waits, wakes in places being separate) and what the same state says now: Resume's estimated room at an allowance, as
-Costs and its Main card say it, and whether the total budget has room (none left: raise it in Costs, then Resume;
-room: Resume continues it). A passed deadline drops those sentences, that advice and the Costs door. Its controls are exactly those its
+Costs and its Main card say it, and whether the limit in force, named as the total or the monthly one, has room
+(none left: raise it in Costs, then Resume; room: Resume continues it). A passed deadline drops those sentences, that advice and the Costs door. Its controls are exactly those its
 work's projection offers, on the shared task controls: Resume, Stop now after the shared confirmation, Close for a
 passed deadline. They stay, disabled, while the socket is closed or the newest state read failed, and a press of one
 disables the others until it settles; a press made on another surface shows at the next state read, and every press
-checks again. The `Costs` door stands while the next step is a limit Costs edits (the allowance and the total budget
-open their rows; the limit it started with opens the tab; a work's own cap is raised in chat); while the total budget
-holds it with nothing left that door is the primary and Resume a neutral capsule that stays pressable, and with room again
+checks again. The `Costs` door stands while the next step is a limit Costs edits (the allowance and the limit in
+force open their rows; the limit it started with opens the tab; a work's own cap is raised in chat); while the limit in
+force holds it with nothing left that door is the primary and Resume a neutral capsule that stays pressable, and with room again
 Resume leads. The task door “Open in Main ↗” ends the row; the controls wrap and, under a finger, each reaches the touch
 minimum. A keyboard opening of the Shade lands on the block's first control, and its confirmation keeps the Shade open.
 
@@ -3285,12 +3285,17 @@ start or exit after Stop; the Stop request does not wait.
 the spend beside the limit (`$42,088 of $42,500`) with what is left at its end (`$412 left`), then a bar of that
 share in the crimson, then at most one quiet line `Not counted: …` naming what the spend cannot include (calls
 without a known price with their upper bound, calls still open); `Details` and a door to the limit's own page
-follow. Money beside a limit is written at the limit's own precision: a limit set in whole dollars reads in whole
+follow. While a monthly limit is set the first card is `This month`: under its bar one line says how long the rest
+lasts and when the count starts over (`Lasts until about Dec 26. Starts over on January 1 (Europe/Moscow).`), and what
+was spent in all stays in its fold, named `All time`. Every date of the month is said in the zone the month turns in,
+which is named, wherever the reader is. Until the state has said which limit rules, the card is `Spent` and names no
+amount; while the days are counted for the first time the row of the monthly limit says so and takes none. Money beside a limit is written at the limit's own precision: a limit set in whole dollars reads in whole
 dollars, the spend rounded up and what is left rounded down, so the two add up to the limit and the room is never
 overstated; a positive amount below a dollar is said in words (`less than $1`); a limit set with cents keeps cents;
 an amount that is not known is a dash, never `$0`. A task's or a call's cost keeps cents (Conversation activity
 block). A row that names the limit elsewhere (Settings' Costs, Dashboard's list, Main's bar) shows the same
-reading written the same way (`web/modules/costs.js`).
+reading written the same way (`web/modules/costs.js`). An emptied field lifts no limit: that is an act of its own
+in the row's line, in its own words (`Remove the monthly limit`), there only while a limit is set.
 
 ## 6. Account group / row anatomy
 

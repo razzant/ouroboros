@@ -27,7 +27,7 @@ A value comes from the first of these that has one:
 
 **The rules of the deployment** (`OUROBOROS_DEPLOYMENT_POLICY`, DEPLOYMENT) are applied last, over all of these.
 
-Some keys never take a launch value, such as the model and rules of the Main chat, the routing rules, the second checker of Safety and `OUROBOROS_DESKTOP_KEEP_RUNNING`. For `OUROBOROS_SERVER_HOST` the launch comes before the file.
+Some keys never take a launch value, such as the model and rules of the Main chat, the routing rules, the second checker of Safety, the monthly limit and `OUROBOROS_DESKTOP_KEEP_RUNNING`. For `OUROBOROS_SERVER_HOST` the launch comes before the file.
 
 **A saved blank** may be a choice or a leftover of an older version, so the kind of key decides. A saved `false` or `0` of a switch is a no and hides the launch; so does an empty list in a few keys, such as `OUROBOROS_SKILL_SOURCES`.
 

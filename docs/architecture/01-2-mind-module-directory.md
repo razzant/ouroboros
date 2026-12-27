@@ -98,7 +98,7 @@ plan_collection_job.py — plan reviewers' answers that came after the task ende
 **Observability, usage accounting and cost.** A paid call goes through `ouroboros/usage_accounting.py` into `state/usage.sqlite`; `ouroboros/observability.py` writes the private record of calls. A new sum starts in `ouroboros/_usage_rows.py`.
 
 ```
-usage_accounting.py, usage_store.py, usage_ledger.py, usage_admission.py, _usage_wait.py, usage_origin.py — the spending ledger and its limits (§6.2)
+usage_accounting.py, usage_store.py, usage_ledger.py, usage_admission.py, usage_days.py, budget_period.py, _usage_wait.py, usage_origin.py — the spending ledger, its limits and its months (§6.2)
 _usage_response.py, _usage_settlement.py, session_cost_correction.py, credit_admission_evidence.py, video_order_receipts.py, live_usage.py — what a paid attempt cost (§6.2)
 _usage_rows.py, _usage_money.py, _usage_open_sets.py, _usage_cache_splits.py, usage_period_reads.py, usage_journal.py — sums and reads of the ledger (USAGE_STORE)
 cost_projection.py, event_usage.py, event_token_totals.py — cost and token counts that cards and events show (§6.2, §11.4)

@@ -202,7 +202,8 @@ async def api_consciousness(request: Request) -> JSONResponse:
 
 def _state_costs(drive_root, configured_limit):
     """Share the display wait across totals, Evolution's fallback and its at-limit classification."""
-    from ouroboros.usage_accounting import usage_projection, usage_writer_snapshot
+    from ouroboros.usage_accounting import usage_writer_snapshot
+    from ouroboros.usage_days import month_of
     from ouroboros.usage_store import published_display_reads
     from supervisor import state as supervisor_state
     from supervisor.queue import get_evolution_status_snapshot
@@ -211,14 +212,13 @@ def _state_costs(drive_root, configured_limit):
         available = True
         try:
             # Only scalar accounting and physical_calls go on the wire; skip grouped axes and roots.
-            breakdown = {key: value for key, value in usage_writer_snapshot(drive_root, allow_stale=True).items()
-                         if not str(key).startswith("_")}
-            accounting = (usage_projection(drive_root, global_limit_usd=configured_limit,
-                                           include_roots=False, allow_stale=True)
-                          if configured_limit is not None else dict(breakdown))
+            read = usage_writer_snapshot(drive_root, allow_stale=True, limit_usd=configured_limit, month=True)
+            breakdown = {key: value for key, value in read.items() if not str(key).startswith("_")}
+            accounting = dict(breakdown) if configured_limit is None else read["_usage_projection"]
+            month = read.get("_month")
         except Exception:
             log.exception("Physical-attempt accounting unavailable for /api/state")
-            available, breakdown, accounting = False, {}, {}
+            available, breakdown, accounting, month = False, {}, {}, month_of(None)
         # Evolution uses the supervisor's ledger, so reuse only a successful read of that same root.
         budget_projection = None
         if available and configured_limit is not None:
@@ -229,7 +229,7 @@ def _state_costs(drive_root, configured_limit):
                 pass
         evolution = (get_evolution_status_snapshot() if budget_projection is None
                      else get_evolution_status_snapshot(budget_projection=budget_projection))
-    return available, breakdown, accounting, _evolution_state_public(evolution)
+    return available, breakdown, {**accounting, "month": month}, _evolution_state_public(evolution)
 
 
 def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: Optional[tuple] = None,

@@ -116,19 +116,18 @@ def _check_budget_limits(
 
     if budget_remaining_usd is not None and budget_remaining_usd <= 0 and _next_round_pays(ctx):
         from ouroboros.consciousness_hold import own_clock_spending_stop
-        from ouroboros.host_notice import STEPS, fields, fixed_source
+        from ouroboros.host_notice import budget_spent, limit_word
 
         tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
         own_stop = own_clock_spending_stop(tool_ctx, budget_pause.RAIL_GLOBAL_EXHAUSTED, "global")
-        phrase = fixed_source("budget_exhausted", 2 if own_stop else 1)
-        finish_reason = f"{phrase} {STEPS['raise_total_budget']}"
+        spent = budget_spent(2 if own_stop else 1)
+        finish_reason = spent["record"]
         accumulated_usage["execution_status"] = "cancelled" if own_stop else "failed"
         accumulated_usage["reason_code"] = "budget_exhausted"
         if own_stop:
             accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
         if ctx.round_idx <= 1 and not accumulated_usage.get("rounds") and not lost:
-            accumulated_usage["host_notice_row"] = {"text": phrase, "record": finish_reason, **fields(
-                "budget_exhausted", step="raise_total_budget", details="setting: TOTAL_BUDGET")}
+            accumulated_usage["host_notice_row"] = spent
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             suffix = _loop()._plan_gate_disclosure(tool_ctx, trace, forced_reason="budget_exhausted") if tool_ctx is not None else ""
             _loop()._record_forced_finalization(ctx, trace, reason_code="budget_exhausted",
@@ -142,7 +141,7 @@ def _check_budget_limits(
             return no_call_answer(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback",
                                   **({"host_words": True} if own_stop else {}))
         return _loop()._forced_final_answer(
-            ctx, prompt=("[BUDGET LIMIT] Total budget exhausted. Produce your best final answer NOW "
+            ctx, prompt=(f"[BUDGET LIMIT] {limit_word().capitalize()} exhausted. Produce your best final answer NOW "
                          "from the verified work so far; clearly mark anything unverified or incomplete. "
                          "An honest best-effort result is the expected outcome here."),
             fallback_text=finish_reason, reason_code="budget_exhausted")

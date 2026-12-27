@@ -183,9 +183,10 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
             breakdown = usage_breakdown(data_dir, allow_stale=True)
             unattributed = dict(breakdown.get("unattributed") or {})
             by_model_raw = dict(breakdown.get("by_model") or {})
-            from ouroboros.settings_setup_contract import resolve_total_budget_usd
+            from ouroboros.settings_setup_contract import saved_total_budget_usd
 
-            limit = float(resolve_total_budget_usd() or 0.0)  # no limit (None) goes out as the wire's unbounded 0
+            # All-time spending beside its own limit, also while a month rules; none (None) is the wire's unbounded 0.
+            limit = float(saved_total_budget_usd() or 0.0)
             accounting = {field: breakdown.get(field) for field in _ACCOUNTING_SUMMARY_FIELDS}
             accounting.update({
                 "available": True,

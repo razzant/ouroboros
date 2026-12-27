@@ -1084,6 +1084,7 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
                 f"No reviewer seat of the wave was dispatched: {authority[1]}, then retry this review.")
     from ouroboros._usage_money import known_room
     from ouroboros.cost_projection import uncounted_money_text, usd_text
+    from ouroboros.settings_setup_contract import limit_key
 
     def usd(value):
         return "unknown" if value is None else usd_text(float(value), decimals=6)
@@ -1095,7 +1096,7 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
     root_remaining = None if limit is None or known is None else max(0.0, float(known_room(limit, known)))
     axes = list(admission.get("binding_axes") or ([admission["binding_axis"]] if admission.get("binding_axis") else []))
     global_rem = admission.get("global_remaining_usd")
-    global_fence = (f"the global budget TOTAL_BUDGET {usd(admission.get('global_limit_usd'))}: "
+    global_fence = (f"the global budget {limit_key()} {usd(admission.get('global_limit_usd'))}: "
                     f"known spend={usd(admission.get('global_known_usd'))} across every task{_beside(admission, 'global_')}, "
                     f"remaining={usd(global_rem if 'global' in axes and len(axes) > 1 else remaining)}")
     work_fence = (f"the {rh.review_wave_work_fence(admission, usd(limit))}: known spend={usd(known)}{_beside(admission)}, "
