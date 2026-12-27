@@ -226,11 +226,10 @@ def test_whoever_reads_the_goal_again_reads_a_forward_under_the_line_and_a_later
     assert asked.count(WORDS) == order.count(f"\n{told}") == 1 and told in asked and "stated assignment" not in asked, asked
     goal = json.loads(order.splitlines()[1])["objective"]  # typed: a pointer to the words in the same order
     assert goal == told if origin else WORDS not in goal and "full text in this input" in goal
-    noted = f"{told}\n\n[Owner picker comment] Make it short"  # more than the message: the goal is read again beside it
-    ctx.task_contract, ctx._owner_directives = {"objective": noted}, []
-    _initialize_owner_directives(ctx, [{"role": "user", "content": noted}])
-    asked = "\n".join(ask_as_given_with_digest(ctx)[0])
-    assert asked.count("Make it short") == 1 and asked.count(told) == asked.count(WORDS), asked
+    if origin:  # a goal that holds more than the forward is read again beside it
+        ctx.task_contract = {"objective": f"{told}\n\n[Owner picker comment] Make it short"}
+        asked = "\n".join(ask_as_given_with_digest(ctx)[0])
+        assert asked.count("[Owner picker comment] Make it short") == 1 and asked.count(told) == asked.count(WORDS) == 2, asked
     later = _work(tmp_path, "t2")
     later.task_contract = {"objective": "Tidy the trail notes"}
     _letter(tmp_path, row, "t2")
