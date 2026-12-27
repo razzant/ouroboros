@@ -425,7 +425,7 @@ def test_the_face_stops_its_own_helper_and_escape_closes_its_menu_first(engine, 
         after = _stands(page)
         assert sent == [("p-b/cancel", "")] and after["face"] == "p-b", sent
         assert _moved(read, after)[0] <= (1 if coarse else 0.01), _moved(read, after)
-        page.keyboard.press("Escape")
+        _press(page, page.locator(BACK), coarse)
         assert _stands(page)["taskShown"] and "Cancelling" not in page.locator(f"{CARD} > .chat-live-summary-button [data-live-phase]").inner_text()
 
 
@@ -446,6 +446,7 @@ def test_the_tasks_own_access_wait_is_reached_while_a_helper_is_read(engine, wid
         page.evaluate("giveState", with_work_fields(room["state"], room["raw"], **room["reads"]))
         own = page.locator(f"{CARD} .model-waits").first
         own.wait_for()
+        assert not page.locator(".chat-question-nav").is_visible()
         _press(page, _row(page, "p-b"), coarse)
         read = _stands(page)
         assert read["face"] == "p-b" and not own.is_visible(), read
@@ -453,3 +454,4 @@ def test_the_tasks_own_access_wait_is_reached_while_a_helper_is_read(engine, wid
         own.wait_for()
         back = _stands(page)
         assert back["current"] and back["taskShown"] and not back["face"], back
+        assert not page.locator(".chat-question-nav").is_visible()   # it is on the screen now

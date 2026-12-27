@@ -363,7 +363,8 @@ export function createChatInstance({
         claim: () => { reading.cancel(); reading.stick = false; }, disclose: (r) => { discloseLiveCard(r); hydrateShownDetails(r); },
         surface: replies.surface, agentModel: r => r.isSubagent ? subagentChildParents.get(r.groupId)?.model : r.agentModel,
         teamOf: id => lineage.teamOf(id), feed: messagesDiv,
-        onFaceOpen: r => { if (!lineage.teamOf(r.groupId).length) void readSteps(r); } });  // a lead's log holds its helpers' calls
+        onFaceOpen: r => { requestAnimationFrame(() => mainWaiting?.refresh());  // what the root's words ask went with them, or is back
+            if (r && !lineage.teamOf(r.groupId).length) void readSteps(r); } });  // a lead's log holds its helpers' calls
     // The server's work projection (work_status.js), re-read on facts only.
     let roomWork = null, workState = emptyWorkState();
     const held = createHeldAdmission({ feed: messagesDiv, chatId, thread: m => isMyThread(m), stored: durableChatMediaUrl, census: refreshHeaderControlState,

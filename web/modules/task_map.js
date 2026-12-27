@@ -98,7 +98,7 @@ const faceOf = (root) => { root.paintMeta?.(); repaintMappedLine(root); paintCon
  * One chat instance's maps. `records` are its live card records; `write(fn, options)` its reading owner's write and
  * `claim()` its way to take the reading place for the reader's own move; `hydrate` the settled card reader a member shown
  * again may need (settled_card.js); `onFaceOpen(record)` a member just picked, whose card now shows in its root's place
- * (chat.js asks for what it says there); `teamOf(id)` the ids of a card's own team in its order, those with no card here too;
+ * (chat.js asks for what it says there), or null as the root's own words come back; `teamOf(id)` the ids of a card's own team in its order, those with no card here too;
  * `surface(node)` what else a navigation landing on `node` opens (a tucked deck);
  * `disclose(record)` the reader's own opening of a folded card (a member a landing lies inside, or the successor whose
  * history holds an earlier episode's team); `agentModel(record)` the model its card's line reads; `feed` its own feed,

@@ -109,7 +109,7 @@ export function createFaces({ records, onBack, onFaceOpen }) {
             card.root.dataset.taskMap = 'fork';
             openFace(card, (back) => onBack(I, back));
             onFaceOpen(card);
-        }
+        } else if (was) onFaceOpen(null);
         I.band = card.root.dataset.band === 'beside';
         returnReader(card);
     }
