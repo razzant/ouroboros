@@ -75,7 +75,8 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         for (const part of [...parts, ...shown]) part?.toggleAttribute('data-leaving', on);
     };
 
-    /** The window's way in, or `out`; the promise ends with it, or as a press turns it round. */
+    /** The window's way in, or `out`; the promise ends with it, or as a press turns it round. Asked before the window or its
+     * page changes for it: what it measures then costs no layout of either. */
     function move(out, icon) {
         const before = motion, mine = motion = before || start(out, icon);
         if (before) {
@@ -99,12 +100,6 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
     }
 
     function start(out, icon) {
-        // Pressed on its icon, the window sets off before its page is laid out, which on a slow computer is the longest part of
-        // the press; before the first measure here, or that measure lays it out.
-        if (!out && icon?.isConnected) {
-            box.style.contentVisibility = 'hidden';
-            win.requestAnimationFrame(() => win.requestAnimationFrame(() => { box.style.contentVisibility = ''; }));
-        }
         const { open: opens, close: closes, ease } = sheetTiming(win), fades = motionMs('--motion-fade', win), tracks = [];
         const still = reducedMotion(win), rises = !still && icon && placeIsSheet(), from = !still && !rises && icon?.getBoundingClientRect();
         const duration = !rises && !from?.width ? fades : out ? closes : opens;
@@ -125,6 +120,11 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
             // The page comes last and goes first: until then the paper is not under all of it.
             track(box, [{ opacity: 0 }, { opacity: 0, offset: 1 - fades / opens }, { opacity: 1 }]);
         } else track(box, [{ opacity: 0 }, { opacity: 1 }]);
+        // Pressed on its icon, the window sets off before its page is laid out: on a slow computer the longest part of the press.
+        if (!out && icon?.isConnected) {
+            box.style.contentVisibility = 'hidden';
+            win.requestAnimationFrame(() => win.requestAnimationFrame(() => { box.style.contentVisibility = ''; }));
+        }
         return { tracks, rate: 1, settle: null };
     }
 
@@ -144,7 +144,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         page = place;
         if (!place) { shut(was); return; }
         box.setAttribute('aria-label', pageLabel(place));
-        root.dataset.placeOpen = place;
+        root.dataset.placeOpen = box.dataset.place = place;
         if (!was) open();
     }
 
@@ -156,18 +156,19 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         sheet = placeIsSheet();
         exit = null;
         settle(false);
-        drawAsLeaving(false);
-        hide(box.inert = false);
-        for (const part of parts) part.classList.add('open');
         const mine = entry = move(false, icon).then(() => {
             if (entry !== mine) return;
             entry = null;
             for (const part of under) part.setAttribute('data-still', '');  // its own motion rests (style.css)
         });
+        drawAsLeaving(false);
+        hide(box.inert = false);
+        for (const part of parts) part.classList.add('open');
         layers.push({ id: LAYER, el: box, modal: true, container: true, live: [scrim], focus: false, opener: null, onClose: () => close() });
     }
 
     function shut(was) {
+        const row = navRowFor(was), way = move(true, placeIsSheet() || iconOf(row));
         clearReturns();  // the window's own, while its layer still marks where they begin
         layers.remove(LAYER);
         hide(true);  // no dialog for the layer stack from now on; inert, which styles the whole page anew, waits for the end
@@ -175,9 +176,9 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         drawAsLeaving(true, [pageOf(was)]);  // drawn until the window has gone
         for (const part of parts) part.classList.remove('open');
         entry = null;
-        const closing = covering = { row: navRowFor(was), back: false, to: null };
+        const closing = covering = { row, back: false, to: null };
         closing.done = new Promise((done) => { closing.settle = done; });
-        const mine = exit = move(true, placeIsSheet() || iconOf(closing.row)).then(() => {
+        const mine = exit = way.then(() => {
             if (exit !== mine) return;
             exit = null;
             box.inert = true;
