@@ -532,6 +532,26 @@ class Service(Notices, Authority):
         """Why a call may not act now, as its result says it."""
         return "the task was stopped" if not self._running() else "this skill was turned off or removed"
 
+    def _panic_stamp(self) -> tuple | None:
+        """Identify the entry and, for a link, the regular file the host reads. None cannot prove continuity."""
+        from ouroboros.installation_stop import _identity, _regular, panic_input_path
+
+        if not self.installation:  # no file behind an injected reader; the plugin's own reader vetoes a missing root
+            return ()
+        path = panic_input_path(self.installation)
+        try:
+            entry = path.lstat()
+            if not (entry.st_dev and entry.st_ino):
+                return None
+            if _regular(entry):
+                return (_identity(entry),)
+            target = path.stat()
+            if not (_regular(target) and target.st_dev and target.st_ino):
+                return None
+            return _identity(entry), _identity(target)
+        except (OSError, ValueError):
+            return None
+
     def _host_ok(self) -> bool:
         """The installation's Panic (any thread); an unreadable answer is Panic."""
         if not self.panic:

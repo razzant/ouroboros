@@ -4828,6 +4828,11 @@ def _after_each_grant(monkeypatch, service, loops, after):
     pytest.param(2.4, 2.6, "panic", True, False, id="panic-after-the-decision"),
     pytest.param(2.4, 2.6, "panic-in-recheck", True, False, id="panic-during-the-recheck"),
     pytest.param(2.4, 2.4, "panic-requested", True, False, id="panic-requested-before-its-input-shows"),
+    pytest.param(2.4, 2.6, "latch-in-recheck", True, False, id="panic-accepted-during-the-recheck"),
+    pytest.param(2.4, 2.4, "input-unchanged", True, True, id="acknowledged-input"),
+    pytest.param(2.4, 2.6, "input-unchanged", True, True, id="acknowledged-input-after-recheck"),
+    pytest.param(2.4, 2.4, "input-replaced", True, False, id="panic-replaced-after-last-read"),
+    pytest.param(2.4, 2.6, "input-replaced", True, False, id="panic-replaced-after-rechecked-read"),
     pytest.param(2.4, 2.6, "gone", True, False, id="stop-during-return"),
     pytest.param(2.4, 2.6, "held", True, False, id="pause-during-return"),
     pytest.param(2.4, 2.6, "off", True, False, id="skill-off-during-return"),
@@ -4839,8 +4844,11 @@ def test_a_grant_written_in_time_outlives_a_late_reply_and_a_late_check_grants_n
     request), its loop's timers included: no time is waited out and ``agentapi`` is a double."""
     clock, decided, runs, events, loops, panicked = _moved_clock(monkeypatch), [], [], [], [], []
     logged = threading.Event()
+    reread = []
 
     def source(_record):  # a check of the letter that comes before the grant is written
+        if decided:
+            reread.append(True)
         clock[0] = max(clock[0], 100.0 + checked_at)
         if decided and meanwhile == "slow":
             clock[0] = 103.1
@@ -4859,12 +4867,30 @@ def test_a_grant_written_in_time_outlives_a_late_reply_and_a_late_check_grants_n
         events.append(message)
         logged.set()
 
-    requested = meanwhile == "panic-requested"  # accepted in this process while the disk still shows nothing
+    requested = meanwhile in ("panic-requested", "latch-in-recheck")  # the disk still shows nothing
     if requested:  # only the host's public reader is faked: no Panic is begun
-        monkeypatch.setattr("ouroboros.server_control.panic_termination_requested", lambda: bool(decided))
+        latch = reread if meanwhile == "latch-in-recheck" else decided
+        monkeypatch.setattr("ouroboros.server_control.panic_termination_requested", lambda: bool(latch))
     service = skill.service.Service(long_state, origin=source, panic=panic, log=log,
                                     panic_quiet=(lambda: True) if requested else None,
                                     admitted=lambda: not decided or meanwhile != "off")
+    if meanwhile.startswith("input-"):
+        from ouroboros import installation_stop as stop
+
+        data = home / "data"
+        flag = stop.panic_input_path(data)
+        flag.parent.mkdir(parents=True)
+        flag.write_bytes(b"panic")  # already acknowledged, but the file could not be emptied
+        receipt = {stop.PANIC_RECEIPT: stop.panic_input(data)}
+        (flag.parent / "state.json").write_text(json.dumps(receipt), encoding="utf-8")
+        newer = flag.with_name("newer")
+        newer.write_bytes(b"panic")
+        quiet = importlib.import_module("desktop_agents.plugin").panic_input_quiet
+        readings, final = [], []
+        service.installation = str(data)
+        service.panic_quiet = lambda: quiet(data)
+        service.panic = lambda: readings.append(stop.installation_panic(data)) or readings[-1]
+        assert not service.panic() and not service.panic_quiet()
 
     def handled(answer):
         if meanwhile == "commit" and not decided:
@@ -4910,17 +4936,40 @@ def test_a_grant_written_in_time_outlives_a_late_reply_and_a_late_check_grants_n
                "epoch": service.epoch, "protocol": sidecar.PROTOCOL}
     with _authority(service) as server:
         loops.append(_listener_loop_on(monkeypatch, server, clock))
+        if meanwhile.startswith("input-"):
+            run = server.run
+
+            async def taken(by, check, *args):
+                due = bool(decided) and (handled_at < 2.5 or bool(reread))
+                seen = len(readings)
+                answer = await run(by, check, *args)
+                if due and len(readings) > seen and not final:  # worker finished, listener still awaits the result
+                    final.append(readings[-1])
+                    if meanwhile == "input-replaced":
+                        newer.replace(flag)
+                return answer
+
+            monkeypatch.setattr(server, "run", taken)
         first = sidecar.handle(request, long_state)
         assert decided == [written]  # what the watcher decided before its answer was handled
         assert first["outcome"] == ("accepted" if sent else "not_started"), first
         assert logged.wait(5) and ("outcome=granted" in events[0]) is sent
         assert "outcome=unconfirmed" not in events[0]  # no refusal that is only something raising
         if sent:
-            assert "recheck:" in events[0] and "commit:" in events[0] and "return:" in events[0]
+            assert ("recheck:" in events[0]) is (handled_at > 2.5), events
+        if meanwhile.startswith("input-"):
+            assert final == [False] and service.panic() is not sent
+            assert ("outcome=stopped" in events[0]) is not sent, events
+        if meanwhile == "commit":
+            assert ",commit:150," in events[0] and ",return:50," in events[0], events
+        if sent and not meanwhile:
+            assert ",commit:0," in events[0] and ",return:200," in events[0], events
         if meanwhile == "slow":
             assert "stage=recheck outcome=expired" in events[0]
         if meanwhile == "panic-in-recheck":  # the look before the recheck had passed
             assert panicked and "outcome=stopped" in events[0]
+        if meanwhile == "latch-in-recheck":
+            assert reread and "outcome=stopped" in events[0]
         assert bool(service.outbox.get(ref).get("granted_at")) is written
         if written:
             assert sidecar.handle(request, long_state)["refused"] is True  # one grant, whether or not it arrived
@@ -4965,6 +5014,31 @@ def test_a_yes_that_is_no_sidecar_letter_is_refused_when_handled_after_the_decis
         assert logged.wait(5) and "outcome=expired" in events[0], events
         server.workers.shutdown(wait=True)
         assert ends == [None] and decided == [True]  # decided yes and nothing raised: the refusal is the time's alone
+
+
+def test_the_askers_time_runs_from_acceptance_before_the_connections_first_turn(skill, home, long_state, monkeypatch):
+    clock, calls = _moved_clock(monkeypatch), []
+    listen = asyncio.start_server
+
+    def busy_loop(accepted, **kwargs):
+        def connected(reader, writer):
+            coroutine = accepted(reader, writer)
+            clock[0] = 102.6  # the callback has run; the coroutine has not had a turn
+            return coroutine
+        return listen(connected, **kwargs)
+
+    monkeypatch.setattr(asyncio, "start_server", busy_loop)
+    service = skill.service.Service(long_state, origin=lambda _: calls.append("source") or "")
+    service._live.set()
+    _register_test_sidecar(skill.connect, long_state)
+    service._open_epoch(service._live)
+    ref = service.outbox.begin(program="antigravity", session_id="c-1", authority_epoch=service.epoch,
+                               expires_at="2999-01-01T00:00:00+00:00")["corr_id"]
+    with _authority(service):
+        answer = skill.common.fence().ask(long_state, {"op": "grant", "kind": "sidecar", "epoch": service.epoch,
+                                                       "session_id": "c-1", "corr_id": ref,
+                                                       "protocol": skill.antigravity.SIDECAR_PROTOCOL})
+    assert answer == {"ok": False} and not calls and not service.outbox.get(ref).get("granted_at")
 
 
 def test_the_antigravity_sidecar_sends_only_a_granted_signed_letter_once(skill, home, long_state, monkeypatch):

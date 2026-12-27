@@ -6,7 +6,6 @@ import http.client
 import json
 import os
 import pathlib
-import stat
 import urllib.parse
 from datetime import datetime
 from typing import Any, Optional
@@ -123,7 +122,7 @@ def panic_input_quiet(data_dir: pathlib.Path) -> bool:
     """Is the installation's Panic input certainly absent, by ``stat`` alone? True when nothing is at its name
     (the host's own proof of absence) or an emptied regular file is; anything else needs the full reading
     (``installation_panic``)."""
-    from ouroboros.installation_stop import confirm_absent, panic_input_path
+    from ouroboros.installation_stop import _regular, confirm_absent, panic_input_path
 
     path = panic_input_path(data_dir)
     try:
@@ -136,7 +135,7 @@ def panic_input_quiet(data_dir: pathlib.Path) -> bool:
         return True
     except OSError:
         return False
-    return stat.S_ISREG(entry.st_mode) and entry.st_size == 0
+    return _regular(entry) and entry.st_size == 0
 
 
 def register(api: Any) -> None:

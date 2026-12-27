@@ -305,8 +305,12 @@ class Authority:
         window.check("last_look")
         rechecked = False
         while True:
-            if not (self._quiet() or await look(self._host_ok)):
-                return "stopped"
+            if not self._quiet():
+                # A received Panic can still have a file. The launcher can replace it while the loop waits
+                # for the worker to read the receipt, before this process learns of the new Panic.
+                before = self._panic_stamp()
+                if before is None or not await look(self._host_ok) or self._panic_stamp() != before:
+                    return "stopped"
             # From here until the caller's write nothing waits, unless the letter is read again.
             if window.letter and expired(window.letter):
                 return "expired"
