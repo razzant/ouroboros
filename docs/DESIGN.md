@@ -3281,8 +3281,8 @@ without a known price with their upper bound, calls still open); `Details` and a
 follow. While a monthly limit is set the first card is `This month`: under its bar one line says how long the rest
 lasts and when the count starts over (`Lasts until about Dec 26. Starts over on January 1 (Europe/Moscow).`), and what
 was spent in all stays in its fold, named `All time`. Every date of the month is said in the zone the month turns in,
-which is named, wherever the reader is; while its days are not counted yet the place of the amount says so in words
-(`Counting this month…`). Money beside a limit is written at the limit's own precision: a limit set in whole dollars reads in whole
+which is named, wherever the reader is. Until the state has said which limit rules, the card is `Spent` and names no
+amount; while the days are counted for the first time the row of the monthly limit says so and takes none. Money beside a limit is written at the limit's own precision: a limit set in whole dollars reads in whole
 dollars, the spend rounded up and what is left rounded down, so the two add up to the limit and the room is never
 overstated; a positive amount below a dollar is said in words (`less than $1`); a limit set with cents keeps cents;
 an amount that is not known is a dash, never `$0`. A task's or a call's cost keeps cents (Conversation activity

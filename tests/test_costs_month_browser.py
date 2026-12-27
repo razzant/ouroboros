@@ -51,6 +51,7 @@ def _older_ledger(data_dir: Path) -> None:
 def test_the_limit_for_each_month_goes_from_the_page_to_the_ledger_and_back(direct_server_with_data, engine):
     from playwright.sync_api import expect, sync_playwright
 
+    from ouroboros.usage_days import machine_zone
     from tests.ui_console_errors import PageErrors
 
     url, data_dir = direct_server_with_data["url"], direct_server_with_data["data_dir"]
@@ -84,10 +85,12 @@ def test_the_limit_for_each_month_goes_from_the_page_to_the_ledger_and_back(dire
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch()
         try:
-            page = opened(browser, HERE)
-            line = page.locator(f"{FIELD}-meta")
-            expect(line).to_contain_text(f"$2 spent since {first:%B} 1", timeout=120_000)  # the start has counted
+            near = opened(browser, machine_zone())  # the start has counted, by the midnights of the server's own zone
+            expect(near.locator(f"{FIELD}-meta")).to_contain_text(f"$2 spent since {first:%B} 1", timeout=120_000)
+            near.context.close()
+            page = opened(browser, HERE)  # a first sum from here would count from another midnight, so no amount is offered
             card(page, "Total budget", "$101", "$99 left")
+            assert "spent since" not in page.inner_text(f"{FIELD}-meta")
             typed(page, "20")
             card(page, "This month", "$2", "$18 left", turns)
             assert stored() == {MONTH: 20, ZONE: HERE}

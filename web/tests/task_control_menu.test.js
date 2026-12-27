@@ -1242,10 +1242,10 @@ test('a consciousness wake resumed at its daily share says the room its Resume g
         + 'allowance.', 'info', { translate: false }]]);
     assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: 0 } }),
         'Resuming: the task returns to the queue. The consciousness allowance gives it nothing more, so it may pause again.');
-    // The total budget is its own limit beside the allowance: what it leaves of the room now is said as an observation.
+    // The limit all work shares, whose name the answer does not carry, stands beside the allowance: what it leaves of the room now is said as an observation.
     assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: 4.5, available_now_usd: 1.25 } }),
         'Resuming: the task returns to the queue. It may spend up to $4.50 more of the consciousness allowance; '
-        + '$1.25 of it is available now under the total budget.');
+        + '$1.25 of it is available now under the spending limit.');
     for (const now of [undefined, null, '1', -1, 4.5]) {  // an older receipt, an unreadable or no narrower value says nothing of it
         assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: 4.5, available_now_usd: now } }),
             'Resuming: the task returns to the queue. It may spend up to $4.50 more of the consciousness allowance.', String(now));

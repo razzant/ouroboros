@@ -375,6 +375,11 @@ const december = (more = {}) => ({ key: '2026-12', zone: 'Europe/Moscow', limit_
     resets_at: '2026-12-31T21:00:00+00:00', since: '2026-11', ...more });
 
 // The sentence under the bar, with the ordinary spaces a reader sees; a date's own space does not break.
+const inMoscow = (t) => {
+    const prior = process.env.TZ;
+    process.env.TZ = 'Europe/Moscow';
+    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
+};
 const underBar = (facts) => monthPresentation(facts).lead.when.replace(/\u00a0/g, ' ');
 
 test('every date of the month is said in the month\'s own zone, wherever it is read', (t) => {
@@ -384,9 +389,13 @@ test('every date of the month is said in the month\'s own zone, wherever it is r
         process.env.TZ = reader;
         // In New York the money runs out on the 25th and the month turns on December 31.
         assert.equal(underBar(december()), 'Lasts until about Dec 26. Starts over on January 1 (Europe/Moscow).', reader);
-        assert.equal(monthPresentation(december({ limit_usd: null })).line, '$27,800 spent since December 1', reader);
+        assert.equal(monthPresentation(december({ limit_usd: null })).line, '', `${reader}: a first sum would count from another midnight`);
         assert.equal(underBar(december({ lasts_until: '2026-12-31T21:00:00+00:00' })),
             'Enough for all of December. Starts over on January 1 (Europe/Moscow).', reader);
+    }
+    for (const reader of ['Europe/Moscow', 'Asia/Riyadh']) {
+        process.env.TZ = reader;
+        assert.equal(monthPresentation(december({ limit_usd: null })).line, '$27,800 spent since December 1', `${reader}: the same midnight`);
     }
     assert.equal(monthPresentation(december()).lead.when, 'Lasts until about Dec\u00a026. Starts over on January\u00a01 (Europe/Moscow).',
         'a narrow card never parts a month from its day');
@@ -396,7 +405,8 @@ test('every date of the month is said in the month\'s own zone, wherever it is r
     assert.equal(monthPresentation(december({ zone: 'Mars/Olympus', limit_usd: null })).line, '');
 });
 
-test('the month is said in the money of its limit: what is left, reached, the first day, and calls without a price', () => {
+test('the month is said in the money of its limit: what is left, reached, the first day, and what is not counted', (t) => {
+    inMoscow(t);
     const lead = (more) => monthPresentation(december(more)).lead;
     const { when, ...room } = lead({});
     assert.deepEqual(room, { state: 'available', spent: '$27,800', of: 'of $40,000', left: '$12,200 left', reached: false, share: 27799.996 / 400, open: '' });
@@ -404,6 +414,8 @@ test('the month is said in the money of its limit: what is left, reached, the fi
     assert.deepEqual([reached.spent, reached.left, reached.reached, reached.share], ['$40,001', 'Limit reached: new paid work is refused', true, 100]);
     assert.equal(reached.when, 'Starts over on January\u00a01 (Europe/Moscow).', 'nothing left: no forecast');
     assert.equal(reached.open, 'For 3 usage records without a complete price, only known amounts count.');
+    assert.equal(monthPresentation(december({ limit_usd: 40, spent_usd: 5, left_usd: 35, unpriced: 1 }), 15.2).lead.open,
+        'For 1 usage record without a complete price, only known amounts count. Not counted: up to $16 in tracked unresolved charges');
     const first = lead({ key: '2027-01', spent_usd: 0, left_usd: 40000, lasts_until: null, starts_at: '2026-12-31T21:00:00+00:00', resets_at: '2027-01-31T21:00:00+00:00' });
     assert.deepEqual([first.spent, first.left, first.when], ['$0', '$40,000 left', 'Starts over on February\u00a01 (Europe/Moscow).']);
     assert.deepEqual([lead({ limit_usd: 12.5, spent_usd: 12.1, left_usd: 0.4 }).left, lead({ spent_usd: 39999.6, left_usd: 0.4 }).left], ['$0.40 left', 'Less than $1 left']);
@@ -416,7 +428,6 @@ test('an amount of the month that is not known is said as not known, never as $0
     const none = { spent_usd: null, left_usd: null, unpriced: null, lasts_until: null };
     const resets = 'Starts over on January\u00a01 (Europe/Moscow).';
     assert.deepEqual(monthPresentation(december(none)), { counting: false, line: '', lead: { state: 'unavailable', when: resets } });
-    assert.deepEqual(monthPresentation(december({ ...none, counting: true })), { counting: true, line: '', lead: { state: 'counting', when: resets } });
     assert.deepEqual(monthPresentation(december({ ...none, limit_usd: null })), { counting: false, line: '', lead: null });
     assert.deepEqual(monthPresentation(december({ ...none, limit_usd: null, counting: true })), { counting: true, line: 'Counting this month…', lead: null });
     // The card and the sentences of the consciousness ask the same facts whether a month rules.
@@ -425,7 +436,8 @@ test('an amount of the month that is not known is said as not known, never as $0
     }
 });
 
-test('in another language the month\'s sentences are asked for by their templates and their dates by the page\'s words', async () => {
+test('in another language the month\'s sentences are asked for by their templates and their dates by the page\'s words', async (t) => {
+    inMoscow(t);
     const { pendingMisses, setMissTransport } = await import('../modules/i18n.js');
     setMissTransport(() => Promise.resolve(null));
     speak({ ...RUSSIAN, revision: 81, entries: { 'Starts over on {date} ({zone}).': { text: 'Обнулится {date} ({zone}).' }, 'January {n}': { text: '{n} января' } } });

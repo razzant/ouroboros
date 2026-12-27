@@ -418,13 +418,13 @@ export function resumeAcceptedWords(ack) {
         : ack?.late_phase ? tx('Resuming: the work left after the delivered answer continues.')
         : tx('Resuming: the task returns to the queue.');
     // A consciousness wake held at its daily share goes on with the room this Resume gave it (`consciousness_resume`),
-    // and the total budget, its own limit beside the allowance, may leave less of it now (`available_now_usd`).
+    // and the total budget or the month's, whichever rules, may leave less of it now (`available_now_usd`).
     const more = ack?.consciousness_resume?.additional_usd;
     if (typeof more !== 'number' || !Number.isFinite(more) || more < 0) return words;
     const now = ack.consciousness_resume.available_now_usd;
     const amount = formatUsd(more);
     const allowance = more === 0 ? tx('The consciousness allowance gives it nothing more, so it may pause again.')
-        : typeof now === 'number' && now >= 0 && now < more ? fmt('It may spend up to {amount} more of the consciousness allowance; {available} of it is available now under the total budget.', { amount, available: now > 0 ? formatUsd(now) : tx('none') })
+        : typeof now === 'number' && now >= 0 && now < more ? fmt('It may spend up to {amount} more of the consciousness allowance; {available} of it is available now under the spending limit.', { amount, available: now > 0 ? formatUsd(now) : tx('none') })
             : fmt('It may spend up to {amount} more of the consciousness allowance.', { amount });
     return `${words} ${allowance}`;
 }

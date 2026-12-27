@@ -248,8 +248,10 @@ def test_a_limit_for_each_month_is_set_and_removed_where_it_stands(costs_ui, the
                               has_touch=width == 320)
     said = "(words) => document.getElementById(words[0]).textContent === words[1]"
     remove = page.locator(f'[data-setting-row="{MONTH}"] [data-setting-no-limit]')
-    page.wait_for_function(said, arg=[f"setting-{MONTH}-meta", "$27,800 spent since December 1"])
-    assert page.text_content("#costs-meter-total") == "Total budget"
+    page.wait_for_function("() => document.getElementById('cost-spent').textContent !== 'Reading\u2026'")
+    assert page.text_content("#costs-meter-total") == "Total budget", "the state has said that no month rules"
+    # A first sum from this zone would count from another midnight than the days are cut at: no amount is offered.
+    assert page.text_content(f"#setting-{MONTH}-meta") == "Paid work stops when the month\N{RIGHT SINGLE QUOTATION MARK}s known spend reaches it."
     assert not remove.is_visible(), "nothing to remove yet"
     _type(page, MONTH, "40000", leave="Enter")
     _says(page, MONTH, "Saved · was no limit · Undo", "ok")

@@ -91,10 +91,10 @@ test('every accounting field the costs page reads is a field the history endpoin
     assert.match(taskResults, /COST_OPENNESS_FIELDS/);
 });
 
-test('every fact of the month the costs page reads is a key the server\'s month_facts answers', () => {
-    const producer = /^def month_facts\([\s\S]*?^def /m.exec(repoFile('ouroboros/usage_days.py'))[0];
+test('every fact of the month the costs page reads is a key the server\'s month_of answers', () => {
+    const producer = /^def month_of\([\s\S]*?^def /m.exec(repoFile('ouroboros/usage_days.py'))[0];
     const answered = new Set([...producer.matchAll(/"([a-z_]+)":/g)].map((m) => m[1]));
-    const reader = /^export function monthPresentation\(facts\) \{[\s\S]*?^\}/m.exec(moduleFile('costs.js'))[0];
+    const reader = /^export function monthPresentation\(facts, unresolved = 0\) \{[\s\S]*?^\}/m.exec(moduleFile('costs.js'))[0];
     const unpacked = /const \{([^}]+)\} = facts;/.exec(reader)[1].split(',').map((name) => name.split(':')[0].trim());
     const read = new Set([...unpacked, ...[...reader.matchAll(/\bfacts\.([a-z_]+)/g)].map((m) => m[1])]);
     assert.ok(read.size >= 8, 'no reads of the month found — the regex or the module moved');
