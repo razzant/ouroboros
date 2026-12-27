@@ -17,10 +17,14 @@
  * the veil over its words). On release the drawer settles at the finger's speed (`--drawer-settle`). The owner of the drawer's state
  * commits the result, so history, focus and inert stay the layer stack's, and a gesture that does not commit leaves
  * no trace. The drag is a shortcut: every gesture has a visible control (☰ and ×). One constant switches it off in
- * one line: DRAWER_DRAG. While a pinch magnifies the page, a sideways finger pans it, as the browser means it to. */
+ * one line: DRAWER_DRAG. While a pinch magnifies the page, a sideways finger pans it, as the browser means it to.
+ *
+ * An open place on a phone (place_window.js) is a sheet over both the room and the drawer: the drawer stays where it is,
+ * and a finger that pulls the sheet's head down closes the sheet (`bindSheetPull`). */
 
 import { createGestureTail } from './gesture_tail.js';
-import { pinchMagnified } from './layout.js';
+import { pinchMagnified, placeIsSheet } from './layout.js';
+import { reducedMotion, sheetTiming } from './motion.js';
 
 export const DRAWER_DRAG = true;
 
@@ -89,8 +93,85 @@ export function settleMs(remaining, velocity) {
     return Math.round(Math.min(DRAG.settleMax, Math.max(DRAG.settleMin, (2.25 * Math.abs(remaining)) / speed)));
 }
 
+// The finger's speed in px/ms as it left at `at`; none where it had rested longer than the sample window. Forward is
+// the last coordinate's growth.
+function leavingSpeed(samples, at) {
+    const first = samples[0], last = samples[samples.length - 1];
+    return last && at - last[0] <= DRAG.sampleWindow && last[0] > first[0] ? (last[1] - first[1]) / (last[0] - first[0]) : 0;
+}
+const recent = (samples, t, value) => [...samples, [t, value]].filter((sample) => t - sample[0] <= DRAG.sampleWindow);
+
+/** One finger pulls the open sheet down by its head and closes it: past `closePast` of its height, or faster than a fling.
+ * The browser never scrolls from there (style.css gives the head `touch-action: pan-x pinch-zoom`), so the axis is decided as for the
+ * drawer, and a sideways finger keeps the head's own rows. Only the sheet moves; what lies under it stays as it is.
+ * Released, a sheet that stays springs back; one that closes leaves from where the finger left it (`sheet.close`). */
+export function bindSheetPull({ sheet, isCoarse, isField, isBlocked, onSnap = () => {}, tail,
+    win = globalThis.window, doc = globalThis.document }) {
+    let g = null;
+    const { box } = sheet;
+    const listen = (target, method) => {
+        target[method]('touchmove', onMove, { passive: false });
+        target[method]('touchend', onEnd);
+        target[method]('touchcancel', onCancel);
+    };
+    const end = () => { const gone = g; g = null; if (gone) listen(gone.target, 'removeEventListener'); return gone; };
+    const draw = (y) => { box.style.transform = y > 0 ? `translateY(${y}px)` : ''; };
+
+    function onStart(event) {
+        if (g) { springBack(end()); return; }  // a second finger, or a gesture whose end never came
+        const touch = event.touches?.length === 1 ? event.touches[0] : null, target = event.target;
+        if (!touch || !sheet.isOpen() || sheet.arrived?.() || !placeIsSheet({ root: doc.documentElement, w: win }) || !isCoarse()) return;
+        if (!target?.closest?.('.place-close, .app-page-header') || !box.contains(target) || isField(target)) return;
+        if (isBlocked() || pinchMagnified(win)) return;
+        g = { id: touch.identifier, target, x0: touch.clientX, y0: touch.clientY, from: null, y: 0, samples: [] };
+        listen(target, 'addEventListener');
+    }
+    function onMove(event) {
+        const touch = g && touchIn(event.touches, g.id);
+        if (!touch) return;
+        if (event.touches.length > 1) { springBack(end()); return; }
+        const dx = touch.clientX - g.x0, dy = touch.clientY - g.y0;
+        if (g.from === null) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) < DRAG.slop) return;
+            // The other way, or the head's row scrolls sideways.
+            if (dy <= Math.abs(dx) || event.cancelable === false || isBlocked()) { end(); return; }
+            g.from = touch.clientY;
+        }
+        event.preventDefault();
+        g.y = Math.max(0, touch.clientY - g.from);
+        g.samples = recent(g.samples, event.timeStamp, g.y);
+        draw(g.y);
+    }
+    function onEnd(event) {
+        if (!g || !touchIn(event.changedTouches, g.id)) return;
+        const pulled = end();
+        if (pulled.from === null) return;  // a tap
+        tail.arm();
+        const speed = leavingSpeed(pulled.samples, event.timeStamp);
+        if (Math.abs(speed) >= DRAG.flingVelocity && pulled.y >= DRAG.minTravel ? speed < 0 : pulled.y <= DRAG.closePast * box.offsetHeight) {
+            springBack(pulled);
+            return;
+        }
+        onSnap(false);
+        // Refused by a page that asked first (something unsaved), the sheet comes back; closed, its way out has begun.
+        void sheet.close().then((closed) => { if (closed) draw(0); else springBack(pulled); });
+    }
+    const onCancel = (event) => { if (g && touchIn(event.changedTouches, g.id)) springBack(end()); };
+
+    function springBack({ y }) {
+        draw(0);
+        if (!y || !box.animate || reducedMotion(win)) return;
+        box.animate([{ transform: `translateY(${y}px)` }, { transform: 'none' }], { duration: settleMs(y, 0), easing: sheetTiming(win).ease });
+    }
+
+    const root = doc.documentElement;
+    root.addEventListener('touchstart', onStart, { passive: true });
+    return () => { if (g) springBack(end()); root.removeEventListener('touchstart', onStart); };
+}
+
 export function bindDrawerDrag({
     sidebar, scrim, isOpen, setOpen, isStack, isCoarse,
+    sheet = null,  // an open place (place_window.js)
     // A finger holds the drawer (true) from the moment its drag takes hold until its release or restore has started
     // the settle (false): the room it pushes aside is covered all that time (shell_motion.js `hold`).
     onHold = () => {},
@@ -106,7 +187,8 @@ export function bindDrawerDrag({
     // The eligibility of a start, injectable for tests; the defaults read the real DOM.
     isField = (el) => Boolean(el?.closest?.(FIELD_SELECTOR)),
     isSideways = (el) => Boolean(el?.closest?.(SIDEWAYS_SELECTOR)),
-    isBlocked = () => [...(doc?.querySelectorAll?.(BLOCKING_SELECTOR) || [])].some((el) => el.getClientRects?.().length),
+    // One in a covered room lies over nothing.
+    isBlocked = () => [...(doc?.querySelectorAll?.(BLOCKING_SELECTOR) || [])].some((el) => el.getClientRects?.().length && !el.closest?.('[inert]')),
     hasSelection = () => Boolean(String(win?.getSelection?.()?.toString?.() || '').length),
 } = {}) {
     if (!enabled || !sidebar || !scrim) return () => {};
@@ -222,8 +304,7 @@ export function bindDrawerDrag({
         }
         if (event.cancelable !== false) event.preventDefault();
         const t = event.timeStamp ?? now();
-        g.samples.push([t, touch.clientX]);
-        g.samples = g.samples.filter((sample) => t - sample[0] <= DRAG.sampleWindow);
+        g.samples = recent(g.samples, t, touch.clientX);
         g.lastX = touch.clientX;
         setProgress(stretch((g.startOpen ? 1 : 0) + (touch.clientX - g.lockX) / g.width, g.width));
     }
@@ -240,10 +321,7 @@ export function bindDrawerDrag({
     function release(x, byFinger = false, at = now()) {
         const gg = end();
         if (!gg || gg.mode !== 'drag') return;  // a tap, not a drag
-        const first = gg.samples[0];
-        const last = gg.samples[gg.samples.length - 1];
-        const moving = Boolean(last) && at - last[0] <= DRAG.sampleWindow;
-        const velocity = moving && last[0] > first[0] ? (last[1] - first[1]) / (last[0] - first[0]) : 0;
+        const velocity = leavingSpeed(gg.samples, at);
         const travel = Math.abs((Number.isFinite(x) ? x : gg.lastX ?? gg.x0) - gg.x0);
         let open;
         if (Math.abs(velocity) >= DRAG.flingVelocity && travel >= DRAG.minTravel) open = velocity > 0;
@@ -306,8 +384,10 @@ export function bindDrawerDrag({
     // theme.js switches the layout on its own media-query change, after a resize handler has run: the guard follows
     // that switch; resize and the first touch are fallbacks.
     const unwatchLayout = onLayout(syncGuard);
+    const releaseSheet = sheet ? bindSheetPull({ sheet, isCoarse, isField, isBlocked, onSnap, tail, win, doc }) : () => {};
     win.addEventListener('resize', onResize);
     return () => {
+        releaseSheet();
         restore();
         end();
         tail.disarm();

@@ -1384,6 +1384,9 @@ html[data-layout="stack"]:not([data-host-back]) .place-window > .page > .app-pag
 /* Files keeps its whole switch beside the × at 390 px, as it stood there without one; a narrower row scrolls. */
 html[data-layout="stack"]:not([data-host-back]) .place-window > #page-files > .app-page-header { padding-inline-end: 62px; }
 html[data-layout="stack"]:not([data-host-back]) .place-window > #page-files > .app-page-header > .app-page-toolbar { gap: 5px; }
+/* A finger pulls the sheet down by its head and closes it (drawer_drag.js bindSheetPull); the browser scrolls nothing from
+   there but the head's own rows, sideways. */
+html:is([data-layout="stack"], [data-telegram-fullscreen]) .place-window :is(.place-close, .page > .app-page-header) { touch-action: pan-x pinch-zoom; }
 /* What lies under an open place rests its own motion until the window has gone: nobody sees it, and a blur is drawn anew
    over every frame of it. */
 [data-still] { --mark-wave: none; }
