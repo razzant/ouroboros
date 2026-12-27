@@ -203,6 +203,7 @@ def test_api_state_money_and_call_count_are_ledger_projections(tmp_path, monkeyp
 def test_api_state_unbounded_budget_does_not_expose_private_breakdown_keys(tmp_path, monkeypatch):
     """The no-limit branch keeps internal ledger provenance off the wire."""
     from ouroboros.gateway.state import api_state
+    from ouroboros.usage_days import month_of
     from supervisor import queue, state, workers
 
     root = _data_root(tmp_path, monkeypatch)
@@ -229,6 +230,7 @@ def test_api_state_unbounded_budget_does_not_expose_private_breakdown_keys(tmp_p
             "integrity_degraded": False,
             "_ledger_high_water_seq": [0, 7],
             "_root_accounting_snapshot": {"accounted_usd": 2.0},
+            "_month": month_of(None),
         },
     )
     monkeypatch.setattr(

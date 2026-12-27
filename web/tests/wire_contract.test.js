@@ -92,7 +92,7 @@ test('every accounting field the costs page reads is a field the history endpoin
 });
 
 test('every fact of the month the costs page reads is a key the server\'s month_of answers', () => {
-    const producer = /^def month_of\([\s\S]*?^def /m.exec(repoFile('ouroboros/usage_days.py'))[0];
+    const producer = /^def month_money\([\s\S]*?^def /m.exec(repoFile('ouroboros/usage_days.py'))[0];
     const answered = new Set([...producer.matchAll(/"([a-z_]+)":/g)].map((m) => m[1]));
     answered.add('waiting');  // how many works go on by themselves is the queue's fact, which the state adds (gateway/state.py)
     const reader = /^export function monthPresentation\(facts, unresolved = 0\) \{[\s\S]*?^\}/m.exec(moduleFile('limit_words.js'))[0];

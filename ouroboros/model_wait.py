@@ -416,9 +416,8 @@ def fold_running_clock(task: dict, meta: dict) -> None:
 
 
 def end_queue_pause(task: dict, now: float | None = None) -> None:
-    """Take a money stop off a queue row that a Resume releases. Saved work that keeps its first start's clock has the time
-    it stood stopped closed there as paused, as an exact pause's grant closes its own: counted as execution, a work held
-    past its lifetime would end before its next call. One that kept no start begins a clock now, with nothing to close."""
+    """Take a money stop off a queue row that a Resume releases. The time it stood stopped is closed as paused on the clock
+    saved work kept from its first start (counted as execution, it could end the work at once); without one there is none."""
     from ouroboros.deadline_utils import parse_deadline_ts
 
     pause, handoff = task.pop("_budget_pause", None), task.get("_working_recovery")
