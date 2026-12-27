@@ -212,7 +212,7 @@ def test_setup_asks_the_provider_about_a_typed_key_and_stops_only_at_a_refused_o
         title = page.locator(".step-title:visible")
         expect(title).to_have_text("Your key is saved.")
         assert asked == [], "nobody was shown where this key would go"
-        expect(page.locator(".step-copy:visible")).to_have_text("I have not tried it yet, but you can go on.")
+        expect(page.locator(".step-copy:visible")).to_have_text("It is not tried yet. You can go on.")
         page.close()
 
         def vendors_own(route):
@@ -284,7 +284,7 @@ def test_setup_asks_the_provider_about_a_typed_key_and_stops_only_at_a_refused_o
         _frame(page, evidence, "unreachable")
         use.click()
         expect(title).to_have_text("Your key is saved.")
-        expect(page.locator(".step-copy:visible")).to_have_text("Could not reach Cloud.ru Foundation Models. I have not tried it yet, but you can go on.")
+        expect(page.locator(".step-copy:visible")).to_have_text("Could not reach Cloud.ru Foundation Models, so it is not tried yet. You can go on.")
 
         # Nothing was saved, and the install that asked is still a first one.
         assert not (ui["data_dir"] / "settings.json").exists()

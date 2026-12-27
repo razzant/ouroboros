@@ -291,7 +291,7 @@ test('an own server: its models are listed, it is asked once, and one that does 
     assert.equal(page.one('[data-use="server"]').textContent, 'Use it anyway');
     assert.deepEqual(page.env.draft().OUROBOROS_CONNECTIONS, []);
     await page.click('[data-use="server"]');
-    assert.deepEqual([page.title(), page.copy()], ['Your server is saved.', 'Nothing answers at this address. I have not tried it yet, but you can go on.']);
+    assert.deepEqual([page.title(), page.copy()], ['Your server is saved.', 'Nothing answers at this address, so it is not tried yet. You can go on.']);
     assert.deepEqual([page.shown(), page.one('.signin-ready')], [['skip-btn', 'next-btn'], null], 'it is a way on, and no tick stands for it');
     const { OUROBOROS_CONNECTIONS: [row], OUROBOROS_MODEL } = page.env.draft();
     assert.deepEqual([row.kind, row.base_url, row.label], ['openai-compatible', 'http://lab.test:11434/v1', 'lab.test:11434']);
@@ -663,8 +663,8 @@ test('a key nobody could try is said to be saved and not tried yet; a key with a
     assert.match(page.words(), /I check it with one short request the moment you paste it\./);
     await page.type('[data-first]', 'sk-or-v1-fixture');
     await page.click('[data-use="key"]');
-    assert.deepEqual([page.title(), page.copy()], ['Your key is saved.', 'Could not reach OpenRouter. I have not tried it yet, but you can go on.']);
-    assert.deepEqual([page.one('.signin-ready'), page.shown()], [null, ['skip-btn', 'next-btn']]);
+    assert.deepEqual([page.title(), page.copy()], ['Your key is saved.', 'Could not reach OpenRouter, so it is not tried yet. You can go on.']);
+    assert.deepEqual([page.one('.signin-ready'), page.one('.sheet-mood').textContent, page.shown()], [null, 'Still asleep.', ['skip-btn', 'next-btn']]);
     at.test = { ok: false, error: 'No credits' };
     await page.click('[data-turn="home"]');
     await page.click('[data-turn="key"]');

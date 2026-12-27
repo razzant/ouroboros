@@ -208,7 +208,8 @@ export function createSigninStep(env) {
         const waits = (way.state === 'reading' && !way.unread) || (way.kind === 'local' && (under() || local.now.step === 'other'));
         const title = open ? (way.kind === 'server' ? fmt('Your server is saved.') : fmt('Your key is saved.')) : ready ? fmt('You’re in.') : waits ? fmt('One moment.')
             : way.unread ? fmt('I could not check {name}.', { name: way.name }) : fmt('I can’t think right now.');
-        const copy = open ? [open.text && `${open.text.replace(/[.\s]+$/, '')}.`, open.silent ? fmt('I have not tried it yet, but you can go on.') : fmt('You can go on.')].filter(Boolean).join(' ')
+        const reason = open ? open.text.replace(/[.\s]+$/, '') : '';
+        const copy = open ? (!reason ? fmt('It is not tried yet. You can go on.') : open.silent ? fmt('{reason}, so it is not tried yet. You can go on.', { reason }) : fmt('{reason}. You can go on.', { reason }))
             : way.unread ? fmt('It stays as it was, and you can go on.') : ready ? (way.kind === 'local' ? (here() ? fmt('I think right on this computer now. That’s enough to start.') : fmt('I think right on this server now. That’s enough to start.'))
             : fmt('I think with {name} now. That’s enough to start.', { name: way.name }))
             : way.kind === 'local' ? localWords() : waits ? fmt('Asking {name}.', { name: way.name }) : way.error || '';
@@ -831,7 +832,7 @@ export function createSigninStep(env) {
             return fmt('My model did not start: {reason}', { reason: localWords() });
         },
         face: () => ({ hero: face !== 'in', back: back(), forward: face === 'in' || (face === 'local' && localWay() && (under() || localReady())),
-            mood: face === 'in' ? (inside() ? 'in' : 'home') : face === 'asking' || (face === 'login' && agents.login?.opened) ? 'wait' : inside() ? 'in' : 'home' }),
+            mood: face === 'in' ? (inside() && !untried() ? 'in' : 'home') : face === 'asking' || (face === 'login' && agents.login?.opened) ? 'wait' : inside() ? 'in' : 'home' }),
         rail() {
             const way = env.thinking();
             if (!way) return '';
