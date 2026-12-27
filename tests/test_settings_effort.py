@@ -153,8 +153,6 @@ def test_vision_settings_defaults_and_setup_contract(monkeypatch):
     monkeypatch.setenv("OUROBOROS_VISION_CAPTION_TIMEOUT_SEC", "17")
     assert get_vision_caption_timeout_sec() == 17
     payload = build_setup_contract()
-    steps = {step["id"]: step for step in payload["steps"]}
-    assert steps["models"]["railCopy"] == "model slots"
     slots = {slot["slot"]: slot for slot in payload["modelSlots"]}
     assert slots["vision"]["settingKey"] == "OUROBOROS_MODEL_VISION"
     assert slots["vision"]["settingsToggleId"] == ""

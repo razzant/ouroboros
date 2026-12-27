@@ -32,7 +32,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 WEB = REPO_ROOT / "web"
 WEB_MODULES = WEB / "modules"
 INDEX_HTML = WEB / "index.html"
-SETUP_CONTRACT = REPO_ROOT / "ouroboros" / "settings_setup_contract.py"
+SETUP_SOURCES = [REPO_ROOT / "ouroboros" / name for name in ("settings_setup_contract.py", "setup_bootstrap.py")]
 # The serialized separator the owner must never be asked to type.
 PREFIX = "::"
 
@@ -142,7 +142,8 @@ def test_no_model_field_placeholder_or_help_instructs_a_provider_prefix() -> Non
     for path in sorted(WEB_MODULES.glob("**/*.js")):
         offenses.extend(_text_offenses(path))
     offenses.extend(_text_offenses(INDEX_HTML))
-    offenses.extend(_python_offenses(SETUP_CONTRACT))
+    for source in SETUP_SOURCES:
+        offenses.extend(_python_offenses(source))
 
     assert not offenses, (
         "owner-facing copy instructs a serialized provider prefix; the source is "
