@@ -2437,6 +2437,11 @@ html[data-layout="stack"] .chat-find {
     background: rgb(var(--media-rgb));
 }
 
+/* Fullscreen in Telegram its own controls lie over the page's edges; the frame inside cannot know of them. */
+html[data-telegram-fullscreen="active"] .onboarding-overlay {
+    padding: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left);
+}
+
 .onboarding-surface {
     position: relative;
     z-index: 1;
