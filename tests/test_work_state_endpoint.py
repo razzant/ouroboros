@@ -85,6 +85,7 @@ def test_what_a_turn_still_runs_after_its_answer_names_the_same_owner_message(ga
 
 def test_the_state_says_what_each_helper_said_last_and_reads_nothing_more_for_it(gateway, monkeypatch):  # noqa: F811
     from ouroboros import store
+    from ouroboros.gateway.state_publication import Publisher
     from ouroboros.task_activity_facts import record_narration
 
     row = {"id": "root", "type": "task", "root_task_id": "root", "chat_id": 42, "delegation_role": "root"}
@@ -95,12 +96,15 @@ def test_the_state_says_what_each_helper_said_last_and_reads_nothing_more_for_it
     def reads():
         opened, made = [], store.Txn.__init__
         with monkeypatch.context() as patch:
+            # A fresh publisher, as a new app has, makes the body: the held one of an unchanged install costs two reads.
+            app_state = gateway.client.app.state
+            patch.setattr(app_state, "state_publication", Publisher(app_state.state_publication.drive_root))
             patch.setattr(store.Txn, "__init__", lambda self, *a, **k: opened.append(1) or made(self, *a, **k))
             data = gateway.client.get("/api/state").json()
         [work] = [item for item in data["works"] if item["work_id"] == "root"]
         return len(opened), work["members"]["states"]
 
-    reads()
+    gateway.client.get("/api/state")
     silent, before = reads()
     assert not any("last_line" in state for state in before.values())
     for task_id, words in (("root", "Handed out two checks"), ("root-h0", "Reading the queue"), ("root-h1", "Ran 12 tests")):
