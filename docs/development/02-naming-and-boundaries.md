@@ -185,6 +185,7 @@ Tests: `tests/test_image_capability_contract.py`, `tests/test_model_name_invaria
 | Ollama and local reply grammars | `llm_ollama_wire.py`, `local_reply_grammar.py` |
 | where a cached prefix may end | `llm_attempt.py` |
 | Codex: a cached prefix shared by conversations | `llm_claudexor.py` |
+| Claude Code: its cache marks and how far back they reach | `claudexor_model_source.py` |
 | live tariffs | `pricing.py`, `llm_pricing.py` |
 | DeepSeek: a forced tool call only without thinking | `llm_openai_compatible.py` |
 | when signed reasoning is dropped | `transcript_prefix.py` |

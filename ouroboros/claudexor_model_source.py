@@ -10,8 +10,9 @@ next start (``settings_scales``: ``next_task_engine``).
 The transport's helpers for this source are here too (``llm_claudexor``). What its adapter cannot carry exactly is
 refused before anything is uploaded, in the engine's own code and context; what it leaves to its caller, the JSON
 types of a call's arguments, is checked call by call before the tool runs (``leaves_argument_types``). It reuses a
-conversation only up to the row its caller names, so a request names that row and how long the entry lives, where the
-engine offers both (``with_cache_options``, ``cache_choices``).
+conversation only up to the row its caller names, and the changing context apart from it only in the system part, so a
+request names that row, how many system rows stand before that context and how long the entries live, each where the
+engine offers it (``with_cache_options``, ``system_placement``, ``cache_choices``).
 """
 from __future__ import annotations
 
@@ -26,12 +27,23 @@ KEY = "OUROBOROS_CLAUDE_MODEL_SOURCE"
 ENGINE_ENV = "CLAUDEXOR_CLAUDE_MODEL_SOURCE"
 SOURCE_ID = "claude"  # the model source id the engine publishes (``claudexor::claude=<model>`` routes)
 SETTING_UNREADABLE = "settings_unreadable"
-_PREFIX, _LIFETIME = _CACHE_OPTIONS = ("cachePrefixMessages", "promptCacheTtl")  # as ``supportedOptions`` lists them
+# What the installed program makes of these options, by Claudexor #886 with #860 on 26 December 2026. Their opt-in stand
+# test ran Claude Code 2.1.355 (the first version either boundary is offered for; ``promptCacheTtl`` is offered to earlier
+# ones too), 2.1.357 and 2.1.358 against a local imitator of the provider. With both boundaries a request carries exactly four cache marks, the most the provider takes;
+# a row is one content block, and a picture or a file adds two (``_REACH_BLOCKS``). Not yet seen live: of two requests
+# with the same system rows and another history, the second must read those rows from the cache. Run that test again for
+# each new Claude Code: a fifth mark gets the whole request refused, and a wrong count of blocks loses the stored history.
+_PREFIX, _LIFETIME, _SHARED = _CACHE_OPTIONS = (  # as ``supportedOptions`` lists them
+    "cachePrefixMessages", "promptCacheTtl", "cacheSystemMessages")
 CACHE_OPTIONS_KEY = "cache_options"  # on a call's target: the ones its engine offers for its model
+_OFFERED_BY_KEY = "_offered_by"  # there: the build that listed them (``claudexor_metadata.reached_build``), if any did
 _MARKED_ROWS_KEY = "_marked_rows"  # the round's scratch there: the wire rows its last ``cachePrefixMessages`` counted
+_LAID_OUT_KEY = "_laid_out"  # and the rows through the changing context, with their ``wire_layout``
+SPLIT, UNSPLIT = "split", "unsplit"  # the two forms of a start (``ModelTurnState.layouts``)
 _ASK_AGAIN_SEC, _ASK_TIMEOUT_SEC = 300.0, 30.0
 _REACH_BLOCKS = 19  # how many content blocks back from a boundary the provider still finds an earlier entry
 _OFFERED: Dict[str, tuple] = {}  # connection -> (engine build, when it was asked, {model id: its cache options})
+_LISTED: Dict[str, tuple] = {}  # the same of its last whole answer, less what any row read since no longer offers
 
 
 def carry(env: MutableMapping[str, str]) -> Optional[str]:
@@ -141,31 +153,43 @@ def replayable_continuation(message: MutableMapping[str, Any], source: str, inde
     return None
 
 
-def with_cache_options(target: Dict[str, Any]) -> Dict[str, Any]:
+def with_cache_options(target: Dict[str, Any], slot: Any = None) -> Dict[str, Any]:
     """``target`` with the cache options the engine offers for its model, one answer for every attempt of the call.
 
     A name the catalog does not list (``opus`` beside a row ``opus[1m]``, a typed model id) has the options every
-    listed model has: Claude Code offers them by its installed version, not by model. Without evidence it has none."""
+    listed model has: Claude Code offers them by its installed version, not by model. Without evidence it has none.
+    Only a start (``slot``) that already went out split keeps them through a silence of the catalog, for one period more
+    than others (``_LISTED``), and only while that list still offers it ``cacheSystemMessages``: its rows stay where they
+    are, and without the options its memory and conversation would be written anew every round."""
     if target.get("source") != SOURCE_ID or CACHE_OPTIONS_KEY in target:
         return target
-    rows = _offered_options(str(target.get("connection") or ""))
-    own = rows.get(target.get("resolved_model"))
+    connection, model = str(target.get("connection") or ""), target.get("resolved_model")
+    offer = _offer(_offered_options(connection), model)
+    if _SHARED not in offer[CACHE_OPTIONS_KEY] and _form(slot, target) == SPLIT:
+        kept = _offer(_remembered(_LISTED, connection, 2 * _ASK_AGAIN_SEC), model)
+        offer = kept if _SHARED in kept[CACHE_OPTIONS_KEY] else offer
+    return {**target, **offer}
+
+
+def _offer(answer: Optional[tuple], model: Any) -> Dict[str, Any]:
+    """What a kept ``answer`` (``_remembered``) puts on the target of a call to ``model``; an empty one names no build."""
+    rows, build = answer or ({}, None)
+    own = rows.get(model)
     listed = list(rows.values()) if own is None else [own]
-    return {**target, CACHE_OPTIONS_KEY: [name for name in _CACHE_OPTIONS if listed and all(name in row for row in listed)]}
+    return {CACHE_OPTIONS_KEY: [name for name in _CACHE_OPTIONS if listed and all(name in row for row in listed)],
+            _OFFERED_BY_KEY: build if rows else None}
 
 
-def catalog_with_cache_options(connection: str, read: Callable[[], dict]) -> dict:
-    """Read the selected Claude catalog, remembering options only for the engine that answered.
+def catalog_with_cache_options(connection: str, gateway: Any, read: Callable[[], dict]) -> dict:
+    """Read the selected Claude catalog through ``gateway``, remembering options only for the engine that answered.
 
-    Capture the build before the transport read: a restart while it is answering cannot attach
-    the old program's options to the new engine's build.
+    That engine is the one this gateway's own handshake found: a restart since it was opened, or while it is
+    answering, cannot attach the old program's options to the new engine's build.
     """
-    from ouroboros.gateways.claudexor_metadata import serving_build
+    from ouroboros.gateways.claudexor_metadata import reached_build
 
-    build = serving_build(connection)
     catalog = read()
-    if build:
-        remember_cache_options(connection, build, catalog)
+    remember_cache_options(connection, reached_build(gateway), catalog)
     return catalog
 
 
@@ -173,26 +197,42 @@ def remember_cache_options(connection: str, build: Any, catalog: Mapping[str, An
     """Share only the installed Claude CLI's wire options from a selected model catalog, never a login's limits.
 
     A row's options come from that program version. For a typed name absent from the picker the common options
-    of a complete list apply. Invalid or missing rows cannot turn a partial intersection into permission.
+    of a complete list apply. Invalid or missing rows cannot turn a partial intersection into permission: such a list
+    offers nothing, and its readable rows only take away from the last whole one of the same build. A row that one did
+    not have counts among them with no more than they had in common.
     """
     from ouroboros.gateways.claudexor_metadata import serving_build
 
     if not build or build != serving_build(connection):
         return
     rows: Dict[str, set] = {}
-    if isinstance(catalog, Mapping) and catalog.get("source") == SOURCE_ID and isinstance(catalog.get("models"), list):
-        for row in catalog["models"]:
-            model, options = (row.get("id"), row.get("supportedOptions")) if isinstance(row, dict) else (None, None)
-            if not isinstance(model, str) or not model.strip() or not isinstance(options, list) or not all(
-                    isinstance(name, str) for name in options):
-                rows.clear()
-                break
-            offered = set(_CACHE_OPTIONS).intersection(options)
-            rows[model] = rows.get(model, offered) & offered
-    _OFFERED[connection] = (build, time.monotonic(), rows)
+    whole = isinstance(catalog, Mapping) and catalog.get("source") == SOURCE_ID and isinstance(catalog.get("models"), list)
+    for row in catalog["models"] if whole else ():
+        model, options = (row.get("id"), row.get("supportedOptions")) if isinstance(row, dict) else (None, None)
+        if not isinstance(model, str) or not model.strip() or not isinstance(options, list) or not all(
+                isinstance(name, str) for name in options):
+            whole = False
+            continue
+        offered = set(_CACHE_OPTIONS).intersection(options)
+        rows[model] = rows.get(model, offered) & offered
+    _OFFERED[connection] = answer = (build, time.monotonic(), rows if whole else {})
+    if whole and rows:
+        _LISTED[connection] = answer
+    elif (earlier := _LISTED.get(connection)) and earlier[0] == build:
+        common = set.intersection(*earlier[2].values())
+        _LISTED[connection] = (*earlier[:2], {**earlier[2], **{
+            model: earlier[2].get(model, common) & offered for model, offered in rows.items()}})
 
 
-def _offered_options(connection: str) -> Dict[str, set]:
+def _remembered(answers: Mapping[str, tuple], connection: str, kept_sec: float) -> Optional[tuple]:
+    """``(rows, build)`` of this connection's kept answer: only while the build that gave it serves, and only so long."""
+    from ouroboros.gateways.claudexor_metadata import serving_build
+
+    build, asked, rows = answers.get(connection) or (None, 0.0, None)
+    return (rows, build) if build and build == serving_build(connection) and time.monotonic() - asked < kept_sec else None
+
+
+def _offered_options(connection: str) -> Optional[tuple]:
     """Reuse the fit's catalog. Calls without a fit can ask one selected catalog, never the all-accounts view.
 
     Without a selector, Auto need not try every account to find an alias. The regular fit refreshes the options
@@ -201,29 +241,90 @@ def _offered_options(connection: str) -> Dict[str, set]:
     from ouroboros import llm_claudexor as transport
     from ouroboros.context_timing import timed
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, account_catalog_supported
-    from ouroboros.gateways.claudexor_metadata import serving_build
+    from ouroboros.gateways.claudexor_metadata import reached_build
     from ouroboros.llm_capability_policy import read_optional_operations
 
-    build, asked, rows = _OFFERED.get(connection, (None, None, {}))
-    if asked is not None and build == serving_build(connection) and time.monotonic() - asked < _ASK_AGAIN_SEC:
-        return rows
-    try:
-        gateway = transport.metadata_gateway(connection, timeout_sec=_ASK_TIMEOUT_SEC)
+    if (kept := _remembered(_OFFERED, connection, _ASK_AGAIN_SEC)) is None:
         try:
-            build = serving_build(connection)
-            if not build:
-                return {}
-            operations = read_optional_operations(gateway.operations)
-            answer = (timed("claudexor.cache_options", gateway.list_source_models, SOURCE_ID, timeout_sec=_ASK_TIMEOUT_SEC)
-                      if account_catalog_supported(operations, "/v2/model-sources/:id/models") else {})
-        finally:
-            gateway.close()
-    except (ClaudexorUnavailable, TimeoutError, OSError, ValueError) as exc:
-        log.debug("Claude Code cache options unavailable (%s)", type(exc).__name__)
-        return {}
-    remember_cache_options(connection, build, answer)
-    held, _, rows = _OFFERED.get(connection, (None, None, {}))
-    return rows if held == build == serving_build(connection) else {}
+            gateway = transport.metadata_gateway(connection, timeout_sec=_ASK_TIMEOUT_SEC)
+            try:  # an operation catalog nobody could read (``[]``) is no older engine's: it is asked again
+                if reached_build(gateway) and (operations := read_optional_operations(gateway.operations)):
+                    catalog_with_cache_options(connection, gateway, lambda: (
+                        timed("claudexor.cache_options", gateway.list_source_models, SOURCE_ID, timeout_sec=_ASK_TIMEOUT_SEC)
+                        if account_catalog_supported(operations, "/v2/model-sources/:id/models") else {}))
+            finally:
+                gateway.close()
+        except (ClaudexorUnavailable, TimeoutError, OSError, ValueError) as exc:
+            log.debug("Claude Code cache options unavailable (%s)", type(exc).__name__)
+        kept = _remembered(_OFFERED, connection, _ASK_AGAIN_SEC)
+    return kept
+
+
+def _form(slot: Any, target: Mapping[str, Any]) -> Optional[str]:
+    """The form this start's first answer settled on the target's connection (``remember_layout``), if any did."""
+    return (getattr(slot, "layouts", None) or {}).get(str(target.get("connection") or ""))
+
+
+def system_placement(slot: Any, target: Mapping[str, Any]) -> str:
+    """Where a request carries the changing context (``llm_messages.split_leading_system_prefix``): as the last system
+    row, which Claude Code caches apart from the rules before it and from the conversation after it, where its engine
+    offers that; else, and for every other source, before the task.
+
+    Either move writes the context and the conversation anew, so on each connection a start keeps the form of its first
+    answer (``remember_layout``), whatever the catalog says later: an engine that withdrew the option gets the same rows
+    without it."""
+    if target.get("source") != SOURCE_ID:
+        return "before_task"
+    form = _form(slot, target)
+    split = form == SPLIT if form else _SHARED in (target.get(CACHE_OPTIONS_KEY) or ())
+    return "in_system" if split else "before_task"
+
+
+def remember_layout(slot: Any, target: Mapping[str, Any], result: Any) -> None:
+    """The first answer a start accepted on a connection, one cut short too, settles its form there
+    (``system_placement``). A result the call rejects never comes here; of the others the receipt the transport already
+    wrote says which one was accepted (``claudexor_model_recovery.operation_receipt``): words or a tool call, never a
+    refusal alone or an empty reply, whose round is asked again."""
+    layout, seen = target.get("wire_layout"), getattr(result, "model_observation", None)
+    if slot is not None and target.get("source") == SOURCE_ID and layout and seen and seen[1].get("outcome") == "accepted":
+        slot.layouts.setdefault(str(target.get("connection") or ""), SPLIT if "shared_system_rows" in layout else UNSPLIT)
+
+
+def refuse_replaced_engine(target: Mapping[str, Any], payload: Mapping[str, Any], gateway: Any) -> None:
+    """An engine refuses the whole request for an option it does not know, so cache options one build listed are not
+    uploaded to another. Nothing is sent there: the request is built again for the engine that serves now, by the call
+    itself (``build_again``) or by Main's next preparation. One that proves no build may be the same: the two older
+    options of a request already built go to it, ``cacheSystemMessages`` never does. The next request has none of the
+    three, since a list is kept and lent only for a proven build (``_remembered``). Both the engine this gateway reached
+    and the one a later handshake found there count: another call may have met the new one while this one was admitted."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.gateways.claudexor_metadata import reached_build
+
+    carried = set(_CACHE_OPTIONS).intersection(payload.get("options") or ())
+    for build in (reached_build(gateway), reached_build(gateway, now=True)) if carried else ():
+        if build != target.get(_OFFERED_BY_KEY) and (build or _SHARED in carried):
+            raise ClaudexorUnavailable("daemon_descriptor_changed", "The engine that offered this request's options was "
+                                       "replaced before the upload; nothing was sent.")
+
+
+def build_again(given: Dict[str, Any], messages: list, tools: Any, parameters: Mapping[str, Any], payload: Mapping[str, Any],
+                refused: Any, left_sec: float, *, later: bool) -> tuple:
+    """``(target, payload, parameters)`` of a call's first request, built for the engine that replaced the one it was built
+    for (``refuse_replaced_engine``), or ``refused`` raised where it is not built again.
+
+    Once in a call, inside the loop that owns its redos: nothing was sent, so none is spent and none is given back. It has
+    the time its caller left it. A ``later`` request repeats what an earlier attempt settled, and one of a caller with a
+    turn (``model_turn_state``) was fitted and priced by it: Main prepares its round anew itself. The account stays the
+    one the first build chose, which spent the exclusion of a failed one."""
+    from ouroboros import llm_claudexor as transport
+
+    if (later or refused.code != "daemon_descriptor_changed" or refused.physical_attempt_capture.state != "released"
+            or parameters.get("model_turn_state") is not None or left_sec <= 0
+            or transport.single_physical_send_active() or transport._redo_allowed({})):
+        raise refused from None
+    parameters = {**parameters, "timeout": left_sec}
+    target = transport.prepare_processing_target(given)
+    return target, {**transport._request(target, messages, tools, parameters), "account": payload["account"]}, parameters
 
 
 def _closes_history(message: Mapping[str, Any]) -> bool:
@@ -237,6 +338,17 @@ def _closes_history(message: Mapping[str, Any]) -> bool:
         isinstance(mark, dict) and mark.get("type") == "ephemeral" for mark in marks)
 
 
+def _keep_layout(target: MutableMapping[str, Any], prepared: List[Dict[str, Any]]) -> None:
+    """A copy asked again from the round's own stripped rows has no blocks left to cut: it keeps their ``wire_layout``
+    while it repeats them, byte for byte, through the changing context: the last system row, or the row right behind."""
+    rows, kept = target.get(_LAID_OUT_KEY) or ([], None)
+    if layout := target.get("wire_layout"):
+        through = sum(row.get("role") == "system" for row in prepared) + ("shared_system_rows" not in layout)
+        target[_LAID_OUT_KEY] = (prepared[:through], layout)
+    elif rows and prepared[:len(rows)] == rows:
+        target["wire_layout"] = kept
+
+
 def cache_choices(target: MutableMapping[str, Any], prepared: List[Dict[str, Any]]) -> Dict[str, Any]:
     """The cache options of one request, each only where its engine offers it (``with_cache_options``).
 
@@ -244,9 +356,14 @@ def cache_choices(target: MutableMapping[str, Any], prepared: List[Dict[str, Any
     marked prefix, so it is read before the send copy loses its marks. The round's facts, clock and answer follow that
     row and change with every step. Rows without a mark name no prefix; the program then still writes an entry, at the
     end of its request, which no later request can read. Only a copy rebuilt from the round's own stripped rows (a
-    substitution's re-request) keeps the count while it repeats them. ``promptCacheTtl`` is the owner's setting, prefix
-    or no prefix; its ``default`` sends nothing."""
+    substitution's re-request) keeps the count while it repeats them. ``cacheSystemMessages`` counts the system rows
+    ahead of the changing context where that is the last one (``system_placement``). ``promptCacheTtl`` is the owner's
+    setting, prefix or no prefix; its ``default`` sends nothing."""
     offered, choices = target.get(CACHE_OPTIONS_KEY) or (), {}
+    if target.get("source") == SOURCE_ID:
+        _keep_layout(target, prepared)
+    if _SHARED in offered and (shared := (target.get("wire_layout") or {}).get("shared_system_rows")):
+        choices[_SHARED] = shared
     if _PREFIX in offered:
         kept = target.get(_MARKED_ROWS_KEY) or []
         count = max((at for at, message in enumerate(prepared, 1) if _closes_history(message)), default=0)
@@ -354,6 +471,30 @@ def reply_end(begun: Any) -> str:
     if begun.input + begun.wrote >= begun.window:
         return REPLY_CUT
     return "" if 0 < begun.longest <= begun.wrote else REPLY_LOST
+
+
+RESENT_ROUND_KEY = "_reply_resent_round"  # in the work's usage: the round whose lost reply was asked for once more
+
+
+def resend_lost_reply(invocation: Any, error: Any, repaired: set) -> bool:
+    """Whether the same request goes once more after a whole reply was lost (``reply_end``).
+
+    It fits, and the provider holds its beginning at the mark it carries: any smaller view would write the whole
+    conversation there again. It goes unchanged, its account preference included, so a final answer admitted at a price
+    is still the admitted one. Once in a round, whose later calls share the caller's slot, also after a Pause and its
+    Resume; the next loss is an ordinary size refusal, which the caller answers with less."""
+    from ouroboros import llm_claudexor as transport
+
+    round_id = getattr(transport.current_physical_attempt_context(), "round_id", "")
+    usage = getattr(invocation.model_turn_state, "usage", {})
+    if (reply_end(error.begun_reply) != REPLY_LOST or "reply" in repaired or (round_id and usage.get(RESENT_ROUND_KEY) == round_id)
+            or transport._redo_allowed({})):  # the deadline and the caller's sends; a pinned sign-in is asked again as any other
+        return False
+    repaired.add("reply")
+    if round_id:
+        usage[RESENT_ROUND_KEY] = round_id
+    transport._note_reissued(invocation, "reply_lost")
+    return True
 
 
 def replied_row(source: str, rows: Any) -> Mapping[str, Any] | None:

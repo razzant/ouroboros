@@ -143,9 +143,23 @@ def wait_card_switched(waiter: Any, role: str, held: Any) -> bool:
     return bool(entry) and entry is not held
 
 
-def apply_wait_card_switch(ctx: Any, role: str, waiter: Any, held: Any) -> None:
+def apply_wait_card_switch(ctx: Any, usage: dict, role: str, waiter: Any, held: Any) -> None:
     """Apply a new owner choice before preparing its send; Retry and credential wakes keep the hold."""
     if wait_card_switched(waiter, role, held):
+        from ouroboros.llm_substitution import choose_again
+        from ouroboros.provider_models import claudexor_route, parse_claudexor_model, parse_model_route
+
+        entry = waiter.overrides[role]
+        model = str(entry.get("model") or "").strip()
+        route = parse_model_route(model, use_local=bool(entry.get("use_local")))
+        if route.valid and route.kind == "claudexor":
+            try:
+                # Use the same key as resolve_target, including for the built-in engine written @default.
+                key = claudexor_route(route.connection, *parse_claudexor_model(model))
+            except ValueError:
+                key = ""  # no matching send; route resolution reports the malformed id
+            if key:
+                choose_again(usage, key, str(entry.get("model_account_override") or ""))
         ctx.route_choice = route_choice.explicit("wait_card")
         if route_choice.primary_wait_holds(ctx, role):
             ctx.route_wait_on_primary = False

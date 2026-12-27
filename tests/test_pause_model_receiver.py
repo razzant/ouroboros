@@ -322,6 +322,61 @@ def test_completion_at_poll_boundary_wins_over_pause(monkeypatch, ending):
                 assert caught.value is failure
 
 
+def test_a_pause_names_only_the_send_it_interrupted_and_the_round_keeps_every_attempt(
+        subscription_setup, monkeypatch):  # noqa: F811 - the imported fixture
+    """A call without a turn, such as a caption: the engine was replaced before its first upload, the request built again
+    went out, and then the Pause came. Only that one may still answer or cost; the released one stays in the usage."""
+    from ouroboros import budget_pause
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.loop_round_limits import _handle_model_wait_control
+    from tests._budget_pause_exact_helpers import _loop_ctx
+    from tests._native_model_testing import MODEL, result
+
+    root, gateway, client = subscription_setup
+    gateway.results = [result()]
+    monkeypatch.setattr("ouroboros._usage_wait.ABANDON_POLL_SEC", .01)
+    write_task_result(root, "task-one", "running", root_task_id="task-one")
+    sent, release, replaced = threading.Event(), threading.Event(), iter([True])
+    upload, receive = gateway.upload_model_request, gateway.get_model_result
+
+    def replaced_once(*args, **kwargs):
+        if next(replaced, False):
+            raise ClaudexorUnavailable("daemon_descriptor_changed", "The engine was replaced before the upload.")
+        return upload(*args, **kwargs)
+
+    def held(*args, **kwargs):
+        sent.set()
+        assert release.wait(60)
+        return receive(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "upload_model_request", replaced_once)
+    monkeypatch.setattr(gateway, "get_model_result", held)
+
+    async def run():
+        with receiver_abandonable():
+            receiver = asyncio.create_task(asyncio.to_thread(client.chat, [{"role": "user", "content": "Describe it."}], MODEL))
+            try:
+                assert await asyncio.to_thread(sent.wait, 30)
+                owner_pause.install_fence(root, "task-one", request_id="pause")
+                with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
+                    await asyncio.wait_for(receiver, 60)
+            finally:
+                release.set()
+            await asyncio.wait_for(asyncio.wrap_future(caught.value.model_sender_future), 60)
+            return caught.value
+
+    error = asyncio.run(run())
+    rows = attempt_rows_in_start_order(root)
+    assert [row["state"] for row in rows] == ["released", "settled"] and len(gateway.creates) == 1
+    unsent, interrupted = (row["attempt_id"] for row in rows)
+    assert error.receiver_abandoned and error.ledger_attempt_ids == [interrupted]
+    ctx, limits = _loop_ctx(root, "task-one")
+    monkeypatch.setattr(budget_pause, "enter_owner_pause", lambda _limits: None)
+    assert _handle_model_wait_control(limits, error) is None
+    assert ctx._abandoned_model_attempts == [interrupted]
+    assert limits.accumulated_usage["ledger_attempt_ids"] == [unsent, interrupted]
+
+
 @pytest.mark.parametrize(("late", "retention_fails"), [("answer", False), ("answer", True), ("refusal", False)])
 def test_subscription_chat_pause_preserves_late_receipt_without_adopting_it(
         subscription_setup, monkeypatch, late, retention_fails):  # noqa: F811 - the imported fixture

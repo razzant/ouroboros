@@ -1406,6 +1406,7 @@ _SUBSTITUTION_DISPOSITIONS = {
     "admitted_candidate": "this send was already admitted, so the round was not asked again",
     "send_budget_spent": "this caller had no send left, so the round was not asked again",
     "deadline_spent": "the task's own time was spent, so the round was not asked again",
+    "engine_not_reached": "the answer was not accepted, and no engine took the request that asked again",
 }
 
 
@@ -1421,11 +1422,12 @@ def emit_model_substitution(
     The sentence names what actually happened — a recovered redo and a refusal
     are different facts and must not share one wording.
     """
-    rows = accumulated_usage.get("_model_substitutions")
+    from ouroboros.llm_substitution import round_substitutions
+
     notified = accumulated_usage.setdefault("_model_substitution_notified", [])
-    if emit_progress is None or not isinstance(rows, list):
+    if emit_progress is None:
         return
-    for row in rows:
+    for row in round_substitutions(accumulated_usage):
         requested, observed = str(row.get("requested") or ""), str(row.get("observed") or "")
         if not requested or not observed or requested in notified:
             continue

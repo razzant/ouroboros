@@ -486,6 +486,8 @@ CALLER_BOUNDS: contextvars.ContextVar[dict] = contextvars.ContextVar("ouroboros_
 # One call's own scope, like its physical capture: never copied into a helper's context.
 _DEFERRED: contextvars.ContextVar[tuple["ResourceDeferral", ...]] = contextvars.ContextVar(
     "ouroboros_model_wait_deferred", default=())
+# What one waitable call keeps from before a wait for after it, when no turn's usage does (``llm_substitution``).
+WAITED_CALL: contextvars.ContextVar[dict | None] = contextvars.ContextVar("ouroboros_waited_call", default=None)
 
 
 def copy_wait_context() -> contextvars.Context:
@@ -1508,6 +1510,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         return route
 
     def begin_wait(context, receiver, error, values, attempts, quota_ids):
+        if attempts and not getattr(error, "receiver_abandoned", False):  # an abandoned call names only what may still run
+            error.ledger_attempt_ids = list(dict.fromkeys([*attempts, *(getattr(error, "ledger_attempt_ids", None) or ())]))
         error.model_role_route = route_projection(values)
         propagate_model_control(error)
         api_key_refusal(values, error=error)
@@ -1516,10 +1520,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         error.unstarted_quota_attempt_ids = quota_ids
         if not can_wait(context, receiver, error, values):
             raise
-        attempts.extend(getattr(error, "ledger_attempt_ids", []))
-        attempt_id = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", "")
-        if attempt_id:
-            attempts.append(attempt_id)
+        last = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", "")
+        attempts[:] = dict.fromkeys(filter(None, [*attempts, *(getattr(error, "ledger_attempt_ids", None) or ()), last]))
         return quota_ids
 
     def api_key_refusal(values, **outcome):
@@ -1539,10 +1541,11 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         context = current_model_wait()
         if context is None:
             return function(**{client_parameter: receiver, **values})
-        attempts = []
+        attempts, kept = [], {}
         quota_ids = ()
         preparation = prepare(context, values)
         while True:
+            waited = WAITED_CALL.set(kept)
             try:
                 with prepared_call_scope(preparation) as values:
                     values = with_control(context, values)
@@ -1556,6 +1559,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                 quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids)
                 values = context.wait(receiver, error, values)
                 preparation = context.reprepare(values["model_role"], values)
+            finally:
+                WAITED_CALL.reset(waited)
     return waitable
 
 

@@ -2,15 +2,18 @@
 
 The engine is a scripted one behind the REAL gateway (``_Engine`` over ``real_engine``), so a check reads what left this
 side: the bytes of an upload's PUT, the query of an operation or a catalog read. The contract is Claudexor's own:
-``options.cachePrefixMessages`` (how many leading messages the next request repeats), ``options.promptCacheTtl``, and
-``includeModelLimits`` with a result's ``modelLimits`` and a catalog row's ``limitsObservation``."""
+``options.cachePrefixMessages`` (how many leading messages the next request repeats), ``options.promptCacheTtl``,
+``options.cacheSystemMessages`` (how many leading system messages stand before the changing one, which it caches apart),
+and ``includeModelLimits`` with a result's ``modelLimits`` and a catalog row's ``limitsObservation``."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 import hashlib
 import itertools
 import json
+import pathlib
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -25,7 +28,8 @@ from ouroboros.context_budget import bound_host_row
 from ouroboros.context_fit import seal_task_transcript
 from ouroboros.gateways import claudexor_metadata
 from ouroboros.llm_capability_policy import model_catalog
-from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_IN_SYSTEM, STABLE_PREFIX_BLOCKS_KEY
+from ouroboros.llm_routing import resolve_target
 from ouroboros.loop_messages import CONTEXT_FACTS_HEADER, CONTEXT_FACTS_NAME
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.observability import persist_call
@@ -36,10 +40,14 @@ from tests._native_model_testing import (
 from tests._native_model_testing import live_wait as live_wait  # noqa: F401 - fixture
 from tests._native_model_testing import main_call as main_call  # noqa: F401 - fixture
 from tests._native_model_testing import setup as setup  # noqa: F401 - fixture
+from tests._usage_store_testing import attempt_rows_in_start_order
 
 BOTH = PREFIX, LIFETIME = ("cachePrefixMessages", "promptCacheTtl")
+SHARED = "cacheSystemMessages"
+ALL = (*BOTH, SHARED)
 LISTED = CLAUDE.partition("=")[2]
 ROW = {"id": LISTED, "supportedOptions": ["reasoningEffort", *BOTH]}
+APART = {**ROW, "supportedOptions": ["reasoningEffort", *ALL]}  # the row of an engine that caches the memory apart
 CREATE, LOOKUP, CATALOG = "/v2/model-operations", "/v2/model-operations/lookup", "/v2/model-sources/:id/models"
 LIMITS = {"model": "claude-opus-5-6", "contextWindow": 1_000_000, "maxOutputTokens": 64_000}
 MARK = {"cache_control": {"type": "ephemeral"}}
@@ -72,12 +80,13 @@ class _Again(list):
 
 class _Engine(dict):
     """One scripted engine: ``sent`` keeps each request exactly as its PUT carried it, ``steps`` what the operations
-    answer in turn, ``view`` its accounts' Claude Code catalogs (``None``: an account it has not read)."""
+    answer in turn (a bare problem: refused before any start), ``view`` its accounts' Claude Code catalogs (``None``: an
+    account it has not read), ``ended`` how every operation ends where its answer does not say it."""
 
     def __init__(self, *accounts, operations=None, build=("7.2.0", "build-one")):
         listed = _operations(CREATE, LOOKUP, CATALOG) if operations is None else operations
         super().__init__(operations=_Again([{"operations": listed}]))
-        self.sent, self.steps, self.build = [], [], build
+        self.sent, self.steps, self.build, self.ended = [], [], build, ""
         self.view = {"source": "claude", "partial": False, "accounts": [
             {"credentialProfileId": f"login-{at}", "availability": "available", "problem": None,
              "catalog": None if rows is None else {"source": "claude", "models": rows}}
@@ -105,11 +114,14 @@ class _Engine(dict):
             return httpx.Response(200, json={"purpose": "model", **ref(f"res-{at}", self.sent[at])}
                                   if step == "finalize" else {"uploadId": name, "state": "open"})
         answer = self.steps[at] if at < len(self.steps) else _answered()
+        if "outcome" not in answer:
+            return httpx.Response(200, json={"id": f"op-{at}", "state": "failed", "problem": answer, "response": {
+                "state": "absent"}, "dispatch": {"state": "not_started", "startedAt": None}})
         body = json.dumps(answer, ensure_ascii=False).encode("utf-8")
         if step == "result":
             return httpx.Response(200, content=body)
         return httpx.Response(200, json={
-            "id": f"op-{at}", "state": "succeeded" if answer["outcome"] == "completed" else "failed",
+            "id": f"op-{at}", "state": self.ended or ("succeeded" if answer["outcome"] == "completed" else "failed"),
             "dispatch": {"state": "response_received", "route": answer["route"]},
             "response": {"state": "acknowledged" if step == "ack" else "ready", "ref": ref(f"out-{at}", body)},
             "problem": answer["problem"]})
@@ -134,8 +146,33 @@ def connected(tmp_path, monkeypatch):
         monkeypatch.setattr(transport, "owned_engine_version", _turn_engine)
         return asked
 
-    monkeypatch.setattr(source, "_OFFERED", {})
+    for answers in ("_OFFERED", "_LISTED"):
+        monkeypatch.setattr(source, answers, {})
     monkeypatch.delenv("OUROBOROS_PROMPT_CACHE_TTL", raising=False)
+    return connect
+
+
+@pytest.fixture
+def tunnelled(connected, monkeypatch):
+    """``tunnelled(engine)``: a target of ``engine`` behind the tunnel ``vps``, and the paths it is asked. The published
+    facts are the tunnel's own file: they go on naming the build that served when it was opened."""
+    def connect(engine):
+        asked, place = connected(engine), {"ssh_host": "vps.invalid", "engine_home": "~/.claudexor/v3"}
+        file = pathlib.Path(connected.open()._endpoint.descriptor_path)
+        file.write_text(json.dumps({**json.loads(file.read_text(encoding="utf-8")), **place, "connection": "vps", "store": "srv-store",
+                                    "principal": "me", "engine_version": engine.build[0], "engine_build_sha": engine.build[1]}), encoding="utf-8")
+
+        def opened(*_args, **_kwargs):
+            gateway = connected.open()
+            gateway.engine_ref = remote_engines.remote_ref(remote_engines.published("vps"))
+            return gateway
+
+        monkeypatch.setattr(remote_engines, "_tunnel_dir", lambda *_args: file.parent)
+        monkeypatch.setattr(remote_engines, "gateway", opened)
+        monkeypatch.setattr("ouroboros.remote_recipients.admit_send", lambda *_args, **_kwargs: None)  # the owner consented
+        return resolve_target(CLAUDE.replace("::", "@vps::"), {remote_engines.ENGINE_CONNECTIONS_KEY: [
+            {"name": "vps", **place, "trusted": True}]}), asked
+
     return connect
 
 
@@ -147,6 +184,10 @@ def _prefix(raw, count):
         _row, at = json.JSONDecoder().raw_decode(text, at)
         at += 1  # the comma after a row, or the end of the list
     return text[start:at - 1]
+
+
+def _blocks(*texts):
+    return [{"type": "text", "text": text} for text in texts]
 
 
 def _rounds(count):
@@ -171,7 +212,8 @@ def _rounds(count):
 
 @pytest.fixture
 def main_rounds(main_call, connected, monkeypatch):
-    """``main_rounds(engine, *replies)``: Main's own round loop on Claude Code, each round answered in turn."""
+    """``main_rounds(engine, *replies)``: Main's own round loop on Claude Code, each round answered in turn; ``system``:
+    the blocks of its system message, the changing one last; ``sent``: how many requests reach the engine, if fewer."""
     ctx, _simulated, owner, events, _decide, _observed = main_call
     for key, value in {"OUROBOROS_CONTEXT_MODE": "max", "OUROBOROS_TASK_REVIEW_MODE": "off", "OUROBOROS_SAFETY_MODE": "off",
                        "OUROBOROS_MAX_ROUNDS": "6", "MCP_ENABLED": "false", "OUROBOROS_IMAGE_INPUT_MODE": "inline",
@@ -185,17 +227,19 @@ def main_rounds(main_call, connected, monkeypatch):
         {"model": CLAUDE, "provider": "claudexor"}, evidence))
     plan = replace(ctx.context_fit_plan, model=CLAUDE, route_fp="claude", model_route={
         "source": "claude", "credentialProfileId": "claude-login", "accountFingerprint": None, "model": LISTED})
-    ctx.messages[:] = plan.messages_for("max")
     ctx.active_model = CLAUDE
     tools = _loop_tools(ctx, owner)
     tools._ctx.task_model_override, tools._ctx.task_metadata = CLAUDE, {"model_role": "main"}
     tools._ctx.model_wait_context = owner
+    monkeypatch.setattr("ouroboros.loop_llm_call._sleep_within_deadline", lambda *_a, **_k: True)
 
-    def run(engine, *replies):
+    def run(engine, *replies, system="MAX_SYSTEM", sent=None):
         connected(engine)
         engine.steps += replies
-        text, _usage, _trace = run_simulated_model_loop(ctx, tools, events, plan)
-        assert len(engine.sent) == len(replies), text
+        started = replace(plan, max_projection=replace(plan.max_projection, system_content_json=json.dumps(system)))
+        ctx.messages[:] = started.messages_for("max")
+        text, _usage, _trace = run_simulated_model_loop(ctx, tools, events, started)
+        assert len(engine.sent) == (len(replies) if sent is None else sent), text
         return text
 
     run.root, run.ctx, run.tools, run.owner, run.events, run.plan = ctx.drive_root, ctx, tools, owner, events, plan
@@ -221,6 +265,31 @@ def test_main_names_the_history_its_next_round_repeats_byte_for_byte(main_rounds
         assert clock["content"].startswith(CLOCK_NOTE_PREFIX)
         assert request["options"][LIFETIME] == "1h"
     assert not any(b"cache_control" in raw for raw in engine.sent)
+
+
+def test_a_fold_changes_no_byte_up_to_the_end_of_the_memory(main_rounds):
+    """Two reads, a fold and an answer, on an engine that caches the memory apart. Every request opens with the same
+    bytes up to the memory's own row; the folded one rewrites only what follows, and names its newest closed row."""
+    engine = _Engine([APART])
+    for name in ("one", "two"):
+        (main_rounds.root / f"{name}.md").write_text(f"{name}\n" * 4_000, encoding="utf-8")
+    reads = [_answered(f"Reading {name}.", [("read_file", {"path": f"{name}.md"})]) for name in ("one", "two")]
+    fold = _answered("Folding.", [("compact_context", {"working_note": "Both files are read.", "keep_unit_ids": []})])
+    system = _blocks("Constitution.", "Who I am.", "My memory now. " * 1_000)
+    assert main_rounds(engine, *reads, fold, _answered("Done."), system=system) == "Done."
+    ahead, before, after = 2, *engine.requests[2:]
+    assert [request["options"][SHARED] for request in engine.requests] == [ahead] * 4
+    assert [row["role"] for row in after["messages"][:ahead + 2]] == ["system"] * (ahead + 1) + ["user"]
+    assert after["messages"][ahead]["content"].startswith("[SYSTEM NOTICE]\n" + HOST_CONTEXT_NOTICE_IN_SYSTEM)
+    assert len({_prefix(raw, ahead + 1) for raw in engine.sent}) == 1  # the rules, my story and the memory
+    ends = [request["options"][PREFIX] for request in (before, after)]
+    folded = [not any("one\n" in str(row["content"]) for row in request["messages"]) for request in (before, after)]
+    assert folded == [False, True] and ends[1] > ahead + 1
+    assert _prefix(engine.sent[2], ends[1]) != _prefix(engine.sent[3], ends[1])
+    for request, end in zip((before, after), ends):  # after the newest closed row, only this round's facts and clock
+        closed, facts, clock = (row["content"] for row in request["messages"][end - 1:])
+        assert facts.startswith(CONTEXT_FACTS_HEADER) and clock.startswith(CLOCK_NOTE_PREFIX)
+        assert not closed.startswith((CONTEXT_FACTS_HEADER, CLOCK_NOTE_PREFIX))
 
 
 def test_a_retry_after_a_size_refusal_keeps_the_boundary_its_next_round_repeats(main_rounds):
@@ -525,15 +594,53 @@ def test_each_option_is_sent_only_where_it_is_offered(connected, monkeypatch, tt
     assert _wire([SYSTEM, {**TASK, **MARK}, FACTS], offered, reasoning_effort="low")["options"] == {**sent, "reasoningEffort": "low"}
 
 
-def test_a_request_asked_again_repeats_its_boundary(setup, connected):
-    """Another model's answer is discarded and the round asked again from its stripped rows: the same history."""
-    engine = _Engine()
+@pytest.mark.parametrize("offered", [ALL, (SHARED,), BOTH])
+def test_the_memory_is_a_system_row_only_where_its_count_is_offered(offered):
+    """One canonical input, two forms: the memory's row changes its role and header, every other row stays. The count is
+    an option of its own, sent without the others and they without it, and only while there is a memory to set apart."""
+    (rows,), target = _rounds(1), {}
+    payload, apart = _wire(rows, offered, target), SHARED in offered
+    assert payload["options"] == {name: value for name, value in ((PREFIX, 3), (LIFETIME, "1h"), (SHARED, 1)) if name in offered}
+    header = HOST_CONTEXT_NOTICE_IN_SYSTEM if apart else HOST_CONTEXT_NOTICE_BEFORE_TASK
+    assert payload["messages"][1] == {"role": "system" if apart else "user", "content": f"[SYSTEM NOTICE]\n{header}\n\nMy memory now."}
+    assert target["wire_layout"].get("shared_system_rows") == (1 if apart else None)
+    older = _wire(rows, ())["messages"]
+    assert [*payload["messages"][:1], *payload["messages"][2:]] == [*older[:1], *older[2:]]
+    rows[0]["content"][-1]["text"] = " "
+    for bare in (rows, [SYSTEM, *rows[1:]]):
+        assert SHARED not in _wire(bare, offered, target)["options"] and "wire_layout" not in target
+
+
+@pytest.mark.parametrize("offered", [ALL, BOTH])
+def test_a_request_asked_again_repeats_its_boundary(setup, connected, offered):
+    """Another model's answer is discarded and the round asked again from its stripped rows: the same history, and the
+    same start in the same form, while they repeat byte for byte. Only the answer it accepts settles that form."""
+    engine, slot, held = _Engine([{**ROW, "supportedOptions": list(offered)}]), transport.ModelTurnState(), []
     engine.steps = [_answered(modelMismatch={"requested": "claude-opus-5-6", "observed": "claude-haiku-5-5"}), _answered()]
     connected(engine)
-    setup[2].chat(_rounds(2)[-1], CLAUDE, tools=TOOLS)
+    upload = engine["/v2/uploads"]
+    engine["/v2/uploads"] = lambda request: (held.append(dict(slot.layouts)), upload(request))[1]
+    _message, usage = setup[2].chat(_rounds(2)[-1], CLAUDE, tools=TOOLS, model_turn_state=slot)
+    assert held == [{}, {}] and slot.layouts == {"": source.SPLIT if SHARED in offered else source.UNSPLIT}
     first, again = engine.requests
     assert first["messages"] == again["messages"] and first["options"] == again["options"]
-    assert first["options"][PREFIX] == 7
+    counted = {SHARED: 1} if SHARED in offered else {}
+    assert first["options"] == {PREFIX: 7, LIFETIME: "1h", "reasoningEffort": "medium", **counted}
+    assert usage["wire_layout"] == {"system_prefix_split": True, "moved_blocks": 1, **({"shared_system_rows": 1} if counted else {})}
+
+    target, (rows,) = {}, _rounds(1)
+    sent = _wire(rows, offered, target)
+    layout = target["wire_layout"]
+    assert _wire([*sent["messages"], FACTS], offered, target)["options"] == sent["options"] and target["wire_layout"] == layout
+    for at, kept in ((0, {}), (1, {}), (2, counted)):  # other rules, another memory, another task
+        changed = copy.deepcopy(sent["messages"])
+        changed[at]["content"] = "Changed."
+        assert _wire(changed, offered, target)["options"] == {LIFETIME: "1h", **kept} and ("wire_layout" in target) is (at == 2)
+    for behind in ([{"role": "assistant", "content": "So far."}], []):  # no task behind the memory
+        target = {}
+        sent = _wire([rows[0], *behind], offered, target)
+        assert _wire([*sent["messages"], FACTS], offered, target)["options"] == sent["options"] == {LIFETIME: "1h", **counted}
+        assert target["wire_layout"] == layout
 
     target = {}
     stripped = _wire([SYSTEM, {**TASK, **MARK}, FACTS], target=target)["messages"]
@@ -573,6 +680,365 @@ def test_only_an_answered_request_with_the_same_history_holds_the_boundary():
     folded = [SYSTEM, {**TASK, "content": "The task, told shorter."}, *grown[2:]]
     assert _wire(folded, model_turn_state=slot)["options"][PREFIX] == 28
     assert PREFIX not in _wire(grown, offered=[LIFETIME], model_turn_state=slot)["options"]
+
+
+def _placed(request):
+    """How a request of ``_rounds`` carries the memory: its row's role, and the count of the system rows before it."""
+    return request["messages"][1]["role"], request["options"].get(SHARED)
+
+
+def _lists(*options):
+    return {"source": "claude", "models": [{**ROW, "supportedOptions": list(options)}]}
+
+
+@pytest.mark.parametrize("first, later, opened, kept, anew", [
+    pytest.param(ALL, BOTH, ("system", 1), ("system", None), ("user", None), id="withdrawn"),
+    pytest.param(BOTH, ALL, ("user", None), ("user", None), ("system", 1), id="offered later"),
+    pytest.param((), ALL, ("user", None), ("user", None), ("system", 1), id="after no option at all"),
+])
+def test_a_start_keeps_the_form_of_its_first_answer(setup, connected, first, later, opened, kept, anew):
+    """Another form would write the memory and the history again, so a start changes no row before its history once it
+    was answered, whatever a later engine lists; what that one does not list is not sent. A new start goes by the
+    catalog."""
+    engine, slot, rounds = _Engine(_lists(*first)["models"]), transport.ModelTurnState(), _rounds(2)
+    connected(engine)
+    for messages, state in ((rounds[0], slot), (rounds[1], slot), (rounds[1], transport.ModelTurnState())):
+        setup[2].chat(messages, CLAUDE, tools=TOOLS, model_turn_state=state)
+        engine.selected, engine.build = _lists(*later), ("7.2.1", "build-two")
+    assert [_placed(request) for request in engine.requests] == [opened, kept, anew]
+    assert _prefix(engine.sent[0], 2) == _prefix(engine.sent[1], 2)
+
+
+CUT = _answered("So far.", outcome="incomplete", problem={"code": "output_limit", "message": "Cut.", "retryable": False, "context": {}})
+
+
+@pytest.mark.parametrize("answer, ended, refusal, settles", [
+    pytest.param(_answered(), "", None, True, id="a whole answer"),
+    pytest.param(CUT, "", None, True, id="an answer cut short"),
+    pytest.param(_answered("", [("read_file", {})]), "", None, True, id="a call without words"),
+    pytest.param({**CUT, "message": {"role": "assistant", "content": ""}}, "", None, False, id="cut before its first word"),
+    pytest.param(_answered(message={"role": "assistant", "content": "", "refusal": "I can't help with that."}), "", None, False,
+                 id="a refusal alone"),
+    pytest.param({**CUT, "outcome": "failed"}, "", "provider_error", False, id="failed, its words kept"),
+    pytest.param(CUT, "cancelled", "provider_error", False, id="cancelled, its words kept"),
+    pytest.param(_answered(message=None, outcome="failed", problem={
+        "code": "context_overflow", "message": "The conversation exceeds the model's context window.", "retryable": False,
+        "context": {"terminalReason": "prompt_too_long", "failure": {
+            "cause": "context_overflow", "scope": "request", "generation": "not_started"}}}), "", "context_overflow", False,
+        id="refused by the provider"),
+    pytest.param(_lost(990_000, 0), "", "context_overflow", False, id="stopped by its program"),
+])
+def test_only_an_accepted_answer_settles_the_form_of_a_start(setup, connected, answer, ended, refusal, settles):
+    """A result the call rejects settles nothing, whatever words it holds, and neither does one its receipt calls no
+    answer: empty or a refusal alone. The provider alone measures the system part, so a split request that does not fit
+    comes back as its own refusal: the same ``context_overflow`` for the host, which then shrinks the request and may
+    choose the form again."""
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    engine, slot, refused = _Engine([APART]), transport.ModelTurnState(), None
+    engine.steps, engine.ended = [answer], ended
+    connected(engine)
+    try:
+        setup[2].chat(_rounds(1)[0], CLAUDE, tools=TOOLS, model_turn_state=slot)
+    except transport.ClaudexorModelError as error:
+        refused = classify_llm_exception(error).kind
+    assert _placed(engine.requests[0]) == ("system", 1) and len(engine.sent) == 1
+    assert (refused, slot.layouts) == (refusal, {"": source.SPLIT} if settles else {})
+
+
+def test_a_form_belongs_to_one_connection_of_claude_code(setup, connected):
+    """Codex on the same slot neither takes nor settles a form, and an answer on one engine settles none on another."""
+    engine, slot, (rows,) = _Engine([APART]), transport.ModelTurnState(), _rounds(1)
+    engine.steps = [result(), _answered()]
+    connected(engine)
+    setup[2].chat(rows, MODEL, tools=TOOLS, model_turn_state=slot)
+    assert _placed(engine.requests[0]) == ("user", None) and slot.layouts == {}
+    slot.layouts["vps"] = source.UNSPLIT
+    setup[2].chat(rows, CLAUDE, tools=TOOLS, model_turn_state=slot)
+    assert _placed(engine.requests[1]) == ("system", 1) and slot.layouts == {"": source.SPLIT, "vps": source.UNSPLIT}
+    for target, placed in (({"connection": "vps"}, ("user", None)), ({"connection": "nas"}, ("system", 1))):
+        assert _placed(_wire(rows, ALL, target, model_turn_state=slot)) == placed
+
+
+@pytest.mark.parametrize("answer, kept, others", [
+    pytest.param(503, ALL, (), id="no answer"),
+    pytest.param({"source": "claude", "models": [APART, {"id": "sonnet"}]}, ALL, (), id="a list not whole"),
+    pytest.param({"source": "claude", "models": [ROW, {"id": "sonnet"}]}, (), (), id="a list not whole that withdrew it"),
+    pytest.param(_lists(*BOTH), BOTH, BOTH, id="a fresh list without it"),
+])
+def test_a_silent_catalog_leaves_its_options_only_to_a_start_already_split(setup, connected, monkeypatch, answer, kept, others):
+    """For ten minutes from the last whole list of the same build, while no row read since took ``cacheSystemMessages`` away.
+    A new start, one that went out the other way and a caller without a turn send what they send an engine that offers
+    nothing, byte for byte. No read asks for every account."""
+    now = 1_000.0
+    monkeypatch.setattr(source, "time", SimpleNamespace(monotonic=lambda: now))
+    engine, split, (_first, rows) = _Engine([APART]), transport.ModelTurnState(), _rounds(2)
+    asked = connected(engine)
+
+    def sent(state):
+        setup[2].chat(rows, CLAUDE, tools=TOOLS, model_turn_state=state)
+        request = engine.requests[-1]
+        return request["messages"][1]["role"], {*request["options"]} & {*ALL}, request
+
+    assert sent(split)[:2] == ("system", {*ALL})
+    engine.selected, unsplit = answer, transport.ModelTurnState()
+    unsplit.layouts[""] = source.UNSPLIT
+    bare = _wire(rows, others, reasoning_effort="medium")
+    for now, build, lent in ((1_301.0, FIRST, kept), (1_600.0, FIRST, others),
+                             (1_301.0, SECOND, others)):  # another build is lent nothing of this one's
+        engine.build = build
+        assert sent(split)[:2] == ("system", {*lent})
+        for other in (transport.ModelTurnState(), unsplit, None):
+            role, options, request = sent(other)
+            assert (role, options) == ("user", {*others}) and request["messages"] == bare["messages"]
+    assert not [path for path in asked if "view=accounts" in path]
+
+
+FIRST, SECOND = ("7.2.0", "build-one"), ("7.2.1", "build-two")
+
+
+@pytest.mark.parametrize("answers", [True, False], ids=["the asked model answers", "another model answers again"])
+def test_an_engine_replaced_after_another_models_answer_ends_no_work(main_rounds, monkeypatch, answers):
+    """One redo allowed. Before it leaves, the engine gives way to another build that offers the same options. Main asks the
+    round again as a new call: the redo is not lost, and it is not given twice, which would buy a third answer."""
+    monkeypatch.setenv("OUROBOROS_SERVED_MODEL_REDOS", "1")
+    other = _answered("From another model.", modelMismatch={"requested": "claude-opus-5-6", "observed": "claude-haiku-5-5"})
+    engine, path = _Engine([APART]), f"{CREATE}/op-0/result"
+    read = engine[path]
+    engine[path] = lambda request: (setattr(engine, "build", SECOND), read(request))[1]
+    text = main_rounds(engine, other, *([_answered("Done.")] if answers else [other, other]), sent=2)
+    assert text == "Done." if answers else "From another model." not in text
+    assert [row["state"] for row in attempt_rows_in_start_order(main_rounds.root)] == ["settled", "released", "settled"]
+    assert [row["provider_code"] for row in _causes(main_rounds.root, "llm_api_error")] == [
+        "daemon_descriptor_changed", *([] if answers else ["model_substituted"])]
+    assert main_rounds.tools._ctx.model_turn_state.usage["_model_substitution_notified"] == ["claude-opus-5-6"]
+
+
+@pytest.mark.parametrize("first, build, later, sent, unsent", [
+    pytest.param(ALL, SECOND, ALL, ALL, 1, id="which offers the same"),
+    pytest.param(ALL, SECOND, BOTH, BOTH, 1, id="which does not cache the memory apart"),
+    pytest.param(ALL, SECOND, (), (), 1, id="which offers nothing"),
+    pytest.param(BOTH, SECOND, (LIFETIME,), (LIFETIME,), 1, id="which lacks an older option"),
+    pytest.param(ALL, FIRST, (), ALL, 0, id="by itself: a restart"),
+    pytest.param(BOTH, None, (), BOTH, 0, id="by one unproven, with the older options"),
+    pytest.param(ALL, None, (), (), 1, id="by one unproven, with the count"),
+])
+def test_an_engine_replaced_before_the_upload_is_sent_nothing_built_for_the_earlier_one(
+        main_rounds, monkeypatch, first, build, later, sent, unsent):
+    """An engine refuses the whole request for an option it does not know. The one that listed these was replaced after
+    Main built its round: no byte goes, the attempt is released, and the round goes once, as the new one takes it."""
+    engine, request = _Engine(_lists(*first)["models"]), transport._request
+
+    def building(*args):
+        payload = request(*args)
+        engine.build, engine.selected = build, _lists(*later)
+        return payload
+
+    monkeypatch.setattr(transport, "_request", building)
+    assert main_rounds(engine, _answered("Done."), system=_blocks("Constitution.", "My memory now.")) == "Done."
+    assert {*engine.requests[0]["options"]} & {*ALL} == {*sent}
+    attempts = attempt_rows_in_start_order(main_rounds.root)
+    assert [row["state"] for row in attempts] == ["released"] * unsent + ["settled"], attempts
+
+
+@pytest.mark.parametrize("build, answer, offered, reads", [
+    pytest.param(SECOND, _lists(*BOTH), BOTH, (2, 2), id="which does not cache the memory apart"),
+    pytest.param(SECOND, _lists(*ALL), ALL, (2, 2), id="which offers the same"),
+    pytest.param(SECOND, 503, (), (2, 3), id="whose catalog is silent"),
+    pytest.param(None, _lists(*ALL), (), (1, 1), id="which proves no build"),
+])
+def test_an_engine_replaced_behind_its_tunnel_costs_one_unsent_request(setup, tunnelled, build, answer, offered, reads):
+    """The address, the store and the published build stay the earlier engine's. One request built for it goes nowhere;
+    the next preparation asks the engine that answers now, once, and neither the earlier list nor its reserve returns.
+    One that proves no build is not asked and gets none of the options. A request still on its way with the earlier
+    options goes nowhere either, and leaves the fresh answer alone."""
+    engine, slot, (_first, rows) = _Engine([APART]), transport.ModelTurnState(), _rounds(2)
+    target, asked = tunnelled(engine)
+
+    def send(target, read_by_now):
+        try:
+            transport.chat_claudexor(dict(target), copy.deepcopy(rows), TOOLS, model_turn_state=slot)
+            refused = None
+        except transport.ClaudexorModelNotDispatched as error:
+            refused = error.code
+        assert sum("model-sources" in path for path in asked) == read_by_now
+        return refused, len(engine.sent)
+
+    earlier = transport.prepare_processing_target(dict(target))
+    assert send(target, 1) == (None, 1) and _placed(engine.requests[0]) == ("system", 1)
+    engine.build, engine.selected = build, answer
+    assert send(target, 1) == ("daemon_descriptor_changed", 1)
+    assert send(target, reads[0]) == (None, 2)
+    assert engine.requests[1]["messages"][1]["role"] == "system" and {*engine.requests[1]["options"]} & {*ALL} == {*offered}
+    assert send(earlier, reads[0]) == ("daemon_descriptor_changed", 2)
+    assert send(target, reads[1]) == (None, 3)  # an answer is kept; a silent catalog is asked each time
+    assert engine.requests[2]["options"] == engine.requests[1]["options"]
+    assert remote_engines.published("vps")["engine_build_sha"] == FIRST[1]
+
+
+@pytest.mark.parametrize("connection, builds, ends", [
+    pytest.param("", 2, "", id="this computer's"),
+    pytest.param("vps", 2, "", id="a server's"),
+    pytest.param("", 2, "replaced again", id="replaced again: one more build in a call, no more"),
+    pytest.param("", 1, "out of time", id="no time left"),
+    pytest.param("", 1, "one exact send", id="a caller that has this one send"),
+])
+def test_a_call_without_a_turn_is_built_once_more_for_the_engine_that_took_over(
+        setup, connected, tunnelled, monkeypatch, connection, builds, ends):
+    """Another call's handshake met the new build after this one's own. That is known here without a request, and the
+    options were listed by the earlier build: a helper's or a reviewer's call goes once, in the new one's form, within
+    the time and the sends it has. Else it ends as it did, and nothing was sent."""
+    from ouroboros.transport_custody import single_physical_send
+
+    engine, (rows,), build = _Engine([APART]), _rounds(1), transport._request
+    target, asked = tunnelled(engine) if connection else (resolve_target(CLAUDE, {}), connected(engine))
+    built, clock = [], transport.time
+
+    def admitted(*_args, **_kwargs):
+        if engine.build == FIRST or ends == "replaced again":
+            engine.build, engine.selected = (*SECOND[:1], f"build-{len(built) + 1}"), _lists(*BOTH)
+            connected.open()
+        if ends == "out of time":
+            monkeypatch.setattr(transport, "time", SimpleNamespace(sleep=clock.sleep, monotonic=lambda: clock.monotonic() + 60))
+
+    monkeypatch.setattr("ouroboros.remote_recipients.admit_send", admitted)
+    monkeypatch.setattr(transport, "_request", lambda *args: built.append(build(*args)) or built[-1])
+    only = single_physical_send(lambda _reservation: None) if ends == "one exact send" else contextlib.nullcontext()
+    with only, pytest.raises(transport.ClaudexorModelNotDispatched) if ends else contextlib.nullcontext() as refused:
+        transport.chat_claudexor(dict(target), rows, TOOLS, timeout=50)
+    assert len(built) == builds == sum("model-sources" in path for path in asked)
+    states = [row["state"] for row in attempt_rows_in_start_order(setup[0])]
+    if ends:
+        assert (refused.value.code, engine.sent, states) == ("daemon_descriptor_changed", [], ["released"] * builds)
+    else:
+        (request,) = engine.requests
+        assert _placed(request) == ("user", None) and {*request["options"]} & {*ALL} == {*BOTH}
+        assert states == ["released", "settled"]
+
+
+OTHER = _answered(modelMismatch={"requested": "claude-opus-5-6", "observed": "claude-haiku-5-5"})
+SPENT = {"code": "credential_pool_exhausted", "message": "Every compatible account is at its limit.", "retryable": False,
+         "context": {"source": "claude", "poolCause": "quota"}}
+
+
+@pytest.fixture
+def replacing(monkeypatch):
+    """``replacing(engine, *builds)``: another build takes over once the request of each numbered build is made."""
+    def arm(engine, *at):
+        build, made = transport._request, itertools.count(1)
+
+        def request(*args):
+            payload = build(*args)
+            if next(made) in at:
+                engine.build = (SECOND[0], f"build-{len(engine.sent)}-{next(names)}")
+            return payload
+
+        names = itertools.count()
+        monkeypatch.setattr(transport, "_request", request)
+
+    monkeypatch.setenv("OUROBOROS_SERVED_MODEL_REDOS", "1")
+    return arm
+
+
+@pytest.mark.parametrize("before, replaced, replies, ended", [
+    pytest.param(1, (3,), [_answered("[]")], "", id="and the call goes on"),
+    pytest.param(1, (3,), [OTHER], "model_substituted", id="and another model answers again"),
+    pytest.param(1, (3, 4), [], "daemon_descriptor_changed", id="twice"),
+    pytest.param(0, (2, 3), [], "daemon_descriptor_changed", id="twice in its first round"),
+])
+def test_a_reviewers_round_paid_for_before_a_quota_wait_is_not_begun_anew_after_it(
+        live_wait, connected, replacing, monkeypatch, before, replaced, replies, ended):
+    """One redo allowed. A round is answered by another model and paid for; its redo finds the quota spent, the call waits
+    for it, and then the engine is replaced before the upload. The call builds its request again itself and still has the
+    one redo it did not get to use, never a new one: the round buys at most two answers. The reviewer asks once a round,
+    and every attempt of the round stays on its answer or its refusal. A round that bought an answer was sent, though its
+    last attempt was not and no round came ``before``: its seat ends settled, never as one that may be bought anew for $0."""
+    from unittest.mock import Mock
+
+    from ouroboros.review_custody import _review_exception_projection, _ReviewAttemptHistory
+    from ouroboros.review_execution import ReviewAssignment
+    from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
+    from ouroboros.review_records import ReviewRequest
+    from ouroboros.review_substrate import ReviewSlot
+
+    root, _simulated, client, _controller, _events, _decide = live_wait
+    engine, subject, asked, chat = _Engine([APART]), root / "subject", [], client.chat
+    subject.mkdir(parents=True)
+    (subject / "one.md").write_text("one", encoding="utf-8")
+    engine.steps = [*[_answered("Reading.", [("read_file", {"path": "one.md"})])] * before, OTHER, SPENT, *replies]
+    connected(engine)
+    replacing(engine, *replaced)
+    monkeypatch.setattr(client, "claudexor_model_sources", lambda: {"sources": []})
+    monkeypatch.setattr(client, "claudexor_model_catalog", lambda *_a, **_kw: {"source": "claude", "models": [{"id": LISTED}]})
+
+    def ask(**kwargs):
+        asked.append(None)
+        message, usage = chat(**kwargs)
+        asked[-1] = usage["ledger_attempt_ids"]
+        return message, usage
+
+    monkeypatch.setattr(client, "chat", ask)
+    reviewer = NativeToolRoundReviewExecutor(ReviewAssignment(
+        ReviewRequest(surface="multi_model_review", goal="Review", task_id="task-one", session_root=str(subject),
+                      session_task="Read one.md and review it.", policy={"output_contract": "JSON array of findings"}),
+        ReviewSlot("critic", CLAUDE, subagent_id="critic"), call_id="episode"), llm=client)
+    observed = Mock(wraps=reviewer._observe_sent_view)
+    monkeypatch.setattr(reviewer, "_observe_sent_view", observed)
+    seen = []
+    reviewer.usage_observer = lambda usage: seen.append(list(usage["ledger_attempt_ids"]))
+    if ended:
+        with pytest.raises(transport.ClaudexorModelError) as raised:
+            reviewer.execute()
+        custody, history = reviewer.failure_custody(), _ReviewAttemptHistory()
+        assert (raised.value.code, custody["native_end_reason"], custody["native_rounds"]) == (ended, "transport_error", before + 1)
+        history.observe(raised.value)
+        facts, _dispatch, _status, state, code = _review_exception_projection(raised.value, custody, history, {})
+        assert (state, code, facts["physical_attempt_state"]) == ("settled", ended, "settled")
+        if ended == "daemon_descriptor_changed":
+            # Only an earlier attempt went out. The last prepared view (possibly for another account) did not.
+            assert observed.call_count == before and custody["native_transcript_chars"] is None
+    else:
+        assert reviewer.execute().raw_text == "[]"
+    attempts = attempt_rows_in_start_order(root)
+    assert [row["state"] for row in attempts] == [
+        *["settled"] * before, "settled", "released", *["released"] * len(replaced), *["settled"] * len(replies)]
+    assert len(asked) == before + 1 and len(engine.sent) == before + 2 + len(replies)
+    assert (raised.value.ledger_attempt_ids if ended else asked[-1]) == [row["attempt_id"] for row in attempts[before:]]
+    assert attempts[before]["model_response"] == {"outcome": "failed", "cause": "model_substituted"}
+    if ended:  # what the round paid for is counted for the reviewer, an attempt that sent nothing is not
+        assert seen[before:] == [[row["attempt_id"]] for row in attempts[before:] if row["state"] == "settled"]
+
+
+def test_mains_refusal_after_a_quota_wait_names_what_the_round_paid_for_before_it(main_rounds, replacing, monkeypatch):
+    """Main keeps its turn, so it builds the round again itself. Its record of the refused call still leads to the answer of
+    another model that was paid for before the wait."""
+    engine = _Engine([APART])
+    replacing(engine, 2)
+    monkeypatch.setattr(main_rounds.ctx.llm, "claudexor_model_sources", lambda: {"sources": []})
+    monkeypatch.setattr(main_rounds.ctx.llm, "claudexor_model_catalog", lambda *_a, **_kw: {
+        "source": "claude", "models": [{"id": LISTED}]})
+    assert main_rounds(engine, OTHER, SPENT, _answered("Done.")) == "Done."
+    paid, unsent, replaced, answered = attempt_rows_in_start_order(main_rounds.root)
+    assert [row["state"] for row in (paid, unsent, replaced, answered)] == ["settled", "released", "released", "settled"]
+    (refused,) = _causes(main_rounds.root, "llm_api_error")
+    assert refused["provider_code"] == "daemon_descriptor_changed"
+    assert refused["ledger_attempt_ids"] == [row["attempt_id"] for row in (paid, unsent, replaced)]
+    assert paid["model_response"] == {"outcome": "failed", "cause": "model_substituted"}
+
+
+def test_a_remote_engine_is_known_by_its_whole_identity(connected, tunnelled):
+    """The same version and build under another store or address is another engine; what a connection serves by name is
+    no proof of who answers."""
+    target, _asked = tunnelled(_Engine([APART]))
+    target, options = transport.prepare_processing_target(target), {"options": {PREFIX: 3}}
+    source.refuse_replaced_engine(target, options, remote_engines.gateway("vps"))
+    for changed in ({"store": "another"}, {"ssh_host": "nas.invalid"}, {"kind": "local"}):
+        other = remote_engines.gateway("vps")
+        other.engine_ref.update(changed)
+        with pytest.raises(transport.ClaudexorUnavailable) as refused:
+            source.refuse_replaced_engine(target, options, other)
+        assert refused.value.code == "daemon_descriptor_changed"
+        source.refuse_replaced_engine(target, {"options": {"reasoningEffort": "high"}}, other)  # none of its options
 
 
 @pytest.mark.parametrize("stated, bindings", [
@@ -664,22 +1130,114 @@ def test_a_round_states_how_long_claude_code_keeps_its_cache(main_rounds, report
     assert f"served by account claude-login, cache TTL {stated}]" in facts, facts
 
 
-def test_every_way_to_send_a_round_names_the_same_boundary(setup, connected, monkeypatch):
-    """The ordinary send, and the wrap-up candidate a forced answer is priced from before it is sent."""
-    engine, built, request = _Engine(), [], transport._request
+@pytest.mark.parametrize("offered", [ALL, BOTH])
+def test_every_way_to_send_a_round_names_the_same_boundary(setup, connected, monkeypatch, offered):
+    """The ordinary send, and the wrap-up candidate a forced answer is priced from before it is sent, which settles no
+    form of the start by itself."""
+    engine, built, request, slot = _Engine(_lists(*offered)["models"]), [], transport._request, transport.ModelTurnState()
     connected(engine)
     monkeypatch.setattr(transport, "_request", lambda *args: built.append(request(*args)) or built[-1])
     messages, client = _rounds(2)[-1], setup[2]
-    client.chat(messages, CLAUDE, tools=TOOLS, reasoning_effort="high")
-    task_pacing.prospective_wrapup_attempt_request(llm=client, messages=messages, model=CLAUDE, reasoning_effort="high",
-                                                   tools=TOOLS, cache_affinity="")
-    assert len(engine.sent) == 1
-    assert built[0]["options"] == {PREFIX: 7, LIFETIME: "1h", "reasoningEffort": "high"}
-    assert built[0] == built[1]
+
+    def priced():
+        task_pacing.prospective_wrapup_attempt_request(llm=client, messages=messages, model=CLAUDE, reasoning_effort="high",
+                                                       tools=TOOLS, cache_affinity="", model_turn_state=slot)
+
+    priced()
+    assert slot.layouts == {} and engine.sent == []
+    client.chat(messages, CLAUDE, tools=TOOLS, reasoning_effort="high", model_turn_state=slot)
+    assert slot.layouts == {"": source.SPLIT if SHARED in offered else source.UNSPLIT} and len(engine.sent) == 1
+    priced()
+    assert built[0]["options"] == {PREFIX: 7, LIFETIME: "1h", "reasoningEffort": "high", **({SHARED: 1} if SHARED in offered else {})}
+    assert built[0] == built[1] == built[2]
 
 
-def _offered(model=LISTED):
-    return tuple(transport.prepare_processing_target({"source": "claude", "resolved_model": model})[source.CACHE_OPTIONS_KEY])
+def test_a_price_leaves_the_live_turn_as_it_is(setup, tunnelled):
+    """A forced answer is priced before it is sent, perhaps for another engine than the turn runs on. Nothing left yet, so
+    the turn keeps that engine, its identity and token, its boundary and its forms."""
+    engine, slot, (_first, rows) = _Engine([APART]), transport.ModelTurnState(), _rounds(2)
+    target, _asked = tunnelled(engine)
+    transport.chat_claudexor(dict(target), copy.deepcopy(rows), TOOLS, model_turn_state=slot)
+    slot.envelope = {"token": "the engine's own"}
+    held = [copy.deepcopy(getattr(slot, name)) for name in slot.__slots__]
+    task_pacing.prospective_wrapup_attempt_request(llm=setup[2], messages=rows, model=CLAUDE, reasoning_effort="high",
+                                                   tools=TOOLS, cache_affinity="", model_turn_state=slot)
+    assert [getattr(slot, name) for name in slot.__slots__] == held and all(held[:5]) and len(engine.sent) == 1
+
+
+def test_a_split_request_is_measured_with_its_memory_whole(setup, connected):
+    """The size a request is admitted at counts every row it carries, a system one too: with the memory in either place
+    it is the same size but for the two headers, and a window too small refuses it before anything is sent."""
+    from ouroboros.llm_attempt import main_context_fit_refusal
+    from ouroboros.usage_accounting import PhysicalAttemptContext, bind_physical_attempt_context
+
+    (rows,), memory, sizes = _rounds(1), "What I remember now. " * 20_000, []
+
+    def measured(window):
+        fit = PhysicalAttemptContext("owner_max", "max", "cold_estimate", "claude", "one", None, window, False, False)
+        with bind_physical_attempt_context(fit):
+            return task_pacing.prospective_wrapup_attempt_request(
+                llm=setup[2], messages=rows, model=CLAUDE, reasoning_effort="high", tools=TOOLS, cache_affinity="")
+
+    for offered in (ALL, BOTH):
+        connected(_Engine(_lists(*offered)["models"]))
+        source._OFFERED.clear()
+        rows[0]["content"][-1]["text"] = "Short."
+        short = measured(1_000_000).prompt_tokens_bounded_estimate
+        rows[0]["content"][-1]["text"] = memory
+        whole = measured(1_000_000)
+        sizes.append(whole.prompt_tokens_bounded_estimate)
+        assert sizes[-1] - short >= len(memory) // 4 - 10 and main_context_fit_refusal(whole) is None
+        refused = main_context_fit_refusal(measured(sizes[-1]))  # a window it would fill, with no room for the answer
+        assert (refused["estimated_input_tokens"], refused["cause"]) == (sizes[-1], "known_window_prediction")
+    assert abs(sizes[0] - sizes[1]) < 40
+
+
+@pytest.mark.parametrize("held, before, after, late, placed", [
+    pytest.param({}, BOTH, ALL, False, ("system", 1), id="offered between"),
+    pytest.param({}, ALL, BOTH, False, ("user", None), id="withdrawn between"),
+    pytest.param({}, ALL, BOTH, True, ("user", None), id="withdrawn once the send was built"),
+    pytest.param({"": source.SPLIT}, BOTH, BOTH, False, ("system", None), id="a start that slept, split"),
+    pytest.param({}, ALL, ALL, False, ("system", 1), id="unchanged"),
+])
+def test_a_wrap_up_priced_in_another_form_goes_once_in_the_form_of_now(
+        setup, connected, monkeypatch, held, before, after, late, placed):
+    """The forced final is priced, then sent. An engine that took over between them lists other options, so before the
+    start's first answer the form may change too: the priced copy is refused before its upload and unpaid, and the
+    answer is asked for once. A form a start holds, back from a cold sleep too, is priced and sent alike."""
+    from ouroboros import loop_forced_finalization as forced
+    from tests._main_loop import _forced_ctx
+
+    root, _gateway, client = setup
+    engine = _Engine(_lists(*before)["models"])
+    connected(engine)
+    ctx, _loop = _forced_ctx(client, root, CLAUDE)
+    ctx.drive_logs.mkdir(parents=True, exist_ok=True)
+    ctx.drive_root, ctx.messages, ctx.tool_schemas = root, _rounds(1)[0][:-1], TOOLS
+    slot = ctx.tools._ctx.model_turn_state = transport.ModelTurnState()
+    slot.layouts.update(held)
+    priced, prepared = task_pacing.prepared_wrapup_candidate(ctx, copy.deepcopy(ctx.messages), allow_server_web_search=False)
+    ctx.max_retries, build = 3, transport._request  # as the loop itself gives it
+
+    def replaced(*args):
+        payload = build(*args) if args else None
+        if before != after:
+            engine.selected, engine.build = _lists(*after), SECOND
+        return payload
+
+    monkeypatch.setattr("ouroboros.loop_llm_call._sleep_within_deadline", lambda *_a, **_k: True)
+    monkeypatch.setattr(transport, "_request", replaced) if late else replaced()
+    assert forced._send_admitted_forced_candidate(ctx, prepared, priced, "review") == "Done."
+    (request,), attempts = engine.requests, attempt_rows_in_start_order(root)
+    assert _placed(request) == placed
+    assert [row["state"] for row in attempts] == ["released"] * (before != after) + ["settled"]
+    events = [(ctx.event_queue.get_nowait().get("data") or {}) for _ in range(ctx.event_queue.qsize())]
+    drifts = [event["refused_attempt_id"] for event in events if event.get("checkpoint_kind") == "forced_candidate_drift"]
+    assert drifts == [row["attempt_id"] for row in attempts[:-1] if not late]  # late, its engine is gone: an ordinary repeat
+
+
+def _offered(model=LISTED, slot=None):
+    return tuple(transport.prepare_processing_target({"source": "claude", "resolved_model": model}, slot)[source.CACHE_OPTIONS_KEY])
 
 
 @pytest.mark.parametrize("rows, listed, alias", [
@@ -705,6 +1263,41 @@ def test_an_answer_not_whole_offers_nothing_to_any_name(connected, bad):
     assert (_offered(), _offered("opus")) == ((), ())
 
 
+def test_a_list_not_whole_only_takes_options_away(connected, monkeypatch):
+    """From the last whole list a split start still goes by. A row that could be read takes an option from its own model at
+    once, one that list did not name too, and from every name without a row. None gives an option back, there or to anybody
+    else, at the next silence neither; the next whole list does."""
+    now, split = 1_000.0, transport.ModelTurnState()
+    monkeypatch.setattr(source, "time", SimpleNamespace(monotonic=lambda: now))
+    sonnet, haiku, engine = {**APART, "id": "sonnet"}, {**APART, "id": "haiku"}, _Engine([APART, {**APART, "id": "sonnet"}])
+    split.layouts[""] = source.SPLIT
+    connected(engine)
+
+    def offered(slot=None):
+        return [_offered(name, slot) for name in (LISTED, "sonnet", "haiku", "opus")]
+
+    assert offered(split) == offered() == [ALL] * 4
+    for rows, kept in (([{**haiku, "supportedOptions": [*BOTH]}], [ALL, ALL, (), ()]),
+                       ([{**sonnet, "supportedOptions": [*BOTH]}, haiku], [ALL, (), (), ()]),
+                       ([sonnet, haiku], [ALL, (), (), ()])):
+        source.remember_cache_options("", engine.build, {"source": "claude", "models": [*rows, {"id": "broken"}]})
+        assert (offered(split), offered()) == (kept, [()] * 4)
+    now, engine.selected = 1_301.0, 503
+    assert (offered(split), offered()) == ([ALL, (), (), ()], [()] * 4)
+    engine.selected = {"source": "claude", "models": [APART, sonnet]}
+    assert offered(split) == offered() == [ALL] * 4
+
+
+def test_an_operation_catalog_nobody_could_read_is_asked_for_again(connected):
+    """It is no older engine's, which lists its operations without this read: nothing is remembered of it."""
+    engine = _Engine()
+    listed, engine["operations"] = engine["operations"], _Again([{"operations": []}])
+    connected(engine)
+    assert _offered() == ()
+    engine["operations"] = listed
+    assert _offered() == BOTH
+
+
 def test_fit_catalog_supplies_both_options_without_another_read(setup, connected):
     engine = _Engine(*([[ROW]] * 23))
     asked = connected(engine)
@@ -717,35 +1310,43 @@ def test_fit_catalog_supplies_both_options_without_another_read(setup, connected
     assert engine.requests[0]["options"][LIFETIME] == "1h"
 
 
-@pytest.mark.parametrize("replaced", [False, True, "then_back"])
+@pytest.mark.parametrize("replaced", ["", "before it", "during it", "then back"])
+@pytest.mark.parametrize("fit", [True, False], ids=["the fit's read", "a call's own read"])
 @pytest.mark.parametrize("connection", ["", "vps"])
-def test_a_catalog_is_kept_only_for_the_build_that_answered_it(connected, monkeypatch, connection, replaced):
-    """The fit's read, on This Mac's engine and a remote one. Another build of the same version that took over during the
-    read is asked for its own options and is lent none of the earlier one's. Nor is that read kept for the earlier build:
-    back before the next call, it is asked again."""
-    engine, path = _Engine(), "/v2/model-sources/claude/models"
-    first, offers = engine.build, engine.selected
-    asked, answer = connected(engine), engine[path]
-    monkeypatch.setattr(remote_engines, "gateway", lambda _name, **_kw: connected.open())
-    monkeypatch.setattr(remote_engines, "published", lambda name: {
-        "ssh_host": f"{name}.invalid", "engine_home": "~/.claudexor/v3", "store": "srv-store",
-        "engine_version": engine.build[0], "engine_build_sha": engine.build[1]})
+def test_a_catalog_is_kept_only_for_the_build_that_answered_it(connected, tunnelled, connection, fit, replaced):
+    """On This Mac's engine and on a remote one. Another build of the same version that took over once the gateway was
+    open, or while the earlier one still answered, is asked for its own options and is lent none of the earlier one's.
+    Nor is that read kept for the earlier build: back before the next call, it is asked again."""
+    engine, path = _Engine([APART]), "/v2/model-sources/claude/models"
+    first, offers, operations = engine.build, engine.selected, engine["operations"]
+    target, asked = tunnelled(engine) if connection else (resolve_target(CLAUDE, {}), connected(engine))
+    answer = engine[path]
+
+    def taken_over():
+        engine.build = (first[0], "build-two")
+        connected.open()  # another call's handshake finds it
 
     def read(request):
         response = answer(request)
         if replaced:
-            engine.build = (first[0], "build-two")
-            engine.selected = {"source": "claude", "models": [{**ROW, "supportedOptions": [LIFETIME]}]}
+            taken_over()
+            engine.selected = _lists(LIFETIME)
         return response
 
+    def options():
+        return transport.prepare_processing_target(dict(target))[source.CACHE_OPTIONS_KEY]
+
     engine[path] = read
-    assert model_catalog("claude", requested_model=LISTED, engine=connection)["models"] == [ROW]
+    if replaced == "before it":
+        engine["operations"] = SimpleNamespace(pop=lambda _at: (taken_over(), operations.pop())[1])
+    if fit:
+        assert model_catalog("claude", requested_model=LISTED, engine=connection)["models"] == [APART]
+    else:
+        assert options() == ([] if replaced else list(ALL))
     engine[path] = answer
-    if replaced == "then_back":
+    if replaced == "then back":
         engine.build, engine.selected = first, offers
-    target = {"source": "claude", "resolved_model": LISTED, "connection": connection}
-    offered = transport.prepare_processing_target(target)[source.CACHE_OPTIONS_KEY]
-    assert offered == ([LIFETIME] if replaced is True else list(BOTH))
+    assert options() == ([LIFETIME] if replaced in ("before it", "during it") else list(ALL))
     assert sum("model-sources" in p for p in asked) == 1 + bool(replaced)  # whichever build serves now is asked for its own
 
 

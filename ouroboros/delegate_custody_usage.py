@@ -739,6 +739,15 @@ def _proven_unsent(receipt: Dict[str, Any], attempt_id: str) -> bool:
     return receipt.get("state") in _unsent_states() or host_refused_create(receipt, attempt_id)
 
 
+def any_send_went(rows: Dict[str, Optional[Dict[str, Any]]]) -> bool:
+    """Whether the rows ``observe_failed_review_send`` read prove that one of the call's attempts went out, the last one
+    or an earlier one. An unread row proves nothing."""
+    from ouroboros.usage_accounting import POSITIVE_PHYSICAL_ATTEMPT_STATES
+
+    return any(row and row.get("state") in POSITIVE_PHYSICAL_ATTEMPT_STATES and not _proven_unsent(row, attempt_id)
+               for attempt_id, row in rows.items())
+
+
 def _settled_receipt_price(receipt: Dict[str, Any]) -> Dict[str, Any]:
     """One read receipt row's price, in the usage projection's own vocabulary.
 

@@ -1105,7 +1105,7 @@ def _handle_model_wait_control(
 
         if getattr(error, "receiver_abandoned", False):
             abandoned = list(getattr(error, "ledger_attempt_ids", None) or [])
-            keep_ledger_attempts(*abandoned)
+            keep_ledger_attempts(*getattr(error, "call_attempt_ids", ()), *abandoned)  # the call's others ended: counted, not lost
             owner_ctx = getattr(ctx.tools, "_ctx", None)
             if owner_ctx is not None:
                 owner_ctx._abandoned_model_attempts = list(dict.fromkeys([

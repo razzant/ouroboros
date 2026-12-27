@@ -24,7 +24,7 @@ from tests._cases import case_folders, chosen_rows
 from tests._native_model_testing import (  # noqa: F401 -- the shared scripted engine, its refusals and the fixtures
     MODEL, ROUTE, ROUTE_B, ROUTE_C, _bounded_creates, _capacity_main, _loop_tools, _reply,
     _BAD_REQUEST, _run_denial_loop, _refusal_rows, live_wait as live_wait, main_call as main_call, result, setup as setup,
-    _BAD, _DENIAL, _DENIED, _FILTERED, _FILTER, _LOST, _QUOTA, _UNDELIVERED, _WORDS, A, B, C, SIBLING, SIBLING_C, THIRD, THIRD_B, _run_sibling_loop, _says, _scripted_round, _sibling_main, _sent,
+    _BAD, _DENIAL, _DENIED, _FILTERED, _FILTER, _LOST, _QUOTA, _UNDELIVERED, _WORDS, A, B, C, SIBLING, SIBLING_C, THIRD, THIRD_B, _run_sibling_loop, _says, _scripted_round, _sibling_main, _sent, substituted,
 )
 from tests.test_llm_claudexor import ledger
 from tests.test_nano_local_exact import _local_lane
@@ -1002,6 +1002,16 @@ def test_a_switch_on_the_after_walk_card_asks_the_declined_model_it_names(main_c
     run = _scripted_round(main_call, monkeypatch, fallbacks, steps, switch_to=to)
     assert run.switched == [202] and run.cards == 1
     assert run.text == "switched" and run.models == models
+
+
+@pytest.mark.parametrize("selected", [MODEL, "claudexor@default::codex=exact-model"])
+def test_a_switch_back_to_the_pinned_account_that_answered_as_another_model_asks_it_once(main_call, monkeypatch, selected):
+    """The primary's pinned account answered as another model, and the same model's other account is out of quota. On its
+    card the owner names the first account again: that send goes there, instead of ending on the answer it gave before."""
+    run = _scripted_round(main_call, monkeypatch, [MODEL], {A: [(substituted(), "response_received"), _QUOTA, _says("switched")]},
+                          switch_to=selected, switch_account="account-a")
+    assert run.switched == [202] and run.cards == 1
+    assert run.text == "switched" and run.sent == [(A, "account-a")] * 2
 
 
 def test_only_the_owners_own_choice_after_a_denial_sets_it_aside_and_a_new_one_holds_again(monkeypatch):
