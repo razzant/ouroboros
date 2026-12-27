@@ -6,7 +6,6 @@ import json
 import os
 import pathlib
 import shutil
-import sys
 import tarfile
 from dataclasses import replace
 
@@ -208,24 +207,31 @@ def test_reviewed_node_waits_for_no_engine_install_and_accepts_a_peer_node_only_
     (True, True, True, False, False),  # still installing, however long
     (True, False, False, False, False),  # its PID may belong to another program since: not for half an hour
     (True, False, True, False, True),  # then its age frees it
-    pytest.param(True, False, False, True, True, marks=pytest.mark.skipif(  # a container's restart gives the same PID
-        sys.platform == "win32", reason="POSIX: the lock's own mark, not the number, says that its holder is gone")),
+    (True, False, False, True, True),  # the process lives but its kernel hold ended
+    (True, True, False, True, False),  # a completed stamp can still have a holder
 ])
 def test_an_installers_lock_lives_as_long_as_the_installer(tmp_path, monkeypatch, alive, held, aged, marked, taken):
     """The lock as an earlier version took it, the same call without the owner-aware rule; ``marked``: as now."""
     import ouroboros.platform_layer as platform
     pin, fetches = _fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(runtime, "_INSTALL_LOCK_WAIT_SEC", 0)
-    monkeypatch.setattr(platform, "pid_is_alive", lambda pid: alive and pid == 4242)
+    monkeypatch.setattr(platform, "pid_provably_gone", lambda pid: not alive)
     lock = runtime.managed_runtime_root() / "install.lock"
     fd = platform.acquire_exclusive_file_lock(
-        lock, metadata=f"pid=4242 version={pin.version} build_sha={pin.build_sha}\n", owner_aware_stale=marked)
+        lock, metadata=f"pid={os.getpid()} version={pin.version} build_sha={pin.build_sha}\n", owner_aware_stale=marked)
+    assert fd is not None
     if not held:
-        os.close(fd)  # its process ended, the file stayed
+        platform.file_unlock(fd)
+        os.close(fd)  # the hold ended, the file stayed
     if aged:
         os.utime(lock, (0, 0))
     manager = runtime.ClaudexorRuntimeManager(pin)
-    assert (manager.status()["state"] == "installing") is (alive and not aged)
+    before = platform._lock_identity(lock), lock.read_bytes()
+    with monkeypatch.context() as passive:
+        passive.setattr(platform, "_KERNEL_LOCK_TIER", {})
+        assert (manager.status()["state"] == "installing") is (alive and not aged and (not marked or held))
+        assert not platform._KERNEL_LOCK_TIER  # status never creates a capability probe
+    assert (platform._lock_identity(lock), lock.read_bytes()) == before
     if taken:
         manager._install(pin, node_only=True)
         assert len(fetches) == 1 and not lock.exists()

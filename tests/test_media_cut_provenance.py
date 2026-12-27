@@ -17,7 +17,7 @@ from pypdf import PdfWriter
 
 from ouroboros import config, remote_recipients, vision_routing
 from ouroboros.artifacts import attachment_manifest_projection
-from ouroboros.attachment_access import answer_meta, note_answered_request, note_files
+from ouroboros.attachment_access import answer_meta, assembled_files, note_answered_request, note_files
 from ouroboros.context import build_user_content
 from ouroboros.context_images import image_placeholder
 from ouroboros.contracts.task_contract import attach_task_contract
@@ -138,9 +138,12 @@ def _asks_vision(registry, chat, monkeypatch, *cuts, vision=OTHER):
 
 
 def _note_pending(ctx, ref):
-    ctx._attachment_files = {ref["path"]: {
-        "path": ref["path"], "sha256": ref["sha256"], "kind": "pdf", "name": "deck.pdf", "n": 1,
-    }}
+    """Register the source declaration through the real assembly seam, without claiming the original was carried."""
+    path = Path(ref["path"])
+    entry = {"relpath": path.name, "label": ref.get("name", path.name), "mime": ref["mime"], "sha256": ref["sha256"]}
+    files = assembled_files({}, [entry], [], {}, path.parent)
+    note_files(ctx, {"_files": files}, "opening")
+    return files[0]
 
 
 def test_three_cuts_keep_the_staged_file_and_page_number(tools, chat, monkeypatch):

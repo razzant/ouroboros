@@ -425,7 +425,7 @@ def test_interrupted_app_writer_can_recover_and_busy_git_lock_stays(repository, 
     app = repository / ".git" / "ouroboros-code-copy.credentials"
     abandoned = app.with_name("ouroboros-code-copy-credential-writer.lock")
     abandoned.write_bytes(b"pid=97531 ts=0\n")
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: pid != 97531)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: pid == 97531)
     git(repository, "remote", "add", "origin", CHOSEN)
     assert remotes._configure_credential_helper("example/chosen-copy", "fixture")
     assert not abandoned.exists() and remotes.personal_transfer_credentials([CHOSEN])

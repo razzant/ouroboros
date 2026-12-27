@@ -10,6 +10,7 @@ from ouroboros.tools import vision_media as media
 from tests._claudexor_input_fixtures import CLASSES, M, S, serve
 from tests._native_model_testing import MODEL, setup as setup
 from tests._openrouter_wire import isolated as isolated
+from tests._usage_store_testing import ledger_rows
 from tests._vision_media_fixtures import GEMINI, MP3, MP4, OGG, _ALL, _carried, _catalog, _wav, chat as chat
 from tests.test_claudexor_tool_media import _read_in_tool_row
 
@@ -127,6 +128,20 @@ def test_a_file_s_engine_that_stays_silent_ends_the_send_and_never_the_file(setu
     assert [_carried(part) for part in _parts(json.loads(wire)["messages"])] == [raw]
 
 
+def test_a_pause_already_in_force_prevents_even_the_first_engine_start(setup, tmp_path, monkeypatch):
+    from ouroboros import owner_pause
+    from ouroboros.transport_custody import ProviderNotDispatched
+
+    root, gateway, _client, pin = _engine(setup, monkeypatch)
+    starts, told = _asleep(monkeypatch, gateway, 1)
+    rows = [{"role": "user", "content": [_attach(tmp_path, pin, "voice.wav", _wav())]}]
+    monkeypatch.setattr(owner_pause, "scope_fence", lambda: {"state": owner_pause.FENCE_REQUESTED})
+    with pytest.raises(ProviderNotDispatched) as ended:
+        media.project_media_originals(rows, MODEL, usage={})
+    assert ended.value.control_reason == "owner_pause" and not starts and not told
+    assert not gateway.uploaded_bytes and not gateway.creates and ledger_rows(root) == []
+
+
 @pytest.mark.parametrize("preparing", ["the round", "the last answer on a spent budget"])
 def test_a_pause_while_a_file_s_engine_sleeps_parks_the_work_and_keeps_its_file_and_picture(
         setup, tmp_path, monkeypatch, preparing):
@@ -139,12 +154,14 @@ def test_a_pause_while_a_file_s_engine_sleeps_parks_the_work_and_keeps_its_file_
     from tests.test_vision_child_deadline import PNG
 
     root, gateway, client, pin = _engine(setup, monkeypatch)
-    starts, _told = _asleep(monkeypatch, gateway, 1)
+    starts, told = _asleep(monkeypatch, gateway, 1)
     raw, usage = _wav(), {}
     picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + PNG}}
     rows = [{"role": "user", "content": [_attach(tmp_path, pin, "voice.wav", raw), picture]}]
-    fence = {"state": "closed"}
-    monkeypatch.setattr(owner_pause, "scope_fence", lambda: dict(fence))
+    # Pause only once the first unanswered start has put the send into its engine wait.
+    fence = {"state": owner_pause.FENCE_REQUESTED}
+    monkeypatch.setattr(owner_pause, "scope_fence", lambda: dict(fence) if any(told) else {})
+    monkeypatch.setattr(task_pacing, "prospective_wrapup_attempt_request", lambda **_kw: pytest.fail("priced during Pause"))
     withheld = []
     monkeypatch.setattr("ouroboros.vision_routing.withhold_images", lambda *a, **_kw: withheld.append(a) or a[0])
     recorded, record = [], loop_llm_call.record_main_request
@@ -167,8 +184,10 @@ def test_a_pause_while_a_file_s_engine_sleeps_parks_the_work_and_keeps_its_file_
     with pytest.raises(ModelWaitInterrupted) as left:
         loop_round_limits._loop_exit_after_exception(
             ended.value, ctx, SimpleNamespace(attach_exception_evidence=evidence.append), {}, None)
+    assert told == [True] and ended.value.control_reason == "owner_pause"
     assert left.value is ended.value and parked == [ctx] and len(starts) == 1
     assert (withheld, recorded, gateway.uploaded_bytes) == ([], [], [])
+    assert not gateway.creates and ledger_rows(root) == []
 
     fence.clear()
     assert ask()[0]

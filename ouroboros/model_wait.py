@@ -675,6 +675,7 @@ class TaskModelWait:
         self.owner_id = str(task.get("model_wait_owner_id") or "")
         self.tool_context = None
         self.lock = threading.RLock()
+        self.clock_lock = threading.Lock()  # quota arithmetic only, inside ``lock``: a clock read awaits no row write
         self.closed = False
         self.answer_consumer_id = uuid.uuid4().hex
         self.answer_consumer_bound = False
@@ -840,18 +841,18 @@ class TaskModelWait:
             _DEFERRED.reset(token)
 
     def paused_seconds(self, slot_id: str = "", *, now: float | None = None) -> float:
-        with self.lock:
+        with self.clock_lock:
             clock = self.clocks.get(slot_id)
             return clock.duration(time.monotonic() if now is None else now) if clock is not None else 0.0
 
     def quota_enter(self, wait_id: str, slot_id: str, *, now: float | None = None) -> None:
-        with self.lock:
+        with self.lock, self.clock_lock:
             stamp = time.monotonic() if now is None else now
             for key in dict.fromkeys(("", slot_id)):
                 self.clocks.setdefault(key, _QuotaClock()).enter(wait_id, stamp)
 
     def quota_leave(self, wait_id: str, slot_id: str, *, now: float | None = None) -> None:
-        with self.lock:
+        with self.lock, self.clock_lock:
             stamp = time.monotonic() if now is None else now
             for key in dict.fromkeys(("", slot_id)):
                 clock = self.clocks.get(key)

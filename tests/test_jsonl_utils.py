@@ -164,11 +164,18 @@ def test_append_jsonl_reports_a_write_that_dies_mid_record_and_never_replays_it(
     """A write that dies mid-record reports False and is not retried whole: whether to write again is the caller's
     word. Only the open is retried, and what landed of the record is blanked."""
     target = tmp_path / "logs" / "events.jsonl"
-    real_write = os.write
+    real_open, real_write = os.open, os.write
+    journal_fds = set()
     calls = {"n": 0}
 
+    def opened(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == str(target):
+            journal_fds.add(fd)
+        return fd
+
     def half_then_die(fd, data):
-        if bytes(data).startswith(b"pid="):
+        if fd not in journal_fds:  # the file lock writes its own metadata
             return real_write(fd, data)
         calls["n"] += 1
         if calls["n"] == 1:
@@ -176,6 +183,7 @@ def test_append_jsonl_reports_a_write_that_dies_mid_record_and_never_replays_it(
         raise OSError("device gone")
 
     with monkeypatch.context() as patch:
+        patch.setattr(utils.os, "open", opened)
         patch.setattr(utils.os, "write", half_then_die)
         assert utils.append_jsonl(target, {"type": "task_done"}) is False
     assert calls["n"] == 2  # one short write, one failure: no whole-record replay

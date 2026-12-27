@@ -645,11 +645,11 @@ def test_an_ordinary_main_reads_the_leave_after_store_writes(main_call, monkeypa
                     release.pop()
         return execute(request, send, before_dispatch)
 
-    def waiting(waiter, phase, started, episode):
+    def waiting(waiter, phase, *args):
         if phase == "entered" and release and not saved:
             saved.append(_owner_saves_fallback(ctx, other))
             release[0].set()
-        return hold(waiter, phase, started, episode)
+        return hold(waiter, phase, *args)
     if inside == "accounting":
         monkeypatch.setattr(llm_attempt, "_execute_candidate", contended)
         monkeypatch.setattr(admission, "_hold", waiting)
@@ -795,7 +795,7 @@ def test_a_lookahead_that_first_finds_native_ollama_prices_an_original_as_the_no
             model="openai-compatible::mock-model", reasoning_effort="high", tools=TOOLS, tools_optional=lambda: False)
 
     with_original = priced(media_part(MP4, "video/mp4", "video", "clip.mp4"))
-    as_note = priced({"type": "text", "text": "[original omitted from this request: the native Ollama chat wire has no "
-                                              "form for it.]"})
+    as_note = priced({"type": "text", "text": "[original omitted from this request: Ouroboros's adapter for the native "
+                                              "Ollama chat wire has no form for it.]"})
     assert with_original.candidate_raw_sha256 == as_note.candidate_raw_sha256
     assert not server.posts, "pricing sends nothing"
