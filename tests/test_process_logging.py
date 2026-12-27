@@ -149,6 +149,23 @@ def test_a_key_saved_in_settings_is_hidden_in_a_log_whatever_its_form(tmp_path, 
         assert error_fields(ValueError("boom"), "where") == {"error": "ValueError('boom')", "traceback": "where"}
 
 
+def test_a_key_saved_with_outer_whitespace_is_hidden_in_the_clean_form_it_is_sent_in(tmp_path, monkeypatch):
+    from ouroboros import config, redaction
+    from ouroboros.secret_masking import configured_secret_values, installation_secret_bytes
+
+    saved = {"OPENAI_API_KEY": "\t made-up-padded-0123456789 \r\n",
+             "OUROBOROS_CONNECTIONS": [{"kind": "zai", "name": "added", "api_key": " made-up-added-0123456789"}]}
+    monkeypatch.setattr(os, "environ", {**os.environ})
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    config.SETTINGS_PATH.write_text(json.dumps(saved), encoding="utf-8")
+    config.apply_settings_to_env(config.load_settings())
+    assert {"made-up-padded-0123456789", "made-up-added-0123456789"} <= set(configured_secret_values())
+    assert redaction.mask_for_log("401 for made-up-padded-0123456789, then made-up-added-0123456789") == "401 for ***, then ***"
+    # A copy of the settings file is still known by the bytes that file holds.
+    assert {f'"OPENAI_API_KEY": {json.dumps(saved["OPENAI_API_KEY"])}'.encode(), b'"api_key": " made-up-added-0123456789"'
+            } <= installation_secret_bytes()
+
+
 def test_httpx_logger_quieted(tmp_path):
     """httpx logs each request URL at INFO; the bootstrap keeps it at WARNING."""
     completed = _run("""

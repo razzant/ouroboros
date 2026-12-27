@@ -102,6 +102,16 @@ def qwencloud_drops_cache_ttl(target: Mapping[str, Any] | None) -> bool:
     return is_qwencloud_target(target) and model not in _CACHE_TTL_MODELS
 
 
+# Audio input (developer-guides/speech/multimodal-speech, read 2026-12-20, docs only): ``input_audio.data`` is a URL or
+# a data URL, under 10 MB of base64, beside its ``format``; OpenAI's Chat API takes the bare base64.
+def qwencloud_audio(target: Mapping[str, Any] | None, part: dict, mime: str) -> dict:
+    """An ``input_audio`` part as a profile row's endpoint documents it; any other target's part unchanged."""
+    data = str((part.get("input_audio") or {}).get("data") or "")
+    if not mime or not data or data.startswith("data:") or not is_qwencloud_target(target):
+        return part
+    return {**part, "input_audio": {**part["input_audio"], "data": f"data:{mime};base64,{data}"}}
+
+
 # Its error reference (api-reference/preparation/error-messages, read 2026-12-08): 429 ``insufficient_quota`` is the
 # token-rate quota (TPS/TPM) of Rate limits, not money; ``Arrearage`` (400, overdue payment or insufficient balance)
 # and ``PostpaidBillOverdue`` (429) are its billing refusals. Elsewhere ``insufficient_quota`` stays money as before.

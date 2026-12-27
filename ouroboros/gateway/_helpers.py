@@ -220,14 +220,24 @@ def json_exception(exc: BaseException, status: int | None = None, *, context: st
     return json_error(str(exc), status, **extra)
 
 
+def public_attachments(task: dict) -> dict:
+    """The staged files as a creation answer (accepted or 422) names them, the same as the task's own record does."""
+    from ouroboros.artifacts import public_file_field
+
+    return {key: public_file_field(key, task[key])
+            for key in ("attachment_manifest", "attachment_manifest_ref") if key in task}
+
+
 def stage_initial_task_attachments(
     drive_root: pathlib.Path,
     task_id: str,
     attachments: list,
     *,
     allow_partial: bool,
+    room: tuple,
 ) -> tuple[list, JSONResponse | None]:
-    """Stage one API task's complete manifest or return its atomic refusal."""
+    """Stage one API task's complete manifest or return its atomic refusal. Its files keep the word of the recipient
+    its work starts on (``vision_media_recipient.admitted_to``): the saved choice of ``room``, ``(data root, chat)``."""
 
     from ouroboros.artifacts import (
         attachment_manifest_has_rejections,
@@ -236,6 +246,14 @@ def stage_initial_task_attachments(
     )
 
     try:
+        if attachments:
+            from ouroboros.composer_cognition import accepted_room_attachment_route
+            from ouroboros.route_choice import live_route_scope
+            from ouroboros.tools.vision_media_recipient import admitted_to
+
+            with live_route_scope() as read:
+                word = admitted_to(accepted_room_attachment_route(*room, read=read))
+            attachments = [{**item, **word} for item in attachments]
         manifest = stage_task_attachments(drive_root, task_id, attachments)
     except Exception as exc:
         return [], json_exception(exc, 503)
@@ -253,7 +271,7 @@ def stage_initial_task_attachments(
             "(allow_partial_attachments=false). Retry with corrected "
             "attachments, or omit the flag to stage the good ones partially."
         ),
-        "attachment_manifest": manifest,
+        **public_attachments({"attachment_manifest": manifest}),
     }, status_code=422)
 
 
@@ -300,5 +318,5 @@ def task_time_limits(body: dict, raw_metadata: dict) -> dict:
 __all__ = (
     "coerce_bool", "coerce_int", "iter_jsonl_objects", "json_error", "json_exception", "task_time_limits",
     "read_rotated_jsonl_entries", "request_json_or", "request_drive_root", "request_repo_dir",
-    "stage_initial_task_attachments", "run_sync_to_completion", "settle_to_completion",
+    "stage_initial_task_attachments", "public_attachments", "run_sync_to_completion", "settle_to_completion",
 )

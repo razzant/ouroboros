@@ -706,7 +706,7 @@ def _reply_wait_here(event: Dict[str, Any]) -> str:
     ``entered`` with what it waits for, ``action_required`` when only the owner can end that wait, ``recovered`` once
     the model answers again. The web shows the wait on a card; here typing has gone dark and nothing else says why, so
     these lines come with progress hidden too, under the address the host proved for the turn
-    (``chat_references.live_transport``). A reply asked for on the web has its card there."""
+    (``ReplyWait._facts``). A reply asked for on the web has its card there."""
     transport = event.get("transport")
     here = isinstance(transport, dict) and transport.get("kind") == "telegram" and transport.get("host_address")
     return str(transport.get("reply_wait") or "") if here else ""
@@ -778,8 +778,8 @@ async def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
 
 
 def _native_tables(event: Dict[str, Any], chat_id: int, text: str) -> bool:
-    """Whether ``text``'s tables go as Telegram's own: those of a message of Ouroboros's in the owner's private chat,
-    unless parts already saved for it hold their earlier form."""
+    """Whether the tables of ``text`` (without the file lines the phone adds) go as Telegram's own: those of a message of
+    Ouroboros's in the owner's private chat, unless parts already saved for it hold their earlier form."""
     source = event.get("text") if event.get("text") is not None else event.get("content")
     return (chat_id > 0 and text == source and event.get("role") in (None, "", "assistant")
             and event.get("system_type") in (None, "", "proactive_message", "main_notice", "relay_reply")

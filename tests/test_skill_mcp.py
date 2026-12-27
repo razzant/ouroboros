@@ -738,22 +738,29 @@ def test_the_keys_inside_a_list_a_skill_receives_are_masked_in_its_own_servers_e
     """``MCP_SERVERS`` and ``OUROBOROS_CONNECTIONS`` are handed over whole: a server's error could tell the key of another
     server or connection in them. A blank, a number, a local stub, or a word of the list that is somebody else's custom
     setting is no key: masking it would blank the server's texts and withhold its tools."""
+    from unittest.mock import Mock
+
     from ouroboros.mcp_schema import _redact_error_text
 
     settings = {"MCP_SERVERS": [{"id": "notes", "url": "https://notes.example/mcp", "auth_token": " inner-token-0123 ",
                                  "headers": {"X-Team": "blue-team"}, "enabled": True},
                                 {"id": "blank", "auth_token": " "}, {"id": "odd", "auth_token": 1}, {"id": "none"}],
-                "OUROBOROS_CONNECTIONS": [{"kind": "openrouter", "name": "byok", "api_key": "inner-key-4567"},
+                "OUROBOROS_CONNECTIONS": [{"kind": "openrouter", "name": "byok", "api_key": " inner-key-4567 "},
+                                          {"kind": "openrouter", "name": "short", "api_key": " short "},
+                                          {"kind": "openrouter", "name": "other", "api_key": " Bonjour..."},
                                           {"kind": "openai-compatible", "name": "box", "api_key": "default"}],
                 "TEAM_NAME": "blue-team", "A_SWITCH": "enabled", "A_KIND": "openrouter"}
+    read = Mock(side_effect=[settings, {}])  # A later read might no longer contain the keys just handed over.
     for reader in ("ouroboros.tools.skill_exec.load_settings", "ouroboros.config.load_settings"):
-        monkeypatch.setattr(reader, lambda *_a, **_k: settings)
+        monkeypatch.setattr(reader, read)
     monkeypatch.setattr("ouroboros.skill_loader.grant_status_for_skill", lambda *_a, **_k: {"granted_keys": granted})
     skill = types.SimpleNamespace(name="lister", skill_dir=str(tmp_path), manifest=types.SimpleNamespace(
         env_from_settings=["MCP_SERVERS", "OUROBOROS_CONNECTIONS"]))
     env, secrets, _digest = skill_mcp._skill_env(tmp_path, skill, start=False)
     assert ("inner-token-0123" in env.get("MCP_SERVERS", "")) is bool(granted)
-    assert set(secrets) == ({"inner-token-0123", "inner-key-4567"} if granted else set())  # what was not sent is not masked
+    assert ("inner-key-4567" in env.get("OUROBOROS_CONNECTIONS", "")) is bool(granted)
+    assert set(secrets) == ({"inner-token-0123", "inner-key-4567", "Bonjour..."} if granted else set())  # what was not sent is not masked
+    read.assert_called_once()
     cfg = dataclasses.replace(mcp_client.parse_servers([{"id": "own", "transport": "stdio", "command": "/bin/echo"}])[0],
                               secret_values=secrets)
     said = "401 for {} and {} of blue-team, enabled by default on openrouter, None left"

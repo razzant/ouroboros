@@ -603,6 +603,9 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
 
     try:
         task_id, wait_id, action = _action(body)
+        if (current_answer() or {}).get("media_scope"):  # a claim's recipient carries this work's words wherever it moves
+            raise WaitDecisionRefused("recipient_confirmation_invalid", status=400, text=(
+                "A model wait does not change media sharing: allow or withdraw it on this work's card. Nothing was changed."))
         from ouroboros.review_operation import names_review_operation
 
         operation_wait = names_review_operation(root, task_id, wait_id)

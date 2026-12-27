@@ -3,6 +3,7 @@ ambiguity, run_script source custody, PDF page selection and per-call video fram
 
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import types
 
 import pytest
+from PIL import Image
 
 from ouroboros.tools import core_file_tools, media
 from ouroboros.tools.registry import ToolContext, ToolRegistry
@@ -465,6 +467,10 @@ def _write_pdf(path: pathlib.Path, page_texts: list[str], *, binary: bool = Fals
         kids.append(len(objects))
     objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
     objects[1] = f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] /Count {len(kids)} >>".encode()
+    return _write_pdf_objects(path, objects, binary=binary)
+
+
+def _write_pdf_objects(path: pathlib.Path, objects: list[bytes], *, binary: bool = False) -> pathlib.Path:
     out, offsets = bytearray(b"%PDF-1.4\n" + (b"%\xe2\xe3\xcf\xd3\n" if binary else b"")), []
     for number, body in enumerate(objects, 1):
         offsets.append(len(out))
@@ -485,69 +491,317 @@ def pdf(tmp_path, monkeypatch):
     return path
 
 
-def test_pdf_page_ranges_deliver_selected_pages_and_name_every_omission(pdf):
-    out = media._ocr_pdf(None, "doc.pdf", pages="2-3")
+def test_pdf_page_ranges_deliver_selected_pages_and_name_every_omission(tmp_path, pdf):
+    out = media._ocr_pdf(_ctx(tmp_path), "doc.pdf", pages="2-3")
     assert out.startswith("PDF text layer of doc.pdf (embedded text, not OCR): page(s) 3 of 4 delivered.")
     assert "--- page 3 ---\nGamma page" in out and "Alpha" not in out and "Delta" not in out
     assert "- 1 page(s) 2: no text layer (scanned/image-only?)" in out
     assert "- 2 page(s) 1,4: not requested" in out
 
-    capped = media._ocr_pdf(None, "doc.pdf", 1)  # the historical positional max_pages still works
+    capped = media._ocr_pdf(_ctx(tmp_path), "doc.pdf", 1)  # the historical positional max_pages still works
     assert "--- page 1 ---\nAlpha page" in capped
     assert '- 3 page(s) 2-4: requested but not read (max_pages=1); continue with pages="2-4"' in capped
 
-    tail = media._ocr_pdf(None, "doc.pdf", pages="3-, 9")
+    tail = media._ocr_pdf(_ctx(tmp_path), "doc.pdf", pages="3-, 9")
     assert "page(s) 3-4 of 4 delivered" in tail and "- page(s) 9: requested past the last page (4)" in tail
-    huge = media._ocr_pdf(None, "doc.pdf", pages="1-999999999")  # bounded by the document, not the spec
+    huge = media._ocr_pdf(_ctx(tmp_path), "doc.pdf", pages="1-999999999")  # bounded by the document, not the spec
     assert "page(s) 1,3-4 of 4 delivered" in huge and "- page(s) 5-999999999: requested past the last page (4)" in huge
 
 
-def test_pdf_scanned_selection_and_bad_page_specs_are_typed(pdf):
-    scanned = media._ocr_pdf(None, "doc.pdf", pages="2")
+def test_pdf_scanned_selection_and_bad_page_specs_are_typed(tmp_path, pdf):
+    scanned = media._ocr_pdf(_ctx(tmp_path), "doc.pdf", pages="2")
     assert scanned.startswith("⚠️ OCR_PDF_SCANNED_UNAVAILABLE: no extractable text layer on 1 page(s) 2 of 4")
     assert "does not OCR" in scanned and "- 3 page(s) 1,3-4: not requested" in scanned
-    assert media._ocr_pdf(None, "doc.pdf", pages="7-").startswith("⚠️ TOOL_ARG_ERROR: pages 7 are past the last page (4).")
-    assert media._ocr_pdf(None, "doc.pdf", pages="two").startswith("⚠️ TOOL_ARG_ERROR: pages must look like")
-    assert media._ocr_pdf(None, "doc.pdf", pages="5-2").startswith("⚠️ TOOL_ARG_ERROR: page range '5-2'")
+    assert media._ocr_pdf(_ctx(tmp_path), "doc.pdf", pages="7-").startswith("⚠️ TOOL_ARG_ERROR: pages 7 are past the last page (4).")
+    assert media._ocr_pdf(_ctx(tmp_path), "doc.pdf", pages="two").startswith("⚠️ TOOL_ARG_ERROR: pages must look like")
+    assert media._ocr_pdf(_ctx(tmp_path), "doc.pdf", pages="5-2").startswith("⚠️ TOOL_ARG_ERROR: page range '5-2'")
 
 
 def test_pdf_whole_scanned_document_keeps_the_compatibility_marker(tmp_path, monkeypatch):
     pytest.importorskip("pypdf")
     path = _write_pdf(tmp_path / "scan.pdf", ["", ""])
     monkeypatch.setattr(media, "_resolve_local_file", lambda c, p, **k: (path, ""))
-    out = media._ocr_pdf(None, "scan.pdf")
+    out = media._ocr_pdf(_ctx(tmp_path), "scan.pdf")
     assert out.startswith("⚠️ OCR_PDF_SCANNED_UNAVAILABLE: no extractable text layer on 2 page(s) 1-2 of 2")
-    capped = media._ocr_pdf(None, "scan.pdf", max_pages=1)
+    capped = media._ocr_pdf(_ctx(tmp_path), "scan.pdf", max_pages=1)
     assert "on 1 page(s) 1 of 2" in capped
     assert '- 1 page(s) 2: requested but not read (max_pages=1); continue with pages="2"' in capped
     assert LegacyTextResultAdapter.from_text("extract_pdf_text", out).status == "unavailable"
 
 
-def test_pdf_pages_without_a_text_layer_are_stated_with_their_numbers_and_no_door(pdf, tmp_path):
-    """K14 (Fable O-1; review round 1): nothing in the product renders a PDF page, so the schema and both no-text-layer
-    replies state the fact with the pages. Only a caller that may call run_script and view_image (an author; a None
-    context is author-shaped) is told that a page it draws itself can be looked at with view_image; a read-only child
-    is told no tool, and the shared static schema names none to anyone."""
+def test_pdf_pages_without_a_text_layer_are_named_with_the_call_that_shows_them(pdf, tmp_path):
+    """K14 (Fable O-1; review round 1): both no-text-layer replies state the fact with the pages, then this same tool's
+    own call that writes such a page as a picture. Every caller holds that call; no other tool is named to anyone, and
+    the shared static schema names none either."""
     from ouroboros.contracts.task_constraint import TaskConstraint
-    from ouroboros.tools.registry import ToolContext
 
-    drawn = "; a page you draw to an image with your own tools can be looked at with view_image"
-    author = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="author")
     child = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="child",
                         task_constraint=TaskConstraint(mode="local_readonly_subagent"))
-    for ctx, told in ((None, drawn), (author, drawn), (child, "")):
+    shows = '- to see what such a page shows: output="images", pages="2"'
+    for ctx in (_ctx(tmp_path), ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="author"), child):
         mixed = media._ocr_pdf(ctx, "doc.pdf")
         assert ("- 1 page(s) 2: no text layer (scanned/image-only?); this tool reads only that layer (no OCR), so their "
-                f"content was not read{told}") in mixed.splitlines()
+                "content was not read") in mixed.splitlines() and shows in mixed.splitlines()
         scanned = media._ocr_pdf(ctx, "doc.pdf", pages="2")
         assert scanned.startswith("⚠️ OCR_PDF_SCANNED_UNAVAILABLE: no extractable text layer on 1 page(s) 2 of 4 (likely "
                                   "scanned/image-only). This tool reads the embedded text layer only; it does not OCR, so "
-                                  f"their content was not read{told}.")
-        named = ("vlm_query", "render", "run_script") if told else ("view_image", "vlm_query", "render", "run_script")
-        assert not any(door in text for door in named for text in (mixed, scanned)), (ctx, mixed, scanned)
+                                  "their content was not read.") and shows in scanned.splitlines()
+        assert not any(door in text for door in ("view_image", "vlm_query", "render", "run_script")
+                       for text in (mixed, scanned)), (ctx, mixed, scanned)
     schemas = [entry.schema["description"] for entry in media.get_tools() if entry.name in ("ocr_pdf", "extract_pdf_text")]
     for text in schemas:
         assert not any(door in text for door in ("view_image", "vlm_query", "render", "run_script", "draw")), text
+
+
+@pytest.fixture
+def pages(tmp_path):
+    """The registered tool over a three-page document whose second page is a scan: a red picture without text."""
+    pypdf = pytest.importorskip("pypdf")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    Image.new("RGB", (620, 877), (200, 30, 30)).save(tmp_path / "scan.pdf", resolution=75)
+    texts = pypdf.PdfReader(_write_pdf(tmp_path / "texts.pdf", ["First page", "Third page"]))
+    writer = pypdf.PdfWriter()
+    for page in (texts.pages[0], pypdf.PdfReader(tmp_path / "scan.pdf").pages[0], texts.pages[1]):
+        writer.add_page(page)
+    writer.write(str(workspace / "mixed.pdf"))
+    registry = ToolRegistry(repo_dir=workspace, drive_root=tmp_path / "data")
+    registry._ctx.task_id = "pages"
+
+    def call(**asked):
+        result = registry.execute_result("extract_pdf_text", {"path": asked.pop("path", "mixed.pdf"), **asked})
+        facts = result.meta["pdf_view"]
+        files = [pathlib.Path(line) for line in result.text.split("\n\n", 1)[0].splitlines()[1:]]
+        assert [file.name for file in files] == [row["file"] for row in facts["files"]], result.text
+        assert all(file.parent.parent.name == "pdf_pages" and f"pdf_pages/{file.parent.name}" == facts["folder"]
+                   for file in files), result.text
+        assert [row["sha256"] for row in facts["files"]] == [hashlib.sha256(file.read_bytes()).hexdigest()
+                                                             for file in files], result.text
+        return files, facts, result.text
+
+    call.workspace, call.registry = workspace, registry
+    return call
+
+
+@pytest.mark.parametrize("renderer", ["poppler", "sips", "embedded"])
+def test_chosen_pdf_pages_become_pictures_by_what_this_computer_has(pages, monkeypatch, renderer):
+    """A scan has no text layer, so its picture is the only way to read it; it needs no renderer at all. A page that
+    nothing here can picture is named, never silently missing."""
+    which = media.shutil.which
+    if renderer == "poppler" and not which("pdftoppm") or renderer == "sips" and sys.platform != "darwin":
+        pytest.skip(f"no {renderer} here")
+    if renderer != "poppler":
+        monkeypatch.setattr(media.shutil, "which", lambda name, *a, **k: None if name == "pdftoppm" else which(name, *a, **k))
+    if renderer == "embedded":
+        monkeypatch.setattr(media.sys, "platform", "linux")
+    files, facts, text = pages(pages="2-3", output="images")
+    with Image.open(files[0]) as scan:
+        assert scan.format == "JPEG" and scan.height > scan.width
+        red, green, blue = scan.convert("RGB").getpixel((scan.width // 2, scan.height // 2))
+        assert red > 150 and max(green, blue) < 90, (red, green, blue)
+    if renderer == "embedded":
+        assert [row["pages"] for row in facts["files"]] == ["2"] and facts["delivered"] == "2"
+        assert "not the whole page" in facts["gaps"][0] and facts["gaps"][1].startswith("1 page(s) 3: no picture: ")
+    else:
+        assert facts["delivered"] == "2-3" and facts["gaps"] == ["1 page(s) 1: not requested"]
+        with Image.open(files[1]) as page:  # 612x792 points, a few dark letters on white paper
+            darkest, lightest = page.convert("L").getextrema()
+            assert max(page.size) == 2000 and darkest < 80 and lightest > 250
+
+
+def test_pdf_pages_as_files_keep_the_page_rules_of_the_text(pages):
+    (cut,), facts, text = pages(pages="2-9", max_pages=1, output="pdf")
+    digest = hashlib.sha256(cut.read_bytes()).hexdigest()
+    assert facts["files"] == [{"file": "pages_2.pdf", "pages": "2", "sha256": digest}] and facts["pages_total"] == 3
+    assert '- 1 page(s) 3: requested but not read (max_pages=1); continue with pages="3"' in text
+    assert "- page(s) 4-9: requested past the last page (3)" in text
+    source = pages.workspace / "mixed.pdf"
+    assert facts["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert facts["source_path"] == str(source.resolve())
+    refusals = [media._ocr_pdf(ToolContext(repo_dir=pages.workspace, drive_root=pages.workspace), "mixed.pdf", **asked)
+                for asked in ({"output": "png"}, {"output": "images", "pages": "2", "start_char": 3})]
+    assert all(said.startswith("⚠️ TOOL_ARG_ERROR") for said in refusals), refusals
+
+
+def test_pages_as_files_take_a_longer_scan_than_the_text_layer(pages, monkeypatch):
+    """Text keeps its 25 MiB limit, which browser downloads state; pictures and a smaller PDF read up to 100 MiB."""
+    size = (pages.workspace / "mixed.pdf").stat().st_size
+    monkeypatch.setattr(media, "_OCR_PDF_MAX_BYTES", size - 1)
+    text = pages.registry.execute_result("extract_pdf_text", {"path": "mixed.pdf"}).text
+    assert text == f"⚠️ FILE_TOO_LARGE: {size} bytes (max {size - 1})."
+    _, facts, _ = pages(pages="1", output="pdf")
+    assert facts["delivered"] == "1"
+    monkeypatch.setattr(media, "_PDF_FILES_MAX_BYTES", size - 1)
+    said = pages.registry.execute_result("extract_pdf_text", {"path": "mixed.pdf", "output": "images"}).text
+    assert said.startswith("⚠️ FILE_TOO_LARGE")
+
+
+def test_facts_past_a_results_metadata_bound_are_counted_and_stay_in_the_text(pages, monkeypatch):
+    """A result holds at most 8192 bytes of metadata: the rows that do not fit leave the longest list, counted."""
+    def draws(command, **_kwargs):
+        pathlib.Path(command[-1] + ".jpg").write_bytes(b"x")
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(media.shutil, "which", lambda name: name)
+    monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", draws)
+    _write_pdf(pages.workspace / "book.pdf", ["word"] * 200)
+    result = pages.registry.execute_result("extract_pdf_text", {"path": "book.pdf", "output": "images", "max_pages": 200})
+    facts = result.meta["pdf_view"]
+    assert facts["delivered"] == "1-200" and 40 < len(facts["files"]) == 200 - facts["files_omitted"]
+    named = [pathlib.Path(line).name for line in result.text.split("\n\n", 1)[0].splitlines()[1:]]
+    assert named == [f"page_{number:04d}.jpg" for number in range(1, 201)] and facts["files"][0]["file"] == named[0]
+    assert facts["source_path"] == str((pages.workspace / "book.pdf").resolve())  # a scalar: never left out
+
+
+@pytest.mark.parametrize("last", [900, 1300, 5000])
+def test_a_reads_receipt_counts_toward_the_metadata_bound(last):
+    """Every other page has text, so its page list stands in the facts and again in the read's receipt. The rows leave
+    first, then the facts' own page lists shorten, the receipt's last; what a list leaves out is counted, and a receipt
+    the metadata had to cut or drop goes whole to the call's own row."""
+    from ouroboros.tools.tool_result import _TOOL_RESULT_ATTR
+
+    ctx = types.SimpleNamespace(**{_TOOL_RESULT_ATTR: None})
+    odd, even = (",".join(map(str, range(first, last, 2))) for first in (1, 2))
+    facts = {"source": "book.pdf", "source_path": "/book.pdf", "source_sha256": "0" * 64, "pages_total": last,
+             "output": "text", "delivered": odd, "without_text": even, "folder": None, "files": [],
+             "gaps": [f"page(s) {even}: no text layer"]}
+    assert media._published(ctx, "pdf_view", facts, "the text") == "the text"
+    published = getattr(ctx, _TOOL_RESULT_ATTR)
+    coverage, shown = published.meta["attachment_delivered"]["coverage"], published.meta["pdf_view"]
+    assert shown["gaps_omitted"] == 1 and coverage["of"] == last
+    for holder, name, left in ((coverage, "pages", "more"), (shown, "delivered", "delivered_omitted")):
+        assert odd.startswith(holder[name]) and len(holder[name].split(",")) + holder.get(left, 0) == last // 2
+    assert (coverage["pages"] == odd) is (last < 5000) and (shown["delivered"] == odd) is (last == 900)
+    whole = {**published.meta["attachment_delivered"], "coverage": {"pages": odd, "of": last}}
+    assert published.whole_receipt == (whole if last == 5000 else None)
+    media._published(ctx, "pdf_view", {**facts, "source_path": (long := "/" + "d" * 7000)}, "the text")
+    published = getattr(ctx, _TOOL_RESULT_ATTR)  # nothing fits beside so long a path
+    assert published.meta == {} and published.whole_receipt == {**whole, "source_path": long}
+
+
+def test_a_smaller_pdf_holds_what_its_page_draws_and_nothing_of_the_others(pages):
+    """Links, a form field shown on two pages, one resource dictionary common to all and the outline each lead from a
+    chosen page to the rest. The cut page keeps its text, its filled field and its layers' state."""
+    import pypdf
+
+    def stream(entries, data):
+        return f"<< {entries} /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
+
+    shown = "BT /F1 12 Tf 20 %d Td (%s) Tj ET"
+    _write_pdf_objects(pages.workspace / "linked.pdf", [
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [8 0 R] >> /Outlines 15 0 R "
+        b"/OCProperties << /OCGs [17 0 R] /D << /OFF [17 0 R] >> >> >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /Resources 5 0 R /MediaBox [0 0 200 300] >>",
+        b"<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Annots [9 0 R 10 0 R] "
+        b"/AA << /O << /S /GoTo /D [4 0 R /Fit] >> >> >>",
+        b"<< /Type /Page /Parent 2 0 R /Contents 7 0 R /Annots [11 0 R] >>",
+        b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> "
+        b"/XObject << /Own 13 0 R /Other 14 0 R >> /Properties << /Layer 17 0 R >> >>",
+        stream("", f"{shown % (250, 'CHOSEN')} /Own Do /OC /Layer BDC {shown % (60, 'SWITCHEDOFF')} EMC".encode()),
+        stream("", f"{shown % (250, 'HIDDEN page')} /Other Do".encode()),
+        b"<< /FT /Tx /T (name) /V (HIDDEN value) /Kids [10 0 R 11 0 R] >>",
+        b"<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest [4 0 R /Fit] >>",
+        b"<< /Type /Annot /Subtype /Widget /Rect [20 100 120 120] /Parent 8 0 R /P 3 0 R /AP << /N 12 0 R >> >>",
+        b"<< /Type /Annot /Subtype /Widget /Rect [20 100 120 120] /Parent 8 0 R /P 4 0 R /AP << /N 14 0 R >> >>",
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 100 20]", (shown % (5, "FILLED")).encode()),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 200 300] /Resources 5 0 R", (shown % (200, "STAMP")).encode()),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 200 300]", (shown % (200, "HIDDEN form")).encode()),
+        b"<< /Type /Outlines /First 16 0 R /Last 16 0 R /Count 1 >>",
+        b"<< /Title (HIDDEN title) /Parent 15 0 R /Dest [4 0 R /Fit] >>",
+        b"<< /Type /OCG /Name (Layer) >>",
+    ])
+    (cut,), facts, _ = pages(path="linked.pdf", pages="1", output="pdf")
+    reader, raw = pypdf.PdfReader(cut), cut.read_bytes()
+    assert [raw.count(word) for word in (b"CHOSEN", b"STAMP", b"FILLED", b"SWITCHEDOFF")] == [1, 1, 1, 1], raw
+    assert b"HIDDEN" not in raw and b"/Dest" not in raw and b"/GoTo" not in raw, raw
+    assert len(reader.pages) == 1 and "CHOSEN" in reader.pages[0].extract_text()
+    assert len(reader.root_object["/OCProperties"]["/D"]["/OFF"]) == 1  # the layer stays switched off
+
+
+def test_a_review_episodes_pages_go_to_its_own_scratch_and_never_re_create_it(pdf, tmp_path):
+    scratch, ended = tmp_path / "episode", tmp_path / "ended"
+    scratch.mkdir()
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t",
+                      task_metadata={"native_episode_scratch": str(scratch)})
+    cut = pathlib.Path(media._ocr_pdf(ctx, "doc.pdf", pages="1", output="pdf").splitlines()[1])
+    assert cut.is_file() and cut.parent.parent == (scratch / "pdf_pages").resolve()
+    ctx.task_metadata = {"native_episode_scratch": str(ended)}
+    said = media._ocr_pdf(ctx, "doc.pdf", pages="1", output="pdf")
+    assert said.startswith("⚠️ OCR_PDF_UNAVAILABLE: the review episode this call belongs to has ended") and not ended.exists()
+
+
+def test_a_review_episodes_cut_names_every_page_it_leaves_out(pages, tmp_path):
+    """The episode's scratch has no artifact-store address, and the reply is still the whole one: its file's facts
+    and every page it did not deliver."""
+    scratch = tmp_path / "episode"
+    scratch.mkdir()
+    pages.registry._ctx.task_metadata["native_episode_scratch"] = str(scratch)
+    result = pages.registry.execute_result("extract_pdf_text", {"path": "mixed.pdf", "pages": "2-9", "max_pages": 1,
+                                                                "output": "pdf"})
+    facts, cut = result.meta["pdf_view"], pathlib.Path(result.text.splitlines()[1])
+    assert cut.parent.parent == (scratch / "pdf_pages").resolve() and facts["folder"] is None, result.text
+    digest = hashlib.sha256(cut.read_bytes()).hexdigest()
+    assert facts["files"] == [{"file": "pages_2.pdf", "pages": "2", "sha256": digest}] and facts["delivered"] == "2"
+    assert facts["gaps"] == ['1 page(s) 3: requested but not read (max_pages=1); continue with pages="3"',
+                             "1 page(s) 1: not requested", "page(s) 4-9: requested past the last page (3)"]
+    assert result.text.endswith("\n\nGaps:\n" + "\n".join(f"- {gap}" for gap in facts["gaps"]))
+
+
+def test_a_linked_output_folder_never_leads_the_files_out_of_the_store(pages, tmp_path):
+    """A link where the per-call directories go would have the tools write wherever it points."""
+    from ouroboros.tool_access import resource_root_path
+
+    store, outside = pathlib.Path(resource_root_path(pages.registry._ctx, "artifact_store")), tmp_path / "outside"
+    store.mkdir(parents=True, exist_ok=True)
+    outside.mkdir()
+    try:
+        for kind in ("pdf_pages", "video_frames"):
+            (store / kind).symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("this system makes no symlinks")
+    said = pages.registry.execute_result("extract_pdf_text", {"path": "mixed.pdf", "pages": "1", "output": "pdf"}).text
+    assert said == ("⚠️ OCR_PDF_UNAVAILABLE: pdf_pages is a link leading out of the artifact store; "
+                    "no pages were written.")
+    assert media._output_folder(pages.registry._ctx, "video_frames", "clip") == (
+        None, "video_frames is a link leading out of the artifact store")
+    assert not any(outside.iterdir())
+
+
+def test_without_a_renderer_a_page_gives_only_a_picture_it_draws_itself(pages, monkeypatch):
+    """Two scans share one resource dictionary, so pypdf lists both pictures for each page: the first page must not
+    hand over the second's larger one. A third page names a picture only in a comment, and draws none."""
+    def picture(side, colour):
+        data = bytes(colour) * side * side
+        return (f"<< /Type /XObject /Subtype /Image /Width {side} /Height {side} /ColorSpace /DeviceRGB "
+                f"/BitsPerComponent 8 /Length {len(data)} >>\nstream\n").encode() + data + b"\nendstream"
+
+    def content(data):
+        return b"<< /Length %d >>\nstream\n" % len(data) + data + b"\nendstream"
+
+    _write_pdf_objects(pages.workspace / "scans.pdf", [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 80 80] >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources 6 0 R /Contents 7 0 R >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources 6 0 R /Contents 8 0 R >>",
+        b"<< /Type /Page /Parent 2 0 R /Resources 6 0 R /Contents 9 0 R >>",
+        b"<< /XObject << /Small 10 0 R /Large 11 0 R >> >>",
+        content(b"q 40 0 0 40 0 0 cm /Small Do Q"),
+        content(b"q 80 0 0 80 0 0 cm /Large Do Q"),
+        content(b"% /Large Do\n0 0 m 80 80 l S"),
+        picture(4, (200, 30, 30)),
+        picture(16, (30, 30, 200)),
+    ])
+    which = media.shutil.which
+    monkeypatch.setattr(media.shutil, "which", lambda name, *a: None if name == "pdftoppm" else which(name, *a))
+    monkeypatch.setattr(media.sys, "platform", "linux")
+    files, facts, _ = pages(path="scans.pdf", output="images")
+    seen = []
+    for file in files:
+        with Image.open(file) as page:
+            seen.append((page.size, max(range(3), key=page.convert("RGB").getpixel((1, 1)).__getitem__)))
+    assert seen == [((4, 4), 0), ((16, 16), 2)], seen  # page 1 red and small, page 2 blue and large
+    assert facts["gaps"][0].startswith("2 page(s) 1-2: the largest picture it draws, not the whole page")
+    assert facts["gaps"][1].startswith("1 page(s) 3: no picture: ") and facts["gaps"][1].endswith("draws no picture")
 
 
 class _Page:
@@ -570,7 +824,7 @@ def _fake_pdf(tmp_path, monkeypatch, pages):
 def test_pdf_extraction_failures_name_every_failing_page(tmp_path, monkeypatch):
     pages = [_Page("one"), *[_Page(error=KeyError("x")) for _ in range(12)], _Page(""), _Page(error=ValueError("y"))]
     _fake_pdf(tmp_path, monkeypatch, pages)
-    out = media._ocr_pdf(None, "f.pdf")
+    out = media._ocr_pdf(_ctx(tmp_path), "f.pdf")
     assert "page(s) 1 of 15 delivered" in out
     assert "- 12 page(s) 2-13: extraction failed (KeyError)" in out  # no silent cut at ten failures
     assert "- 1 page(s) 15: extraction failed (ValueError)" in out and "- 1 page(s) 14: no text layer" in out
@@ -578,16 +832,16 @@ def test_pdf_extraction_failures_name_every_failing_page(tmp_path, monkeypatch):
 
 def test_pdf_all_failed_prefix_never_claims_the_whole_selection(tmp_path, monkeypatch):
     _fake_pdf(tmp_path, monkeypatch, [_Page(error=KeyError("x")) for _ in range(15)])
-    out = media._ocr_pdf(None, "f.pdf", max_pages=12, pages="2-15")
+    out = media._ocr_pdf(_ctx(tmp_path), "f.pdf", max_pages=12, pages="2-15")
     assert out.startswith("⚠️ OCR_PDF_UNAVAILABLE: text extraction failed on each of the 12 page(s) 2-13 attempted (of 15)")
     assert "- 12 page(s) 2-13: extraction failed (KeyError)" in out
     assert '- 2 page(s) 14-15: requested but not read (max_pages=12); continue with pages="14-15"' in out
     assert "- 1 page(s) 1: not requested" in out
 
 
-def test_pdf_char_cap_names_the_cut_page_and_the_unread_rest(pdf, monkeypatch):
+def test_pdf_char_cap_names_the_cut_page_and_the_unread_rest(tmp_path, pdf, monkeypatch):
     monkeypatch.setattr(media, "_OCR_PDF_MAX_CHARS", 12)
-    out = media._ocr_pdf(None, "doc.pdf")
+    out = media._ocr_pdf(_ctx(tmp_path), "doc.pdf")
     assert "Characters [0:10) of 10 extracted characters.\n--- page 1 ---\nAlpha page" in out
     assert "Characters [0:2) of 10 extracted characters.\n--- page 3 ---\nGa\n\nGaps:" in out
     assert "- page 3: text cut at the 12-char cap; the rest of this page is not delivered" in out
@@ -599,7 +853,7 @@ def test_extract_pdf_text_shares_the_ocr_pdf_handler_and_contract():
     ocr, extract = entries["ocr_pdf"], entries["extract_pdf_text"]
     assert ocr.handler is extract.handler is media._ocr_pdf
     assert ocr.schema["parameters"] == extract.schema["parameters"]
-    assert set(extract.schema["parameters"]["properties"]) == {"path", "pages", "max_pages", "start_char"}
+    assert set(extract.schema["parameters"]["properties"]) == {"path", "pages", "max_pages", "start_char", "output"}
     assert "not OCR" in ocr.schema["description"] and "not OCR" in extract.schema["description"]
 
 
@@ -624,10 +878,10 @@ def test_repeated_frame_extraction_never_overwrites_the_first_set(tmp_path, monk
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", fake_run)
-    first = media._extract_video_frames(None, "clip.mp4", timestamps="0 1.5", max_frames=2)
-    second = media._extract_video_frames(None, "clip.mp4", timestamps="0 1.5", max_frames=2)
-    first_paths = [pathlib.Path(p) for p in first.splitlines()[1:]]
-    second_paths = [pathlib.Path(p) for p in second.splitlines()[1:]]
+    first = media._extract_video_frames(_ctx(tmp_path), "clip.mp4", timestamps="0 1.5", max_frames=2)
+    second = media._extract_video_frames(_ctx(tmp_path), "clip.mp4", timestamps="0 1.5", max_frames=2)
+    first_paths = [pathlib.Path(p) for p in first.split("\n\n")[0].splitlines()[1:]]
+    second_paths = [pathlib.Path(p) for p in second.split("\n\n")[0].splitlines()[1:]]
     assert [p.name for p in first_paths] == ["frame_01_0s.jpg", "frame_02_1.5s.jpg"]
     assert first_paths[0].parent != second_paths[0].parent
     assert first_paths[0].parent.parent == second_paths[0].parent.parent == out_root / "video_frames"
@@ -635,7 +889,7 @@ def test_repeated_frame_extraction_never_overwrites_the_first_set(tmp_path, monk
     assert [p.read_bytes() for p in second_paths] == [b"call3", b"call4"]
     assert "earlier extractions are kept" in second
 
-    bad = media._extract_video_frames(None, "clip.mp4", timestamps="nan -1")
+    bad = media._extract_video_frames(_ctx(tmp_path), "clip.mp4", timestamps="nan -1")
     assert bad.startswith("⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: invalid timestamp 'nan'")
     assert len(list((out_root / "video_frames").iterdir())) == 2  # a failed call leaves no empty directory
 
@@ -649,8 +903,8 @@ def test_real_ffmpeg_frames_are_unique_per_call(tmp_path, monkeypatch):
                    check=True, timeout=60)
     monkeypatch.setattr(media, "_resolve_local_file", lambda c, p, **k: (video, ""))
     monkeypatch.setattr("ouroboros.tool_access.resource_root_path", lambda ctx, root: tmp_path / "artifacts")
-    first = media._extract_video_frames(None, "gen.mp4", timestamps="0.5")
-    second = media._extract_video_frames(None, "gen.mp4", timestamps="0.5")
+    first = media._extract_video_frames(_ctx(tmp_path), "gen.mp4", timestamps="0.5")
+    second = media._extract_video_frames(_ctx(tmp_path), "gen.mp4", timestamps="0.5")
     one, two = pathlib.Path(first.splitlines()[1]), pathlib.Path(second.splitlines()[1])
     assert one != two and one.is_file() and two.is_file() and one.stat().st_size > 0
 
@@ -661,14 +915,14 @@ def test_pdf_oversized_single_page_has_lossless_continuation(tmp_path, monkeypat
     monkeypatch.setattr(media, "_OCR_PDF_MAX_CHARS", 10)
     parts = []
     for offset in (0, 10, 20):
-        response = media._ocr_pdf(None, "f.pdf", pages="1", start_char=offset)
+        response = media._ocr_pdf(_ctx(tmp_path), "f.pdf", pages="1", start_char=offset)
         parts.append(response.split("--- page 1 ---\n", 1)[1].split("\n\nGaps:", 1)[0])
         if offset < 20:
             assert f'continue with pages="1", start_char={offset + 10}' in response
     assert "".join(parts) == original
-    assert "TOOL_ARG_ERROR" in media._ocr_pdf(None, "f.pdf", pages="1", start_char=100)
+    assert "TOOL_ARG_ERROR" in media._ocr_pdf(_ctx(tmp_path), "f.pdf", pages="1", start_char=100)
     _fake_pdf(tmp_path, monkeypatch, [_Page(original), _Page("another")])
-    assert "exactly one selected page" in media._ocr_pdf(None, "f.pdf", pages="1-2", start_char=10)
+    assert "exactly one selected page" in media._ocr_pdf(_ctx(tmp_path), "f.pdf", pages="1-2", start_char=10)
 
 
 @pytest.mark.parametrize("unread", ["damaged", "busy"])
@@ -724,13 +978,13 @@ def test_registered_tree_does_not_materialize_packed_index(tmp_path, monkeypatch
 def test_pdf_suffix_discloses_exact_range_and_preserves_extracted_whitespace(tmp_path, monkeypatch):
     text = "  alpha\n beta  "
     _fake_pdf(tmp_path, monkeypatch, [_Page(text)])
-    full = media._ocr_pdf(None, "f.pdf", pages="1")
+    full = media._ocr_pdf(_ctx(tmp_path), "f.pdf", pages="1")
     assert full.split("--- page 1 ---\n", 1)[1] == text
-    suffix = media._ocr_pdf(None, "f.pdf", pages="1", start_char=4)
+    suffix = media._ocr_pdf(_ctx(tmp_path), "f.pdf", pages="1", start_char=4)
     assert f"Characters [4:{len(text)}) of {len(text)} extracted characters." in suffix
     assert "Prefix [0:4) omitted" in suffix
     assert suffix.split("--- page 1 ---\n", 1)[1] == text[4:]
-    end = media._ocr_pdf(None, "f.pdf", pages="1", start_char=len(text))
+    end = media._ocr_pdf(_ctx(tmp_path), "f.pdf", pages="1", start_char=len(text))
     assert "Empty end-of-page slice; no new characters delivered" in end
     assert f"[{len(text)}:{len(text)})" in end
 
@@ -749,13 +1003,16 @@ def test_failed_frame_removes_only_its_new_partial_file(tmp_path, monkeypatch, f
     monkeypatch.setattr(media, "_resolve_local_file", lambda *_a, **_k: (video, ""))
     monkeypatch.setattr("ouroboros.tool_access.resource_root_path", lambda *_a: frames)
     def fail(cmd, **kwargs):
-        pathlib.Path(cmd[-1]).write_bytes(b"incomplete")
+        if cmd[-1].endswith(".jpg"):
+            pathlib.Path(cmd[-1]).write_bytes(b"incomplete")
         if failure == "timeout":
             raise subprocess.TimeoutExpired(cmd, 1)
-        return types.SimpleNamespace(returncode=1, stderr="failed")
+        return types.SimpleNamespace(returncode=1, stderr=f"[h264 @ 0x7f2] {cmd[cmd.index('-i') + 1]}: damaged\nand more")
     monkeypatch.setattr(shell, "_tracked_subprocess_run", fail)
-    result = media._extract_video_frames(None, str(video), max_frames=1)
-    assert result.startswith("⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE")
+    result = media._extract_video_frames(_ctx(tmp_path), str(video), max_frames=1)
+    assert result == "⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: " + (
+        "frames 0-1 s: Video frame extraction timed out" if failure == "timeout"
+        else "0 s: the file: damaged")  # ffmpeg's words, no address, no private path
     assert list((frames / "video_frames").iterdir()) == [previous.parent]
     assert previous.read_bytes() == b"old-good"
 

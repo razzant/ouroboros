@@ -75,10 +75,9 @@ def test_supervisor_route_wrapup_and_reprepare(executor, model, override, expect
 @pytest.mark.parametrize("executor", list(EXECUTORS))
 def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch, executor):
     from ouroboros.llm import LLMClient
-    from ouroboros.llm_substitution import send_account
+    from ouroboros.llm_claudexor_inputs import RECIPIENT_TARGET_KEY, request_account
     from ouroboros.model_wait import operation_wait_scope
     from ouroboros.provider_models import parse_claudexor_model
-    from ouroboros.tools import vision_media
 
     transport_accounts = []
 
@@ -87,12 +86,12 @@ def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch, exec
         return {"provider": "claudexor", "usage_model": model, "source": source, "resolved_model": native}
 
     def receive(target, messages, *_args, **options):
-        transport_accounts.append(send_account(target, messages, options)[0])
+        recipient = target[RECIPIENT_TARGET_KEY]  # whom ``bind_for_target`` would let an attached original go to
+        transport_accounts.append((request_account(target, messages, options), recipient["account"]))
         return {"content": "toy"}, {}
 
     monkeypatch.setattr(LLMClient, "_resolve_remote_target", resolve_target)
     monkeypatch.setattr(LLMClient, "_chat_remote", lambda _self, *args, **kwargs: receive(*args, **kwargs))
-    monkeypatch.setattr(vision_media, "bind_for_target", lambda rows, _model, target: (rows, target))
     client = LLMClient()
 
     task, account = EXECUTORS[executor]
@@ -110,7 +109,7 @@ def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch, exec
         with pytest.raises(ConnectionUnavailable) as refused:
             send(CLAUDE)
         assert refused.value.reason == "account_pinned_on_another_source"
-    assert transport_accounts == [{"mode": "pin", "profileId": account}]
+    assert transport_accounts == [({"mode": "pin", "profileId": account}, account)]
 
 
 def test_main_review_row_does_not_mix_live_generations_and_keeps_explicit_plane(monkeypatch):

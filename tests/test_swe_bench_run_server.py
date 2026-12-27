@@ -47,13 +47,14 @@ def decoy(monkeypatch):
 
 
 def test_an_attached_server_is_read_and_used_and_nothing_else_is(bench, decoy):
+    bench.monkeypatch.setenv("no_proxy", "127.0.0.10")
     document = rp.fresh_settings({"OUROBOROS_MODEL": (MODEL, "measured")})[0]
     with stub_server(_serving(document)) as (address, seen):
         ran = bench.run("--url", address)
     assert (ran["code"], [row["instance_id"] for row in ran["predictions"]]) == (0, ["case1"])
     assert [call["url"] for call in ran["calls"]] == [address]
     assert "OUROBOROS_URL" not in ran["calls"][0]["env"] and "OUROBOROS_MAX_ROUNDS" not in ran["calls"][0]["env"]
-    assert "127.0.0.1" in ran["calls"][0]["env"]["no_proxy"]
+    assert "127.0.0.1" in ran["calls"][0]["no_proxy"]
     assert set(seen) == {"/api/health", "/api/state", "/api/settings"}, "an attached server is only read"
     extra = ran["manifest"]["extra"]
     assert extra["server_observation"]["server"] == "attached"

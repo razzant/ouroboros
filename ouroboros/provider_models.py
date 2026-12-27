@@ -218,6 +218,25 @@ PROVIDER_KINDS: dict[str, KindSpec] = {
 }
 # The extra connections, one JSON list (secrets masked by row identity, never exported to env).
 CONNECTIONS_KEY = "OUROBOROS_CONNECTIONS"
+# Every name a provider key is read by, a row's field or a flat setting. A password is none: its spaces may be its own.
+_KEY_NAMES: frozenset[str] = frozenset(
+    name for spec in PROVIDER_KINDS.values() for field, flat, secret in spec.fields
+    if secret and field != "password" for name in (field, flat))
+
+
+def clean_key(name: str, value: Any) -> Any:
+    """``value`` as it is sent and handed on when ``name`` is a provider key: without outer whitespace.
+    A key of whitespace alone, a value of any other type and any other setting stay as they are."""
+    return (value.strip() or value) if name in _KEY_NAMES and isinstance(value, str) else value
+
+
+def clean_keys(values: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of ``values`` (settings, or one connection's row) with each provider key clean, added ones included."""
+    return {name: [clean_keys(row) if isinstance(row, Mapping) else row for row in value]
+            if name == CONNECTIONS_KEY and isinstance(value, list) else clean_key(name, value)
+            for name, value in values.items()}
+
+
 # The built-in OpenAI-compatible connection also honours the legacy pair (``compatible_endpoint``).
 _LEGACY_COMPATIBLE_KEYS = ("OPENAI_API_KEY", "OPENAI_BASE_URL")
 # Every kind a route head may name: the API kinds plus the owned subscription engine.

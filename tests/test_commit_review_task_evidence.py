@@ -165,6 +165,21 @@ def test_multiple_tools_share_one_following_response(evidence_context):
     assert "evidence_delivery=complete_selected" in commit_review_evidence_section(source, delivery="packet")
 
 
+def test_a_view_media_read_is_selected_like_a_screenshot(evidence_context):
+    ctx = evidence_context
+    model_response(ctx, "before", "Look at the clip")
+    tool_response(ctx, "clip", "before", tool="view_media", args={"paths": ["/tmp/clip.mp4"]},
+                  result="Prepared 1 local media reference(s).")
+    tool_response(ctx, "notes", "before", tool="read_file", result="UNSELECTED_NOTES")
+    model_response(ctx, "after", "The cut lands on the beat.")
+    source = capture_commit_review_evidence(ctx)
+    raw = read_actor_source_bytes(ctx.budget_drive_root, ctx.task_id, source["source_ref"]).decode()
+    selected = json.loads(raw.split("\n\n", 2)[2])
+    assert selected["tool"] == "view_media" and selected["args"] == {"paths": ["/tmp/clip.mp4"]}
+    assert selected["following_visible_text"] == "The cut lands on the beat."
+    assert (source["selected_count"], source["unselected_count"]) == (1, 1) and "UNSELECTED_NOTES" not in raw
+
+
 def test_session_view_is_identical_ignored_rematerializable_and_disposable(evidence_context):
     ctx = evidence_context
     model_response(ctx, "before", "Before")

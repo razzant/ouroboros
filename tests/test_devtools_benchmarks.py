@@ -3859,6 +3859,70 @@ def test_run_tb_harbor_job_dir_boundary_and_pre_dispatch_refusal(tmp_path, monke
     assert calls == [] and unexpected == []
 
 
+@pytest.mark.usefixtures("_clean_seed_provenance")
+@pytest.mark.parametrize("model,old_component,denied", [
+    pytest.param("openrouter::vendor/model-1", "ouroboros__openrouter::vendor-model-1", False,
+                 marks=pytest.mark.skipif(sys.platform == "win32", reason="old colon spelling requires a POSIX path"),
+                 id="old-posix-route"),
+    pytest.param("vendor-with-dash/model-1", "ouroboros__vendor-with-dash-model-1", False, id="old-portable-name"),
+    pytest.param("vendor-model/1", "ouroboros__vendor-model-1", True, id="inaccessible-old-job"),
+])
+def test_run_tb_refuses_to_restart_named_harbor_job_in_a_new_model_directory(
+    tmp_path, monkeypatch, model, old_component, denied,
+):
+    from devtools.benchmarks.terminal_bench import run_tb
+
+    root = tmp_path / "run"
+    submission = tmp_path / "submission"
+    models = submission / "submissions" / "terminal-bench" / "2.1"
+    job_name = "saved/named-job"
+    old_job = models / old_component / "job" / job_name
+    _harbor_job_trial(old_job, 1.0)
+    stored_config = old_job / "config.json"
+    stored_config.write_text(json.dumps({"job_name": job_name}), encoding="utf-8")
+    if denied:
+        # Python 3.14's predicates return False on permission errors; lstat still reports them.
+        cls = type(old_job)
+        lstat, is_dir = cls.lstat, cls.is_dir
+        blocked = old_job.resolve()
+
+        def denied_lstat(path):
+            if path == blocked / "config.json":
+                raise PermissionError(f"cannot access {blocked}")
+            return lstat(path)
+
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}", encoding="utf-8")
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps({"job_name": job_name}), encoding="utf-8")
+    calls, unexpected = [], []
+    monkeypatch.setattr(run_tb, "harbor_version", lambda _binary: "fake-harbor 0.0.0")
+    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, lambda _argv: 0, unexpected))
+
+    with monkeypatch.context() as fs:
+        if denied:
+            fs.setattr(cls, "lstat", denied_lstat)
+            fs.setattr(cls, "is_dir", lambda path: False if path == blocked else is_dir(path))
+        code = run_tb.main([
+            "--model", model, "--allow-dirty-seed", "--task", "sample-task", "--execute",
+            "--harbor-bin", "fake-harbor", "--run-root", str(root), "--submission-root", str(submission),
+            "--settings-path", str(settings), "--base-job-config", str(base),
+        ])
+    assert calls == [] and unexpected == []
+    assert code == 1
+    extra = json.loads((root / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
+    assert extra["outcome"] == "refused" and extra["refusal"]["stage"] == "job_config"
+    if denied:
+        assert "cannot access" in extra["refusal"]["reason"]
+    else:
+        assert "check the stored model" in extra["refusal"]["reason"]
+    assert str(old_job.resolve()) in extra["refusal"]["reason"]
+    assert not (models / run_tb.submission_model_component(model)).exists()
+    assert not (root / "harbor_command.txt").exists()
+    assert json.loads(stored_config.read_text(encoding="utf-8")) == {"job_name": job_name}
+    assert (old_job / "sample-task__1" / "result.json").is_file()
+
+
 _CONFIG = "<config.json>"  # stored Harbor job config.json (actual Harbor resume trigger)
 _INTERRUPTED = "<interrupted>"  # a trial directory Harbor left without a result.json
 _LOCKED = "<locked>"  # a scored trial whose result cannot be read at the baseline only
@@ -4557,7 +4621,7 @@ def test_gaia_score_leakage_adjusted(tmp_path):
     assert summary["leakage_adjusted_accuracy"] == 1 / 3
 
 
-def test_gaia_bwrap_isolate_masks_answer_cache_and_fails_loud(monkeypatch):
+def test_gaia_bwrap_isolate_masks_answer_cache_and_fails_loud(tmp_path, monkeypatch):
     """bwrap prefix masks the GAIA answer-cache dirs when enabled; fails loudly if
     bwrap is missing; no-op when disabled."""
     import devtools.benchmarks.gaia.bwrap_isolate as bw
@@ -4569,11 +4633,14 @@ def test_gaia_bwrap_isolate_masks_answer_cache_and_fails_loud(monkeypatch):
     # enabled + bwrap present -> prefix wraps the command and masks the cache dirs
     monkeypatch.setenv("GAIA_BWRAP_ISOLATE", "1")
     monkeypatch.setattr(bw.shutil, "which", lambda _n: "/usr/bin/bwrap")
-    monkeypatch.setattr(bw, "_mask_dirs", lambda: ["/home/u/.cache/inspect_evals"])
+    for key in (bw.LAUNCH_ROOT, "GAIA_SHARED_FILES_ROOT", "OUROBOROS_USER_FILES_ROOT"):
+        monkeypatch.delenv(key, raising=False)
+    cache = tmp_path / ".cache" / "inspect_evals"
+    monkeypatch.setattr(bw, "answer_cache_dirs", lambda: [cache])
     wrapped = bw.wrap(["codex", "exec", "q"])
     assert wrapped[0] == "/usr/bin/bwrap"
     assert wrapped[-3:] == ["codex", "exec", "q"]
-    assert "--tmpfs" in wrapped and "/home/u/.cache/inspect_evals" in wrapped
+    assert cache.is_dir() and wrapped[wrapped.index("--tmpfs") + 1] == str(cache.resolve())
     assert "--" in wrapped and wrapped.index("--") < wrapped.index("codex")
 
     # enabled + bwrap missing -> loud failure (never silently unprotected)

@@ -104,9 +104,8 @@ LOCAL_READONLY_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     # speaking to its live turn grants neither shell nor candidate-apply authority.
     "delegate_start", "delegate_wait", "delegate_cancel", "delegate_answer",
     "delegate_message",
-    "web_search", "browse_page", "browser_action", "analyze_screenshot", "vlm_query", "view_image",
-    # Bounded media projection: writes derived frames only under artifact_store/video_frames (a native review
-    # episode's: under its own scratch, removed when the episode ends).
+    "web_search", "browse_page", "browser_action", "analyze_screenshot", "vlm_query", "view_image", "view_media",
+    # Bounded media projection: derived video_frames and pdf_pages live under artifact_store or a review's own scratch.
     "ocr_pdf", "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
     # This child's own callable catalog (the name-miss answer points here) and the loader
     # of a permitted schema a route's ceiling or Nano left out; neither grants a tool.
@@ -163,7 +162,7 @@ ACTING_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     # read-only ceiling here can narrow: acting children only (gateways/peer.py).
     "delegate_message", "delegate_to_ouroboros", "message_ouroboros",
     "integrate_delegated_patch",
-    "web_search", "browse_page", "browser_action", "analyze_screenshot", "vlm_query", "view_image",
+    "web_search", "browse_page", "browser_action", "analyze_screenshot", "vlm_query", "view_image", "view_media",
     "ocr_pdf", "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
     "list_available_tools", "enable_tools", "list_image_models", "generate_image", "recover_image",
     "list_video_models", "generate_video", "recover_video",
@@ -231,8 +230,9 @@ INERT_READ_TOOLS: frozenset[str] = frozenset({
 # call refused before running: _outcome_tool_errors).
 # Note: inspect_route is named here and in neither set above because refresh_catalog=True performs an outbound HTTP
 # fetch to public OpenRouter /endpoints.
+# view_media is a local read; it publishes references into the next model input rather than running inertly.
 PURE_READ_TOOLS: frozenset[str] = READ_ONLY_PARALLEL_TOOLS | INERT_READ_TOOLS | frozenset({
-    "inspect_route", "browse_page", "view_image", "github_read",
+    "inspect_route", "browse_page", "view_image", "view_media", "github_read",
 })
 
 

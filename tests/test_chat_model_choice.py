@@ -100,8 +100,10 @@ def test_the_main_chat_and_each_project_keep_their_own_choice(room):
     root, client = room
     reply = client.post("/api/owner/chat-model", json={"kind": "model", "model": ASTRA, **MAIN_CHAT})
     assert reply.status_code == 200, reply.text
-    assert reply.json() == {"ok": True, "project_id": "", "model_choice": CHOSEN,
-                            "previous_model_choice": {"kind": "main"}, "choice_token": model_choice_token("", CHOSEN)}
+    said = reply.json()
+    assert list(said.pop("media_recipients")) == [f"{ASTRA}|0|model"], "an original's recipient, by this choice's kind"
+    assert said == {"ok": True, "project_id": "", "model_choice": CHOSEN,
+                    "previous_model_choice": {"kind": "main"}, "choice_token": model_choice_token("", CHOSEN)}
     saved = _saved()
     # The Main chat's own key: Main the role keeps its model, pin, tier and window, and so does every other role.
     assert saved["OUROBOROS_MAIN_CHAT_MODEL"] == ASTRA

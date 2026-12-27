@@ -269,17 +269,17 @@ def keep_within_reach(slot: Any, payload: Mapping[str, Any]) -> None:
     """Move this request's boundary back to where the provider still finds the entry of the last answered one.
 
     From a boundary it looks back over ``_REACH_BLOCKS`` content blocks and no further: a round of many tool results
-    put the next boundary past them, and the whole history was written again. A row is one block and each picture in it
-    adds two (the engine's ``recordBlocks``). The rows behind the boundary are written once more by each request until a
-    later boundary, which moves on from here, takes them in. A row that alone is longer than the reach, a rewritten
-    history and a caller without a slot leave the boundary at the newest row."""
+    put the next boundary past them, and the whole history was written again. A row is one block and each picture or file
+    in it adds two (the engine's ``recordBlocks``). The rows behind the boundary are written once more by each request
+    until a later boundary, which moves on from here, takes them in. A row that alone is longer than the reach, a
+    rewritten history and a caller without a slot leave the boundary at the newest row."""
     options, rows = payload["options"], payload["messages"]
     end, (at, digest) = options.get(_PREFIX) or 0, getattr(slot, "boundary", None) or (0, "")
     start, room = at, _REACH_BLOCKS
     while at < end:
         content = rows[at].get("content")
-        room -= 1 + 2 * sum(isinstance(part, dict) and part.get("type") in ("image_url", "input_image")
-                            for part in (content if isinstance(content, list) else ()))
+        room -= 1 + 2 * sum(isinstance(part, dict) and part.get("type") in (
+            "image_url", "input_image", "file", "input_file") for part in (content if isinstance(content, list) else ()))
         if room < 0:
             break
         at += 1

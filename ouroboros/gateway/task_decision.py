@@ -426,6 +426,38 @@ def _continuation_route(root: pathlib.Path, asker: str) -> Dict[str, str]:
         return {}
 
 
+def _answer_attachment_route(root: pathlib.Path, task_id: str, quiz_id: str, surface: Dict[str, str], refs: list,
+                             verify_skill: Any) -> Optional[Dict[str, Any]]:
+    """The native recipient of the original in the owner's Reply to this card, for its answer to be recorded with:
+    the work its letter reaches as it stands now (the living asker, else its admitted Continue), for that work alone;
+    without one, the choice a fresh head of the card's room opens on. None when his own chat is not proven or
+    anything is unreadable: that never refuses the answer, whose words and staged file arrive anyway."""
+    from ouroboros.composer_cognition import accepted_room_attachment_route
+    from ouroboros.owner_quiz import STATE_EXPIRED_TERMINAL, STATE_OPEN, quiz_states
+    from ouroboros.question_answers import reading_recipient
+    from ouroboros.telegram_owner_bot import accepted_answer_attachment_route
+    from ouroboros.tools.vision_media_recipient import addressed_media_route
+
+    def choose(read):
+        reader, task = reading_recipient(root, task_id, _mail_holder)
+        if task is not None:
+            return addressed_media_route(task, reader, refs, root)
+        chat, _reason = _late_answer_destination(root, task_id, block)
+        if chat is None:
+            return None
+        # His own chat with the bot is no room: a turn there is Main's.
+        return accepted_room_attachment_route(root, 1 if str(chat) == surface["conversation_id"] else chat, read=read)
+
+    try:
+        block = quiz_states(root, task_id, strict=True).get(quiz_id)
+        if not block or (block.get("state") or STATE_OPEN) not in (STATE_OPEN, STATE_EXPIRED_TERMINAL):
+            return None  # a recorded winner or closed card needs no new recipient read
+        return accepted_answer_attachment_route(root, surface, refs, verify_skill, choose)
+    except Exception:
+        log.warning("Recipient of the file answering %s could not be confirmed", quiz_id, exc_info=True)
+        return None
+
+
 async def _close_quiz_decision(root: pathlib.Path, task_id: str, quiz_id: str,
                                body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """Owner closure shares the canonical first-winner lock and closure recovery."""
@@ -508,8 +540,8 @@ async def _dismiss_quiz_decision(root: pathlib.Path, family: str, task_id: str, 
 
 
 async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = "web", _recovery: bool = False,
-                          request: Optional[Request] = None,
-                          attachments: Optional[list] = None) -> Tuple[int, Dict[str, Any]]:
+                          request: Optional[Request] = None, attachments: Optional[list] = None,
+                          verify_skill: Any = None) -> Tuple[int, Dict[str, Any]]:
     """The ONE decision-answer ingress, transport-neutral: ``(status, payload)``.
 
     ``POST /api/decisions`` (the browser card) and the loopback Host Service
@@ -522,6 +554,8 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
     for a card the projection no longer knows, 409 for one already answered.
     ``attachments``: measured refs the Host Service stored for the bundled bridge's Reply file (never a body field);
     they answer only a quiz, with or without words, and are recorded only with this request's own winner.
+    ``verify_skill``: the Host's check of that bridge's token, asked before an original's recipient is recorded with
+    them: its loaded skill, or its refusal raised (``_answer_attachment_route``: no recipient, the answer stands).
     """
     if not isinstance(body, dict):
         return _refused("request body must be a JSON object", 400)
@@ -630,6 +664,11 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
         return _refused("this secret request is answered only through its protected form "
                         "(POST /api/decisions/secret)", 409, task_id=task_id, reason_code="secret_request_form_only")
     try:
+        surface, attachment_route = _answer_surface(drive_root, body, source), None
+        if attachments and surface and verify_skill:
+            # Capture off-loop; concurrent contenders can read, but only the winning answer keeps the pin.
+            attachment_route = await run_sync_to_completion(
+                _answer_attachment_route, drive_root, task_id, quiz_id, surface, attachments, verify_skill)
         task, refusal = _live_root_task(task_id)
         if refusal == "not_a_root_task":
             return _refused(
@@ -655,11 +694,11 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
         outcome = record_answered(
             drive_root, task_id,
             quiz_id=quiz_id, option_index=raw_index,
-            request_id=request_id, comment=comment, attachments=attachments,
+            request_id=request_id, comment=comment, attachments=attachments, attachment_route=attachment_route,
             # The late answer is accepted (В17a=A); with the task alive the
             # expired state would be a contradiction, so the flag is not set.
             allow_expired=task is None,
-            answer_source=source, answer_surface=_answer_surface(drive_root, body, source),
+            answer_source=source, answer_surface=surface,
         )
         block = outcome.get("block") if isinstance(outcome.get("block"), dict) else {}
         attempt_delivery = False

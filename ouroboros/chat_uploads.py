@@ -167,14 +167,113 @@ def _iso_bmff(head: bytes, ext: str) -> Optional[Tuple[str, str]]:
     return None
 
 
-def file_media(path: pathlib.Path) -> Tuple[str, str]:
-    """Classify a staged file by bytes, as for its chat view, never by suffix alone.
+# A WebM's Tracks precede its first cluster, in practice within a few KiB (Claudexor ``audio-media.ts`` reads as much).
+ORIGINAL_SCAN_BYTES = 256 * 1024
+_EBML, _SEGMENT, _TRACKS, _CLUSTER, _TRACK_ENTRY, _TRACK_TYPE = 0x1A45DFA3, 0x18538067, 0x1654AE6B, 0x1F43B675, 0xAE, 0x83
 
-    The caller owns and has verified this staged copy; this is not a download opener.
-    HTML named .png remains a file, while JPEG named .mp4 remains an image.
-    """
+
+def _ebml_element(data: bytes, at: int) -> Optional[Tuple[int, int, Optional[int]]]:
+    """``(id, data start, size)`` of one EBML element header at ``at`` (an all-ones size is unknown: None); None when
+    it is malformed or cut off."""
+    def vint(start: int, most: int) -> Optional[Tuple[int, int, Optional[int]]]:
+        first = data[start] if start < len(data) else 0
+        length = 9 - first.bit_length()
+        if not first or length > most or start + length > len(data):
+            return None
+        raw = int.from_bytes(data[start:start + length], "big")
+        marker = 1 << (7 * length)
+        return length, raw, None if raw == 2 * marker - 1 else raw - marker
+
+    name = vint(at, 4)
+    size = vint(at + name[0], 8) if name else None
+    return (name[1], at + name[0] + size[0], size[2]) if name and size else None
+
+
+def _ebml_children(data: bytes, start: int, end: int) -> Optional[list]:
+    children = []
+    while start < end:
+        child = _ebml_element(data, start)
+        if not child or child[2] is None or child[1] + child[2] > end:
+            return None
+        children.append(child)
+        start = child[1] + child[2]
+    return children
+
+
+def matroska_track_kinds(prefix: bytes) -> Optional[Dict[str, bool]]:
+    """``{"audio", "video"}``: the track kinds a WebM or Matroska ``prefix`` declares in its Tracks element (TrackType 1
+    video, 2 audio) before the first cluster, element headers only, as Claudexor reads them (``matroskaTrackKinds``).
+    None when it is not EBML or holds no complete Tracks element: its reader keeps its default instead of guessing."""
+    header = _ebml_element(prefix, 0)
+    segment = _ebml_element(prefix, header[1] + header[2]) if header and header[0] == _EBML and header[2] is not None else None
+    if not segment or segment[0] != _SEGMENT:
+        return None
+    at, end = segment[1], len(prefix) if segment[2] is None else min(len(prefix), segment[1] + segment[2])
+    while at < end:
+        child = _ebml_element(prefix, at)
+        if not child or child[2] is None or child[0] == _CLUSTER:
+            return None
+        if child[0] == _TRACKS:
+            entries = _ebml_children(prefix, child[1], child[1] + child[2]) if child[1] + child[2] <= len(prefix) else None
+            kinds = {"audio": False, "video": False}
+            for entry in (entry for entry in entries or () if entry[0] == _TRACK_ENTRY):
+                fields = _ebml_children(prefix, entry[1], entry[1] + entry[2])
+                if fields is None:
+                    return None
+                for field in (field for field in fields if field[0] == _TRACK_TYPE):
+                    track = int.from_bytes(prefix[field[1]:field[1] + field[2]], "big")
+                    kinds["video"], kinds["audio"] = kinds["video"] or track == 1, kinds["audio"] or track == 2
+            return kinds if entries is not None else None
+        at = child[1] + child[2]
+    return None
+
+
+def original_media(prefix: bytes, name: str) -> Tuple[str, str, bool]:
+    """``(mime, kind, container)`` of an original by its own first bytes (up to ``ORIGINAL_SCAN_BYTES``), the one reader
+    every send, staging and ingress decision asks: a PDF (``file``), a video or audio ``detect_media`` proves, or an
+    AVI or Matroska ``container`` no wire form carries. A WebM or Matroska file is audio only when its Tracks declare
+    audio and no video (``matroska_track_kinds``), never by its name; else it stays video. ``("", "", False)``
+    otherwise. The public view of an upload keeps ``detect_media``'s kind (an AVI stays a ``file``)."""
+    head = bytes(prefix[:_HEAD_BYTES])
+    if head.startswith(b"%PDF-"):
+        return "application/pdf", "file", False
+    if head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return "video/x-msvideo", "video", True
+    webm, matroska = head[:4] == b"\x1aE\xdf\xa3" and b"webm" in head, b"\x42\x82" in head and b"matroska" in head
+    if head[:4] == b"\x1aE\xdf\xa3" and (webm or matroska):
+        tracks = matroska_track_kinds(bytes(prefix[:ORIGINAL_SCAN_BYTES])) or {}
+        audio = tracks.get("audio") is True and tracks.get("video") is False
+        return (f"audio/{'webm' if webm else 'x-matroska'}", "audio", not webm) if audio else (
+            f"video/{'webm' if webm else 'x-matroska'}", "video", not webm)
+    mime, kind = detect_media(head, name)
+    return (mime, kind, False) if kind in ("video", "audio") else ("", "", False)
+
+
+def stored_original(ref: Any, data_dir: Any) -> Tuple[str, str, bool]:
+    """What an accepted upload's own bytes prove it holds (``original_media``), read from the stored file its ref
+    witnessed: a regular file in the store, never through a link, of the same size and mtime. ``("", "", False)``
+    when that file is gone or changed: an ingress pins no recipient for a file it cannot measure."""
+    upload = upload_id(ref.get("upload")) if isinstance(ref, dict) else ""
+    if not upload:
+        return "", "", False
+    try:
+        handle, observed = open_regular_file(uploads_dir(data_dir), upload)
+    except OSError:
+        return "", "", False
+    with handle:
+        if (observed.st_size, observed.st_mtime_ns) != (ref.get("size"), ref.get("mtime_ns")):
+            return "", "", False
+        return original_media(handle.read(ORIGINAL_SCAN_BYTES), str(ref.get("name") or ""))
+
+
+def file_media(path: pathlib.Path) -> Tuple[str, str]:
+    """``(mime, kind)`` a fresh task-input row declares, by the bytes of a copy its caller owns and has verified (no
+    download opener), never by suffix alone: HTML named .png stays a file, JPEG named .mp4 an image. As in the chat, but
+    a WebM whose Tracks hold only sound is audio. A kept row is never classified again: its MIME keys a saved import."""
     with path.open("rb") as handle:
-        return detect_media(handle.read(64), path.name)
+        mime, kind = detect_media(head := handle.read(_HEAD_BYTES), path.name)
+        return (mime, kind) if mime != "video/webm" else original_media(
+            head + handle.read(ORIGINAL_SCAN_BYTES - len(head)), path.name)[:2]
 
 
 def detect_media(head: bytes, name: str) -> Tuple[str, str]:
@@ -535,8 +634,9 @@ def answer_files(refs: Any) -> List[Dict[str, Any]]:
 
 
 def _project_attachments(mapping: Dict[str, Any], key: str = "attachments") -> Dict[str, Any]:
-    """Shallow-copy ``mapping`` with ``key`` projected via ``answer_files`` (dropped when empty)."""
-    out = dict(mapping)
+    """Shallow-copy ``mapping`` with ``key`` projected via ``answer_files`` (dropped when empty), without the
+    host-only recipient kept beside it."""
+    out = {name: value for name, value in mapping.items() if name != "_attachment_route"}
     if key in out:
         files = answer_files(out[key])
         if files:
@@ -662,7 +762,7 @@ def _public_mailbox_row(line: Any) -> Any:
     projected = public_quiz_block(snapshot)
     if projected == snapshot:
         return line
-    return machine_json({**entry, "quiz_delivery": {**delivery, "answer_snapshot": projected}})
+    return machine_json({**_project_attachments(entry), "quiz_delivery": {**delivery, "answer_snapshot": projected}})
 
 
 def _public_mailbox_capture(capture: Any) -> Any:
@@ -771,14 +871,14 @@ def row_attachments(row: Any, root: Any = None) -> List[Dict[str, Any]]:
 
 def upload_specs(row: Any, root: Any) -> List[Dict[str, Any]]:
     """A held row's files as staging specs for ``artifacts.stage_task_attachments``: each saved upload under the root
-    the row was read from, with its saved identity (a file with no saved upload keeps its name and stages nothing).
-    Retains the full stored ref fields and an explicit ``path`` (empty when unavailable), distinct from ``staging_specs``."""
-    specs = []
-    for ref in row_attachments(row, root):
-        upload = upload_id(ref.get("upload"))
-        path = str(uploads_dir(root) / upload) if upload and not ref.get("unavailable") else ""
-        specs.append({**ref, "path": path, "label": str(ref.get("name") or "attachment")})
-    return specs
+    the row was read from (else an empty ``path``: it keeps its name and stages nothing), its full stored ref, unlike
+    ``staging_specs``, and the word of this row's own acceptance (``vision_media_recipient.admitted_to``)."""
+    from ouroboros.tools.vision_media_recipient import row_admitted_to
+
+    word = row_admitted_to(row)
+    return [{**ref, "label": str(ref.get("name") or "attachment"), **word,
+             "path": (str(uploads_dir(root) / upload) if (upload := upload_id(ref.get("upload")))
+                      and not ref.get("unavailable") else "")} for ref in row_attachments(row, root)]
 
 
 def stage_quoted(ctx, entry, row) -> list:
@@ -858,22 +958,21 @@ def stage_birth_files(source_root: Any, drive_root: Any, task_id: str, rows: lis
                              else f"not staged: {item.get('reason') or 'unknown'}")
 
 
-def quoted_inputs(root, refs: list) -> list:
+def quoted_inputs(root, refs: list, held: Any = ()) -> list:
     """The owner files a relay's quoted rows carried (their saved chat uploads, which ``owner_relay.quote_content``
     stages on delivery), as rows another task's own copy reads (``artifacts.materialize_inherited_attachment_manifest``):
-    each upload verified against its saved identity and named by its unique upload id, so two same-named files stay
-    two. One gone or changed is a rejected ``source_missing`` row under its name, never other bytes; a secret-named one
-    is refused as staging refuses it (``secret_source``)."""
-    from ouroboros.artifacts import stream_artifact_file
+    each upload verified against its saved identity and named by its unique upload id, so same-named files stay apart.
+    One already ``held`` under that name keeps the MIME of that row, a saved import's key. One gone or changed is a
+    rejected ``source_missing`` row under its name, never other bytes; a secret-named one is ``secret_source``."""
+    from ouroboros.artifacts import _safe_attachment_name, stream_artifact_file
     from ouroboros.workspace_patch_rules import _sensitive_untracked_reason
 
-    rows = []
+    rows, kept = [], {(_safe_attachment_name(row.get("relpath")), row.get("sha256")): row.get("mime") for row in held}
     for ordinal, ref in enumerate(refs):
         uid = upload_id(ref.get("upload"))
-        source_root = ref.get("_owner_source_root") or root
-        path, original = uploads_dir(source_root) / uid, re.sub(r"^[0-9a-f]{32}_", "", uid)
+        path, original = uploads_dir(ref.get("_owner_source_root") or root) / uid, re.sub(r"^[0-9a-f]{32}_", "", uid)
         row = {"ordinal": ordinal, "label": str(ref.get("name") or "attachment"),
-               **{key: ref[key] for key in ("mime", "size", "sha256") if key in ref}}
+               **{key: ref[key] for key in ("mime", "size", "sha256", "admitted_to") if key in ref}}
         if uid and (reason := _sensitive_untracked_reason(original)):
             rows.append({**row, "status": "rejected", "reason": "secret_source",
                          "rule": f"uploaded file name {original!r}: {reason}"})
@@ -886,6 +985,7 @@ def quoted_inputs(root, refs: list) -> list:
         except OSError:
             rows.append({**row, "status": "rejected", "reason": "source_missing"})
             continue
+        mime = kept.get((_safe_attachment_name(uid), ref.get("sha256"))) or mime
         rows.append({**row, "status": "staged", "root": "artifact_store", "relpath": f"attachments/{uid}",
                      "abs_path": str(path), "mime": mime, "is_image": kind == "image"})
     return rows

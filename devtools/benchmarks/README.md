@@ -90,7 +90,9 @@ Ordinary adapters migrated to `common/run_profile.py` start from the product's
 fresh-install settings. Their profiles declare benchmark-specific differences and
 why they exist. First-save values that would switch to legacy behavior if left
 out (e.g. `low` and the unlimited task ceilings) are carried independently of
-those choices. A declared environment override must survive the saved file.
+those choices. As on the product's first save, changing Safety for benchmark
+tasks leaves background-work Safety at its own fresh default unless the profile
+chooses it separately. A declared environment override must survive the saved file.
 
 Treat the profile, the selected server's observation and the completed task's
 receipt as separate evidence. The observation reads that server's own Settings

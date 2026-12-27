@@ -63,6 +63,7 @@ from ouroboros.reply_wait import CONNECTION, ENGINE, Waits, outage_facts, say
 from ouroboros.model_slots import local_lane_label
 from ouroboros.net_transport import through_proxy
 from ouroboros.owner_mailbox import OwnerMailboxPeek
+from ouroboros.provider_models import claudexor_engine
 from ouroboros.transport_custody import (_unsent_call, ended_provider_failure, last_call_id, legacy_transport_round,
                                          lost_answer_words, mixed_call, received_terminal_failure, round_lost_answers,
                                          round_provider_outcome_unknown, sent_in_round)
@@ -345,10 +346,12 @@ def slot_wait_note(emit_progress: Optional[Callable[[str], Any]], usage: Any = N
 def engine_unanswered(usage: Any) -> bool:
     """The acting route's latest attempt met the install's own Claudexor daemon unanswered before create
     (``llm_claudexor.daemon_not_delivered``; a failed walk's candidate row never stands in for it). Like a full local
-    queue, it is no failure of the model: every Claudexor route shares that daemon, so the work waits on its model."""
+    queue, it is no failure of the model: every Claudexor route shares that daemon, so the work waits on its model.
+    A server engine's silence has the same codes; the model of its row names that engine, and the walk stays open."""
     if not isinstance(usage, dict) or usage.get("_last_llm_error_kind") != "transport_unavailable":
         return False
-    return daemon_not_delivered(usage.get("_acting_route_failure") or usage.get("_last_llm_failure"))
+    failure = usage.get("_acting_route_failure") or usage.get("_last_llm_failure")
+    return daemon_not_delivered(failure) and not claudexor_engine(failure.get("model"), use_local=False)
 
 
 def consent_unconfirmed(usage: Any) -> bool:

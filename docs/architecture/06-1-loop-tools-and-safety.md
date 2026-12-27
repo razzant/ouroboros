@@ -99,7 +99,7 @@ Code: `loop_forced_finalization.py`.
 | my human | `send_user_message`, `escalate`, `send_file`, `send_photo`, `send_video`, `send_links`, `show_card`, `showSecretHitl`, `search_ui_translations`, `pin_ui_translation` |
 | outside chats and a linked Ouroboros | `configure_presence`, `presence_cancel_work`, `delegate_to_ouroboros`, `message_ouroboros`, `ask_sender` |
 | web and browser | `web_search`, `browse_page`, `browser_action`, `analyze_screenshot` |
-| pictures, videos and documents | `view_image`, `vlm_query`, `list_image_models`, `generate_image`, `recover_image`, `list_video_models`, `generate_video`, `recover_video`, `extract_video_frames`, `youtube_transcript`, `extract_pdf_text`, `read_archive` |
+| pictures, videos and documents | `view_image`, `view_media`, `vlm_query`, `list_image_models`, `generate_image`, `recover_image`, `list_video_models`, `generate_video`, `recover_video`, `extract_video_frames`, `youtube_transcript`, `extract_pdf_text`, `read_archive` |
 | skills | `skill_sources`, `skill_search`, `skill_install`, `skill_update`, `list_skills`, `skill_preflight`, `skill_review`, `skill_exec`, `toggle_skill`, `skill_owner_action`, `submit_skill_to_hub` |
 | records and disk | `query_data`, `free_storage`, `propose_payload_release` |
 | older names of four of them | `ocr_pdf`, `advisory_review`, `vcs_commit_reviewed`, `inspect_subagent` |

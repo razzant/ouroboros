@@ -46,6 +46,7 @@ def make_tool_result_record(
     The caller supplies typed facts, not parsed stdout. Invocation identity is
     copied from execution, never manufactured here. Missing identity is retained
     as a gap; the reader will not promote it to an occurrence-bound outcome.
+    ``attachment_delivered`` is what this call read of an owner's file, whole where its published metadata was cut.
     A batch member the host never reached has a separate, invocation-free record.
     """
     from ouroboros.tool_call_log import batch_member_not_started, invocation_fields
@@ -54,6 +55,7 @@ def make_tool_result_record(
         return make_not_started_tool_result_record(exec_result["tool_call_id"], delivered_text,
                                                    facts=facts, source_ref=source_ref)
     executed_tool = str(exec_result.get("fn_name") or "").strip()
+    receipt = getattr(exec_result.get("tool_result"), "whole_receipt", None)
     return {
         "version": 1,
         "content_sha256": hashlib.sha256(delivered_text.encode("utf-8")).hexdigest(),
@@ -62,6 +64,7 @@ def make_tool_result_record(
         "trace_ref": copy.deepcopy(exec_result.get("trace_ref") or {}),
         "source_ref": copy.deepcopy(dict(source_ref or {})),
         **({"tool": executed_tool} if executed_tool else {}),
+        **({"attachment_delivered": copy.deepcopy(dict(receipt))} if isinstance(receipt, Mapping) else {}),
     }
 
 
@@ -82,6 +85,16 @@ def make_not_started_tool_result_record(
         "facts": _facts({**dict(facts or {}), "status": "not_started", "is_error": False}),
         "source_ref": copy.deepcopy(dict(source_ref or {})),
     }
+
+
+def result_invocation_id(message: Mapping[str, Any]) -> str:
+    """Which host invocation this result row answers, "" where none is recorded. Identity only: a send copy that
+    adds a file to the row keeps it, and what the row now says is ``read_tool_result_record``'s to prove."""
+    record = message.get(TOOL_RESULT_RECORD_KEY)
+    invocation = record.get("invocation") if isinstance(record, Mapping) else None
+    if not isinstance(invocation, Mapping) or invocation.get("tool_call_id") != message.get("tool_call_id"):
+        return ""
+    return str(invocation.get("invocation_id") or "")
 
 
 def read_tool_result_record(message: Mapping[str, Any]) -> dict:

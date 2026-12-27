@@ -244,7 +244,8 @@ def test_test_endpoint_accepts_inline_stdio_server(tmp_path, monkeypatch):
         _stop(patches)
 
 
-def test_test_endpoint_rehydrates_masked_inline_candidate_by_server_id(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mask", ["Bear...", "Bearer p..."])
+def test_test_endpoint_rehydrates_masked_inline_candidate_by_server_id(tmp_path, monkeypatch, mask):
     """Saved-server Test flow must use edited fields plus persisted token.
 
     A saved card arrives in the UI with a masked auth token. If the user
@@ -275,7 +276,7 @@ def test_test_endpoint_rehydrates_masked_inline_candidate_by_server_id(tmp_path,
             _wire_singleton(fake)
             edited = dict(persisted)
             edited["url"] = "https://edited.example/mcp"
-            edited["auth_token"] = "Bearer p..."
+            edited["auth_token"] = mask
             resp = client.post(
                 "/api/mcp/test",
                 json={"server_id": "demo", "server": edited},
@@ -291,6 +292,57 @@ def test_test_endpoint_rehydrates_masked_inline_candidate_by_server_id(tmp_path,
         assert "persisted-secret" not in resp.text
     finally:
         _stop(patches)
+
+
+_MCP_TOKEN_CASES = [
+    (" Bearer persisted-secret", " Bearer ...", True),
+    ("    Bearer persisted-secret", "    Bear...", True),  # four visible characters after trimming
+    ("\r\n\r\nBearer persisted-secret", "Bear...", True),  # a single-line input drops CR/LF
+    (" Bearer persisted-secret", " Bea...", False),
+    ("\nabcde", "abc...", False),
+]
+
+
+@pytest.mark.parametrize("original,posted,keep", _MCP_TOKEN_CASES)
+def test_old_mcp_token_echo_is_bound_to_the_saved_recipient(tmp_path, monkeypatch, original, posted, keep):
+    fake = _FakeTransport([])
+    saved = _good_server(auth_token=original)
+    client, patches = _make_client(tmp_path, monkeypatch)
+    try:
+        with patch("ouroboros.gateway.mcp.load_settings", return_value={"MCP_ENABLED": True, "MCP_SERVERS": [saved]}):
+            _wire_singleton(fake)
+
+            def probe(**fields):
+                return client.post("/api/mcp/test", json={"server_id": "demo", "server": {**saved, **fields}})
+
+            other = "https://other.example.invalid/mcp"
+            if keep:
+                for edit in ({"url": other}, {"auth_header": "X-Other"}, {"transport": "sse"}):
+                    refused = probe(auth_token=posted, **edit)
+                    assert refused.status_code == 409 and refused.json()["code"] == "MCP_HEADER_REENTER"
+                assert not fake.list_calls
+            assert probe(auth_token=posted).json()["ok"]
+            assert fake.list_calls[-1][2] == (original if keep else posted).strip()
+            assert probe(auth_token=" Bonjour...", url=other).json()["ok"]
+            assert fake.list_calls[-1][1:3] == (other, "Bonjour...")
+    finally:
+        _stop(patches)
+
+
+@pytest.mark.parametrize("original,posted,keep", _MCP_TOKEN_CASES)
+def test_mcp_save_distinguishes_old_echo_from_short_replacement(
+        settings_client, settings_refresh_request, original, posted, keep):  # noqa: F811
+    client, on_disk, saved = settings_client
+    server = _good_server(auth_token=original)
+    on_disk.update(MCP_ENABLED=False, MCP_SERVERS=[server])
+    edited = {**server, "name": "Renamed", "allowed_tools": ["search"], "auth_token": posted}
+    if keep:
+        refused = client.post("/api/settings", json={"MCP_SERVERS": [{**edited, "auth_header": "X-Other"}]})
+        assert refused.status_code == 409 and refused.json()["code"] == "MCP_HEADER_REENTER"
+        assert not saved
+    response = client.post("/api/settings", json={"MCP_SERVERS": [edited]})
+    assert response.status_code == 200, response.text
+    assert saved["MCP_SERVERS"] == [{**edited, "auth_token": original if keep else posted}]
 
 
 def test_test_endpoint_accepts_friendly_server_id(tmp_path, monkeypatch):

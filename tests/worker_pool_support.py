@@ -21,6 +21,15 @@ def affirm_ready(worker):
     return worker
 
 
+def double_tree_kill(monkeypatch, kill):
+    """``kill(pid, **_)`` in place of the system call by which the real ``kill_worker_tree`` ends a worker, on either
+    system: ``kill_pid_tree`` on POSIX, ``windows_end_tree`` on Windows."""
+    from ouroboros import platform_layer
+
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", kill)
+    monkeypatch.setattr(platform_layer, "windows_end_tree", lambda pid, _birth, _spared=(), **how: kill(pid, **how))
+
+
 def fixed_pool(monkeypatch):
     """A fake pool of the slots a test installs, which never grows: no owner cap on acting tasks
     (dispatch uses every installed slot) and no new process admitted (``admissible_starts``)."""

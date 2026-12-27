@@ -27,7 +27,7 @@ from ouroboros.terminal_projection import (
 from ouroboros.utils import append_jsonl
 from supervisor import events_chat_delivery as delivery
 from supervisor import terminal_delivery as td
-from tests._cancel_intents_shared import _LiveProc, _seed_llm_response  # noqa: F401 - autouse reaper
+from tests._cancel_intents_shared import _LiveProc, _reap_spawned_live_procs, _seed_llm_response  # noqa: F401 - autouse reaper
 from tests._cancel_intents_shared import qenv as _qenv
 
 # The fixture is requested by name as a test parameter, so it is re-bound through a
