@@ -85,7 +85,9 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
     const stack = [];
     const listeners = new Set();
     const inerted = new Set();
-    const hist = { armed: false, skip: 0, queued: false };
+    // A page reloaded with a layer open starts on the entry that layer had: it serves the next one, or is given up by the
+    // first commit that leaves the stack empty (app.js makes one at the start), or Back would first do nothing.
+    const hist = { armed: history?.state?.ouroLayers === LAYER_STATE.ouroLayers, skip: 0, queued: false };
     let disposed = false;
     let depth = 0;        // nested batches settle once, at the outermost end
     let change = null;    // that batch's layers: newly pushed ids, removed layers
@@ -151,8 +153,7 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
             if (hist.skip) return; // finish consuming the old sentinel before arming a newly opened layer
             try {
                 if (stack.length && !hist.armed) {
-                    // Reloading an open window keeps our entry. Reuse it rather than making Back visit the room twice.
-                    if (history.state?.ouroLayers !== LAYER_STATE.ouroLayers) history.pushState(LAYER_STATE, '');
+                    history.pushState(LAYER_STATE, '');
                     hist.armed = true;
                 } else if (!stack.length && hist.armed) {
                     hist.armed = false;

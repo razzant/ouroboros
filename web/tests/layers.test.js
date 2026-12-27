@@ -156,6 +156,19 @@ test('a new layer waits for consumption of the old sentinel before arming its ow
     w.layers.destroy();
 });
 
+test('a page reloaded with a layer open owes no blank Back: its entry serves the layer that opens anew, else it is given up', async () => {
+    for (const opens of [true, false]) {
+        const w = world();
+        w.layers.destroy();
+        w.win.history.state = { ouroLayers: 1 };  // the entry the reload stands on
+        const layers = createLayerStack({ win: w.win, doc: w.doc, history: w.win.history });
+        layers.batch(() => { if (opens) layers.push({ id: 'place', focus: false }); });  // app.js, once the start knows its page
+        await tick();
+        assert.deepEqual([w.win.history.calls.map((call) => call[0]), layers.historyArmed()], opens ? [[], true] : [['back'], false]);
+        layers.destroy();
+    }
+});
+
 test('Escape closes the top layer unless something inside took the key or a native dialog is open', () => {
     const w = world();
     const closed = [];

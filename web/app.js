@@ -1573,7 +1573,7 @@ window.addEventListener('pagehide', (event) => {
 });
 loadVersion();
 syncNavigationState();
-openInitialPage(showPage, state.activePage);
+openInitialPage(showPage, state.activePage); layers.batch(() => {});
 // A new, unconfigured profile keeps the tab's About handback through the setup reload.
 initOnboardingOverlay({ onReady: () => { void settingsControls.returnResetAbout(); } });
 
