@@ -26,7 +26,7 @@ import pytest
 from tests.candidate_checkout import case_checkout, require_candidate_interpreter, verify_checkout
 from tests.fixtures_mock_llm import MockLLMServer
 from tests.test_onboarding_attempt_browser import _start, _to_summary
-from tests._wizard_walk import press_step, walk
+from tests._wizard_walk import press_step, sign_in_by_server, walk
 from tests.test_ui_smoke_playwright import (
     REPO_ROOT, _assert_served_candidate, _fixture_interpreter, _fixture_python, _free_port, _wait_health,
     _wait_supervisor_ready,
@@ -191,22 +191,6 @@ def _record(page) -> dict:
     return seen
 
 
-def _sign_in_by_server(page, llm_url: str) -> None:
-    """The first step of a providerless first setup, by a server of the person's own. The scripted one lists no models and
-    answers a test as it can: one that says nothing useful may still be used by the same button."""
-    page.click('[data-turn="local"]')
-    page.click('[data-turn="server"]')
-    page.fill('[data-form="url"]', llm_url)
-    page.fill('[data-form="serverKey"]', "ui-smoke-key")
-    page.fill('[data-form="serverModel"]', "mock-model")
-    use, arrived = page.locator('[data-use="server"]'), page.locator('.step-title:text-is("You\u2019re in.")')
-    use.click()
-    arrived.or_(page.locator('[data-use="server"]:has-text("Use it anyway")')).first.wait_for(timeout=60_000)
-    if not arrived.is_visible():
-        use.click()
-    arrived.wait_for(timeout=30_000)
-
-
 def _meetings(data_dir: pathlib.Path) -> list:
     """The rows ``supervisor.first_meeting`` wrote to ``logs/events.jsonl``: one a start that tried."""
     events = data_dir / "logs" / "events.jsonl"
@@ -256,7 +240,7 @@ def test_a_first_setup_is_born_on_with_no_command_and_main_holds_no_system_row(s
         try:
             seen = _record(page)
             page.goto(srv.url + "/onboarding", wait_until="networkidle", timeout=60_000)
-            _sign_in_by_server(page, srv.llm_url)
+            sign_in_by_server(page, srv.llm_url, key="ui-smoke-key")
             press_step(page, "budget")
             assert page.locator(SWITCH).is_checked(), "on, unless the person turns it off"
             assert "While you\u2019re away I find work myself." in _text(page, ROW)

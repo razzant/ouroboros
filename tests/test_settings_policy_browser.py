@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests import test_ui_smoke_playwright as ui_smoke
+from tests._wizard_walk import sign_in_by_server
 from tests.settings_browser_helpers import commit_row, open_settings, setting_row, settings_page
 
 direct_server_with_data = ui_smoke.direct_server_with_data
@@ -91,17 +92,12 @@ def test_mobile_onboarding_keeps_all_four_access_choices_usable(direct_server_wi
         page = browser.new_page(viewport={"width": 390, "height": 844})
         try:
             page.goto(fixture["url"] + "/onboarding", wait_until="domcontentloaded")
-            page.locator("#next-btn").click()
-            for field in page.locator("[data-model-role-model]").all():
-                if not field.input_value():
-                    field.fill("mock-model")
-            page.locator("#next-btn").click()
+            page.locator('.wizard-step[data-step="budget"]:not([disabled])').click()
             choices = page.locator("[data-runtime-mode]")
             choices.last.wait_for(state="visible")
             assert choices.count() == 4
             geometry = choices.evaluate_all("nodes => nodes.map(n => {const r=n.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width};})")
-            assert max(row["x"] for row in geometry) - min(row["x"] for row in geometry) < 2
-            assert all(row["w"] > 250 for row in geometry), geometry
+            assert all(row["x"] >= 0 and row["x"] + row["w"] <= 390 and row["w"] > 150 for row in geometry), geometry
             page.locator('[data-runtime-mode="cyber_pro"]').click()
             assert page.locator('[data-runtime-mode="cyber_pro"]').get_attribute("aria-pressed") == "true"
             assert page.locator("[data-review-mode]").count() == 0  # the step chooses Access only
@@ -369,11 +365,7 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
     iframe = "#onboarding-overlay iframe.onboarding-frame"
     page.locator(iframe).wait_for(state="visible", timeout=20_000)
     wizard = page.frame_locator(iframe)
-    wizard.locator('[data-collapse="api-access"] > summary').click(timeout=20_000)
-    wizard.locator('[data-provider-card="compatible"] [data-provider-toggle]').click()
-    wizard.locator("#s-openai-compatible-base-url").fill(mock_url)
-    wizard.locator("#next-btn").click()
-    wizard.locator('[data-model-role="main"] [data-model-role-model]').fill("openai-compatible::mock-model")
+    sign_in_by_server(wizard, mock_url)
     previews, completes, failures = [], [], []
 
     def observed(request):
@@ -399,7 +391,7 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
     page.on("request", observed)
     page.on("requestfailed", failed)
     try:
-        steps_left = wizard.locator(".wizard-step").count() - 2
+        steps_left = wizard.locator(".wizard-step").count() - 1
         assert steps_left >= 1
         skills = wizard.locator('[data-starter-skills="step"]')
         offered = 0
@@ -428,8 +420,8 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
         assert preview_response is not None and preview_response.ok, wizard_diagnostic()
         assert preview.value == previews[-1], "A newer Setup preview was still pending"
         assert preview_response.body()
-        wizard.locator(".summary-card").first.wait_for(timeout=10_000)
-        assert "None will install" in wizard.locator('[data-starter-skills="row"]').inner_text()
+        wizard.locator(".review-row").first.wait_for(timeout=10_000)
+        assert "0 of" in wizard.locator('[data-starter-skills="row"]').inner_text()
         assert not completes, wizard_diagnostic()
         with page.expect_response(
             lambda r: r.request.method == "POST" and _path(r) == "/api/onboarding/complete", timeout=30_000

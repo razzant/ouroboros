@@ -362,8 +362,8 @@ export function loginCardHtml(active, nowMs = Date.now(), {
     // code, no code to paste, no terminal command. The card's own refused verdict says so before any later read can.
     // A cancel-failure note keeps them while the job may still be live; a start that is cancelling this job withdraws them.
     const lapsed = active.switching || (refused && Boolean(active.verdict)) || active.verdict?.kind === 'refused';
-    // The frame is this class's own in both stylesheets: Settings' pages (style.css) and setup (onboarding.css)
-    // never load each other's.
+    // Its frame is this class's own (style.css; setup's differences in onboarding.css), which Settings' pages
+    // have without any class of setup's.
     const bits = [`<div class="harness-login-card" data-login-card data-login-mode="${escapeHtml(compact ? LOGIN_CARD_COMPACT : LOGIN_CARD_FULL)}">`,
         `<h4>Connect <span data-i18n-skip>${heading(active.harness, { label: active.familyLabel, profile: observedAccount(active) })}</span></h4>`];
     bits.push(observedHeadHtml(active, face === 'device' && Boolean(safeExternalHrefAttr(disclosure.url)), requestedRefusal));

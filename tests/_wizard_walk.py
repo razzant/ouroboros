@@ -44,6 +44,23 @@ def skip_to_review(page) -> None:
     at_step(page, "summary")
 
 
+def sign_in_by_server(document, address: str, *, key: str = "", model: str = "mock-model", shot=lambda: None) -> None:
+    """The first step by a server of the person's own, in a page or a framed one (``document``). A scripted server answers
+    a test as it can: one that says nothing useful is used all the same by the same button."""
+    document.locator('[data-turn="local"]').click(timeout=30_000)
+    document.locator('[data-turn="server"]').click()
+    document.locator('[data-form="url"]').fill(address)
+    document.locator('[data-form="serverKey"]').fill(key)
+    document.locator('[data-form="serverModel"]').fill(model)
+    use, arrived = document.locator('[data-use="server"]'), document.locator('.step-title:text-is("You\u2019re in.")')
+    shot()
+    use.click()
+    arrived.or_(document.locator('[data-use="server"]:has-text("Use it anyway")')).first.wait_for(timeout=60_000)
+    if not arrived.is_visible():
+        use.click()
+    arrived.wait_for(timeout=30_000)
+
+
 def untick_starter_skills(page) -> None:
     """From Review: back to Skills, Untick all, and to Review again, so an isolated root installs nothing from the
     public hub. Where the step is not offered nothing would install, and nothing is done."""

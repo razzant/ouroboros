@@ -17,10 +17,10 @@ import time
 import pytest
 
 from tests import fixtures_mock_llm
-from tests._wizard_walk import press_step, walk
+from tests._wizard_walk import press_step, sign_in_by_server, walk
 from tests.test_onboarding_attempt_browser import _start
 from tests.test_onboarding_consciousness_browser import (  # noqa: F401 - setup_server is a fixture
-    OFFLINE, _browser, _sign_in_by_server, _get, _meetings, _record,
+    OFFLINE, _browser, _get, _meetings, _record,
     _wait_supervisor_ready, setup_server,
 )
 
@@ -40,7 +40,7 @@ def _empty_server(srv) -> str:
 def _to_start(wizard, llm_url: str, access: str) -> None:
     """The whole wizard with ``access`` chosen, up to its last page."""
     wizard.wait_for_selector(".wizard-step", timeout=60_000)
-    _sign_in_by_server(wizard, llm_url)
+    sign_in_by_server(wizard, llm_url, key="ui-smoke-key")
     press_step(wizard, "budget")
     wizard.locator(f'[data-runtime-mode="{access}"]').click()
     walk(wizard, "budget", "summary")
