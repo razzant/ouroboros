@@ -84,7 +84,7 @@ def test_a_plan_that_is_signed_in_already_finishes_setup_in_three_presses(subscr
     page.wait_for_url(ui["url"] + "/")
     writes = [body for path, body in ui["posts"] if path == '/api/onboarding/complete']
     assert len(writes) == 1
-    assert not writes[0]["OPENROUTER_API_KEY"]
+    assert not writes[0].get("OPENROUTER_API_KEY")
     assert writes[0]["OUROBOROS_MODEL"] == 'claudexor::codex=gpt-test'
     # The reviewers are the catalog rows marked Reviewer; no lane is sent or kept.
     posted = writes[0]["OUROBOROS_SUBAGENTS"]["items"]

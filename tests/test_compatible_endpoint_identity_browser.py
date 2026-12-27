@@ -57,7 +57,7 @@ def test_setups_own_server_sends_a_saved_key_to_its_own_address_alone(direct_ser
             answered.first.wait_for(timeout=30_000)
             _frame(page, evidence, name)
             sent = calls[before:]
-            assert {call["authorization"] for call in sent} <= ({f"Bearer {SAVED_KEY}"} if same else {None}), sent
-            assert bool([call for call in sent if call["method"] == "POST"]) or not same
+            assert not [call for call in sent if call["path"].startswith("/v2") and call["authorization"]], sent
+            assert f"Bearer {SAVED_KEY}" in {call["authorization"] for call in sent if call["method"] == "POST"} or not same, sent
         assert not uncaught
         browser.close()

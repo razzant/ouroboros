@@ -745,13 +745,11 @@ test('the generated onboarding draft shows a credentialed one-harness API scout 
     assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML, /Generated draft/);
     assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML, /aria-label="Subagent 1 reviews" checked/);
     assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML, /Reviewers: 1/);
-    assert.deepEqual(step.validateSubagents(), []);
-
     step.detach();
     store.dispose();
 });
 
-test('a generated draft whose rows carry no Reviewer mark is refused, never finished as an empty pool', async () => {
+test('a generated draft whose rows carry no Reviewer mark confirms no empty pool by itself', async () => {
     const store = createClaudexorStatusStore({
         fetchImpl: async () => json(200, snapshotWith([])),
         doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
@@ -774,9 +772,6 @@ test('a generated draft whose rows carry no Reviewer mark is refused, never fini
         step.mount();
         await flush();
         await flush();
-        assert.deepEqual(step.validateSubagents(), [
-            'No row is marked Reviewer. Mark at least one row, or tick “Save without reviewers”.',
-        ]);
         assert.equal(step.allowEmptyReviewPool, false);
         assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML,
             /No row is marked Reviewer, so the main model reviews alone: one model, no second opinion\./);
@@ -873,8 +868,6 @@ test('Skip after a refused preview keeps the confirmed empty pool for the same t
             assert.equal(step.availableSubagents.items.length, returned.length);
             assert.equal(step.allowEmptyReviewPool, kept);
             assert.equal(/data-review-pool-allow-empty checked/.test(editor.html()), kept, 'the tick shows what Start sends');
-            if (kept) assert.deepEqual(step.validateSubagents(), []);
-            else assert.match(step.validateSubagents().join(' '), /Save without reviewers/);
             await step.refreshSubagentsPreview({ force: true });  // the next request carries it as Start would
             assert.equal(ALLOW_EMPTY_REVIEW_POOL in previews.at(-1), kept);
         } finally {
@@ -922,7 +915,6 @@ test('Reload saved agents does not carry an old Save without reviewers to the te
         assert.equal(step.availableSubagents.items.length, 2);
         editor.row(0).querySelector('[data-subagent-field="enabled"]').toggle(false);  // its last reviewer off
         assert.equal(step.allowEmptyReviewPool, false);
-        assert.match(step.validateSubagents().join(' '), /Save without reviewers/);
         await step.refreshSubagentsPreview({ force: true });
         assert.equal(ALLOW_EMPTY_REVIEW_POOL in previews.at(-1), false);
     } finally {

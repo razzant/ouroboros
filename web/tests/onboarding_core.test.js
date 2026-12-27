@@ -144,8 +144,10 @@ test('a new install whose launch already gives it a key thinks with it at once a
     await shown.press('skip-btn');
     await shown.press('next-btn');
     assert.deepEqual([shown.posted[0]?.OUROBOROS_MODEL, shown.posted[0]?.propose_models.includes('OUROBOROS_MODEL')], [main, true]);
-    const bare = await page(t, () => openSetup());
-    assert.equal(bare.env.thinking(), null, 'the shipped route without a key is nobody');
+    for (const fresh of [true, false]) {
+        const bare = await page(t, () => openSetup({ fresh }));
+        assert.equal(bare.env.thinking(), null, 'the shipped route nobody chose, without a key, is nobody');
+    }
 });
 
 test('a plan signed in for the helpers proposes itself as Main beside a local model or a key, and is not taken', async (t) => {

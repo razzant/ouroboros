@@ -30,7 +30,6 @@ onboarding = setup_browser.onboarding
 capture = setup_browser.capture
 SLOTS = ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS")
 CORP = {"kind": "gigachat", "name": "corp", "credentials": "fixture-gigachat-credentials"}
-COMPLETION = {"OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID"}
 MONTH = "OUROBOROS_MONTHLY_BUDGET_USD"
 IN, HELLO = "You\u2019re in.", "Hi, I\u2019m Ouroboros."
 
@@ -81,8 +80,8 @@ def _titled(page, words):
 
 
 def _start(ui, page):
-    """Skip to review and Start, one press each: what was posted."""
-    skip_to_review(page)
+    """To Review and Start, one press each: what was posted."""
+    press_step(page, "summary")
     page.click("#next-btn")
     page.wait_for_url(ui["url"] + "/")
     [body] = [body for path, body in ui["posts"] if path == "/api/onboarding/complete"]
@@ -91,7 +90,9 @@ def _start(ui, page):
 
 def _changed(before, onboarding):
     after = onboarding.saved()
-    return {key for key in {*before, *after} if before.get(key) != after.get(key)} - COMPLETION
+    # The facts of the completion, and what the load of a document of this age writes by itself.
+    return {key for key in {*before, *after} if before.get(key) != after.get(key)
+            and not key.startswith("OUROBOROS_ONBOARDING_") and key != "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"}
 
 
 def _pick(page, provider):

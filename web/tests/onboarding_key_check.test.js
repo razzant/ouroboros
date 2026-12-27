@@ -283,14 +283,14 @@ test('OpenAI\'s API chosen under the key asks again through it', async (t) => {
         { OPENAI_API_KEY: 'sk-fixture', OPENAI_API_SURFACE: 'chat_completions' }]);
 });
 
-test('a key the install sends to an address of its own is not tried unasked, and counts as entered', async (t) => {
+test('a key the install sends to an address of its own is not tried unasked, and nobody says that it works', async (t) => {
     const page = form(t, { elsewhere: ['openai', 'cloudru'], answer: () => no('Invalid key') });
     for (const [id, kind] of [['openai-key', 'openai'], ['cloudru-key', 'cloudru']]) {
         page.paste(id, 'fixture-key');
         page.leave(id);
         await settle();
         assert.deepEqual([page.sent, page.said(id), page.checks.refusal(), page.press()], [[], 'hidden', '', false], id);
-        assert.equal(page.checks.stands(kind), true);
+        assert.equal(page.checks.works(kind), false, 'nobody has said that it works');
     }
     page.paste('openrouter-key', KEY);
     assert.equal(page.sent.length, 1, 'the others are');
@@ -345,17 +345,16 @@ test('a press that waited and was refused leaves the person on that key, unless 
     assert.equal(page.doc.activeElement.id, 'deepseek-key', 'nobody is taken out of another field');
 });
 
-test('"Configured" stands for a key that answered or was saved, and Summary says what the others heard', async (t) => {
+test('"Key works" stands for a key that answered, and Review says what the others heard', async (t) => {
     const answers = { openrouter: { ok: true }, anthropic: no('No credits') };
     const page = form(t, { saved: { DEEPSEEK_API_KEY: MASK }, answer: ({ provider_id: id }) => answers[id] });
-    const { stands, said } = page.checks;
+    const { works, said } = page.checks;
     for (const id of ['openrouter-key', 'anthropic-key', 'zai-key']) page.type(id, `${id}-fixture`);
-    assert.deepEqual(['openrouter', 'anthropic', 'deepseek'].map(stands), [false, false, true]);
+    assert.deepEqual(['openrouter', 'anthropic', 'deepseek'].map(works), [false, false, false]);
     page.leave('openrouter-key');
     page.leave('anthropic-key');
     await settle();
-    assert.deepEqual(['openrouter', 'anthropic', 'zai', 'deepseek', 'openai-compatible', 'openai@work'].map(stands), [true, false, false, true, true, true],
-        'a server and a named key have a Test of their own and count as entered');
+    assert.deepEqual(['openrouter', 'anthropic', 'zai', 'deepseek'].map(works), [true, false, false, false], 'a saved key is not asked about');
     assert.deepEqual(['openrouterKey', 'anthropicKey', 'zaiKey', 'deepseekKey', 'openaiKey'].map(said), ['', 'This key has no credits', 'not checked', '', '']);
 });
 

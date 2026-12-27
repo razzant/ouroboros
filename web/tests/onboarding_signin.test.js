@@ -406,7 +406,7 @@ test('a local model that did not start says why; Stop gives the way back to what
 });
 
 test('where Ouroboros was set up before the step opens on who thinks, and says when he cannot', async (t) => {
-    const at = host(), saved = { mainModel: PLAN };
+    const at = host(), saved = { mainModel: PLAN, automaticModels: [] };
     const page = await open(t, at, { fresh: false, state: saved });
     await page.later(500);
     assert.deepEqual([page.title(), page.copy()], ['I can’t think right now.', 'ChatGPT is not connected here.']);

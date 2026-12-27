@@ -38,7 +38,7 @@ def test_every_list_editor_reveals_its_added_entry_through_the_shared_helper() -
 
 def test_a_fresh_subagent_row_invites_and_only_a_save_attempt_makes_it_red() -> None:
     """docs/DESIGN.md "List editors": the section-level line and the row-local
-    tint appear only after the owner tried to save; Save and Finish say so
+    tint appear only after the owner tried to save; Save says so
     through `noteSaveAttempt`, which judges the rows that existed then (a row
     added afterwards is fresh again), and `validate()` stays pure."""
     editor = _read(MODULES / "subagents_settings.js")
@@ -48,7 +48,6 @@ def test_a_fresh_subagent_row_invites_and_only_a_save_attempt_makes_it_red() -> 
     assert "row._uiAttempted = true" in editor
     assert "Boolean(row._uiAttempted) && " in editor
     assert "row._uiAttempted && errors.length" in primitives
-    assert "agents()?.noteSaveAttempt?.();" in _read(MODULES / "onboarding_wizard.js")
 
 
 def test_the_review_pool_is_a_catalog_mark_and_the_route_primitives_stay_reviewer_free() -> None:

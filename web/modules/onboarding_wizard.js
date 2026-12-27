@@ -198,11 +198,11 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const localName = trim(state.localFilename) || trim(state.localSource).split(/[\\/]/).at(-1);
         const read = { localName, sources: sourceRead.model_sources || [], profiles: PROFILES, connections: connections() };
         const opening = wayOfMain(INITIAL.mainModel, { ...read, local: hasLocalModel() && flags(INITIAL.localRoutingMode)[0] === true });
-        const before = FRESH ? null : opening;
+        const before = FRESH || automatic.has('mainModel') ? null : opening;
         if (!state.way) {
             const error = opening ? mainProblem() : '';
-            // A new install names the shipped route as Main; it thinks at once only by a key its launch already gave it.
-            if (!opening || (FRESH && error)) return null;
+            // Where nobody has named a Main it is the shipped route: he thinks at once only by a key that is there already.
+            if (!opening || (automatic.has('mainModel') && error)) return null;
             return { ...opening, state: !error ? 'ready' : agents()?.accountsKnown === false ? 'reading' : 'failed', error, before: null };
         }
         const shown = state.way.kind === 'local' ? { name: localName } : { name: planName(state.way.source, read.sources) };
@@ -593,7 +593,8 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     function previewHold() {
         const step = agents();
         if (state.skipSubscriptionPresets && !state.recoveryPrepared) return 'Press Skip agent defaults to prepare the reviewer assignments before saving.';
-        if (!step || !proposing() || step.generatedPreviewReady) return step?.validateSubagents?.()?.[0] || '';
+        // The list itself is the server's to judge: its refusal names the way out Review then offers.
+        if (!step || !proposing() || step.generatedPreviewReady) return '';
         return step.previewSaid || 'Available subagents could not be refreshed from your latest setup choices.';
     }
 
@@ -602,7 +603,6 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const stop = blocked('summary');
         if (stop) { navigate(stop.id); return say(stop.why); }
         if (signin.waits?.(saveWizard)) return sync();
-        agents()?.noteSaveAttempt?.();
         if (proposing() && agents()?.previewPending) { owed = true; return sync(); }
         const hold = previewHold();
         if (hold) return say(hold);

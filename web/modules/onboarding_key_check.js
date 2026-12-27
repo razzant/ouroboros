@@ -184,11 +184,10 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
         get waiting() { return Boolean(waiting); },
         /** The form was edited or drawn again: a press that waits was about another draft. */
         release() { waiting = null; },
-        /** Whether "Configured" may stand for a ready API connection: a key typed here only once its provider answered
-         *  it, and every other (saved, or a server or a named key with a Test of its own) as entered. */
-        stands(id) {
+        /** Whether the provider itself has answered the key typed for it; one that was not asked about has not. */
+        works(id) {
             const row = rows.find(({ kind }) => kind === id), now = row && question(row);
-            return !now || answerTo(row, now)?.state === 'works';
+            return Boolean(now) && answerTo(row, now)?.state === 'works';
         },
         /** What Summary says of the key in `stateKey` in place of "configured"; '' for one that works or was saved. */
         said(stateKey) {

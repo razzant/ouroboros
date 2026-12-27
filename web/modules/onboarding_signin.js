@@ -200,7 +200,7 @@ export function createSigninStep(env) {
                 <div id="agents-family-list" class="agent-family-list"></div><div id="agents-login-host"></div></section>`;
     }
     const typedKey = (source) => { const entry = PROVIDERS.find(({ kind }) => kind === source); return Boolean(entry) && trim(state[entry.key.stateKey]) !== trim(initial[entry.key.stateKey]); };
-    const keyWord = (source) => (!typedKey(source) ? 'Key saved' : keyChecks.stands(source) ? 'Key works' : '');
+    const keyWord = (source) => (!typedKey(source) ? 'Key saved' : keyChecks.works(source) ? 'Key works' : '');
 
     // ---- A key ----------------------------------------------------------------------------------------------------
     function keyHtml() {
