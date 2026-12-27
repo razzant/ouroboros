@@ -702,7 +702,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     }
     async function go(target) {
         let node = nodeOf(target);
-        if (node && target.kind === 'card') node = surface(node);  // Team may hide a mounted member until selected.
+        if (node && target.kind === 'card') node = surface(node);  // its map may hide a member until selected, or the root's own words while one is read
         if (!node && target.kind === 'question') {
             // Outside the loaded history: a Project question's copy mounts at its own date; Main's
             // own question opens through its canonical read.

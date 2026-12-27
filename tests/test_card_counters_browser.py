@@ -165,11 +165,13 @@ def test_selected_counter_in_chat(tmp_path, engine):
                     page.evaluate("textOnly()")
                     expect(page.locator('.chat-live-card[data-task-id="plain"]')).to_have_count(0)
                     page.evaluate("child(false)")
-                    pick_on_map(page, "counter-child")  # a helper is read under its root's map once picked there
+                    pick_on_map(page, "counter-child")  # a helper is read on its root's map once picked there
                     kid = page.locator('.chat-live-card[data-task-id="counter-child"]')
                     kidmeta = kid.locator(':scope > [data-live-foot] > [data-live-meta]')
                     expect(kidmeta).to_be_visible()  # no actions or Reviews to unhide the footer end
-                    expect(kidmeta).to_contain_text("7 tool calls")
+                    # Read in its root's place it keeps its count of calls in its Details (DESIGN §5 "The subagent map").
+                    expect(kidmeta).not_to_contain_text("tool call")
+                    expect(kid.locator('[data-live-facts]')).to_contain_text("Tool calls7")
                     page.evaluate("child(true)")
                     expect(kidmeta).not_to_contain_text("tool call")
                     kid.locator('[data-live-disclosure]').click()

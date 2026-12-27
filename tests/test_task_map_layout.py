@@ -117,9 +117,9 @@ def test_the_chosen_member_and_the_owners_move_stand_and_rows_keep_their_places(
     assert out["below"] == ["r-0", "r-1", "r-4", "r-5"]                   # r-5 finished, its worker works
 
 
-def test_a_member_is_read_in_its_own_teams_fork_and_the_list_says_its_way_down():
-    """Twelve coordinators with 25 workers each and a grandchild: a leaf is read in its parent's fork and a lead in its
-    own; the root's list names all 313 once in the tree's order, the grandchild after its lead and saying its way down
+def test_a_member_is_read_in_the_fork_it_stands_in_and_the_list_says_its_way_down():
+    """Twelve coordinators with 25 workers each and a grandchild: a leaf and a lead alike are read in their parent's
+    fork; the root's list names all 313 once in the tree's order, the grandchild after its lead and saying its way down
     from the root's own team; a lead's list names its own team with no way down, a lead of one included; a lead whose
     own work is done stays busy while its grandchild works. A tree with no helper and members the root cannot reach
     stand as nothing; one whose parent is unknown hangs under the root."""
@@ -146,7 +146,7 @@ def test_a_member_is_read_in_its_own_teams_fork_and_the_list_says_its_way_down()
             stray: [ids(S.kids('r')), ids(S.nodes), rosterOf(S, 'r', { whole: true }).rows.length],
         }));
     """)
-    assert out["owners"] == ["c3-7", "c3-7", "c3", "c3", "r"]
+    assert out["owners"] == ["c3-7", "c3", "r", "c3", "r"]
     assert out["path"] == ["r", "c3", "c3-7", "g"] and out["way"] == ["c3", "c3-7"] and out["after"] == 1
     assert out["listed"] == out["unique"] == out["door"] == 12 + 12 * 25 + 1
     assert out["lead"] == [25, True, 25] and out["one"] == [["g"], 0, 1] and out["leaf"] == 0
@@ -185,7 +185,7 @@ def test_ten_generations_say_their_whole_way_down_and_read_their_own_team():
     """)
     assert out["n"] == out["door"] == out["unique"] == 60
     assert out["deep"] == [f"g{g}-5" for g in range(1, 10)] and out["first"] == 0
-    assert out["owners"] == ["g9-5", "g9-5", "g5-5", "g4-5"]
+    assert out["owners"] == ["g9-5", "g8-5", "g4-5", "g4-5"]
     assert out["team"] == [[f"g10-{i}" for i in range(6)], False]
     assert out["found"] == [[f"g10-{i}", 9] for i in range(6)]
     assert out["busy"] == [3, 3, 0]

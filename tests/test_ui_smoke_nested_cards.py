@@ -22,7 +22,7 @@ import re
 
 import pytest
 
-from tests._task_map_shared import pick_on_map
+from tests._task_map_shared import pick_on_map, read_root
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 - pytest fixture import
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _emit_ws_frame, set_viewport
 
@@ -49,7 +49,7 @@ FACTS = """sel => {
         titleLines: lh > 0 ? rect(title).height / lh : 99,
         titleWeight: style(title).fontWeight, titleColor: style(title).color,
         titleSelect: style(title).userSelect || style(title).webkitUserSelect,
-        titleTop: rect(title).top, chipTop: rect(q('[data-live-phase]')).top,
+        titleTop: rect(title).top, chipBottom: rect(q('[data-live-phase]')).bottom,
         activityDisplay: activityStyle.display,
         activityLines: activityLh > 0 ? rect(activity).height / activityLh : 99,
         activityFont: activityStyle.fontSize,
@@ -75,8 +75,8 @@ FACTS = """sel => {
 
 
 def _read(page, task_id):
-    """A helper's facts as its reader sees them: the helper stands on its root's subagent map and is read under it once
-    picked there, one plate at a time (docs/DESIGN.md §5 "The subagent map")."""
+    """A helper's facts as its reader sees them: the helper stands on its root's subagent map and is read in its root's
+    place once picked there, one at a time (docs/DESIGN.md §5 "The subagent map")."""
     pick_on_map(page, task_id, within="#page-chat")
     return page.evaluate(FACTS, CHILD % task_id)
 
@@ -148,11 +148,11 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                 assert "gemini-3.6-flash" in lone["metaText"], lone
                 for facts in (twin_a, twin_b, lone):
                     assert "Done" not in facts["text"] and "—" not in facts["text"], facts
-                    # Identity row: the title shares the chip row and takes one line; the
-                    # metadata stays, with one useful narration line above it.
-                    assert abs(facts["titleTop"] - facts["chipTop"]) <= 4, facts
+                    # In its root's place a helper has the root's form: its name on a line of its own under its state,
+                    # its report whole, its metadata under both.
+                    assert facts["titleTop"] >= facts["chipBottom"], facts
                     assert facts["titleLines"] <= 1.2, facts
-                    assert facts["activityDisplay"] != "none" and facts["activityLines"] <= 1.2, facts
+                    assert facts["activityDisplay"] != "none", facts
                     assert facts["metaDisplay"] != "none", facts
                     # A finished child's last update is a row of its details, not a fact of its compact line.
                     assert "updated" not in facts["metaText"] and "Updated: " in facts["factsText"], facts
@@ -164,9 +164,8 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                         assert facts["disclosureName"] == "Details", facts
                     else:
                         assert facts["countText"] and facts["countText"] in facts["disclosureName"], facts
-                    # Quieter than the root: weight 400 and the secondary ink.
-                    assert facts["titleWeight"] in ("400", "normal"), facts
-                    assert facts["titleColor"] != root["titleColor"], (facts, root)
+                    assert facts["titleWeight"] == root["titleWeight"], (facts, root)
+                    assert facts["titleColor"] == root["titleColor"], (facts, root)
                 # The owner's first fact on a subagent — which helper ran — is the collapsed
                 # row's harness chip; every settled run ok keeps it the bare name (#360 A).
                 for facts in (twin_a, twin_b):
@@ -180,14 +179,11 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                 assert root["toggleShown"] and root["disclosureTag"] == "BUTTON", root
                 # The summary outranks the details: body-size activity line.
                 assert root["activityFont"] == "14px", root
-                # A long identity takes a second line inside a phone's row before it is cut, and ends that line
-                # with an ellipsis (owner 29.10: the name is not lost before a secondary control; below the 720px
-                # switch the room has no sidebar beside it since #1998, so a narrow window alone no longer squeezes
-                # it); the row never wraps and the side controls stay inside the card.
+                # A long identity stands whole on a phone, under its status row, whose controls stay inside the card.
                 set_viewport(page, 390, 800)
                 long = _read(page, "nest-long")
-                assert long["titleCut"] and 1.8 <= long["titleLines"] <= 2.2, long
-                assert abs(long["titleTop"] - long["chipTop"]) <= 4 and long["toggleShown"], long
+                assert not long["titleCut"] and long["titleLines"] >= 1.8, long
+                assert long["titleTop"] >= long["chipBottom"] and long["toggleShown"], long
                 assert long["sideRight"] <= long["cardRight"] + 1 and not long["cardHScroll"], long
                 set_viewport(page, 1100, 800)
                 # Live path: a twin's narration frame keeps its id, and a NEW sibling of the
@@ -276,7 +272,7 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                 )
                 reviewed = _read(page, "nest-review")
                 assert reviewed["expanded"] == "0" and not reviewed["reviewsHidden"] and reviewed["reviewsDisplay"] != "none", reviewed
-                assert reviewed["reviewsTop"] >= reviewed["metaTop"] - 2, reviewed
+                assert reviewed["reviewsTop"] >= reviewed["metaTop"] - 8, reviewed   # on its line or under it
                 # Expanding a child reveals its narration line (metadata was already there).
                 page.locator(CHILD % "nest-review").locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
                 page.wait_for_timeout(200)
@@ -306,6 +302,7 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                 # content, no control (#1998), so the title carries no selection rule of its own: nothing turns its
                 # selection off, and the drag below selects its words.
                 assert root["titleSelect"] != "none", root
+                read_root(page.locator(ROOT))
                 title = page.locator(f"{ROOT} > .chat-live-summary-button [data-live-title]")
                 # The transcript followed the live edge as children arrived; bring the root back
                 # under the fixed page header (centre, not top) before dragging on it.

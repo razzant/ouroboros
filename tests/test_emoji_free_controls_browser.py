@@ -263,7 +263,7 @@ def test_child_progress_uses_actual_producer_live_and_history(
             if phase == "history":
                 _open(page, server["url"], reload=True)
             page.locator(f'.chat-live-card[data-task-id="{KID}"]').wait_for(state="attached")
-            pick_on_map(page, KID)  # the helper's lines are read under its root's map once the reader picks it there
+            pick_on_map(page, KID)  # the helper's lines are read on its root's map once the reader picks it there
             page.evaluate(EXPAND, [ROOT, KID])
             body = page.locator(f'#chat-live-timeline-{KID}').inner_text()
             assert expected in body, body

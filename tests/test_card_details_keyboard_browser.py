@@ -117,8 +117,7 @@ def test_capped_details_parts_are_keyboard_regions_only_while_they_scroll(engine
                 assert card.get_attribute('data-children') is not None
                 # The two children add the map on a later frame, its open fork in the head on a wide card (its words flow
                 # around it) and after the foot on a narrow one. Include it in the order Details must preserve.
-                card.locator(':scope > .task-map[data-map-for="root"], '
-                             ':scope > .chat-live-summary-button > .task-map[data-map-for="root"]').wait_for(state='attached')
+                card.locator('.task-map[data-map-for="root"]').wait_for(state='attached')
                 # Closed: nothing Details would open is a tab stop.
                 for part in PART.values():
                     closed = page.evaluate(STATE, part)
@@ -170,7 +169,7 @@ def test_capped_details_parts_are_keyboard_regions_only_while_they_scroll(engine
         server.server_close()
 
 
-# One helper's identity row, read where the reader sees it: under its root's map once picked there (one plate at a time).
+# One helper's status row and name, read where the reader sees them: in its root's place once picked on the map.
 CHILD_ROW = """id => {
     const card = document.querySelector(`.chat-live-card.subagent[data-task-id="${id}"]`);
     const r = (e) => e.getBoundingClientRect(), s = card.querySelector(':scope > .chat-live-summary-button');
@@ -179,7 +178,7 @@ CHILD_ROW = """id => {
     const lh = parseFloat(getComputedStyle(title).lineHeight);
     return {id, role: title.textContent, phase: phase.textContent.trim(), cardRight: r(card).right,
         sideRight: r(side).right, chevronRight: r(chevron).right, chevronShown: r(chevron).width > 1,
-        sideTop: r(side).top, titleTop: r(title).top, titleBottom: r(title).bottom, chipTop: r(phase).top,
+        sideTop: r(side).top, titleTop: r(title).top, titleBottom: r(title).bottom, chipTop: r(phase).top, chipBottom: r(phase).bottom,
         titleLines: Math.round(r(title).height / lh), titleCut: title.scrollHeight > title.clientHeight + 1,
         phaseSpills: phase.scrollWidth > phase.clientWidth + 1};
 }"""
@@ -189,9 +188,8 @@ CHILD_ROW = """id => {
 @pytest.mark.parametrize('engine', ['chromium', 'webkit'])
 @pytest.mark.parametrize('width', [320, 390])
 def test_a_disconnected_child_row_keeps_its_role_chip_and_controls_inside_the_card(engine, width):
-    """№2 at a phone's narrowest: after a disconnect paints `Activity unconfirmed` the child's identity row still keeps
-    the whole chip, a readable role and `Details` with its chevron inside the card. At 320px the floors of chip and role
-    leave no room for the controls, which move under the role; at 390px the row stays one row."""
+    """№2 at a phone's narrowest: after a disconnect paints `Activity unconfirmed` the helper read still keeps the whole
+    chip, its whole role on a line of its own and `Details` with its chevron inside the card."""
     from playwright.sync_api import sync_playwright
 
     server = _serve()
@@ -222,10 +220,8 @@ def test_a_disconnected_child_row_keeps_its_role_chip_and_controls_inside_the_ca
                     row = page.evaluate(CHILD_ROW, kid)
                     assert row['chevronShown'] and row['chevronRight'] <= row['cardRight'] - 4, row
                     assert row['sideRight'] <= row['cardRight'], row
-                    assert not row['phaseSpills'] and abs(row['titleTop'] - row['chipTop']) <= 4, row
+                    assert not row['phaseSpills'] and row['titleTop'] >= max(row['chipBottom'], row['sideTop']), row
                     assert row['titleLines'] <= 2 and not row['titleCut'], row
-                    under = row['sideTop'] >= row['titleBottom'] - 1
-                    assert under == (width == 320), row
                 assert not errors.unexpected(), errors
             finally:
                 browser.close()

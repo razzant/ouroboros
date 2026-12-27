@@ -48,22 +48,19 @@ def _assert_narrow_identity(card):
         const d = details.getBoundingClientRect();
         return {width: r.width, clipped: role.scrollWidth > role.clientWidth,
             cut: role.scrollHeight > role.clientHeight + 1, lines: r.height / parseFloat(style.lineHeight),
-            ellipsis: style.textOverflow, overflow: style.overflowX, whiteSpace: style.whiteSpace,
-            roleTop: r.top, chipTop: c.top,
+            roleTop: r.top, chipTop: c.top, chipBottom: c.bottom,
             detailsTop: d.top - parseFloat(getComputedStyle(details).marginTop),
-            ordered: c.right <= r.left && r.right <= d.left,
+            ordered: c.right <= d.left && r.right <= el.getBoundingClientRect().right,
             cardFits: el.scrollWidth <= el.clientWidth + 1,
             chipFits: chip.scrollWidth <= chip.clientWidth + 1};
     }""")
     assert facts["width"] >= 40, facts  # A readable role fragment, not a zero-width flex item.
     assert role.is_visible() and role.inner_text() == "researcher"
-    # A role is sized by its own words and takes a second line before it is cut (DESIGN "A nested child card is
-    # subordinate to its root", owner 29.10): this short one stands whole beside a status that wraps inside its chip,
-    # and the clamp that would cut a longer one ends in an ellipsis.
+    # Read in its root's place, a helper's name stands whole on its own line under its state, as a root's does (DESIGN §5
+    # "The subagent map").
     assert not facts["clipped"] and not facts["cut"] and facts["lines"] <= 2.2, facts
-    assert facts["ellipsis"] == "ellipsis" and facts["overflow"] == "hidden" and facts["whiteSpace"] == "normal", facts
-    assert abs(facts["roleTop"] - facts["chipTop"]) <= 1, facts
-    assert abs(facts["detailsTop"] - facts["chipTop"]) <= 1, facts
+    assert facts["roleTop"] >= facts["chipBottom"], facts
+    assert abs(facts["detailsTop"] - facts["chipTop"]) <= 2, facts
     assert facts["ordered"] and facts["cardFits"] and facts["chipFits"], facts
 
 
@@ -145,7 +142,7 @@ def test_nested_child_wait_and_same_id_recovery(direct_server_with_data, tmp_pat
             page.locator('.chat-live-card[data-task-id="parent"] > [data-live-summary-button] [data-live-disclosure]').click()
             child_card = page.locator(CHILD)
             child_card.wait_for(state="attached")
-            pick_on_map(page, "held")  # a helper is read under its root's map once picked there (DESIGN §5)
+            pick_on_map(page, "held")  # a helper is read on its root's map once picked there (DESIGN §5)
             child_card.wait_for(state="visible")
             # The scheduled receipt precedes the authoritative pending queue read.
             page.wait_for_function("() => document.querySelector('.chat-live-card[data-task-id=held] [data-live-phase]')?.textContent === 'Queued'")
@@ -329,7 +326,7 @@ def test_held_tree_header_updates_on_child_reply_without_detail_polling(direct_s
             page.locator('.chat-live-card[data-task-id="parent"] > [data-live-summary-button] [data-live-disclosure]').click()
             child_card = page.locator(CHILD)
             child_card.wait_for(state="attached")
-            pick_on_map(page, "held")  # a helper is read under its root's map once picked there (DESIGN §5)
+            pick_on_map(page, "held")  # a helper is read on its root's map once picked there (DESIGN §5)
             child_card.wait_for(state="visible")
             # A nested card says its own member's state (#3929): the server's projection has the child queued.
             assert child_card.locator('[data-live-phase]').inner_text() == "Queued"

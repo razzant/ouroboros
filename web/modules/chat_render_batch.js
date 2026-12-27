@@ -386,11 +386,12 @@ export function resayLiveCard(record, repaint, toolEvidenceView) {
 
 /** A card timeline's scroll before a write (layout_batch.js `scrollPlace`): whether it rests at its end, where it is, its
  * newest line and the line it shows. A timeline shows only while its card is expanded or its episode open (style.css
- * `.chat-live-timeline`); hidden, it shows no scroll, focus or selection to keep (null: a selection left inside it is not
- * restored), and reading its box would lay out a row that sleeps (chat_row_sleep.js) on its own. */
+ * `.chat-live-timeline`), and its card is the one its map shows (task_map_face.js keeps the place of one put away);
+ * hidden, it shows no scroll, focus or selection to keep (null: a selection left inside it is not restored), and reading
+ * its box would lay out a row that sleeps (chat_row_sleep.js) on its own. */
 export function timelineScroll(record) {
     const el = record.timelineEl;
-    if (record.root?.dataset?.expanded !== '1' && !el.parentElement?.open) return null;
+    if (record.root?.dataset?.expanded !== '1' && !el.parentElement?.open || el.closest?.('[data-reading-helper] > :not(.chat-subagents)')) return null;
     return scrollPlace(el);
 }
 

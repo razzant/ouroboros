@@ -1014,6 +1014,16 @@ test('retiring stamps before reconciliation keeps the same visible line at non-u
     assert.equal(timelineScroll(f.record).child, scroll.child);
 });
 
+test('a timeline put away while a helper is read in its task\'s place says no scroll of its own', () => {
+    const f = rendererFixture(), el = f.record.timelineEl;
+    f.record.items = Array.from({ length: 40 }, (_, i) => ({ lineKey: String(i) }));
+    f.renderLiveCardTimeline(f.record);
+    assert.ok(timelineScroll(f.record));
+    el.closest = (selector) => (selector.startsWith('[data-reading-helper]') ? el : null);
+    el.getBoundingClientRect = () => assert.fail('measured a box that is not drawn');
+    assert.equal(timelineScroll(f.record), null);
+});
+
 test('a timeline at its end stays there while older lines land above it, until a new newest line is followed', () => {
     const f = rendererFixture(), el = f.record.timelineEl;
     const lines = (from, to) => Array.from({ length: to - from }, (_, index) => ({ lineKey: `line-${from + index}` }));
