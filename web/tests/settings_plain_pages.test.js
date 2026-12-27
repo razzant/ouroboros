@@ -8,11 +8,12 @@ import test from 'node:test';
 
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
 import { getNotifier } from '../modules/notifications.js';
+import { createSectionLevels } from '../modules/section_levels.js';
 import { forgetSettingRows, outcomeLine, readSettings, settingsRow } from '../modules/settings_controls.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { policyValueLabel } from '../modules/settings_policy.js';
 import { HOME_ROWS, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
-import { forgetUnsavedRules, rulesSaveWords, spareWords } from '../modules/settings_safety.js';
+import { forgetUnsavedRules, mountRulesPage, rulesSaveWords, spareWords } from '../modules/settings_safety.js';
 import { tunePermissionRows, voiceFacts } from '../modules/settings_ui.js';
 import { pendingMisses } from '../modules/i18n.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
@@ -689,6 +690,53 @@ test('Second check says its state in one phrase and opens the dedicated permissi
     assert.match(customBox.querySelector('[data-editor-result]').textContent, /Saved · Second check is off from the next task/);
 });
 
+test('Second check left half made comes back as it was left, and so does what became of its Save meanwhile', async (t) => {
+    forgetSettingRows();
+    const env = setup(t), server = fakeServer(env.routes, { OUROBOROS_MODEL_SAFETY_RECHECK: '' });
+    const path = 'permissions/second-check', pane = new NodeStub(), save = '/api/owner/safety-model';
+    const levels = createSectionLevels({ place: 'settings', pane, shown: () => true, ctx: { readSettings } });
+    t.after(() => levels.destroy());
+    const show = async () => { levels.open(path); levels.showTop(); levels.announce(); await settle(); };
+    const leave = () => levels.closeLevels(0);
+    const part = (hook) => pane.querySelector(`[data-${hook}]`);
+    const typed = { 'recheck-source': 'anthropic', 'recheck-model': 'claude-opus-5.5', 'recheck-account': 'team', 'recheck-processing': 'standard' };
+    const shown = () => [Object.fromEntries(Object.keys(typed).map((hook) => [hook, part(hook).value])), part('editor-result').textContent];
+    await show();
+    leave();
+    assert.equal(levels.handleFor(path), undefined, 'a page nobody typed in is drawn anew');
+    await show();
+    for (const [hook, value] of Object.entries(typed)) {
+        part(hook).value = value;
+        await part(hook).fire(part(hook).tagName === 'select' ? 'change' : 'input', { target: part(hook) });
+    }
+    leave();
+    assert.equal(part('recheck-model'), null);
+    await show();
+    assert.deepEqual([shown(), server.posts], [[typed, 'Not saved yet'], []]);
+    // Its Save goes on without the page.
+    server.refuse.set(save, [{ error: 'The file is locked.', saved: false }, 400]);
+    for (const line of ['Not saved. The file is locked.', 'Saved · applies from the next task']) {
+        const out = part('editor-save').fire('click');
+        leave();
+        await out;
+        await show();
+        assert.deepEqual(shown(), [typed, line]);
+    }
+    assert.equal(server.writes(save).length, 2);
+    leave();
+    assert.equal(levels.handleFor(path), undefined, 'nothing keeps a saved page');
+    // Typed and typed back by hand nothing is unsaved: the page opens with what was saved elsewhere meanwhile.
+    await show();
+    for (const value of ['claude-opus-6', 'claude-opus-5.5']) {
+        part('recheck-model').value = value;
+        await part('recheck-model').fire('input', { target: part('recheck-model') });
+    }
+    leave();
+    server.values.OUROBOROS_MODEL_SAFETY_RECHECK = 'openai::gpt-6';
+    await show();
+    assert.deepEqual([part('recheck-model').value, part('editor-result').textContent], ['gpt-6', '']);
+});
+
 test('Second check\'s More waits for a read: none after a failed one, shown in place by a later one, none under an organization\'s Supervisor', async (t) => {
     forgetSettingRows();
     forgetUnsavedRules();
@@ -839,6 +887,77 @@ test('Your rules: its own Save, the server\'s refusal on the page with the text 
     // The words of every outcome: an unknown one is never called saved.
     assert.deepEqual(rulesSaveWords({ state: 'unknown', message: 'timeout' }), { text: 'Not confirmed yet', tone: 'warn', details: '' });
     assert.equal(rulesSaveWords({ state: 'saved_then_failed', message: 'The audit step failed afterwards.' }).text, 'Saved. The audit step failed afterwards.');
+});
+
+test('Your rules: the window asks before it reloads over a text not saved yet, also from another page, and at no other time', async (t) => {
+    const page = await open(t, 'rules');
+    const asks = () => {
+        let asked = false;
+        page.window.dispatchEvent({ type: 'beforeunload', preventDefault: () => { asked = true; } });
+        return asked;
+    };
+    const type = async (container, text) => {
+        const field = container.querySelector('#settings-rules');
+        field.value = text;
+        await field.fire('input', { target: field });
+    };
+    assert.equal(asks(), false);
+    await type(page.container, 'Ask before paying.\nNever email my clients.');
+    assert.equal(asks(), true);
+    page.handle.unmount();
+    assert.equal(asks(), true, 'the text outlives its page');
+    const again = new NodeStub(), handle = await settingsPageFor('rules').mount(again, { path: 'rules', row: '', ctx: { readSettings } });
+    t.after(() => handle.unmount());
+    await settle();
+    await type(again, 'Ask before paying.');
+    assert.equal(asks(), false, 'typed back to the saved text');
+    await type(again, 'Ask twice.');
+    await again.querySelector('[data-editor-save]').fire('click', {});
+    await settle();
+    assert.deepEqual([page.server.values.OUROBOROS_SAFETY_OWNER_RULES, asks()], ['Ask twice.', false]);
+});
+
+test('Your rules: a Save that answers late clears the text it sent, never what was typed since', async (t) => {
+    let answer;
+    const save = () => new Promise((resolve) => { answer = () => resolve({ state: 'saved', message: '' }); });
+    const page = await open(t, 'rules'), saved = 'Ask before paying.';
+    page.handle.unmount();
+    const mounted = () => {
+        const container = new NodeStub(), handle = mountRulesPage(container, { ctx: { readSettings }, save });
+        t.after(() => { handle.unmount(); forgetUnsavedRules(); });
+        const field = container.querySelector('#settings-rules');
+        return { handle, field, type: async (text) => { field.value = text; await field.fire('input', { target: field }); },
+            press: () => container.querySelector('[data-editor-save]').fire('click', {}) };
+    };
+    const asks = () => {
+        let asked = false;
+        page.window.dispatchEvent({ type: 'beforeunload', preventDefault: () => { asked = true; } });
+        return asked;
+    };
+    // The page is left while its Save is out, opened anew and typed in.
+    const first = mounted();
+    await settle();
+    await first.type('Save A.');
+    const out = first.press();
+    first.handle.unmount();
+    const second = mounted();
+    await settle();
+    await second.type('New draft B.');
+    answer();
+    await out;
+    assert.equal(asks(), true);
+    second.handle.unmount();
+    const third = mounted();
+    await settle();
+    assert.equal(third.field.value, 'New draft B.');
+    // Typed back to the text saved before while the Save is out: that is no longer what is saved.
+    const again = third.press();
+    await third.type(saved);
+    answer();
+    await again;
+    assert.equal(asks(), true);
+    await third.type('New draft B.');
+    assert.equal(asks(), false);
 });
 
 test('Notifications keeps the notifier\'s own switches, as switches that act at once, and its two status lines', async (t) => {

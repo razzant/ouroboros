@@ -4,7 +4,7 @@ My human sets my limits, models, keys, accounts and reviewers here.
 
 ### Settings and onboarding
 
-The first start is in §2. As a rule a choice is saved on the press and a text on leaving its field, while forms such as Your rules have a Save button. A page keeps unsaved changes until the app is reloaded; only Second check loses them when left. Opening up Access, lowering Safety, sharing the server, automatic grants and using Claude Code for models ask first. Before an entry of a list is saved, the page reads the list again. If the list changes after that read, nothing is saved. What another window saved for the same agent earlier is overwritten.
+The first start is in §2. As a rule a choice is saved on the press and a text on leaving its field, while forms such as Your rules have a Save button. Escape puts back the saved text of a field, and the next Escape leaves the page. A page keeps unsaved changes until the app is reloaded; for unsaved Your rules the browser asks before that. Opening up Access, lowering Safety, sharing the server, automatic grants and using Claude Code for models ask first. Before an entry of a list is saved, the page reads the list again. If the list changes after that read, nothing is saved. What another window saved for the same agent earlier is overwritten.
 
 **What decides my rights** has server routes of its own (§4): Access (what I may change), Safety (checks of risky acts) and the automatic grants for accepted skills. Safety has one level for the work my human gives me and one for what I do on my own. Your rules holds my human's own rules. Second check names a further model that looks only at an action the Safety model has flagged; its verdict then replaces that of the Safety model.
 
