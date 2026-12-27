@@ -1,11 +1,11 @@
 """Old local starts whose own answer shows that their create never left this computer.
 
-A create whose connection is never made closes itself (``claudexor_observation.tag_unsent_create``). A start recorded
-before that kept only its pending request: the failure's words went to its sender alone, and the start held its tree's
-Continue like a writer nobody can find. The periodic orphan pass settles it here from the answer its ended sender was
-shown, as the task's result retains that author input (``context_input_selection``). A missing run proves nothing and
-only opens this reading. A missing, foreign or contradictory fact, and every failure after the connection, leave the
-start pending with nothing written.
+A first create that never connects, or times out before its request is fully written, closes itself
+(``claudexor_observation.tag_unsent_create``). A start recorded before that kept only its pending request: the failure's
+words went to its sender alone, and the start held its tree's Continue like a writer nobody can find. The periodic
+orphan pass settles it here from the answer its ended sender was shown, as the task's result retains that author input
+(``context_input_selection``). A missing run proves nothing and only opens this reading. A missing, foreign or
+contradictory fact, and every failure after the connection, leave the start pending with nothing written.
 """
 from __future__ import annotations
 

@@ -1871,6 +1871,35 @@ def test_a_seat_whose_create_is_proven_unsent_reads_alike_live_and_recovered(
     assert recovered.operation_state == ("not_dispatched" if closed else "custody_lost")
 
 
+@pytest.mark.parametrize("cause", [httpx.ConnectTimeout, httpx.WriteTimeout, httpx.ReadTimeout])
+@pytest.mark.parametrize("ends", ["cancelled", "expired"])
+def test_a_stop_or_deadline_before_a_second_attempt_never_hides_a_start_closed_unsent(
+        tmp_path, fake_route, monkeypatch, ends, cause):
+    """The work is stopped, or its time runs out, between a failed start and the seat's second attempt. A start closed
+    unsent has nothing left to send, so the seat keeps that failure and reads as never sent. A start whose answer was
+    lost could be sent again under its key, and there the stop or the deadline prevents it."""
+    from ouroboros import review_substrate
+    from tests._delegated_transport_shared import never_connected
+
+    clock, passed, lost = review_substrate.monotonic_now, [0.0], cause is httpx.ReadTimeout
+
+    def cancelled(_ctx):  # the second attempt's first check; its deadline is read right after
+        passed[0] = 3600.0 if ends == "expired" else 0.0
+        return ends == "cancelled"
+
+    monkeypatch.setattr(review_substrate, "review_retry_cancelled", cancelled)
+    monkeypatch.setattr(review_substrate, "monotonic_now", lambda: clock() + passed[0])
+    fake_route.start_error = never_connected(cause)
+    [seat] = run_review_request(_agent_request(), slots=[_agent_slot()], drive_root=tmp_path, llm=FakeLLM()).actors
+    [start] = [row for row in custody.custody_rows(tmp_path) if row["type"] == custody.START_REQUESTED]
+    token = start["invocation_id"]
+    assert sum(len(gateway.start_requests) for gateway in fake_route.instances) == 1
+    assert custody.invocation_record(tmp_path, token)["state"] == ("pending" if lost else "failed_definite")
+    assert (seat["operation_state"], seat["usage"]["pending_invocation_id"]) == (
+        ("in_flight", token) if lost else ("not_dispatched", "")), seat
+    assert lost or seat["failure_code"] == "daemon_unreachable"
+
+
 @pytest.mark.parametrize("cause", [httpx.ConnectTimeout, httpx.WriteTimeout])
 @pytest.mark.parametrize("first_lands", ["the reissue's request", "the first send's closure"])
 def test_a_first_send_and_its_reissue_never_both_decide_one_start(tmp_path, fake_route, monkeypatch, first_lands, cause):
