@@ -53,7 +53,7 @@ def test_setups_own_server_sends_a_saved_key_to_its_own_address_alone(direct_ser
                 page.click('[data-use="server"]')
             asked = tested.value.request.post_data_json
             assert (asked["connection"] == "lab") is same and SAVED_KEY not in json.dumps(asked), asked
-            answered = page.locator('.step-title:text-is("You\u2019re in."), [data-use="server"]:has-text("Use it anyway")')
+            answered = page.locator('.step-title:text-is("You\u2019re in."), [data-use="server"]:has-text("Use it anyway"), [data-server-consent]:visible')
             answered.first.wait_for(timeout=30_000)
             _frame(page, evidence, name)
             sent = calls[before:]

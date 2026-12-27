@@ -145,11 +145,18 @@ def test_a_newcomer_sends_what_the_seven_steps_sent_and_a_month(subscription_ui,
     page = ui["page"]
     page.route("**/api/providers/test", lambda route: route.fulfill(json={"ok": True}))
     page.route("**/api/openai-compatible/models", lambda route: route.fulfill(json={"models": []}))
-    page.route("**/api/local-model/**", lambda route: route.fulfill(json={"status": "ready", "runtime_status": "ok"}))
+    local = {"status": "offline", "runtime_status": "ok"}
+
+    def host_runs(route):
+        if route.request.url.endswith("/start"):
+            local.update(status="ready", model_path="/models/" + route.request.post_data_json["filename"])
+        route.fulfill(json=local)
+
+    page.route("**/api/local-model/**", host_runs)
     model = roles[0] if case.startswith("plan") else ""
     catalog = ui["fixture"]["catalog"]
     if model:
-        catalog["items"] = [{**item, "value": model} if item.get("is_default") else item for item in catalog["items"]
+        catalog["items"] = [{**item, "value": model, "credential_profile_id": "codex-default"} if item.get("is_default") else item for item in catalog["items"]
                             if "codex" in json.dumps(item)]
     else:
         catalog.update(items=[], model_sources=[])
