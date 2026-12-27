@@ -19,6 +19,7 @@ function limitsOf(t, facts = KEY, { offer = {}, limit = {}, state = {}, bootstra
     t.after(() => dom.restore());
     const body = dom.doc.createElement('div'), read = { ...facts, agents: { previewError: '' } }, edits = [];
     dom.doc.body.append(body);
+    dom.win.location = { hostname: '127.0.0.1' };
     const step = createLimitsStep({ contract: BOOTSTRAP.contract, state: { runtimeMode: 'advanced', ...state }, facts: () => read, edited: () => edits.push(1), localSlot: () => false,
         bootstrap: { ...BOOTSTRAP, consciousnessOffer: { ...BOOTSTRAP.consciousnessOffer, ...offer }, spendingLimit: { ...BOOTSTRAP.spendingLimit, ...limit }, ...bootstrap } });
     body.innerHTML = step.html();
@@ -55,6 +56,17 @@ test('a Claude plan may charge beyond its limit, a membership key waits for the 
     page.step.sync();
     assert.equal(page.say('life'), 'While you’re away I find work myself, right on this computer. It costs nothing.');
     assert.deepEqual(page.rows()[1], ['Consciousness', 'On', 'Runs on this computer, free']);
+    globalThis.window.location.hostname = 'box.example';  // read from elsewhere: he lives there, not here
+    page.step.sync();
+    assert.match(page.say('life'), /right on this server\./);
+    assert.equal(page.rows()[1][2], 'Runs on this server, free');
+});
+
+test('the role the host writes out on Main\'s own source is Main\'s way; one on another source is its own', (t) => {
+    const state = { mainModel: 'claudexor::codex=gpt-test', consciousnessModel: 'claudexor::codex=gpt-small' }, page = limitsOf(t, PLAN, { state });
+    assert.match(page.say('life'), /on your ChatGPT plan/);
+    const other = limitsOf(t, PLAN, { state: { ...state, consciousnessModel: 'openai::gpt-small' } });
+    assert.equal(other.say('life'), 'While you’re away I find work myself.');
 });
 
 test('a key that bills opens both sums, and what a day is and how the two add up is said', (t) => {

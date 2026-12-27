@@ -8,20 +8,21 @@
 // row (`bootstrap.spendingLimit`). Start sends a sum only when it was moved here, and the month of a new install also
 // untouched. All sentences about a sum are finished words (`fmt`): their marked nodes are written in place, so typing
 // and a late read move neither the focus nor the button under the hand.
-import { spendGapsWords } from './route_editor_primitives.js';
+import { parseModelSource, spendGapsWords } from './route_editor_primitives.js';
 import { deploymentNote } from './settings_policy.js';
+import { here } from './onboarding_way.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { dictionaryRevision, fmt, tx } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 export const DAILY_KEY = 'OUROBOROS_CONSCIOUSNESS_DAILY_USD';
 // What each level may change, in a few words of Ouroboros's own; a level this page does not know speaks the contract's.
-const LEVEL_WORDS = {
+const LEVEL_WORDS = () => ({
     light: 'Only your projects',
     advanced: 'Also my own skills and outer code',
     pro: 'Also my core, after a review',
-    cyber_pro: 'This whole computer, myself included',
-};
+    cyber_pro: here() ? 'This whole computer, myself included' : 'This whole server, myself included',
+});
 const DAY_STEP = 5, LIMIT_STEP = 50;  // dollars a press of − or + moves to; any other sum is typed
 const trim = (value) => String(value ?? '').trim();
 const dollars = (value) => (Number.isInteger(value) ? String(value) : value.toFixed(2));
@@ -37,7 +38,7 @@ export function createLimitsStep(env) {
     const meta = (contract.steps || []).find((step) => step.id === 'budget') || {};
     const modes = contract.runtimeModes || [];
     const level = () => trim(state.runtimeMode) || 'advanced';
-    const levelWords = (mode) => LEVEL_WORDS[mode?.value] || mode?.copy || '';
+    const levelWords = (mode) => LEVEL_WORDS()[mode?.value] || mode?.copy || '';
     const offer = bootstrap.consciousnessOffer || {};
     const offered = offer.offered === true;
     const limit = bootstrap.spendingLimit || {};
@@ -63,11 +64,13 @@ export function createLimitsStep(env) {
     const moved = (name) => value(name) !== parseSum(sums[name].shown);
     const words = (name) => (value(name) === null ? tx('No limit') : fmt(sums[name].words, { sum: trim(sums[name].text) }));
 
-    // How it thinks when nobody writes to it. A role of its own on a used install may think elsewhere than Main.
+    // How it thinks when nobody writes to it: as Main does, unless its own role names another source (on Main's own
+    // source the host's proposals write that role out).
     function thinks() {
         const facts = env.facts(), way = facts.thinks || {};
         const paid = Boolean(facts.api && !facts.quota);
-        const own = trim(state.consciousnessModel) && !env.localSlot('consciousness');
+        const own = trim(state.consciousnessModel) && !env.localSlot('consciousness')
+            && parseModelSource(state.consciousnessModel).source !== parseModelSource(state.mainModel).source;
         return { paid, name: way.name || '', kind: own ? 'own' : way.kind === 'key' && facts.quota ? 'membership' : way.kind || '',
             claude: way.kind === 'subscription' && way.source === 'claude' };
     }
@@ -79,7 +82,7 @@ export function createLimitsStep(env) {
         if (value('day') === 0) return tx('At $0 a day I don’t wake on my own.');
         const doing = { own: offer.autonomy === 'observe' || offer.maxTasks === 0 ? 'While you’re away I study on my own and start no work' : 'While you’re away I find work myself' };
         const { kind, name, claude } = thinks();
-        if (kind === 'local') return fmt('{doing}, right on this computer. It costs nothing.', { doing });
+        if (kind === 'local') return fmt(here() ? '{doing}, right on this computer. It costs nothing.' : '{doing}, right on this server. It costs nothing.', { doing });
         if (claude) return fmt('{doing}, on your Claude plan. Its limit stops me, unless usage credits are on.', { doing });
         if (kind === 'subscription') return fmt('{doing}, on your {name} plan. When its limit is reached, I wait for the reset.', { doing, name });
         if (kind === 'membership') return fmt('{doing}, on your {name} quota. When it ends, I wait until you tell me to go on.', { doing, name });
@@ -189,7 +192,7 @@ export function createLimitsStep(env) {
         const { paid, kind, name, claude } = thinks();
         const mode = modes.find((entry) => entry.value === level());
         const life = !offered ? null : !on ? { value: tx('Off') } : value('day') === 0 ? { value: tx('On'), note: tx('At $0 a day I don’t wake on my own.') }
-            : paid ? { value: words('day') } : { value: tx('On'), note: kind === 'local' ? tx('Runs on this computer, free')
+            : paid ? { value: words('day') } : { value: tx('On'), note: kind === 'local' ? tx(here() ? 'Runs on this computer, free' : 'Runs on this server, free')
                 : kind === 'subscription' ? fmt('Your {name} plan is the limit', { name: claude ? 'Claude' : name }) : '' };
         return [{ icon: 'shield-checkmark', title: 'Access', value: tx(mode?.label || 'Advanced'), note: levelWords(mode) && tx(levelWords(mode)), step: 'budget' },
             ...(life || moved('day') ? [{ icon: 'pulse', title: 'Consciousness', step: 'budget', ...(life || { value: words('day') }) }] : []),

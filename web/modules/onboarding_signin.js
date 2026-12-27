@@ -12,17 +12,16 @@ import { loginWaitWords } from './harness_login_facts.js';
 import { sheetLoginHtml, waitHtml } from './harness_login_steps.js';
 import { fmt } from './i18n.js';
 import { KIMI, KIMI_CODE, kimiPlan, kimiPlanHtml, kimiRowPlan } from './kimi_code_preset.js';
-import { isLoopback } from './media_capture.js';
 import { createAgentsStep, readyHtml } from './onboarding_agents_step.js';
 import { createKeyChecks, keyCheckHtml, providerFieldHtml } from './onboarding_key_check.js';
 import { createLocalRun } from './onboarding_local_model.js';
-import { planName } from './onboarding_way.js';
+import { here, planName } from './onboarding_way.js';
 import { controlIcon, fluentIcon } from './page_icons.js';
 import { isLocalFilesystemSource } from './route_editor_primitives.js';
 import { connectionNameFor, connectionRows } from './settings_connections.js';
 import { checkerFieldsNote, checkerReads } from './settings_policy.js';
 import { PROVIDER_CARDS } from './settings_provider_cards.js';
-import { copyTextToClipboard, shellBridgeApi } from './ui_helpers.js';
+import { copyTextToClipboard } from './ui_helpers.js';
 import { bindMenu } from './ui_interactions.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
@@ -48,8 +47,6 @@ export function createSigninStep(env) {
     const FIELDS = contract.providerFields || [];
     const PRESETS = Object.entries(bootstrap.localPresets || {}).sort(([, a], [, b]) => (a.fileGb || 0) - (b.fileGb || 0));
     const el = (id) => document.getElementById(id);
-    // The host's own word for where it lives: the desktop app and a page on the same computer say so, any other page a server.
-    const here = () => Boolean(shellBridgeApi(globalThis.window)) || isLoopback(globalThis.window?.location?.hostname || '');
 
     // The menu's providers, the ones the contract names first on top. Each with its own fields; a key's own choice (which
     // OpenAI API) is drawn by its strip.

@@ -3,13 +3,19 @@
 // A way is one of four kinds: a `subscription` of the engine, a provider's `key`, a `server` of the person's own, or a
 // `local` model. The one that succeeded last in this run is Main. The others leave the draft again, so what was typed and
 // abandoned is never sent, and a plan signed in afterwards for the helpers changes nothing here.
+import { isLoopback } from './media_capture.js';
 import { ownChanges } from './onboarding_agents_step.js';
 import { apiProviderLabel, connectionParts, parseModelSource } from './route_editor_primitives.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { PROVIDER_CARDS } from './settings_provider_cards.js';
+import { shellBridgeApi } from './ui_helpers.js';
 
 const LOCAL_STATE = ['localPreset', 'localSource', 'localFilename', 'localContextLength', 'localGpuLayers', 'localChatFormat'];
 const same = (a, b) => JSON.stringify(a ?? '') === JSON.stringify(b ?? '');
+
+/** Whether Ouroboros lives where this page is read: the desktop app and a page on the same computer say «this computer»,
+ *  any other «this server» (the bootstrap cannot tell, it is served alike to both). */
+export const here = () => Boolean(shellBridgeApi(globalThis.window)) || isLoopback(globalThis.window?.location?.hostname || '');
 
 /** A plan in the words of setup: the engine knows ChatGPT's by its program's name, which a newcomer has never heard. */
 export function planName(source, sources = []) {
