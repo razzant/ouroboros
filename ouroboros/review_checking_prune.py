@@ -1,7 +1,7 @@
 """Retire review checking copies whose review is over; the same pass migrates older copies.
 
-A copy needs proof of release: its operation's receipt, or fresh custody showing a terminal run here and no live or
-pending one here. For an unaccounted local copy past retention, its task must be proven over with every run ended
+A copy needs proof of release: its operation's receipt, or fresh custody showing the current holder's terminal run
+and no live or pending one. For an unaccounted local copy past retention, its task must be proven over with every run ended
 and no pending start in any folder. Without a receipt, save the whole copy, read it back and record that save first.
 An interrupted ``materializing`` copy with its lock free was never handed out: it needs no save and can go at once
 unless a possibly open run names its folder. Only unmarked copies expire by age. A missing answer from the engine
@@ -181,8 +181,6 @@ def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, marker: Ma
     if starts or not all(entry.terminal_state in TERMINAL_STATES for entry in runs):
         return False, True
     made, turn = marker.get("created_at"), str(marker.get("holder_operation_id") or marker.get("operation_id") or "")
-    if marker.get("holder_operation_id"):
-        runs = [entry for entry in runs if entry.request_event.get("operation_id") == turn]
     own = [entry for entry in runs if _started_after(entry.started_ts, made)
            and (getattr(entry, "window_started_at", None) is None or not turn
                 or entry.request_event.get("operation_id") in (None, "", turn) or _started_after(entry.request_event.get("ts"), made))]
@@ -191,6 +189,8 @@ def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, marker: Ma
         start, cap = parse_deadline_ts(entry.window_origin), int(getattr(entry, "max_seconds", 0) or 0)
         if start is not None and cap > 0:
             ends.append(start + timedelta(seconds=cap))
+    if marker.get("holder_operation_id"):
+        own = [entry for entry in own if entry.request_event.get("operation_id") == turn]
     return (True if own else None), (not ends or min(ends) > utc_now())
 
 
