@@ -1,7 +1,7 @@
 // Chat activity projections and census hydration; work_status.js owns the room's status word.
 import { META_PART_SEPARATOR, compactModel, executorIdentityMarkup, executorTitle, harnessPresentation, modelWords, selectionLane } from './harness_presentation.js';
 import { cardCoordinatorLine, executorModelFact, modelText, requestedFact } from './executor_card_facts.js';
-import { effortChipMarkup, effortChipText, effortFact } from './effort_chip.js';
+import { effortChipMarkup, effortFact } from './effort_chip.js';
 import { resultFilesItemHtml } from './result_files.js';
 import { modelHandoverFact } from './model_handover.js';
 import { taskSourceDownloadUrl, taskReviewSourceUrl, readState } from './api_client.js';
@@ -1269,14 +1269,15 @@ function updatedTime(record) {
 // An unfinished card always carries a time: its last narration's, else its current attempt's start while its chip is
 // not Queued (a portal's worker census row, a child's typed start: task_phase_chip.observeChildStart), else `since` its
 // first row. A root card says it in its head beside the chip; a child or a Main portal ends its meta line with it.
-function clockLabel(record) {
+function clockLabel(record, started = startTime(record)) {
     if (record.finished) return '';
     const updated = updatedTime(record);
     if (updated) return fmt('updated {time}', { time: updated });
-    const started = record.phaseEl?.dataset?.phase === 'queued' ? 0 : Number(record.startedAt) || 0;
-    const at = started || Number(record.root?.dataset?.ts) || 0;
-    const time = at > 0 ? formatMsgTime(new Date(at).toISOString())?.short : '';
-    return time ? fmt(started > 0 ? 'started {time}' : 'since {time}', { time }) : '';
+    return started.time ? fmt(started.ran ? 'started {time}' : 'since {time}', started) : '';
+}
+function startTime(record) {
+    const ran = record.phaseEl?.dataset?.phase === 'queued' ? 0 : Number(record.startedAt) || 0, at = ran || Number(record.root?.dataset?.ts) || 0;
+    return { ran, time: at > 0 ? formatMsgTime(new Date(at).toISOString())?.short || '' : '' };
 }
 
 // The meta line keeps its real ` · ` text separators (a copied line reads as it looks), but each
@@ -1345,7 +1346,8 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     // A root whose subagent map stands open beside it (task_map.js) says its money in its Details, by its explanation.
     const mapped = !portal && /^(fork|team)$/.test(record.root?.dataset?.taskMap || ''), cost = mapped ? [] : spent;
     // A helper's card that shows in its task's place says how long, how many tokens and how much beside its chip
-    // (task_map_face.js), so its line keeps who runs it and what changes trust; the rest is a row of its Details.
+    // (task_map_face.js), so its line keeps its model as its row on the map names it and what changes trust; the rest, who
+    // runs it in full and what this line says elsewhere, is a row of its Details.
     const face = Boolean(record.face);
     // Its external runs, which its chip's line leaves to the map meanwhile, said here while its chip confirms its work.
     const external = (record.runsSaid = mapped ? mappedRuns(record) : '');
@@ -1368,7 +1370,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     // does a helper's: its card names no local API connection (its dispatch and billing records keep it).
     const keyRoute = chip || record.isSubagent || (execution && !execution.observed) ? '' : execution ? record.modelExecution?.used_model : agentModel;
     const key = connectionLabel(routeConnectionId(keyRoute));
-    const updated = record.finished ? updatedTime(record) : '';
+    const updated = record.finished || face ? updatedTime(record) : '', begun = face && !record.finished ? startTime(record) : null;
     const retried = !portal && standardRetryStands(record);
     const settledCall = record.finished && receiptWords(record.modelExecution?.processing);
     const processingDetail = record.processingDetail || (settledCall ? fmt('Last call: {receipt}', { receipt: settledCall }) : '');
@@ -1385,7 +1387,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         // final (with its own end time) arrives as a message.
         toolCalls, ...cost, clock,
     ].filter(Boolean).map(text)) : metaLineHtml([
-        chip ? executorIdentityMarkup(chip, { model: fact }) : (lineModel.model && !record.lead ? text(key ? `${modelWords(lineModel)} · ${key}` : modelWords(lineModel)) : ''),
+        chip ? executorIdentityMarkup(chip, { model: fact, face }) : (lineModel.model && !record.lead ? text(key ? `${modelWords(lineModel)} · ${key}` : modelWords(lineModel)) : ''),
         face ? '' : effortChipMarkup(record.effort),
         // A proven repeat on Standard stands with the model in the facts row, live and settled alike (standard_retry.js).
         retried ? `<span class="chat-live-meta-text chat-live-meta-retried">${escapeHtml(retriedOnStandardWords())}</span>` : '',
@@ -1414,7 +1416,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         [session ? 'coordinator' : 'agent-model', session ? tx('Coordinator') : tx('Agent model'), !session && record.leadModelDetail
             ? `<span data-i18n-skip>${escapeHtml(record.leadModelDetail)}</span>`
             : escapeHtml(cardCoordinatorLine(record, chip, session, coordinator))],
-        ['requested', tr('task.fact.requested', 'Requested'), escapeHtml(requestedFact(record.requestedExecutor, chip, model, record.modelExecution))],
+        ['requested', tr('task.fact.requested', 'Requested'), escapeHtml(requestedFact(record.requestedExecutor, face && fact.requested ? null : chip, model, record.modelExecution))],
         // A session child's solve response belongs to its coordinator; never label it as the delegated result's model.
         ['execution', session ? (execution?.observed ? tr('task.fact.coordinator_solve', 'Last coordinator solve response') : tr('task.fact.coordinator_execution',
             'Coordinator model execution')) : execution?.label ? tx(execution.label) : tx('Model execution'), execution && (chip || execution.observed) ? escapeHtml(execution.value) : ''],
@@ -1423,11 +1425,12 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         ...(!record.isSubagent && record.originRows || []).map((row, index) => [`origin:${index}`, ...row]),
         ['continue', tx('Continued by'), escapeHtml(record.continueRequester === 'ouroboros' ? 'Ouroboros'
             : record.continueRequester === 'owner' ? tx('You') : record.continueRequester === 'unknown' ? tx('Not recorded') : '')],
-        ['effort', tr('task.fact.effort', 'Effort'), face ? escapeHtml(effortChipText(record.effort)) : ''],
+        ['effort', tr('task.fact.effort', 'Effort'), face ? effortChipMarkup(record.effort) : ''],
         ['tools', tx('Tool calls'), !supervision && (count === 0 || face && count > 0) ? `${count === record.toolCallsAtLeast ? '≥' : ''}${count}` : ''],
         ['rounds', tx('Rounds'), !supervision && rounds ? escapeHtml(fmt(n === 1 ? '{n} · usable solve response' : '{n} · usable solve responses', { n })) : ''],
         ['supervision', tx('Supervision'), supervision && (rounds || toolCalls) ? escapeHtml(fmt('{counts} (supervising agent; executor session counts are not reported)', { counts: [rounds, toolCalls].filter(Boolean).join(META_PART_SEPARATOR) })) : ''],
-        ['updated', tx('Updated'), escapeHtml(updated || (face ? updatedTime(record) : ''))],
+        ['updated', updated || !begun ? tx('Updated') : begun.ran ? tr('task.fact.started', 'Started') : tr('task.fact.since', 'Since'),
+            escapeHtml(updated || begun?.time || '')],
         // Its tier and what its newest call was asked, sent and served as (card_model.js; CLIENT_CONTRACT works[].processing).
         // A settled card keeps its last call from the ending's own receipt, whether or not the repeat was said (`model_execution.processing`).
         ['processing', tx('Processing'), processingDetail ? `<span data-i18n-skip>${escapeHtml(processingDetail)}</span>` : ''],

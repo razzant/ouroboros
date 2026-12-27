@@ -1556,10 +1556,10 @@ preference when it opens and on every reconnect; there is no file watcher.
   marked when a member awaits the owner or failed, swaps the fork for a full-width list in the card: all descendants with paths at the root,
   direct members and `All` at a lead. It shows states, known settled spend, search from five members, Last/Top on long lists. Rows only select.
   The member read takes the place of the root's words with its own real card (`task_map_face.js`), Details, Reviews, Reply and controls: `‹`, state, time ·
-  tokens · price; then name, `Details`, last two steps, words, executor and commands. Price, time, effort and tool calls leave its facts line; Details keep them.
+  tokens · price; then name, `Details`, last two steps, words, its executor's mark with the model as its row names it, and commands. The executor's name, `requested`, price, time, effort and tool calls stand in Details.
   The fork stands still, the pressed row stays under the finger on a phone, the card is never lower for a press; the centre is the root's token and brings it
   back, as do `‹`, Escape and the same row. A sibling replaces the member, no step back. A pick from the whole list returns to it, with its query, scroll and
-  focus. A lead stays among its siblings: `Team N` on its card opens its own team, whose fork stands under its name, and `‹` leads to the lead.
+  focus. A lead stays among its siblings: `Team N` on its card opens its own team, whose fork stands under its name; the name and `‹` lead to the lead.
   A landing in the root's words brings them back first; their scroll and selection wait. An earlier episode's map keeps its member under it, with Back, Root and parent.
   Fork and door name helpers; telemetry counts external runs the chip confirms. The named Projects glyph converts the root. Only a gesture (a pick, the door,
   a quote, search row or work reference landing on the innermost member) moves the map. Its card holds position even at the live edge. A press or popup holds

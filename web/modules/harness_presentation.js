@@ -381,9 +381,21 @@ export function recordedCoordinator(evt) {
  *  never reflows when the card opens. Text-mode escaping keeps the markup equal to
  *  its serialization, which the meta line's no-op check compares, so a quote never
  *  forces a rebuild. `model` is the executor's own model fact (executorModelText),
- *  never the coordinating model: that one is a labelled row of the details. */
-export function executorIdentityMarkup(chip, { model = '' } = {}) {
+ *  never the coordinating model: that one is a labelled row of the details.
+ *  `face`: at the foot of a helper's own card (task_map_face.js) it reads as its row on the map does, the executor's mark
+ *  and the model less the word that mark says (`markedModel`), in the look a task's own model has. Who runs it in full,
+ *  `requested` and the whole identifier are its accessible name, its title and rows of the details; the label's phrase
+ *  (`last update`, `run failed`) changes what the owner may trust, so it follows the model. */
+export function executorIdentityMarkup(chip, { model = '', face = false } = {}) {
     if (!chip) return '';
+    if (face) {
+        const { label: name, path, viewBox } = harnessPresentation(chip.harness), said = escapeHtml(joinMetaParts([name, modelWords(model)]));
+        const head = name + META_PART_SEPARATOR, phrase = String(chip.label || '').startsWith(head) ? chip.label.slice(head.length) : '';
+        return joinMetaParts([`<span class="card-model-fact" role="img" aria-label="${said}" title="${said}"><span class="card-model-mark">`
+            + `<svg class="model-source-mark" viewBox="${viewBox}" fill="currentColor" aria-hidden="true" focusable="false"><path d="${path}"></path></svg></span>`
+            + `<span class="card-model-name"><span class="card-model-id">${escapeHtmlText(markedModel(model.model, name) || name)}</span></span></span>`,
+        phrase && `<span class="chat-live-meta-text">${escapeHtmlText(phrase)}</span>`]);
+    }
     const identity = `<span class="harness-chip chat-live-executor-chip" title="${escapeHtml(executorTitle(chip))}">`
         + harnessIdentityMarkup(chip.harness, { label: chip.label || '', className: 'chat-live-executor-identity' }) + '</span>';
     const words = modelWords(model);  // a fact with no model (`{model: ''}`) adds no part
