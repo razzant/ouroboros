@@ -940,17 +940,20 @@ def test_safety_inherits_a_ready_kimi_main_with_the_compatible_structured_hint(s
 
 
 SPACED = {**ROW, 'name': f'{NAME} '}  # a hand-written operator row: every reader strips its name (``find_row``)
+NAMESAKES = [{**PLAIN, 'name': NAME}, SPACED]  # one kind and, once stripped, one name: two matches
 
 
 @pytest.mark.parametrize('rows, draft, sent', [
     pytest.param([SPACED], {'api_key': 'fixture-rotated'}, (BASE_URL, 'fixture-rotated'), id='draft-replaces-its-row'),
     pytest.param([{**SPACED, 'enabled': False}], {}, (BASE_URL, KEY), id='switched-off-row-is-tested'),
-    pytest.param([{**PLAIN, 'name': NAME}, SPACED], {}, (PLAIN['base_url'], PLAIN['api_key']), id='first-match'),
-    pytest.param([SPACED], {'base_url': OTHER}, None, id='kept-key-stays-on-its-address'),
+    pytest.param(NAMESAKES, {}, 'duplicate_connection_name', id='first-match'),
+    pytest.param([{**PLAIN, 'name': NAME}, {'kind': 'openrouter', 'name': NAME, 'api_key': 'fixture-router'}], {},
+                 (PLAIN['base_url'], PLAIN['api_key']), id='another-kind-is-no-match'),
+    pytest.param([SPACED], {'base_url': OTHER}, 'masked_key_endpoint_changed', id='kept-key-stays-on-its-address'),
 ])
 def test_a_test_replaces_the_row_its_connection_reads_in_both_snapshots(stub, monkeypatch, rows, draft, sent):
-    """The draft replaces exactly the row the runtime reads for that name (``find_row``'s first match), in the saved
-    snapshot and the draft alike: the Test sends from that row, and a kept key still never leaves its address."""
+    """Test must identify the same unique row by kind and name in both snapshots. If two rows match or the draft
+    would move a saved key to a different address, expect a refusal code instead of a (URL, key) pair."""
     from ouroboros.secret_masking import mask_settings_secret
 
     server, _ = stub
@@ -958,12 +961,22 @@ def test_a_test_replaces_the_row_its_connection_reads_in_both_snapshots(stub, mo
     monkeypatch.setattr(provider_api, 'skill_settings', lambda *_: settings(rows=rows))
     kept = mask_settings_secret('OPENAI_COMPATIBLE_API_KEY', rows[0]['api_key'])
     result = provider_api._run_provider_test('openai-compatible', {'api_key': kept, **draft}, NAME)
-    if sent is None:
-        assert (result['code'], result['_http_status']) == ('masked_key_endpoint_changed', 400) and not server.requests
+    if isinstance(sent, str):
+        assert (result['code'], result['_http_status']) == (sent, 400) and not server.requests
         return
     assert result['ok'] is True and all(str(request.url).startswith(sent[0]) for request, _ in server.requests)
     posts = [request for request, _ in server.requests if request.method == 'POST']
     assert posts and all(request.headers.get_list('authorization') == [f'Bearer {sent[1]}'] for request in posts)
+
+
+@pytest.mark.parametrize('rows, first', [
+    pytest.param(NAMESAKES, PLAIN, id='exact-name-first'),
+    pytest.param(NAMESAKES[::-1], ROW, id='padded-name-first'),
+])
+def test_an_ordinary_send_still_reads_the_first_of_two_matching_rows(rows, first):
+    """An ordinary send uses the first matching row even when its name has a trailing space."""
+    target = resolve_target(ROUTE, settings=settings(rows=rows))
+    assert (target['base_url'], target['api_key']) == (first['base_url'], first['api_key'])
 
 
 def test_a_switched_off_built_in_key_is_tested_whatever_its_row_spells(stub, monkeypatch):
