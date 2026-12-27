@@ -618,6 +618,17 @@ test('a saved plan whose model is gone is not "in"; it is said, and the person g
     assert.ok(!('OUROBOROS_MODEL' in page.posted[0]), 'untouched, it is not sent');
 });
 
+test('a saved plan pinned to an account is judged by what that account offers', async (t) => {
+    const signed = ['personal', 'work'].map((id) => account('codex', { profile: { profile_id: id } }));
+    const page = await open(t, host({ signed, models: [model('solid', { credential_profile_id: 'work' })] }), { fresh: false,
+        state: { mainModel: 'claudexor::codex=solid', automaticModels: [], modelAccounts: { main: 'personal' } } });
+    await page.later(500);
+    assert.equal(page.copy(), 'ChatGPT does not offer solid here now.');
+    await page.click('[data-turn="home"]');
+    await page.click(GPT);
+    assert.deepEqual([page.title(), page.env.draft().OUROBOROS_MODEL, page.env.draft().OUROBOROS_MODEL_ACCOUNTS], ['You’re in.', 'claudexor::codex=solid', {}]);
+});
+
 test('a saved plan whose list cannot be read stays, and is not called checked', async (t) => {
     const at = host({ signed: ['codex'] }), serve = at.server;
     at.server = (call, body) => (call.includes('source_id=codex') && at.dark ? { body: { items: [], model_sources: [], errors: [{ error: 'The plan did not answer' }], read_state: 'failed' } } : serve(call, body));

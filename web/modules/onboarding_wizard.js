@@ -187,6 +187,8 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const on = new Set(accounts.filter((row) => row.enabled && row.status?.verification === 'passed' && kindServesModels(row.credential_kind)).map((row) => row.profile_id));
         return (lists[source]?.rows || []).filter(({ credential_profile_id: at }) => !at || !accounts.length || on.has(at));
     }
+    const offers = (source, model, pin = '') => Boolean(model) && offered(source).some((row) => sameModel(row.value, model)
+        && (!pin || !row.credential_profile_id || row.credential_profile_id === pin));
     let thinkRun = 0;
     async function think(way) {
         const run = ++thinkRun;
@@ -213,16 +215,15 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             if (disposed || run !== thinkRun) return { ok: false, error: '' };
             // One whose limit is reached offers its models too, after those that can answer now.
             const all = offered(way.source), free = all.filter((row) => row.availability !== 'unavailable'), rows = free.length ? free : all;
-            const has = (value) => value && all.some((row) => sameModel(row.value, value)) && value, names = [...new Map(rows.map((row) => [row.value, row.name || row.id || row.value]))];
-            const own = has(way.model) || has(savedMain(`subscription:${way.source}`));
+            const names = [...new Map(rows.map((row) => [row.value, row.name || row.id || row.value]))];
+            const own = [way.model, savedMain(`subscription:${way.source}`)].find((value) => offers(way.source, value));
             const model = own || rows.find((row) => row.is_default)?.value || (names.length === 1 ? names[0][0] : '');
             if (!model) {
                 if (names.length) state.way.choices = names;
                 return settled(names.length ? 'Pick the model I should think with.' : lists[way.source].error || `${way.name || planName(way.source)} lists no model yet. Try again.`);
             }
             takeMain(model, Boolean(own));
-            const pin = state.modelAccounts.main;
-            if (pin && !all.some((row) => sameModel(row.value, model) && [undefined, null, '', pin].includes(row.credential_profile_id))) delete state.modelAccounts.main;
+            if (!offers(way.source, model, state.modelAccounts.main)) delete state.modelAccounts.main;
         } else if (way.kind === 'local') {
             proposeModels(({ slot }) => (slot === 'main' ? bootstrap.modelDefaults?.local?.main || state.mainModel : undefined));
         } else {
@@ -270,7 +271,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const way = wayOfMain(state.mainModel, { sources: sourceRead.model_sources || [], profiles: PROFILES, connections: connections() });
         if (way.remote) return '';  // another computer's engine answers for itself (server_runtime.has_remote_provider)
         const { source } = parseModelSource(state.mainModel);
-        if (way.kind === 'subscription' && signedPlan(way.source) && lists[way.source]?.rows && !offered(way.source).some((row) => sameModel(row.value, state.mainModel))) {
+        if (way.kind === 'subscription' && signedPlan(way.source) && lists[way.source]?.rows && !offers(way.source, state.mainModel, state.modelAccounts.main)) {
             return fmt('{name} does not offer {model} here now.', { name: way.name, model: parseModelSource(state.mainModel).model });
         }
         const ready = way.kind === 'subscription' ? signedPlan(way.source)
