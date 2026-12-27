@@ -1,7 +1,8 @@
 // Where a task-keyed chat row belongs, read from its declared facts the same way live
 // and on replay (DESIGN "Unread"). A row's task_id names a task; by itself
 // it says neither who speaks, nor whether the row stands alone, nor whether it ends that task.
-import { boundActivityPreview, cardRowSummary as summarizeCardRow, isNonTerminalMediaHistoryRow, positiveTaskTerminalFact } from './chat_activity.js';
+import { cardRowSummary as summarizeCardRow, isNonTerminalMediaHistoryRow, positiveTaskTerminalFact } from './chat_activity.js';
+import { endWords } from './helper_words.js';
 import { childFailureText, childLineCause, normalizeLogTs, taskDoneIsTerminal } from './log_events.js';
 import { blocksLiveCardRowReplacement, CHILD_REPORT_PARTS, clearAnchoredCardRows, conflictsStoredIdentity, detachAnchoredCardRow, exactRowAnchor,
     historyNodeIsProtected, historyStamps, itemMatchesExactAnchor, mergeHistoricalTimelineItem, mountedLineAnchor, pendingRowKey,
@@ -476,7 +477,7 @@ export function lendEarlierWords(record, { dedupeKey, stands, report, childFailu
             || record.phaseEl?.dataset.phase !== phase) return false;
     if (report.result || report.trace) record.childReport = selected;
     if (failure?.priority) record.childFailure = { attempt: selected, priority: failure.priority, source: failure.source };
-    Object.assign(record, { collapsedActivity: boundActivityPreview(activityPreview || ''), collapsedActivityLead: activityLead || '' });
+    endWords(record, { activityPreview, activityLead, attempt });
     return true;
 }
 

@@ -143,7 +143,7 @@ def record_process(
     reap_process_group: bool = True,
     scope_marker: str = "",
 ) -> Dict[str, Any]:
-    """Append the durable record just after Popen (see ``spawn_supervised``).
+    """Record a child just after Popen. Self-registration must hold the lock: a concurrent rewrite could lose the row.
 
     A marked launch records the leader's ``scope_birth`` for owned stop wherever the leader went.
     ``kernel_birth`` supplements the fingerprint for singleton task reads; for ``launch_custody._kept_row``
@@ -178,7 +178,7 @@ def record_process(
 
         measured = _fingerprint_birth(entry, at_spawn=True) if singleton else None
         entry["kernel_birth"] = measured or process_kernel_birth(pid) or ""
-    if not append_jsonl(ledger_path(drive_root), entry, ensure_record_boundary=True):
+    if not append_jsonl(ledger_path(drive_root), entry, ensure_record_boundary=True, require_lock=pid == os.getpid()):
         raise OSError("process custody record could not be written")
     from ouroboros.owned_shutdown import record_ledgered_process
 

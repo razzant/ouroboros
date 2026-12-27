@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import importlib
 import json
 import os
@@ -15,12 +16,14 @@ from pathlib import Path
 
 import pytest
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401
+from tests._grok_openai_wire import make, providers as providers
 from tests._socket_seal import block_network_except_socketpair
 from tests._live_world import host_world as host_world
 from tests.test_live_conversation import packages as packages, VoiceWire
 
 from ouroboros import call_protocol as cp
-from ouroboros.contracts.live_conversation import Audio, LiveConfig, LiveEvent, LiveOptions, ToolBatch, ToolOutputs
+from ouroboros.contracts.live_conversation import (Audio, ContextUpdate, LiveConfig, LiveEvent, LiveOptions, ToolBatch,
+                                                   ToolOutputs)
 from ouroboros.contracts.realtime import CatalogModel, RealtimeInput, RealtimeSetupError, canonical_json
 
 
@@ -92,6 +95,7 @@ class DriverHost:
         self.state, self.usage = {}, []
         self.opening = "The owner opened this synthetic call."
         self.transport = transport
+        self.replacement = None
         self.sessions, self.options, self.results = [], [], []
 
     async def check(self):
@@ -104,7 +108,7 @@ class DriverHost:
         return False
 
     async def session(self, consume, options):
-        transport = self.transport if not self.sessions else EventSession()
+        transport = self.transport if not self.sessions else self.replacement or EventSession()
         self.sessions.append(transport)
         self.options.append(options)
         try:
@@ -160,6 +164,114 @@ class EventSession:
 
     async def send(self, command):
         self.sent.append(command)
+
+
+class TurnHost(DriverHost):
+    """One scripted call and what its page is told: a tool batch returns, and a later connection opens, on cue."""
+    def __init__(self, transport=None):
+        super().__init__(transport or EventSession())
+        self.seen, self.mail, self.rounds, self.due, self.stale = [], [], 0, False, False
+        self.working, self.finish, self.reopen = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        self.reopen.set()
+
+    def renewal_due(self):
+        return self.due
+
+    def context_view_pending(self):
+        self.rounds += 1  # the call asks this once in every round of its own maintenance
+        return False
+
+    async def mailbox(self):
+        mail, self.mail = self.mail, []
+        return mail
+
+    async def session(self, consume, options):
+        if self.sessions:
+            await self.reopen.wait()
+            self.due = False
+            if self.stale and options.resume_handle:
+                raise RealtimeSetupError("prepared_stale", "synthetic history moved while the resume opened")
+        return await super().session(consume, options)
+
+    async def tool_batch(self, calls):
+        self.working.set()
+        await self.finish.wait()
+        self.working.clear()
+        return ToolBatch([{"role": "tool", "tool_call_id": call["id"], "content": "{}"} for call in calls],
+                         silent=[call["id"] for call in calls if call["function"]["name"] == "attend"])
+
+    @contextlib.asynccontextmanager
+    async def calling(self):
+        from skills.live_conversation.driver import run
+        running = asyncio.create_task(run(self))
+        try:
+            yield
+            self.hub.receive_control("owner", {"type": "bye"})
+            await asyncio.wait_for(running, 2)
+        finally:
+            self.hub.close("fixture_done")
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+
+    def page(self):
+        """All the owner's page got so far, in order: each turn, each sound, each end of someone's words, each going
+        live, each tool batch's end."""
+        while (sent := self.hub.next_outgoing("owner")) is not None:
+            message = {"turn": "sound"} if isinstance(sent, bytes) else json.loads(sent)
+            if "turn" in message:
+                self.seen.append(message["turn"])
+            elif message.get("final"):
+                self.seen.append(message["speaker"] + "'s words")
+            elif message.get("state") == cp.STATE_RECONNECTING and cp.STATE_RECONNECTING not in self.seen:
+                self.seen.append(cp.STATE_RECONNECTING)  # the first announcement, before teardown repeats it
+            elif message.get("state") == cp.STATE_LIVE or message.get("activity") == "idle":
+                self.seen.append(message.get("state", "tool done"))
+        return self.seen
+
+    async def turn_ended(self, response):
+        await until(lambda: any(row[:2] == ("done", response) for row in self.usage))
+
+    async def reconnected(self, *, resumed):
+        """The next connection, live and a few rounds of its own maintenance in: what it owes the engine is written."""
+        await until(lambda: len(self.sessions) == 2)
+        assert bool(self.options[1].resume_handle) is resumed
+        self.sessions[1].put(READY)
+        await until(lambda: self.hub._state["state"] == cp.STATE_LIVE)
+        before = self.rounds
+        await until(lambda: self.rounds > before + 2)
+        return self.sessions[1]
+
+
+READY = LiveEvent("ready", {"input_rate": 24000, "output_rate": 24000})
+
+
+def begun(response):
+    return LiveEvent("response_started", {"response_id": response})
+
+
+def sound(item):
+    return LiveEvent("audio", {"rate": 24000, "pcm": b"\x00\x00" * 240, "item_id": item})
+
+
+def words(speaker, item, final=True):
+    return LiveEvent("caption", {"speaker": speaker, "item_id": item, "text": "Synthetic words", "final": final})
+
+
+def asked(name):
+    return LiveEvent("tool_call", {"call_id": "call", "name": name, "arguments": "{}"})
+
+
+def ended(response, continues=False):
+    return LiveEvent("response_done", {"response_id": response, "usage": {}, "raw_usage": {}, "status": "completed",
+                                       "continues": continues})
+
+
+def resumable(handle):
+    return LiveEvent("resumable", {"handle": handle})
+
+
+def lost(resumes):
+    return LiveEvent("closed", {"resumable": resumes, "transport_loss": True})
 
 
 @pytest.fixture
@@ -266,6 +378,242 @@ def test_driver_late_caption_playback_evidence(packages, evidence, timing):
             if not running.done():
                 running.cancel()
             await asyncio.gather(running, return_exceptions=True)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("again", ["fresh", "resumed in silence", "resumed mid-answer", "resumed after a cut"])
+def test_a_lost_connection_ends_the_answer_the_page_shows(again):
+    """Otherwise the page holds Speaking over silence after the reconnect. A resumed engine may go on with the answer and
+    announce no start: the page learns that before the sound, so the answer's pauses hold again."""
+    async def run():
+        host, resumed = TurnHost(), again != "fresh"
+        async with host.calling():
+            host.transport.put(READY, resumable("kept"), begun("answer"), sound("words"))
+            await until(lambda: host.page() == ["live", "answering", "sound"])
+            if again == "resumed after a cut":
+                host.transport.put(LiveEvent("speech_started"))
+                await until(lambda: any(getattr(sent, "item_id", "") == "words" for sent in host.transport.sent))
+            host.reopen.clear()
+            host.transport.put(lost(resumed))
+            await until(lambda: host.transport.closed)
+            expected = ["idle", "reconnecting"] if again == "resumed after a cut" else ["reconnecting", "idle"]
+            assert host.page()[3:] == expected
+            host.reopen.set()
+            serving = await host.reconnected(resumed=resumed)
+            if again in ("resumed mid-answer", "resumed after a cut"):
+                serving.put(sound("words"), ended("answer"))
+            serving.put(begun("next"), ended("next"))  # what the page got before this answer stands ahead of it
+            await host.turn_ended("next")
+            went_on = ["answering", "sound", "idle"] if again == "resumed mid-answer" else []
+            assert host.page()[5:] == ["live", *went_on, "answering", "idle"]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("came", [False, True])
+def test_a_lost_answer_rests_even_with_the_question_still_open(came):
+    """No caption or receipt need ever come after resumption. End the indication before going live again,
+    and still deliver the final words if they do arrive."""
+    async def run():
+        host = TurnHost()
+        host.transport.input_pending = True  # the owner's words are still open while the answer sounds
+        async with host.calling():
+            host.transport.put(READY, resumable("kept"), begun("answer"), sound("item"),
+                               *([words("ouroboros", "item", final=False)] if came else []))
+            await until(lambda: "sound" in host.page())
+            host.transport.put(lost(True))
+            serving = await host.reconnected(resumed=True)
+            assert host.page()[3:] == ["reconnecting", "idle", "live"]
+            serving.put(*([words("ouroboros", "item")] if came else []), words("owner", "question"), ended("answer"))
+            await host.turn_ended("answer")
+            assert host.page()[6:] == (["ouroboros's words"] if came else []) + ["owner's words"]
+    asyncio.run(run())
+
+
+def test_only_its_own_last_receipt_ends_an_answer_that_goes_on():
+    """One thinks on after its words, and an earlier one's receipt comes late: that says nothing of it."""
+    async def run():
+        host = TurnHost()
+        async with host.calling():
+            host.transport.put(READY, begun("earlier"), begun("going on"), ended("going on", continues=True))
+            await host.turn_ended("going on")
+            host.transport.put(ended("earlier"))
+            await host.turn_ended("earlier")
+            assert host.page() == ["live", "answering", "awaiting"]
+            host.transport.put(ended("going on"))
+            await until(lambda: host.page()[3:] == ["idle"])
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("engine", ["grok", "openai"])
+def test_a_tool_only_answer_without_a_start_ends_the_wait(providers, engine):
+    async def run():
+        adapter, wire = make(providers, engine)
+        host = TurnHost(adapter)
+        host.state["greeted"] = True
+        host.finish.set()
+
+        def tool_only(response, name):
+            wire.put({"type": "response.done", "response": {"id": response, "status": "completed", "output": [
+                {"type": "function_call", "call_id": name, "name": name, "arguments": "{}"}]}})
+
+        async with host.calling():
+            await until(lambda: host.page() == ["live"])
+            wire.put({"type": "response.created", "response": {"id": "asks"}})
+            tool_only("asks", "read_file")
+            await until(lambda: any(row["type"] == "response.create" for row in wire.sent))
+            assert host.hub._turn["turn"] == cp.TURN_AWAITING
+            tool_only("answer", "attend")  # no response.created, and this tool returns silently
+            await until(lambda: host.page().count("tool done") == 2)
+            assert host.hub._turn["turn"] == cp.TURN_IDLE
+            assert [row[:2] for row in host.usage] == [("start", "asks"), ("done", "asks"), ("done", "answer")]
+    asyncio.run(run())
+
+
+async def ordinary_result(host):
+    host.transport.put(begun("asks"), asked("read_file"), ended("asks"))
+    host.finish.set()
+    await until(lambda: any(isinstance(sent, ToolOutputs) for sent in host.transport.sent))
+    host.transport.put(resumable("after the result"))
+
+
+async def typed_words(host):
+    host.mail = [{"role": "user", "content": "A typed question"}]
+    await until(lambda: any(isinstance(sent, ContextUpdate) for sent in host.transport.sent))
+
+
+async def neutral_fact(host):
+    host.transport.put(begun("answer"))
+    host.hub.receive_control("owner", {"type": "context", "text": "A fact that asks for no answer"})
+    await until(lambda: host.messages)
+
+
+async def unfinished_greeting(host):
+    host.transport.put(begun("greeting"), ended("greeting", continues=True))
+    await until(lambda: host.hub._turn["turn"] == cp.TURN_AWAITING)
+
+
+async def silent_look(host):
+    host.transport.put(begun("asks"), asked("attend"))
+    await host.working.wait()
+    host.due = True  # its connection is refitted at the end of this batch, the look's own turn still open
+    host.finish.set()
+
+
+@pytest.mark.parametrize("left,switch,turn", [
+    (ordinary_result, "fresh", "awaiting"), (ordinary_result, "stale resume", "awaiting"),
+    (ordinary_result, "native resume", "awaiting"), (typed_words, "fresh", "awaiting"), (neutral_fact, "fresh", "idle"),
+    (unfinished_greeting, "fresh", "idle"), (unfinished_greeting, "native resume", "awaiting"),
+    (silent_look, "refit", "idle")])
+def test_a_new_connection_awaits_only_an_answer_its_engine_was_asked_for(left, switch, turn):
+    """A fresh engine never saw the last one's answer: only what the call asks it again is awaited, so neither a lost
+    answer nor a fact that asks for none leaves Thinking in silence. A resumed one still has what it was asked."""
+    async def run():
+        host = TurnHost()
+        host.stale = switch == "stale resume"
+        async with host.calling():
+            host.transport.put(READY, resumable("kept"))
+            await left(host)
+            if switch != "refit":
+                host.transport.put(lost(switch != "fresh"))
+            serving = await host.reconnected(resumed=switch == "native resume")
+            assert host.hub._turn["turn"] == turn
+            if left is unfinished_greeting and turn == cp.TURN_AWAITING:
+                serving.put(ended("greeting"))  # the same answer's last receipt, with nothing more said
+                await until(lambda: host.hub._turn["turn"] == cp.TURN_IDLE)
+            serving.put(begun("next"), ended("next"))
+            await host.turn_ended("next")
+            assert host.hub._turn["turn"] == cp.TURN_IDLE
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("returns", ["in silence", "within its own turn", "during a new answer", "to a fresh connection",
+                                     "to a resumed one"])
+@pytest.mark.parametrize("name,turn", [("attend", "idle"), ("read_file", "awaiting")])
+def test_only_a_result_that_asks_for_an_answer_is_awaited(name, turn, returns):
+    """A look with nothing new asks for no answer, whether it ends after its own turn or between two connections. An
+    ordinary result's is awaited, but not over an answer being given, nor after a turn that may have answered it."""
+    async def run():
+        host, moved, resumed = TurnHost(), returns.startswith("to a"), returns == "to a resumed one"
+        async with host.calling():
+            host.transport.put(READY, begun("asks"), asked(name))
+            await host.working.wait()
+            if returns == "within its own turn":
+                host.finish.set()
+                await until(lambda: "tool done" in host.page())
+            host.transport.put(ended("asks"), resumable("kept"))
+            await host.turn_ended("asks")
+            if returns == "during a new answer":
+                host.transport.put(begun("next"), sound("words"))
+                await until(lambda: "sound" in host.page())
+            if moved:
+                host.reopen.clear()
+                host.transport.put(lost(resumed))
+                await until(lambda: host.transport.closed)
+            host.finish.set()
+            await until(lambda: not host.working.is_set())
+            if moved:
+                host.reopen.set()
+                await host.reconnected(resumed=resumed)
+            await until(lambda: "tool done" in host.page())
+            assert host.hub._turn["turn"] == {
+                "during a new answer": cp.TURN_ANSWERING, "within its own turn": cp.TURN_IDLE}.get(returns, turn)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("returns", ["in silence", "during a new answer"])
+def test_a_result_gemini_takes_no_more_is_not_awaited(packages, returns):
+    """Barge-in withdraws the call. Its tool still ends, and the adapter writes nothing of it, so nothing answers it."""
+    async def run():
+        adapter, wire = session("gemini")
+        host = TurnHost(adapter)
+        async with host.calling():
+            wire.put({"toolCall": {"functionCalls": [{"id": "call", "name": "read_file", "args": {}}]}})
+            await host.working.wait()
+            wire.put({"toolCallCancellation": {"ids": ["call"]}, "serverContent": {"interrupted": True}})
+            wire.put({"serverContent": {"turnComplete": True}})
+            await until(lambda: host.page() == ["live", "answering", "idle"])
+            if returns == "during a new answer":
+                wire.put({"serverContent": {"modelTurn": {"parts": [{"inlineData": {
+                    "mimeType": "audio/pcm;rate=24000", "data": base64.b64encode(b"\x00\x00" * 240).decode()}}]}}})
+                await until(lambda: "sound" in host.page())
+            host.finish.set()
+            await until(lambda: "tool done" in host.page())
+            assert not any("toolResponse" in row for row in wire.sent)
+            assert host.page()[3:] == (["answering", "sound"] if returns == "during a new answer" else []) + ["tool done"]
+    asyncio.run(run())
+
+
+def test_fresh_gemini_settles_a_tool_answer_in_one_silent_batch(packages):
+    async def run():
+        host = TurnHost()
+        host.replacement, wire = session("gemini")
+        async with host.calling():
+            host.transport.put(READY)
+            await ordinary_result(host)
+            host.transport.put(lost(False))
+            await until(lambda: any(row.get("_tool_answer") for row in host.replacement.held_context_rows))
+            assert host.hub._turn["turn"] == cp.TURN_AWAITING
+            wire.put({"serverContent": {"turnComplete": True, "interactionStatus": "IDLE"},
+                      "usageMetadata": {"promptTokenCount": 5, "totalTokenCount": 7}})
+            await until(lambda: host.usage[-1][0] == "done" and host.usage[-1][1] != "asks")
+            assert host.page()[-2:] == ["answering", "idle"]
+    asyncio.run(run())
+
+
+def test_gemini_thinking_that_ends_with_nothing_more_to_say_ends_the_wait(packages):
+    """Extended thinking leaves a turn IN_PROGRESS and may end it with no output: the same receipt, billed once."""
+    async def run():
+        adapter, wire = session("gemini")
+        host = TurnHost(adapter)
+        async with host.calling():
+            wire.put({"serverContent": {"modelTurn": {"parts": [{"inlineData": {
+                "mimeType": "audio/pcm;rate=24000", "data": base64.b64encode(b"\x00\x00" * 240).decode()}}]}}})
+            wire.put({"serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"},
+                      "usageMetadata": {"promptTokenCount": 5, "totalTokenCount": 7}})
+            await until(lambda: host.page() == ["live", "answering", "sound", "awaiting"])
+            wire.put({"serverContent": {"turnComplete": True, "interactionStatus": "IDLE"}})
+            await until(lambda: host.page()[4:] == ["idle"])
+            assert [row[0] for row in host.usage] == ["start", "done"]
     asyncio.run(run())
 
 

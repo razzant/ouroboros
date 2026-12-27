@@ -28,7 +28,7 @@ Works, questions and cards (§3.1)
   chat_decision.js, question_presentation.js, main_waiting.js — questions and what waits
   secret_hitl.js, panic_recovery.js, task_phase_chip.js — a secret's form; works held by a Panic; the phase
   work_portal.js, task_episodes.js, project_handoff.js, project_answer.js — a Project's work in Main
-  task_map*.js — the map of a tree
+  task_map*.js, child_lineage.js, helper_words.js — the map of a tree, its teams and what each helper said last
   chat_cards.js, card_components.js, card_frames.js — living cards and their apps
   project_reference.js, task_reference.js — links to a Project or a task
   project_activity.js, work_status.js, status_mark.js, room_work.js — marks and lists of works

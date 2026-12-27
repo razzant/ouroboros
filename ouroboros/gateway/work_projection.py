@@ -893,7 +893,7 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
     for work_id, entry in groups.items():
         members, live_roots, owners_by_root, paused_roots = [], [], {}, {}
         for row, facts, root_id in entry["rows"]:
-            member = ws.classify_member(row, _member_raw(row, facts, obs, root_id), names, shown)
+            member = ws.member_with_words(row, _member_raw(row, facts, obs, root_id), names, shown)
             members.append(member)
             owners_by_root.setdefault(root_id, []).append(member)
             if _episode_row(row, facts, root_id):

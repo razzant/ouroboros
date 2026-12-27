@@ -74,7 +74,7 @@ Code: `llm_claudexor.py` (`ModelTurnState`), `loop_llm_call.py`, `physical_attem
 
 **Settings are read at each call,** those of models and routes, so a new Main reaches following work at its next call, and a key that my human cleared is gone at once.
 
-**On Auto** the engine chooses the account, and the host normally prefers the one that last answered this conversation, as its prompt cache is warm. If an account refuses for quota, the host asks for another, at most eight times or until the whole pool has refused. If the engine reports that another model answered, none of its tool calls runs. The host tries at most `OUROBOROS_SERVED_MODEL_REDOS` more times and then refuses the call as `model_substituted`.
+**On Auto** the engine chooses the account, and the host normally prefers the one that last answered this conversation, as its prompt cache is warm. If an account refuses for quota, the host asks for another, at most eight times or until the whole pool has refused. If the engine reports that another model answered, none of its tool calls runs. The host tries at most `OUROBOROS_SERVED_MODEL_REDOS` more times (§6.12), then refuses as `model_substituted`.
 
 **When the host asks the engine about access,** it names my installation as a payer of credits only for a call about to be sent. For a waiting call it asks about the included quota alone, or the wait would end with a call my human pays for.
 

@@ -19,8 +19,8 @@ from ouroboros.response_limits import CLAUDE_CODE_MAXIMUM
 from tests import _memory_view_synthetic as syn
 from tests._context_source_fixtures import _observation, _tool
 from tests._native_model_testing import (  # noqa: F401 - the simulated engine and its Main loop
-    ANSWERED, CLAUDE, SOURCES, _answered, _bounded_creates, _loop_tools, _turn_engine, claude, live_wait, main_call,
-    run_simulated_model_loop, setup, transport)
+    ANSWERED, CLAUDE, MODEL, ROUTE, SOURCES, _answered, _bounded_creates, _loop_tools, _pool_quota, _reply, _turn_engine,
+    claude, live_wait, main_call, run_simulated_model_loop, setup, transport)
 from tests._usage_store_testing import ledger_rows
 
 ALIAS = "claudexor::claude=opus"
@@ -167,7 +167,7 @@ def work(main_call, settings, monkeypatch):  # noqa: F811
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
     from tests._usage_store_testing import attempt_rows_in_start_order
 
-    ctx, gateway, owner, events, _decide, _observations = main_call
+    ctx, gateway, owner, events, decide, _observations = main_call
     for key, value in {"OUROBOROS_CONTEXT_MODE": "max", "OUROBOROS_TASK_REVIEW_MODE": "off", "OUROBOROS_SAFETY_MODE": "off",
                        "OUROBOROS_MAX_ROUNDS": "4", "MCP_ENABLED": "false", "OUROBOROS_MODEL_FALLBACKS": ""}.items():
         monkeypatch.setenv(key, value)
@@ -197,10 +197,10 @@ def work(main_call, settings, monkeypatch):  # noqa: F811
         monkeypatch.setattr(loop, "load_owner_wait", lambda _ctx, *_a, **_kw: loaded.pop() if loaded else {})
         return state
 
-    def run(plan, *results):
+    def run(plan, *results, dispatch=()):
         before = len(gateway.uploads)
         gateway.results += results
-        gateway.dispatch += ["response_received"] * len(results)
+        gateway.dispatch += dispatch or ["response_received"] * len(results)
         ctx.messages[:] = plan.messages_for(plan.initial_mode)
         with monkeypatch.context() as bounded:
             _bounded_creates(bounded, gateway, before + len(results))
@@ -209,7 +209,7 @@ def work(main_call, settings, monkeypatch):  # noqa: F811
         assert len(sent) == len(results), text
         return text, sent, usage
 
-    return SimpleNamespace(ctx=ctx, tools=tools, gateway=gateway, run=run, resume=resume,
+    return SimpleNamespace(ctx=ctx, tools=tools, gateway=gateway, run=run, resume=resume, events=events, decide=decide,
                            rows=lambda: attempt_rows_in_start_order(ctx.drive_root))
 
 
@@ -248,6 +248,200 @@ def test_a_returning_work_folds_its_long_history_to_the_limit_before_its_first_s
         assert whole and whole == set(range(min(whole), 16)) and min(whole) > 0 and size <= limit
     else:
         assert not whole and size > limit
+
+
+def _decides(work, monkeypatch, *decisions):
+    """Each pause of a wait takes the next step: a call, or the person's choice on the wait card they see then."""
+    from ouroboros import model_wait
+
+    left, seen = list(decisions), []
+
+    def pause(_seconds):
+        if not left:
+            pytest.fail("the wait goes on after the last decision")
+        card = next(row for row in reversed(list(work.events.queue)) if row.get("type") == "task_model_wait")
+        seen.append(card["reason"])
+        step = left.pop(0)
+        answer = work.decide({"request_id": f"choice-{len(seen)}", "decision_id": f"model_wait:task-one:{card['wait_id']}",
+                              "revision": card["revision"], "credential_profile_id": "", "use_local": False,
+                              "persist_role": False, **step})
+        assert answer.status_code == 202, answer.body
+
+    monkeypatch.setattr(model_wait.time, "sleep", pause)
+    return seen
+
+
+@pytest.mark.parametrize("after_max", [False, True], ids=["its-own-view", "a-low-in-place-of-a-sent-max"])
+def test_a_switch_on_a_wait_card_folds_a_long_history_to_the_limit_before_it_is_sent(work, settings, monkeypatch, after_max):
+    """A route of a known, larger window waits for its quota, and the person moves the work to Claude Code. The request
+    prepared anew for it is folded as a round's own is, before its facts are written, and cuts no page the work chose.
+    So is the Low prepared in place of a Max this call already sent: the copies it retires are those of the folded rows.
+    The round keeps the pass that fold took."""
+    from ouroboros import loop_model_call, loop_routes, response_limits
+
+    prepare, retired = loop_model_call._reprepare_waiting_main, []
+
+    def after_a_sent_max(ctx, kwargs, *args, hint=None, **kw):
+        sent = loop_routes.UnsentMax(ctx.context_fit_plan, "low", [], 0, kept=(ctx.context_fit_plan, (None, None), None))
+        sent.reprepared_low_rows.append({"role": "user", "content": "The notice of an earlier replacement."})
+        sent.copy_low_reasoning = lambda ctx: (retired.append(len(json.dumps(ctx.messages))),
+                                               loop_routes.UnsentMax.copy_low_reasoning(sent, ctx))
+        hint.went["the-max-that-went"], ctx.active_context_mode = sent, "low"  # as its fold left the call
+        return prepare(ctx, kwargs, *args, hint=hint, **kw)
+
+    if after_max:
+        monkeypatch.setattr(loop_model_call, "_reprepare_waiting_main", after_a_sent_max)
+
+    limit = 320_000
+    monkeypatch.setattr(response_limits, "CLAUDE_CODE_MAXIMUM", limit)
+    settings.model, settings.windows = MODEL, {"main": 900_000}
+    work.tools._ctx.task_model_override = work.ctx.active_model = MODEL
+    chosen, unseen = _exchange("chosen", 24_000, path="book.md", start_line=1), _exchange("unseen", 24_000)
+    old = [row for at in range(16) for row in _exchange(f"old-{at}", 30_000)]
+    shown = [{"role": "system", "content": "Saved."}, *chosen, *old, {"role": "assistant", "content": "Next."}]
+    plan = _start(_core(40, conversations=10), model=MODEL, resumed=work.resume([*shown, *unseen], shown))
+    seen = _decides(work, monkeypatch, {"action": "switch", "model": CLAUDE})
+    text, (waited, sent), usage = work.run(plan, _pool_quota(), _answered("Done."),
+                                           dispatch=["not_started", "response_received"])
+    whole = {at for at in range(16) if any(old[2 * at + 1]["content"] in str(row["content"]) for row in sent["messages"])}
+    assert text == "Done." and seen and (waited["source"], sent["source"]) == ("codex", "claude")
+    assert whole and whole == set(range(min(whole), 16)) and min(whole) > 0
+    assert all(any(row["content"] in str(word["content"]) for word in sent["messages"]) for row in (chosen[1], unseen[1]))
+    assert usage["_context_prompt_estimate"] + usage["_context_response_reserve_tokens"] <= limit
+    assert usage["_context_automatic_pass_used"] is True and len(retired) == after_max
+
+
+def test_an_answer_is_handled_though_an_account_pinned_meanwhile_belongs_to_another_source(work, settings, monkeypatch):
+    """Main is Codex, Light is Claude Code, and the work moved itself to Light. While Claude answers, an account of Codex
+    is pinned under Main. The answer's tool still runs. The next send meets that account as any send does: nothing goes to
+    Claude, and the work goes on with its primary on the account now pinned."""
+    from tests._shared import saved_settings
+
+    settings.model = work.tools._ctx.task_model_override = work.ctx.active_model = MODEL
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "8")
+    saved_settings(monkeypatch, work.ctx.drive_root, OUROBOROS_MODEL=MODEL, OUROBOROS_MODEL_LIGHT=CLAUDE,
+                   OUROBOROS_MODEL_FALLBACKS="")
+    (work.ctx.drive_root / "one.md").write_text("The file it asked for.\n", encoding="utf-8")
+    create = work.gateway.create_model_operation
+
+    def pinned_meanwhile(*args, **kwargs):
+        if work.gateway.uploads[-1][0]["source"] == "claude":
+            settings.accounts = {"main": "account-a"}
+            saved_settings(monkeypatch, None, OUROBOROS_MODEL_ACCOUNTS=settings.accounts)
+        return create(*args, **kwargs)
+
+    def calls(name, **arguments):
+        return _reply(ROUTE, {"role": "assistant", "content": "Next.", "tool_calls": [{
+            "id": f"call_{name}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]})
+
+    monkeypatch.setattr(work.gateway, "create_model_operation", pinned_meanwhile)
+    text, sent, _usage = work.run(
+        _start(_core(4, conversations=2), model=MODEL), calls("switch_model", model=CLAUDE),
+        _answered("Reading.", [("read_file", {"path": "one.md"})]),
+        _reply(ROUTE, {"role": "assistant", "content": "Done."}),  # held once by the walk's own handover
+        calls("finish_task", action="finish", answer="Done."))
+    assert text == "Done." and "The file it asked for." in str(sent[2]["messages"])
+    pinned = ("codex", {"mode": "pin", "profileId": "account-a"})
+    assert [(row["source"], row["account"]) for row in sent] == [
+        ("codex", {"mode": "auto"}), ("claude", {"mode": "auto"}), pinned, pinned]
+
+
+def _pinned_during(work, settings, monkeypatch, request, **more):
+    """While request number ``request`` is out, my human moves Main to Codex and pins an account of Codex there."""
+    from tests._shared import saved_settings
+
+    create = work.gateway.create_model_operation
+
+    def create_after_the_save(*args, **kwargs):
+        if len(work.gateway.uploads) == request:
+            settings.model, settings.accounts = MODEL, {"main": "account-a"}
+            saved_settings(monkeypatch, None, OUROBOROS_MODEL=MODEL, OUROBOROS_MODEL_ACCOUNTS=settings.accounts)
+        return create(*args, **kwargs)
+
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "8")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", more["OUROBOROS_MODEL_FALLBACKS"])
+    saved_settings(monkeypatch, work.ctx.drive_root, **more)
+    (work.ctx.drive_root / "one.md").write_text("The file it asked for.\n", encoding="utf-8")
+    monkeypatch.setattr(work.gateway, "create_model_operation", create_after_the_save)
+
+
+def _called(name, **arguments):
+    return _reply(ROUTE, {"role": "assistant", "content": "Next.", "tool_calls": [{
+        "id": f"call_{name}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]})
+
+
+def _refused(source):
+    refusal = _pool_quota()
+    refusal["problem"]["context"]["source"] = source
+    return refusal
+
+
+PINNED, AUTO = {"mode": "pin", "profileId": "account-a"}, {"mode": "auto"}
+
+
+def test_a_fallbacks_answer_is_handled_though_main_is_pinned_to_another_source_meanwhile(work, settings, monkeypatch):
+    """Main is Claude Code and its pool is spent, so Codex answers with a tool call. While that answer is out, my human
+    moves Main to Codex and pins an account there. The tool runs once and its result is in the next request, whose facts
+    name the primary that refused by its model alone: the account now saved is none of its own."""
+    _pinned_during(work, settings, monkeypatch, 2, OUROBOROS_MODEL=CLAUDE, OUROBOROS_MODEL_FALLBACKS=MODEL)
+    text, (refused, answered, after), usage = work.run(
+        _start(_core(4, conversations=2)), _refused("claude"), _called("read_file", path="one.md"),
+        _called("finish_task", action="finish", answer="Done."),
+        dispatch=["not_started", "response_received", "response_received"])
+    assert text == "Done." and [row["source"] for row in (refused, answered, after)] == ["claude", "codex", "codex"]
+    results = [row for row in after["messages"] if row.get("role") == "tool" and "The file it asked for." in str(row)]
+    assert len(results) == 1 and f"{CLAUDE} (role main) via" in str(after["messages"])
+    assert [tuple(row["to_binding"]) for row in usage["accepted_routes"]] == [(MODEL, False, "")]  # as its request asked
+
+
+def test_a_route_its_pin_refused_is_no_route_on_auto_and_the_same_model_on_auto_is_still_tried(work, settings, monkeypatch):
+    """The work moved itself from Codex to Claude Code, and an account of Codex is pinned for Main while Claude answers.
+    Claude's next request is refused by that pin and Codex by its quota. Claude on Auto among the fallbacks is another
+    route than the one refused: it is asked, and no request ever carries an account of the other source."""
+    settings.model = work.tools._ctx.task_model_override = work.ctx.active_model = MODEL
+    _pinned_during(work, settings, monkeypatch, 2, OUROBOROS_MODEL=MODEL, OUROBOROS_MODEL_LIGHT=CLAUDE,
+                   OUROBOROS_MODEL_FALLBACKS=CLAUDE)
+    _decides(work, monkeypatch)  # a wait instead of that route is a failure here
+    text, sent, usage = work.run(
+        _start(_core(4, conversations=2), model=MODEL), _called("switch_model", model=CLAUDE),
+        _answered("Reading.", [("read_file", {"path": "one.md"})]), _refused("codex"),
+        _answered("Done.", [("finish_task", {"action": "finish", "answer": "Done."})]),
+        dispatch=["response_received", "response_received", "not_started", "response_received"])
+    assert text == "Done." and "The file it asked for." in str(sent[3]["messages"])
+    assert [(row["source"], row["account"]) for row in sent] == [
+        ("codex", AUTO), ("claude", AUTO), ("codex", PINNED), ("claude", AUTO)]
+    assert [tuple(row["to_binding"]) for row in usage["accepted_routes"]] == [(MODEL, False, ""), (CLAUDE, False, "")]
+
+
+def test_a_quota_refusal_keeps_its_wait_card_though_main_is_pinned_to_another_source_meanwhile(work, settings, monkeypatch):
+    """Without another route the refused request waits for its quota, and the card says so: the account saved while it
+    was out is no reason of that refusal. My human moves the work to Codex there and it goes on, on the account pinned."""
+    _pinned_during(work, settings, monkeypatch, 1, OUROBOROS_MODEL=CLAUDE, OUROBOROS_MODEL_FALLBACKS="")
+    seen = _decides(work, monkeypatch, {"action": "switch", "model": MODEL, "credential_profile_id": "account-a"})
+    text, sent, _usage = work.run(_start(_core(4, conversations=2)), _refused("claude"),
+                                  _called("finish_task", action="finish", answer="Done."),
+                                  dispatch=["not_started", "response_received"])
+    assert text == "Done." and seen == ["quota"]
+    assert [(row["source"], row["account"]) for row in sent] == [("claude", AUTO), ("codex", PINNED)]
+
+
+def test_a_paused_work_goes_on_in_a_new_process_though_main_was_pinned_to_another_source(work, settings, monkeypatch):
+    """The work moved itself from Codex to Claude Code and paused. An account of Codex is pinned for Main before a new
+    process takes the work up: its context is built as on Auto, only its send meets the pin, and it goes on with its
+    primary on that account, its last tool result still there."""
+    from tests._shared import saved_settings
+
+    settings.model, settings.accounts = MODEL, {"main": "account-a"}
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "8")
+    saved_settings(monkeypatch, work.ctx.drive_root, OUROBOROS_MODEL=MODEL, OUROBOROS_MODEL_FALLBACKS="",
+                   OUROBOROS_MODEL_ACCOUNTS=settings.accounts)
+    work.tools._ctx.route_choice = {"kind": "explicit", "source": "switch_model"}
+    work.tools._ctx.primary_route = {"model": MODEL, "use_local": False, "role": "main"}
+    shown, last = [{"role": "system", "content": "Saved."}, {"role": "user", "content": "Keep this."}], _exchange("last", 600)
+    plan = _start(_core(4, conversations=2), resumed=work.resume([*shown, *last], shown))
+    text, (sent,), _usage = work.run(plan, _called("finish_task", action="finish", answer="Done."))
+    assert text == "Done." and (plan.model, sent["source"], sent["account"]) == (CLAUDE, "codex", PINNED)
+    assert last[1]["content"] in str(sent["messages"])
 
 
 # --- What a reply teaches: its first response's own count, under the exact selector that was asked ---------------------

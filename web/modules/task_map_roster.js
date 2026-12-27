@@ -144,12 +144,12 @@ export function createRoster({ act, reveal = () => {} }) {
         const name = root ? (S.bare ? '' : T.root.title || T.root.name) : lead.name;
         if (P.owner.textContent !== name) P.owner.textContent = name;
         setHidden(P.owner, !name);
-        const total = fmt(members.length === 1 ? '{n} subagent' : '{n} subagents', { n: members.length });
+        const n = T.count(whole ? T.root.id : owner, whole), total = fmt(n === 1 ? '{n} subagent' : '{n} subagents', { n });
         if (P.total.textContent !== total) P.total.textContent = total;
         const states = teamCounts(members).map((c) => `<span class="task-map-state">${statusMarkHtml('', c.view)}<span>${escapeHtmlText(c.words)}</span></span>`).join('');
         if (P.states.dataset.sig !== states) { P.states.innerHTML = states; P.states.dataset.sig = states; }
         setHidden(P.all, root);
-        if (!root) { const all = fmt('All {n}', { n: T.nodes.length - 1 }); if (P.all.textContent !== all) P.all.textContent = all; }
+        if (!root) { const all = fmt('All {n}', { n: T.count(T.root.id, true) }); if (P.all.textContent !== all) P.all.textContent = all; }
         // Its field stays while it holds words or the keyboard, so no query it hides filters the list (on Back too).
         setHidden(P.find, members.length < FIND_FROM && !P.input.value && !P.find.contains(document.activeElement));
         // A background handoff keeps the reading place. Use the nearest surviving row before removal, or the first
@@ -189,7 +189,7 @@ export function createRoster({ act, reveal = () => {} }) {
         if (b.dataset.sig === sig) return false;
         b.innerHTML = rowHtml(r, line);
         b.dataset.sig = sig;
-        const heard = memberLine(r.n, T, true), where = way ? fmt('under {name}', { name: way }) : '';
+        const heard = memberLine(r.n, T), where = way ? fmt('under {name}', { name: way }) : '';
         say(b, 'aria-label', [r.n.name, heard, where].filter(Boolean).join(' — '));
         return true;
     }

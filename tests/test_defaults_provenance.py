@@ -17,8 +17,8 @@ builder — never a private helper alone.
   effort; a local row runs locally for review and delegation alike. The process's own
   projection of it is no operator catalog, and no Light helper stands in for a Main without access.
 * A dedicated compatible endpoint is one pair with its own key (blank = no auth).
-* An unused advisory model never refuses a preset; a missing preferred generation is a
-  typed refusal, never a fallback to the previous one.
+* An unused advisory model never refuses a preset; a catalog with none of the generations
+  the policy names is a typed refusal, never a fallback to an older one.
 """
 
 from __future__ import annotations
@@ -964,8 +964,7 @@ def test_the_legacy_openai_compatible_pair_still_routes(monkeypatch):
 
 # --- 1A / A: subscription presets ------------------------------------------------------
 #
-# A partial session refresh: Claude sessions take Opus 5.5, Codex sessions gpt-6.1-sol when discovered,
-# else gpt-5.6-sol (the installed engine's catalog); a preset names exact discovery ids only.
+# A preset names only discovered ids. This older Codex fixture lacks the newer Sol models.
 
 INSTALLED_CODEX = ("gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini")
 
@@ -992,12 +991,13 @@ def test_a_codex_catalog_without_the_newer_sol_still_gets_its_fresh_preset():
         "codex=gpt-5.6-sol"}
 
 
-def test_a_missing_preferred_generation_is_a_typed_refusal_never_the_previous_one():
+def test_a_catalog_without_the_named_generations_is_a_typed_refusal_never_an_older_one():
     from ouroboros.subscription_install_presets import HarnessDiscovery, compile_install_preset
 
     preset = compile_install_preset([HarnessDiscovery("claude", ("claude-opus-5", "claude-sonnet-5"))])
     assert not preset.ok and preset.settings_keys() == {}
-    assert preset.refusal.code == "model_not_in_discovery" and preset.refusal.candidates == ("claude-opus-5-5",)
+    assert preset.refusal.code == "model_not_in_discovery"
+    assert preset.refusal.candidates == ("claude-opus-5-6", "claude-opus-5-5")
 
 
 def test_the_zero_key_preset_replaces_only_todays_shipped_main_never_a_saved_former_one():

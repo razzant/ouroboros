@@ -1,7 +1,7 @@
-// docs/examples/card_object, the skill an author copies: what each of its three widgets does with the object a card
-// names. The model wrote that object, so a number that is no whole number is said in words before anything is asked of
-// the server, and the list opens only by a press. The scripts run as published, over a document of plain nodes; what
-// the skill's own server answers is in tests/test_card_object_example.py, real engines in test_card_object_browser.py.
+// Run the three widgets in docs/examples/card_object and both `input` snippets in docs/CREATING_SKILLS.md as published.
+// A card can name an invalid exhibit or version. Each widget must explain the error before asking the server and wait
+// for a press to open the list. We use plain nodes here; tests/test_card_object_example.py checks the server and
+// tests/test_card_object_browser.py runs the widgets in real browsers.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -66,3 +66,19 @@ for (const [name, source] of [['widget.js', file('widget.js')], ['widget.mjs', f
         }
     });
 }
+
+test('both ways the author guide reads input also run on a bridge that has none', async () => {
+    const guide = readFileSync(new URL('../../docs/CREATING_SKILLS.md', import.meta.url), 'utf8');
+    // The guide's own block runs: its first line under the module comment, its second under the classic one.
+    const block = /```js\r?\n\/\/ with entry_type: "module"\r?\n(.+?)\r?\n\/\/ in a classic script\r?\n(.+?)\r?\n```/
+        .exec(guide);
+    assert.ok(block, 'the guide shows both ways to read input');
+    const [, esm, classic] = block;
+    for (const [name, window, seen] of [['an older host', { OuroborosWidget: { ready: Promise.resolve(true) } }, null],
+        ['a page opened without the bridge', {}, null],
+        ['a page of the board', { OuroborosWidget: { input: Promise.resolve(null) } }, null],
+        ['a card', { OuroborosWidget: { input: Promise.resolve({ exhibit: 7 }) } }, { exhibit: 7 }]]) {
+        assert.deepEqual(await Function('window', `return (async () => { ${esm}\n return input; })();`)(window), seen, name);
+        assert.deepEqual(await new Promise((render) => { Function('window', 'render', classic)(window, render); }), seen, name);
+    }
+});

@@ -235,37 +235,32 @@ The historical walk needs a minted folder and a registry receipt binding its cre
 and folder. Creator custody can supply the ownership bit, never the store of a handshake or run.
 Adoption or a completed release grants nothing. Automatic release needs catalog `POST /v2/projects/:id/release` and
 `GET /v2/projects/:id/registration`, both bound by `expectedStoreId` and `expectedRoot`.
-A lost send closes on a matching `absent` read or on a repeated bound release returning
-`released`/`absent`; `present`, 404 or changed binding keep the intent pending until a definite
+A lost send closes on a matching `absent` read, on a repeated bound release returning `released`/`absent`, or, on this
+computer's engine, on its `project_has_active_run`; `present`, 404 or changed binding keep the intent pending until a definite
 addressed answer, and never authorize a second START.
 Missing proof or routes opens no release intent. A later engine upgrade does not give the host ownership of an old entry: registrations left without creation evidence stay for manual resolution.
 
 Each start holds its registration until its run binds or is refused, without keeping it from other starts while it imports.
 A reviewer's bound run, whether it created the registration or adopted it, goes on holding it until its terminal answer
 is saved, because a release can archive every run under that registration. A live review may release right after its
-save; an answer still to be read keeps the registration for whoever collects it later (ARCHITECTURE §6.9).
-Another project's `execution.workspaceRoot` can hold it without owning it (`delegate_workspace_hold`). Only a bound
-`candidateMatch` of `different` for the path as sent, or `absent`, frees that use. Missing or inconclusive evidence
-holds. No comparison rides a START. Older requests use the execution folder or fall back to the scope or thread root.
-Preparations, claims and releases record under one route lock. Ask again for later uses. After waiting, recheck a
-surviving mark even on an exact match: only `absent` frees that binding. After legacy lookup and scope locking,
-only the possibly creating POST runs under the route lock, between reading live uses and writing the duty.
-Failed note removal is logged and retried; it decides no claim. Deferring cleanup cannot undo a definite nonstart.
+save; an answer still to be read keeps the registration for whoever collects it later (ARCHITECTURE §6.9). Any other
+run registered there holds it too while its answer is still to be read from the engine (`answer_unread`).
 
-START links to existing duties. Both cleaners save matches there or on the bound creator. A match holds the live
-preparation and follows its invocation to the run; a negative does not. Before ordinary release or closing a walk
-window (even an orphan), transfer matches to its binding's owner, regardless of the current store. List ids; page
-history and check tasks off-lock. Revalidate under Keep and Continue gates, even for ended users. Changed revisions
-need fresh checks, not presumed new users. A busy final lock defers. Project and folder marks commit with any walk
-intent. Creation, claim and release drain the archive synchronously off-lock; claims after admission and retries.
-Reread uncertain checkpoint commits.
+Another project's work in the folder needs nothing of the registration: a release archives only the runs registered
+there, and a start asks only that its folder exists. The engine refuses the release while accepted work or a reserved
+message of anyone names the folder, or a folder it cannot tell apart (`project_has_active_run`). Nothing was released
+then, and the registration asks again after as long as it has waited already.
 
-The walk keeps first observations in resumable batches. It and creators without a duty page even settled `STARTED`
-predecessors by `(ordinal, run id)`: a receipt proves the binding, not its birth. Unordered pages skip other routes,
-known other stores and direct users checked separately. Changed unordered facts rewind this cursor, keeping matches.
-Inconclusive comparisons park the cursor. Task holds (pending START, Keep, Continue) defer shared or incomplete
-checks. Direct-only holds can end a checked window. Session waits defer separately. Unanswered intent ends the pass.
-A user whose run ended before creation prepares again on the next start.
+Creations and releases share one lock per engine route (`delegate_workspace_hold`). After legacy lookup and scope
+locking, a possibly creating POST holds it until the duty and the start's own preparation stand. A release decides off
+that lock, revalidates behind the Keep and Continue gates of the registration's own tasks, and holds the lock only for
+its marks; a busy lock defers to the next pass. Project and folder marks commit with any walk intent. Creation, claim
+and release drain the archive synchronously off-lock; claims after admission and retries. Reread uncertain checkpoint
+commits. Deferring cleanup cannot undo a definite nonstart.
+
+The one-time walk of old registrations decides the same way. A pending start, Keep or Continue of a candidate's own runs
+ends it as held; `project_has_active_run` defers it to a later pass. Session waits defer separately. Unanswered intent
+ends the pass.
 
 ## 3. What Ouroboros actually controls
 

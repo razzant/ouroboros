@@ -194,6 +194,48 @@ def test_a_new_wake_never_guesses_the_response_clock_or_ttl(tmp_path, ttl, finis
     assert wake.get("previous_model_response") == expected and "cache_horizon_note" not in wake
 
 
+@pytest.mark.parametrize("provider, asked, reported, expected", [
+    ("claudexor", "1h", "5m", {"request_cache_ttl": "1h", "confirmed_cache_ttl": "5m"}),
+    ("claudexor", "1h", "", {"request_cache_ttl": "1h"}),  # the engine reported none: asked, confirmed by nobody
+    ("claudexor", None, "5m", {"confirmed_cache_ttl": "5m"}),  # left at its default: nobody asked for what it reports
+    ("openrouter", None, "1h", {"request_cache_ttl": "1h"}),  # an API route: the payload itself carried it
+])
+def test_a_wake_keeps_a_requested_cache_ttl_apart_from_the_confirmed_one(tmp_path, provider, asked, reported, expected):
+    """The two lifetimes of the accepted call's own record: Claudexor names each among that call's options."""
+    from ouroboros.loop_llm_call import _record_round_cache_facts
+    from ouroboros.transcript_prefix import previous_cache_fact
+
+    ctx = _ctx(tmp_path)
+    ctx._accumulated_usage = {}
+    call = {"claudexor": {"requested_options": {"promptCacheTtl": asked}, "applied_options": {"promptCacheTtl": reported}}}
+    _record_round_cache_facts(ctx._accumulated_usage, call if provider == "claudexor" else {"prompt_cache_ttl": reported},
+                              round_idx=1, model="m", provider=provider)
+    ctx._accumulated_usage["_last_round_cache_usage"]["finished_at"] = None
+    fact = previous_cache_fact(ctx._accumulated_usage)
+    if reported:
+        assert f"cache TTL {reported}" in fact and "requested, not confirmed" not in fact
+    elif provider == "claudexor" and asked:
+        assert f"cache TTL {asked} requested, not confirmed" in fact
+    else:
+        assert "cache TTL " not in fact
+    wake = json.loads(wake_now(ctx, "run-1", wait_once=_settled("run-1")).text)
+    assert wake["previous_model_response"] == expected
+    replay = json.loads(wake_now(_ctx(tmp_path), "run-1").text)  # a new process repeats the stored facts
+    assert replay["previous_model_response"] == expected
+
+
+def test_asked_and_confirmed_cache_ttl_guards_malformed_options_and_normalizes_case():
+    from ouroboros.effort_evidence import asked_and_confirmed_cache_ttl
+
+    assert asked_and_confirmed_cache_ttl({"claudexor": "bad"}) == {}
+    assert asked_and_confirmed_cache_ttl({
+        "claudexor": {"requested_options": "bad", "applied_options": {"promptCacheTtl": " 1H "}},
+    }) == {"confirmed_cache_ttl": "1h"}
+    assert asked_and_confirmed_cache_ttl({
+        "claudexor": {"requested_options": {"promptCacheTtl": " 5M "}, "applied_options": {"promptCacheTtl": "mixed"}},
+    }) == {"requested_cache_ttl": "5m"}
+
+
 def test_a_quiet_status_wake_drops_the_tick_advice_but_keeps_the_paused_note(tmp_path, monkeypatch):
     from ouroboros.delegate_progress import paused_note
 

@@ -81,7 +81,9 @@ class PresenceTurnLease:
             # One unique inode per live stack, held across lending. A PID alone
             # would mistake a reused process id for the original author.
             with self._gate._file_lock(self._gate._gate_file("authors-census.lock")):
-                self._live_path = self._gate._gate_file(f"author-{uuid.uuid4().hex}.live")
+                live = self._gate._gate_file("live")
+                live.mkdir(exist_ok=True)
+                self._live_path = live / f"author-{uuid.uuid4().hex}.live"
                 self._live_fd = os.open(self._live_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
                 from ouroboros.platform_layer import file_lock_exclusive
                 file_lock_exclusive(self._live_fd)
@@ -908,7 +910,7 @@ def _observe_live_stack_authors(root: Path) -> tuple[set[str], bool]:
     try:
         fd = os.open(gate / "authors-census.lock", os.O_RDONLY)
     except FileNotFoundError:  # the lock precedes every witness (``bind_author``): one without it is unreadable here
-        return set(), not any(gate.glob("author-*.live"))
+        return set(), not _live_witnesses(root)
     try:
         file_lock_exclusive(fd)
         try:
@@ -919,9 +921,20 @@ def _observe_live_stack_authors(root: Path) -> tuple[set[str], bool]:
         os.close(fd)
 
 
+def _live_witnesses(root: Path) -> list[Path]:
+    """The live stacks' witnesses, in a folder apart from the locks: each conversation keeps a lock file for good, and a
+    census that lists them all holds its lock for seconds, with the supervisor loop waiting on it. Only an absent folder
+    holds none; one that cannot be listed raises, and its reader knows nothing."""
+    folder = root / "state" / "presence_turn_gate" / "live"
+    try:
+        return [folder / name for name in os.listdir(folder) if name.startswith("author-") and name.endswith(".live")]
+    except FileNotFoundError:
+        return []
+
+
 def _scan_live_stack_authors(root: Path, *, reclaim: bool = True) -> tuple[set[str], bool]:
     found, complete = set(), True
-    for path in (root / "state" / "presence_turn_gate").glob("author-*.live"):
+    for path in _live_witnesses(root):
         try:
             fd = os.open(path, os.O_RDWR if reclaim else os.O_RDONLY)
         except FileNotFoundError:

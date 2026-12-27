@@ -2082,7 +2082,7 @@ def test_a_named_go_template_admits_one_form_in_the_forced_final(monkeypatch, tm
     send read as drift and the canonical rows are re-read, at Main and at a child, as on the target (Astra, r5
     section 2, ``test_astra_r5_go.py:18``, ``go-head.log:4``, ``go-base.log:6``)."""
     from ouroboros import loop_forced_finalization as forced, task_pacing
-    from tests.test_send_clock import _forced_ctx
+    from tests._main_loop import _forced_ctx
     from tests.test_wrapup_real_send_parity import _TOOLS
 
     server = OllamaHTTP(reply=completed(message={"role": "assistant", "content": "ok"}), template_source="go_template")

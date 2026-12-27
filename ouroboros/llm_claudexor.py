@@ -22,8 +22,9 @@ from ouroboros._usage_response import ModelResponse, preserve_round_finish
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
 from ouroboros.claudexor_model_source import (
-    LOST_REPLY_WORDS, REPLY_LOST, SOURCE_ID, begun_reply, cache_choices, explain_unoffered, keep_within_reach,
-    refuse_unkept_choice, remember_boundary, replayable_continuation, reply_end, unavailable_words, with_cache_options)
+    LOST_REPLY_WORDS, REPLY_LOST, SOURCE_ID, begun_reply, build_again, cache_choices, explain_unoffered,
+    keep_within_reach, refuse_replaced_engine, refuse_unkept_choice, remember_boundary, remember_layout,
+    replayable_continuation, reply_end, resend_lost_reply, system_placement, unavailable_words, with_cache_options)
 from ouroboros.claudexor_model_recovery import (
     capture_flags, lookup_credit_operation, model_operation_usage as _usage, observed_model_result,
     operation_dispatch_facts, processing_failure as _processing_failure, result_rejection)
@@ -46,8 +47,7 @@ from ouroboros.llm_capability_policy import (
 from ouroboros.send_clock import stamp_clock_note
 from ouroboros.llm_substitution import (
     CONTINUATION_ENGINE_KEY, AccountRotation, CapabilityRetry, SubstitutionBudget,
-    _PROCESSING_REPLACEMENT, _processing_replacement_key, _redo_allowed, replacing_processing_repair as replacing_processing_repair,
-    binds_continuations, capability_refusal_text, clear_avoided_profiles, first_refusal_stands,
+    _redo_allowed as _redo_allowed, binds_continuations, capability_refusal_text, clear_avoided_profiles, first_refusal_stands,
     sought_continuation, substitution_fact)
 from ouroboros.model_wait import (CALLER_BOUNDS, ModelWaitInterrupted, PreparedModelCall, accepted_operation_scope, current_model_wait,
                                   dispatch_deadline_remaining_sec, model_wait_reason, pre_dispatch_control_reason,
@@ -55,8 +55,9 @@ from ouroboros.model_wait import (CALLER_BOUNDS, ModelWaitInterrupted, PreparedM
 from ouroboros.observability import persist_call, update_call_manifest_metadata
 from ouroboros.context_timing import host_step, mark, span_since, timed
 from ouroboros.owner_pause import launch_admission, OwnerPauseRefused, model_handed_off
-from ouroboros.transport_custody import (LegacyResumeSend, ProcessingNotStarted, ProviderNotDispatched,
-                                         is_processing_refusal, note_standard_retry_answer, single_physical_send_active,
+from ouroboros.transport_custody import (PROCESSING_REPLACEMENT, LegacyResumeSend, ProcessingNotStarted, ProviderNotDispatched,
+                                         is_processing_refusal, note_standard_retry_answer, processing_replacement_key,
+                                         replacing_processing_repair as replacing_processing_repair, single_physical_send_active,
                                          single_send_claim, standard_retry_attempt)
 from ouroboros.physical_attempt_context import defer_api_review_paid_stamp, queue_wait_admission
 from ouroboros.usage_accounting import (
@@ -96,9 +97,9 @@ def model_sources(*, processing_view: bool = False, engine: str = "") -> dict:
         gateway.close()
 
 
-def prepare_processing_target(target: dict) -> dict:
+def prepare_processing_target(target: dict, slot: Any = None) -> dict:
     """Capture the source's advertised transport preference before building bytes, and the cache options of a Claude Code
-    call beside it (``with_cache_options``).
+    call beside it (``with_cache_options``; ``slot``: the call's ``model_turn_state``).
 
     No model eligibility inference: this reads the existing model-source owner, only for explicit intent. A retained
     target is reused by every physical preparation of this logical call. The list is a static declaration of the
@@ -107,7 +108,7 @@ def prepare_processing_target(target: dict) -> dict:
     answered it (the same before and after the read); a failed read, a missing list, an unknown build or one replaced
     during the read is asked again.
     """
-    target = with_cache_options(target)
+    target = with_cache_options(target, slot)
     if not target.get("processing_preference") or "processing_preferences" in target:
         return target
     connection = str(target.get("connection") or "")
@@ -212,6 +213,11 @@ def _note_limit_failure(problem: Any) -> None:
 # The daemon manager's own words before any model create, no refusal of an engine: it did not answer yet, a peer installs it.
 DAEMON_UNANSWERED_CODES = frozenset({"daemon_unreachable", "daemon_not_answering", "daemon_starting",
                                      "daemon_descriptor_changed", "runtime_install_in_progress"})
+
+
+def _reached_no_engine(error: ClaudexorModelError) -> bool:
+    """Whether the request found no engine to take it: none answered, or the one there takes no new work."""
+    return not error.operation_id and error.code in {*DAEMON_UNANSWERED_CODES, "daemon_stopping", "daemon_recovery_only"}
 
 
 def daemon_not_delivered(failure: object) -> bool:
@@ -400,12 +406,14 @@ class ModelTurnState:
     this object, which is what lets a quota wait, a connection rejoin or a
     context rebuild update the ORIGINAL owner instead of a fork. Beside it stand
     only where Claude Code's last answered request ended its repeated rows
-    (``boundary``) and the work's own usage, which every saved state keeps and
-    which names the round a request was asked twice in (``RESENT_ROUND_KEY``) —
-    no route comparison, no expiry, no history.
+    (``boundary``), the form its start took on each connection (``layouts``) and
+    the work's own usage, which every saved state keeps and which names the round
+    a request was asked twice in, for a lost reply (``RESENT_ROUND_KEY``) or for
+    another model's answer (``REDONE_ROUND_KEY``) — no route comparison, no
+    expiry, no history.
     """
 
-    __slots__ = ("envelope", "engine", "identity", "boundary", "usage")
+    __slots__ = ("envelope", "engine", "identity", "boundary", "layouts", "usage")
 
     def __init__(self, envelope: dict | None = None, engine: str = ""):
         self.envelope = envelope
@@ -414,6 +422,7 @@ class ModelTurnState:
         # name re-pointed at another address, home or store is another engine, and its token never goes there.
         self.identity = ""
         self.boundary = None  # (rows, their digest): ``claudexor_model_source.remember_boundary``
+        self.layouts = {}  # connection -> "split" or "unsplit": ``claudexor_model_source.remember_layout``
         self.usage: dict = {}  # the loop's own (``run_llm_loop``): a Pause saves it and its Resume enters the same round
 
     def __deepcopy__(self, memo):
@@ -525,7 +534,11 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
     refuse_unkept_choice(parameters, tools, target["source"])
     # Only known host and foreign-provider metadata leave the send copy; native payloads and tool schemas go as given.
     # For every source; measured on Codex: a donor's cached prefix is shared only up to an input-item end (33,024 vs 213,888).
-    prepared = project_declared_system_prefix(target, scrub_native_custody(_MessageShapingMixin._normalize_system_message_placement(messages)))
+    slot = parameters.get("model_turn_state")
+    if slot is not None and parameters.get("prospective"):
+        slot = copy.copy(slot)  # a price sends nothing: the live turn keeps its engine and its token
+    prepared = project_declared_system_prefix(target, scrub_native_custody(
+        _MessageShapingMixin._normalize_system_message_placement(messages)), placement=system_placement(slot, target))
     options = cache_choices(target, prepared)  # from the marks the loop below takes off the send copy
     issued = ""  # the engine (identity) that issued this conversation's newest continuation on this connection
     for index, message in enumerate(prepared):
@@ -559,25 +572,18 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
             isinstance(block, dict) and block.get("type") == "text" for block in content
         ):
             message["content"] = context_fit.extract_plain_text_from_content(content)
-    account = request_account(target, prepared, parameters, work=getattr(current_model_wait(), "tool_context", None))
-    options.update({wire: parameters[key] for key, wire in (
-        ("reasoning_effort", "reasoningEffort"), ("temperature", "temperature"),
-        ("cache_affinity", "cacheKey"),
-        ("service_tier", "serviceTier"),
-    ) if parameters.get(key) is not None and parameters.get(key) != ""})
+    work = getattr(current_model_wait(), "tool_context", None)
+    account = request_account(target, prepared, parameters, work=work)
+    options.update({wire: parameters[key] for key, wire in (("reasoning_effort", "reasoningEffort"), ("temperature", "temperature"), ("cache_affinity", "cacheKey"), ("service_tier", "serviceTier")) if parameters.get(key) is not None and parameters.get(key) != ""})
+    from ouroboros.compatible_profiles import reconcile_ultrafast_processing
     from ouroboros.route_spec import harness_model_named_effort
-
-    # A level in the model name is the route's identity: the wire never carries a
-    # different separate effort beside it (the host's request stays recorded as asked).
-    named_effort = harness_model_named_effort(target["source"], target["resolved_model"])
-    if named_effort:
+    if named_effort := harness_model_named_effort(target["source"], target["resolved_model"]):
         options["reasoningEffort"] = named_effort
-    processing = parameters.get("_processing_submission", target.get("processing_preference"))
+    processing = reconcile_ultrafast_processing(target, parameters, account, work)
     if processing and processing in target.get("processing_preferences", []):
         options["processingPreference"] = processing
     # A copy rebuilt from an already stripped send copy (a substitution's re-request) keeps the round's issuer.
     target[_CONTINUATION_ISSUER] = issued or str(target.get(_CONTINUATION_ISSUER) or "")
-    slot = parameters.get("model_turn_state")
     bind_turn_engine(slot, target)
     if slot is not None and issued and not getattr(slot, "identity", ""):
         # A slot that has not dispatched yet (a new loop: a cold restore's) belongs to the engine that issued this
@@ -828,6 +834,7 @@ class _ModelInvocation:
         self.check_control(before_upload=True)  # also on an engine opened earlier (``binds_row``)
         try:
             admit_inline_originals(self)  # a server engine's media consent, read again right before the first byte
+            refuse_replaced_engine(self.target, self.payload, self.gateway)
             self.request_ref = timed("daemon.upload", self.gateway.upload_model_request, canonical_bytes, sha256=sha256,
                                      size_bytes=size_bytes, idempotency_key=self.invocation_id)
             self.request_manifest_ref = persist_call(self.root, task_id=self.task_id, call_id=f"{self.invocation_id}_model_request",
@@ -1319,24 +1326,20 @@ def _retry_preparation(target: dict, payload: dict, parameters: dict, error: Cla
     If the original preparation cannot be rebound, decline the optional repair;
     the caller keeps the exact provider refusal, not a task-control interruption.
     """
-    values = {**parameters, "messages": payload["messages"], "tools": payload["tools"],
-              "model": target["usage_model"], "use_local": False}
-    waiter = current_model_wait()
-    if waiter is None:
-        if current_physical_attempt_context() is not None:
-            return None
-        return values  # Bare helpers have no captured Main fit to replace.
+    values = {**parameters, "messages": payload["messages"], "tools": payload["tools"], "model": target["usage_model"], "use_local": False, **({"processing_preference": target["processing_preference"]} if "processing_preference" in target else {})}
+    if (waiter := current_model_wait()) is None:
+        return None if current_physical_attempt_context() is not None else values  # Bare helpers have no captured Main fit.
     values["_model_observed_route"] = {**error.route, "source": target["source"], "model": target["resolved_model"]}
     if error.code == "invalid_continuation" and getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released":
-        # A processing-only repair may also report another account. Only the
-        # typed no-start native reset authorizes Main to scrub its source copy.
-        values["_model_observed_route"]["_native_reset"] = True
+        values["_model_observed_route"]["_native_reset"] = True  # Only typed no-start reset authorizes Main to scrub.
     try:
-        return waiter.reprepare(parameters.get("model_role", ""), values)
+        reprepared = waiter.reprepare(parameters.get("model_role", ""), values)
     except ModelWaitInterrupted as exc:
-        if exc.control_reason != "model_wait_reprepare_required" or getattr(exc, "held_native_continuation", False):
-            raise
+        if exc.control_reason != "model_wait_reprepare_required" or getattr(exc, "held_native_continuation", False): raise
         return None
+    from ouroboros.llm_route_options import _same_route_dest
+    dest = reprepared.kwargs if isinstance(reprepared, PreparedModelCall) else reprepared
+    return reprepared if isinstance(dest, dict) and _same_route_dest((dest.get("model", ""), bool(dest.get("use_local"))), (target["usage_model"], False)) else None
 
 
 def _legacy_auth_reply_conflicts(detail: dict, result: dict | None = None) -> bool:
@@ -1461,53 +1464,35 @@ def _note_reissued(invocation: _ModelInvocation, cause: str) -> None:
         "cause": cause, "task_id": invocation.task_id, "model_role": invocation.role, "operation_id": invocation.operation_id})
 
 
-RESENT_ROUND_KEY = "_reply_resent_round"  # in the work's usage: the round whose lost reply was asked for once more
-
-
-def _resend_lost_reply(invocation: _ModelInvocation, error: ClaudexorModelError, repaired: set) -> bool:
-    """Whether the same request goes once more after a whole reply was lost (``claudexor_model_source.reply_end``).
-
-    It fits, and the provider holds its beginning at the mark it carries: any smaller view would write the whole
-    conversation there again. It goes unchanged, its account preference included, so a final answer admitted at a price
-    is still the admitted one. Once in a round, whose later calls share the caller's slot, also after a Pause and its
-    Resume; the next loss is an ordinary size refusal, which the caller answers with less."""
-    round_id = getattr(current_physical_attempt_context(), "round_id", "")
-    usage = getattr(invocation.model_turn_state, "usage", {})
-    if (reply_end(error.begun_reply) != REPLY_LOST or "reply" in repaired or (round_id and usage.get(RESENT_ROUND_KEY) == round_id)
-            or _redo_allowed({})):  # the deadline and the caller's sends; a pinned sign-in is asked again as any other
-        return False
-    repaired.add("reply")
-    if round_id:
-        usage[RESENT_ROUND_KEY] = round_id
-    _note_reissued(invocation, "reply_lost")
-    return True
-
-
 def chat_claudexor(target: dict, messages: list, tools: list | None, **parameters: Any) -> tuple[dict, dict]:
     """Released repairs and received tier refusals keep separate accounting."""
-    target = prepare_processing_target(target)
+    given, began, target = target, time.monotonic(), prepare_processing_target(target, parameters.get("model_turn_state"))
     payload = _request(target, messages, tools, parameters)
     retry_preparation, repaired = None, set()
-    if ((replacement := _PROCESSING_REPLACEMENT.get()) is not None
+    if ((replacement := PROCESSING_REPLACEMENT.get()) is not None
             and getattr(current_physical_attempt_context(), "rendered_mode", None) == "low"):
-        _PROCESSING_REPLACEMENT.set(None)  # one use, even if the authorized route or configured preference changed
+        PROCESSING_REPLACEMENT.set(None)  # one use, even if the authorized route or configured preference changed
         if (not single_physical_send_active() and "standard" in target.get("processing_preferences", [])
                 and "serviceTier" not in payload["options"]
-                and replacement == _processing_replacement_key(target, payload, str(parameters.get("model_role") or ""))):
+                and replacement == processing_replacement_key(target, payload, str(parameters.get("model_role") or ""))):
             repaired.add("processing")
             payload["options"]["processingPreference"] = "standard"
             parameters = {**parameters, "_processing_submission": "standard"}
-    substitution, rotation, capability = SubstitutionBudget(ClaudexorModelError), AccountRotation(), CapabilityRetry()
+    substitution = SubstitutionBudget(ClaudexorModelError, parameters.get("model_turn_state"), str(target.get("usage_model") or ""))
+    substitution.refuse_spent(str(parameters.get("model_role") or ""), payload["account"])
+    rotation, capability = AccountRotation(), CapabilityRetry()
     all_operations_not_started = True
     quota_attempt_ids, asks_again = (), None
-    for _preparation in range(6 + substitution.redos + rotation.CEILING):
+    for _preparation in range(7 + substitution.redos + rotation.CEILING):
         first, asks_again = asks_again, None  # the refusal whose very re-ask this pass sends, a repair's never
         invocation = _ModelInvocation(target, payload, parameters, included_only="included_only" in repaired)
         try:
             with prepared_call_scope(retry_preparation or {}) as prepared:
-                if prepared:
+                if prepared:  # a rebuilt call reserves its own ask (``loop_model_call._reprepare_waiting_main``)
                     messages, invocation.target = bind_rebuilt(invocation, prepared)
                     target = invocation.target
+                    if "processing_preference" in prepared and prepared["processing_preference"] != target.get("processing_preference"):
+                        invocation.target = target = prepare_processing_target({**target, "processing_preference": prepared["processing_preference"]}, prepared.get("model_turn_state") or parameters.get("model_turn_state"))
                     invocation.payload = payload = _request(target, messages, prepared.get("tools"), prepared)
                     invocation.output_reserve = int(prepared.get("max_tokens") or invocation.output_reserve)
                 request, before = _accounted_request(invocation)
@@ -1517,7 +1502,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                 all_operations_not_started = False  # even a discarded substituted response ran
                 invocation.capture = last_physical_attempt_capture()
                 if capability.original is not None:
-                    substitution.redos = substitution.used  # the correlated operation is the last send
+                    substitution.redos = len(substitution.discarded)  # the correlated operation is the last send
                 if not _processing_failure(result):
                     if not _typed_engine_content_refusal(invocation, result) and (asks_again := substitution.admit(invocation, result)):
                         retry_preparation, parameters, payload = rotation.reask(parameters, payload)
@@ -1525,6 +1510,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                     adopt_turn_state((prepared or parameters).get("model_turn_state"), invocation.payload, result)
                     remember_boundary((prepared or parameters).get("model_turn_state"), invocation.payload, result)
                 out = capability.disclose(rotation.disclose(substitution.disclose(invocation.finish(result))))
+                remember_layout((prepared or parameters).get("model_turn_state"), target, result)  # nothing rejected it
                 clear_avoided_profiles(target, parameters)
                 return out
         except ClaudexorModelNotDispatched as error:
@@ -1534,6 +1520,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
             all_operations_not_started = error.presence_all_operations_not_started
             if invocation.response_ref:
                 invocation.acknowledge()
+            substitution.stands_over(_reached_no_engine(error))
             strict = single_physical_send_active()
             if not strict:
                 updated = capability.refused(invocation, error)
@@ -1566,7 +1553,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                 continue
             if capability.ends_chain(error):
                 raise
-            if _resend_lost_reply(invocation, error, repaired):
+            if resend_lost_reply(invocation, error, repaired):
                 asks_again = error  # as it was sent: a rebuilt call's own fit and reply room stay with it
                 parameters = {**parameters, "max_tokens": invocation.output_reserve}
                 retry_preparation = replace(retry_preparation, kwargs={}) if isinstance(retry_preparation, PreparedModelCall) else None
@@ -1580,11 +1567,14 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
             if (isinstance(error, PhysicalAttemptPreconditionFailed) and "processing" in repaired
                     and getattr(capture, "state", None) == "released" and capture.attempt_id == error.attempt_id
                     and capture.submitted_processing_mode == "standard"):
-                error.processing_replacement = _processing_replacement_key(target, invocation.payload, invocation.role)
+                error.processing_replacement = processing_replacement_key(target, invocation.payload, invocation.role)
             cause = error.__cause__
             if isinstance(cause, ClaudexorModelError):
-                record_quota_refusal(quota_attempt_ids, cause, all_unstarted=all_operations_not_started, preparation=error)
-                raise cause from None
+                quota_attempt_ids = record_quota_refusal(quota_attempt_ids, cause, all_unstarted=all_operations_not_started, preparation=error)
+                substitution.stands_over(_reached_no_engine(cause))
+                asks_again, (target, payload, parameters) = cause, build_again(given, messages, tools, parameters, invocation.payload,
+                    cause, began + invocation.timeout - time.monotonic(), later=bool(_preparation))  # or ends the call as ``cause``
+                continue
             first_refusal_stands(first, error, capability)
             raise
         finally:

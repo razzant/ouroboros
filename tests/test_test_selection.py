@@ -398,7 +398,7 @@ def web_suite(repo):
 
 
 def test_a_selected_run_takes_the_node_floor_and_the_lanes_own_inputs_run_every_web_test(repo):
-    """#5253: the whole Node lane took most of a selected run; its floor reads the Python it can reach."""
+    """#5253: the whole Node lane took most of a selected run; its floor covers readers of files outside the lane."""
     web_suite(repo)
     write(repo, "tests/test_rows.py", "from tests.fixtures import rows\n")
     write(repo, "tests/fixtures/rows.py", "rows = 1\n")

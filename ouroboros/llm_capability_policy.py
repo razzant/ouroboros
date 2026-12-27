@@ -154,7 +154,7 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
         def read_catalog():
             return gateway.list_source_models(source, credential_profile_id, **hint, **budget())
 
-        return claude.catalog_with_cache_options(engine, read_catalog) if source == claude.SOURCE_ID else read_catalog()
+        return claude.catalog_with_cache_options(engine, gateway, read_catalog) if source == claude.SOURCE_ID else read_catalog()
     finally:
         gateway.close()
 

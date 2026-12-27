@@ -819,10 +819,10 @@ def take_letter_send(ctx: Any, *, role: str, account: str | None):
                 continue
             pin = route.get("credential_profile_id")
             if pin:
-                from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+                from ouroboros.model_slots import kept_route_binding
 
-                current = account if account is not None else model_role_option(MODEL_ACCOUNTS_KEY, role)
-                if current and current != pin:
+                current = account if account is not None else (kept_route_binding(ctx.active_model, ctx.active_use_local, role) or (None, None, None))[2]
+                if current is None or (current and current != pin):
                     continue
             # The preference this round sends (as ``_dispatch_round_model`` computes it) must be the captured one.
             if route.get("processing_preference", ()) != send_processing_preference(

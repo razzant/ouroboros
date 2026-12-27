@@ -415,9 +415,11 @@ def capture_attempt_ids() -> Iterator[list[str]]:
     try:
         yield bucket
     except BaseException as exc:
-        prior = [str(v) for v in (getattr(exc, "ledger_attempt_ids", None) or []) if v]
+        # An abandoned call names only what may still run (``_usage_wait``); all its attempts stand beside that one.
+        named = "call_attempt_ids" if getattr(exc, "receiver_abandoned", False) else "ledger_attempt_ids"
+        prior = [str(v) for v in (getattr(exc, named, None) or []) if v]
         try:
-            setattr(exc, "ledger_attempt_ids", list(dict.fromkeys([*prior, *bucket])))
+            setattr(exc, named, list(dict.fromkeys([*prior, *bucket])))
         except Exception: pass
         raise
     finally:

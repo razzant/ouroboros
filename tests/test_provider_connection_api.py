@@ -537,21 +537,44 @@ _SAVED_ENDPOINTS = {
                        "api_key": "saved-beta-key"}]}
 
 
-def test_duplicate_connection_name_stops_listing_and_test_before_dispatch(monkeypatch):
+@pytest.mark.parametrize("second_name, key", [("beta", "typed-key"), (" beta ", "saved-be...")],
+                         ids=["exact-name-typed-key", "padded-name-returned-mask"])
+def test_duplicate_connection_name_stops_listing_and_test_before_dispatch(monkeypatch, second_name, key):
     settings = copy.deepcopy(_SAVED_ENDPOINTS)
     row = settings[CONNECTIONS_KEY][0]
     row["label"] = "Test one"
-    settings[CONNECTIONS_KEY].append({**row, "label": "Test two", "api_key": "another-key"})
+    settings[CONNECTIONS_KEY].append({**row, "name": second_name, "label": "Test two", "api_key": "another-key"})
     probes = []
     monkeypatch.setattr(models_api, "_run_provider_test_with_settings", lambda *args: probes.append(args) or {"ok": True})
     status, listing, sent = _discover(monkeypatch, settings, {
-        "connection": "beta", "apiKey": "typed-key", "baseUrl": row["base_url"]})
+        "connection": "beta", "apiKey": key, "baseUrl": row["base_url"]})
     assert (status, sent) == (400, [])
     status, body = _provider_test({"provider_id": "openai-compatible", "connection": "beta",
-                                   "overrides": {"api_key": "typed-key"}})
+                                   "overrides": {"api_key": key}})
     assert (status, body.get("code"), probes) == (400, "duplicate_connection_name", [])
     assert listing["error"] == body["error"]
     assert isinstance(body["error"], str) and CONNECTIONS_KEY in body["error"]
+
+
+def test_a_namesake_of_another_kind_is_no_duplicate_for_listing_or_test(monkeypatch):
+    """Both endpoints use the compatible key even when an OpenRouter row with the same name comes first."""
+    settings = {**copy.deepcopy(_SAVED_ENDPOINTS), "OUROBOROS_MODEL": "openai-compatible@beta::llama-4"}
+    settings[CONNECTIONS_KEY].insert(0, {"kind": "openrouter", "name": "beta", "api_key": "saved-router-key"})
+    beta = settings[CONNECTIONS_KEY][1]
+    probed = []
+
+    def probe(self, model, *, settings, timeout=20.0):
+        target = self._resolve_remote_target(model, settings=settings)
+        probed.append((model, target["api_key"], target["base_url"]))
+        return {"ok": True}
+
+    monkeypatch.setattr(LLMClient, "probe_provider_readiness", probe)
+    assert _discover(monkeypatch, settings, {
+        "connection": "beta", "apiKey": "saved-be...", "baseUrl": beta["base_url"]}) == (
+            200, {"models": []}, [(beta["api_key"], beta["base_url"])])
+    assert _provider_test({"provider_id": "openai-compatible", "connection": "beta",
+                           "overrides": {"api_key": "saved-be..."}}) == (200, {"ok": True})
+    assert probed == [(settings["OUROBOROS_MODEL"], beta["api_key"], beta["base_url"])]
 
 
 def test_listing_reads_settings_off_the_event_loop_for_a_typed_key(monkeypatch):

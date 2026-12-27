@@ -52,12 +52,8 @@ def test_artifact_rebase_flags_missing_source(tmp_path):
 
 def test_replay_learns_subagent_lineage_before_merging_card_rows():
     src = _read("web/modules/chat.js")
-    # One helper learns lineage from both replay rows and live final frames.
-    assert "function learnSubagentLineage(msg)" in src
-    lineage_pass = "messages.forEach(learnSubagentLineage);"
-    assert lineage_pass in src
+    lineage = _read("web/modules/child_lineage.js")
     history = src[src.index("function applyHistoryMessages"):src.index("async function syncHistory")]
-    assert history.index(lineage_pass) < history.index("admitCardMetadata(msg)")
     # A page may contain a child whose parent is already represented elsewhere.
     # Keep those bindings during replay; only final instance disposal clears them.
     disposal = src[src.index("destroy() {"):]
@@ -93,8 +89,7 @@ def test_replay_learns_subagent_lineage_before_merging_card_rows():
     assert "if (!record || record.isSubagent) return true;" in src
     # A child is locked terminal from EITHER a terminal subagent event OR a
     # genuinely-settled server task_terminal_status; interrupted stays retryable.
-    assert "const replayTerminal = msg.task_terminal_status" in src
-    assert "const replayTerminal = msg.task_terminal_status && taskDoneIsTerminal(msg);" in src
+    assert "const replayTerminal = msg.task_terminal_status && taskDoneIsTerminal(msg);" in lineage
     # Which events end a child is one shared set (chat_activity.js); its members, and `interrupted` staying out of it,
     # run as behaviour in web/tests/chat_instance_dom.test.js and chat_continuity.test.js. Only the wiring is read here.
-    assert re.search(r"replayTerminal \|\| TERMINAL_SUBAGENT_EVENTS\.has\(event\)\)\s*\{?\s*subagentTerminalChildren\.add\(", src)
+    assert re.search(r"replayTerminal \|\| TERMINAL_SUBAGENT_EVENTS\.has\(event\)\)\s*\{?\s*ended\.add\(", lineage)

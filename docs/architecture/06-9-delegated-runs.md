@@ -70,7 +70,7 @@ A decision that ends a task asks its runs to stop too. An accident that ends the
 
 **A run found after a Resume.** If my human resumed a task although one of its starts was lost, and the run is later found at work, it goes on as the task's run, but the work is paused again (§6.8). `started_uncustodied` means that the engine accepted a start the host could not record, so I stay with that run to its end.
 
-Code: `delegate_resume.py` (a run found late), `delegate_workspace_hold.py` (who still uses a folder).
+Code: `delegate_resume.py` (a run found late), `delegate_workspace_hold.py` (one lock for registering and releasing folders).
 
 ### Nanny verbs and continuation
 
@@ -114,7 +114,7 @@ Code: `subagent_work_order.py`, `delegate_source_coverage.py` (orders that arriv
 
 **Waiting for a run is a sleep** (§6.8 "The model's own sleep"). `delegate_wait` wakes me when a chosen run ends or its linked Ouroboros is lost, when any of my runs asks something, when a helper I started ends or needs attention, for mail, a word of my human, a cancel or my deadline, and for one look I may plan ahead (`checkpoint_after_sec`). Progress is shown on the card and wakes nobody.
 
-**What a run says** reaches the card as the agent's words and proves nothing.
+**What a run says** reaches the card as the agent's words and proves nothing. On a helper's card its newest message is also the helper's line (§3.1).
 
 **When a run asks something,** I answer with `delegate_answer`, or pass the question up with `escalate`: from a helper to the nearest living task above it, from a root to my human. A question with a `timeout_at` lapses at that time, and the run goes on without an answer. An agent that cannot ask while it works is told to go on with an assumption; if it ends with `input_required`, I answer with a continuation.
 

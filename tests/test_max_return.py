@@ -1135,7 +1135,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
             raise model_wait.ModelWaitInterrupted("owner_pause", role="main")
         return deepcopy(messages)
 
-    measured = SimpleNamespace(measurement=None)
+    measured = SimpleNamespace(measurement=SimpleNamespace(capacity_total_tokens=WINDOWS["small"], raised_reply_tokens=0))
     request = llm_claudexor._attempt_request
 
     def late_size(target, payload, **kwargs):
@@ -1842,7 +1842,7 @@ def test_a_reprepared_request_decides_my_ask_before_its_reasoning_and_facts(monk
     from ouroboros import lead_fact, loop_llm_call, loop_messages, loop_model_call
 
     steps, low, high = [], SimpleNamespace(name="low"), SimpleNamespace(name="max")
-    measured = SimpleNamespace(measurement=SimpleNamespace(raised_reply_tokens=0))
+    measured = SimpleNamespace(measurement=SimpleNamespace(capacity_total_tokens=1000, raised_reply_tokens=0))
 
     def step(name, result=None):
         def record(*_args, **_kwargs):

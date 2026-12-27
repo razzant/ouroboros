@@ -1053,6 +1053,7 @@ def _handle_model_wait_control(
     # hand the same error back here.
     error.control_rails_seen = True
     if reason in {"owner_model", OWNER_WORDS_WAITING, "route_moved"}:  # route_moved: route_choice.ROUTE_MOVED_WAKE
+        from ouroboros.compatible_profiles import drain_owed_custody; drain_owed_custody()
         return None  # a refused call's wait or a granted repeat yielded; the next drain applies the primary or the words
     if reason == "owner_launch_authority_unavailable" and not post_batch:
         # Only the positively unsent handoff waits, and only on positive lock contention;
@@ -1105,7 +1106,7 @@ def _handle_model_wait_control(
 
         if getattr(error, "receiver_abandoned", False):
             abandoned = list(getattr(error, "ledger_attempt_ids", None) or [])
-            keep_ledger_attempts(*abandoned)
+            keep_ledger_attempts(*getattr(error, "call_attempt_ids", ()), *abandoned)  # the call's others ended: counted, not lost
             owner_ctx = getattr(ctx.tools, "_ctx", None)
             if owner_ctx is not None:
                 owner_ctx._abandoned_model_attempts = list(dict.fromkeys([

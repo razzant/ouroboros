@@ -79,7 +79,8 @@ REQUEST_UNDERIVED = "set_name IN ('custody_open','custody_refused') AND request_
 _WORKSPACE_SQL = ("CASE WHEN json_valid({body}) THEN COALESCE(json_extract({body}, '$.request_event.registration_workspace'), "
                   "NULLIF(json_extract({body}, '$.execution_root'), ''), NULLIF(json_extract({body}, '$.request_event.execution_root'), ''), "
                   "json_extract({body}, '$.request_event.request.execution.workspaceRoot')) END")
-CUSTODY_WORKSPACE = _WORKSPACE_SQL.format(body="facts")
+# That column, its two indexes and the start order's two below serve only an earlier body, after a rollback: it names
+# the column in every custody write and the indexes in its releases and its maintenance.
 # The task of a measurement producer (``subagent_metrics.PRODUCERS``), the tree receipt's read of it. Any writer's row is
 # indexed, an older body's included; '' without a task; NULL for a body SQLite cannot read as JSON (NaN, Infinity),
 # which the receipt passes to Python (``swarm_receipt_sources._measurements``).

@@ -863,8 +863,13 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 changed(row.slot.slot); updateCatalogViews(); void refreshRow(row);
             });
             node.querySelector('[data-model-role-source]').addEventListener('change', (event) => {
-                const followers = following([row]); row.source = sourceFromChoice(event.target.value); row.model = ''; row.routeValue = ''; row.account = ''; row.context = 0;
-                if (only) Object.assign(row, { optionSource: currentOptionSource(row), accountSource: effectiveSource(row) });
+                const before = draftOptionSource(row), followers = following([row]);
+                row.bySource = { ...row.bySource, [before]: [row.account, row.context] };
+                row.source = sourceFromChoice(event.target.value); row.model = ''; row.routeValue = ''; row.account = ''; row.context = 0;
+                const after = currentOptionSource(row);
+                if (only) Object.assign(row, { optionSource: after, accountSource: effectiveSource(row) });
+                delete row.bySource[after];
+                row.windowSources?.delete(after);
                 followers(); changed(row.slot.slot, true); render();
                 host()?.querySelector(`[data-model-role="${row.id}"] [data-model-role-model]`)?.focus();
             });
@@ -937,7 +942,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             node.querySelector('[data-model-role-account]').addEventListener('change', (event) => {
                 row.account = event.target.value; changed(row.slot.slot); updateCatalogViews(); void refreshRow(row);
             });
-            bindWindowField(row, node.querySelector('[data-model-role-context]'), () => { changed(row.slot.slot); updateCatalogViews(); });
+            bindWindowField(row, node.querySelector('[data-model-role-context]'), () => {
+                (row.windowSources ??= new Set()).add(row.typedFor || draftOptionSource(row));  // sources whose window was typed in this draft
+                changed(row.slot.slot); updateCatalogViews();
+            });
             node.querySelector('[data-model-role-processing]')?.addEventListener('change', async (event) => {
                 const picked = event.target.value;
                 if (picked && !tierOptions(row).some((option) => option.value === picked && !option.disabled)) {
@@ -1039,7 +1047,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const kept = drawn && current && (keep || roleFormRoute(drawn) === roleFormRoute(current)) ? drawn : null;
             if (kept) rows[rows.indexOf(current)] = Object.assign(kept, { slot: current.slot }, keep ? {} : { ...current, id: kept.id, anchor: undefined, tierChosen: current.tierChosen });
             if (!keep && current) Object.assign(kept || current, { optionSource: currentOptionSource(kept || current),
-                accountSource: effectiveSource(kept || current), savedAccountSource: effectiveSource(kept || current), savedContext: current.context });
+                accountSource: effectiveSource(kept || current), savedAccountSource: effectiveSource(kept || current), savedContext: current.context, bySource: undefined, windowSources: undefined });
             loaded = true;
             const node = kept && host()?.querySelector(`[data-model-role="${kept.id}"]`);
             if (node) {
@@ -1136,13 +1144,13 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         collect,
         validateAll,
         /** The one role of `only` as its Save writes it, its refusals, the slot a deployment fixes, its `localLane` (localFallbackValue);
-         *  `processing` its own tier, `tier` the one it shows (a kept old tier fills it), `tierChosen` a pick, Default too. */
+         *  `processing` its own tier, `tier` the one it shows (a kept old tier fills it), `tierChosen` a pick, Default too, `windowChosen` a window typed for this source. */
         entry() {
             const row = only && loaded ? soleRow() : null;
             if (!row) return null;
             const optionSource = draftOptionSource(row);
             return { value: modelRoleValue(row), account: savedAccount(row), accountSource: row.accountSource, tier: tierOf(row), tierChosen: Boolean(row.tierChosen),
-                context: Number(row.context || 0), processing: row.processing_preference, local: Boolean(row.local), optionSource,
+                context: Number(row.context || 0), processing: row.processing_preference, local: Boolean(row.local), optionSource, windowChosen: Boolean(row.windowSources?.has(optionSource)),
                 errors: rowErrors(row).map(({ message }) => message), slot: row.slot, localLane: Boolean(localFallbackValue(row, rows, connections)),
                 // the revision of the key its route sends to, as this page shows it ('' none, null not named)
                 revision: sourceRevision(row), tierBinding: row.processing_preference === 'ultrafast' ? rowBinding(row) : '' };

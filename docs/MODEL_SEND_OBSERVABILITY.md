@@ -98,7 +98,7 @@ reconstruction against an original candidate when one is supplied, emitting a
 
 The pre-dispatch gate compares exact raw/context identities without repeating token, clock or image measurement. Claudexor uploads those validated canonical bytes with their measured hash and length; the defensive send copy remains, and mutation after measurement refuses dispatch. Claudexor acceptance merges the operation identity and capture facts into its existing operational request manifest without rereading or serializing the payload. Raw/projection references and prior metadata survive; the separate pre-dispatch physical manifest and send seal remain immutable. A completed stateless Auto operation records the task, role and engine scope on its call row. `observed_route` names the actual login; `preferred_profile` on the next request records a hint the engine may override. Only a usable reply can supply that hint.
 
-A released Claudexor prepare failure repeats on the primary within `max_retries` (three sends, 4 s then 8 s) only with `ClaudexorModelNotDispatched`, provider `claudexor`, an empty operation ID and gateway code `daemon_unreachable`, `daemon_not_answering`, `daemon_starting` or `daemon_descriptor_changed` (`llm_claudexor.daemon_not_delivered`). A spent bound walks no configured route: the own daemon is no model failure, so the round's wait episode redials the same model (owner wait-first). An open transport wait or held unknown-repeat record still prevents a new burst. Direct-API connect failures, undated credential-pool refusals and local slot refusals retain one attempt; a lost create reply remains unknown and rejoins the same invocation.
+A Claudexor attempt whose daemon was silent or replaced before the create is `released` and no send: no operation exists and the model got nothing. `llm_claudexor.daemon_not_delivered` knows it by `ClaudexorModelNotDispatched`, provider `claudexor`, an empty operation ID and a code of `DAEMON_UNANSWERED_CODES`. That is no model failure: the primary is asked again within `max_retries`, then by the round's wait, and no configured route is (owner wait-first, ARCHITECTURE §6.12). Other models' answers that the round discarded stay counted (`llm_substitution.SubstitutionBudget`) and are told even when another model answers the round; once they reach the limit, or a pinned account gave one, only an account my human has chosen since is asked, and once: one pinned that gave none of them, or one named again with Switch on a waiting card. A call without a turn counts them over its waits and ends as that `model_substituted` instead. After a wait for access an error still names every attempt made before it (`ledger_attempt_ids`); only one whose receiver was abandoned names just what may still run, and `call_attempt_ids` keeps every attempt of its last sending for the round's usage. An open transport wait or held unknown-repeat record still prevents a new burst. Direct-API connect failures, undated credential-pool refusals and local slot refusals retain one attempt; a lost create reply remains unknown and rejoins the same invocation.
 
 ## 3. The contract
 
@@ -175,9 +175,9 @@ changed or ambiguous carriers keep their selected groups but no physical range.
 A send laid out for explicit cache marks records the sent blocks holding each
 canonical one (`system_parts`); a block is looked for only there, and one sent in
 two parts gets two ranges (`prepared_text`, `continued_text`). A send that keeps
-each stable block as a leading system item and cuts resident memory at its
-declared head gets the same two ranges in two neighbouring items, bound by the
-block's digest.
+each stable block as a leading system item and cuts B at its declared head gets
+the same two ranges in two neighbouring items, bound by the block's digest; C is
+then the notice beside the task or the last leading item.
 On a local route, and for Gemini on OpenRouter, only the send's insertion fact
 in the sealed manifest (`local_notice`) attests the host's notice: a block whose
 head ends the system item and whose rest sits inside the notice gets the same two
@@ -406,16 +406,15 @@ day at the 14,000 rounds a busy install made on 09.11).
 ## 9. What a request did to its route's cached start
 
 A provider keeps one cache per model and reads it in the wire order tools, system
-blocks, messages. A cache mark closes a reuse scope: the shared blocks (tool schemas,
-governance A′, the handbook D, resident memory B) are reused across captures and so
-are bytes of their sources alone; the changing context C and the transcript are
-reused within one captured view (DEVELOPMENT "Cache-friendliness invariant"). Resident
-memory is two scopes: its head (identity, the catalogue, the connections map) follows the state of
-memory, the mode and the forms the host gave its sections, while my story after it is one
-text only until a work has it narrowed for its window. On Anthropic routes the block goes
-as those two texts. A whole story keeps the mark at its end; a narrowed one goes after the
-changing context's common opening, and `departs` below places the mark other works can use
-(`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.12 "Prompt caching"). The
+blocks, messages. A cache mark closes a reuse scope: the shared blocks (the tools, A, D and
+B of ARCHITECTURE §6.12 "Prompt caching") are reused across captures and so are bytes of
+their sources alone; C and the transcript are reused within one captured view
+(DEVELOPMENT "Cache-friendliness invariant"). B is two scopes: its head follows the state
+of memory, the mode and the forms the host gave its sections, while my story after it is
+one text only until a work has it narrowed for its window. On Anthropic routes B goes as
+those two texts. A whole story keeps the mark at its end; a narrowed one goes after C's
+common opening, and `departs` below places the mark other works can use
+(`llm_messages._cache_declared_system_context`). The
 order and the cuts are the transport's: the canonical messages, and with them the
 comparison below, do not see them; `sent` records them. Before
 a Main candidate is dispatched, the host compares it with

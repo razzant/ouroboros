@@ -3,15 +3,14 @@ from __future__ import annotations
 
 import copy
 import json
-from types import SimpleNamespace
 
-from tests.worker_pool_support import affirm_ready, fixed_pool
+from tests.worker_pool_support import worker
 
 import pytest
 
 from ouroboros import projects_registry as registry
 from ouroboros.task_results import load_task_result, write_task_result
-from supervisor import queue, state, workers
+from supervisor import queue, workers
 from tests.test_swarm_host_admission import host  # noqa: F401
 from tests._bindings import load_bindings, save_bindings
 from tests._store_shared import delete_result, unreadable_result
@@ -57,19 +56,6 @@ def resume_after_app_stop(host, *task_ids):  # noqa: F811
         assert budget_hold_fact(row)["reason"] == HOLD_SAVED_WORK
         answer = queue.resume_budget_paused_task(task_id)
         assert answer["ok"], answer
-
-
-def worker(host, monkeypatch):  # noqa: F811
-    sent = []
-    # These consumers finish each task on slot 0 before assigning the next one.
-    # Keep demand reconciliation inside this fake pool: no new process starts.
-    fixed_pool(monkeypatch)
-    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=lambda _event: None))
-    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
-    workers.WORKERS[0] = affirm_ready(SimpleNamespace(wid=0, busy_task_id=None, reaping=False,
-        in_q=SimpleNamespace(put=lambda row: sent.append(copy.deepcopy(row))
-                             if row.get("type") != "worker_quiescence" else None)))
-    return sent
 
 
 def test_same_id_recovers_once_with_original_resources_and_visible_wait(host, tmp_path, monkeypatch):  # noqa: F811
@@ -268,6 +254,29 @@ def test_stop_during_project_hold_wins_recovery(host, tmp_path, monkeypatch):  #
     queue.drive_cancel_intent_scope("held")
     assert not sent and not host.pending
     assert load_task_result(host.root, "held")["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("deleting", [False, True])
+def test_a_held_row_admitted_before_its_project_existed_is_released_unless_that_project_is_being_deleted(
+        host, monkeypatch, deleting):  # noqa: F811
+    registry.create_project(host.root, "unrelated")
+    basis = registry.project_scope_admission(host.root, project_id="scope-only")
+    assert not queue.enqueue_task({"id": "held", "type": "task", "text": "work", "chat_id": 1, "root_task_id": "held",
+                                   "project_id": "scope-only"}, project_admission=basis).get("_admission_blocked")
+    write_task_result(host.root, "held", "scheduled", project_id="scope-only", chat_id=1)
+    path, original = restore_unreadable(host)
+    path.write_bytes(original)
+    registry.create_project(host.root, "scope-only")
+    if deleting:
+        registry.begin_project_deletion(host.root, "scope-only")
+    sent = worker(host, monkeypatch)
+    workers.assign_tasks()
+    if deleting:
+        assert not sent and host.pending[0]["_terminalization_retry"]["trigger"] == "project_routing_fence"
+        return
+    resume_after_app_stop(host, "held")
+    workers.assign_tasks()
+    assert [row["id"] for row in sent] == ["held"] and sent[0]["_project_admission"]["project"] is None
 
 
 @pytest.mark.parametrize("stamp", ["2000-01-01T00:00:00Z", "invalid", None])

@@ -640,6 +640,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/gateway/chat_archive.py" = "D11"  # GET /api/chat/archive over room_archive: read-only, no read credit
 "ouroboros/gateway/place_history.py" = "D11"
 "ouroboros/gateway/history_paging.py" = "D11"
+"ouroboros/gateway/history_lineage.py" = "D11"
 "ouroboros/gateway/history_attribution.py" = "D11"
 "ouroboros/gateway/history_chronology.py" = "D11"
 "ouroboros/gateway/history_contracts.py" = "D11"

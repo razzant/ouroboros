@@ -685,3 +685,18 @@ def test_main_and_native_review_apply_one_request_to_the_same_notes(tmp_path, mo
     assert accounts(main) == accounts(reviewed) == (["Merged account.", "Second note."] if named
                                                     else ["Goal: a few generalizable fixes.", "Merged account.", "Second note."])
     assert all(second in rows and (goal in rows) is not bool(named) for rows in (main, reviewed))
+
+
+@pytest.mark.parametrize("rows, went", [
+    ({"a": {"state": "settled"}, "b": {"state": "released"}}, True),
+    ({"a": {"state": "unresolved"}, "b": None}, True),
+    ({"a": None, "b": {"state": "released"}}, False),
+    ({"a": {"state": "reserved"}}, False),
+    ({"a": {"state": "dispatched", "provider": "claudexor", "physical_failure": {
+        "stage": "raised_exception", "credit_create_refused_attempt_id": "a"}}}, False),
+    ({}, False),
+], ids=["an earlier one", "its outcome unknown", "unread", "reserved", "refused before the create", "none"])
+def test_a_failed_call_went_out_only_by_an_attempt_the_ledger_says_was_sent(rows, went):
+    from ouroboros.delegate_custody_usage import any_send_went
+
+    assert any_send_went(rows) is went

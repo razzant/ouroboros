@@ -921,16 +921,20 @@ def prospective_wrapup_attempt_request(
     target = {**resolved, "processing_preference": processing_preference,
               "chat_conversation_id": task_chat_conversation_id(task_id)}
     if target.get("provider") == "claudexor":
+        from ouroboros.llm_attempt import ConnectionUnavailable
         from ouroboros.llm_claudexor import _request, cache_key_for_model, prepare_processing_target
+        from ouroboros.model_wait import ModelWaitInterrupted
 
-        target = prepare_processing_target(target)
-        candidate = stamp_clock_note(_request(target, messages, tools, {"reasoning_effort": reasoning_effort,
-            "model_role": model_role, "model_account_override": model_account_override,
-            "model_turn_state": model_turn_state,
-            "processing_preference": processing_preference,
-            "cache_affinity": cache_key_for_model(model) if cache_affinity is None else cache_affinity,
-            "prospective": True}))
-        return _merge_scope(replace(_attempt_request(target, candidate),
+        target = prepare_processing_target(target, model_turn_state)
+        params = {"reasoning_effort": reasoning_effort, "model_role": model_role,
+            "model_account_override": model_account_override, "model_turn_state": model_turn_state,
+            "processing_preference": processing_preference, "prospective": True,
+            "cache_affinity": cache_key_for_model(model) if cache_affinity is None else cache_affinity}
+        try:
+            candidate = _request(target, messages, tools, params)
+        except (ConnectionUnavailable, ModelWaitInterrupted):
+            candidate = _request(target, messages, tools, {**params, "model_account_override": ""})
+        return _merge_scope(replace(_attempt_request(target, stamp_clock_note(candidate)),
             force_unknown_reservation=True, max_completion_tokens=MAIN_LOOP_MAX_TOKENS))[0]
     with request_wire_call_scope(schema_reader_for(tools)):
         # The send's own options, from their one owner: a key the send carries and
@@ -975,25 +979,54 @@ def prospective_wrapup_attempt_request(
     return _merge_scope(_attempt_request(target, candidate))[0]
 
 
-def wrapup_model_options(ctx: Any) -> Dict[str, Any]:
+def wrapup_model_options(ctx: Any, *, _bind: Any = None) -> Dict[str, Any]:
     """The acting turn's model options shared by the budget probes and forced send."""
-    from ouroboros.model_slots import acting_model_role, send_processing_options, task_model_binding
-    from ouroboros.model_wait import current_model_wait
-
-    owner = getattr(getattr(ctx, "tools", None), "_ctx", None)
-    task = {"model_role": acting_model_role(owner, model_role=getattr(ctx, "model_role", "")),
-            "task_metadata": getattr(owner, "task_metadata", {})}
-    waiter = current_model_wait()
-    overrides = waiter.overrides if waiter else None
-    route = (getattr(ctx, "active_model", ""), getattr(ctx, "active_use_local", False))
-    role, account = task_model_binding(task, context_fit_plan=getattr(owner, "context_fit_plan", None),
-                                       overrides=overrides, send_route=route)
-    # The forced call goes without the catalogue only where no other configured route could take the round
-    # (``loop_routes.catalogue_optional``): its send, each retry and its priced copy read it at that moment.
+    from ouroboros.compatible_profiles import resolve_carried_wrapup_account, standing_carried_pin
     from ouroboros.loop_routes import catalogue_optional as leave
+    from ouroboros.model_slots import acting_model_role, send_processing_options, task_model_binding, task_model_role
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.route_choice import live_route_scope
+    owner = getattr(getattr(ctx, "tools", None), "_ctx", None)
+    task = {"model_role": acting_model_role(owner, model_role=getattr(ctx, "model_role", "")), "task_metadata": getattr(owner, "task_metadata", {})}
+    waiter, route, plan = current_model_wait(), (getattr(ctx, "active_model", ""), getattr(ctx, "active_use_local", False)), getattr(owner, "context_fit_plan", None)
+    overrides = waiter.overrides if waiter else None
+    with live_route_scope():
+        role = task_model_role(task, context_fit_plan=plan)
+        if owner is not None and role not in (overrides or {}) and (carried := standing_carried_pin(owner, role, route)) is not None: account = carried
+        else:
+            role, account = (_bind or task_model_binding)(task, context_fit_plan=plan, overrides=overrides, send_route=route)
+            account = resolve_carried_wrapup_account(owner, role, route, account, overrides)
     return {"model_role": role, "model_account_override": account, "tools_optional": lambda: leave(ctx, role),
             "model_turn_state": getattr(owner, "model_turn_state", None),
-            **send_processing_options(task["task_metadata"], *route, role, overrides=overrides)}
+            **send_processing_options(task["task_metadata"], *route, role, overrides=overrides, account=account)}
+
+
+def forced_fit_binding(tools_ctx: Any, ctx: Any, plan: Any) -> Tuple[str, Optional[str]]:
+    """Exclusion-aware role and account for forced context fitting, matching wrapup pricing and send."""
+    from ouroboros.compatible_profiles import resolve_carried_wrapup_account
+    from ouroboros.model_slots import acting_model_role, prepared_model_binding
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.route_choice import live_route_scope
+    waiter = getattr(tools_ctx, "model_wait_context", None) or current_model_wait()
+    overrides, route = (waiter.overrides if waiter is not None else None), (ctx.active_model, ctx.active_use_local)
+    task = {"model_role": acting_model_role(tools_ctx, model_role=getattr(ctx, "model_role", "")), "task_metadata": getattr(tools_ctx, "task_metadata", {})}
+    with live_route_scope():
+        role, account = prepared_model_binding(task, context_fit_plan=plan, overrides=overrides, send_route=route)
+        return role, resolve_carried_wrapup_account(tools_ctx, role, route, account, overrides)
+
+
+def priced_wrapup_options(ctx: Any) -> Dict[str, Any]:
+    """``wrapup_model_options`` for pricing and preparation: an unfit pin prices as Auto while the forced send refuses."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_slots import kept_route_binding, prepared_model_binding
+    try:
+        options = wrapup_model_options(ctx)  # one arg: keeps test monkeypatches working
+    except ConnectionUnavailable:
+        return wrapup_model_options(ctx, _bind=prepared_model_binding)
+    if options.get("model_account_override") is None and (role := str(options.get("model_role") or "")):
+        binding = kept_route_binding(str(getattr(ctx, "active_model", "") or ""), bool(getattr(ctx, "active_use_local", False)), role)
+        return {**options, "model_account_override": binding[2] if binding else ""}
+    return options
 
 
 def prepared_wrapup_candidate(
@@ -1010,7 +1043,7 @@ def prepared_wrapup_candidate(
     from ouroboros.vision_routing import withhold_images
 
     owner_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
-    options = wrapup_model_options(ctx)
+    options = priced_wrapup_options(ctx)
 
     retire_main_reasoning(ctx, messages)
     append_reasoning_retirement_fact(ctx.accumulated_usage, getattr(ctx, "round_idx", None), messages)

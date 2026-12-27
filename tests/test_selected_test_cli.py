@@ -431,9 +431,9 @@ def test_a_warm_interrupted_before_its_passes_leaves_the_node_outcome_on_disk(tm
 
 
 def test_a_selected_leg_hands_node_its_floor_and_a_defer_full_or_each_commit_leg_every_web_test(tmp_path, monkeypatch):
-    """#5253 through `main` and a real selection of a candidate holding the six floor web tests and a red seventh,
-    changed outside the lane's inputs: plain --selected starts Node on the six; --defer-full alone (no escalation, no
-    --each-commit) and --each-commit on all seven, and the records say which. With no web test the record names
+    """#5253 through `main` and a real selection of a candidate holding the Node floor plus a failing web test,
+    changed outside the lane's inputs: plain --selected starts Node on the floor; --defer-full alone (no escalation, no
+    --each-commit) and --each-commit on every one, and the records say which. With no web test the record names
     none, never the whole lane. Node itself is not started: the argv `_node_lane` gives it is the evidence."""
     import types
 

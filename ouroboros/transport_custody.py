@@ -85,6 +85,27 @@ def standard_retry_sink(sink):
         _STANDARD_RETRY_SINK.reset(token)
 
 
+# The tier repair a refused, unsent Max was authorized for: the exact request (``processing_replacement_key``) it may go in.
+PROCESSING_REPLACEMENT: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
+    "claudexor_processing_replacement", default=None)
+
+
+def processing_replacement_key(target: dict, payload: dict, role: str) -> tuple:
+    account = payload["account"]
+    return (target.get("connection") or "", payload["source"], payload["model"], role,
+            account["mode"], account.get("profileId"), target.get("processing_preference"))
+
+
+@contextlib.contextmanager
+def replacing_processing_repair(key: tuple | None):
+    """An unsent Max's authorized tier repair may go in its own Low replacement, not a later retry or role."""
+    token = PROCESSING_REPLACEMENT.set(key)
+    try:
+        yield
+    finally:
+        PROCESSING_REPLACEMENT.reset(token)
+
+
 def _http_answer(response: Any) -> bool | None:
     """Whether ``response`` is a real HTTP answer (an SDK's ``httpx`` or a lane's ``requests`` response with a valid
     status); None when it is no such response at all: a ``status_code`` without a response is not one."""

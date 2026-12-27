@@ -9,7 +9,7 @@ the dying task can no longer publish for itself. Only a recorded stop terminaliz
 a task; any unrecorded death, a signal's included, takes the one bounded retry from
 saved state (``QUEUE_MAX_RETRIES``), then ``worker_crash_retry_exhausted``. There is
 no crash-storm fence: a pool dying repeatedly costs each task its retry and nothing
-else, readiness exhaustion bounds only live-but-unready replacements, and a lost event
+else, readiness exhaustion also bounds failures to register a worker, and a lost event
 bus ends the generation (``workers.EventBusLost``). Direct chat keeps its own lane.
 """
 
@@ -970,6 +970,9 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
                     result=(
                         "Worker crashed and its retry was blocked by the active "
                         f"{admission_block} admission fence."
+                        # The Project's own refusals name what differs; a failed read's text may hold a path.
+                        + (f" {admitted.get('_admission_detail')}" if admission_block in {
+                            "project_routing_fence", "project_routing_fence_changed"} else "")
                     ),
                     reason_code=reason_code,
                     outcome_axes=terminal_outcome_axes(

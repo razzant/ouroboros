@@ -343,17 +343,16 @@ export function syncLiveCardToggle(record) {
     }
 }
 
-/** The collapsed outcome line has its own current authority; a timeline row may be older or not mounted. */
+/** A root's collapsed outcome line has its own current authority; a timeline row may be older or not mounted. A helper's
+ *  line is helper_words.js's. */
 export function syncOutcomeActivity(record, summary, preview, showUntitledCause) {
     if (preview) {
         record.collapsedActivity = preview;
-        record.collapsedActivityLead = summary.activityLead || '';  // a child's "Report to parent"
-        record.causeHeld = !record.isSubagent;
+        record.collapsedActivityLead = '';
+        record.causeHeld = true;
         record.showUntitledCause = showUntitledCause;
         const projection = summary.hostProjection;
-        record.terminalActivity = record.causeHeld && projection?.terminalReason ? { projection, preview } : null;
-    } else if (summary.clearsChildPreview) {
-        record.collapsedActivity = record.collapsedActivityLead = '';
+        record.terminalActivity = projection?.terminalReason ? { projection, preview } : null;
     } else if (summary.currentOutcome && record.causeHeld) {
         record.collapsedActivity = record.lastHumanHeadlineSource?.preview || '';
         record.causeHeld = false;

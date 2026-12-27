@@ -1172,7 +1172,7 @@ def _release_registration(drive_root: Any, custody: RunCustody, **facts: Any) ->
 
 
 def retire_registration_locked(drive_root: Any, gateway: Any, custody: RunCustody, *,
-                               live_task_ids=None, recoverable_handles=(), workspace_timeout_sec=None, observed=None) -> Tuple[bool, str]:
+                               live_task_ids=None, recoverable_handles=(), observed=None) -> Tuple[bool, str]:
     """Decide once under the project lock, for a durable duty or the unsent start that just created it."""
     from ouroboros.delegate_custody_current import mark_removal, removal_status, run
     from ouroboros.delegate_registration_policy import PROJECT_HAS_THREADS, REGISTRATION_IN_USE, engine_facts, registration_use, remove_custody_registration, settled_thread_refusal
@@ -1199,8 +1199,7 @@ def retire_registration_locked(drive_root: Any, gateway: Any, custody: RunCustod
         facts["removal_lane"] = ""
     if not kept:
         try:
-            outcome, detail = remove_custody_registration(drive_root, gateway, custody.project_id, engine, use,
-                live_task_ids=live_task_ids, recoverable_handles=recoverable_handles, workspace_timeout_sec=workspace_timeout_sec)
+            outcome, detail = remove_custody_registration(drive_root, gateway, custody.project_id, engine, use)
             if outcome == "held":
                 return False, detail
             if outcome == "kept":

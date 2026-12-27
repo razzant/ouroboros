@@ -281,12 +281,12 @@ export const DAEMON_STATES_STOPPED = ['stale', 'not_provisioned', 'foreign_daemo
 const STOPPED = new Set(DAEMON_STATES_STOPPED);
 
 /** The engine's phase by a status's typed facts alone, for a surface that waits for a start: it 'serves', it 'recovers'
- *  (answers, takes no new work yet), it is 'silent' (the process this Ouroboros started is alive and does not answer) or
- *  'stopped'; '' where the status does not say. */
+ *  (answers, takes no new work yet), it is 'silent' (the process this Ouroboros started is alive and does not answer, or the
+ *  connection check of an engine anyone started ran into its time limit) or 'stopped'; '' where the status does not say. */
 export function enginePhase(status) {
     const verdict = lifecycleVerdict(status), daemon = status?.daemon;
     if (verdict !== 'down') return verdict;
-    return daemon?.self_started ? 'silent' : STOPPED.has(String(daemon?.state || '')) ? 'stopped' : '';
+    return daemon?.self_started || daemon?.silent ? 'silent' : STOPPED.has(String(daemon?.state || '')) ? 'stopped' : '';
 }
 
 export function facetReadState(payload, facet, { transportError = '' } = {}) {
@@ -1508,13 +1508,14 @@ export function claudexorPreparationLine(payload, { installing = '' } = {}, form
         return runtime.target_version ? format('Installing Claudexor {version}…', { version: runtime.target_version })
             : format('Installing Claudexor…');
     }
-    if (state === 'ready' && String(daemon.state || '') === 'stale') {
+    if (state === 'ready' && String(daemon.state || '') === 'stale' && (daemon.self_started || !daemon.silent)) {
         // POSITIVE knowledge only: 'stale' is the producer's own "installed,
         // engine idle, starts automatically" verdict. A partially failed
         // fan-out rewrites a LIVE daemon's aggregate to 'unreachable' while
         // preserving the runtime projection, so anything but 'stale' falls to
         // the generic — never a "Starting…" claim about an engine that may
-        // already be serving.
+        // already be serving, as one that another process started and that
+        // answers too late (`silent`).
         return format('Starting the Claudexor daemon…');
     }
     // A sign-in whose program was read absent may install it first, on the engine's own host (its control is

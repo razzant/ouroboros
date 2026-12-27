@@ -156,6 +156,19 @@ def collection_due(entry, *, generation=GENERATION, recapture=False):
             or (attempt.get("retry") == "transient" and attempt.get("generation") != generation))
 
 
+def answer_unread(entry) -> bool:
+    """Whether the collector will read an ended ordinary run's answer from its engine again: the output is still owed, and
+    no attempt was made for this very final, or the output's own read failed for a passing reason. Even a short final may
+    have an earlier part only that read returns. An attempt that never got to the output, its saved final gone, is no
+    reason to wait. A reviewer's run and a deep self-review are ``delegate_registration_policy.review_use``'s to say."""
+    if entry.review_owned or entry.source == "deep_self_review" or not (entry.terminal_source and output_owed(entry)):
+        return False
+    attempt = entry.collection_attempt
+    read = attempt.get("output") or {}
+    return (collection_due(entry, generation=attempt.get("generation"))
+            or read.get("retry") == "transient" and read.get("terminal_sha") == entry.terminal_source.get("sha256"))
+
+
 def record_attempt(root, entry, *, generation=GENERATION, retry="", errors=(), output=None, fact_snapshot=None):
     from ouroboros import delegate_custody as custody
 

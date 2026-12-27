@@ -12,7 +12,7 @@ What is pinned, on fake process objects (no child is ever forked here):
   wait and reason; its own entry progress permits one extension to the birth-relative ceiling;
 * the replacement loop is bounded: at ``WORKER_READY_MAX_ATTEMPTS`` the slot is parked (kept
   ``reaping``, no further respawn) and the owner is told;
-* a child that DIED during boot is released to the crash detector, which already owns death;
+* a refused custody registration costs a readiness attempt; other boot deaths go to the crash detector;
 * the event reader treats a missing ``events.jsonl`` as an EMPTY read (not written yet at spawn,
   the rotator's rename->touch instant, removed by hand): the watcher keeps polling and the row is
   found on whichever side of a rotation it landed;
@@ -91,7 +91,6 @@ def pool(monkeypatch, tmp_path):
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "")
     monkeypatch.setattr(workers, "load_state", lambda: {"current_sha": "abc123", "owner_chat_id": 0})
-    monkeypatch.setattr(workers, "_record_worker_processes", lambda: None)
     # A prior TestClient lifespan in the same xdist worker leaves the process-lifetime
     # event bus latched (server shutdown calls shutdown_event_q()); these tests pin the
     # readiness seam, never the bus, so the latch is isolated here — the precedent of
@@ -752,6 +751,19 @@ def test_the_replacement_loop_is_bounded_then_parked_and_reported(pool, seam, mo
     assert "slot 3" in seam.sent[-1][1] and "Restart Ouroboros" in seam.sent[-1][1]
     assert [row["action"] for row in _rows(seam.supervisor, "worker_ready_timeout")] == ["respawn"] + ["parked"] * 3
     assert disabled == [True] * (3 if lane == "project" else 1)
+
+
+def test_custody_failure_spends_the_same_readiness_attempt_without_a_second_stop(pool, seam, monkeypatch):
+    from supervisor.worker_process import WORKER_CUSTODY_FAILED
+
+    monkeypatch.setattr(pool.lifecycle, "WORKER_READY_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(pool.workers, "disable_exhausted_worker_pool", lambda: None)
+    for attempt in (1, 2):
+        slot = _booting_slot(pool, 1, 5010 + attempt, alive=False, exitcode=WORKER_CUSTODY_FAILED)
+        seam.run({1: slot}, seam.cursor, attempt)
+    assert seam.killed == [] and seam.respawned == [(1, {"ready_attempt": 2})]
+    assert slot.readiness_exhausted and slot.reaping and not slot.booting
+    assert not _rows(seam.supervisor, "worker_ready_released")
 
 
 def test_a_child_that_died_during_boot_is_released_to_the_crash_detector(pool, seam):

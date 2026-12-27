@@ -66,7 +66,7 @@ def _next_round_pays(ctx: Any) -> bool:
 
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     route = (str(ctx.active_model or ""), bool(ctx.active_use_local),
-             str(task_pacing.wrapup_model_options(ctx).get("processing_preference") or ""),
+             str(task_pacing.priced_wrapup_options(ctx).get("processing_preference") or ""),
              bool(getattr(ctx, "tool_schemas", None)) and _server_web_allowed_by_task(tool_ctx))
     root = getattr(tool_ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
     try:
@@ -200,7 +200,7 @@ def _check_budget_limits(
         forced_prompt = f"[BUDGET LIMIT] {finish_reason} {_loop()._FORCED_BEST_EFFORT_TAIL}"
         request_args = dict(model=ctx.active_model, llm=ctx.llm, prompt_tokens=prompt_estimate,
                             use_local=ctx.active_use_local, screen=True,
-                            processing_preference=task_pacing.wrapup_model_options(ctx)["processing_preference"])
+                            processing_preference=task_pacing.priced_wrapup_options(ctx)["processing_preference"])
         balances = dict(root_cap_usd=cost_ceiling.root_cap_usd, deciding_usd=deciding,
                         global_remaining_usd=global_remaining)
         wrapup_args = dict(**request_args, **balances)
@@ -342,7 +342,7 @@ def _exact_reservations(ctx: "_RoundLimitContext", probe_messages: list, balance
             llm=ctx.llm, messages=probe_messages, model=ctx.active_model, task_id=ctx.task_id,
             reasoning_effort=ctx.active_effort, tools=ctx.tool_schemas,
             allow_server_web_search=server_web, prompt_tokens=prompt_estimate,
-            use_local=ctx.active_use_local, **task_pacing.wrapup_model_options(ctx),
+            use_local=ctx.active_use_local, **task_pacing.priced_wrapup_options(ctx),
         )
     wrapup_args = dict(request=probe, **balances, allow_ordinary_lookup=True)
     fits = task_pacing.wrapup_reservation_fits(**wrapup_args)

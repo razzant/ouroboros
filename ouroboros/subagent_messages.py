@@ -8,6 +8,8 @@ from typing import Any, Dict, Mapping
 # One delegated-activity record on the progress carrier, serialized. The producer's own
 # preview bounds keep an ordinary record far below it (``delegate_activity``).
 _ACTIVITY_MAX_CHARS = 64_000
+# A helper's row on its task's card is one line: the page's own bound (web/modules/chat_activity.js COLLAPSED_ACTIVITY_MAX).
+LAST_LINE_CHARS = 240
 
 
 SUBAGENT_MESSAGE_FIELDS: tuple[str, ...] = (
@@ -68,6 +70,31 @@ def is_task_card_message(meta: Mapping[str, Any] | None) -> bool:
     source = meta if isinstance(meta, Mapping) else {}
     return (source.get("card_row") in CARD_ROW_PLACEMENTS
             or str(source.get("delegation_role") or "").strip().lower() == "subagent")
+
+
+def last_words(card: Mapping[str, Any], started: Any = None) -> Dict[str, str]:
+    """What a helper said last and when (``last_line``, ``last_line_at``: its card facts, ``task_activity_facts``), as
+    its row on the card takes it; ``{}`` when it has said nothing.
+
+    Longer words are cut as the page cuts a line, after their Markdown is gone, so no mark stays open at the cut.
+    ``started`` (epoch seconds or an ISO time) is the start of the attempt the row stands for: a saved line names no
+    attempt, so one said before that start is an earlier run's and is not shown as this one's."""
+    from ouroboros.deadline_utils import parse_deadline_ts
+    from ouroboros.utils import strip_markdown
+
+    def instant(value: Any) -> float:
+        if isinstance(value, (int, float)):
+            return float(value)
+        return moment.timestamp() if (moment := parse_deadline_ts(value)) else 0.0
+
+    said, at = str(card.get("last_line") or "").strip(), str(card.get("last_line_at") or "")
+    if not said or instant(at) < instant(started):
+        return {}
+    if len(said) > LAST_LINE_CHARS:  # its beginning is all a line shows: a long text is not cleaned whole on every read
+        said = " ".join(strip_markdown(said[:4 * LAST_LINE_CHARS]).split())
+    if len(said) > LAST_LINE_CHARS:
+        said = said[:LAST_LINE_CHARS - 1].rstrip() + "…"
+    return {"last_line": said, **({"last_line_at": at} if at else {})}
 
 
 def _display_api_model_target(target: str) -> str:

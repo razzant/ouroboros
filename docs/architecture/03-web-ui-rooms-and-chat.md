@@ -123,11 +123,11 @@ Code: `card_model.js`, `model_routing.js`, `standard_retry.js`, `log_events.js`,
 
 ### Child cards and executor presentation
 
-Each helper has its own card inside its parent's card, and its answer stays there. The root's card draws a map of them and shows the selected one; **Team** opens a searchable list (DESIGN §5). Cards start collapsed unless the preference `nested_subagents_expanded` opens them.
+Each helper has its own card inside its parent's card, and its answer stays there. The root's card draws a map of them and shows the selected one; **Team** opens a searchable list (DESIGN §5). A helper's line is the newest of its own words and its outside agent's, until its report or the cause of its end takes the place; once it is done, only its report can. After a reload every helper of the works on the newest page still has its card, up to 300 that have no other row there, because the server adds a short row for each and names the whole teams. Cards start collapsed unless the preference `nested_subagents_expanded` opens them.
 
 A card keeps apart what was requested and what really ran. Before there is evidence it says `requested …`; at the end `execution_evidence` with `actual_substrate` proves whether an outside agent worked, while `executor_observation` only reports progress. If a helper could not start with its agent, the card says `blocked`.
 
-Code: `task_map.js`, `task_map_layout.js`, `task_map_roster.js`, `chat_activity.js`, `executor_card_facts.js`, `delegated_activity.js`.
+Code: `task_map.js`, `task_map_layout.js`, `task_map_rows.js`, `task_map_roster.js`, `child_lineage.js`, `helper_words.js`, `gateway/history_lineage.py`, `chat_activity.js`, `executor_card_facts.js`, `delegated_activity.js`.
 
 ### Reviews projection
 

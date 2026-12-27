@@ -168,7 +168,7 @@ What a model or a provider accepts, holds, costs and is called all change withou
 
 **A rule that names a provider or a model needs a record** beside the code that enforces it: the source, the date if known, the exact scope, whether it was seen live, how to check it again, and what goes wrong if it is out of date. The rule for GigaChat's effort (`llm_gigachat.py`) still has no source or date.
 
-Tests: `tests/test_image_capability_contract.py`, `tests/test_model_name_invariance.py` (declare a new exception in its `DECLARED_EXCEPTIONS`) and `tests/test_tristate_truthiness_guard.py`, which covers only the functions in its `TRISTATE_READERS`: add any new reader of a capability there.
+Test with `tests/test_image_capability_contract.py` and `tests/test_model_name_invariance.py` (`MAPPED_EFFORTS` for exact model and route effort maps, `DECLARED_EXCEPTIONS` otherwise). Add capability readers to `TRISTATE_READERS` in `tests/test_tristate_truthiness_guard.py`.
 
 | What the record says | Where |
 |---|---|
@@ -185,6 +185,7 @@ Tests: `tests/test_image_capability_contract.py`, `tests/test_model_name_invaria
 | Ollama and local reply grammars | `llm_ollama_wire.py`, `local_reply_grammar.py` |
 | where a cached prefix may end | `llm_attempt.py` |
 | Codex: a cached prefix shared by conversations | `llm_claudexor.py` |
+| Claude Code: its cache marks and how far back they reach | `claudexor_model_source.py` |
 | live tariffs | `pricing.py`, `llm_pricing.py` |
 | DeepSeek: a forced tool call only without thinking | `llm_openai_compatible.py` |
 | when signed reasoning is dropped | `transcript_prefix.py` |
@@ -192,6 +193,7 @@ Tests: `tests/test_image_capability_contract.py`, `tests/test_model_name_invaria
 | Z.ai's error 1214 | `request_wire_recovery.py` |
 | a filter leaves OpenRouter fewer endpoints | `llm_route_options.py` |
 | where the tier `ultrafast` can be sent | `transport_custody.py` |
+| OpenAI's refusal of Flex without an error code | `llm_attempt.py` |
 
 Smaller records are in `openai_chat_custom.py`, `openrouter_attribution.py`, `request_wire_google.py`, `search_routes.py`, `size_refusal.py` and `zai_chat.py`.
 

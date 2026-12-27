@@ -271,7 +271,9 @@ def test_history_admission_notices_keep_only_their_own_selection_and_the_parent_
         assert notice["task_id"] == "parent" and notice["status"] == "failed"
         assert not {"executor_route", "model", "coordinator_route", "coordinator_billing", "task_terminal_status",
                     "execution_evidence", "actual_substrate", "tool_evidence"} & notice.keys()
-    assert all(not batch.intersection(child_ids) for batch in batches)
+    # The notices' own batch never reads the children's results; the helpers of those ids are read for their own rows.
+    assert not batches[0].intersection(child_ids) and batches[1:] == [set(child_ids)]
+    assert [row["task_id"] for row in replay if row.get("system_type") == "task_evidence"] == child_ids
 
 
 @pytest.mark.parametrize(("saved_facts", "expected"), [

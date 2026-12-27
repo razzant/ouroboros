@@ -1249,9 +1249,9 @@ def test_existing_nonretry_reasons_and_cost_projection_survive_handoff(tmp_path,
     q.enqueue_task.assert_not_called()
 
 
-@pytest.mark.parametrize("deleted", [False, True])
-@pytest.mark.parametrize("basis_kind", ["prepared", "legacy", "converted_main", "converted_derived"])
-def test_real_crash_retry_keeps_prepared_scope_across_registry_activity(tmp_path, monkeypatch, deleted, basis_kind):
+@pytest.mark.parametrize(("basis_kind", "since"), [(kind, since) for since in ("", "deleted") for kind in (
+    "prepared", "legacy", "converted_main", "converted_derived", "unregistered")] + [("prepared", "unreadable")])
+def test_real_crash_retry_keeps_prepared_scope_across_registry_activity(tmp_path, monkeypatch, since, basis_kind):
     from ouroboros import projects_registry as registry
     from ouroboros.task_results import load_task_result, write_task_result
     from supervisor import queue as q, workers as w
@@ -1264,15 +1264,20 @@ def test_real_crash_retry_keeps_prepared_scope_across_registry_activity(tmp_path
     monkeypatch.setattr(w, "respawn_worker", lambda *a, **k: None)
     done = []
     monkeypatch.setattr(w, "_emit_task_done_terminal", lambda *a, **k: done.append((a, k)))
-    registry.create_project(tmp_path, "target")
     registry.create_project(tmp_path, "other")
     payload = {**_make_task("crash"), "project_id": "target", "workspace_root": "/synthetic/frozen-resource"}
+    if basis_kind == "unregistered":  # admitted under an id no Project had; it is registered while the work runs
+        payload["_project_admission"] = registry.project_scope_admission(tmp_path, project_id="target")
+    else:
+        registry.create_project(tmp_path, "target")
     if basis_kind.startswith("converted"):
         basis = registry.project_scope_admission(tmp_path, workspace_root=(
             payload["workspace_root"] if basis_kind == "converted_derived" else ""))
         payload.update(project_id=basis["project_id"], _project_admission=basis)
     admitted = q.enqueue_task(payload)
     q.PENDING.clear()
+    if basis_kind == "unregistered":
+        registry.create_project(tmp_path, "target")
     if basis_kind == "legacy":
         registry.bind_task_to_project(tmp_path, "crash", "target", origin={"absent": "system"})
         admitted.pop("_project_admission")
@@ -1297,16 +1302,23 @@ def test_real_crash_retry_keeps_prepared_scope_across_registry_activity(tmp_path
     real_enqueue = q.enqueue_task
     def enqueue(payload, **kwargs):
         registry.touch_project(tmp_path, "other")
-        if deleted:
+        if since == "deleted":
             registry.begin_project_deletion(tmp_path, "target")
+        if since == "unreadable":
+            registry._registry_path(tmp_path).unlink()
         return real_enqueue(payload, **kwargs)
     monkeypatch.setattr(q, "enqueue_task", enqueue)
     _run_health_and_reap()
     assert not w.RUNNING
-    if deleted:
+    if since:
         assert not q.PENDING and done
         result = load_task_result(tmp_path, "crash")
         assert result["status"] == "failed" and result["reason_code"] == "worker_crash_retry_admission_blocked"
+        # The Project's own refusal is told; the text of a failed read, which names a path, is not.
+        unread = since == "unreadable" or basis_kind.startswith("converted")
+        assert result["result"] == ("Worker crashed and its retry was blocked by the active project_routing_fence" + (
+            "_lookup_failed admission fence." if unread else
+            " admission fence. The Project no longer accepts new work: it is being deleted."))
     else:
         [retry] = q.PENDING
         assert retry["id"] == "crash" and retry["_attempt"] == 2

@@ -490,18 +490,18 @@ def _forced_state_facts(ctx: _RoundLimitContext, llm_trace: Dict[str, Any], obse
 
 
 def _plan_for_acting_route(plan: Any, ctx: _RoundLimitContext, effort: Optional[str] = None) -> bool:
-    """Whether Main's plan names the forced call's role, model, locality and current API."""
+    """Whether Main's plan names the forced call's role, model, locality, account and current API."""
+    from ouroboros.compatible_profiles import forced_plan_account_matches
     from ouroboros.loop_routes import request_fit_current
     from ouroboros.model_slots import acting_model_role
 
-    model = str(getattr(ctx, "active_model", "") or "")
-    local = bool(getattr(ctx, "active_use_local", False))
+    model, local = str(getattr(ctx, "active_model", "") or ""), bool(getattr(ctx, "active_use_local", False))
     owner = getattr(getattr(ctx, "tools", None), "_ctx", None)
     role = acting_model_role(owner, model_role=getattr(ctx, "model_role", ""))
     return (plan is not None and str(getattr(plan, "model", "") or "") == model
             and (str(getattr(plan, "provider", "") or "") == "local") == local
             and (not role or getattr(plan, "model_role", "") == role)
-            and request_fit_current(plan, model, local, effort))
+            and request_fit_current(plan, model, local, effort) and forced_plan_account_matches(plan, owner, ctx))
 
 
 def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
@@ -521,17 +521,14 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
     if plan is None or _plan_for_acting_route(plan, ctx, ctx.active_effort) and not overfills(ctx, plan, mode):
         return restored
     try:
-        from ouroboros.model_slots import acting_model_role, task_model_binding
         from ouroboros.owner_wait import _conversation_account
+        from ouroboros.task_pacing import forced_fit_binding
 
-        waiter = getattr(tools_ctx, "model_wait_context", None)
-        role, account = task_model_binding({"model_role": acting_model_role(tools_ctx, model_role=getattr(ctx, "model_role", "")),
-            "task_metadata": getattr(tools_ctx, "task_metadata", {})},
-            context_fit_plan=plan, overrides=getattr(waiter, "overrides", None), send_route=(ctx.active_model, ctx.active_use_local))
+        role, account = forced_fit_binding(tools_ctx, ctx, plan)
         schemas = list(getattr(ctx, "tool_schemas", None) or [])
         _loop()._rebind_context_fit_plan(
             plan, tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local,
-            tool_schemas=schemas, model_role=role, credential_profile_id=account,
+            tool_schemas=schemas, model_role=role, credential_profile_id=str(account) if account is not None else None,
             model_route=_conversation_account(tools_ctx, ctx.messages, role, account), route_is_preference=True,
             **({"load_window_binding": binding} if (binding := getattr(tools_ctx, "_restored_native_load_window", None)) else {}),
             start_mode=mode, reasoning_effort=ctx.active_effort, long_to_nano=True)
@@ -859,7 +856,7 @@ def _forced_physical_context(ctx: _RoundLimitContext, messages: List[Dict[str, A
     round_id = f"{ctx.accumulated_usage.setdefault('execution_id', new_execution_id())}:round:{ctx.round_idx}"
     anchor, accepted = main_input_anchor(ctx.accumulated_usage, plan, rewrite_epoch=rewrite_epoch(tools_ctx))
     disposition = measure_main_fit(
-        plan, messages, priced_schemas(ctx, task_pacing.wrapup_model_options(ctx)["model_role"]),  # the send's
+        plan, messages, priced_schemas(ctx, task_pacing.priced_wrapup_options(ctx)["model_role"]),  # the send's
         profile=_main_context_profile(plan, mode),
         rendered_mode=mode, round_id=round_id, reasoning_effort=ctx.active_effort,
         anchor=anchor, accepted_input_tokens=accepted)
@@ -900,8 +897,9 @@ def _call_forced_model_once(
     # Named residual: reads refused-image memory, never recovers a first refusal.
     previous_call = ctx.accumulated_usage.get("_last_llm_call_meta")
     # Only the round-limit send decides a Max I asked back (final_send).
+    from ouroboros.compatible_profiles import acting_forced_call_scope, clear_carried_excluded_pin, forced_acting_account_fn, forced_clear_deferred
     from ouroboros.local_role_order import walking_no_list
-    with model_call_scope(ctx), carried_once_dispatched(ctx, messages=initial_messages), walking_no_list():
+    with model_call_scope(ctx), carried_once_dispatched(ctx, messages=initial_messages), walking_no_list(), acting_forced_call_scope(ctx=ctx):
         final_msg, _final_cost = final_send(ctx, physical, lambda physical, **seam: _loop().call_llm_with_retry(
             ctx.llm,
             ctx.messages,
@@ -925,6 +923,7 @@ def _call_forced_model_once(
             candidate_predicate=task_pacing.forced_candidate_predicate(admitted_request, admission),
             **({"physical_fit_predicate": parameter_predicate} if parameter_predicate else {}),
             **task_pacing.wrapup_model_options(ctx),
+            acting_account=forced_acting_account_fn(ctx),
             send_clock_policy=main_clock_policy(
                 getattr(owner_ctx, "task_metadata", {}), task_type=str(getattr(ctx, "task_type", "") or "")),
             configured_api_child=is_configured_api_child(owner_ctx),  # a forced call is still that actor's call
@@ -941,6 +940,7 @@ def _call_forced_model_once(
         capture = _loop().last_physical_attempt_capture()
         response_meta["start_answer"] = start_answer(ctx.accumulated_usage, capture, ctx.round_idx)
         if owner_ctx is not None:  # the forced request is observed outside the ordinary round
+            if not forced_clear_deferred(): clear_carried_excluded_pin(owner_ctx)
             from ouroboros.own_time_seed import spend_offer
             from ouroboros.primary_route_observation import own_call_record
 
@@ -1380,13 +1380,11 @@ def _forced_final_answer(
     from ouroboros.transcript_prefix import append_reasoning_retirement_fact
     from supervisor.owner_stop import presence_stop_now
     append_reasoning_retirement_fact(ctx.accumulated_usage, getattr(ctx, "round_idx", None), ctx.messages)
-    extracted = ""
-    response_meta: Dict[str, Any] = {}
-    attempt = 0
-    refresh_late = False
-    stop_now = False
+    extracted, response_meta, attempt, route_wakes, refresh_late, stop_now = "", {}, 0, 0, False, False
     parameter_failure = recap_parameter_failure(ctx.accumulated_usage) if provider_terminal else {}
+    from ouroboros.compatible_profiles import acting_forced_call_scope, clear_carried_excluded_pin, rebind_forced_on_wake
     from ouroboros.loop_delivery import completion_observation
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE
     while attempt < (1 if single_semantic_turn else 2):
         if tools_ctx is not None:  # what this request carries, before it is priced again or sent
             tools_ctx._completion_observation = completion_observation(tools_ctx, llm_trace)
@@ -1402,26 +1400,28 @@ def _forced_final_answer(
                     raise ForcedCandidateUnaffordable("late input changed the admitted wrap-up price")
             refresh_late = reprice = False
             ctx.accumulated_usage.pop("_forced_response_meta", None)
-            if attempt == 0 and _admitted_request is not None:
-                forced = _send_admitted_forced_candidate(
-                    ctx, _initial_messages, _admitted_request, reason_code, admission=_admission)
-            else:
-                parameter_predicate = (recap_parameter_predicate(parameter_failure, model=ctx.active_model,
-                                       use_local=ctx.active_use_local) if parameter_failure else None)
-                if parameter_predicate:  # a received parameter refusal keeps its own candidate check
+            with acting_forced_call_scope(defer_clear=True, ctx=ctx):
+                if attempt == 0 and _admitted_request is not None:
+                    forced = _send_admitted_forced_candidate(ctx, _initial_messages, _admitted_request, reason_code, admission=_admission)
+                elif parameter_predicate := (recap_parameter_predicate(parameter_failure, model=ctx.active_model, use_local=ctx.active_use_local) if parameter_failure else None):
                     forced = _loop()._call_forced_model_once(ctx, parameter_predicate=parameter_predicate)
                 else:
                     with _loop().final_request(reason_code):  # only the round limit's own request decides my Max ask
                         forced = _loop()._call_forced_model_once(ctx)
             extracted, response_meta = forced_response_parts(forced, ctx.accumulated_usage)
         except ModelWaitInterrupted as error:
-            # Rejoin the loop's control rails; Pause is not a failed final draft
-            # and must never fall through into publication of a fallback final.
+            if error.control_reason == "forced_retry_after_held":
+                return without_a_reply("forced_retry_after_held")
             controlled = _loop()._handle_model_wait_control(ctx, error)
             if controlled is not None:
                 return controlled
+            if error.control_reason in {ROUTE_MOVED_WAKE, "owner_model"}:
+                route_wakes += 1
+                if route_wakes > 2 or not rebind_forced_on_wake(ctx, tools_ctx, error, rebind_route_fn=_bind_forced_route):
+                    return without_a_reply("forced_route_moved")
+                reprice = True
             refresh_late = True
-            continue  # only an actual warm Resume returns; retry the same intent
+            continue
         except BudgetExceeded:
             _loop()._drain_forced_owner_directives(ctx, llm_trace)
             raise
@@ -1560,7 +1560,7 @@ def _forced_final_answer(
             if candidate is not None and (author := response_meta.get("author_model")) and (
                     request or not (retained or incomplete or control_degraded)):
                 from ouroboros.loop_model_call import observe_authoring_response
-                observe_authoring_response(tools_ctx, author, forced=True)
+                clear_carried_excluded_pin(tools_ctx); observe_authoring_response(tools_ctx, author, forced=True)
                 accept_handover_selection(tools_ctx, llm_trace, request or {}, forced_model=author)
                 publish_start_outcome(None if stop_now else response_meta.get("start_answer"))
             if not stop_now:

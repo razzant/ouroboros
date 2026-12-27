@@ -1042,24 +1042,25 @@ def _leaf_live_input(entry: Any, gateway: Any) -> str:
 
 
 def _previous_model_response(ctx: Any) -> dict[str, Any]:
-    """Snapshot the accepted response's clock and explicit request TTL for replay without the worker."""
+    """Snapshot the accepted response's clock and cache TTL for replay without the worker. Claudexor's report is
+    ``confirmed_cache_ttl``, asked for or not; an API route's TTL is the one its own payload carried, so the request's."""
     from ouroboros.llm_attempt import cache_ttl_seconds
 
     usage = getattr(ctx, "_accumulated_usage", None)
     if not isinstance(usage, dict):
         return {}
     previous = usage.get("_last_round_cache_usage")
-    finished = previous.get("finished_at") if isinstance(previous, dict) else None
-    facts = {}
+    previous = previous if isinstance(previous, dict) else {}
+    finished, facts = previous.get("finished_at"), {}
     if type(finished) in (int, float):
         try:
             facts["finished_at"] = datetime.fromtimestamp(finished, timezone.utc).isoformat()
         except (OverflowError, OSError, ValueError):
             pass  # an unusable timestamp proves no response age
-    ttl = str(usage.get("_last_prompt_cache_ttl") or "").strip().lower()
-    if cache_ttl_seconds(ttl) is not None:
-        facts["request_cache_ttl"] = ttl
-    return facts
+    carried = "" if previous.get("provider") == "claudexor" else usage.get("_last_prompt_cache_ttl")
+    ttls = {"request_cache_ttl": previous.get("requested_cache_ttl") or carried,
+            "confirmed_cache_ttl": previous.get("confirmed_cache_ttl")}
+    return facts | {name: str(ttl).strip().lower() for name, ttl in ttls.items() if cache_ttl_seconds(ttl) is not None}
 
 
 def _publish_wake_facts(ctx: Any, descriptor: dict[str, Any], woke_by: str, payload: dict[str, Any],
@@ -1067,7 +1068,7 @@ def _publish_wake_facts(ctx: Any, descriptor: dict[str, Any], woke_by: str, payl
     """Whole-sleep facts at the ONE durable publication point, every status (terminal
     included), before ``pending_wake`` is stored, so a replay repeats the recorded facts
     exactly: when the wait was armed, the time since arming, the mode and what woke it.
-    The previous response's timestamp and request TTL are separate, not cache state.
+    The previous response's timestamp and cache TTLs are separate, not cache state.
     A quiet read (an inspection's too) drops its own ``waited_sec``/``quiet_for_sec`` and its
     generic keep-watching/cancel note; a run paused on its question keeps the PAUSED note."""
     armed = descriptor.get("armed_epoch")

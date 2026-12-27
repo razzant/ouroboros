@@ -776,6 +776,7 @@ def test_a_restored_leads_rebind_narrows_the_view_to_mains_size(tmp_path, monkey
 # --- A real Main loop on the source: its role window 1,000,000 and no fallback model ----------------------------------
 
 OVERFLOW = _refused("context_overflow", "The conversation exceeds the model's context window.", {
+    "terminalReason": "prompt_too_long",  # the provider's own refusal: its CLI's check never sees the system prompt
     "failure": {"cause": "context_overflow", "scope": "request", "generation": "not_started"}})
 COMPACTED = _answered(message=None, outcome="incomplete", problem={  # its CLI shortened the conversation by itself
     "code": "context_overflow", "message": "Claude Code compacted the conversation instead of sending it; the reply is "

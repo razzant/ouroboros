@@ -28,9 +28,8 @@ binds to its sends judges a redo like any send. When no redo is left, the
 typed `model_substituted` refusal reaches the caller, whose configured
 fallback chain owns what happens next.
 
-The budget is its own counter, never the transport's no-start preparation
-loop: a repair fixes a request that was never sent, while a redo spends a
-fresh generation on an answer that already arrived.
+The budget is its own, never the no-start preparation loop's: a repair fixes a
+request that was never sent, a redo buys a fresh generation. One call can need both.
 
 ## Asking again after a vendor refused one account's quota
 
@@ -65,9 +64,10 @@ import copy
 import datetime
 import hashlib
 import json
+import logging
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
-from ouroboros.usage_accounting import PhysicalAttemptPreparationFailed
+from ouroboros.usage_accounting import PhysicalAttemptPreparationFailed, current_physical_attempt_context
 # The typed field-refusal reader lives with the other provider-answer readers, outside the llm_* leaf graph.
 from ouroboros.size_refusal import (  # noqa: F401 -- re-exported for the loop and its tests
     _STATUSLESS_FORMAT_CODE, UNREPAIRABLE_FIELD_CODES, request_parameter_refusal,
@@ -83,8 +83,6 @@ from ouroboros.failure_classification import (  # noqa: E402, F401
     _AVOID_PROFILES, avoid_profiles_scope, sync_round_avoid_profiles,
 )
 _FAILED_PROFILE = contextvars.ContextVar("claudexor_failed_profile", default=())
-_PROCESSING_REPLACEMENT: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
-    "claudexor_processing_replacement", default=None)
 _PER_SUBJECT_REFUSALS = frozenset({
     "auth_required", "auth_refresh_failed", "credential_unusable", "provider_refused",
     "rate_limited", "subscription_window_exhausted",
@@ -94,47 +92,30 @@ _NON_PROVIDER_FAILURES = frozenset({
 })
 
 
-def _processing_replacement_key(target: dict, payload: dict, role: str) -> tuple:
-    account = payload["account"]
-    return (target.get("connection") or "", payload["source"], payload["model"], role,
-            account["mode"], account.get("profileId"), target.get("processing_preference"))
-
-
-@contextlib.contextmanager
-def replacing_processing_repair(key: tuple | None) -> Iterator[None]:
-    """An unsent Max's authorized tier repair may go in its own Low replacement, not a later retry or role."""
-    token = _PROCESSING_REPLACEMENT.set(key)
-    try:
-        yield
-    finally:
-        _PROCESSING_REPLACEMENT.reset(token)
-
-
 def _profile_key(target: dict, parameters: dict) -> tuple:
     return (parameters.get("cache_affinity"), target["source"], target["resolved_model"])
 
-def failed_account_preference(target: dict, parameters: dict) -> str:
+def failed_account_preference(target: dict, parameters: dict, *, consume: bool = False) -> str:
     failed = _FAILED_PROFILE.get()
-    return failed[3] if len(failed) == 4 and failed[:3] == _profile_key(target, parameters) else ""
-
-def take_failed_account_preference(target: dict, parameters: dict) -> str:
-    profile = failed_account_preference(target, parameters)
-    if profile:
+    if len(failed) != 4 or failed[:3] != _profile_key(target, parameters):
+        return ""
+    if consume:
         _FAILED_PROFILE.set(())
-    return profile
+    return failed[3]
 
 def avoided_account_profiles(target: dict, parameters: dict, *, consume: bool = False) -> frozenset[str]:
+    """Accounts no Auto send prefers: those that failed, and those that gave this round another model's answer."""
     key, scope = _profile_key(target, parameters), _AVOID_PROFILES.get()
     profiles = scope.get(key, frozenset()) if isinstance(scope, dict) else frozenset()
-    legacy = (take_failed_account_preference if consume else failed_account_preference)(target, parameters)
-    return profiles | ({legacy} if legacy else frozenset())
+    legacy = failed_account_preference(target, parameters, consume=consume)
+    other = _kept(parameters.get("model_turn_state"))[2].get(str(target.get("usage_model") or "")) or ()
+    return profiles | {row["account"] for row in other} | ({legacy} if legacy else frozenset())
 
 def clear_avoided_profiles(target: dict, parameters: dict) -> None:
     key, scope = _profile_key(target, parameters), _AVOID_PROFILES.get()
     if isinstance(scope, dict) and key in scope:
         _AVOID_PROFILES.set({k: v for k, v in scope.items() if k != key})
-    if failed_account_preference(target, parameters):
-        _FAILED_PROFILE.set(())
+    failed_account_preference(target, parameters, consume=True)
 
 
 _IDENTITY = ("source", "model", "credentialProfileId", "accountFingerprint")
@@ -297,34 +278,28 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     account), else the account an Auto ``plan`` was built on (``plan_account``), else the account that answered the
     last Auto call of ``work`` on this route (``answered_on_auto``; ``work`` carries its plan too), else none; it is
     named as ``preferredProfileId``, a preference the engine may overrule, never a pin. The account that just failed is
-    preferred by nothing (read here; ``consume`` spends it, which only a dispatch does), nor after a redo or re-ask
-    (``_no_account_preference``); a correlated retry is built without this function and names no account.
+    preferred by nothing (read here; ``consume`` spends it, which only a dispatch does), nor is any after a redo or re-ask
+    in the same call (``_no_account_preference``); a correlated retry is built without this function and names no account.
     A preferred profile without a fingerprint stays advice; only a complete route is an identity.
     A role's pin belongs to its configured source on its engine (``model_role_option`` with the actual send model).
     """
+    from ouroboros.compatible_profiles import check_active_forced_retry_after
     from ouroboros.llm_observability import answered_on_auto
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+    from ouroboros.llm_route_options import send_account_pin
 
     override = parameters.get("model_account_override")
-    if override is not None and not isinstance(override, str):
-        raise ValueError("model_account_override must be a profile name, empty Auto, or None")
+    if override is not None and not isinstance(override, str): raise ValueError("model_account_override must be a profile name, empty Auto, or None")
     role, plan = parameters.get("model_role", ""), getattr(work, "context_fit_plan", plan)
-    pin = override.strip() if override is not None else model_role_option(  # a network send: no label makes it local
-        MODEL_ACCOUNTS_KEY, role, model=target.get("usage_model"), use_local=False)
+    pin = send_account_pin(role, target.get("usage_model"), override)  # a network send: no label makes it local
+    if not parameters.get("prospective"): check_active_forced_retry_after(role, str(target.get("usage_model") or ""), False, pin, account=override)
     avoided = avoided_account_profiles(target, parameters, consume=consume)
-    answered = next((route for route in (((message.get("nativeContinuation") or {}).get("route") or {})
-                                         for message in reversed(messages) if isinstance(message, dict))
-                     if route.get("source") == target["source"] and route.get("model") == target["resolved_model"]), None)
+    answered = next((route for route in (((message.get("nativeContinuation") or {}).get("route") or {}) for message in reversed(messages) if isinstance(message, dict)) if route.get("source") == target["source"] and route.get("model") == target["resolved_model"]), None)
     if pin:
         held = answered if answered is not None else getattr(plan, "model_route", None)
         return {"mode": "pin", "profileId": pin}, (_identity(held) if (held or {}).get("credentialProfileId") == pin else {})
-    route = {} if parameters.get("_no_account_preference") else (
-        answered if answered is not None else {} if getattr(plan, "account_pin", "")
-        else plan_account(plan, target, role, require_window_proof=False) or answered_on_auto(work, target, role))
+    route = {} if parameters.get("_no_account_preference") else (answered if answered is not None else {} if getattr(plan, "account_pin", "") else plan_account(plan, target, role, require_window_proof=False) or answered_on_auto(work, target, role))
     profile = str(route.get("credentialProfileId") or "")
-    if not profile or profile in avoided:
-        return {"mode": "auto"}, {}
-    return {"mode": "auto", "preferredProfileId": profile}, _identity(route)
+    return ({"mode": "auto"}, {}) if not profile or profile in avoided else ({"mode": "auto", "preferredProfileId": profile}, _identity(route))
 
 
 def says_nothing_about_the_account(error: Any) -> bool:
@@ -404,13 +379,9 @@ def received_parameter_refusal(failure: dict) -> bool:
                  or (stamped == _STATUSLESS_FORMAT_CODE and status in (None, 0))))
 
 
-def _acting_parameter_failure(usage: dict) -> dict:
-    return (usage.get("_acting_route_failure", usage.get("_last_llm_failure")) or {})
-
-
 def recap_parameter_failure(usage: dict) -> dict:
     """Snapshot the deciding field refusal before the next logical call clears the last-attempt slots."""
-    failure = _acting_parameter_failure(usage)
+    failure = usage.get("_acting_route_failure", usage.get("_last_llm_failure")) or {}
     return failure if received_parameter_refusal(failure) else {}
 
 
@@ -485,6 +456,13 @@ def stamp_substitutions(accumulated_usage: dict, error: Any) -> None:
         }]
 
 
+def round_substitutions(accumulated_usage: dict) -> list[dict]:
+    """What the owner is told: the last call's own substitutions, then the last answer discarded for each model the
+    round asked, whatever model or failure ended it. ``_model_substitutions`` itself speaks of the answering route."""
+    asked = (accumulated_usage.get(REDONE_ROUND_KEY) or {}).get("asked") or {}
+    return [*(accumulated_usage.get("_model_substitutions") or ()), *(rows[-1] for rows in asked.values() if rows)]
+
+
 def substitution_fact(result: dict) -> dict | None:
     """The engine's typed fact that ANOTHER model answered this request.
 
@@ -503,9 +481,7 @@ def _redo_allowed(payload: dict) -> str:
     """Empty when the same round may be asked again, else why it may not be.
 
     A pin names ONE account, so re-asking it is the same account and the same
-    answer; the caller's configured model fallback owns that case. The check a
-    round binds to its sends runs before each of them, so it judges the new ask
-    itself; one it refuses ends as the first refusal (``first_refusal_stands``).
+    answer; the caller's configured model fallback owns that case.
     """
     from ouroboros.llm_attempt import physical_attempt_headroom
 
@@ -527,47 +503,60 @@ def _redo_allowed(payload: dict) -> str:
     return ""
 
 
-def _discard(invocation: Any, fact: dict, result: dict,
-             disposition: str, redo: int, redos: int) -> dict:
-    """Keep the paid generation reconstructible, then refuse it as this round's answer.
+# In the loop's usage: its latest round another model answered, ``{"round": its ID, "asked": {model: its discarded answers}}``.
+REDONE_ROUND_KEY = "_model_redone_round"
 
-    The bytes stay retained and acknowledged exactly as an accepted answer's
-    would be, because a discarded answer is still evidence of what the horizon
-    was. What it does NOT do is become the round: no turn state is adopted from
-    it, no tool call runs, and the caller builds the next request with no
-    account preference, so the engine's selection is free to land elsewhere.
-    """
-    route = result.get("route") or {}
-    usage = result.get("usage") or {}
-    # A discarded answer is only evidence while its bytes are reachable. Say
-    # what custody it actually has instead of assuming retention and the ACK
-    # both worked; a durable row that hid a failed one would be a false receipt.
-    custody = invocation.acknowledge() if invocation.response_ref else {"state": "absent"}
-    recorded = append_jsonl(invocation.root / "logs" / "events.jsonl", {
-        "ts": utc_now_iso(), "type": "model_served_mismatch", "task_id": invocation.task_id,
-        "model_role": invocation.role, "operation_id": invocation.operation_id,
-        "physical_attempt_id": invocation.invocation_id, "disposition": disposition,
-        "redo": redo, "redos": redos, **fact, "route": copy.deepcopy(route),
-        "discarded_usage": {key: usage.get(key) for key in
-                            ("input_tokens", "output_tokens", "cached_input_tokens")},
-        "result_custody": copy.deepcopy(custody),
-    })
-    return {**custody, **({} if recorded else {"event_recorded": False})}
+
+def _kept(slot: Any) -> tuple[dict | None, str, dict]:
+    """``(memory, round, {model: its discarded answers})``: the round's own in the loop's usage, else, for a caller
+    without a turn (``ModelTurnState``) or a round, what its one call keeps over its waits."""
+    from ouroboros.model_wait import WAITED_CALL
+
+    round_id = getattr(current_physical_attempt_context(), "round_id", "") if slot is not None else ""
+    memory = getattr(slot, "usage", None) if round_id else WAITED_CALL.get()
+    kept = (memory or {}).get(REDONE_ROUND_KEY) or {}
+    return memory, round_id, kept["asked"] if kept and kept["round"] == round_id else {}
+
+
+def choose_again(usage: dict, model: str, account: str) -> None:
+    """The human named ``account`` for ``model`` on a card: only its own earlier answers no longer refuse it (``refuse_spent``)."""
+    for row in ((usage.get(REDONE_ROUND_KEY) or {}).get("asked") or {}).get(model) or ():
+        row["chosen_again"] = row["account"] == account
 
 
 class SubstitutionBudget:
-    """One call's budget for re-asking a round that ANOTHER model answered.
+    """The redos of a round that ANOTHER model answered: a loop's round has one budget for each model it asks, a caller
+    without a turn has one for each call, its waits included.
 
-    Its own counter, never the preparation loop's: a no-start repair fixes the
-    request that was never sent, while this spends a fresh generation on an
-    answer that already arrived. Both axes can occur in one call.
+    A round can take several calls: its engine was silent or replaced, a quota was waited for, a Pause ended, or another
+    model was tried in between. The discarded answers themselves are kept for the later ones, in the usage every saved
+    state holds: they are the count, the accounts not to prefer again (``avoided_account_profiles``) and what the
+    accepted answer discloses. The next round's first one replaces them.
     """
 
-    def __init__(self, error: type) -> None:
-        self.error = error
+    def __init__(self, error: type, slot: Any = None, model: str = "") -> None:
+        self.error, self.model = error, model
+        self.memory, self.round_id, self.asked = _kept(slot)
         self.redos = config.get_model_substitution_redos()
-        self.used = 0
-        self.discarded: list[dict] = []
+        self.discarded = self.asked.get(model) or []
+        self.refusal: Any = None  # of this call's own last discarded answer
+
+    def refuse_spent(self, role: str, account: dict) -> None:
+        """The last answer this round may buy from this model is already discarded: nothing is sent. An account pinned
+        since that gave none of them, or named again since on a card, is a new choice of the human's: it is asked once."""
+        pin = account.get("profileId") if account.get("mode") == "pin" else ""
+        tried = [row for row in self.discarded if pin and row["account"] == pin and not row.get("chosen_again")]
+        once = any(row["disposition"] == "pinned_account" for row in tried)
+        if once or (len(self.discarded) > self.redos and (tried or not pin)):
+            raise self._refusal((tried or self.discarded)[-1], "pinned_account" if once else "redos_exhausted",
+                                model_role=role)
+
+    def stands_over(self, unreached: bool) -> None:
+        """A call no round remembers, whose redo then reached no engine (``unreached``), ends as the answer it discarded:
+        its caller would ask again as a new call, with all the redos anew and no word of the answer already paid for."""
+        if unreached and self.refusal is not None and not self.round_id:
+            self.refusal.problem["context"]["reason"] = "engine_not_reached"
+            raise self.refusal from None
 
     def disclose(self, answer: tuple[dict, dict]) -> tuple[dict, dict]:
         """Carry the discarded generations into the accepted answer's usage row.
@@ -592,36 +581,55 @@ class SubstitutionBudget:
         fact = substitution_fact(result)
         if fact is None:
             return None
-        account = str((result.get("route") or {}).get("credentialProfileId") or "")
+        account = str((result.get("route") or {}).get("credentialProfileId")
+                      or (invocation.payload.get("account") or {}).get("profileId") or "")  # a pin's own name
         again = account and any(row["account"] == account for row in self.discarded)
         reason = _redo_allowed(invocation.payload) or (
-            "" if self.used < self.redos and not again else "redos_exhausted")
+            "" if len(self.discarded) < self.redos and not again else "redos_exhausted")
         if not reason and single_physical_send_active():
             reason = "send_budget_spent"
-        self.used += 1
-        self.discarded.append({**fact, "account": account, "disposition": reason or "redo"})
-        custody = _discard(invocation, fact, result, reason or "redo", self.used, self.redos)
-        self.discarded[-1]["result_custody"] = custody
-        refusal = _refusal(self, invocation, fact, result, reason or "admitted_candidate", self.used - 1)
+        row = {**fact, "account": account, "disposition": reason or "redo"}
+        self.discarded.append(row)
+        if self.memory is not None:
+            self.asked = {**self.asked, self.model: self.discarded}
+            self.memory[REDONE_ROUND_KEY] = {"round": self.round_id, "asked": self.asked}
+        row["result_custody"] = self._discard(invocation, row, result)
+        self.refusal = self._refusal(
+            fact, reason or "admitted_candidate", model_role=invocation.role,
+            operation_id=invocation.operation_id, route=result.get("route") or {})
+        if invocation.capture is not None:
+            self.refusal.physical_attempt_capture = invocation.capture
         if reason:
-            raise refusal
-        return refusal
+            raise self.refusal
+        return self.refusal
 
+    def _discard(self, invocation: Any, row: dict, result: dict) -> dict:
+        """Keep the paid generation reconstructible: retained and acknowledged exactly as an accepted answer is."""
+        usage = result.get("usage") or {}
+        # Say what custody it actually has: a durable row that hid a failed
+        # retention or ACK would be a false receipt.
+        custody = invocation.acknowledge() if invocation.response_ref else {"state": "absent"}
+        recorded = append_jsonl(invocation.root / "logs" / "events.jsonl", {
+            "ts": utc_now_iso(), "type": "model_served_mismatch", "task_id": invocation.task_id,
+            "model_role": invocation.role, "operation_id": invocation.operation_id,
+            "physical_attempt_id": invocation.invocation_id, "disposition": row["disposition"],
+            "redo": len(self.discarded), "redos": self.redos, "requested": row["requested"], "observed": row["observed"],
+            "route": copy.deepcopy(result.get("route") or {}),
+            "discarded_usage": {key: usage.get(key) for key in
+                                ("input_tokens", "output_tokens", "cached_input_tokens")},
+            "result_custody": copy.deepcopy(custody),
+        })
+        return {**custody, **({} if recorded else {"event_recorded": False})}
 
-def _refusal(budget: "SubstitutionBudget", invocation: Any, fact: dict,
-             result: dict, reason: str, redos: int) -> Exception:
-    """The typed refusal a caller sees once no further redo is available."""
-    error = budget.error({
-        "code": "model_substituted",
-        "message": (f"The route answered with {fact['observed']} instead of the requested "
-                    f"{fact['requested']}; the answer was not accepted."),
-        "context": {"requested_model": fact["requested"], "observed_model": fact["observed"],
-                    "reason": reason, "redos": redos},
-    }, model_role=invocation.role, operation_id=invocation.operation_id,
-        route=result.get("route") or {})
-    if invocation.capture is not None:
-        error.physical_attempt_capture = invocation.capture
-    return error
+    def _refusal(self, fact: dict, reason: str, **told: Any) -> Any:
+        """The typed refusal a caller sees once no further redo is available."""
+        return self.error({
+            "code": "model_substituted",
+            "message": (f"The route answered with {fact['observed']} instead of the requested "
+                        f"{fact['requested']}; the answer was not accepted."),
+            "context": {"requested_model": fact["requested"], "observed_model": fact["observed"],
+                        "reason": reason, "redos": len(self.discarded) - 1},
+        }, **told)
 
 
 class AccountRotation:
@@ -765,12 +773,9 @@ def capability_notice(problem: dict) -> tuple[str, str] | None:
 class CapabilityRetry:
     """One engine-granted differential operation, inside the existing send loop.
 
-    The engine grants it with ``retryOnOtherAccount=true`` for a refusal before
-    generation that it attributes to the account, whatever the code; the host adds
-    only its own custody facts. Unlike a substitution redo this preserves every
-    generation input, including the already-stamped clock. The engine owns marks,
-    bound history and the alternative; after the one correlated operation the chain
-    stops, so no rotation, processing or native repair stacks on it.
+    The engine's grant counts whatever the refusal's code; the host adds only its own
+    custody facts. The already-stamped clock goes again too, unlike in a redo, and no
+    rotation, processing or native repair stacks on this operation.
     """
 
     def __init__(self) -> None:
@@ -806,13 +811,13 @@ class CapabilityRetry:
         self.announce(invocation, error)
         return None
 
-    def ends_chain(self, error: Any) -> bool:
-        """After the correlated operation, or for a capability refusal, nothing re-asks."""
-        return self.original is not None or error.code == "model_capability_refused"
-
     @staticmethod
     def announce(invocation: Any, error: Any) -> None:
         announce_capability_refusal(error, drive_root=invocation.root)
+
+    def ends_chain(self, error: Any) -> bool:
+        """After the correlated operation, or for a capability refusal, nothing re-asks."""
+        return self.original is not None or error.code == "model_capability_refused"
 
     def disclose(self, answer: tuple[dict, dict]) -> tuple[dict, dict]:
         message, usage = answer
@@ -855,6 +860,16 @@ def _enqueue_owner_route_notice(*, root: Any, delivery_id: str, text: str,
     enqueue_terminal_delivery_outcome(root, payload, event_queue=event_queue)
 
 
+def _work_label(root: Any, task_id: str, task: Any, **options: str) -> str:
+    """The name of the work a notice speaks of. The notice outranks it: a name that cannot be read is left out."""
+    try:
+        from ouroboros.projects_registry import task_presentation_snapshot
+
+        return task_presentation_snapshot(root, task_id, task=task, **options).get("target_label") or ""
+    except Exception:
+        return ""
+
+
 def announce_capability_refusal(error: Exception, *, drive_root: Any) -> None:
     """One owner notice per account/model episode when no account can serve a model.
 
@@ -875,17 +890,11 @@ def announce_capability_refusal(error: Exception, *, drive_root: Any) -> None:
         return
     delivery_id, text = notice
     root = owner.canonical_root or drive_root
-    try:
-        from ouroboros.projects_registry import task_presentation_snapshot
-
-        label = task_presentation_snapshot(root, owner.task_id, task=owner.task).get("target_label") or ""
-    except Exception:
-        label = ""  # the notice outranks its label
+    label = _work_label(root, owner.task_id, owner.task)
     try:
         _enqueue_owner_route_notice(root=root, delivery_id=delivery_id, text=text,
                                     event_queue=owner.event_queue, label=label)
     except Exception:
-        import logging
         logging.getLogger(__name__).warning("Capability refusal notice could not be queued", exc_info=True)
 
 
@@ -908,17 +917,12 @@ def announce_api_connection_refusal(
     top-level phrase so Telegram Bot Chat and headless CLI show why the key failed, while raw details stay behind
     ``details``. Returns True if queued.
     """
-    import hashlib
-    import logging
-
     from ouroboros import host_notice, route_health
     from ouroboros.provider_connections import PROVIDER_KINDS, connection_id
     from ouroboros.provider_models import parse_model_route
 
-    if not drive_root or not model:
-        return False
     fail = dict(failure or {})
-    if fail.get("use_local") is True:
+    if not drive_root or not model or fail.get("use_local") is True:
         return False
     parsed = parse_model_route(str(model or ""), use_local=False)
     if not parsed.valid or parsed.kind not in PROVIDER_KINDS:
@@ -963,14 +967,7 @@ def announce_api_connection_refusal(
         detail_parts.append(f"upstream={upstream}")
     if words:
         detail_parts.append(f"provider={words}")
-    label = ""
-    if task_id:
-        try:
-            from ouroboros.projects_registry import task_presentation_snapshot
-
-            label = task_presentation_snapshot(drive_root, task_id, task=task, fallback="").get("target_label") or ""
-        except Exception:
-            label = ""
+    label = _work_label(drive_root, task_id, task, fallback="") if task_id else ""
     template = "{connection} refused this request ({reason})." if bound == "" else "{connection} is refusing requests ({reason})."
     if label:
         template += " First seen in {label}."
