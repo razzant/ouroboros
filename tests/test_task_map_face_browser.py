@@ -125,8 +125,7 @@ def test_a_helper_pressed_moves_nothing_and_every_way_home_brings_the_task_back(
             assert back["current"] and not back["reading"] and not back["face"] and back["taskShown"] and back["left"] == 0, (way, back)
             assert back["card"][3] == pytest.approx(rest["card"][3], abs=0.1), (way, rest["card"], back["card"])
             assert back["nameInRow"] is False and page.locator(f"{CARD} .chat-live-card.subagent[data-task-id='p-b'] .chat-live-summary > .chat-live-title").count() == 1
-            if way != "back" or not coarse:   # on a narrow card `‹` keeps the card's top, where the finger is, not the graph
-                assert _moved(rest, back)[0] <= (1.5 if coarse else 0.01), (way, _moved(rest, back))
+            assert _moved(rest, back)[0] <= (1 if coarse else 0.01), (way, _moved(rest, back))
             assert page.evaluate(maps.KEYS_AT) == {"back": "row p-a", "centre": f"centre {ROOT}"}.get(way, "row p-b"), way
 
 
@@ -142,6 +141,54 @@ def test_heights_that_no_written_style_says_exactly_settle_in_one_paint():
             _press(page, _row(page, member), True)
             read = _stands(page)
             assert read["face"] == member and _moved(rest, read)[0] <= 1, _moved(rest, read)
+
+
+RANGE = "() => { const f = document.querySelector('#chat-messages'); return f.scrollHeight - f.clientHeight; }"
+LONG = "The ledger of this shore disagrees with its page in three places, so I read both again line by line. "
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+@pytest.mark.parametrize("notes", [0, 30])
+def test_on_a_phone_a_helper_with_more_words_than_the_task_grows_upwards_from_the_graph(engine, notes):
+    """The words stand over the graph there. A helper that has more of them, or its open Details, moves the graph at no press and
+    on no way home, in a room that scrolls and in one with nothing to scroll, which gets just that way while it is read. A
+    message that comes meanwhile moves nothing either and is read at the feed's end as ever."""
+    playwright = _skip_without_smoke()
+    near = 1 if engine == "chromium" else 2   # Safari cuts a scroll to whole pixels, there and back
+    before = [("chat", {"role": "assistant", "text": f"An older answer {i}.", "content": f"An older answer {i}.", "ts": _at(f"21:{i:02d}"), "chat_id": 1}) for i in range(notes)]
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 390, 844 if notes else 1300, coarse=True) as room:
+        room["emit"](before)
+        page = _open_room(room, n=3, extra=[maps._reader(1, LONG * 2, "22:43")])
+        rest = _stands(page)
+        assert (page.evaluate(RANGE) > 200) is bool(notes) and (notes or page.evaluate(RANGE) == 0)
+        homes = [lambda: page.locator(BACK).tap(), lambda: page.keyboard.press("Escape"), lambda: _row(page, "p-b").tap(),
+                 lambda: page.locator(f"{CARD} .task-map-hub").tap()]
+        for details in (False, True):
+            for home in homes:
+                _row(page, "p-b").tap()
+                read = _stands(page)
+                assert read["face"] == "p-b" and read["card"][3] > rest["card"][3] + 15 and _moved(rest, read)[0] <= near, _moved(rest, read)
+                if details and page.locator(f"{FACE} > .chat-live-timeline:visible").count() == 0:
+                    page.locator(f"{FACE} [data-live-disclosure]").tap()
+                    assert _moved(rest, _stands(page))[0] <= near
+                _row(page, "p-a").tap()
+                assert _moved(rest, _stands(page))[0] <= near
+                _row(page, "p-b").tap()
+                assert _moved(rest, _stands(page))[0] <= near
+                home()
+                back = _stands(page)
+                assert back["current"] and _moved(rest, back)[0] <= near, _moved(rest, back)
+                assert notes or page.evaluate(RANGE) == 0
+        _row(page, "p-b").tap()
+        read = _stands(page)
+        room["emit"]([("chat", {"role": "assistant", "content": "A word beside the work.", "ts": _at("22:59"), "chat_id": 1})])
+        said = page.locator(".chat-bubble", has_text="A word beside the work.")
+        said.wait_for()
+        assert _moved(read, _stands(page))[0] <= near
+        page.evaluate("() => { const f = document.querySelector('#chat-messages'); f.scrollTop = f.scrollHeight; }")
+        _settle(page)
+        at, floor = said.bounding_box(), page.locator("#chat-input-area").bounding_box()
+        assert at["y"] > 0 and at["y"] + at["height"] <= floor["y"] + 1, (at, floor)
 
 
 @pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])
@@ -200,6 +247,27 @@ def test_a_lead_pressed_moves_nothing_and_its_own_team_opens_from_its_card(engin
         deep = _stands(page)
         assert deep["face"] == "p-b1" and {"p-b0", "p-b1", "p-b2"} <= deep["graph"].keys() and "p-a" not in deep["graph"], deep
         assert page.locator(f"{CARD} .task-map-lead").text_content().startswith(maps.READERS[1][1]), deep
+        # The lead's name over its team's fork opens the lead's card, with a finger's whole target; its row has the keyboard.
+        name = page.locator(f"{CARD} .task-map-lead")
+        reach = name.evaluate("el => Math.max(el.getBoundingClientRect().height, parseFloat(getComputedStyle(el, '::after').height) || 0)")
+        assert name.get_attribute("aria-label") == f"Go to {maps.READERS[1][1]}" and (not coarse or reach >= 44), reach
+        _press(page, name, coarse)
+        led = _stands(page)
+        assert led["face"] == "p-b" and "p-a" in led["graph"] and page.evaluate(maps.KEYS_AT) == "row p-b", led
+        _press(page, door, coarse)
+        # Picked from the whole list too, where `‹` goes back to that list.
+        _press(page, roster.locator("[data-all]"), coarse)
+        _press(page, roster.locator('.task-map-member[data-member="p-b1"]'), coarse)
+        assert _stands(page)["face"] == "p-b1"
+        name.focus()
+        page.keyboard.press("Enter")
+        assert _stands(page)["face"] == "p-b" and page.evaluate(maps.KEYS_AT) == "row p-b"
+        page.keyboard.press("Escape")   # back to the list it was picked from, then to the lead, then home
+        while not _stands(page)["current"]:
+            page.keyboard.press("Escape")
+        _press(page, _row(page, "p-b"), coarse)
+        _press(page, door, coarse)
+        _press(page, roster.locator('.task-map-member[data-member="p-b1"]'), coarse)
         # The centre is the task's own token, and it says so.
         assert page.locator(f"{CARD} .task-map-hub").get_attribute("aria-label").startswith("Root: Shores of Lake Orla")
         _press(page, page.locator(BACK), coarse)
@@ -387,6 +455,10 @@ def test_the_face_says_time_tokens_price_and_two_steps_of_the_helper_read_and_mo
         assert page.locator(STEPS).all_inner_texts() == ["Read queue.py", "Ran npm test, exit 1"]
         assert _run(page) == "46 min · 1.3M tokens · $5.20"
         assert _moved(read, now)[0] <= (1 if coarse else 0.01), _moved(read, now)
+        # Its model and its Stop share the last row, so with two steps the card is as high as it stood.
+        foot = page.evaluate("""sel => ['.card-model-fact, .chat-live-meta-text', '[data-cancel-run]'].map((s) => {
+            const b = document.querySelector(`${sel} > .chat-live-foot`).querySelector(s).getBoundingClientRect(); return b.top + b.height / 2; })""", FACE)
+        assert abs(foot[0] - foot[1]) < 6, foot
         # A session of Claude Code or Codex still open: a tracked part, and no tokens. A lead's log is not read.
         _press(page, _row(page, "p-b"), coarse)
         assert _stands(page)["face"] == "p-b" and _run(page) == "46 min · Tracked: $0.04"
@@ -399,7 +471,8 @@ def test_the_face_says_time_tokens_price_and_two_steps_of_the_helper_read_and_mo
 @pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])
 def test_the_face_stops_its_own_helper_and_escape_closes_its_menu_first(engine, width, height, coarse):
     """`Stop this one…` stands on the helper's card alone and sends the Stop of that helper; the task's own Stop comes back with
-    the task's words. Escape closes the open menu before it is the way home."""
+    the task's words. Escape closes the open menu before it is the way home. The press takes the button from the keyboard,
+    which stands on `‹` then: Escape goes home and leaves the Project's panel around the card open."""
     playwright = _skip_without_smoke()
     sent = []
 
@@ -425,8 +498,21 @@ def test_the_face_stops_its_own_helper_and_escape_closes_its_menu_first(engine, 
         after = _stands(page)
         assert sent == [("p-b/cancel", "")] and after["face"] == "p-b", sent
         assert _moved(read, after)[0] <= (1 if coarse else 0.01), _moved(read, after)
-        _press(page, page.locator(BACK), coarse)
+        assert page.evaluate(maps.KEYS_AT) == "Back"
+        page.evaluate("""async () => { const { createLayerStack } = await import('/static/modules/layers.js');
+            window.left = 0; createLayerStack({ shell: true }).push({ id: 'a-project', el: document.body.firstElementChild, modal: false, focus: false, onClose: () => { window.left += 1; } }); }""")
+        page.keyboard.press("Escape")
         assert _stands(page)["taskShown"] and "Cancelling" not in page.locator(f"{CARD} > .chat-live-summary-button [data-live-phase]").inner_text()
+        assert page.evaluate("() => window.left") == 0
+        # What withdraws a control the keyboard is on, an outage or the end, leaves it on the way home too.
+        _press(page, _row(page, "p-c"), coarse)
+        _stands(page)
+        button.focus()
+        room["emit"]([maps._reader(2, "Done here.", "22:51", "completed", status="completed", result="Done here."), _done("p-c", _at("22:51"))])
+        page.wait_for_function("sel => !document.querySelector(sel)", arg=f"{FACE} > .chat-live-foot [data-cancel-run]")
+        assert page.evaluate(maps.KEYS_AT) == "Back" and _stands(page)["face"] == "p-c"
+        page.keyboard.press("Escape")
+        assert _stands(page)["taskShown"] and page.evaluate("() => window.left") == 0
 
 
 @pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])

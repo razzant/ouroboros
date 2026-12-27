@@ -135,7 +135,7 @@ import {
 } from './chat_render_batch.js';
 import { batch, measure } from './layout_batch.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
-import { createTaskMaps } from './task_map.js';
+import { createTaskMaps, keepKeyboard } from './task_map.js';
 import { archiveDoor } from './room_archive.js';
 import { placeToolDiagnostic, placeReplayedEvidence } from './verification_presentation.js';
 import {
@@ -672,7 +672,7 @@ export function createChatInstance({
 
     const quietCards = createQuietCards({ isMain, feed: messagesDiv, reading, place: ensureLiveCardVisible });
 
-    function withStableViewport(mutate, options) { return reading.mutate(mutate, options); }
+    function withStableViewport(mutate, options) { return keepKeyboard(() => reading.mutate(mutate, options)); }
     // Turned back into history, or on the way to a place: not following the newest message.
     const readingHistory = () => !reading.stick || reading.pending;
 

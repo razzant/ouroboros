@@ -19,6 +19,27 @@ import { tr } from './i18n.js';
 import { stepsOf } from './tool_steps.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 
+const HELPER = '.chat-live-card.subagent[data-task-map]';
+let writing = false, owed = null;
+
+/** A write of the chat's (`write`): where it takes the keyboard from a helper's card that shows (its Stop just pressed, a
+ *  control withdrawn, the helper gone), the keyboard stands on the way home there, else on the graph's centre, at the latest
+ *  with the map's next paint. So Escape goes on leading home, and never past the card to the page around it. */
+export function keepKeyboard(write) {
+    if (writing) return write();
+    const held = document.activeElement, task = held?.closest?.(HELPER)?.closest('.chat-live-card:not(.subagent)');
+    writing = true;
+    try { return write(); } finally {
+        writing = false;
+        const lost = task && (!held.isConnected || held.disabled || held.closest('[hidden], [data-map-place="off"]')), now = document.activeElement;
+        if (lost) owed = task;
+        const way = owed?.isConnected && (!now || now === document.body || lost && now === held)
+            ? owed.querySelector(`${HELPER} [data-back]`) || owed.querySelector('.task-map-hub') : null;
+        way?.focus({ preventScroll: true });
+        if (way || !lost && now && now !== document.body) owed = null;
+    }
+}
+
 const node = (tag, className) => Object.assign(document.createElement(tag), { className });
 const write = (el, html) => { if (el.dataset.said !== html) { el.innerHTML = html; el.dataset.said = html; } };
 
@@ -61,7 +82,8 @@ function closeFace(record) {
     record.paintMeta?.();
 }
 
-const selected = () => {
+/** The words the reader selected on the page, as four numbers and nodes a later selection is made of or compared with; null: none. */
+export const selected = () => {
     const s = document.getSelection?.();
     return s && !s.isCollapsed && s.rangeCount ? [s.anchorNode, s.anchorOffset, s.focusNode, s.focusOffset] : null;
 };
@@ -116,27 +138,44 @@ export function createFaces({ records, onBack, onFaceOpen }) {
 
     /** Before a paint writes: what the card put away loses, and what a press never takes from the card, as its reader left
      *  home (`home`: the paint draws the root's fork): its height and, on a narrow card, the height of the words over the
-     *  graph (`stand`). Both are let go there and at another width. */
+     *  graph (`stand`). Both are let go there, and stand by at another width (`on`): a scrollbar that comes or goes gives a
+     *  card its width back a moment later. */
     function hold(I, root, card, home) {
         if (card !== I.shown) keepReader(I.shown);
         const el = root.root;
         if (I.atHome && !home && !I.compact) I.floor = { width: el.clientWidth, height: getComputedStyle(el).height,
-            over: I.beside ? 0 : I.el.getBoundingClientRect().top - el.getBoundingClientRect().top };
-        else if (home || I.compact || I.floor?.width !== el.clientWidth) I.floor = null;
+            over: I.beside ? 0 : I.fork.getBoundingClientRect().top - el.getBoundingClientRect().top,
+            still: I.feed?.scrollHeight <= I.feed?.clientHeight };
+        else if (home || I.compact) I.floor = null;
+        if (I.floor) I.floor.on = I.floor.width === el.clientWidth;
         I.atHome = home;
-        const least = card !== root && I.floor ? I.floor.height : '';
+        const least = card !== root && I.floor?.on ? I.floor.height : '';
         if (el.style.minHeight !== least) el.style.minHeight = least;
     }
     /** On a narrow card the graph stands under the words: a helper with fewer of them leaves their room over its foot, so
-     *  the graph stays where it was. `under` reads its foot's height, `stand` writes the least height of its head and says
-     *  whether that changed it. */
-    const under = (I) => (I.shown?.face && !I.beside && I.floor ? I.shown.footEl.getBoundingClientRect().height : 0);
+     *  the graph stays where it was. `under` reads what stands between them, its foot and the name of the lead whose team
+     *  is drawn; `stand` writes the least height of its head and says whether that changed it. */
+    const under = (I) => (I.shown?.face && !I.beside && I.floor?.on ? I.shown.footEl.getBoundingClientRect().height
+        + I.fork.getBoundingClientRect().top - I.el.getBoundingClientRect().top : 0);
     function stand(I, foot) {
-        const face = I.shown?.face, least = face && foot && I.floor ? Math.max(0, I.floor.over - foot) : 0;
+        const face = I.shown?.face, least = face && foot && I.floor?.on ? Math.max(0, I.floor.over - foot) : 0;
         if (!face || Math.abs((face.least || 0) - least) < 0.01) return false;   // never by its written style, which rounds
         face.least = least;
         I.shown.summaryButtonEl.style.minHeight = least ? `${least}px` : '';
         return true;
+    }
+
+    /** On a narrow card a helper with more words than the root grows upwards from the graph, which takes a feed that scrolls:
+     *  one that stood `still`, with nothing to scroll, is given just that way for as long as the helper is read (style.css
+     *  --map-room). `grown` reads by how much the words over the graph outgrew home's, `room` writes it, 0 takes it back. */
+    const grown = (I, root) => (I.shown?.face && !I.beside && I.floor?.on && I.floor.still
+        ? I.fork.getBoundingClientRect().top - root.root.getBoundingClientRect().top - I.floor.over : 0);
+    function room(I, by = 0) {
+        const more = by > 0.5 ? by : 0;
+        if (Math.abs((I.room || 0) - more) < 0.5) return;
+        I.room = more;
+        if (more) I.feed?.style.setProperty('--map-room', `${more}px`); else I.feed?.style.removeProperty('--map-room');
+        I.feed?.toggleAttribute('data-map-room', more > 0);
     }
 
     /** Whether the stylesheet flows the shown card's words around its open fork: its head flows around floats then. Only a
@@ -174,5 +213,5 @@ export function createFaces({ records, onBack, onFaceOpen }) {
         if (!own) I.box.prepend(el); else if (flows) name.before(el); else card.footEl.after(el);
         if (saved) restoreSelection(document, el, saved);
     }
-    return { owns, show, hold, under, stand, flowing, banded, seat };
+    return { owns, show, hold, under, stand, grown, room, flowing, banded, seat };
 }
