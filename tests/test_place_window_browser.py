@@ -154,7 +154,7 @@ def test_a_key_a_menu_and_a_reload_meet_the_window_as_it_stands(shell_ui, tmp_pa
         page.keyboard.press('Tab')
         facts['opening'] = page.evaluate(at)
         page.wait_for_timeout(500)
-        page.locator('#files-list').click(button='right', position={'x': 30, 'y': 300})
+        page.locator('#files-list .files-entry').first.click(button='right')
         page.locator('.files-context-menu:visible').wait_for()
         page.locator('.place-close').click()
         page.wait_for_timeout(500)
