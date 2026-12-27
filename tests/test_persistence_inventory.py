@@ -980,12 +980,14 @@ def test_desktop_outbox_has_its_own_inventory_row(tmp_path):
         for cell in cells:
             tokens = _pattern_tokens(cell)
             if tokens:
-                named.update(path for path in _scoped_tokens(tokens) if path.endswith(".sqlite"))
+                named.update(path for path in _scoped_tokens(tokens)
+                             if path.endswith((".sqlite", ".sqlite3", ".db")))
         return named - paths
 
     assert not stale_databases(cells)
-    sibling = pathlib.PurePosixPath(db).with_name("old.sqlite")
-    assert stale_databases([f"`{db}`, `{sibling.name}`"]) == {sibling.as_posix()}
+    folder = pathlib.PurePosixPath(db).parent
+    cell = f"`{db}`, `corr`, `old.sqlite`, `old.{{sqlite3,db}}`"
+    assert stale_databases([cell]) == {f"{folder}/{name}" for name in ("old.sqlite", "old.sqlite3", "old.db")}
 
 
 def test_every_scanned_path_has_an_inventory_row():

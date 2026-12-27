@@ -444,6 +444,8 @@ def test_outbox_has_one_carrier_and_never_resends_a_crashed_send(skill, tmp_path
 def test_the_flag_is_never_cleared_by_an_older_check_after_a_newer_change(skill, tmp_path):
     """Two processes share the outbox. A check that found nothing owed holds the write lock until its file change is
     made, so another process's letter commits after it and sets the flag again: the watcher never sleeps on it."""
+    from ouroboros.store import busy
+
     st = skill.store
     box, other = st.Outbox(tmp_path / "state"), st.Outbox(tmp_path / "state")
     cid = box.begin(corr_id="dag-000000000003", program="codex", session_id="s")["corr_id"]
@@ -465,7 +467,9 @@ def test_the_flag_is_never_cleared_by_an_older_check_after_a_newer_change(skill,
                 conn.execute("BEGIN IMMEDIATE")
                 raced.append("committed in between")
                 conn.execute("ROLLBACK")
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not busy(exc, exact=True):
+                    raise
                 raced.append("waited")
             finally:
                 conn.close()
