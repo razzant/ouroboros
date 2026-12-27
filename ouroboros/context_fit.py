@@ -35,7 +35,7 @@ from ouroboros.context_measurement import (
 from ouroboros.context_layout import reference_doc_sections, whole_development_book
 from ouroboros.section_floor import (HostSection, RequiredBookPlacement, _governance_blocks as _section_governance, _system_blocks,
     capture_system_projection, kept_view, predicted_section, projection_fields, redrawn, render_governance, rendered_texts,
-    lowered_maps, replay_book_maps, section_views, with_program_history, yield_for_book)
+    lowered_maps, replay_book_maps, retained_once, section_views, with_program_history, yield_for_book)
 from ouroboros.reference_books import ReferenceBook
 from ouroboros import context_budget, density_identity
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
@@ -1244,8 +1244,9 @@ def build_context_fit_plan(
         return replace(plan, tool_frame=tool_frame), state
 
     saved = (core.held_note_resume or {}).get("tool_frame") if tool_registry is not None else None
-    plan, state = built(saved if saved in TOOL_FRAMES else "")  # another version may have saved a frame I do not know
-    return lighter_start(plan, tool_schemas, tool_registry, lambda frame: built(frame, state)[0])
+    with retained_once():
+        plan, state = built(saved if saved in TOOL_FRAMES else "")  # another version may have saved a frame I do not know
+        return lighter_start(plan, tool_schemas, tool_registry, lambda frame: built(frame, state)[0])
 
 
 def _fitted_start(
