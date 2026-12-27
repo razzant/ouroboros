@@ -23,7 +23,7 @@ test('each navigation tells the rooms on screen what covers them, and which of t
             gone: () => null, arrived: () => null, giveBack() {} },
         document: { hidden: false, body: { classList: { toggle() {} } }, querySelectorAll: () => [] },
         // The rest of the same sync, not asked about here.
-        shellMotion: { syncScene: () => false, settled: () => null }, layers: { batch() {} }, projectsNav: { markPinGroup() {} },
+        shellMotion: { syncRoom: () => false, settled: () => null }, layers: { batch() {} }, projectsNav: { markPinGroup() {} },
         isStackLayout: () => false, syncDrawerScrim() {}, syncSidebarInert() {}, updateUnreadBadge() {}, shownRoom: () => null,
         focusAfterProjectClosed() {}, primarySidebar: null, projectPanel: null, shownProjectId: null, fading: false, sheet: false });
     const placeOpen = () => context.state.activePage !== 'chat';

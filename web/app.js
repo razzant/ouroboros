@@ -451,8 +451,7 @@ function syncNavigationState(resample = false) {
     coverRooms();
     const drawerOpen = Boolean(navState.mobileDrawerOpen), placeOpen = placeWindow.isOpen();
     const uncovering = placeWindow.gone();  // a closed window's way out: it covers the rooms until then
-    // A place lies over the rooms and moves neither.
-    const exposureChanged = shellMotion.syncScene({ page: 'chat', project: activeProjectId || null }, drawerOpen, projectPanel);
+    const exposureChanged = shellMotion.syncRoom(activeProjectId || '', drawerOpen, projectPanel);
     document.body.classList.toggle('nav-drawer-open', drawerOpen);
     primarySidebar?.classList.toggle('open', drawerOpen);
     document.querySelectorAll('[data-mobile-nav-toggle]').forEach((button) => {
