@@ -145,7 +145,7 @@ test('pressing an already open Project closes its drawer, while callers may keep
     const context = vm.createContext({ projectNavigationGeneration: 0,
         navState: { activeProjectId: 'p1', mobileDrawerOpen: true },
         setMobileDrawerOpen: (open) => { calls.push(open); context.navState.mobileDrawerOpen = open; },
-        closeProjectPanel: () => calls.push('project'),
+        closeProjectPanel: () => calls.push('project'), placeWindow: { isOpen: () => false },
     });
     vm.runInContext(liftApp('openProjectPanel'), context);
     await context.openProjectPanel({ id: 'p1' }, { openOnly: true });

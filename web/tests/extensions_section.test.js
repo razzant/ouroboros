@@ -97,10 +97,13 @@ function sectionWorld(t, { wide = false, draft = false, realTools = false } = {}
     registerSettingsPage('test-accounts', fake('Accounts'));
     registerSettingsPage('test-voice', fake('Voice'));
     let settings, section;
-    // commitPage is synchronous in app.js. Restore does not go through navigation or recapture an origin.
-    const commitPage = (name, options = {}) => {
-        if (state.activePage !== name) {
-            state.activePage = name;
+    // commitPage is synchronous in app.js: the page on top, the returns (`turn`), then the page hears that it is shown.
+    // Restore does not go through navigation or recapture an origin.
+    const commitPage = (name, options = {}, turn = () => {}) => {
+        const changing = state.activePage !== name;
+        state.activePage = name;
+        turn();
+        if (changing) {
             env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: name, reveal: Boolean(options.reveal) } }));
         }
         options.enter?.();
@@ -130,10 +133,10 @@ function sectionWorld(t, { wide = false, draft = false, realTools = false } = {}
             if (idx >= 0) beforeLeave.splice(idx, 1);
         };
     };
-    const navigation = createPageNavigation({ layers, doc: env.document, canLeave: (key) => canLeavePage(key, state, beforeLeave), land,
-        capture: opener => capturePagePlace({ state, navState: {}, settingsControls: settings, skillsControls: section,
+    const navigation = createPageNavigation({ layers, doc: env.document, page: () => state.activePage, canLeave: (key) => canLeavePage(key, state, beforeLeave), land,
+        capture: opener => capturePagePlace({ state, navState: {}, settingsControls: settings, skillsControls: section, rooms: { settle() {} },
             doc: env.document, commitPage, restorePlaces: { capture: (_root, target) => () => target?.focus?.() } }, opener) });
-    const showPage = (name, options = {}) => navigation.go(options.key || name, () => commitPage(name, options), options);
+    const showPage = (name, options = {}) => navigation.go(options.key || name, (turn) => commitPage(name, options, turn), options);
     // As with the real socket, both sections hear the same open event object, in registration order.
     const opens = new Set();
     const ws = { ...env.ws, on(type, fn) {
@@ -159,7 +162,8 @@ function sectionWorld(t, { wide = false, draft = false, realTools = false } = {}
     const resize = async value => { wide = value; await pulseResize(); };
     const back = () => (state.activePage === 'skills' ? section.page : settings.page).querySelector('[data-shell-back]');
     const close = async method => {
-        if (method === 'button') await back().fire('click', { detail: 1 });
+        if (method === 'window') commitPage('chat');  // the window's own ×, Escape or a press outside (app.js leavePlace)
+        else if (method === 'button') await back().fire('click', { detail: 1 });
         else if (method === 'history') env.window.dispatchEvent({ type: 'popstate' });
         else layers.back('escape');
         await settle();
@@ -287,7 +291,7 @@ test('a remembered landing and an explicit page request have separate meanings',
     await w.section.open('installed'); await settle();
     assert.deepEqual(w.current(), ['installed']);
     assert.equal(w.views.at(-1), 'installed');
-    assert.equal(w.back().getAttribute('aria-label'), 'Back to Main');
+    assert.deepEqual([w.back(), w.layers.returnPage()], [null, null], 'opened from a room it owes no way back: its window closes');
 });
 
 test('a failed passive MCP read clears the Extensions count and dot; only the newest request paints', async t => {
@@ -325,7 +329,7 @@ test('a failed passive MCP read clears the Extensions count and dot; only the ne
     assert.deepEqual(w.posts, []);
 });
 
-test('a room\'s button opens one MCP server\'s page from Main with its first step; Back returns to the press, and the opening posts nothing', async t => {
+test('a room\'s button opens one MCP server\'s page from Main with its first step; it owes no way back, and the opening posts nothing', async t => {
     const w = sectionWorld(t, { realTools: true });
     const reply = (body) => ({ ok: true, status: 200, json: async () => body });
     w.env.routes.set('/api/settings', () => reply({ MCP_ENABLED: true,
@@ -342,12 +346,10 @@ test('a room\'s button opens one MCP server\'s page from Main with its first ste
     const card = w.section.page.querySelector('[data-mcp-card]');
     assert.equal(card?.dataset.entryId, 'notes');
     assert.equal(card.querySelectorAll('[data-mcp-sign-in-action]').find((node) => node.dataset.mcpSignInAction === 'begin')?.textContent, 'Sign in');
-    assert.equal(w.back().getAttribute('aria-label'), 'Back to Main');
+    assert.deepEqual([w.back().getAttribute('aria-label'), w.layers.returnPage()], ['Back to MCP servers', null], 'its own level; closing the window is the way back');
     assert.deepEqual(w.posts, []);
     assert.deepEqual(w.env.calls.filter((url) => ['/api/mcp/sign-in', '/api/mcp/refresh', '/api/mcp/test'].includes(url)), []);
-    await w.close('button');
-    assert.equal(w.state.activePage, 'chat');
-    assert.equal(w.env.document.activeElement, opener, 'Back returns to the press');
+    await w.close('window');
     // A previous answer still says Sign in. Neither it nor a flight that began before the press may offer that step.
     const requests = [];
     w.env.routes.set('/api/mcp/status', (_url, init) => new Promise(resolve => requests.push({ resolve, signal: init.signal })));
@@ -426,7 +428,7 @@ test('passive MCP mounts and reconnects share a fresh status request, never a pr
     assert.deepEqual(w.posts, []);
 });
 
-test('the MCP card reached from Main keeps its visit across a socket reopen and a hidden provider reply, then forgets it on Back', async t => {
+test('the MCP card reached from Main keeps its visit across a socket reopen and a hidden provider reply, then forgets it as the window closes', async t => {
     const w = sectionWorld(t, { realTools: true }), { document, routes, window } = w.env;
     const reply = body => ({ ok: true, status: 200, json: async () => body });
     const url = 'https://provider.example.test/authorize', redirect_uri = 'https://ouroboros.example.test/return';
@@ -477,14 +479,13 @@ test('the MCP card reached from Main keeps its visit across a socket reopen and 
     assert.equal(slot().querySelector('[data-mcp-sign-in-link]').getAttribute('href'), url);
     assert.match(listed(), /^Listed again/);
 
-    await w.close('button');
-    assert.equal(w.state.activePage, 'chat');
+    await w.close('window');
     await w.section.open('tools/fixture'); await settle();
     assert.deepEqual([signIn(), listed()], ['', '']);
     assert.deepEqual(sent, ['refresh', 'sign-in', 'sign-in'], 'the three gestures are the only POSTs');
 });
 
-test('an MCP sign-in answered after Back opens no provider; its card opened again has the link to that same sign-in', async t => {
+test('an MCP sign-in answered after its window closed opens no provider; its card opened again has the link to that same sign-in', async t => {
     const w = sectionWorld(t, { realTools: true }), { routes, window } = w.env;
     const reply = body => ({ ok: true, status: 200, json: async () => body });
     const url = 'https://provider.example.test/authorize', sent = [], opened = [];
@@ -504,8 +505,7 @@ test('an MCP sign-in answered after Back opens no provider; its card opened agai
     await settle();
     await press(find('[data-mcp-sign-in-action="begin"]'));
     await settle();
-    await w.close('button');
-    assert.equal(w.state.activePage, 'chat');
+    await w.close('window');
     finishBegin();
     await settle();
     assert.deepEqual(opened, [], 'nothing opens over the room the owner went back to');

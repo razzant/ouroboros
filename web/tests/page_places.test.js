@@ -104,7 +104,7 @@ test('a page shown in place of another, and a Dashboard tab in place of another,
         { classList: { add: () => shown.add(name), remove: () => shown.delete(name) } }]));
     const context = vm.createContext({
         state: { activePage: 'chat' }, navState: { activeProjectId: null }, projectInstances: new Map(), restorePlaces,
-        mainChat: { closeTransient() {} }, rooms: { suspend() {} }, coverRooms() {},
+        roomsOnScreen: () => [], coverRooms() {}, placeWindow: { show() {}, takeFocus() {} }, supersedeLandings() {},
         document: { querySelectorAll: () => [...pages.values()], getElementById: (id) => pages.get(id) || null },
         window: { dispatchEvent() {} }, CustomEvent: class { constructor(type, init) { Object.assign(this, { type, ...init }); } },
         updateUnreadBadge() {}, enterMain() {}, closeProjectPanel() {}, syncNavigationState() {},

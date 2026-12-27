@@ -1,5 +1,6 @@
 import { bindPageHeader, renderPageHeader, revealStripChoice } from './page_header.js';
 import { PAGE_ICONS, SHELL_ICONS, fileIcon } from './page_icons.js';
+import { placeMount } from './place_window.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml, keepLineBreaks } from './utils.js';
 import { fetchJson, jsonPost, withinRequestLifetime } from './api_client.js';
@@ -87,7 +88,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null, 
     page.id = 'page-files';
     page.className = 'page app-page-glass';
     page.innerHTML = filesPageTemplate();
-    document.getElementById('content').appendChild(page);
+    placeMount().appendChild(page);
     // What outlives this page's elements (window and document listeners, observers) is released by the returned disposer,
     // which the shell runs when the document is really leaving (app.js `pagehide`, not a bfcache one); it paints nothing.
     const disposers = [];

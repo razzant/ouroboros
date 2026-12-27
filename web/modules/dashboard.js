@@ -3,6 +3,7 @@ import { bindTabStrip, markPageControls, renderPageHeader } from './page_header.
 import { sectionHoldsTwoPanes } from './layout.js';
 import { LIVE_PAGES, landLivePages, livePageShown, sayLivePage, watchLivePage } from './live_pages.js';
 import { fluentIcon } from './page_icons.js';
+import { placeMount } from './place_window.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { writeTextInPlace } from './selection_lifecycle.js';
 import { bindSettingRows, paintWithRow, readSettings, settingsRow } from './settings_controls.js';
@@ -189,7 +190,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
             </div>
         </div>
     `;
-    document.getElementById('content').appendChild(page);
+    placeMount().appendChild(page);
 
     const shell = page.querySelector('.dashboard-shell');
     const rail = page.querySelector('.dashboard-rail');

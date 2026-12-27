@@ -24,6 +24,7 @@
 import { currentLayout, sectionHoldsTwoPanes } from './layout.js';
 import { hostLivePage, isLivePage, landLivePages, settingsShows, watchLivePage } from './live_pages.js';
 import { renderPageHeader } from './page_header.js';
+import { placeMount } from './place_window.js';
 import { revealPastFade, bindScrollFade } from './scroll_fade.js';
 import { readSettings } from './settings_controls.js';
 import { isDoorId, mountSettingsHome, settingsTitle } from './settings_home.js';
@@ -81,7 +82,7 @@ export function initSettings(ctx = {}) {
             <div class="settings-home section-rail scroll-fade-y" data-settings-home></div>
             <div class="settings-levels section-pane"></div>
         </div>`;
-    document.getElementById('content').appendChild(page);
+    placeMount().appendChild(page);
     const shell = page.querySelector('.settings-shell');
     const header = page.querySelector('.app-page-header');
     const homeEl = page.querySelector('[data-settings-home]');

@@ -60,11 +60,10 @@ test('a section band has the same inset without native chrome and one leading ed
     const rule = 'html[data-layout="docked"] .section-place > .app-page-header[data-lead] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "title"; }';
     assert.ok(css.includes(rule) && css.indexOf(rule) > css.indexOf('html[data-layout="docked"] .app-page-header[data-lead][data-return] {'),
         'after the rule a return sets, so it holds there too');
-    // A phone's page row stands at the same inset (18px below a browser's top), under a system band when there is
-    // one; a room keeps its own top, and Telegram's row and a macOS window's lights outrank this rule.
-    // The drawer's × caps its rail on the page row's one inset, and the head beside it starts on the same line (owner
-    // 24.11; the × stood at 6px, ☰ at 18px, before they shared it).
-    assert.match(css, /:where\(html\[data-layout="stack"\]:not\(\[data-window-chrome="integrated"\]\)\) :is\(#content > \.page:not\(#page-chat\) > \.app-page-header, \.nav-rail, \.sidebar-head\) \{\s*padding-top: max\(calc\(\(var\(--page-header-row-h\) - var\(--control-h-float\)\) \/ 2\), calc\(var\(--chrome-inset\) \+ var\(--inset-top\)\)\);/);
+    // The drawer's rail (its ×) and the head beside it stand at the band's one inset on a phone (18px below a browser's
+    // top), under a system band when there is one (owner 24.11; the × stood at 6px); a room keeps its own top, an open
+    // place's head stands in its window, and a macOS window's lights outrank this rule.
+    assert.match(css, /:where\(html\[data-layout="stack"\]:not\(\[data-window-chrome="integrated"\]\)\) :is\(\.nav-rail, \.sidebar-head\) \{\s*padding-top: max\(calc\(\(var\(--page-header-row-h\) - var\(--control-h-float\)\) \/ 2\), calc\(var\(--chrome-inset\) \+ var\(--inset-top\)\)\);/);
     assert.match(css, /html\[data-layout="stack"\] \.app-page-header \{[^}]*padding-top: calc\(var\(--chrome-inset\) \+ var\(--inset-top\)\);/,
         'rooms keep the stack row\'s own top');
 });
@@ -184,18 +183,16 @@ test('one header: no icon, no caption line, the tabs are written under the row, 
     assert.match(project, /<h2 class="app-page-title" id="project-panel-title"><\/h2>/);
     assert.doesNotMatch(project, /data-sidebar-names|data-empty|"app-page-lead"/, 'a Project is named by its owner: its name stays');
     assert.match(project, /app-page-trailing/);
-    assert.match(project, /data-mobile-nav-toggle/, 'a header shows ☰ unless its room carries it in the composer');
     assert.match(renderPageHeader({ title: 'x', titleId: '"><i>' }), /id="&quot;&gt;&lt;i&gt;"/);
-    assert.doesNotMatch(renderPageHeader({ title: 'x', showMobileNav: false }), /data-mobile-nav-toggle/);
-    // A room's ☰ (owner 19.10, 1A): the composer row's first control, capsule-sized with the finger's hit area.
-    assert.match(renderMobileNavToggle({ inComposer: true }), /class="shell-icon-control mobile-nav-toggle composer-menu ui-hit-area"/);
-    assert.match(renderMobileNavToggle(), /class="shell-icon-control mobile-nav-toggle"/);
-    // The control is Ouroboros's own picture (press him, and his places open). Both placements carry one status mark
-    // for what waits behind it, hidden until app.js paints it.
-    for (const toggle of [renderMobileNavToggle(), renderMobileNavToggle({ inComposer: true })]) {
-        assert.match(toggle, /aria-label="Open navigation"[^>]*><span class="places-face" aria-hidden="true"><\/span><span class="status-mark" aria-hidden="true" data-shape="none" data-hue="ink" hidden><i><\/i><i><\/i><i><\/i><\/span><\/button>/);
-        assert.doesNotMatch(toggle, /<svg|places-menu|places-back/, 'no prototype variant of the control remains');
-    }
+    // No header holds ☰: an open place's window lies over the list, and a room's (owner 19.10, 1A) is its composer row's
+    // first control, capsule-sized with the finger's hit area.
+    for (const header of [page, acting, project]) assert.doesNotMatch(header, /data-mobile-nav-toggle/);
+    const toggle = renderMobileNavToggle();
+    assert.match(toggle, /class="shell-icon-control mobile-nav-toggle composer-menu ui-hit-area"/);
+    // The control is Ouroboros's own picture (press him, and his places open), with one status mark for what waits behind
+    // it, hidden until app.js paints it.
+    assert.match(toggle, /aria-label="Open navigation"[^>]*><span class="places-face" aria-hidden="true"><\/span><span class="status-mark" aria-hidden="true" data-shape="none" data-hue="ink" hidden><i><\/i><i><\/i><i><\/i><\/span><\/button>/);
+    assert.doesNotMatch(toggle, /<svg|places-menu|places-back/, 'no prototype variant of the control remains');
 });
 
 test('a section keeps one header row with two panes and with a page alone', () => {
@@ -451,11 +448,8 @@ test('a page\'s own navigation starts its bar on a desk and goes back under the 
         layout('docked');
         assert.deepEqual(places(), desk);
         assert.equal(doc.activeElement, filter);
-        // Telegram's fullscreen row keeps the desk's places in the stack layout; leaving it gives the phone's back.
+        // In Telegram's fullscreen a place's sheet stands under the host's row: the phone's own places there too.
         doc.documentElement = { dataset: { telegramFullscreen: 'active' } };
-        layout('stack');
-        assert.deepEqual(places(), desk);
-        doc.documentElement.dataset.telegramFullscreen = 'expanded';
         layout('stack');
         assert.deepEqual(places(), phone);
         // A phone turned while the filter composes (an input method's letters not yet committed): an engine ends the
@@ -547,6 +541,37 @@ test('a named return occupies one shell slot in both layouts, and clearing relea
     top = null; notify();
     assert.equal(header.querySelector('[data-shell-back]'), null);
     assert.equal(header.hasAttribute('data-return'), false);
+});
+
+test('a header left for another gives its Back up; a room an open place only covers keeps its own', (t) => {
+    const { mount } = setup(t);
+    const add = (parent, name) => {
+        const page = new NodeStub(); page.className = 'page'; page.innerHTML = renderPageHeader({ title: name, titleId: name });
+        parent.append(page);
+        return page;
+    };
+    const box = new NodeStub(); box.className = 'place-window'; mount.append(box);
+    const pages = { nova: add(mount, 'nova'), main: add(mount, 'main'), settings: add(box, 'settings'), files: add(box, 'files') };
+    let here = '', top = null, notify;
+    t.after(bindPageBack({ layers: { page: () => top, onChange: fn => { notify = fn; return () => {}; }, back() {} },
+        currentHeader: () => pages[here]?.querySelector('.app-page-header') }));
+    const say = (name, back) => { here = name; top = back ? { id: back, back: { label: back } } : null; notify(); };
+    const backs = () => Object.keys(pages).filter((name) => pages[name].querySelector('[data-shell-back]'))
+        .map((name) => `${name} to ${pages[name].querySelector('[data-shell-back]').title.slice(8)}`);
+    say('nova', 'Main');
+    say('settings', null);
+    assert.deepEqual(backs(), ['nova to Main'], 'a place over the Project: its bar still says where its Back leads');
+    say('files', 'Settings');
+    assert.deepEqual(backs(), ['nova to Main', 'files to Settings']);
+    pages.files.setAttribute('data-leaving', '');  // place_window.js: the window closes, still drawn on its way out
+    say('nova', 'Main');
+    assert.deepEqual(backs(), ['nova to Main', 'files to Settings'], 'the head of what is leaving stays as it was');
+    pages.files.removeAttribute('data-leaving');
+    say('main', 'Files');
+    assert.deepEqual(backs(), ['main to Files'], 'a room really left, and a place that has gone, hold none');
+    say('settings', null);
+    say('main', null);
+    assert.deepEqual(backs(), [], 'and a covered one gives it up as it is spent');
 });
 
 test('a header that names its place shows its one heading; one the band names by other words hides it', () => {

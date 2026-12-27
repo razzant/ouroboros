@@ -55,6 +55,12 @@ export function roomCoversMain(options) {
     return isStackLayout(options) || isCoarsePointer(options);
 }
 
+/** An open place is a sheet from below, under a strip of the room (place_window.js), in the stack layout and anywhere in
+ * Telegram, whose own row stays over it; else a window in the middle of the app. */
+export function placeIsSheet(options = {}) {
+    return isStackLayout(options) || Boolean((options.root ?? rootOf())?.dataset?.telegramFullscreen);
+}
+
 /** A pinch is magnifying the page: the visual viewport is narrower than the layout one, the root's client width
  * (`innerWidth` runs a pixel past the screen at an Interface size below 100 % and counts a classic scrollbar). A
  * keyboard only takes height, and a page zoom moves both together, so neither counts. While it holds, the room keeps its
@@ -135,14 +141,15 @@ export function measurePinnedBars(sidebar, { Observer = globalThis.ResizeObserve
 // the search field Skills keeps under it: a short notice ends there above the controls of the first card. Other rows a
 // page needs free it names itself (toast.js noticesBelow).
 const HEADS = { drawer: '#primary-sidebar .sidebar-head > .nav-projects-header', project: '#project-panel > .app-page-header',
-    page: '#content > .page.active > .app-page-header, #content > .page.active .skills-search-chrome .ui-search' };
+    page: '.page.active > .app-page-header, .page.active .skills-search-chrome .ui-search' };
 
-/** The rows that head what the reader has in front (`shown`): the open drawer's, else an open Project's, else the
- * page's. `all` is for a watch: one not drawn now comes back from nothing. */
+/** The rows that head what the reader has in front (`shown`): the open drawer's, else an open place's, a Project's or
+ * Main's. `all` is for a watch: one not drawn now comes back from nothing. */
 export function topBars(doc = globalThis.document) {
     const open = (name) => Boolean(doc?.body?.classList?.contains?.(name));
     const rows = Object.fromEntries(Object.entries(HEADS).map(([place, row]) => [place, [...(doc?.querySelectorAll?.(row) || [])]]));
-    const front = isStackLayout({ root: rootOf(doc) }) && open('nav-drawer-open') ? 'drawer' : open('project-panel-open') ? 'project' : 'page';
+    const front = isStackLayout({ root: rootOf(doc) }) && open('nav-drawer-open') ? 'drawer'
+        : open('project-panel-open') && !rootOf(doc)?.dataset?.placeOpen ? 'project' : 'page';
     return { shown: rows[front], all: Object.values(rows).flat() };
 }
 
@@ -167,9 +174,8 @@ export function onLayoutChange(handler, { w = win() } = {}) {
     return () => w.removeEventListener('ouro:layout-changed', listener);
 }
 
-/** Main keeps its box behind other pages, but its header and composer lose theirs. Fit them when `commitPage`
- * activates the page: the class mutation arrives after the synchronous switch and before resize delivery and paint.
- * A Project panel has no such switch. Returns the disposer. */
+/** What a page's bar holds is fitted again when `commitPage` activates the page: the class mutation arrives after the
+ * synchronous switch and before resize delivery and paint. A Project panel has no such switch. Returns the disposer. */
 export function onPageActivated(page, handler, { w = page?.ownerDocument?.defaultView ?? win() } = {}) {
     const Observer = w?.MutationObserver;
     if (typeof Observer !== 'function' || !page?.classList?.contains?.('page')) return () => {};

@@ -19,6 +19,7 @@ import { sectionHoldsTwoPanes } from './layout.js';
 import { renderPageHeader } from './page_header.js';
 import { fluentIcon } from './page_icons.js';
 import { pageLabel } from './pages.js';
+import { placeMount } from './place_window.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
 import { createSectionLevels, isVisible as visible } from './section_levels.js';
 import { readSettings } from './settings_controls.js';
@@ -107,7 +108,7 @@ export function extensionsTitle(path) {
 }
 
 /**
- * Draw the section into `#content` and take its presses. `viewsHtml` is the skill views' block and `toolbarHtml` their
+ * Draw the section into the places' window and take its presses. `viewsHtml` is the skill views' block and `toolbarHtml` their
  * actions for the band's end; `views` is `{ show(view), hide(), placeShown() }` (placeShown: the section came on screen,
  * so its rows' facts are worth reading); `facts()` answers `{ installed, needs, working, sources }` with a failure flag
  * for each listing (`installedFailed`, `sourcesFailed`) from skills.js. Answers open, capture/restore and disposal.
@@ -132,7 +133,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
                 <section class="extensions-views" data-extensions-views tabindex="-1" hidden>${viewsHtml}</section>
             </div>
         </div>`;
-    document.getElementById('content').appendChild(page);
+    placeMount().appendChild(page);
 
     const shell = page.querySelector('.extensions-shell');
     const rail = page.querySelector('[data-extensions-rail]');

@@ -56,24 +56,26 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
 
     const focusedEditable = () => keyboardEditable(document.activeElement);
 
-    // A retained Main has a box even behind Settings. Neither measure nor reflow it there.
+    // A room under an open place keeps its box. The keyboard then is the place's: neither measure nor reflow the room.
     function activeRoom() {
         const room = shownRoom();
-        return room?.page?.matches?.('#page-chat:not(.active)') ? null : room;
+        return room?.page?.closest?.('[data-covered]') ? null : room;
     }
 
     // A room is at least its bar and the first line of its field with what lies over it (the focused field, else the
-    // room's message field), as the room on screen lays them out, or the page in the content column. A visible height short of that holds no room (a
-    // sideways phone's Safari with several tabs leaves 16px over the keyboard): there a docked page does not follow the
-    // keyboard; it stays as tall as the window and the browser pans to the caret line, as before the room followed.
+    // room's message field), as the room on screen lays them out, or an open place's page with the air around its window.
+    // A visible height short of that holds no room (a sideways phone's Safari with several tabs leaves 16px over the
+    // keyboard): there a docked page does not follow the keyboard; it stays as tall as the window and the browser pans to
+    // the caret line, as before the room followed.
     function holdsARoom(h, focused) {
         const page = activeRoom()?.page;
         const shown = Boolean(page?.getClientRects?.().length);
         const place = shown ? (page.closest?.('#page-chat, .project-panel') || page)
-            : document.querySelector?.('#content > .page.active');
+            : document.querySelector?.('.page.active');
         const bar = place?.querySelector?.('.chat-page-header, .project-panel-bar, .app-page-header');
         const field = focused || (shown ? page.querySelector?.('.chat-field textarea') : null);
-        return h >= (bar?.getBoundingClientRect?.().height || 0) + lineOf(field);
+        const box = place?.closest?.('.place-window'), air = box ? box.parentElement.clientHeight - box.offsetHeight : 0;
+        return h - air >= (bar?.getBoundingClientRect?.().height || 0) + lineOf(field);
     }
 
     function viewportHeight() {

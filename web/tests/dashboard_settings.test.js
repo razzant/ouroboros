@@ -996,7 +996,7 @@ test('returning to a Settings level preserves its history entry, including a ref
             sub.after(() => layers.destroy());
             let decide, returning = false;
             const decision = new Promise(resolve => { decide = resolve; });
-            const nav = createPageNavigation({ layers, doc: document, canLeave: () => returning ? decision : true,
+            const nav = createPageNavigation({ layers, doc: document, page: () => 'settings', canLeave: () => returning ? decision : true,
                 capture: () => ({ key: 'settings:tools', label: 'Settings', title: 'Settings › Tools', restore() {
                     order.push('restore');
                     layers.push({ id: 'settings-level-1', page: true, modal: false, focus: false });

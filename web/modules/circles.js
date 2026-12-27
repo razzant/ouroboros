@@ -27,6 +27,7 @@ import { openConnectPlace, ownerWordsFieldHtml } from './place_connect.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { circlePlaces, createOwnOuroboroses, ownFocusKey, wroteRoom } from './own_ouroboroses.js';
 import { openCodeCheck, openIntroduction } from './peer_intro.js';
+import { placeMount } from './place_window.js';
 
 const SEP = ' · ';
 const UNASSIGNED = 'none';
@@ -266,7 +267,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
             <div class="dashboard-body scroll-fade-y circles-body" data-circles-body></div>
         </div>
     `;
-    document.getElementById('content').appendChild(page);
+    placeMount().appendChild(page);
     const disposeBar = bindPageHeader(page.querySelector('.app-page-header'));
     const body = page.querySelector('[data-circles-body]');
     // While a circle is being made its form is the one place to finish or cancel: New circle gives up its place in the

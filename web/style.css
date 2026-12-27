@@ -1311,21 +1311,70 @@ html[data-layout="stack"] .resize-handle { display: none; }
     position: relative;
 }
 .page.active { display: flex; }
-/* A page that keeps its box while another is shown stays laid out, unseen and skipped. Main keeps its feed: a return
-   lays out only what changed while it was away (its rows keep their sleep, chat_row_sleep.js); its bar and composer
-   hide as on any page left, so what asks whether they are shown (the mic, notices) finds them hidden. Widgets keeps a
-   frame the owner keeps running (`retain`): WebKit draws a frame that was made, or whose zoom or theme changed, while
-   it had no box with the zoom applied twice once it is shown again. Where content-visibility is unknown the page hides
-   as any other. */
+/* Main is always on screen: a place opens over it. */
+#page-chat { display: flex; }
+
+/* An open place is one window over everything (place_window.js; DESIGN "Shell"): the veil takes every press outside it, and
+   the box holds the six pages, one of them shown. Closed, the box keeps its layout, unseen, and the page last shown is drawn
+   until the window has gone (`data-leaving`). */
+.place-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-place-scrim);
+    background: var(--scrim);
+}
+.place-scrim:not(.open, [data-leaving]) { display: none; }
+.place-window {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    z-index: var(--z-place);
+    box-sizing: border-box;
+    width: min(1104px, 100% - 152px);
+    height: min(900px, 100% - 96px);
+    overflow: hidden;
+    border-radius: var(--radius-sheet);
+    background: var(--bg-primary);
+    box-shadow: var(--elev-float);
+}
+.place-window:not(.open, [data-leaving]) { visibility: hidden; }
+.place-window[data-leaving] { pointer-events: none; }
+.place-window > .page[data-leaving] { display: flex; }
+.place-close {
+    position: absolute;
+    z-index: calc(var(--z-page-header) + 1);
+    top: 14px;
+    inset-inline-end: 26px;
+}
+/* A place's head clears the window's own × and nothing of the app's: the lights stand outside it. */
+.place-window > .page { --page-header-row-h: 58px; --window-chrome-row: 58px; --window-chrome-mid: 29px; --window-chrome-clearance: 0px; }
+.place-window > .page > .app-page-header { padding-inline-end: 64px; }
+/* On a phone, and in Telegram under its own row, it is a sheet from below, under a strip of the room. */
+html:is([data-layout="stack"], [data-telegram-fullscreen]) .place-window {
+    inset: calc(var(--inset-top) + 52px) 0 0;
+    margin: 0;
+    width: auto;
+    height: auto;
+    border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+}
+html:is([data-layout="stack"], [data-telegram-fullscreen]) .place-window > .page { --inset-top: 0px; padding-bottom: var(--inset-bottom); }
+html[data-layout="stack"] .place-close { top: 7px; inset-inline-end: 12px; }
+html[data-layout="stack"] .place-window > .page > .app-page-header { padding-inline-end: 68px; }
+/* What lies under an open place rests its own motion until the window has gone: nobody sees it, and a blur is drawn anew
+   over every frame of it. */
+[data-still] { --mark-wave: none; }
+[data-still] *, [data-still] *::before, [data-still] *::after { animation-play-state: paused !important; }
+/* Widgets keeps its box, unseen and skipped, while it holds a frame the owner keeps running (`retain`): WebKit draws a frame
+   that was made, or whose zoom or theme changed, while it had no box with the zoom applied twice once it is shown again.
+   Where content-visibility is unknown the page hides as any other. */
 @supports (content-visibility: hidden) {
-    #content > :is(#page-chat, #page-widgets:has(iframe.widgets-frame)):not(.active):not([data-leaving]) {
+    .place-window > #page-widgets:has(iframe.widgets-frame):not(.active, [data-leaving]) {
         display: flex;
         position: absolute;
         inset: 0;
         visibility: hidden;
         content-visibility: hidden;
     }
-    #content > #page-chat:not(.active):not([data-leaving]) > :not(#chat-messages) { display: none; }
 }
 
 /* The room is plain (DESIGN.md design bible): no wash, glow or texture behind the page. */
@@ -2422,7 +2471,7 @@ html[data-layout="stack"] .chat-find {
 .onboarding-overlay {
     position: fixed;
     inset: 0;
-    z-index: 50;
+    z-index: calc(var(--z-drawer-scrim) + 1);  /* setup blocks a place opened at the start too */
     display: flex;
     align-items: stretch;
     justify-content: center;
@@ -6032,9 +6081,6 @@ html[data-layout="stack"] #content {
         box-shadow var(--drawer-settle, var(--motion-close)) ease;
 }
 html[data-layout="stack"] { --page-header-padding-x: var(--space-3); }
-html[data-layout="stack"] #content > .page:not(#page-chat) {
-    padding-bottom: var(--inset-bottom);
-}
 /* The stack layout's header is one row of at most 56px at normal scale: `☰ · title · status … chip · Panic`
    (owner Q4=A; no separate ⋯, owner 25.10). Nothing wraps: the title ellipsizes, Restart and the budget are rows of the
    room status's Shade (page_header.js places them), and under a finger the status shows its mark alone
@@ -6052,7 +6098,7 @@ html[data-layout] :is(.chat-page-header, .project-panel-bar) { padding-inline: v
 /* A page's row, and the drawer's rail (its ×) and head, stand at the bands' one inset, as on a desk (DESIGN "Page
    header"): 18px below a browser's top, or just under the system's band where the screen has one. A room keeps its
    own top, Telegram its row, a macOS window the traffic lights' line. */
-:where(html[data-layout="stack"]:not([data-window-chrome="integrated"])) :is(#content > .page:not(#page-chat) > .app-page-header, .nav-rail, .sidebar-head) {
+:where(html[data-layout="stack"]:not([data-window-chrome="integrated"])) :is(.nav-rail, .sidebar-head) {
     padding-top: max(calc((var(--page-header-row-h) - var(--control-h-float)) / 2), calc(var(--chrome-inset) + var(--inset-top)));
 }
 html[data-layout="stack"] .chat-page-header {
@@ -8540,7 +8586,7 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
         clip-path: inset(50%);
     }
     /* After a return that names another place, the page says its own name beside it: `‹ Settings  Costs`. */
-    html[data-layout="docked"] #content .app-page-header[data-return-named] .section-lead-page > .app-page-lead-title {
+    html[data-layout="docked"] #place-window .app-page-header[data-return-named] .section-lead-page > .app-page-lead-title {
         position: static;
         width: auto;
         height: auto;

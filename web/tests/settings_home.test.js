@@ -1188,7 +1188,7 @@ test('a Settings door keeps one history entry from the list or a page, and a ref
                 state.activePage = name;
                 env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: name } }));
             };
-            const nav = createPageNavigation({ layers, doc: env.document,
+            const nav = createPageNavigation({ layers, doc: env.document, page: () => state.activePage,
                 canLeave: async key => key.startsWith('settings:') || allowed,
                 capture: () => {
                     const saved = controls.capture();

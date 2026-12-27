@@ -373,8 +373,8 @@
        phone the drawer, which lies under the room), the room (on a phone the card the drawer pushes aside), the
        sidebar's resize handle, the Project panel over the content area (its scrim beneath it; the stack layout's
        full-width Project a step above), the reply mark of a message being swiped, a sent draft rising into its feed
-       (send_flight.js), the drawer's way back (its clear
-       scrim over the room's visible quarter); popovers (.ui-popup) stay the top of everything. */
+       (send_flight.js), the window of an open place over all of these (its veil beneath it), the drawer's way back (its
+       clear scrim over the room's visible quarter); popovers (.ui-popup) stay the top of everything. */
     --z-page-header: 5;
     --z-sidebar: 10;
     --z-room: 15;
@@ -384,6 +384,8 @@
     --z-project-layer: 60;
     --z-row-reply-mark: 62;
     --z-send-flight: 64;
+    --z-place-scrim: 65;
+    --z-place: 66;
     --z-drawer-scrim: 68;
     --z-popover: 1200;
     /* Quote panel glass (DESIGN "Replies"): the shell colour at one alpha, so a quote reads lighter than the bubble it sits in. */

@@ -446,39 +446,39 @@ test('shownRoom remeasures the composer and reflows the reading place synchronou
     } finally { w.restore(); }
 });
 
-test('a room kept for its return behind another page is not the room the keyboard decision measures', () => {
+test('under an open place the keyboard decision measures its page with the air around the window, never the room', () => {
     const w = world();
     try {
-        // Docked under a finger (a tablet). Settings is the page shown; style.css keeps Main laid out behind it, hidden
-        // with visibility and content-visibility, its bar and composer gone. Measure the page that is shown.
+        // Docked under a finger (a tablet). Settings is open in its window; Main stays laid out under it.
         let covered = true, reflows = 0;
         const chatPage = {
             getClientRects: () => [{}],
-            matches: (selector) => covered && selector === '#page-chat:not(.active)',
-            closest: (selector) => (selector.includes('#page-chat') ? chatPage : null),
+            closest: (selector) => ((selector === '[data-covered]' ? covered : selector.includes('#page-chat')) ? chatPage : null),
             querySelector: (selector) => (selector.includes('.chat-page-header') ? { getBoundingClientRect: () => ({ height: 20 }) } : null),
         };
         const room = { page: chatPage, composer: { remeasureInput: (fn) => fn() }, reflowViewport() { reflows++; } };
         const release = bindKeyboardViewport({ shownRoom: () => room });
-        // The Settings page on screen: its header and the focused field's line (22px of a one-line input).
-        const settings = { querySelector: (selector) => (selector.includes('.app-page-header') ? { getBoundingClientRect: () => ({ height: 60 }) } : null) };
-        w.doc.querySelector = (selector) => (selector === '#content > .page.active' ? settings : null);
+        // The Settings page on screen: its header and the focused field's line (22px of a one-line input), in a window that
+        // leaves 48px of the app above and below it.
+        const settings = { closest: () => ({ offsetHeight: 704, parentElement: { clientHeight: 800 } }),
+            querySelector: (selector) => (selector.includes('.app-page-header') ? { getBoundingClientRect: () => ({ height: 60 }) } : null) };
+        w.doc.querySelector = (selector) => (selector === '.page.active' ? settings : null);
         w.field.getBoundingClientRect = () => ({ height: 22 });
         w.doc.documentElement.dataset.layout = 'docked';
         w.win.emit('ouro:layout-changed');
         w.focus(true);
 
-        // 70px fits the room but not Settings (60 and 22): let the browser pan to the caret.
-        w.vv.height = 70;
+        // 170px fits the room but not Settings (60 and 22, and the 96 around it): let the browser pan to the caret.
+        w.vv.height = 170;
         w.vv.emit('resize');
         assert.deepEqual(read(w), { css: ':root{--vvh:100dvh}', vvh: Number.NaN, cap: Number.NaN, open: false });
 
-        // A height that holds the shown page (82px of it) still follows: nothing eligible is lost.
-        w.vv.height = 90;
+        // A height that holds the open place (178px with its air) still follows: nothing eligible is lost.
+        w.vv.height = 180;
         w.vv.emit('resize');
-        assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 90, open: true });
+        assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 180, open: true });
 
-        // Back on the chat page the engine sees the room again, and its own smaller bar is what fits.
+        // The window gone, the engine sees the room again, and its own smaller bar is what fits.
         assert.equal(reflows, 0);
         covered = false;
         w.vv.height = 70;
