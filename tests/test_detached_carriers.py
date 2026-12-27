@@ -87,8 +87,12 @@ def test_stop_detached_wake_records_existing_graceful_cancel_intent(tmp_path, mo
     task = {"id": "wake", "type": "task", "_is_direct_chat": True, "admitted_dispatch": "none"}
     workers.PENDING.append(task)
     write_task_result(tmp_path, "wake", "scheduled", root_task_id="wake")
+    # The Stop of a queued wake starts at once on a thread of its own, which could outlive this test on a slow machine
+    # (tests/test_owner_stop_s3.py waits for it and reads how the wake ended).
+    started = []
+    monkeypatch.setattr("supervisor.owner_stop.kick_graceful_stop", started.append)
     BackgroundConsciousness._stop_live_wake("wake")
-    assert cancel_pending(tmp_path, "wake")
+    assert cancel_pending(tmp_path, "wake") and started == ["wake"]
 
 
 def test_assignment_refuses_another_actor_until_inline_registration_ends(tmp_path, monkeypatch):
