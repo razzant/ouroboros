@@ -113,7 +113,6 @@ export function renderPageHeader({
     const id = titleId ? ` id="${escapeHtml(titleId)}"` : '';
     return `
         <div class="${classAttr(['page-header', 'app-page-header', variantClass, className])}"${facts}>${roomEdge ? ROOM_EDGE_HTML : ''}
-            <div class="app-page-leading"></div>
             <div class="app-page-title-block">
                 <div class="app-page-title-row">
                     <h2 class="app-page-title"${id}>${escapeHtml(words)}</h2>

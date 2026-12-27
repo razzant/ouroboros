@@ -1325,8 +1325,9 @@ html[data-layout="stack"] .resize-handle { display: none; }
     --place-max: 1104px;
     --place-width: min(var(--place-max), 100% - 152px);
 }
-/* The board holds as many widgets beside one another as the whole page did. */
-.place-window:has(> #page-widgets:is(.active, [data-leaving])), :root[data-place-open="widgets"] #toast-stack { --place-max: 1408px; }
+/* The board holds as many widgets beside one another as the whole page did. The window keeps its place's name until the
+   next one opens: it is measured before the page is shown and drawn after it is left. */
+.place-window[data-place="widgets"], :root[data-place-open="widgets"] #toast-stack { --place-max: 1408px; }
 /* The room, the list and the icons stay recognisable, and clearly behind: more blur than under a dialog, whose window is
    small, and in light less ink. */
 .place-scrim {
@@ -1811,14 +1812,6 @@ html:is([data-layout="stack"], [data-telegram-fullscreen]) .place-window :is(.pl
     border-bottom: none;
 }
 
-.app-page-leading {
-    grid-area: leading;
-    display: flex;
-    align-items: center;
-    min-width: 0;
-}
-.app-page-leading:empty { display: none; }
-
 .app-page-title-block {
     grid-area: title;
     min-width: 0;
@@ -2110,7 +2103,6 @@ html[data-layout="docked"] .app-page-lead .files-crumb-sep { font-size: var(--ty
     mask-image: none;
     overflow: visible;
 }
-.chat-page-header > .app-page-leading { flex: 0 0 auto; }
 .chat-page-header > .app-page-title-block { flex: 0 1 auto; min-width: 0; }
 .chat-page-header > .app-page-actions { flex: 0 0 auto; justify-content: flex-end; }
 /* A room's bar (Main's and a Project's) ends in one group of capsules: the consciousness chip leads it
@@ -6313,8 +6305,8 @@ textarea:not(:placeholder-shown) + .chat-drop-hint,
    scrim: while Main's field receives, the scrim lifts. */
 :root[data-file-drop] :is(#primary-sidebar, .chat-panel-statusbar, #chat-messages, .chat-messages, .chat-toolbar-row,
     .chat-attachment-preview, #toast-stack),
-:root[data-file-drop] :is(.chat-page-header, .project-panel-bar) > :is(.app-page-leading, .app-page-title-block,
-    .app-page-toolbar, .app-page-trailing, .rw-shade-anchor),
+:root[data-file-drop] :is(.chat-page-header, .project-panel-bar) > :is(.app-page-title-block, .app-page-toolbar,
+    .app-page-trailing, .rw-shade-anchor),
 :root[data-file-drop] :is(.model-sheet, .chat-plus-menu, .chat-find, .rw-back, .voice-offer) > *,
 :root[data-file-drop] :is(#chat-input-area, .chat-input-area):not(.drag-active) .chat-field {
     opacity: var(--control-disabled-opacity);
@@ -14813,7 +14805,6 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-head
     position: absolute;
     inset: var(--ui-hit-inset);
 }
-html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) > .app-page-leading:empty { display: none; }
 /* The name's capsule is the door to the work list here too, its insets closer. */
 html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .app-page-title-row > .rw-trigger:not([data-word="cut"]) {
     min-width: 0; padding-inline: 4px 6px; margin-inline-start: 0;
