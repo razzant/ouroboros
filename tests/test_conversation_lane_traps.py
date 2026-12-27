@@ -135,13 +135,14 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(
     names nothing (``urllib.request.getproxies``): the word that keeps the policy must not count there, and a child
     told not to ask must find something named, whichever library looks: the person's own exceptions in both spellings
     (some programs read the capital one first), else this computer. #5229: the same child also recovers a shadowed
-    launch setting on its next task after Undo."""
+    launch setting on its next task after Undo. By its first task it has written its own row in the process ledger."""
+    import json
     import multiprocessing
     import os
     import queue as stdqueue
     import time
 
-    from ouroboros import config
+    from ouroboros import config, process_custody
     from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
     from supervisor import worker_process
     from tests._shared import stop_socket_sharer
@@ -189,6 +190,10 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(
             assert "no" in named and no_proxy == (exceptions or "localhost")
         else:
             assert not any(name.startswith("ouroboros") for name in named)
+        ledger = process_custody.ledger_path(tmp_path).read_text(encoding="utf-8").splitlines()
+        row, = [row for row in map(json.loads, ledger) if row["purpose"] == "worker:0"]
+        assert (row["pid"], row["pgid"], row["session_id"]) == (proc.pid, 0, process_custody.current_custody_session_id())
+        assert process_custody.process_fingerprint_matches(row, require_measured=True), "it describes the child itself"
         assert read_report("task_region", deadline) == ("task_region", "policy-probe", "global_en", [])
         document.write_text("{}", encoding="utf-8")  # the document after Undo removed the saved choice
         incoming.put({"id": "after-undo", "type": "task"})

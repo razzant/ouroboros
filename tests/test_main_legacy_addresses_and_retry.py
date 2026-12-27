@@ -132,7 +132,7 @@ def test_read_failure_during_question_import_keeps_claim_then_addressed_recovery
     monkeypatch.setattr(Memory, "read_chat_generations", lambda *_a, **_kw: pytest.fail("history scanned on boot"))
     from ouroboros import server_maintenance
     monkeypatch.setattr(server_maintenance, "_startup_live_task_ids", lambda *_a, **_kw: {"task"})
-    report = server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=set())
+    report = server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
     assert not report["errors"]
     assert quiz_states(tmp_path, "task")["address"]["publication_chat_id"] == project["chat_id"]
     assert set(obligations.members(tmp_path, "unknowns")) == {"question:task:unanswered"}
@@ -191,7 +191,7 @@ def test_document_recovery_resolves_to_exact_question_holds_on_ordinary_boot(tmp
     first_holds = None
     for _ in range(2):
         report = server_maintenance._run_startup_task_recovery(tmp_path, tmp_path,
-                                                              skip_live_data=False, prior_worker_pids=set())
+                                                              skip_live_data=False, prior_worker_pids={})
         assert not report["errors"] and "task" in report["unresolved"]
         held = obligations.members(tmp_path, "unknowns")
         blocks = quiz_states(tmp_path, "task")
@@ -247,10 +247,10 @@ def test_moving_chat_during_addressed_boot_leaves_the_previous_claim(tmp_path, m
     monkeypatch.setattr(server_maintenance, "_startup_live_task_ids", lambda *_a, **_kw: {"task"})
     with monkeypatch.context() as fault:
         fault.setattr(dialogue_store, "iter_probes", moving)
-        report = server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=set())
+        report = server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
     assert not report["errors"] and obligations.members(tmp_path, "unknowns") == held
     assert "publication_chat_id" not in quiz_states(tmp_path, "task")["address"]
-    report = server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=set())
+    report = server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
     assert not report["errors"] and obligations.members(tmp_path, "unknowns") == {}
     assert quiz_states(tmp_path, "task")["address"]["publication_chat_id"] == project["chat_id"]
 
@@ -281,7 +281,7 @@ def test_addressed_boot_only_decodes_quizzes_for_the_asker(tmp_path, monkeypatch
     monkeypatch.setattr(server_maintenance, "_startup_live_task_ids", lambda *_a, **_kw: {"task"})
     for _ in range(2):
         decoded.clear()
-        report = server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=set())
+        report = server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
         assert "task" in report["script_blockers"] and not report["errors"]
         assert obligations.members(tmp_path, "unknowns") == held
         assert len(decoded) == 1
@@ -382,7 +382,7 @@ def test_question_binding_keeps_opaque_sibling_and_document_hold(tmp_path, monke
     monkeypatch.setattr(server_maintenance, "_startup_live_task_ids", lambda *_a, **_kw: {"task"})
     for _ in range(2):
         report = server_maintenance._run_startup_task_recovery(tmp_path, tmp_path,
-                                                              skip_live_data=False, prior_worker_pids=set())
+                                                              skip_live_data=False, prior_worker_pids={})
         quizzes = read_document(tmp_path, "task")["owner_quiz"]
         assert quizzes["address"]["publication_chat_id"] == 1 and quizzes["damaged"] == opaque
         assert "task" in report["script_blockers"]
