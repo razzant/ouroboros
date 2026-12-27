@@ -97,7 +97,7 @@ Code: `tools/chronicle_marks.py`, `memory_view_marks.py`.
 
 - what the author's own task and the tasks under it wrote, and the message that opened it;
 - the rows of a finished focus up to and with its gist, if the author saw the gist whole; my replies among them also need the proof above;
-- other facts of the host about an ended focus, but only beside something the text tells.
+- the host's rows about an ended focus that hold nobody's words, but only beside something the text tells.
 
 No other words of a person count in these ways. What cannot be taken stays where it is, and the answer gives the reason, with the holder or the reader if there is one. A helper cannot take rows of work that still runs. If nothing at all can be taken, the write is refused, with a few exceptions such as a telling that only cites.
 
@@ -140,7 +140,7 @@ When the view does not fit, memory steps down in this order (`memory_forms.STAGE
 
 The host first tries only the forms that keep a telling of mine or a fact, so my story may shrink while untold words elsewhere stay whole. Only a window that is too small or the target of a chosen Nano reaches steps 5 and 6.
 
-What stepped down then shares the room that is left by equal turns, so that no one kind of text takes all of it: the fresh end of this conversation; the results of its works, then my notes; my human's words elsewhere twice, the newest and the shortest; my accounts and newest tellings; my other conversations. As a rule no message of theirs that this room could hold whole sinks to a bare address: where it must yield, its first words stay. After step 5 what comes back of my story stands beside this conversation and not in the story, so that the beginning of a request reads the same in every room and stays in the provider's cache.
+What stepped down then shares the room that is left by equal turns, so that no one kind of text takes all of it: the fresh end of this conversation, first the reply that my human answers; the results of its works, then my notes; my human's words elsewhere twice, the newest and the shortest; my accounts and newest tellings; my other conversations. No message of theirs that this room could hold whole sinks to a bare address: where it must yield, its first words stay. A reply too long for its turn takes the room kept for the work, not that of the others. After step 5 what comes back of my story stands beside this conversation and not in the story, so that the beginning of a request reads the same in every room and stays in the provider's cache.
 
 In Nano, as the last resort, my human's words may become a number with a reader. These are spared: the words that govern the work, the message that opened it, what came after my last reply here, and what an account I selected, or a telling across conversations that I wrote or accepted, quotes itself. If even these do not fit, the turn ends.
 
