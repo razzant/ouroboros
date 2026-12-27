@@ -1,58 +1,59 @@
-"""Walks of the setup wizard that follow its own step order (the browser tests' shared helper).
+"""Walks of the setup sheet that follow its own rail (the browser tests' shared helper).
 
-The served bootstrap's ``stepOrder`` is the one list of steps the page renders. Two steps are optional: Consciousness
-(between Choose access and Skills) while a first state is still to come, and Skills (before Review limits) while this
-data root's starter list never ran. A walk reads that list instead of counting, so the same test is right on every
-shape.
+The rail is the one list of steps the page draws: Sign in, Skills, Limits, Review, without Skills where this data root's
+starter list is not offered. A walk reads it instead of counting, so the same test is right on both shapes.
 """
 from __future__ import annotations
 
-from itertools import combinations
+FIRST_RUN = ["accounts", "skills", "budget", "summary"]
+SHAPES = [FIRST_RUN, [step for step in FIRST_RUN if step != "skills"]]
 
-_STEP_ORDER = "() => (window.__OURO_ONBOARDING_BOOTSTRAP__ || {}).stepOrder || []"
+_RAIL = "() => [...document.querySelectorAll('.wizard-step')].map((step) => step.dataset.step)"
+_CURRENT = "(id) => document.querySelector('.wizard-step[aria-current=\"step\"]')?.dataset.step === id"
 
 
 def step_order(page) -> list:
-    """The step ids this page renders, in order."""
-    return list(page.evaluate(_STEP_ORDER))
+    """The step ids this page draws, in order."""
+    page.wait_for_selector(".wizard-step")
+    return list(page.evaluate(_RAIL))
+
+
+def at_step(page, step: str) -> None:
+    """Wait until ``step`` is the current one: a way forward may wait for a key's answer first."""
+    page.wait_for_function(_CURRENT, arg=step)
 
 
 def walk(page, start: str, end: str) -> None:
     """Continue (or Back, when ``end`` comes first) from step ``start`` to step ``end``, one click per step between."""
     order = step_order(page)
-    clicks = order.index(end) - order.index(start)
-    for _ in range(abs(clicks)):
-        page.click("#next-btn" if clicks > 0 else "#back-btn")
+    here, there = order.index(start), order.index(end)
+    for index in range(here, there, 1 if there > here else -1):
+        page.click("#next-btn" if there > here else "#back-btn")
+        at_step(page, order[index + (1 if there > here else -1)])
 
 
-QUICK_STEPS = {"consciousness": "[data-consciousness-step]", "skills": '[data-starter-skills="step"]'}
+def press_step(page, step: str) -> None:
+    """Go to ``step`` by its own row in the rail."""
+    page.click(f'.wizard-step[data-step="{step}"]')
+    at_step(page, step)
 
 
-def past_quick_steps(page) -> None:
-    """Review & start lands on Consciousness, then Skills, where the page offers them; the last Continue goes to Summary."""
-    for step, selector in QUICK_STEPS.items():
-        if step in step_order(page):
-            page.wait_for_selector(selector)
-            page.click("#next-btn")
+def skip_to_review(page) -> None:
+    """The short way: from a finished sign-in to Review in one press."""
+    page.click("#skip-btn")
+    at_step(page, "summary")
 
 
 def untick_starter_skills(page) -> None:
-    """From Summary: back to the Skills step through its row, Untick all, and on to Summary again, so an isolated root
-    installs nothing from the public hub. Where the step is not offered nothing would install, and nothing is done."""
+    """From Review: back to Skills, Untick all, and to Review again, so an isolated root installs nothing from the
+    public hub. Where the step is not offered nothing would install, and nothing is done."""
     if "skills" in step_order(page):
-        page.locator("[data-starter-change]").click()
+        press_step(page, "skills")
         page.locator('[data-starter-all="0"]').click()
-        walk(page, "skills", "summary")
-        page.wait_for_selector(".summary-card")
-
-
-FIRST_RUN = ["accounts", "models", "review_mode", "consciousness", "skills", "budget", "summary"]
-OPTIONAL = ("consciousness", "skills")
-SHAPES = [[step for step in FIRST_RUN if step not in dropped]
-          for count in range(len(OPTIONAL) + 1) for dropped in combinations(OPTIONAL, count)]
+        skip_to_review(page)
 
 
 def rail_shows_its_steps(page) -> bool:
-    """The rail draws one pill per served step, and the order is one of the wizard's shapes."""
-    order = step_order(page)
-    return order in SHAPES and page.locator(".wizard-step").count() == len(order)
+    """The rail draws one of the sheet's two shapes, every step the page was served among them."""
+    served = page.evaluate("() => (window.__OURO_ONBOARDING_BOOTSTRAP__ || {}).stepOrder || []")
+    return step_order(page) == [step for step in FIRST_RUN if step in served]

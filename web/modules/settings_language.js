@@ -95,7 +95,7 @@ export function languageBlockHtml({ onboarding = false } = {}) {
     });
 }
 
-function displayName(tag, fallback = tag) {
+export function displayName(tag, fallback = tag) {
     if (typeof Intl === 'undefined' || typeof Intl.DisplayNames !== 'function') return fallback;
     try {
         const name = new Intl.DisplayNames([tag, 'en'], { type: 'language' }).of(tag);
