@@ -239,6 +239,7 @@
     },
     "/api/settings": {},
     "/api/ui/i18n": {"language": "en", "english": true, "entries": {}},
+    "POST /api/openai-compatible/models": {"models": ["my-model"]},
     "POST /api/onboarding/connection/identity": {"ok": true, "username": "your_ouroboros_bot"},
     "POST /api/onboarding/subagents/preview": {
       "source": "onboarding_default",

@@ -1160,8 +1160,7 @@ test('each family row carries its program line, read only while the engine runs 
     await flush();
     assert.deepEqual(asked, [], 'a stopped engine is not asked');
     assert.doesNotMatch(list.innerHTML, /harness-model-program|Not installed|Install &amp; connect/);
-    // Said once: Connect installs a missing program first; the owner's press, which says it starts the daemon, lists them.
-    assert.match(list.innerHTML, /data-programs-unknown><span>If a program is missing, Connect tries to install it first\.<\/span><button[^>]*data-program-action="find">Show programs to install \(prepares and starts the agent daemon\)</);
+    assert.match(list.innerHTML, /data-programs-unknown><span>If a program is missing, Connect tries to install it first\.<\/span><\/div>/);
     assert.ok(!urls.includes('/api/claudexor/wake'), 'showing the step starts nothing');
 
     daemon = 'running';

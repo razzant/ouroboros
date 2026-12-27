@@ -3398,8 +3398,8 @@ Google ruled out this location for an Antigravity account (claudexor#793), that 
 nor refreshing is offered as a fix. The list
 names each program of the newest answered inventory: one lacked says “Not installed where Claudexor
 runs” or the reason, with one press (Install & connect for a family read without accounts, else
-Install: no second account). Stopped, it says once that Connect installs a missing program first,
-beside the press that starts the agent daemon (refused: the engine's words). Details holds
+Install: no second account). Stopped, it says once that Connect installs a missing program first;
+in Settings beside the press that starts the agent daemon (refused: the engine's words). Details holds
 Check latest, paths, override, command/script evidence, vendor lines, limitations and
 release notes through the host opener, keeping the app open. “Ran” appears only if
 different from “Command”; show time, never an

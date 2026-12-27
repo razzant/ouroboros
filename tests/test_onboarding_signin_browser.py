@@ -540,56 +540,26 @@ def test_login_steps_copy_codes_without_reporting_private_i18n_keys(wizard, tmp_
         assert private_value not in json.dumps(misses)
 
 
-def test_a_stopped_engine_is_asked_nothing_until_the_owner_starts_it_to_list_programs(wizard, tmp_path):
-    """Claudexor installed and idle: the rows keep Connect, one line says what Connect does for a missing program, and
-    its press says before it is pressed that it starts the agent daemon; a refused start leaves it. Fictitious values."""
+def test_a_stopped_engine_is_asked_nothing_and_the_rows_say_what_connect_does(wizard, tmp_path):
+    """Claudexor installed and idle: the rows keep Connect and one line says what it does for a missing program. Nothing
+    is asked or started by showing them, and no word of a daemon meets a newcomer."""
     from playwright.sync_api import expect
     evidence = diagnostic_directory(tmp_path / "frames", "program-line", publish=True)
-    page, asked, woke = wizard["page"], [], []
+    page, asked = wizard["page"], []
     status = wizard["fixture"]["status"]
-    # The engine nobody has woken, as the backend answers it: `stale` AND every facet `not_read` — `daemonAnswered`
-    # counts one `ok` facet as an answering engine, so the reads the fixture ships for a running daemon would draw the
-    # step as if the programs were known. The fixture's own running reads are kept for the successful wake below, the
-    # one act that serves them; the refused first wake leaves the status untouched.
-    running_reads = dict(status["reads"])
+    # The engine nobody has woken, as the backend answers it: `stale` AND every facet `not_read`.
     status["reads"] = {facet: "not_read" for facet in status["reads"]}
     status["daemon"] = {"state": "stale", "runtime": {"state": "ready"}}
-
-    def inventory(route):
-        asked.append(route.request.url)
-        route.fulfill(json={"observedAt": "2026-11-26T00:00:00Z", "harnesses": [ABSENT_AGY, {**ABSENT_AGY, "harness": "opencode"}]})
-
-    def wake(route):
-        woke.append(route.request.method)
-        if len(woke) == 1:
-            route.fulfill(status=503, json={"error": "fixture_unavailable: The engine could not start."})
-            return
-        status["daemon"] = {"state": "running", "engine_version": "fixture", "runtime": {"state": "ready"}}
-        status["reads"] = dict(running_reads)
-        route.fulfill(json=status)
-
-    page.route("**/api/claudexor/maintenance/harnesses**", inventory)
-    page.route("**/api/claudexor/wake", wake)
+    for path in ("**/api/claudexor/maintenance/harnesses**", "**/api/claudexor/wake"):
+        page.route(path, lambda route: asked.append(route.request.url) or route.fulfill(json={}))
     page = _key_in(_open(wizard, SETUP_WINDOW))
-    line = page.locator("[data-programs-unknown]")
-    expect(line).to_contain_text("If a program is missing, Connect tries to install it first.")
-    expect(line.locator('[data-program-action="find"]')).to_have_text("Show programs to install (starts the agent daemon)")
+    expect(page.locator("[data-programs-unknown]")).to_have_text("If a program is missing, Connect tries to install it first.")
+    expect(page.locator("[data-agent-connect]")).to_have_count(4)
     page.screenshot(path=str(evidence / "stopped-engine.png"), animations="disabled")
     assert page.locator(".harness-model-program").count() == 0
     assert "Not on this" not in page.locator("#agents-family-list").inner_text()
-    assert asked == [] and woke == [], "showing the step asks and starts nothing"
+    assert asked == [], "showing the step asks and starts nothing"
     _fits(page)
-    line.locator('[data-program-action="find"]').click()
-    expect(line).to_contain_text("Could not start the agent daemon: fixture_unavailable: The engine could not start.")
-    page.screenshot(path=str(evidence / "stopped-engine-refused.png"), animations="disabled")
-    line.locator('[data-program-action="find"]').click()
-    row = page.locator('[data-agent-family="agy"]')
-    expect(row.locator(".agent-family-status")).to_have_text("Does tasks · Not on this computer yet")
-    expect(row.locator("[data-agent-connect]")).to_have_text("Install & connect")
-    expect(page.locator('.agent-other-programs [data-program="opencode"] [data-program-action="install"]')).to_have_text("Install")
-    expect(page.locator("[data-programs-unknown]")).to_have_count(0)
-    page.screenshot(path=str(evidence / "stopped-engine-started.png"), animations="disabled")
-    assert woke == ["POST", "POST"] and asked, (woke, asked)
 
 
 def test_a_line_arriving_for_one_family_keeps_focus_on_another(wizard):
