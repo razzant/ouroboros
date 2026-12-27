@@ -48,6 +48,18 @@ def test_optional_servers_append_to_legacy_servers_using_the_same_contract():
     assert "optional_mcp_servers" not in manifest.raw_extra
 
 
+def test_skill_manifest_window_preview_requires_a_declared_task_session():
+    raw = {"name": "desk", "type": "script", "runtime": "node", "scripts": ["setup.mjs"],
+           "mcp_servers": [{"id": "once", "entry": "once.mjs"}],
+           "optional_mcp_servers": [{"id": "viewer", "entry": "view.mjs", "task_session": True}]}
+    assert parse_skill_manifest_text(json.dumps(raw)).window_preview_mcp_server == ""
+    manifest = parse_skill_manifest_text(json.dumps(dict(raw, window_preview_mcp_server="viewer")))
+    assert manifest.window_preview_mcp_server == "viewer" and "window_preview_mcp_server" not in manifest.raw_extra
+    for invalid in ("missing", "once"):
+        with pytest.raises(SkillManifestError, match="window_preview_mcp_server"):
+            parse_skill_manifest_text(json.dumps(dict(raw, window_preview_mcp_server=invalid)))
+
+
 @pytest.mark.parametrize("empty", [None, "", []])
 def test_legacy_empty_declarations_still_allow_an_optional_server(empty):
     manifest = parse_skill_manifest_text(json.dumps({

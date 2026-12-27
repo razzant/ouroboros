@@ -540,7 +540,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         query="attempt room session after",
         headers="X-Window-Preview! X-Profile-Scope! Content-Type!",
         note="local desktop owner only. Send at most 1024 bytes of UTF-8 JSON with exactly the keys for one op, "
-             "each once. Integer ranges are 1 <= seq < 2**63, 0 <= x,y < 2**31 and 0 <= hold_generation < 2**53. "
+             "each once. Integer ranges are seq [1, 2**63), x and y [0, 2**31) and hold_generation [0, 2**53). "
              "A successful guide returns the exact dated PNG with X-Window-Frame. Other commands return JSON. "
              "Verify checks an existing hold; "
              "a typed command refusal returns JSON with ok:false; a Guide 503 may also withhold both pictures as above; "
