@@ -927,7 +927,10 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     // nothing for Costs. A read still out was asked on the connection that dropped and may never answer or answer for the
     // time before it; the new one replaces it (`startRead` ends it), so the visible limits are read once after every reconnect.
     const offReconnect = ws?.on?.('open', (event) => {
-        if (event?.previouslyConnected && livePageShown('costs') && !document.hidden) { loadLimits(); loadCosts(); }
+        if (event?.previouslyConnected && livePageShown('costs') && !document.hidden) {
+            loadLimits(); loadCosts();
+            if (!fullShown()) void calendar.show({ again: true });
+        }
     });
     const offFinished = ws?.on?.('conversation_finished', () => {
         if (!reads.has('totals')) loadCosts();

@@ -259,6 +259,18 @@ test('when the day turns while the page stands, the days are read once more, and
     assert.equal(page.at('[data-costs-days]').children[0].querySelector('span').textContent, '$950', 'the days read before stand');
 });
 
+test('a limit another window moved reaches the number, an open field once it is left', async (t) => {
+    const page = await costs(t);
+    await page.press(page.now(MONTH));
+    page.server.stored[MONTH] = 60000;
+    page.server.month = facts({ limit_usd: 60000, left_usd: 32200 });
+    await page.poll();
+    assert.deepEqual([page.text('[data-costs-figure]'), page.field(MONTH).value], ['$32,200', '40000'], 'a field somebody stands in is left alone');
+    page.document.activeElement = null;  // nothing was typed, so the engine says no change
+    await page.calendar.fire('focusout', { target: page.field(MONTH) });
+    assert.deepEqual([page.now(MONTH).textContent, page.server.posts], ['$60,000', []]);
+});
+
 test('leaving the page ends its read, closes a field and comes back to the running month', async (t) => {
     const page = await costs(t);
     let signal;

@@ -257,7 +257,11 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
         now.focus({ preventScroll: true });  // leaving the field saves what was typed in it
         turnField(node, false);
     });
-    host.addEventListener('focusout', (event) => { if (inField(event) && !refused.has(nodeOf(event))) turnField(nodeOf(event), false); });
+    host.addEventListener('focusout', (event) => {
+        if (!inField(event) || refused.has(nodeOf(event))) return;
+        limits.paint();  // left, a field shows what stands: the limit may have moved elsewhere meanwhile
+        turnField(nodeOf(event), false);
+    });
     // The act beside an open field is pressed before the field is left, which would take it away under the press.
     host.addEventListener('pointerdown', (event) => { if (event.target?.closest?.('[data-costs-lift]')) event.preventDefault(); });
 
