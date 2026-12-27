@@ -168,3 +168,4 @@ def test_a_helper_paid_by_another_store_is_read_there_and_a_foreign_one_nowhere(
     assert found["near"]["usage"] == {"cost_presentation": carrier(None, final=False, rows=False)}
     assert "usage" not in found["copied"]
     assert publication["roots"] == [str(other)], "its ledger moves the state's revision too"
+    assert publication["reusable"] is True, "a foreign ledger stays foreign: asking again tells nothing"
