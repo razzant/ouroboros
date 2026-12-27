@@ -1,9 +1,9 @@
-"""A place picked in the phone drawer: Main's words fade under a cover (owner 20.10, 4A; room-build lane R4, P4a).
+"""A room picked in the phone drawer: Main's words fade under a cover (owner 20.10, 4A; room-build lane R4, P4a).
 
 Animating the opacity of Main's page restyles every row of a long history in WebKit (R4: ~190 ms leaving Main for a
-Project, ~335 ms arriving from Settings, at 34 k elements), so shell_motion.js fades Main's words under a cover of the
-room's own background inside it and Main's own opacity never moves. A room that lies over Main (the Project panel, a
-page leaving over it) fades by its own opacity: the room under it must show through. No cover is left once the beat
+Project, ~335 ms arriving back in it, at 34 k elements), so shell_motion.js fades Main's words under a cover of the
+room's own background inside it and Main's own opacity never moves. The Project panel, which lies over Main,
+fades by its own opacity: the room under it must show through. No cover is left once the beat
 is over, and under reduced motion (no beat, only the arriving room's short fade) the cover lifts and goes the same way.
 Uses the static-server fixture; never starts the runtime or reads live data."""
 from __future__ import annotations
@@ -18,7 +18,7 @@ from tests.test_design_system_gate_browser import rest, save_evidence, seed_page
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
 
-# A place picked in the drawer, read from the engine's own animations: a runner that drops frames joins several into
+# A room picked in the drawer, read from the engine's own animations: a runner that drops frames joins several into
 # one sample, and the cover's 100 ms rise can fall between two of them (the toast glide had the same lesson, #4656).
 # The beat starts in the task that closes the drawer, so when the body loses `nav-drawer-open` every fade it runs
 # already exists: what fades Main, its cover and the other room is read there (time, delay, curve, keyframes). The
@@ -152,9 +152,7 @@ def test_main_s_words_fade_under_a_cover_and_the_rooms_over_it_fade_themselves(h
         open_drawer(page, '#page-chat')
         facts['to_project'] = pick(page, '#nav-projects-list [data-project-id]', '#project-panel')
         open_drawer(page, '#project-panel')
-        go(page, '#primary-sidebar [data-nav-page="settings"]')
-        open_drawer(page, '#page-settings')
-        facts['to_main'] = pick(page, '#primary-sidebar [data-nav-page="chat"]', '#page-settings')
+        facts['to_main'] = pick(page, '#primary-sidebar [data-nav-page="chat"]', '#project-panel')
     finally:
         save_evidence(tmp_path, f'shell-cover-{handover_ui["engine"]}', facts)
         print(json.dumps(facts))
@@ -189,11 +187,12 @@ def test_with_reduced_motion_main_picked_in_the_drawer_is_uncovered_and_its_cove
     try:
         page.goto(handover_ui['url'] + '/')
         page.wait_for_selector('#chat-input', state='attached')
+        page.wait_for_selector('#nav-projects-list [data-project-id]', state='attached')
         settle(page)
         open_drawer(page, '#page-chat')
-        go(page, '#primary-sidebar [data-nav-page="settings"]')
-        open_drawer(page, '#page-settings')
-        facts['to_main'] = pick(page, '#primary-sidebar [data-nav-page="chat"]', '#page-settings')
+        go(page, '#nav-projects-list [data-project-id]')
+        open_drawer(page, '#project-panel')
+        facts['to_main'] = pick(page, '#primary-sidebar [data-nav-page="chat"]', '#project-panel')
         page.wait_for_timeout(300)
         facts['covers'] = page.evaluate(COVERS)
     finally:
