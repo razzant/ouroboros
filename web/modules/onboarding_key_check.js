@@ -37,6 +37,9 @@ const text = (value) => String(value ?? '').trim();
 // How a provider's keys begin, as the setup contract's own example shows it (`sk-or-v1-...`); '' where it shows nothing.
 const beginning = ({ placeholder }) => /^(\S{3,}?)\.{3}$/.exec(text(placeholder))?.[1] || '';
 
+/** Whether a Test's answer is the provider's refusal of the key itself. */
+export const wrongKey = (answer) => text(answer?.error).startsWith(WRONG);
+
 /** The line under a key: what its provider said, Try again, and the choice for a key that looks like another provider's. */
 export const keyCheckHtml = (at) => `<div class="key-check" data-key-check="${at}" hidden><span class="ui-status" id="${at}-check" role="status"></span> `
     + '<button class="key-check-again ui-hit-area" type="button" data-key-check-again hidden>Try again</button>'
@@ -45,8 +48,8 @@ export const keyCheckHtml = (at) => `<div class="key-check" data-key-check="${at
 function verdict(answer, row) {
     const reason = text(answer?.error);
     if (answer?.ok === true) return { state: 'works', tone: 'ok', text: providerTestStatusText(answer) };
-    if (reason.startsWith(WRONG)) return { state: 'wrong', tone: 'danger', text: refused(row) };
-    return { state: 'unknown', tone: 'warn', text: Object.hasOwn(SENTENCES, reason) ? SENTENCES[reason](row) : providerTestStatusText(answer) };
+    if (wrongKey(answer)) return { state: 'wrong', tone: 'danger', text: refused(row) };
+    return { state: 'unknown', tone: 'warn', silent: ['Could not reach provider', 'Timed out'].includes(reason), text: Object.hasOwn(SENTENCES, reason) ? SENTENCES[reason](row) : providerTestStatusText(answer) };
 }
 
 /** One provider field of the setup contract. A key's own carries the line of its answer. `fixed`: why the organization
@@ -72,16 +75,17 @@ export function providerFieldHtml({ id, label, placeholder, note, inputType }, {
  * what the form holds now, both by settings key; `elsewhere`: the kinds whose key this install sends to an address of its
  * own (`initialState.ownAddressKinds`), which the page does not show: an explicit Test alone sends such a key there;
  * `changed()` runs when a question goes out and when its answer is in; `moved(from, to, key)` when the person sends a key
- * to the provider it looks like: `from` and `to` are the two kinds.
+ * to the provider it looks like: `from` and `to` are the two kinds. `forms`: keys whose form asks for itself (Kimi's), each
+ * `{ kind, provider, id, placeholder, typed(), ask() }`: only whose key it looks like is judged here, before that form asks.
  */
-export function createKeyChecks({ root, providerFields, saved, draft, elsewhere = [], changed = () => {}, moved = () => {},
+export function createKeyChecks({ root, providerFields, saved, draft, elsewhere = [], forms = [], changed = () => {}, moved = () => {},
     test = (body) => withinRequestLifetime((signal) => apiClient.providerTest(body, { signal })) }) {
     const rows = PROVIDER_CARDS.filter(({ kind }) => kind !== 'openai-compatible').map((card) => ({
         kind: card.kind, provider: card.title,
         regional: card.fields.some(({ rowField }) => rowField === 'region'), planned: card.fields.some(({ rowField }) => rowField === 'plan'),
         fields: card.fields.flatMap(({ settingKey, secret = false, credential = false }) => providerFields
             .filter((field) => field.settingKey === settingKey).map((field) => ({ ...field, secret, credential }))),
-    }));
+    })).concat(forms.map((form) => ({ ...form, form, fields: [{ id: form.id, settingKey: form.id, placeholder: form.placeholder, secret: true }] })));
     const answers = new Map();  // kind → the last question about its key and what came of it: { asked, state, tone, text, done }
     const shown = new WeakMap();  // a drawn line → the answer it shows
     const kept = new Set();  // the keys the person keeps where they were typed, though they look like another provider's
@@ -91,6 +95,10 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
     // one before it, so that a key saved meanwhile does not answer for it, and the provider's options. Null without a key
     // typed here (the mask of a saved one is not) that makes this provider ready and switched on.
     function question(row, settings = draft()) {
+        if (row.form) {
+            const [key] = row.fields, value = text(row.form.typed());
+            return value ? { key, overrides: { [key.settingKey]: value }, asked: value } : null;
+        }
         const at = row.fields.findIndex(({ secret, settingKey }) => secret && text(settings[settingKey])), key = row.fields[at];
         const typed = text(settings[key?.settingKey]);
         if (!key || typed === text(saved[key.settingKey]) || isKeyMask(key.settingKey, typed) || elsewhere.includes(row.kind)
@@ -120,10 +128,11 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
         const now = question(row), held = answerTo(row, now);
         if (!now || (held && (!again || held.state === 'asking'))) return held?.done;
         if (foreign(row, now)) return changed();  // to nobody before the person has said whose it is
+        if (row.form) return row.form.ask();
         const mine = { asked: now.asked, state: 'asking', tone: 'muted', text: 'Checking…', again };
         answers.set(row.kind, mine);
         mine.done = test({ provider_id: row.kind, overrides: now.overrides }).then((answer) => verdict(answer, row),
-            (error) => ({ ...errorWords(error, { authored: 'server' }), state: 'unknown', tone: 'warn',
+            (error) => ({ ...errorWords(error, { authored: 'server' }), state: 'unknown', tone: 'warn', silent: true,
                 ...(error?.name === 'StateReadEnded' && { text: "Couldn't reach Ouroboros." }) })).then((said) => {
             if (answers.get(row.kind) !== mine) return;  // about a key replaced or cleared since
             answers.set(row.kind, { ...mine, ...said });
@@ -170,7 +179,7 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
          *  `press` runs when the answers are in, unless an edit or another press took its place meanwhile. Refused, the
          *  person goes on from that key: the pressed button is held and let the focus go. */
         holds(press) {
-            const open = rows.filter((row) => { const now = question(row); return now && !foreign(row, now) && (answerTo(row, now)?.state ?? 'asking') === 'asking'; });
+            const open = rows.filter((row) => { const now = question(row); return now && !row.form && !foreign(row, now) && (answerTo(row, now)?.state ?? 'asking') === 'asking'; });
             waiting = open.length ? press : null;
             if (waiting) void Promise.all(open.map((row) => ask(row))).then(() => {
                 if (waiting !== press) return;
@@ -182,13 +191,17 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
             return Boolean(waiting);
         },
         get waiting() { return Boolean(waiting); },
+        /** Whether a provider is being asked about a key of this draft. */
+        get asking() { const settings = draft(); return rows.some((row) => answerTo(row, question(row, settings))?.state === 'asking'); },
+        /** What is known of the key typed for `kind`: null for one that is saved, else `{ state, text, silent }`, `silent`
+         *  where nobody answered; an empty one where nobody was asked. */
+        about(kind) {
+            const row = rows.find((each) => each.kind === kind), settings = draft();
+            const typed = row?.fields.some(({ secret, settingKey: at }) => secret && text(settings[at]) && text(settings[at]) !== text(saved[at]) && !isKeyMask(at, text(settings[at])));
+            return typed ? answerTo(row) || { state: '', text: '', silent: true } : null;
+        },
         /** The form was edited or drawn again: a press that waits was about another draft. */
         release() { waiting = null; },
-        /** Whether the provider itself has answered the key typed for it; one that was not asked about has not. */
-        works(id) {
-            const row = rows.find(({ kind }) => kind === id), now = row && question(row);
-            return Boolean(now) && answerTo(row, now)?.state === 'works';
-        },
         /** What Summary says of the key in `stateKey` in place of "configured"; '' for one that works or was saved. */
         said(stateKey) {
             const row = rowOf((field) => field.secret && field.stateKey === stateKey), now = row && question(row);

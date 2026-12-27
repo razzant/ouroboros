@@ -55,7 +55,7 @@ def wizard(request, monkeypatch):
     return request.getfixturevalue("subscription_ui")
 
 
-def _open(ui, size, theme="light", connected=False, profiles=()):
+def _open(ui, size, theme="light", connected=False, profiles=(), state=None):
     page = ui["page"]
     if not connected:
         ui["fixture"]["status"]["profiles"]["profiles"] = list(profiles)
@@ -63,7 +63,8 @@ def _open(ui, size, theme="light", connected=False, profiles=()):
     page.add_init_script(f"localStorage.setItem('ouroboros.theme', '{theme}')")
     # The host answers as the served page does: it runs a local model where the fixture's page says a desktop shell would.
     page.add_init_script("""Object.defineProperty(window, '__OURO_ONBOARDING_BOOTSTRAP__', { configurable: true, get() { return this.served; },
-        set(value) { this.served = { ...value, supportsLocalRuntimeControls: true }; } });""")
+        set(value) { this.served = { ...value, supportsLocalRuntimeControls: true, initialState: { ...value.initialState, ...STATE } }; } });"""
+                         .replace("STATE", json.dumps(state or {})))
     with page.expect_response(lambda answer: "/api/claudexor/status" in answer.url):
         page.goto(ui["url"] + "/onboarding")
     page.wait_for_selector(GPT)
@@ -419,6 +420,67 @@ def test_a_local_model_shows_how_far_it_is_while_the_other_steps_stay_open(wizar
     expect(page.locator(".step-title:visible")).to_have_text("You’re in.", timeout=15_000)
     page.screenshot(path=str(evidence / f"ready-{size[0]}.png"), animations="disabled")
     _fits(page)
+
+
+@pytest.mark.parametrize("size", SIZES, ids=["window", "small-window", "phone", "small-phone"])
+def test_what_runs_already_what_is_not_confirmed_and_what_is_to_be_picked_fit_and_lead_on(wizard, size, tmp_path):
+    """The faces a second look at this step brings: which model of the plan, keys saved under names of their own, a server
+    that wants a permission or did not answer, a model the host already runs. Every value is invented."""
+    from playwright.sync_api import expect
+    evidence = diagnostic_directory(tmp_path / "frames", "second-look", publish=True)
+    page, catalog, answer = wizard["page"], wizard["fixture"]["catalog"], {}
+    first = catalog["items"][0]
+    catalog["items"] = [{**first, "id": name, "name": name, "label": name, "value": f"claudexor::codex={name}", "is_default": False}
+                        for name in ("gpt-fixture-terra", "gpt-fixture-sol", "gpt-fixture-luna")]
+    keys = [{"kind": "openai", "name": name.lower(), "label": name, "api_key": "***set***"} for name in ("Work", "Home")]
+    local = {"status": "ready", "runtime_status": "ok", "runtime_install": "offered", "stoppable": True, "context_length": 32768,
+             "model_path": "/models/a-fixture-model-with-a-long-name-Q4_K_M.gguf"}
+    page.route("**/api/local-model/status", lambda route: route.fulfill(json=local))
+    page.route("**/api/openai-compatible/models", lambda route: route.fulfill(json={"models": ["one", "two"]}))
+    page.route("**/api/providers/test", lambda route: route.fulfill(json=answer))
+    page = _open(wizard, size, connected=True, state={"connections": keys})
+    title = page.locator(".step-title:visible")
+
+    def seen(name):
+        page.screenshot(path=str(evidence / f"{name}-{size[0]}.png"), animations="disabled")
+        _fits(page)
+
+    page.click('[data-turn="key"]')
+    expect(page.locator("[data-saved-key]")).to_have_count(2)
+    seen("saved-keys")
+    page.click("#back-btn")
+    page.click('[data-turn="local"]')
+    running = page.locator('[data-model="running"]')
+    expect(running).to_contain_text("Running here now")
+    seen("runs-already")
+    page.click('[data-turn="server"]')
+    page.fill('[data-form="url"]', "http://lab.test:11434/v1")
+    page.fill('[data-form="serverModel"]', "one")
+    answer.update(ok=False, code="ollama_guard_consent", error="withheld")
+    page.click('[data-use="server"]')
+    expect(page.locator("[data-server-consent]")).to_be_visible()
+    expect(page.locator('[data-use="server"]')).to_have_text("Use this server")
+    seen("asks-permission")
+    answer.pop("code")
+    answer.update(error="Could not reach provider")
+    page.check("[data-consent]")
+    page.click('[data-use="server"]')
+    expect(page.locator('[data-use="server"]')).to_have_text("Use it anyway")
+    page.click('[data-use="server"]')
+    expect(title).to_have_text("Your server is saved.")
+    seen("not-confirmed")
+    page.click('[data-turn="home"]')
+    page.click('[data-turn="local"]')
+    running.locator("[data-local-use]").click()
+    expect(title).to_have_text("You\u2019re in.")
+    page.click('[data-turn="home"]')
+    page.click(GPT)
+    expect(title).to_have_text("Which model should I think with?")
+    expect(title).to_be_focused()
+    seen("which-model")
+    page.click('[data-model-pick$="sol"]')
+    expect(title).to_have_text("You\u2019re in.")
+    expect(page.locator("#next-btn")).to_be_enabled()
 
 
 def test_accounts_that_could_not_be_read_are_said_once_with_try_again(wizard, tmp_path):

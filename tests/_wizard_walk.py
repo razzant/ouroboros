@@ -52,7 +52,7 @@ def sign_in_by_server(document, address: str, *, key: str = "", model: str = "mo
     document.locator('[data-form="url"]').fill(address)
     document.locator('[data-form="serverKey"]').fill(key)
     document.locator('[data-form="serverModel"]').fill(model)
-    use, arrived = document.locator('[data-use="server"]'), document.locator('.step-title:text-is("You\u2019re in.")')
+    use, arrived = document.locator('[data-use="server"]'), document.locator('.signin-who')
     shot()
     use.click()
     arrived.or_(document.locator('[data-use="server"]:has-text("Use it anyway")')).first.wait_for(timeout=60_000)

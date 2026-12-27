@@ -17,6 +17,8 @@
 .signin-alt { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 14px; }
 .signin-alt > .sheet-note { margin-inline-end: 4px; }
 .signin-alt .btn { gap: 8px; }
+.signin-saved { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; width: 100%; }
+.signin-saved > .sheet-note { flex: 1 0 100%; margin: 0; text-align: center; }
 .signin-quiet { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; }
 .signin-quiet .btn, .sheet-act > .btn-ghost { --button-font-size: var(--type-meta); color: var(--text-secondary); }
 

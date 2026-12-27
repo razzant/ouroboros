@@ -8,6 +8,9 @@ import { createSigninStep } from '../modules/onboarding_signin.js';
 import { BOOTSTRAP, SUBSCRIPTION, openSetup, settle } from './helpers/setup_page.js';
 
 const PLAN = 'claudexor::codex=gpt-test';
+// The plan's list as the account signed in here offers it.
+const LIST = SUBSCRIPTION.catalog.items.map((row) => ({ ...row, credential_profile_id: 'codex-default' }));
+const model = (name, more = {}) => ({ ...LIST[0], id: name, name, value: `claudexor::codex=${name}`, is_default: false, ...more });
 const CODE = { flow: 'chatgptDeviceCode', verificationUrl: 'https://auth.example/device', userCode: 'ABCD-1234' };
 const LINK = { flow: 'oauth_url_input', verificationUrl: 'https://claude.example/authorize' };
 const account = (harness, more = {}) => ({ profile: { profile_id: `${harness}-default`, harness_id: harness, enabled: true, credential_kind: 'config_dir_login', ...more.profile },
@@ -15,7 +18,7 @@ const account = (harness, more = {}) => ({ profile: { profile_id: `${harness}-de
 
 /** The host: `signed` its accounts, `end` how the running sign-in ended, the rest one answer each. */
 function host(more = {}) {
-    const at = { signed: [], end: null, job: null, models: SUBSCRIPTION.catalog.items, test: { ok: true }, listed: [], local: { status: 'offline', runtime_status: 'ok', runtime_install: 'offered' }, sent: [], ...more };
+    const at = { signed: [], end: null, job: null, models: LIST, test: { ok: true }, listed: [], local: { status: 'offline', runtime_status: 'ok', runtime_install: 'offered' }, sent: [], ...more };
     const job = () => (at.end ? { job_id: 'j1', job: { jobId: 'j1', harness: at.job.harness, state: at.end[0], outcome: { reason: at.end[1] } }, sequence: 2, cursor: 'x' }
         : { job_id: 'j1', job: { jobId: 'j1', harness: at.job.harness, state: 'waiting_for_input', phase: 'awaiting_user' }, sequence: 1, cursor: 'x', deviceCode: at.job.harness === 'codex' ? at.link || CODE : LINK });
     at.server = (call, body) => {
@@ -49,7 +52,7 @@ function host(more = {}) {
 async function open(t, at, options = {}) {
     t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
     let step = null, store = null;
-    const page = await openSetup({ server: at.server, win: { location: { hostname: '127.0.0.1', origin: 'http://127.0.0.1:8765', href: 'http://127.0.0.1:8765/onboarding', search: '', replace() {} } }, ...options,
+    const page = await openSetup({ server: (...call) => at.server(...call), win: { location: { hostname: '127.0.0.1', origin: 'http://127.0.0.1:8765', href: 'http://127.0.0.1:8765/onboarding', search: '', replace() {} } }, ...options,
         bootstrap: { supportsLocalRuntimeControls: true, contract: { ...BOOTSTRAP.contract, scopedModelCatalogs: true }, ...options.bootstrap },
         bodies: { signin(env) {
             store = createClaudexorStatusStore({ fetchImpl: (...args) => fetch(...args), doc: { hidden: false, addEventListener() {}, removeEventListener() {} } });
@@ -108,7 +111,7 @@ test('a plan without a model does not think: it is said, and Try again asks once
     assert.equal(at.posts('/api/claudexor/login').length, 0, 'an account that is signed in is not signed in twice');
     assert.equal(page.title(), 'I can’t think with ChatGPT yet');
     assert.match(page.words(), /ChatGPT lists no model yet.*Nothing is lost.*Try again.*Pick another way/);
-    at.models = SUBSCRIPTION.catalog.items;
+    at.models = LIST;
     await page.click('[data-again]');
     assert.equal(page.title(), 'You’re in.');
 });
@@ -288,7 +291,8 @@ test('an own server: its models are listed, it is asked once, and one that does 
     assert.equal(page.one('[data-use="server"]').textContent, 'Use it anyway');
     assert.deepEqual(page.env.draft().OUROBOROS_CONNECTIONS, []);
     await page.click('[data-use="server"]');
-    assert.equal(page.title(), 'You’re in.');
+    assert.deepEqual([page.title(), page.copy()], ['Your server is saved.', 'Nothing answers at this address. I have not tried it yet, but you can go on.']);
+    assert.deepEqual([page.shown(), page.one('.signin-ready')], [['skip-btn', 'next-btn'], null], 'it is a way on, and no tick stands for it');
     const { OUROBOROS_CONNECTIONS: [row], OUROBOROS_MODEL } = page.env.draft();
     assert.deepEqual([row.kind, row.base_url, row.label], ['openai-compatible', 'http://lab.test:11434/v1', 'lab.test:11434']);
     assert.equal(OUROBOROS_MODEL, `openai-compatible@${row.name}::big`);
@@ -414,4 +418,367 @@ test('where Ouroboros was set up before the step opens on who thinks, and says w
     await page.signin.agents.refreshStatus();
     await settle();
     assert.equal(page.title(), 'You’re in.', 'the account came with a later read');
+});
+
+// ---- One address, one permission, one key ---------------------------------------------------------------------------
+const server = async (page) => { await page.click('[data-turn="local"]'); await page.click('[data-turn="server"]'); };
+const kimi = async (page) => {
+    await page.click('[data-turn="key"]');
+    await page.click('[data-provider]');
+    page.doc.body.querySelectorAll('[role="menuitemradio"]').find((item) => item.textContent === 'Kimi').click();
+    await settle();
+};
+/** The next Test waits until its answer is given: `answer()`. */
+const slowTest = (at) => {
+    const serve = at.server, held = [];
+    at.server = (call, body) => (call === 'POST /api/providers/test' ? (at.sent.push(['POST', '/api/providers/test', body]), new Promise((resolve) => held.push((said) => resolve({ body: said })))) : serve(call, body));
+    return async (said = { ok: true }) => { held.shift()(said); await settle(); };
+};
+
+test('another address starts clean: the key, the permission and the model given for one server never reach the next', async (t) => {
+    const at = host({ listed: ['big', 'small'], test: { ok: false, code: 'ollama_guard_consent', error: 'The server does not show which program it runs.' } }), page = await open(t, at);
+    await server(page);
+    await page.type('[data-form="url"]', 'http://a.test/v1');
+    await page.type('[data-form="serverKey"]', 'key-of-a');
+    await page.type('[data-form="serverModel"]', 'big');
+    await page.click('[data-use="server"]');
+    assert.match(page.words(), /It does not say which program it runs, so I sent it nothing yet/);
+    const box = () => page.one('[data-consent]');
+    assert.equal(page.one('[data-server-consent]').hidden, false);
+    box().checked = true;
+    box().dispatch('change');
+    at.sent.length = 0;
+    await page.type('[data-form="url"]', 'http://b.test/v1');
+    assert.deepEqual([page.one('[data-form="serverKey"]').value, page.one('[data-form="serverModel"]').value, box().checked, page.one('[data-server-consent]').hidden], ['', '', false, true]);
+    assert.match(page.words(), /This is another address\. If it asks for a key, enter it again\./);
+    assert.deepEqual(at.posts('/api/openai-compatible/models').map((body) => [body.baseUrl, body.apiKey]), [['http://b.test/v1', '']]);
+    await page.type('[data-form="serverModel"]', 'small');
+    at.test = { ok: true };
+    await page.click('[data-use="server"]');
+    assert.deepEqual(at.posts('/api/providers/test').map((body) => body.overrides), [{ base_url: 'http://b.test/v1', api_key: '' }]);
+    assert.deepEqual(page.env.draft().OUROBOROS_CONNECTIONS.map((row) => [row.base_url, row.api_key, row.continue_unconfirmed]), [['http://b.test/v1', undefined, undefined]]);
+});
+
+test('an address pressed with Enter before its field was left starts clean too', async (t) => {
+    const at = host({ listed: ['big', 'small'] }), page = await open(t, at);
+    await server(page);
+    await page.type('[data-form="url"]', 'http://a.test/v1');
+    await page.type('[data-form="serverKey"]', 'key-of-a');
+    await page.type('[data-form="serverModel"]', 'big');
+    const url = page.one('[data-form="url"]');
+    url.value = 'http://b.test/v1';
+    url.dispatch('input');
+    await page.click('[data-use="server"]');
+    assert.deepEqual(at.posts('/api/providers/test'), [], 'its model is asked for first');
+    assert.match(page.words(), /Name the model I should use\./);
+});
+
+test('Back from a form ends its question: an answer that comes later chooses nobody', async (t) => {
+    const at = host({ listed: ['big'] }), answer = slowTest(at), page = await open(t, at);
+    await server(page);
+    await page.type('[data-form="url"]', 'http://a.test/v1');
+    await page.click('[data-use="server"]');
+    await page.press('back-btn');
+    await page.press('back-btn');
+    await answer();
+    assert.deepEqual([page.title(), page.env.thinking(), page.env.draft().OUROBOROS_CONNECTIONS], ['Hi, I’m Ouroboros.', null, []]);
+    await page.rail('summary');
+    assert.equal(page.step(), 'accounts');
+});
+
+test('a refusal that names what to do is no way on: the same press asks again', async (t) => {
+    const at = host({ listed: ['big'], test: { ok: false, code: 'ollama_guard_unavailable', error: 'Update Ollama to 0.30 or later.' } }), page = await open(t, at);
+    await server(page);
+    await page.type('[data-form="url"]', 'http://a.test/v1');
+    for (const times of [1, 2]) {
+        await page.click('[data-use="server"]');
+        assert.equal(at.posts('/api/providers/test').length, times);
+        assert.deepEqual([page.one('[data-use="server"]').textContent, page.env.thinking()], ['Use this server', null]);
+        assert.match(page.words(), /Update Ollama to 0\.30 or later/);
+    }
+    at.test = { ok: true };
+    await page.click('[data-use="server"]');
+    assert.equal(page.title(), 'You’re in.');
+});
+
+test('a Kimi key its provider refused is never Main, and one of another provider goes nowhere before its owner says', async (t) => {
+    const at = host({ listed: ['kimi-one'], test: { ok: false, error: 'Invalid key' } }), page = await open(t, at);
+    await kimi(page);
+    await page.type('[data-form="kimiKey"]', 'sk-or-v1-fixture');
+    assert.match(page.words(), /This looks like an OpenRouter key/);
+    assert.deepEqual([at.sent.filter(([method, path]) => method === 'POST' && /models|providers/.test(path)), page.one('[data-use="server"]').disabled], [[], true]);
+    await page.click('[data-key-keep]');
+    assert.equal(at.posts('/api/openai-compatible/models').length, 1, 'kept here, its models are asked for');
+    for (const times of [1, 2]) {
+        await page.click('[data-use="server"]');
+        assert.deepEqual([at.posts('/api/providers/test').length, page.env.thinking()], [times, null]);
+        assert.match(page.words(), /rejected this key/);
+    }
+    await page.type('[data-form="kimiKey"]', 'sk-or-v1-other');
+    await page.click('[data-key-use]');
+    assert.deepEqual([page.one('[data-provider]').textContent, page.one('[data-first]').value || page.one('[data-first]').getAttribute('value')], ['OpenRouter', 'sk-or-v1-other']);
+    await page.type('[data-first]', 'sk-kimi-fixture');
+    assert.match(page.words(), /This looks like a Kimi key/);
+    await page.click('[data-key-use]');
+    assert.equal(page.one('[data-provider]').textContent, 'Kimi');
+});
+
+test('GigaChat with a name and a password is as complete as with its key', async (t) => {
+    const at = host(), page = await open(t, at);
+    await page.click('[data-turn="key"]');
+    await page.click('[data-provider]');
+    page.doc.body.querySelectorAll('[role="menuitemradio"]').find((item) => item.textContent === 'GigaChat').click();
+    await settle();
+    await page.type('[id="gigachat-user"]', 'fixture');
+    assert.equal(page.one('[data-use="key"]').disabled, true, 'a name alone is not');
+    await page.type('[id="gigachat-password"]', 'fixture');
+    await page.click('[data-use="key"]');
+    const draft = page.env.draft();
+    assert.deepEqual([page.title(), draft.GIGACHAT_USER, draft.GIGACHAT_PASSWORD, page.env.thinking().source], ['You’re in.', 'fixture', 'fixture', 'gigachat']);
+    assert.match(page.one('[data-who]').textContent, /Key works/);
+});
+
+test('while a key is tried nobody goes on with the one before it; the refusal stands at its field', async (t) => {
+    const at = host(), page = await open(t, at);
+    await page.click('[data-turn="key"]');
+    await page.type('[data-first]', 'sk-or-v1-fixture');
+    await page.click('[data-use="key"]');
+    await page.click('[data-turn="home"]');
+    await page.click('[data-turn="key"]');
+    const answer = slowTest(at);
+    await page.type('[data-first]', 'sk-or-v1-other');
+    await page.click('[data-use="key"]');
+    await page.rail('summary');
+    assert.equal(page.step(), 'accounts');
+    await answer({ ok: false, error: 'Invalid key' });
+    assert.match(page.one('.signin-said').textContent, /OpenRouter rejected this key/);
+    assert.equal(page.env.draft().OPENROUTER_API_KEY, 'sk-or-v1-fixture');
+    await page.type('[data-first]', 'sk-or-v1-third');
+    await page.click('[data-use="key"]');
+    await answer();
+    assert.deepEqual([page.title(), page.env.draft().OPENROUTER_API_KEY], ['You’re in.', 'sk-or-v1-third']);
+});
+
+test('which OpenAI API is the form’s choice until the key is used', async (t) => {
+    const at = host(), page = await open(t, at, { fresh: false, state: { openrouterKey: '***set***', openaiKey: '***set***', openaiApiSurface: 'responses', mainModel: 'z-ai/glm-5.3', automaticModels: [] } });
+    const openai = async () => {
+        await page.click('[data-turn="home"]');
+        await page.click('[data-turn="key"]');
+        await page.click('[data-provider]');
+        page.doc.body.querySelectorAll('[role="menuitemradio"]').find((item) => item.textContent === 'OpenAI').click();
+        await settle();
+        const strip = page.one('[data-connection-choice-value="chat_completions"]');
+        strip.click();
+        await settle();
+    };
+    const before = JSON.stringify(page.env.draft());
+    await openai();
+    await page.press('back-btn');
+    await page.press('back-btn');
+    assert.equal(JSON.stringify(page.env.draft()), before, 'looked at and left');
+    await openai();
+    await page.click('[data-use="key"]');
+    assert.deepEqual([page.title(), page.env.draft().OPENAI_API_SURFACE], ['You’re in.', 'chat_completions']);
+});
+
+// ---- Which model, by whose account ----------------------------------------------------------------------------------
+const two = (work = {}) => [account('codex', { verification: 'failed', profile: { profile_id: 'personal' } }), account('codex', { profile: { profile_id: 'work', ...work } })];
+const lost = model('lost', { credential_profile_id: 'personal', is_default: true });
+
+test('only what a signed-in, switched-on account offers counts: another account’s default is not his', async (t) => {
+    const at = host({ signed: two(), models: [lost, model('solid', { credential_profile_id: 'work' })] }), page = await open(t, at);
+    await page.later(500);
+    await page.click(GPT);
+    assert.deepEqual([page.title(), page.env.draft().OUROBOROS_MODEL], ['You’re in.', 'claudexor::codex=solid']);
+});
+
+test('where the plan’s default is not offered the person says which model, and that one is Main', async (t) => {
+    const at = host({ signed: two(), models: [lost, model('one', { credential_profile_id: 'work' }), model('two', { credential_profile_id: 'work' })] }), page = await open(t, at);
+    await page.later(500);
+    await page.click(GPT);
+    assert.equal(page.title(), 'Which model should I think with?');
+    assert.deepEqual(page.root.querySelectorAll('[data-model-pick]').map((node) => node.textContent), ['one', 'two']);
+    await page.rail('skills');
+    assert.equal(page.step(), 'accounts');
+    await page.click('[data-model-pick="claudexor::codex=two"]');
+    assert.equal(page.title(), 'You’re in.');
+    await page.press('skip-btn');
+    await page.press('next-btn');
+    assert.deepEqual([page.posted[0].OUROBOROS_MODEL, page.posted[0].propose_models.includes('OUROBOROS_MODEL')], ['claudexor::codex=two', false], 'picked by the person: nobody proposes over it');
+});
+
+test('a saved plan whose model is gone is not "in"; it is said, and the person goes on or picks another', async (t) => {
+    const saved = { mainModel: 'claudexor::codex=old', automaticModels: [] };
+    const at = host({ signed: ['codex'] }), page = await open(t, at, { fresh: false, state: saved });
+    await page.later(500);
+    assert.deepEqual([page.title(), page.copy()], ['I can’t think right now.', 'ChatGPT does not offer old here now.']);
+    await page.press('skip-btn');
+    assert.equal(page.step(), 'summary');
+    await page.press('next-btn');
+    assert.ok(!('OUROBOROS_MODEL' in page.posted[0]), 'untouched, it is not sent');
+});
+
+test('a saved plan whose list cannot be read stays, and is not called checked', async (t) => {
+    const at = host({ signed: ['codex'] }), serve = at.server;
+    at.server = (call, body) => (call.includes('source_id=codex') && at.dark ? { body: { items: [], model_sources: [], errors: [{ error: 'The plan did not answer' }], read_state: 'failed' } } : serve(call, body));
+    at.dark = true;
+    const page = await open(t, at, { fresh: false, state: { mainModel: PLAN, automaticModels: [] } });
+    await page.later(500);
+    assert.deepEqual([page.title(), page.copy()], ['I could not check ChatGPT.', 'It stays as it was, and you can go on.']);
+    at.dark = false;
+    await page.click('[data-again]');
+    assert.deepEqual([page.title(), page.env.draft().OUROBOROS_MODEL], ['You’re in.', PLAN]);
+});
+
+test('a sign-in whose account cannot be read offers Try again, and a later read answers it', async (t) => {
+    const at = host(), serve = at.server;
+    at.server = (call, body) => (at.dark && call.startsWith('GET /api/claudexor/status') ? new Error('dropped') : serve(call, body));
+    at.dark = true;
+    const page = await open(t, at);
+    await page.click(GPT);
+    at.end = ['succeeded', 'ok'];
+    at.signed = ['codex'];
+    await page.later(9000);
+    assert.match(page.words(), /I could not read your ChatGPT account just now.*Try again/);
+    at.dark = false;
+    await page.click('[data-again]');
+    await page.later(500);
+    assert.equal(page.title(), 'You’re in.');
+});
+
+test('a key nobody could try is said to be saved and not tried yet; a key with a limit says which', async (t) => {
+    const at = host({ test: { ok: false, error: 'Could not reach provider' } }), page = await open(t, at);
+    await page.click('[data-turn="key"]');
+    assert.match(page.words(), /I check it with one short request the moment you paste it\./);
+    await page.type('[data-first]', 'sk-or-v1-fixture');
+    await page.click('[data-use="key"]');
+    assert.deepEqual([page.title(), page.copy()], ['Your key is saved.', 'Could not reach OpenRouter. I have not tried it yet, but you can go on.']);
+    assert.deepEqual([page.one('.signin-ready'), page.shown()], [null, ['skip-btn', 'next-btn']]);
+    at.test = { ok: false, error: 'No credits' };
+    await page.click('[data-turn="home"]');
+    await page.click('[data-turn="key"]');
+    await page.type('[data-first]', 'sk-or-v1-other');
+    await page.click('[data-use="key"]');
+    assert.equal(page.copy(), 'This key has no credits. You can go on.');
+});
+
+test('keys saved under names of their own can be chosen when nobody has said which thinks', async (t) => {
+    const keys = ['Work', 'Home'].map((label) => ({ kind: 'openai', name: label.toLowerCase(), label, api_key: '***set***' }));
+    const at = host(), page = await open(t, at, { fresh: false, state: { connections: keys, mainModel: 'google/gemini-4-hydrogen' } });
+    assert.equal(page.title(), 'Hi, I’m Ouroboros.');
+    await page.click('[data-turn="key"]');
+    assert.deepEqual(page.root.querySelectorAll('[data-saved-key]').map((node) => node.dataset.savedKey), ['openai@work', 'openai@home']);
+    await page.click('[data-saved-key="openai@home"]');
+    assert.deepEqual([page.title(), page.env.thinking().source], ['You’re in.', 'openai@home']);
+    assert.match(page.env.draft().OUROBOROS_MODEL, /^openai@home::/);
+    assert.deepEqual(page.env.draft().OUROBOROS_CONNECTIONS, keys);
+});
+
+// ---- A model the host already runs ----------------------------------------------------------------------------------
+const QWEN = '/models/hub/Qwen3.5-9B-Q4_K_M.gguf', OTHER = '/models/other.gguf';
+const running = (model_path, more = {}) => ({ status: 'ready', runtime_status: 'ok', runtime_install: 'offered', stoppable: true, model_path, context_length: 32768, ...more });
+
+test('a model that already runs after a reload can think, or be stopped', async (t) => {
+    const at = host({ local: running(QWEN) }), page = await open(t, at);
+    await page.click('[data-turn="local"]');
+    await page.later(500);
+    const row = () => page.one('[data-model="qwen35-9b"]');
+    assert.match(row().textContent, /Running here now.*Use it.*Stop/s);
+    assert.equal(page.one('[data-get="qwen38-27b"]').disabled, true, 'one model at a time');
+    await page.click('[data-stop]');
+    assert.equal(at.posts('/api/local-model/stop').length, 1);
+    assert.match(row().textContent, /Get/);
+    at.local = running(QWEN);
+    await page.later();
+    await page.click('[data-local-use]');
+    assert.equal(at.posts('/api/local-model/start').length, 0, 'nothing is started twice');
+    assert.deepEqual([page.title(), page.env.draft().LOCAL_MODEL_SOURCE, page.env.draft().LOCAL_MODEL_FILENAME], ['You’re in.', 'unsloth/Qwen3.5-9B-GGUF', 'Qwen3.5-9B-Q4_K_M.gguf']);
+});
+
+test('a running model of no row here stands under its own name and is saved by its path', async (t) => {
+    const at = host({ local: running(OTHER) }), page = await open(t, at);
+    await page.click('[data-turn="local"]');
+    await page.later(500);
+    assert.match(page.one('[data-model="running"]').textContent, /other\.gguf.*Running here now/s);
+    await page.click('[data-local-use]');
+    const draft = page.env.draft();
+    assert.deepEqual([page.title(), draft.LOCAL_MODEL_SOURCE, draft.LOCAL_MODEL_FILENAME, draft.LOCAL_MODEL_CONTEXT_LENGTH, draft.LOCAL_ROUTING_MODE], ['You’re in.', OTHER, '', 32768, 'all']);
+});
+
+test('another model than the saved one that runs is not he: it is said, and he can take it', async (t) => {
+    const saved = { localSource: 'unsloth/Qwen3.5-9B-GGUF', localFilename: 'Qwen3.5-9B-Q4_K_M.gguf', localPreset: 'qwen35-9b', localRoutingMode: 'all', automaticModels: [] };
+    const page = await open(t, host({ local: running(OTHER) }), { fresh: false, state: saved });
+    await page.later(500);
+    assert.deepEqual([page.title(), page.copy()], ['I can’t think right now.', 'It is not running.']);
+    await page.click('[data-turn="home"]');
+    await page.click('[data-turn="local"]');
+    await page.click('[data-local-use]');
+    assert.deepEqual([page.title(), page.env.draft().LOCAL_MODEL_SOURCE], ['You’re in.', OTHER]);
+});
+
+test('Start waits for the very model that was asked for, and another one that is ready does not release it', async (t) => {
+    const at = host(), page = await open(t, at);
+    await page.click('[data-turn="local"]');
+    await page.later(500);
+    at.local = { status: 'downloading', runtime_status: 'ok', download_progress: 0.4 };
+    await page.click('[data-get="qwen35-9b"]');
+    await page.press('skip-btn');
+    await page.press('next-btn');
+    at.local = running(OTHER);
+    await page.later();
+    assert.deepEqual([page.posted.length, page.step()], [0, 'accounts']);
+    assert.match(page.said(), /Another model is running here\. Stop it first\./);
+    assert.ok(page.one('[data-model="running"]').querySelector('[data-stop]'));
+});
+
+test('a download left for a key can be taken back or stopped, and a Stop that failed can be pressed again', async (t) => {
+    const at = host(), page = await open(t, at);
+    await page.click('[data-turn="local"]');
+    await page.later(500);
+    at.local = { status: 'downloading', runtime_status: 'ok', download_progress: 0.4 };
+    await page.click('[data-get="qwen35-9b"]');
+    await page.press('back-btn');
+    await page.click('[data-turn="key"]');
+    await page.type('[data-first]', 'sk-or-v1-fixture');
+    await page.click('[data-use="key"]');
+    await page.click('[data-turn="home"]');
+    await page.click('[data-turn="local"]');
+    assert.match(page.one('[data-model="qwen35-9b"]').textContent, /2\.3 of 5\.7 GB.*Use it.*Stop/s);
+    await page.click('[data-local-use]');
+    assert.equal(page.env.thinking().kind, 'local');
+    const serve = at.server;
+    at.server = (call, body) => (call === 'POST /api/local-model/stop' ? (at.sent.push(['POST', '/api/local-model/stop', body]), { status: 500, body: { error: 'It is still there' } }) : serve(call, body));
+    at.local = { status: 'error', error: 'It is still there', runtime_status: 'ok', stoppable: true };
+    await page.click('[data-stop]');
+    assert.match(page.words(), /Stop failed: It is still there/);
+    await page.click('[data-stop]');
+    assert.equal(at.posts('/api/local-model/stop').length, 2);
+});
+
+test('a model that became ready while another step stood is met with a way on', async (t) => {
+    const at = host(), page = await open(t, at);
+    await page.click('[data-turn="local"]');
+    await page.later(500);
+    at.local = { status: 'loading', runtime_status: 'ok', model_path: QWEN };
+    await page.click('[data-get="qwen35-9b"]');
+    await page.press('skip-btn');
+    at.local = running(QWEN);
+    await page.later();
+    await page.rail('accounts');
+    assert.deepEqual([page.title(), page.shown()], ['You’re in.', ['skip-btn', 'next-btn']]);
+});
+
+test('a runtime that is here and does not load is updated from the row, after a question', async (t) => {
+    const broken = { status: 'error', error: 'x', runtime_status: 'missing', runtime_install: 'offered', runtime_load_error: 'ImportError: no wheel', runtime_package_version: '0.3.1', runtime_verified_version: '0.3.9' };
+    const at = host({ local: broken, start: { status: 412, body: { error: 'runtime_missing', runtime_install: 'offered', runtime_load_error: 'ImportError: no wheel' } } }), page = await open(t, at);
+    await page.click('[data-turn="local"]');
+    await page.later(500);
+    await page.click('[data-get="qwen35-9b"]');
+    assert.match(page.one('[data-model="qwen35-9b"]').textContent, /What runs models here does not start\. Updating it may help\..*Update/s);
+    assert.doesNotMatch(page.words(), /Settings/);
+    await page.click('[data-local-update]');
+    assert.equal(at.posts('/api/local-model/install-runtime').length, 0, 'asked first');
+    page.doc.body.querySelectorAll('button').find((button) => button.textContent.trim() === 'Update' && !button.hasAttribute('data-local-update')).click();
+    await settle();
+    assert.deepEqual(at.posts('/api/local-model/install-runtime').map((body) => body.start_after_install.filename), ['Qwen3.5-9B-Q4_K_M.gguf']);
 });

@@ -404,7 +404,7 @@ def test_kimi_code_only_first_start_reaches_main_without_another_provider(subscr
     use.click()
     expect(use).to_have_text("Use it anyway")  # the scripted provider answers no test
     use.click()
-    _titled(page, IN)
+    _titled(page, "Your key is saved.")
     press_step(page, "budget")
     expect(page.locator('[data-limits-row="life"]')).to_contain_text("When it ends, I wait until you tell me to go on.")
     body = _start(ui, page)

@@ -256,6 +256,33 @@ test('a changed way says what thought before', async (t) => {
     assert.equal(shown.agents.asked.at(-1).OUROBOROS_MODEL, PLAN, 'a saved Main is replaced by name: the server proposes none over it');
 });
 
+test('the same plan chosen again keeps the model, the account and the window that were saved for it', async (t) => {
+    const saved = { ...USED, mainModel: 'claudexor::codex=picked', modelAccounts: { main: 'work', vision: 'work' }, modelContextWindows: { main: 150000 } };
+    const rows = [...SUBSCRIPTION.catalog.items, { ...SUBSCRIPTION.catalog.items[1], id: 'picked', value: saved.mainModel, is_default: false }];
+    const run = async (list) => {
+        const shown = await page(t, () => openSetup({ fresh: false, state: saved, bootstrap: scoped, server: plans(list) }));
+        shown.agents.connect(['codex']);
+        assert.equal((await shown.env.think({ kind: 'subscription', source: 'codex', name: 'ChatGPT' })).ok, true);
+        await shown.press('skip-btn');
+        await shown.press('next-btn');
+        return shown.posted[0];
+    };
+    assert.deepEqual(changed(await run(rows)), ['propose_models'], 'no role, no account, no window');
+    const moved = await run(SUBSCRIPTION.catalog.items);  // the saved model is not listed any more: the plan's default
+    assert.deepEqual([moved.OUROBOROS_MODEL, 'OUROBOROS_MODEL_ACCOUNTS' in moved], [PLAN, false], 'the account still offers it');
+    const other = await run([{ ...SUBSCRIPTION.catalog.items[0] }]);
+    assert.deepEqual(other.OUROBOROS_MODEL_ACCOUNTS, { vision: 'work' }, 'an account that does not offer the new model goes, no other');
+});
+
+test('a proposal made around another model of the same plan does not replace Main', async (t) => {
+    const other = { ...SUBSCRIPTION.preview, model_settings: { ...SUBSCRIPTION.preview.model_settings, OUROBOROS_MODEL: 'claudexor::codex=other', OUROBOROS_MODEL_CONSCIOUSNESS: 'claudexor::codex=other' } };
+    const shown = await page(t, () => openSetup({ bootstrap: scoped, server: plans(), agents: { answer: other } }));
+    shown.agents.connect(['codex']);
+    await shown.env.think({ kind: 'subscription', source: 'codex' });
+    await shown.agents.refreshSubagentsPreview();
+    assert.deepEqual([shown.env.draft().OUROBOROS_MODEL, shown.env.draft().OUROBOROS_MODEL_CONSCIOUSNESS], [PLAN, '']);
+});
+
 test('a key typed for a refused Start and taken out since is cleared by the next one', async (t) => {
     let refuse = true;
     const shown = await page(t, () => openSetup({ fresh: false, state: USED, server: (call) => (call.startsWith('POST /api/onboarding/complete') && refuse

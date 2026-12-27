@@ -1,6 +1,7 @@
 // First-run setup: the draft, the order of its four steps, the checks a way forward runs, the model proposals nobody
 // sees, and the one Start. The sheet draws what stands around a step (onboarding_sheet.js); each step draws its own body
 // (onboarding_signin.js, onboarding_starter_skills.js, onboarding_limits.js, onboarding_summary.js) and shares `env`.
+import { accountRows } from './claudexor_status_store.js';
 import { startSurface } from './client_surface.js';
 import {
     EARLIER_SAVE_KEPT_TEXT, EARLIER_SAVE_OTHER_VALUES_TEXT, completionAttemptId, completionFailureNotice,
@@ -19,13 +20,16 @@ import { installAltMenuSuppression, installDesktopShellLinkInterceptor } from '.
 import { modelRoleMap, setupTiers, tierMapKey } from './model_role_values.js';
 import { ALLOW_EMPTY_REVIEW_POOL } from './subagents_settings.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY, apiConnections, configuredApiProviders, connectionDefaults, connectionParts,
-    isSubscriptionSource, parseModelSource, setupProviderProfile, subscriptionSlotDefaults } from './route_editor_primitives.js';
+    isSubscriptionSource, kindServesModels, parseModelSource, setupProviderProfile, subscriptionSlotDefaults } from './route_editor_primitives.js';
 import { createScopedModelCatalog, mergeModelCatalog, summarizeReadErrors } from './settings_catalog.js';
 import { KIMI_CODE } from './kimi_code_preset.js';
 import { createFlatKeyChoices } from './settings_provider_cards.js';
 import { resetSecretReveals } from './settings_secrets.js';
 import { checkerReads, checkerUses } from './settings_policy.js';
 import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
+
+// One model of one source, however its route is spelled.
+const sameModel = (a, b) => { const [one, other] = [a, b].map(parseModelSource); return one.source === other.source && one.model === other.model; };
 
 /** The four bodies; a test hands in its own. */
 const BODIES = { signin: createSigninStep, skills: createStarterSkillsStep, limits: createLimitsStep, summary: createSummaryStep };
@@ -90,8 +94,10 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         chosen: [...(state.retainedTier.chosen || []), ...state.tierChoices] };
 
     // A built-in key's own choice (OpenAI's API) joins the draft beside its key (settings_provider_cards.js).
-    const keyChoices = createFlatKeyChoices({ state, initial: INITIAL, providerFields: PROVIDER_FIELDS, onChange: edited,
+    // The sign-in step draws them over its own form (`choicesOf`): what is pressed there is the draft's only once used.
+    const choicesOf = (form, onChange = () => {}) => createFlatKeyChoices({ state: form, initial: INITIAL, providerFields: PROVIDER_FIELDS, onChange,
         held: (kind, key) => checkerUses(bootstrap.deployment, kind) || checkerReads(bootstrap.deployment, key) });
+    const keyChoices = choicesOf(state);
     function draftSettings() {
         const { OUROBOROS_SKILLS_REPO_PATH: _folder, ...draft } = onboardingSettingsDraft({ state, providerFields: PROVIDER_FIELDS, modelSlots: SLOTS, trim });
         return { ...draft, ...keyChoices.draft() };  // the folder of own skills is Settings'
@@ -138,15 +144,21 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         proposeModels(({ slot }) => (['light', 'fallback', ...(visionStays ? [] : ['vision'])].includes(slot) ? defaults[slot] || '' : undefined));
     }
 
-    // Main moves to another source: what was pinned for the old one (an account, a window) goes, also from the roles
-    // that follow Main.
-    function takeMain(value) {
-        if (parseModelSource(value).source !== parseModelSource(state.mainModel).source) {
+    // Main as it was saved, where it runs on `source`; '' where nobody has chosen one there.
+    const savedMain = (source) => (!automatic.has('mainModel') && parseModelSource(INITIAL.mainModel).source === source ? trim(INITIAL.mainModel) : '');
+    // Main on another source than the saved one: what was pinned for that (an account, a window) goes, also from the
+    // roles that follow Main. `chosen`: a person's own choice, the saved one or a model picked here; no proposal replaces it.
+    function takeMain(value, chosen = false) {
+        if (parseModelSource(value).source !== parseModelSource(INITIAL.mainModel).source) {
             for (const { slot, stateKey } of SLOTS) {
                 if (slot === 'main' || !trim(state[stateKey])) { delete state.modelAccounts[slot]; delete state.modelContextWindows[slot]; }
             }
         }
-        state.mainModel = proposed.mainModel = value;
+        state.mainModel = value;
+        delete proposed.mainModel;
+        delete previewed.mainModel;
+        if (chosen) return;
+        proposed.mainModel = value;
         if (automatic.has('mainModel')) previewed.mainModel = value;
     }
 
@@ -159,6 +171,22 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         sync();
     } });
     const readSources = () => catalog.read('view=sources', { force: true });
+    // Each plan's own list as it was last read, `{ rows, error }`; `rows` null while it is out or could not be read.
+    const lists = {};
+    async function readList(source) {
+        lists[source] ??= { rows: null, error: '' };
+        const read = await catalog.read(`source_id=${encodeURIComponent(source)}`, { force: true });
+        const rows = (read?.items || []).filter((row) => row.value && parseModelSource(row.value).source === `subscription:${source}`);
+        const error = summarizeReadErrors(read?.errors);
+        lists[source] = { rows: rows.length || !error ? rows : null, error };
+    }
+    // Of that list, what an account that is signed in here and switched on offers: another account's models are not his.
+    function offered(source) {
+        const { credentialHarness = source } = (sourceRead.model_sources || []).find((entry) => entry.id === source) || {};
+        const accounts = accountRows(agents()?.snapshot).filter((row) => row.harness === credentialHarness);
+        const on = new Set(accounts.filter((row) => row.enabled && row.status?.verification === 'passed' && kindServesModels(row.credential_kind)).map((row) => row.profile_id));
+        return (lists[source]?.rows || []).filter(({ credential_profile_id: at }) => !at || !accounts.length || on.has(at));
+    }
     let thinkRun = 0;
     async function think(way) {
         const run = ++thinkRun;
@@ -176,21 +204,31 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         };
         if (!way) return settled();
         if (way.kind === 'subscription') {
-            takeMain('');
+            state.mainModel = proposed.mainModel = '';  // the pins stay until it is known what Main moves to
             state.way.state = 'reading';
             edited();
-            const [read] = await Promise.all([catalog.read(`source_id=${encodeURIComponent(way.source)}`, { force: true }),
-                readSources(), agents()?.refreshStatus?.()]);
+            await Promise.all([readList(way.source), readSources(), agents()?.refreshStatus?.()]);
+            // The accounts may have been read before the one that was just signed in: once more.
+            if (lists[way.source].rows?.length && !offered(way.source).length) await agents()?.refreshStatus?.();
             if (disposed || run !== thinkRun) return { ok: false, error: '' };
-            const rows = (read?.items || []).filter((row) => row.value && parseModelSource(row.value).source === `subscription:${way.source}`);
-            const model = (rows.find((row) => row.is_default) || rows[0])?.value || '';
-            if (!model) return settled(summarizeReadErrors(read?.errors) || `${way.name || planName(way.source)} lists no model yet. Try again.`);
-            takeMain(model);
+            // One whose limit is reached offers its models too, after those that can answer now.
+            const all = offered(way.source), free = all.filter((row) => row.availability !== 'unavailable'), rows = free.length ? free : all;
+            const has = (value) => value && all.some((row) => sameModel(row.value, value)) && value, names = [...new Map(rows.map((row) => [row.value, row.name || row.id || row.value]))];
+            const own = has(way.model) || has(savedMain(`subscription:${way.source}`));
+            const model = own || rows.find((row) => row.is_default)?.value || (names.length === 1 ? names[0][0] : '');
+            if (!model) {
+                if (names.length) state.way.choices = names;
+                return settled(names.length ? 'Pick the model I should think with.' : lists[way.source].error || `${way.name || planName(way.source)} lists no model yet. Try again.`);
+            }
+            takeMain(model, Boolean(own));
+            const pin = state.modelAccounts.main;
+            if (pin && !all.some((row) => sameModel(row.value, model) && [undefined, null, '', pin].includes(row.credential_profile_id))) delete state.modelAccounts.main;
         } else if (way.kind === 'local') {
             proposeModels(({ slot }) => (slot === 'main' ? bootstrap.modelDefaults?.local?.main || state.mainModel : undefined));
         } else {
             const { kind } = connectionParts(way.source);
-            takeMain(way.model || connectionDefaults(bootstrap.modelDefaults, kind, draftSettings(), PROFILES, `${way.source}::`, keyChoices.profileOf).defaults.main || '');
+            const own = way.model || savedMain(way.source);
+            takeMain(own || connectionDefaults(bootstrap.modelDefaults, kind, draftSettings(), PROFILES, `${way.source}::`, keyChoices.profileOf).defaults.main || '', Boolean(own));
             if (!state.mainModel) return settled('Name the model to use.');
         }
         followMain();
@@ -207,23 +245,35 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             const error = opening ? mainProblem() : '';
             // Where nobody has named a Main it is the shipped route: he thinks at once only by a key that is there already.
             if (!opening || (automatic.has('mainModel') && error)) return null;
-            return { ...opening, state: !error ? 'ready' : agents()?.accountsKnown === false ? 'reading' : 'failed', error, before: null };
+            // A saved plan stays as it is while its account or its list is not read; only what was read is a word on it.
+            const plan = opening.kind === 'subscription' && !opening.remote, away = plan && agents()?.accountsKnown === false;
+            const list = lists[opening.source], open = away || (plan && !error && !list?.rows);
+            return { ...opening, state: open ? 'reading' : error ? 'failed' : 'ready', error, before: null,
+                unread: open && (away ? accountsFailed() : Boolean(list?.error)), unlisted: !open && Boolean(error) && plan && signedPlan(opening.source) };
         }
         const shown = state.way.kind === 'local' ? { name: localName } : { name: planName(state.way.source, read.sources) };
         const error = state.way.error || (state.way.state === 'ready' ? mainProblem() : '');
-        const unread = error && !state.way.error && state.way.kind === 'subscription' && agents()?.accountsKnown === false;  // signed in, its account not read yet
-        return { ...shown, ...state.way, model: state.mainModel, state: unread ? 'reading' : error ? 'failed' : state.way.state, error: unread ? '' : error,
+        // Signed in, its account not read yet; a read that failed is said, and asked for again.
+        const unread = error && !state.way.error && state.way.kind === 'subscription' && agents()?.accountsKnown === false;
+        const failed = unread && accountsFailed() && fmt('I could not read your {name} account just now.', { name: shown.name });
+        return { ...shown, ...state.way, model: state.mainModel, state: unread && !failed ? 'reading' : error ? 'failed' : state.way.state, error: unread ? failed || '' : error,
             before: before && (before.kind !== state.way.kind || before.source !== state.way.source) ? before : null };
     }
 
-    // Why the chosen Main cannot answer: its plan is not signed in, its key is off or gone.
+    const accountsFailed = () => !['ok', 'unread'].includes(agents()?.reads?.accounts || 'unread');  // it was asked and there is no answer
+    const signedPlan = (source) => modelSources.some((entry) => entry.id === source);
+
+    // Why the chosen Main cannot answer: its plan is not signed in or does not offer that model, its key is off or gone.
     function mainProblem() {
         if (localSlot('main')) return '';
         if (!trim(state.mainModel)) return 'Choose how I think first.';
         const way = wayOfMain(state.mainModel, { sources: sourceRead.model_sources || [], profiles: PROFILES, connections: connections() });
         if (way.remote) return '';  // another computer's engine answers for itself (server_runtime.has_remote_provider)
         const { source } = parseModelSource(state.mainModel);
-        const ready = way.kind === 'subscription' ? modelSources.some((entry) => entry.id === way.source)
+        if (way.kind === 'subscription' && signedPlan(way.source) && lists[way.source]?.rows && !offered(way.source).some((row) => sameModel(row.value, state.mainModel))) {
+            return fmt('{name} does not offer {model} here now.', { name: way.name, model: parseModelSource(state.mainModel).model });
+        }
+        const ready = way.kind === 'subscription' ? signedPlan(way.source)
             : connections().some((entry) => entry.id === source && entry.enabled && entry.configured);
         return ready ? '' : `${way.name} is not connected here.`;
     }
@@ -240,10 +290,11 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         }
         return sentTiers({ ...draft, ...(proposing() ? { propose_models: slots.map((slot) => slot.settingKey) } : {}) });
     }
-    // Main is the way chosen here, whatever a preview proposes: a plan signed in for the helpers never becomes it. A
-    // local model is Main under the shipped route, which the host takes for one nobody chose.
+    // Main is the way chosen here, whatever a preview proposes: a plan signed in for the helpers never becomes it, and
+    // proposals made around another model of the same plan are not his either. A local model is Main under the shipped
+    // route, which the host takes for one nobody chose.
     const foreign = (settings) => Boolean(settings?.OUROBOROS_MODEL) && (!state.way || state.way.kind === 'local'
-        || parseModelSource(settings.OUROBOROS_MODEL).source !== (state.way.kind === 'subscription' ? `subscription:${state.way.source}` : state.way.source));
+        || settings.OUROBOROS_MODEL !== state.mainModel);
     function heldPreview(request, answer) {
         const held = Object.fromEntries(SLOTS.map(({ settingKey, stateKey }) => [settingKey, trim(state[stateKey])]));
         const open = foreign(answer?.model_settings) ? [] : SLOTS.filter(mayPropose).map(({ settingKey }) => settingKey);
@@ -270,6 +321,9 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     function adoptSources() {
         modelSources = (sourceRead.model_sources || []).filter((source) => state.modelsConnected.includes(source.credentialHarness));
         agents()?.adoptSources({ ...sourceRead, model_sources: modelSources, sourceDescriptors: sourceRead.model_sources });
+        // The plan that is saved as Main is asked for its list once: whether it still offers that model.
+        const saved = !state.way && !automatic.has('mainModel') && !localSlot('main') && wayOfMain(state.mainModel);
+        if (saved && saved.kind === 'subscription' && !saved.remote && signedPlan(saved.source) && !lists[saved.source]) void readList(saved.source).then(sync);
     }
     const hasApi = () => configuredApiProviders(draftSettings(), PROFILES).length > 0;
     // Models are reached through plans and Kimi Code membership keys alone: no key that bills by use, so Consciousness
@@ -282,7 +336,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
 
     // ---- The steps ------------------------------------------------------------------------------------------------
     const env = {
-        bootstrap, contract, state, initial: INITIAL, fresh: FRESH, saved: opened, root, keyChoices, readSources, localSlot,
+        bootstrap, contract, state, initial: INITIAL, fresh: FRESH, saved: opened, root, choicesOf, readSources, localSlot,
         draft: draftSettings, edited, sync, think, thinking,
         repaint: (move = '') => show(move),
         go: (id) => press('step', id),
@@ -415,7 +469,8 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const thinks = thinking();
         if (!thinks) return 'Choose how I think first.';
         // What thought before setup was opened again stays while its account is unread: nothing about it was asked here.
-        if (thinks.state === 'ready' || (thinks.state === 'reading' && !state.way)) return '';
+        // One his plan no longer lists is said and left to him: a list can be short of a model that still answers.
+        if (thinks.state === 'ready' || (!state.way && (thinks.state === 'reading' || thinks.unlisted))) return '';
         return thinks.error || `Asking ${thinks.name} for its models…`;
     }
 
