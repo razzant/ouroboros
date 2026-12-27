@@ -8645,8 +8645,9 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
         overflow: hidden;
         clip-path: inset(50%);
     }
-    /* After a return that names another place, the page says its own name beside it: `‹ Settings  Costs`. */
-    html[data-layout="docked"] #place-window .app-page-header[data-return-named] .section-lead-page > .app-page-lead-title {
+    /* After a return that names another place, the page says its own name beside it: `‹ Settings  Costs`. Where the host
+       draws Back instead (Telegram) the place's name stands there, and one name is enough. */
+    html[data-layout="docked"]:not([data-host-back]) #place-window .app-page-header[data-return-named] .section-lead-page > .app-page-lead-title {
         position: static;
         width: auto;
         height: auto;
