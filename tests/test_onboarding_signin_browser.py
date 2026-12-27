@@ -24,9 +24,12 @@ LOGIN = {"codex": {"flow": "chatgptDeviceCode", "verificationUrl": "https://auth
 # Nothing of the step hangs out of its sheet, the footer's presses are free, and every press can be scrolled to.
 FITS = r"""() => {
   const shell = document.querySelector('.wizard-shell').getBoundingClientRect(), body = document.querySelector('.sheet-body');
+  // On a phone the whole sheet scrolls and its footer follows a tall form: it is judged where the form ends.
+  const sheet = document.querySelector('.wizard-shell'), was = sheet.scrollTop;
   const shown = (el) => { const b = el.getBoundingClientRect(); return b.width && b.height ? b : null; };
   const out = [...body.querySelectorAll('*')].filter((el) => { const b = !el.closest('svg, .signin-code i') && shown(el);
     return b && (b.left < shell.left - 0.5 || b.right > shell.right + 0.5); }).map((el) => el.className || el.tagName);
+  sheet.scrollTop = sheet.scrollHeight;
   const foot = [...document.querySelectorAll('.wizard-footer .btn')].map(shown).filter(Boolean);
   const free = foot.every((b) => { const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2); return Boolean(hit?.closest('.wizard-footer')); });
   const rows = [...body.querySelectorAll('.sheet-row')].map(shown).filter(Boolean);
@@ -34,14 +37,16 @@ FITS = r"""() => {
   const chip = shown(document.querySelector('#setup-language')), title = [...body.querySelectorAll('.step-title')].map(shown).find(Boolean);
   const covered = Boolean(title && body.scrollTop === 0 && title.right > chip.left && title.bottom > chip.top && title.top < chip.bottom
     && getComputedStyle(body).textAlign === 'center');
-  return {sideways: body.scrollWidth - body.clientWidth, out, free, over, covered,
-    footIn: foot.every((b) => b.left >= shell.left - 0.5 && b.right <= shell.right + 0.5 && b.bottom <= innerHeight + 0.5)};
+  const footIn = foot.every((b) => b.left >= shell.left - 0.5 && b.right <= shell.right + 0.5 && b.bottom <= innerHeight + 0.5);
+  const onto = [...body.querySelectorAll('button, input, select, a')].map(shown).filter(Boolean).some((b) => foot.some((f) => b.bottom > f.top + 0.5 && b.top < f.bottom && b.right > f.left && b.left < f.right && getComputedStyle(body).overflowY !== 'auto'));
+  sheet.scrollTop = was;
+  return {sideways: body.scrollWidth - body.clientWidth, out, free, over, covered, onto, footIn};
 }"""
 
 
 def _fits(page):
     facts = page.evaluate(FITS)
-    assert facts == {"sideways": 0, "out": [], "free": True, "over": False, "covered": False, "footIn": True}, facts
+    assert facts == {"sideways": 0, "out": [], "free": True, "over": False, "covered": False, "onto": False, "footIn": True}, facts
 
 
 @pytest.fixture(params=["chromium", "webkit"])
@@ -56,6 +61,9 @@ def _open(ui, size, theme="light", connected=False, profiles=()):
         ui["fixture"]["status"]["profiles"]["profiles"] = list(profiles)
     page.set_viewport_size(dict(zip(("width", "height"), size)))
     page.add_init_script(f"localStorage.setItem('ouroboros.theme', '{theme}')")
+    # The host answers as the served page does: it runs a local model where the fixture's page says a desktop shell would.
+    page.add_init_script("""Object.defineProperty(window, '__OURO_ONBOARDING_BOOTSTRAP__', { configurable: true, get() { return this.served; },
+        set(value) { this.served = { ...value, supportsLocalRuntimeControls: true }; } });""")
     with page.expect_response(lambda answer: "/api/claudexor/status" in answer.url):
         page.goto(ui["url"] + "/onboarding")
     page.wait_for_selector(GPT)
@@ -262,8 +270,8 @@ def test_claude_code_alone_leads_to_the_three_ways_and_a_helper_signs_in_under_i
         {"profile": {"profile_id": "claude-default", "harness_id": "claude", "enabled": True, "credential_kind": "config_dir_login"},
          "status": {"verification": "passed", "availability": "available"}, "identity": {}}]
     state["done"] = True
-    expect(page.locator(".step-title")).to_have_text("Claude can run my helpers.", timeout=20_000)
-    expect(page.locator(".step-title")).to_be_focused()
+    expect(page.locator(".step-title:visible")).to_have_text("Claude can run my helpers.", timeout=20_000)
+    expect(page.locator(".step-title:visible")).to_be_focused()
     page.screenshot(path=str(evidence / f"helpers-only-{size[0]}.png"), animations="disabled")
     _fits(page)
     assert page.locator(f'{GPT}, [data-turn="key"], [data-turn="local"]').count() == 3
@@ -408,7 +416,7 @@ def test_a_local_model_shows_how_far_it_is_while_the_other_steps_stay_open(wizar
     expect(page.locator('.wizard-step[data-step="skills"]')).to_have_attribute("aria-current", "step")
     page.click("#back-btn")
     local.update(status="ready", download_progress=None)
-    expect(page.locator(".step-title")).to_have_text("You’re in.", timeout=15_000)
+    expect(page.locator(".step-title:visible")).to_have_text("You’re in.", timeout=15_000)
     page.screenshot(path=str(evidence / f"ready-{size[0]}.png"), animations="disabled")
     _fits(page)
 
