@@ -80,7 +80,7 @@ Code: `agent_task_pipeline.py`, `headless.py` (files), `supervisor/events_task_d
 
 **One task or its whole tree.** Stop in the app and my `cancel_task` cover everything below the task too, because nobody would read what its helpers still work out. Running work is ended first. A request can be widened and never narrowed, and the tree takes no new helper.
 
-**How running work is ended.** One handler claims the request, kills the worker and waits until its exit is confirmed; a worker that survives leaves the request open. A running turn in an outside chat is not killed but ends itself at its next check. A turn inside the server has no process to kill. It ends at its next step without another model call; an immediate Stop (Stop now) also ends a command that it runs.
+**How running work is ended.** One handler claims the request, kills the worker and waits until its exit is confirmed; a worker that survives leaves the request open. A running turn in an outside chat is not killed but ends itself at its next check. A turn inside the server has no process to kill. An immediate Stop (Stop now) ends the command it runs, and then the turn itself at its next step, without another model call.
 
 **Which ending stays.** An ending that the work reached by itself stays, with its answer. The Stop still puts the related follow-ups of the work on hold until my human restores them.
 

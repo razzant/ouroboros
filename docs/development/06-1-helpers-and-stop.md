@@ -56,7 +56,7 @@ The other tests are `tests/test_acting_subagents.py`, `tests/test_nested_rights_
 
 - Unless the engine says that it has just created a registration, look it up and create it under one lock of that folder, or two starts create two. Check its id again before the start is recorded.
 - Never hold the lock of a registration or of an engine while a start copies its inputs.
-- A registration stays while anybody uses it, and only its creator may release it. One that is not proven to be this host's own is never released, nor is the owner's own project. A release archives the runs, so ask `review_use` first whether a reviewer's answer is still unread or its run may go on, or a paid answer is lost (`tests/test_delegate_registration_lifetime.py`).
+- A registration stays while anybody uses it, and only its creator may release it. One that is not proven to be this host's own is never released, nor is the owner's own project. A release archives the runs, so ask `review_use` first whether a reviewer's answer is still to be read or its run may go on; the release would lose both (`tests/test_delegate_registration_lifetime.py`).
 
 Neither shutdown nor Panic waits for the threads that collect results (`ouroboros/delegate_collection.py`, `tests/test_server_capture_exit.py`).
 
@@ -82,7 +82,7 @@ A stored result does not prove that the worker is gone, so ask also: `task_has_l
 
 **Say who asked, and only what is known.** The door a request came through does not prove that the owner sent it. Only the typed `request_origin` names an actor; without it the actor stays unknown. Keep `cancel_origin`, the recorded cause with its whole reason, in the result, the history, the cards and every read of the result. A new `source` needs a phrase in both `CANCEL_SOURCE_PHRASES` tables, in `supervisor/cancel_publication.py` and `web/modules/cancel_presentation.js`.
 
-**An unconfirmed send is reported as unconfirmed.** The host sends the chat a notice of it, unless a receipt proves the same delivery in the same chat (`supervisor/terminal_delivery.py`, `tests/test_cancel_pending_outbox.py`).
+**An unconfirmed send is reported as unconfirmed.** As a rule the host sends the chat a notice of it, unless a receipt proves the same delivery in the same chat (`supervisor/terminal_delivery.py`, `tests/test_cancel_pending_outbox.py`).
 
 **Hurry belongs to one attempt.** It is the owner's wish that running work finish sooner. Write its record only through `ouroboros/owner_hurry.py`, never through `write_task_result`. A new attempt under the same id must not inherit it (`owner_hurry.retry_reset`). The buttons are in `web/modules/task_control_menu.js`.
 
