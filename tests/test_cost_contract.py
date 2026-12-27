@@ -503,13 +503,14 @@ WORK_TURNS = ("T:main", "T:mainw")  # Main's first turn of the process and the n
 
 
 def _build_work(measured: Dict[Any, Any], tag: str) -> Dict[int, Dict[str, int]]:
-    """Each size's build work of this turn. The laws speak of the branch Max -> Low -> the short tool list, which only a
-    start below Max tries (``start_frames.lighter_start``), so a turn that never tried it is a broken precondition."""
+    """Each size's build work of this turn. The laws speak of the branch Max -> Low -> Max with the short tool list. Only a
+    start below Max tries that list (``start_frames.lighter_start``) and only one that asked for Max returns there, so
+    the two facts together prove the whole walk; a turn without them is a broken precondition."""
     views = {k: at_request(measured, tag, k)["view"] for k in (K_SMALL, measured["large"])}
     for k, view in views.items():
-        assert view["tool_frame"] == "syntax", (
-            f"{tag} k={k}: the build laws are about the branch Max -> Low -> the short tool list; this turn ran "
-            f"{view['mode'] or 'max'} with the tool frame {view['tool_frame']!r} "
+        assert (view["mode"], view["tool_frame"]) == ("max", "syntax"), (
+            f"{tag} k={k}: the build laws are about the branch Max -> Low -> Max with the short tool list; this turn ran "
+            f"{view['mode']} with the tool frame {view['tool_frame']!r} "
             f"(window {view['window_tokens']}, switch {view['mode_switch']}; steps {view['steps']}, "
             f"blocks {view['blocks']}, max room {view['max_room']})")
     return {k: view["work"] for k, view in views.items()}
