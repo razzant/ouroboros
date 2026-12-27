@@ -21,7 +21,7 @@ function reviewOf(t, { read = {}, state = {}, refused = null, said = {} } = {}) 
     const facts = { thinks: PLAN, quota: true, api: false, catalog: ROSTER, draft: {}, agents: { snapshot: null, catalogKnown: false, previewError: '' }, ...read };
     const env = { bootstrap: BOOTSTRAP, contract: BOOTSTRAP.contract, state: { agentsConnected: ['codex'], runtimeMode: 'advanced', ...state }, facts: () => facts, localSlot: () => false, edited() {} };
     const answer = { failure: refused };
-    const step = createSummaryStep({ ...env, reads: env.facts, consciousness: createLimitsStep(env).consciousness, go: (id) => went.push(id), keySaid: (key) => said[key] || '', failure: () => answer.failure,
+    const step = createSummaryStep({ ...env, reads: env.facts, limitsRows: createLimitsStep(env).summaryRows, go: (id) => went.push(id), keySaid: (key) => said[key] || '', failure: () => answer.failure,
         recover: { allowNoReviewers(on) { env.state.allowNoReviewers = on; answer.failure = null; pressed.push(on); }, mainAtDefaultSpeed: () => pressed.push('speed') } });
     body.innerHTML = step.html();
     step.bind(body);

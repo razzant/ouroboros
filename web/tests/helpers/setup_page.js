@@ -18,8 +18,8 @@ export const receipt = (runtimeMode = 'advanced', restartRequired = false) => ({
 export function agentsDouble(options, more = {}) {
     const agents = {
         asked: [], roster: { enabled: true, items: [] }, answer: {}, previewError: '', previewFailure: null, previewPending: false,
-        generatedPreviewReady: true, accountsKnown: true, subagentsLoaded: true, assignmentGuard: { assignments_if_unchanged: { read: 'now' } },
-        snapshot: null, catalogKnown: true, reads: {}, seats: {},
+        generatedPreviewReady: true, accountsKnown: true, assignmentGuard: { assignments_if_unchanged: { read: 'now' } },
+        snapshot: null, catalogKnown: true, reads: {},
         get availableSubagents() { return agents.roster; },
         async refreshSubagentsPreview() {
             const body = structuredClone(options.previewPayload());
@@ -31,7 +31,7 @@ export function agentsDouble(options, more = {}) {
             return true;
         },
         connect: (harnesses, models = harnesses) => options.onChange(harnesses, models),
-        invalidateGeneratedPreview() {}, adoptSources() {}, resetCatalogs() {}, noteSaveAttempt() {}, validateSubagents: () => [],
+        invalidateGeneratedPreview() {}, adoptSources() {}, noteSaveAttempt() {}, validateSubagents: () => [],
         async setSkipPresets() { return true; }, async reloadSavedAgents() { return true; }, async disposeForCompletion() { agents.disposed = true; },
         ...more,
     };
@@ -74,7 +74,7 @@ export async function openSetup({ bootstrap = {}, state = {}, fresh = true, serv
     const plain = (id, more = {}) => ({ html: () => `<h2 class="step-title">${id}</h2>`, mount() {}, ...more });
     const made = {
         signin(given) { env = given; helpers = agentsDouble(given.agentsOptions, agents); return plain('accounts', { agents: helpers, ...bodies.signin?.(given) }); },
-        limits: (given) => plain('budget', { consciousness: { summaryRows: () => [] }, ...bodies.limits?.(given) }),
+        limits: (given) => plain('budget', { summaryRows: () => [], ...bodies.limits?.(given) }),
         skills: (given) => ({ html: () => '<h2 class="step-title">skills</h2>', mount() {}, destroy() {}, payload: () => ({}), ...bodies.skills?.(given) }),
         summary: (given) => ({ html: () => '<h2 class="step-title">summary</h2>', bind() {}, refresh() {}, ...bodies.summary?.(given) }),
     };

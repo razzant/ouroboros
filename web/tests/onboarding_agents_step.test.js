@@ -632,9 +632,6 @@ test('the step reads the shared store — it never fetches the status endpoint i
     assert.deepEqual(urls, ['/api/claudexor/status']);
     assert.deepEqual(step.connected, ['codex']);
     assert.deepEqual(seen, [['codex']]);
-    assert.deepEqual(step.declaration(), {
-        subscriptionsConnected: true, skipSubscriptionPresets: false,
-    });
     assert.ok(dom.nodes.get('agents-family-list').innerHTML.includes('Codex'));
 
     assert.equal(await step.dispose(), 'released');
@@ -814,11 +811,9 @@ test('a preview sent the roster carries its confirmed empty pool, as Start does'
     });
     const sent = () => ['OUROBOROS_SUBAGENTS', ALLOW_EMPTY_REVIEW_POOL].map((key) => key in previews.at(-1));
     try {
-        assert.equal(step.subagentsLoaded, false, 'before the first read the list is a placeholder, no zero');
         step.mount();
         await flush();
         await flush();
-        assert.equal(step.subagentsLoaded, true);
         assert.deepEqual(sent(), [false, false], 'a generated draft is not sent back');
         editor.row(0).querySelector('[data-subagent-field="recommended_use"]').emit('input', 'Edited research.');
         await step.refreshSubagentsPreview({ force: true });
@@ -1549,21 +1544,20 @@ test('pagehide binds to Window, preserves bfcache, and detaches late work synchr
     store.dispose();
 });
 
-test('the skip choice stands in the declaration', async () => {
+test('the skip choice stands in what the preview is asked with', async () => {
     const store = createClaudexorStatusStore({
         fetchImpl: async () => json(200, snapshotWith(['claude'])),
         doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
         pollMs: 5000,
     });
     const dom = fakeDom();
-    const step = createAgentsStep({ doc: dom.doc, store });
+    const asked = [];
+    const step = createAgentsStep({ doc: dom.doc, store, previewTransport: async (payload) => { asked.push(payload); return {}; } });
     step.mount();
     await flush();
 
     await step.setSkipPresets(true);
-    assert.deepEqual(step.declaration(), {
-        subscriptionsConnected: true, skipSubscriptionPresets: true,
-    });
+    assert.deepEqual([asked.at(-1).subscriptionsConnected, asked.at(-1).skipSubscriptionPresets], [true, true]);
     step.detach();
     store.dispose();
 });
@@ -1682,9 +1676,9 @@ test('a late preview settlement cannot notify or apply after the wizard detaches
 });
 
 // An answer compiled for another draft (`heldPreview`: a role the draft keeps was proposed over) lands only its
-// proposals, with the roster and limits of the draft asked again as held, under the same staleness checks. An engine that
-// did not answer stands for a draft edited while it was out; a stale refusal of the draft itself is asked again.
-test('a held ask gives the roster, a stale one is asked again, and an engine that did not answer stands', async () => {
+// proposals, with the roster and limits of the draft asked again as held. What was asked for a draft edited since, its
+// answer or its refusal, says nothing of the new one: the next way forward asks for that.
+test('a held ask gives the roster; an answer or a refusal of a draft edited since is dropped', async () => {
     const dom = fakeDom(), asked = [], answers = [], applied = [];
     const roster = (id) => ({ enabled: true, items: [{ subagent_id: id, recommended_use: `${id} roster`,
         route: { kind: 'api_model', target_id: `claudexor::codex=${id}` } }] });
@@ -1713,29 +1707,16 @@ test('a held ask gives the roster, a stale one is asked again, and an engine tha
     const second = step.refreshSubagentsPreview({ force: true });
     answers.shift().resolve(proposal);
     await flush();
-    draft = 'edited'; step.invalidateGeneratedPreview({ refresh: true });  // an edit while the held ask is out
+    draft = 'edited'; step.invalidateGeneratedPreview();  // an edit while the held ask is out
     answers.shift().resolve(plain('stale'));
     assert.equal(await second, false);
     assert.equal(step.availableSubagents.items[0].subagent_id, 'held', 'the stale held answer is dropped');
-    assert.equal(asked.at(-1).draft, 'edited', 'and the edited draft is asked');
-    answers.shift().resolve(plain('edited'));
-    await flush();
 
     const third = step.refreshSubagentsPreview({ force: true });
-    draft = 'edited again'; step.invalidateGeneratedPreview({ refresh: true });
+    draft = 'edited again'; step.invalidateGeneratedPreview();
     const before = asked.length;
     answers.shift().reject(refusal('daemon_unavailable'));
-    assert.equal(await third, false);
-    assert.equal(asked.length, before, 'an engine that did not answer is not asked again for the edited draft');
-    assert.equal(step.previewFailure?.code, 'daemon_unavailable', 'its refusal stands for that draft');
-
-    const fourth = step.refreshSubagentsPreview({ force: true });
-    draft = 'corrected'; step.invalidateGeneratedPreview({ refresh: true });
-    answers.shift().reject(refusal('invalid_onboarding_settings'));
-    assert.equal(await fourth, false);
-    assert.equal(asked.at(-1).draft, 'corrected', 'a stale refusal of the draft itself is asked again for the edit');
-    answers.shift().resolve(plain('corrected'));
-    await flush();
+    assert.deepEqual([await third, asked.length, step.previewFailure], [false, before, null]);
     for (const unusable of ['refused', 'recompiled']) {
         const retained = step.availableSubagents;
         const adopted = applied.length;

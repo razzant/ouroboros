@@ -29,10 +29,10 @@ export function reviewRowHtml({ icon, title, value, note = '', authored = false,
 }
 
 /**
- * The step over the wizard's `env` (onboarding_wizard.js). `consciousness.summaryRows()`: the rows of the limits step;
+ * The step over the wizard's `env` (onboarding_wizard.js). `limitsRows()`: the rows of the limits step;
  * `keySaid(stateKey)`: what a provider answered instead of taking its key; `reads()`: what the wizard has read.
  */
-export function createSummaryStep({ contract = {}, state, consciousness, keySaid = () => '', reads, go = () => {},
+export function createSummaryStep({ contract = {}, state, limitsRows, keySaid = () => '', reads, go = () => {},
     recover = {}, failure = () => null }) {
     const meta = (contract.steps || []).find((step) => step.id === 'summary') || {};
     let confirmedFor = '';  // the helpers' list «without reviewers» was ticked for; another list asks again
@@ -50,7 +50,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, keySaid
 
     const html = ({ step, ...row }) => reviewRowHtml({ ...row, change: step ? `data-review-change="${escapeHtml(step)}"` : '' });
     const above = (read) => html(signinRow(read));
-    const below = () => consciousness.summaryRows().map(html).join('');
+    const below = () => limitsRows().map(html).join('');
 
     // Who reviews the work once the usual helpers were skipped: their names, or the main model alone.
     function recoveryWords(read) {

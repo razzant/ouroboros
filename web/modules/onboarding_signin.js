@@ -427,8 +427,10 @@ export function createSigninStep(env) {
         // The way arrived while its own face stood: the person sees it work. Anywhere else the rail says it.
         if (step === 'ready' && lastStep !== 'ready' && localWay() && face === 'local' && state.currentStep === 'accounts') { lastStep = step; return turn('in'); }
         lastStep = step;
+        if (starting && !under()) { const go = starting; starting = null; go(); }
         return env.sync();
     }
+    let starting = null;  // the Start that was pressed while the model was on its way: it goes on by itself
 
     // ---- A sign-in through a program ------------------------------------------------------------------------------
     // The account of a sign-in that could not be confirmed at once may come with a later read.
@@ -461,7 +463,7 @@ export function createSigninStep(env) {
         const harness = arriving = signing, mine = ++arrival;
         try {
             // What the engine offers may have come with this very sign-in.
-            if (!mayThink(harness) && (face === 'login' || !sources().length)) await env.discovery.sources({ force: true });
+            if (!mayThink(harness) && (face === 'login' || !sources().length)) await env.readSources();
             if (destroyed || mine !== arrival) return;
             if (!mayThink(harness)) return void turn(inside() ? 'in' : 'helpers');
             const source = sources().find((entry) => entry.credentialHarness === harness)?.id || harness;
@@ -688,20 +690,26 @@ export function createSigninStep(env) {
         agents, html, mount, sync,
         leave() {
             keyChecks.release();
+            starting = null;
             drawn = shownIn = '';
             // Whoever goes on to another step comes back to who thinks, not to a form he left; a running sign-in stays.
             if (state.currentStep !== 'accounts' && inside() && !(face === 'login' && agents.login)) { face = 'in'; held = null; }
         },
-        edited() { keyChecks.release(); },
-        // A press that goes on waits for a key still being asked about, and only for one that is in the draft.
-        waits: (then) => face !== 'key' && keyChecks.holds(then),
-        waiting: () => face !== 'key' && keyChecks.waiting,
+        edited() { keyChecks.release(); starting = null; },
+        // A press that goes on waits for a key still being asked about, and only for one that is in the draft. The other
+        // steps are open while a model comes; Start waits for it, since its first words would go to nobody.
+        waits(then) {
+            if (state.currentStep !== 'summary' || !localWay() || !under()) return face !== 'key' && keyChecks.holds(then);
+            starting = then;
+            return true;
+        },
+        waiting: () => (starting ? fmt('I’ll start as soon as my model is ready: {state}.', { state: localWords() })
+            : face !== 'key' && keyChecks.waiting ? fmt('Checking the key…') : ''),
         keySaid: (key) => keyChecks.said(key),
         hold() {
             if (face !== 'key' && keyChecks.refusal()) return keyChecks.refusal();
-            // The other steps are open while a model comes. Start is not: its first words would go to nobody.
-            if (state.currentStep !== 'summary' || !localWay() || localReady()) return '';
-            return under() ? fmt('My model is not ready yet: {state}. Start works once it is.', { state: localWords() }) : fmt('My model did not start: {reason}', { reason: localWords() });
+            if (state.currentStep !== 'summary' || !localWay() || localReady() || under()) return '';
+            return fmt('My model did not start: {reason}', { reason: localWords() });
         },
         face: () => ({ hero: face !== 'in', back: back(), forward: face === 'in' || (face === 'local' && localWay() && under()),
             mood: face === 'in' ? (inside() ? 'in' : 'home') : face === 'asking' || (face === 'login' && agents.login?.opened) ? 'wait' : inside() ? 'in' : 'home' }),

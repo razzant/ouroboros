@@ -197,7 +197,7 @@ export function createLimitsStep(env) {
     }
 
     return {
-        consciousness: { summaryRows },
+        summaryRows,
         html() {
             const bound = deploymentNote(bootstrap.deployment, 'access');  // a constraint, kept on compact screens too
             return `<h2 class="step-title">${escapeHtml(meta.title || 'Limits')}</h2>

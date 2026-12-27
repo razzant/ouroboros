@@ -6,7 +6,6 @@ import {
     EARLIER_SAVE_KEPT_TEXT, EARLIER_SAVE_OTHER_VALUES_TEXT, completionAttemptId, completionFailureNotice,
     heldModelPreview, onboardingSettingsDraft, postCompletion, readCompletionAttempt, setupMainBinding,
 } from './onboarding_agents_step.js';
-import { createOnboardingCatalog } from './onboarding_catalog.js';
 import { createLimitsStep } from './onboarding_limits.js';
 import { createSheet } from './onboarding_sheet.js';
 import { createSigninStep } from './onboarding_signin.js';
@@ -148,7 +147,14 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     }
 
     // ---- The one choice of who thinks -----------------------------------------------------------------------------
-    const planModels = createScopedModelCatalog();
+    // What the engine offers: which plans think here, and one plan's own list of models.
+    const catalog = createScopedModelCatalog({ onUpdate(query, data) {
+        if (query !== 'view=sources') return;
+        sourceRead = mergeModelCatalog(sourceRead, data);
+        adoptSources();
+        sync();
+    } });
+    const readSources = () => catalog.read('view=sources', { force: true });
     let thinkRun = 0;
     async function think(way) {
         const run = ++thinkRun;
@@ -169,8 +175,8 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             takeMain('');
             state.way.state = 'reading';
             edited();
-            const [read] = await Promise.all([planModels.read(`source_id=${encodeURIComponent(way.source)}`, { force: true }),
-                discovery.sources({ force: true }), agents()?.refreshStatus?.()]);
+            const [read] = await Promise.all([catalog.read(`source_id=${encodeURIComponent(way.source)}`, { force: true }),
+                readSources(), agents()?.refreshStatus?.()]);
             if (disposed || run !== thinkRun) return { ok: false, error: '' };
             const rows = (read?.items || []).filter((row) => row.value && parseModelSource(row.value).source === `subscription:${way.source}`);
             const model = (rows.find((row) => row.is_default) || rows[0])?.value || '';
@@ -228,9 +234,10 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         }
         return sentTiers({ ...draft, ...(proposing() ? { propose_models: slots.map((slot) => slot.settingKey) } : {}) });
     }
-    // Of two plans that can think, only the chosen one's proposals are taken; the helpers' plan never becomes Main.
-    const foreign = (settings) => Boolean(settings?.OUROBOROS_MODEL) && state.way?.kind === 'subscription'
-        && parseModelSource(settings.OUROBOROS_MODEL).source !== `subscription:${state.way.source}`;
+    // Main is the way chosen here, whatever a preview proposes: a plan signed in for the helpers never becomes it. A
+    // local model is Main under the shipped route, which the host takes for one nobody chose.
+    const foreign = (settings) => Boolean(settings?.OUROBOROS_MODEL && state.way) && (state.way.kind === 'local'
+        || parseModelSource(settings.OUROBOROS_MODEL).source !== (state.way.kind === 'subscription' ? `subscription:${state.way.source}` : state.way.source));
     function heldPreview(request, answer) {
         const held = Object.fromEntries(SLOTS.map(({ settingKey, stateKey }) => [settingKey, trim(state[stateKey])]));
         const open = foreign(answer?.model_settings) ? [] : SLOTS.filter(mayPropose).map(({ settingKey }) => settingKey);
@@ -253,10 +260,6 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     let disposed = false;
     let sourceRead = {};
     let modelSources = [];
-    const supportsScopes = () => contract.scopedModelCatalogs === true;
-    const discovery = createOnboardingCatalog({ draftSettings, providerFields: PROVIDER_FIELDS, supportsScopes,
-        onSources(data) { sourceRead = mergeModelCatalog(sourceRead, data); adoptSources(); sync(); },
-        onFull() {}, onReset() { agents()?.resetCatalogs(); }, changed: sync });
     function adoptSources() {
         modelSources = (sourceRead.model_sources || []).filter((source) => state.modelsConnected.includes(source.credentialHarness));
         agents()?.adoptSources({ ...sourceRead, model_sources: modelSources, sourceDescriptors: sourceRead.model_sources });
@@ -272,16 +275,15 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
 
     // ---- The steps ------------------------------------------------------------------------------------------------
     const env = {
-        bootstrap, contract, state, initial: INITIAL, fresh: FRESH, saved: opened, root, keyChoices, discovery, localSlot,
+        bootstrap, contract, state, initial: INITIAL, fresh: FRESH, saved: opened, root, keyChoices, readSources, localSlot,
         draft: draftSettings, edited, sync, think, thinking,
         repaint: (move = '') => show(move),
         go: (id) => press('step', id),
         failure: () => state.failure || (state.presetFailure && { ...state.presetFailure, text: '' }),
         facts: () => ({ api: hasApi(), subscription: modelSources.length > 0, quota: quotaOnly(), local: hasLocalModel(), profile: profile(),
-            connected: modelSources, sources: sourceRead.model_sources || [], sourceRead, draft: draftSettings(), catalog: roster(),
-            agents: { snapshot: agents()?.snapshot, reads: agents()?.reads, catalogKnown: Boolean(agents()?.catalogKnown), seats: agents()?.seats,
-                loaded: agents()?.subagentsLoaded ?? Boolean(state.availableSubagents), previewError: agents()?.previewError || '' },
-            mainBinding: setupMainBinding(state), tiers: keptTier(), thinks: thinking() }),
+            sources: sourceRead.model_sources || [], draft: draftSettings(), catalog: roster(),
+            agents: { snapshot: agents()?.snapshot, catalogKnown: Boolean(agents()?.catalogKnown), previewError: agents()?.previewError || '' },
+            thinks: thinking() }),
         recover: {
             skipDefaults: () => prepareMainReviewers(),
             reloadAgents: () => reloadSavedAgents(),
@@ -303,11 +305,10 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
                 sync();
             },
             onStatus({ catalogChanged } = {}) {
-                if (catalogChanged && state.agentsConnected.length) void discovery.sources({ force: true });
+                if (catalogChanged && state.agentsConnected.length) void readSources();
                 sync();
             },
-            previewPayload: previewDraft, heldPreview, setupContract: contract, supportsScopes,
-            readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed,
+            previewPayload: previewDraft, heldPreview, setupContract: contract,
             onSubagentsChange(setting) { state.availableSubagents = setting; },
             onSetupPreview: adoptPreview,
             onPreviewStatus: sync,
@@ -318,9 +319,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     const skills = bodies.skills({ ...env, offered: ORDER.includes('skills'), open: () => press('step', 'skills'),
         keyLabels: Object.fromEntries(PROVIDER_FIELDS.map((field) => [field.settingKey, field.label])),
         draftHasKey: (key) => starterDraftHasKey(key, state, PROVIDER_FIELDS, bootstrap.secretPlaceholder) });
-    const summary = bodies.summary({ ...env, consciousness: limits.consciousness, reads: env.facts,
-        accessLabel: (mode) => (contract.runtimeModes || []).find((item) => item.value === mode)?.label || 'Advanced',
-        keyWords: (key) => keyChoices.words(key), keySaid: (key) => signin.keySaid?.(key) || '' });
+    const summary = bodies.summary({ ...env, limitsRows: limits.summaryRows, reads: env.facts, keySaid: (key) => signin.keySaid?.(key) || '' });
     // The list of skills and Review's row of it paint into the node a body leaves for them.
     const mountSkills = (body) => skills.mount(body.querySelector('[data-starter-skills]'));
     const STEPS = {
@@ -366,8 +365,8 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const face = here().face?.() || {}, forward = face.forward ?? !face.hero;
         const reached = !blocked(ORDER[1]);
         const busy = state.saving || state.preparingRecovery, unknown = last && Boolean(state.saveAttempt);
-        const waits = Boolean(signin.waiting?.());
-        const text = state.error || (unknown ? 'The last save did not return a confirmed result.' : waits ? 'Checking the key…' : '');
+        const awaited = signin.waiting?.() || '', waits = Boolean(awaited);
+        const text = state.error || (unknown ? 'The last save did not return a confirmed result.' : awaited);
         const foot = state.completedRestartMode ? {} : {
             back: (index > 0 || face.back) && { disabled: busy },
             skip: forward && index < ORDER.length - 2 && { disabled: busy || waits },
@@ -663,8 +662,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         window.removeEventListener('ouro:language-changed', sync);
         each('leave');
         each('destroy');
-        discovery.dispose();
-        planModels.dispose?.();
+        catalog.dispose?.();
         skills.destroy();
         sheet.destroy();
         resetSecretReveals(root);

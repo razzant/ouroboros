@@ -30,7 +30,7 @@ function limitsOf(t, facts = KEY, { offer = {}, limit = {}, state = {}, bootstra
         type(name, text) { const field = at(`[data-limits-sum="${name}"]`); field.value = text; field.dispatch('input'); },
         fold: () => at('[data-limits-fold]').click(),
         turn(on) { const box = at('[data-limits-life]'); box.checked = on; box.dispatch('change'); },
-        rows: () => step.consciousness.summaryRows().map(({ title, value, note }) => [title, value, note || '']) };
+        rows: () => step.summaryRows().map(({ title, value, note }) => [title, value, note || '']) };
 }
 
 test('on a plan the plan is the limit: dollars wait folded for a key that may come', (t) => {

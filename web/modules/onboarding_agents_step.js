@@ -3,7 +3,7 @@
 // draft compilation is read-only and completion is one atomic transaction.
 
 import { apiClient } from './api_client.js';
-import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, engineUnanswered, familyLabel } from './claudexor_status_store.js';
+import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, familyLabel } from './claudexor_status_store.js';
 import { LOGIN_CARD_FULL, createLoginCardController, loginCardHtml } from './harness_login_cards.js';
 import { jobStateSummary } from './harness_login_facts.js';
 import { waitHtml } from './harness_login_steps.js';
@@ -32,7 +32,7 @@ const REVIEW_CAPABLE_AGENT_HARNESSES = new Set(['claude', 'codex', 'cursor']);
 const LOGIN_RELEASE_RETRIES = 2;
 const LOGIN_RELEASE_RETRY_MS = 600;
 
-// A preview the engine did not answer (the store's `engineUnanswered`) judged no model draft:
+// A preview the engine did not answer (the store's own word) judged no model draft:
 // it stands for a draft edited while it was out, and only a status change or Retry asks again.
 
 // ---------------------------------------------------------------------------
@@ -452,7 +452,7 @@ export function createAgentsStep({
     previewPayload = () => ({}),
     previewTransport = (payload) => apiClient.previewOnboardingSubagents(payload),
     heldPreview = () => null,
-    onSubagentsChange = () => {}, readApiCatalog, apiCatalogAllowed, supportsScopes,
+    onSubagentsChange = () => {},
     setupContract = {},
     onSetupPreview = () => {},
     onPreviewStatus = () => {},
@@ -475,7 +475,6 @@ export function createAgentsStep({
         accountChoice: {},
         previewAppliedSignature: '',
         previewPending: false,
-        previewRetryAfter: null,
         previewFailure: null,
         previewStatusSignature: '',
         loginSaid: '',
@@ -560,7 +559,6 @@ export function createAgentsStep({
         win: () => getDoc()?.defaultView,
         store,
         onChange: onSubagentsChange,
-        readApiCatalog, apiCatalogAllowed, supportsScopes,
         baseline: 'generated', nativeSessionAccountScope: setupContract.nativeSessionAccountScope,
     });
 
@@ -590,7 +588,6 @@ export function createAgentsStep({
         const signature = JSON.stringify(payload);
         if (!force && signature === state.previewAppliedSignature && subagents.loaded) return true;
         state.previewPending = true;
-        state.previewRetryAfter = null;
         state.previewFailure = null;
         const generation = ++state.previewGeneration;
         subagents.previewStarted();
@@ -624,31 +621,20 @@ export function createAgentsStep({
             if (state.disposed) return false;
             const failure = { code: error?.body?.code || '', canSkip: Boolean(error?.body?.can_skip),
                 detail: String(error?.body?.detail || error?.message || error) };
-            // A refusal that settles after a model edit is dropped and the edited draft asked again, unless the engine did
-            // not answer: that one stands for the edited draft too (engineUnanswered), and nothing is asked on its account.
-            const standing = generation !== state.previewGeneration;
-            if (standing && (state.previewRetryAfter !== generation || !engineUnanswered(failure.code))) return false;
-            if (standing) state.previewRetryAfter = null;
+            if (generation !== state.previewGeneration) return false;  // it refused a draft that is not this one any more
             state.previewFailure = failure;
             subagents.setPreviewFailure(error);
-            if (standing) onPreviewStatus();
             return false;
         } finally {
             if (generation === state.previewGeneration) {
                 state.previewPending = false;
                 if (!state.disposed) onPreviewStatus();
-            } else if (!state.disposed && state.previewRetryAfter === generation) {
-                state.previewRetryAfter = null;
-                if (isVisible()) void refreshSubagentsPreview();
             }
         }
     }
 
-    function invalidateGeneratedPreview({ refresh = false } = {}) {
-        // Never adopt roster/limits calculated from the old draft. An edit while a preview was in flight asks once more
-        // when it settles, unless a newer preview, another kind of draft edit or an engine that did not answer stands.
-        if (!refresh) state.previewRetryAfter = null;
-        else if (state.previewPending) state.previewRetryAfter = state.previewGeneration;
+    // Never adopt roster/limits calculated from the old draft; the next way forward asks for this one.
+    function invalidateGeneratedPreview() {
         state.previewGeneration += 1;
         state.previewAppliedSignature = '';
         state.previewPending = false;
@@ -874,9 +860,7 @@ export function createAgentsStep({
         disposeForCompletion,
         detach,
         get connected() { return [...state.connected]; },
-        // The payload the family names are spoken from. The wizard's review step renders the SAME
-        // families one screen later, and without this it fell back to the bootstrap product names —
-        // so an engine rename showed up here and silently un-renamed itself in the summary.
+        // What the family names are spoken from: Review names the same families one screen later.
         get snapshot() { return store?.snapshot || null; },
         get catalogKnown() { return Boolean(store?.catalogKnown); },
         get accountsKnown() { return accountsKnown(); },
@@ -888,27 +872,16 @@ export function createAgentsStep({
         /** Give the running sign-in up: 'released' once it is proved stopped (the controller's own word). */
         leaveLogin: () => (login?.active ? login.close(login.active) : Promise.resolve('released')),
         repaintLogin: () => login?.render(),
-        get recovering() { return Boolean(store.unavailableNote('accounts')?.recovering); },
         get reads() { return store.reads; },
         refreshStatus() { return store.refresh(); },
-        adoptCatalog: subagents.adoptCatalog, refreshCatalogs: subagents.refreshCatalogs,
         adoptSources(data) {
             subagents.adoptSources(data);
             paint();
         },
-        resetCatalogs() { subagents.resetCatalogs(); },
         get availableSubagents() { return subagents.setting; },
-        get subagentsLoaded() { return subagents.loaded; },  // before the first read the list above is a placeholder, no zero
-        get seats() { return subagents.seats; },  // each reviewer's seat, from the editor's rows and its one preview
         get assignmentGuard() { return assignmentGuard(); },  // Start sends it beside the draft
         reloadSavedAgents() { subagents.discardDraft(); return refreshSubagentsPreview({ force: true }); },
         get allowEmptyReviewPool() { return subagents.allowEmptyReviewPool; },
-        setProcessingPreference(value) { subagents.setProcessingPreference(value); },
-        /** Re-derive the provider list after the owner edits Accounts. */
-        setSourceContext(context) {
-            if (context) subagents.setSourceContext(context);
-            else applySourceContext();
-        },
         get generatedPreviewReady() {
             if (subagents.dirty) return true;
             try {
@@ -939,9 +912,6 @@ export function createAgentsStep({
             }
             paint();
             return refreshed;
-        },
-        declaration({ skipPresets = state.skipPresets } = {}) {
-            return subscriptionDeclaration({ connected: state.connected, skipPresets });
         },
     };
 }

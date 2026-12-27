@@ -69,7 +69,7 @@ test('every way forward runs the same checks: Skip, a step in the rail and Start
 
 test('a way forward pressed while a key is being tried goes on once it was taken', async (t) => {
     let then = null;
-    const shown = await page(t, () => signedIn({ bodies: { signin: () => ({ waits: (go) => { if (then === false) return false; then = go; return true; }, waiting: () => Boolean(then) }) } }));
+    const shown = await page(t, () => signedIn({ bodies: { signin: () => ({ waits: (go) => { if (then === false) return false; then = go; return true; }, waiting: () => (then ? 'Checking the key…' : '') }) } }));
     await shown.press('skip-btn');
     assert.deepEqual([shown.step(), shown.said(), shown.button('next-btn').disabled], ['accounts', 'Checking the key…', true]);
     const go = then;
@@ -130,6 +130,21 @@ test('the way pressed last is Main, and what the other ways typed is not sent', 
     env.state.openaiKey = 'sk-fixture';
     await env.think({ kind: 'key', source: 'openai' });
     assert.deepEqual(env.draft().OUROBOROS_CONNECTIONS, []);
+});
+
+test('a plan signed in for the helpers proposes itself as Main beside a local model or a key, and is not taken', async (t) => {
+    const shown = await page(t, () => signedIn({ bootstrap: scoped, server: plans() }));
+    const { env, agents } = shown;
+    shown.agents.answer = SUBSCRIPTION.preview;  // the host takes the shipped route a local model runs under for no choice
+    agents.connect(['codex']);
+    for (const way of [{ kind: 'local' }, { kind: 'key', source: 'openrouter' }]) {
+        Object.assign(env.state, way.kind === 'local' ? { localPreset: 'qwen35-9b', localSource: 'unsloth/Qwen3.5-9B-GGUF', localFilename: 'Qwen3.5-9B-Q4_K_M.gguf' }
+            : { openrouterKey: 'sk-or-v1-fixture' });
+        await env.think(way);
+        await agents.refreshSubagentsPreview();
+        assert.equal(env.thinking().kind, way.kind);
+        assert.ok(models(env.draft()).every((model) => !model.startsWith('claudexor::')), `${way.kind}: ${models(env.draft())}`);
+    }
 });
 
 test('a new install sends the whole draft with its proposals named; the caps and the folder are not setup\'s', async (t) => {

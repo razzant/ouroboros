@@ -540,22 +540,6 @@ test('setup waits for the selected source before reading, applying or clearing a
     assert.deepEqual(s.writes, [[s.b, `fp-${s.b}`, 12288]]);
 });
 
-test('a newly selected connection holds the typed maximum while the model name is empty', async t => {
-    const { setupCapabilityHold } = await import('../modules/onboarding_catalog.js');
-    const draft = { OUROBOROS_CONNECTIONS: [{ kind: 'openai', name: 'lab', api_key: '***set***' }] };
-    const s = await maximumProposalScene(t, null, (binding, settings) => setupCapabilityHold(binding, settings, {}, ''), draft);
-    const main = s.role('main');
-    await main.type('8192');
-    const select = main.part('[data-model-role-source]');
-    select.value = sourceChoice('openai@lab');
-    await select.fire('change', { target: select }); await s.settle();
-    const blank = s.role('main');
-    assert.deepEqual([blank.field.value, blank.field.disabled, blank.part('[data-response-apply]').disabled], ['8192', true, true]);
-    assert.match(blank.note(), /Your entry is kept here.*After Start/);
-    await blank.apply();
-    assert.deepEqual(s.writes, []);
-});
-
 test('a late Apply cannot clear the held edit or paint its earlier route', async t => {
     let hold = '';
     const s = await maximumProposalScene(t, null, () => hold);

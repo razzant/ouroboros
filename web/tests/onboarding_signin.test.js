@@ -307,11 +307,34 @@ test('a local model: Get installs what is missing, says how far it is, keeps the
     await page.press('skip-btn');
     assert.equal(page.step(), 'summary');
     await page.press('next-btn');
-    assert.deepEqual([page.step(), page.posted.length], ['accounts', 0]);
-    assert.match(page.said(), /My model is not ready yet: 2\.[89] of 5\.7 GB\. Start works once it is\./);
+    assert.deepEqual([page.step(), page.posted.length], ['summary', 0]);
+    assert.match(page.said(), /I’ll start as soon as my model is ready: 2\.[89] of 5\.7 GB\./);
+    await page.press('back-btn');
+    assert.equal(page.said(), '', 'leaving Review takes the press back');
+    await page.press('next-btn');
+    at.local = { status: 'loading', runtime_status: 'ok' };
+    await page.later();
+    assert.equal(page.posted.length, 0, 'nothing starts by itself');
+    await page.press('next-btn');
+    assert.match(page.said(), /ready: Loading into memory\./);
     at.local = { status: 'ready', runtime_status: 'ok' };
     await page.later();
-    assert.deepEqual([page.title(), page.env.draft().LOCAL_ROUTING_MODE], ['You’re in.', 'all']);
+    assert.deepEqual([page.posted.length, page.posted[0]?.LOCAL_ROUTING_MODE], [1, 'all'], 'the press goes on by itself');
+});
+
+test('a local model that fails under a pressed Start says so where it can be tried again', async (t) => {
+    const at = host({ local: { status: 'offline', runtime_status: 'ok' } }), page = await open(t, at);
+    await page.click('[data-turn="local"]');
+    await page.later(500);
+    at.local = { status: 'loading', runtime_status: 'ok' };
+    await page.click('[data-get="qwen35-9b"]');
+    await page.press('skip-btn');
+    await page.press('next-btn');
+    at.local = { status: 'error', error: 'Not enough memory', runtime_status: 'ok' };
+    await page.later();
+    assert.deepEqual([page.step(), page.posted.length], ['accounts', 0]);
+    assert.match(page.said(), /My model did not start: .*Not enough memory/);
+    assert.match(page.one('[data-model="qwen35-9b"]').textContent, /Try again/);
 });
 
 test('a local model that did not start says why; Stop gives the way back to what thought before', async (t) => {
