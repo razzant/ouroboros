@@ -983,6 +983,21 @@ def test_a_wake_the_spent_limit_refused_looks_again_as_soon_as_it_is_another_lim
     assert clock.clock.tick(now + 61) == "launched"
 
 
+@pytest.mark.parametrize("now_rules, launched", [((40000.0, "2027-01"), True), ((50000.0, "2026-12"), True), ((40000.0, "2026-12"), False)])
+def test_a_restart_keeps_what_the_refused_wake_waits_for(clock, monkeypatch, now_rules, launched):
+    """The computer shut down on the last evening of the month: the first start of the new one does not wait for the old retry."""
+    now, limit = T0 + FLOOR + 1, [(40000.0, "2026-12")]
+    monkeypatch.setattr(clock_module, "limit_identity", lambda: limit[0])
+    clock.receipt.update({"admitted": False, "task_id": "", "reason": "budget_exhausted"})
+    assert clock.clock.tick(now) == "rejected:budget_exhausted"
+    clock.store.update(json.loads(json.dumps({LAST_SKIP_STATE_KEY: clock.store[LAST_SKIP_STATE_KEY]})))  # as the disk gives it back
+    limit[0], booted = now_rules, now + 60
+    restarted = BackgroundConsciousness(clock.root, clock.root / "repo", lambda: clock.store.get("owner_chat_id"), now=booted)
+    clock.receipt.update({"admitted": True, "task_id": "wake0001", "reason": ""})
+    assert restarted.tick(booted + FLOOR - 1) == "not_due"  # the boot floor
+    assert restarted.tick(booted + FLOOR) == ("launched" if launched else "not_due")
+
+
 @pytest.mark.parametrize("why", ["repo_writer_gate_closed", "admission_failed"])
 def test_another_limit_hurries_no_wake_that_money_did_not_refuse(clock, monkeypatch, why):
     now, limit = T0 + FLOOR + 1, [(20.0, "")]

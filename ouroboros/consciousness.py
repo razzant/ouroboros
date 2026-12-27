@@ -89,6 +89,7 @@ from ouroboros.consciousness_controls import (
     _PassChanged,
     _iso as _iso,
     _money_skip_basis,
+    refused_limit,
     _persist_start,
     _persist_stop,
     _save_clock,
@@ -108,7 +109,7 @@ NEXT_WAKE_STATE_KEY = "consciousness_next_wake_at"
 INTERVAL_STATE_KEY = "consciousness_next_interval_sec"
 LAST_WAKE_STATE_KEY = "consciousness_last_wake_at"
 APPOINTMENT_STATE_KEY = "consciousness_appointment_at"  # the scheduled time; skips and refusals move only the next attempt
-LAST_SKIP_STATE_KEY = "consciousness_last_skip"  # the newest skipped wake with the allowance window it met; overwritten
+LAST_SKIP_STATE_KEY = "consciousness_last_skip"  # the newest skipped wake with the allowance window it met, or the refused one with the limit; overwritten
 OWN_WAKE_STATE_KEY = "consciousness_own_wake"  # the admitted clock actor, retained across carrier changes/restart
 OBSERVATION_STATE_KEY = "consciousness_observation_boundary"  # chat position + transition state the last ACCEPTED wake observed
 OBSERVATION_BOOTSTRAP_STATE_KEY = "consciousness_observation_bootstrap_since"
@@ -224,7 +225,9 @@ class BackgroundConsciousness:
         self._backoff, self._allowance = 1, ((0, 0.0), 0.0, {})  # its read began (wakes settled, instant), ended; what it shows
         self._last_skip = None  # a skip decided by this clock; an inherited record already lives in the state
         self._skip_basis = _money_skip_basis(state.get(LAST_SKIP_STATE_KEY), persisted)
-        self._limit_met = None  # the limit of all works that refused the last wake (``limit_identity``)
+        self._limit_met = refused_limit(state.get(LAST_SKIP_STATE_KEY), persisted)  # the limit of all works that refused the last wake
+        if self._limit_met:
+            self._last_wake_outcome = "rejected:budget_exhausted"
         self._in_flight = ""  # the id this process is binding, until its admission answers
         self._binding: WakeBinding | None = None
         self._archive_legacy_inbox()
@@ -716,7 +719,10 @@ class BackgroundConsciousness:
                     self._backoff = min(self._backoff * 2, 1024)
                 delay = self.floor if why == "repo_writer_gate_closed" else self._next_delay(now, state, missed=True)
                 self._next_wake_at = next_at = now + delay
-            _save_clock(lambda st: st.__setitem__(NEXT_WAKE_STATE_KEY, next_at), current=current)
+                # Kept as a money skip is, so that after a restart another limit is still looked at at once.
+                skip = {LAST_SKIP_STATE_KEY: {"at": _iso(now), "reason": why, "next_wake_at": _iso(next_at),
+                                              "limit": self._limit_met}} if why == "budget_exhausted" else {}
+            _save_clock(lambda st: st.update({NEXT_WAKE_STATE_KEY: next_at, **skip}), current=current)
             self._record("consciousness_wake_rejected", reason=why, wake_reason=reason)
             return f"rejected:{why}"
         if stopped_before_binding:
