@@ -1115,16 +1115,16 @@ def run_llm_loop(
 
             transport_wait, saved_pause = carry_round_wait(limit_ctx, transport_wait, saved_pause), {}  # before a rail can park
             # Tuple, not a sum: an APPENDED short owner message must also read as new input (final-pair fable F1).
-            _pre_drain_sig = transcript_growth_signature(messages)
+            _pre_drain_sig, _pre_owner_rev = transcript_growth_signature(messages), owner_input_revision(ctx)
             _controls = drain_before_completion(tools, limit_ctx, pending_candidate=pending_candidate, drain=_drain_incoming_messages)
             if _controls.get("agent_note"):
                 pending_candidate = False  # a ready answer is context, not consideration of new mail
             active_model, active_use_local, active_effort, context_fit_plan, active_context_mode = after_mail(
                 limit_ctx, context_fit_plan, active_context_mode, _preferred_context_mode, _controls)
-            _new_input = transcript_growth_signature(messages) != _pre_drain_sig
-            if _new_input:
+            if _controls.get("owner_carried_addressed") or owner_input_revision(ctx) != _pre_owner_rev:
                 passive_route_moved = False
-            _held = _delegate_hold_round_top(tools, limit_ctx, _controls, emit_progress, new_input=_new_input)
+            _held = _delegate_hold_round_top(tools, limit_ctx, _controls, emit_progress,
+                                             new_input=transcript_growth_signature(messages) != _pre_drain_sig)
             if _held in ("park", "redrain"):  # no model call: the next top drains first (a parked hold's wake too)
                 free_redial = True
                 continue
@@ -1339,6 +1339,7 @@ from ouroboros.loop_messages import (  # noqa: E402, F401 -- intentional public 
     _initialize_owner_directives,
     _visible_round_text,
     _emit_round_progress,
+    owner_input_revision,
     show_round,
     transcript_growth_signature,
 )

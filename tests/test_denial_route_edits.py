@@ -11,6 +11,7 @@ from ouroboros import claudexor_credit_dispatch, claudexor_credits, route_choice
 from ouroboros.failure_classification import RecoveryRoutes, held_acting_refusal
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.model_wait import ModelWaitInterrupted
+from ouroboros.owner_mailbox import PROVENANCE_AGENT_NOTE, write_owner_message, write_task_message
 from tests._native_model_testing import live_wait as live_wait, MODEL, result, setup as setup  # noqa: F401 -- the shared scripted engine and its fixtures
 from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _DENIED, _FILTERED, _LOST, _QUOTA, _says, _scripted_round, REPLACED, UNKNOWN, _edit_settings, main_call as main_call  # noqa: F401 -- the shared scripted engine and its fixtures
 
@@ -186,6 +187,51 @@ def test_passive_edit_replacing_quota_spare_with_fresh_fourth_model_completes_wi
                           {A: [_BAD, _says("never-a")], B: [_QUOTA, _says("never-b")], C: [refusal], D: [_says("fourth")]},
                           accounts=("account-b", "account-c"))
     assert run.cards == 1 and run.models == [A, C, D] and run.text == "fourth", (run.cards, run.models, run.text)
+
+
+@pytest.mark.parametrize("mail_kind", ["agent-note", "owner-input"])
+def test_passive_move_hold_survives_context_only_agent_note_but_clears_on_owner_input(main_call, monkeypatch, mail_kind):
+    """Between the passive route_moved wake (replacing B with D) and the next round-top drain:
+    - context-only mail (an agent note) grows the transcript without owner authority, so A (400) stays held -> [A, C, D];
+    - actual owner follow-up mail advances owner_input_revision, releasing A -> [A, C, A]."""
+    from ouroboros import loop
+
+    ctx, _gateway, _owner, _events, _decide, _observations = main_call
+    polls, edited, injected = [], [], []
+    real_watch, real_drain = route_choice.wait_watch_change, loop._drain_incoming_messages
+
+    def watching(waiter, *args, **kwargs):
+        passive = real_watch(waiter, *args, **kwargs)
+        polls.append(1)
+        if len(polls) == 1:
+            edited.append(1)
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{FOURTH},{THIRD}")
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-e", "account-c"]}))
+        return passive
+
+    def draining(*args, **kwargs):
+        if edited and not injected:
+            injected.append(mail_kind)
+            if mail_kind == "agent-note":
+                assert write_task_message(ctx.drive_root, "Context-only agent note", "task-one",
+                                          source_task_id="peer-1", provenance=PROVENANCE_AGENT_NOTE, msg_id="note-1")
+            else:
+                assert write_owner_message(ctx.drive_root, "Owner follow-up words", "task-one", msg_id="owner-1")
+        return real_drain(*args, **kwargs)
+
+    monkeypatch.setattr(route_choice, "wait_watch_change", watching)
+    monkeypatch.setattr(loop, "_drain_incoming_messages", draining)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                          {A: [_BAD, _says("primary-after-owner")], B: [_QUOTA, _says("never-b")],
+                           C: [_FILTERED], D: [_says("fourth")]},
+                          accounts=("account-b", "account-c"))
+    assert injected == [mail_kind] and run.cards == 1, (injected, run.cards)
+    if mail_kind == "agent-note":
+        assert any("Context-only agent note" in str(m.get("content", "")) for m in ctx.messages), ctx.messages
+        assert run.models == [A, C, D] and run.text == "fourth", (run.models, run.text)
+    else:
+        assert any("Owner follow-up words" in str(m.get("content", "")) for m in ctx.messages), ctx.messages
+        assert run.models == [A, C, A] and run.text == "primary-after-owner", (run.models, run.text)
 
 
 @pytest.mark.parametrize("refusal", [_DENIED, _FILTERED], ids=["codex-denial", "content-filter"])
