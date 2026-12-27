@@ -42,15 +42,15 @@ Code: `server_boot.py`, `gateway/update_progress.py`, `supervisor/update_merge.p
 
 ### Onboarding wizard and completion
 
-Setup is the page `/onboarding` (CLIENT_CONTRACT §2 and §4). My human can sign in to a subscription there. The **preview** proposes models, helpers and reviewers for the draft and saves nothing.
+Setup is the page `/onboarding` (CLIENT_CONTRACT §2 and §4), one sheet of four steps: how I begin to think, my first skills, my limits, a review. The way my human pressed last is my Main; what a subscription added for helpers proposes never replaces it. Where Setup ran before, only what was changed in it is sent. The **preview** proposes models, helpers and reviewers for the draft and saves nothing.
 
-**A key typed in Setup** is tried with its provider before Continue. Only a key that the provider calls invalid stops my human; after any other answer, or none, they go on. A key that this installation sends to an address of its own is not tried, because Setup does not show that address.
+**A key typed in Setup** is tried with its provider before it is used. Only a key that the provider calls invalid stops my human; after any other answer, or none, they go on. A key that this installation sends to an address of its own is not tried, because Setup does not show that address.
 
 **Finish** (`POST /api/onboarding/complete`) saves in one write the checked form, the access mode for the next start, the proposed helpers and the fact that Setup is complete. Values in force but never saved may belong to this launch alone, so it leaves them out, except those the form shows. If something Setup checks, such as the connections, the saved helpers or the source of a ticked skill, has changed since it was read, it saves nothing; other values of the form replace what was saved meanwhile. When a step after the write fails, the answer says that the settings are saved and names the step. After a timeout the button Check status tells what became of the attempt.
 
 **A first meeting:** when Finish has created a new installation, I write to my human first, in Main, at most once.
 
-Code: `gateway/onboarding.py`, `gateway/onboarding_host.py`, `gateway/secret_rows.py`, `web/modules/setup_restart.js`, `web/modules/onboarding_agents_step.js`, `web/modules/onboarding_key_check.js`, `supervisor/first_meeting.py`, `context_first_hour.py`, `prompts/FIRST_MEETING.md`.
+Code: `gateway/onboarding.py`, `gateway/onboarding_host.py`, `gateway/secret_rows.py`, `setup_bootstrap.py`, `web/modules/onboarding_*.js`, `web/modules/setup_restart.js`, `supervisor/first_meeting.py`, `context_first_hour.py`, `prompts/FIRST_MEETING.md`.
 
 ### Install-time agent presets
 
