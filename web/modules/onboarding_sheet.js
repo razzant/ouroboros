@@ -46,7 +46,7 @@ const railHtml = (steps) => steps.map(({ id, title }, index) => `<li><button typ
 
 // The footer's buttons in the order they stand: Back at the left edge, the ways forward at the right one.
 const FOOT = `<div class="wizard-footer">
-    <div class="wizard-error" hidden><div role="status"></div></div>
+    <div class="wizard-error scroll-fade-y" hidden><div role="status"></div></div>
     <button type="button" class="btn btn-ghost" id="back-btn" hidden>Back</button><span class="sheet-gap"></span>
     <button type="button" class="btn btn-default" id="skip-presets-btn" hidden>Skip agent defaults</button>
     <button type="button" class="btn btn-default" id="reload-agents-btn" hidden>Reload saved agents</button>
@@ -81,7 +81,7 @@ export function createSheet({ root, steps, press, language }) {
             <nav class="sheet-rail" aria-label="Setup steps"><i class="sheet-pill" aria-hidden="true"></i><ol class="wizard-steps">${railHtml(steps)}</ol></nav>
         </aside>
         <div class="sheet-lang"></div>
-        <section class="wizard-content"><div class="sheet-body"></div>${FOOT}</section>
+        <section class="wizard-content"><div class="sheet-body scroll-fade-y"></div>${FOOT}</section>
     </div>`;
     const shell = root.querySelector('.wizard-shell');
     const [body, sign, mood, rail, pill, foot, said] = ['.sheet-body', '.sheet-snake', '.sheet-mood', '.sheet-rail', '.sheet-pill',

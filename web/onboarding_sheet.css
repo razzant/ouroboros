@@ -94,7 +94,7 @@ body {
 .wizard-step:not(:disabled, [aria-current]):hover { background: rgba(var(--neutral-rgb), 0.05); color: var(--text-primary); }
 .wizard-step:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 .wizard-step-index { display: grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 50%; background: rgba(var(--neutral-rgb), 0.08);
-    font-size: var(--type-meta); font-weight: 600; transition: var(--motion-tone); }
+    font-size: var(--type-meta); line-height: 1; font-weight: 600; transition: var(--motion-tone); }
 .wizard-step-index > i { font-style: normal; }
 .wizard-step-index > svg { display: none; }
 .wizard-step[aria-current] .wizard-step-index { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); }
@@ -111,20 +111,22 @@ body {
 .sheet-lang { position: absolute; top: 32px; right: 40px; z-index: 2; }
 .sheet-lang .btn { --control-h: 32px; --control-pad-x: 11px; --button-font-size: var(--type-meta); gap: 6px; }
 .sheet-lang .btn > svg:last-child { color: var(--text-meta); }
-.sheet-body { --gap: 20px; display: flex; flex-direction: column; gap: var(--gap); flex: 1 1 auto; min-height: 0; box-sizing: border-box; padding: 34px 40px 20px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; outline: none; }
+.sheet-body {
+    --step-gap: 20px;
+    display: flex; flex-direction: column; gap: var(--step-gap); flex: 1 1 auto; min-height: 0; box-sizing: border-box; padding: 34px 40px 20px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; outline: none; }
 .sheet-body::-webkit-scrollbar { display: none; }
 .sheet-body > * { flex: none; min-width: 0; }
-/* Words wait past the lower edge: they fade there. The title stands on top while its step scrolls, so the language chip
-   beside it never lies over a row. */
-.sheet-body[data-scroll-below] { -webkit-mask-image: linear-gradient(#000 calc(100% - 44px), transparent); mask-image: linear-gradient(#000 calc(100% - 44px), transparent); }
+/* The title stands on top while its step scrolls, so the language chip beside it never lies over a row; there the edge
+   the words go under is the title's own, and only the lower one fades. */
 @container setup (min-width: 720px) {
+    .wizard-shell:not([data-hero]) .sheet-body { --scroll-fade-top: 0px; --scroll-fade-inset: 0px; }
     .wizard-shell:not([data-hero]) .sheet-body > .step-title:first-child { position: sticky; top: -34px; z-index: 1; margin: -34px -40px 0; padding: 34px 170px 10px 40px; background: var(--surface-object-opaque); }
-    .wizard-shell:not([data-hero]) .sheet-body > .step-title:first-child + .step-copy { margin-top: calc(-3px - var(--gap)); }
+    .wizard-shell:not([data-hero]) .sheet-body > .step-title:first-child + .step-copy { margin-top: calc(-3px - var(--step-gap)); }
 }
 .step-title { margin: 0; font-size: var(--type-page); line-height: 1.2; font-weight: 600; letter-spacing: -0.012em; text-wrap: balance; outline: none; }
 .step-copy { margin: 0; max-width: 58ch; color: var(--text-secondary); font-size: var(--type-body); line-height: 1.5; text-wrap: pretty; }
 .step-title + .step-copy { margin-top: 7px; }
-.sheet-body > .step-title + .step-copy { margin-top: calc(7px - var(--gap)); }
+.sheet-body > .step-title + .step-copy { margin-top: calc(7px - var(--step-gap)); }
 .wizard-footer { display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; box-sizing: border-box; min-height: 80px; padding: 12px 40px 12px 24px; }
 .wizard-footer[hidden], .wizard-footer [hidden] { display: none; }
 .wizard-footer .btn { --control-h: 40px; }
@@ -137,7 +139,9 @@ body {
 .wizard-error[data-waits] { color: var(--text-secondary); }
 
 /* A face before the first answer is given stands in the middle of its column. */
-[data-hero] .sheet-body { align-items: center; justify-content: safe center; --gap: 28px; padding: 40px 40px 30px; text-align: center; }
+[data-hero] .sheet-body { align-items: center; justify-content: safe center;
+    --step-gap: 28px;
+    padding: 40px 40px 30px; text-align: center; }
 [data-hero] .sheet-body .step-title + .step-copy { max-width: 42ch; text-wrap: balance; }
 
 /* Parts the steps share. */
@@ -180,11 +184,13 @@ body {
     .wizard-steps > li { flex: 1 1 auto; min-width: 0; }
     .sheet-pill, .wizard-step { border-radius: 999px; }
     .wizard-step { justify-content: center; gap: 5px; height: 40px; padding: 0 6px; }
-    .wizard-step-index { width: 18px; height: 18px; font-size: 11px; }
+    .wizard-step-index { width: 18px; height: 18px; }
     .wizard-step-title { overflow: hidden; font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
     .wizard-step-fact { display: none; }
     .wizard-content { grid-area: main; }
-    .sheet-body { --gap: 18px; padding: 24px 16px 20px; }
+    .sheet-body {
+    --step-gap: 18px;
+    padding: 24px 16px 20px; }
     .wizard-footer { min-height: 0; padding: 12px 16px calc(18px + env(safe-area-inset-bottom)) 8px; }
     .wizard-footer .btn, .wizard-footer .sheet-go.btn { --control-h: 48px; }
     .wizard-footer .sheet-go.btn { min-width: 124px; }
@@ -197,11 +203,15 @@ body {
     [data-hero] .sheet-sign { grid-template-rows: minmax(0, 1fr); box-sizing: border-box; width: 100%; height: auto; min-height: 0; margin: 0; padding: 18px 0 10px; }
     [data-hero] .sheet-snake { width: auto; height: 100%; max-height: 236px; aspect-ratio: 1; }
     [data-hero] .sheet-mood { margin: 0 16px; text-align: center; }
-    [data-hero] .sheet-body { --gap: 22px; padding: 18px 20px calc(22px + env(safe-area-inset-bottom)); overflow: visible; }
+    [data-hero] .sheet-body {
+    --step-gap: 22px;
+    padding: 18px 20px calc(22px + env(safe-area-inset-bottom)); overflow: visible; }
     [data-hero] .wizard-footer { padding: 0 16px calc(12px + env(safe-area-inset-bottom)); }
 }
 @container setup (max-width: 719px) and (max-height: 700px) {
-    [data-hero] .sheet-body { --gap: 14px; padding-top: 10px; }
+    [data-hero] .sheet-body {
+    --step-gap: 14px;
+    padding-top: 10px; }
     [data-hero] .sheet-sign { padding: 12px 0 6px; }
     .sheet-big.btn { --control-h: 48px; }
 }
