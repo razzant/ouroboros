@@ -35,7 +35,7 @@ Works, questions and cards (§3.1)
   delegated_activity.js, verification_presentation.js, task_activity_types.js — an outside agent's work; failed checks
   review_command.js, review_presentation.js, review_opinions.js, review_record_card.js, review_dom_patch.js, plan_record_presentation.js — reviews and plans
   harness_presentation.js, executor_card_facts.js — names of outside agents; who does a work
-  acceptance_incident_presentation.js, project_create.js — a note in old records; New Project
+  acceptance_incident_presentation.js, project_create.js, project_pin.js — a note in old records; New Project; Pin
 Pages
   dashboard.js, live_pages.js — the Dashboard and pages shared with Settings
   logs.js, task_checkpoints.js, cancel_presentation.js, worker_sha_presentation.js — Logs
@@ -49,11 +49,11 @@ Settings and accounts (§3.2)
   settings_provider_cards.js, settings_catalog.js, settings_connections.js, *_preset.js, connection_*.js — providers and keys
   settings_secrets.js, settings_github_origin.js, settings_autostart.js — secrets, GitHub copy, autostart
   settings_local_model.js, local_model_status.js, settings_win_hosting.js, settings_win_hosting_passkeys.js — local model, Windows as a host
-  settings_models.js, model_roles.js, model_role_values.js, model_chooser.js, model_routing.js, settings_model_rules.js — models, roles, rules
+  settings_models.js, model_roles.js, model_role_values.js, model_chooser.js, model_routing.js, settings_model_rules.js, web_search_choice.js — models, roles, rules, web search
   subagents_settings.js, agent_reasoning_facets.js, subagent_status_primitives.js, route_editor_primitives.js — Agents
   harness_account*.js, account_resources.js, account_credits.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js, claude_model_source.js — accounts of outside agents
 First start (§2)
-  onboarding_agents_step.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js, onboarding_overlay.js — steps of setup, the connection card, the frame
+  onboarding_agents_step.js, onboarding_key_check.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js, onboarding_overlay.js — steps of setup, a typed key tried, the connection card, the frame
 Shared
   page_header.js, ui_interactions.js, scroll_fade.js, utils.js, ui_primitives.js — headers, dialogs, menus, helpers
   i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translation of the interface
@@ -100,7 +100,7 @@ Code: `web/theme.js`, `theme_palette.js`, `notifications.js`, `web/app.js`.
 
 Files shows one root folder, `OUROBOROS_FILE_BROWSER_DEFAULT` or else the home folder; from another computer it works only if the setting is filled in (§4). My human can view pictures, text and, in a sandbox, PDFs, edit text, and create, copy, move, download and delete. Files are uploaded only by dropping them on the page. **Open externally** opens the file itself, not a copy.
 
-Save is offered for a new draft and for a text that was read whole and exactly as UTF-8. If the file has changed since, the server refuses and the page asks before replacing it. The server decides which paths may be reached and refuses some protected files even to my human (§4 "Routes: files and uploads").
+Save is offered for a new draft and for a text that was read whole and exactly as UTF-8. If the file has changed since, the server refuses and the page asks before replacing it. While a work of mine runs, and once after it, the page keeps an open file up to date, but never touches a draft. The server decides which paths may be reached and refuses some protected files even to my human (§4 "Routes: files and uploads").
 
 Code: `files.js`, `files_say.js`.
 
@@ -156,7 +156,7 @@ Consciousness, Evolution, Costs, Updates and Storage also open from Settings.
 
 **Logs** joins live rows with the last 150 of each log; older rows are only in the files. Clear empties only the view.
 
-**Activity** shows the queue, what tasks left running, and schedules. A partial answer does not mean idle. When a schedule watches something, the page gets neither the arguments of its reads nor the values found.
+**Activity** shows the queue, what tasks left running, and schedules. It follows the queue by itself while something of mine works. A partial answer does not mean idle. When a schedule watches something, the page gets neither the arguments of its reads nor the values found.
 
 **Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names the groups, such as Agents or Web search, whose spending the limits cannot fully count. A new total budget applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards, not to a Continue of an earlier one. Raising a limit alone resumes no held wake.
 

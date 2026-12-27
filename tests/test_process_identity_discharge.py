@@ -237,9 +237,18 @@ def test_a_recorded_floor_that_cannot_be_read_owes_the_group_instead_of_a_weaker
                                 scope_start_epoch=1.0)
         assert view["members"] == {} and view["groups_gone"] == view["groups_reused"] == []
         assert view["captured_unverified"] == [{"pid": PID, "birth": "", "reason": ps.UNVERIFIED_IDENTITY}]
-    view = ps.scope_members(rows, groups=[{"pgid": PID, "leader_pid": PID, "leader_birth": "",
-                                           "floor": "Mon Oct 12 12:00:00 2026"}], witnesses={(MEMBER, birth)})
-    assert set(view["members"]) == {MEMBER}, "a readable floor still judges the group"
+
+    def judged(floor, *witnesses):
+        view = ps.scope_members(rows, groups=[{"pgid": PID, "leader_pid": PID, "leader_birth": "", "floor": floor}],
+                                witnesses=witnesses)
+        return set(view["members"]), view["groups_reused"], view["captured_unverified"]
+
+    readable, own = "Mon Oct 12 12:00:00 2026", (MEMBER, birth, None)  # a witness names its target; this group has none
+    assert judged(readable, own) == ({MEMBER}, [], []), "a readable floor and a member proven otherwise"
+    unproven = (set(), [], [{"pid": PID, "birth": "", "reason": ps.UNVERIFIED_GROUP}])
+    for others in ((), ((MEMBER, OTHER_BIRTH, None),), ((MEMBER, birth, "another launch"),)):
+        assert judged(readable, *others) == unproven, "a floor only refutes: it proves no member"
+    assert judged("Mon Oct 12 12:00:30 2026", own) == (set(), [PID], []), "an older member refutes the group"
     _Kernel(monkeypatch, {}, environ=_env(TZ="UTC"))  # no zone: the engine's ISO opened_at stays recorded, unread
     assert ps._iso_floor("2026-10-12T12:00:00.000Z") == "2026-10-12T12:00:00.000Z"
     assert ps._iso_floor("not a time") == ""

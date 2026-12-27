@@ -161,6 +161,29 @@ def test_a_return_in_time_sends_the_answered_start_again(main_call, monkeypatch,
     assert after["read"] > before["tokens"] * 0.99
 
 
+def test_a_kept_start_takes_back_where_its_cached_rows_end(main_call, monkeypatch, tmp_path):
+    """The new loop's slot begins with what the last answered request left there; a new start begins with nothing."""
+    seen = []
+
+    def cached(work):
+        answer = work.provider.answer
+
+        def noted(*args, **kwargs):
+            slot = work.world.tools._ctx.model_turn_state
+            seen.append(slot.boundary)
+            slot.boundary = (len(seen), "digest")
+            return answer(*args, **kwargs)
+
+        monkeypatch.setattr(work.provider, "answer", noted)
+        return work
+
+    work = cached(Sleeper(main_call, monkeypatch, tmp_path))
+    work.sleeps()
+    work.wakes()
+    assert work.returned()[0]["start_lease"] == "kept" and seen[0] is None
+    assert seen[1:] == [(at, "digest") for at in range(1, len(seen))]
+
+
 def test_a_work_that_sleeps_again_keeps_the_same_start(main_call, monkeypatch, tmp_path):
     work = Sleeper(main_call, monkeypatch, tmp_path, parts=4)
     work.sleeps()
@@ -1468,5 +1491,5 @@ def test_only_a_chosen_cold_sleep_saves_the_record(main_call, monkeypatch, tmp_p
     record = start_lease.lease_record(slot, plan)
     assert json.loads(json.dumps(record)) == record and set(record[start_lease.LEASE_KEY]) == {
         "run", "authority", "words", "marks_at", "drawn_from", "memory_facts", "memory_line", "witnesses",
-        "book_placement", "reports", "reach", "skills"}
+        "book_placement", "reports", "reach", "skills", "boundary"}
     assert start_lease.lease_record(slot, SimpleNamespace(core=SimpleNamespace())) == {}  # a sleep is never refused for it

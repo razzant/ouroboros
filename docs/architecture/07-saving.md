@@ -147,7 +147,7 @@ Where a provider has fewer levels of effort, mine is translated and the usage ro
 - **OpenCode Go** is recognised by its exact address. Only `usage.cost` is money; without it the price is unknown, and a manual tariff has no effect.
 - **QwenCloud:** `insufficient_quota` means requests come too fast; `Arrearage` and `PostpaidBillOverdue` mean missing money.
 - **Hopscotch** refuses its own keys a cache mark of one hour, so my marks last at most five minutes there.
-- **Kimi:** a key of one plan fails on the other. The membership reports neither price nor what is left, a manual tariff has no effect, and while its window is spent the host retries nothing on this key. As Main it also carries every role that follows Main, background work included, though Kimi's terms cover personal interactive use only. The card says so, and my human decides.
+- **Kimi:** a key of one plan fails on the other. The membership reports neither price nor what is left, a manual tariff has no effect, and while its window is spent the host retries nothing on this key by itself. As Main it also carries every role that follows Main, background work included, though Kimi's terms cover personal interactive use only. The card says so, and my human decides.
 
 **Reasoning that has to come back.** The Kimi plans and direct Z.ai get the reasoning of an earlier reply back only at the address, connection, model and key it came from. That of DeepSeek and MiniMax may go to any key of the same provider.
 

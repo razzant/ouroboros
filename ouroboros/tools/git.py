@@ -467,6 +467,7 @@ def _preflight_and_tests_gate(
     ``None`` = proceed."""
     from ouroboros.commit_admission import preflight_evidence_unavailable, run_tests_preflight_with_proof
     from ouroboros.tools.commit_gate import deterministic_preflight, run_commit_preflight
+    from ouroboros.tools.git_review_cycle import unsent_preflight_interruption
 
     ctx._commit_preflight = {"status": "skipped" if skip_advisory_pre_review else "not_performed", "record_id": ""}
     named = bool(preflight_reviewer) and not skip_advisory_pre_review
@@ -479,8 +480,7 @@ def _preflight_and_tests_gate(
         message = _preflight_check(commit_message, _build_preflight_staged(ctx.repo_dir), ctx.repo_dir) or ""
     reason = "infra_failure" if preflight_evidence_unavailable(message) else "preflight"
     _managed_needs_proof = _managed_candidate_needs_proof(ctx)
-    # The retired advisory's own tests rule, for every commit: the suite runs unless the author
-    # says skip_tests (documentation has tests too), and a managed resolution always pays it.
+    # Test even documentation unless skipped; managed resolutions always need proof.
     before = (getattr(ctx, "_preflight_test_disclosure", None), getattr(ctx, "_preflight_test_evidence", None))
     if not message and (not skip_tests or _managed_needs_proof):
         ctx.emit_progress_fn(
@@ -490,8 +490,7 @@ def _preflight_and_tests_gate(
             ctx, runner=lambda c, **kw: _run_review_preflight_tests(c, **kw))
         if test_err:
             message, reason = _tests_preflight_block_message(_managed_needs_proof, test_err), "tests_preflight_blocked"
-        # Q10 single-run: the green preflight IS the managed pre-commit proof —
-        # recorded by the shared admission helper (commit_admission SSOT).
+        # The admission helper records a green run as the managed pre-commit proof.
     elif not message:
         ctx.emit_progress_fn("Tests preflight skipped (skip_tests).")
     from ouroboros.preflight_receipts import execution_exhibit, observe_commit_tests, with_author_request
@@ -510,18 +509,21 @@ def _preflight_and_tests_gate(
 
         ctx._last_review_block_reason = reason
         _handle_review_block_or_warning(ctx, message, "")
+        message = ""
     elif message:
         ctx._staging_left = _settle_own_staging(ctx, retain=False)  # the tests ran unguarded: staged meanwhile
-        # Preflight, not a review verdict.
-        _record_commit_attempt(ctx, commit_message, "blocked", block_reason=reason, block_details=message,
-                               duration_sec=time.time() - commit_start, phase="preflight")
-        return {"status": "blocked", "message": message, "block_reason": reason}
-    if named:
+    if not message and named:
         if before_look is not None and (moved := before_look()):
             return moved  # the informational look is paid too
         ctx._commit_preflight = run_commit_preflight(ctx, preflight_reviewer, commit_message=commit_message,
                                                      goal=goal, scope=scope, review_rebuttal=review_rebuttal,
                                                      **({"collected_paths": collected_look_paths} if collected_look_paths else {}))
+        if ctx._commit_preflight["status"] == "not_performed" and not getattr(ctx, "_review_reconcile_only", False):
+            reason, message = unsent_preflight_interruption(ctx)
+    if message:
+        _record_commit_attempt(ctx, commit_message, "blocked", block_reason=reason, block_details=message,
+                               duration_sec=time.time() - commit_start, phase="preflight")
+        return {"status": "blocked", "message": message, "block_reason": reason}
     return None
 
 
@@ -1465,7 +1467,7 @@ def get_tools() -> List[ToolEntry]:
         "stage_working_files": {"type": "boolean", "default": False, "description": "For this call, stage the working versions named by GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED, including deletions. A pending review keeps its staging for collection; a successful commit keeps the committed versions. A terminal handback without a commit restores prior entries only where safe. The working files remain. Repeat the flag with review_reference and author_disposition to stage today's files; later edits are not covered by the earlier review."},
         "skip_tests": {"type": "boolean", "default": False, "description": "Do not start the gate's own tests for this call, pre-commit or post-commit (a managed resolution and evolution still run theirs). Reviewers are told the gate did not run them and are shown my test_reason and the scripts/safe_test.py runs recorded in this task's or its copy owner's test evidence, unless an earlier run of this process already covers the candidate: then they are told its result and shown no recorded run."},
         "review_rebuttal": {"type": "string", "default": "", "description": "A NEW content-hashed counter-argument buys one paid re-review within capacity; every later code review of this task reads it, whichever copy or checkout it reviews."},
-        "preflight_reviewer": {"type": "string", "default": "", "description": "One ENABLED catalog row (id or handle; a review-pool member or not) for one early look at the worktree before the panel. It is paid and only informs: it never gates the commit or answers for the panel. A new look is bought only when the allowance covers it beside a new panel wave, else it is left out with the reason recorded. Omitted: no look, recorded as not_performed. Unknown or disabled, or named beside skip_advisory_review=True or an author continuation, it is TOOL_ARG_ERROR before anything is staged."},
+        "preflight_reviewer": {"type": "string", "default": "", "description": "One ENABLED catalog row (id or handle, in the pool or not) for a paid early look at the worktree. It never gates the commit or answers for the panel. A task stop or deadline during copying ends the call before the panel. A new look needs room for both waves; otherwise its omission is explained. Omitted: no look, recorded as not_performed. Unknown, disabled or paired with skip_advisory_review=True or an author continuation: TOOL_ARG_ERROR before staging."},
         "reviewers": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Enabled catalog ids/handles. Omitted means the whole pool; outside Cyber Pro name at least one ticked reviewer. Cyber Pro composes freely. Unticked advisers are heard, not counted; unknown or disabled is TOOL_ARG_ERROR."},
         "reason": {"type": "string", "default": "", "description": "Why these reviewers; required outside Cyber Pro when I name fewer than all. Missing reason refuses at $0 before staging."},
         "skip_advisory_review": {"type": "boolean", "default": False, "description": "Record that this commit deliberately goes without a preflight (preflight: skipped). The deterministic checks, the tests (see skip_tests) and the panel still run; the opposite of preflight_reviewer."},

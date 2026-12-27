@@ -55,7 +55,7 @@ Code: `loop_forced_finalization.py`.
 
 ### Tool capability and execution
 
-**What I start with.** As a rule a request carries the schemas of a small fixed set, 13 tools in Nano and 49 in Low and Max, because the full set takes room and a changing list breaks the prompt cache. In Low and Max a task also starts with what my human pinned (`OUROBOROS_STANDING_TOOLS`, or `schemas_at_start` on an MCP server) and, as a rule, the delegation tools it may use. In these modes a task that may not use `call_tool` carries, and pays for, every permitted built-in and skill schema that the route accepts.
+**What I start with.** As a rule a request carries the schemas of a small fixed set, 13 tools in Nano and 49 in Low and Max, because the full set takes room and a changing list breaks the prompt cache. A small window may begin with Nano's set (§6.6 "What yields first at a start"). In Low and Max a task also starts with what my human pinned (`OUROBOROS_STANDING_TOOLS`, or `schemas_at_start` on an MCP server) and, as a rule, the delegation tools it may use. In these modes a task that may not use `call_tool` carries, and pays for, every permitted built-in and skill schema that the route accepts.
 
 **Other tools:** `list_available_tools` finds a tool, `enable_tools` gives me its schema and grants nothing, and `call_tool` runs it with that tool's own checks, time limit and log rows. The section `## Connections` lists what is connected. The full instructions of a server come with the first thing I get from it, if they fit; otherwise I read them with `list_available_tools`.
 

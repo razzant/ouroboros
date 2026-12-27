@@ -298,7 +298,7 @@ def select_tool_schemas(
     canonical_schemas: Sequence[Dict[str, Any]], *, context_mode: str = "max",
     schema_names: Iterable[str] | None = None,
     unavailable_reasons: Mapping[str, str] | None = None, standing: bool = True, observation_slot: Any = None,
-    standing_pins: Iterable[str] | None = None,
+    standing_pins: Iterable[str] | None = None, light: bool = False,
 ) -> ToolSchemaSelection:
     """Select from one permitted snapshot in canonical order, optionally carrying host witnesses off wire.
 
@@ -306,7 +306,8 @@ def select_tool_schemas(
     only ``NANO_SCHEMA_META_NAMES`` plus ``schema_names`` (a live call's own base).
     In Low/Max, ``standing=True`` with ``call_tool`` available selects ``STANDARD_STANDING_SET`` plus
     ``OUROBOROS_STANDING_TOOLS`` pins, pinned MCP servers, ``SESSION_STANDING_TOOLS`` where external coding
-    sessions are configured (``agent_sessions_configured``) and ``schema_names``; when ``call_tool`` is absent
+    sessions are configured (``agent_sessions_configured``) and ``schema_names``; ``light`` (a small window's start,
+    ``start_frames``) selects Nano's set, the pins and ``schema_names`` alone. When ``call_tool`` is absent
     (e.g. a frozen Presence ceiling, disabled door, or voice ``standing=False``), all permitted schemas stay."""
     available = {schema["function"]["name"] for schema in canonical_schemas}
     requested = _schema_names(
@@ -320,8 +321,8 @@ def select_tool_schemas(
         originals = tuple(schema for schema in canonical_schemas if schema["function"]["name"] in selected)
     elif standing and TOOL_GATEWAY_NAME in available:
         pins = pinned_standing_names(canonical_schemas, configured=standing_pins)
-        selected = set(requested) | STANDARD_STANDING_SET | pins
-        if any(name in available for name in SESSION_STANDING_TOOLS) and agent_sessions_configured():
+        selected = set(requested) | (NANO_STANDING_SET if light else STANDARD_STANDING_SET) | pins
+        if not light and any(name in available for name in SESSION_STANDING_TOOLS) and agent_sessions_configured():
             selected.update(name for name in SESSION_STANDING_TOOLS if name in available)
         originals = tuple(schema for schema in canonical_schemas
                           if schema["function"]["name"] in selected
@@ -355,7 +356,9 @@ def initial_tool_schemas(
     pinned MCP servers (``schemas_at_start``), and ``OUROBOROS_STANDING_TOOLS``
     pins; unpinned MCP servers, live skill extensions, and cold built-ins stay
     callable through ``call_tool`` and mapped in Block B. Voice calls pass
-    ``standing=False`` and keep native staged schemas.
+    ``standing=False`` and keep native staged schemas. A work whose start let its
+    tools' texts step aside (``ContextFitPlan.tool_frame``) gets that short list
+    wherever its list is chosen again.
     """
     ctx = getattr(registry, "_ctx", None)
     if getattr(ctx, "_late_report_ref", ""):
@@ -368,8 +371,8 @@ def initial_tool_schemas(
     requested = set(_schema_names(schema_names))
     pins = pinned_standing_names(canonical) if (standing and context_mode != "nano") else set()
     rows = [schema for schema in select_tool_schemas(canonical, context_mode=context_mode,
-                                                     schema_names=schema_names, standing=standing,
-                                                     observation_slot=ctx).schemas
+                                                     schema_names=schema_names, standing=standing, observation_slot=ctx,
+                                                     light=bool(getattr(getattr(ctx, "context_fit_plan", None), "tool_frame", ""))).schemas
             if schema["function"]["name"] not in on_demand
             or schema["function"]["name"] in requested
             or schema["function"]["name"] in pins]

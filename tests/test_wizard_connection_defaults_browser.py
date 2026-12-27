@@ -860,18 +860,23 @@ def test_first_run_with_only_aimlapi(subscription_ui, tmp_path):
     key = "aimlapi-test-key-not-real"
     main = AIMLAPI_DIRECT_DEFAULTS["main"]
     light = AIMLAPI_DIRECT_DEFAULTS["light"]
+    page.route("**/api/providers/test", lambda route: route.fulfill(json={"ok": True}))
     page.goto(ui["url"] + "/onboarding")
     for section in ("api-access", "more-providers"):
         page.locator(f'[data-collapse="{section}"] > summary').click()
     field = page.get_by_label("AI/ML API Key", exact=True)
     expect(field).to_be_visible()
     expect(page.locator("#aimlapi-key-help")).to_contain_text("does not request zero data retention")
-    # The badges follow the typed value at once, the section's own and the outer Accounts one: on typing and clearing.
+    # The badges, the section's own and the outer Accounts one, follow the provider's answer about the typed key, and
+    # its clearing at once.
     outer = page.locator('[data-collapse="api-access"] > summary .selection-badge')
     inner = page.locator('[data-collapse="more-providers"] > summary .selection-badge')
     expect(outer).to_have_text("Optional")
     expect(inner).to_have_text("Optional")
     field.fill(key)
+    expect(inner).to_have_text("Optional")
+    expect(outer).to_have_text("Optional")
+    field.blur()
     expect(inner).to_have_text("Configured")
     expect(outer).to_have_text("Configured")
     field.fill("")

@@ -433,6 +433,50 @@ def test_a_refresh_staging_left_behind_goes_in_the_periodic_pass(tmp_path, monke
     assert not staging.exists() and area.is_dir()
 
 
+@pytest.mark.parametrize("form", [".next-0a1b2c3d.{home}.noindex", ".next-{home}.0a1b2c3d", ".next-{home}"])
+def test_an_unfinished_copy_goes_first_and_outside_its_seats_lock(tmp_path, monkeypatch, form):
+    """A pass that has time for one copy still removes it, a reviewer's next start never waits for the removal, and a
+    removal that failed is finished by the next pass, whether or not Git still lists the copy."""
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-done")
+    staging = area.parent.parent / form.format(home=area.parent.name)
+    staging.mkdir()
+    (staging / "big.bin").write_bytes(b"x" * 4096)
+    _custody(monkeypatch, settled=[area])
+    release, order, broken = rp._release_area, [], [True]
+
+    def observed(path, *args, **kwargs):
+        with rc._seat_locked(area.parent, wait=False) as free:
+            order.append((path.name, free))
+        if path == staging and broken:
+            return {"cleanup_error": f"{path}: still there"}
+        return release(path, *args, **kwargs)
+    monkeypatch.setattr(rp, "_release_area", observed)
+    with rc._seat_locked(area.parent):  # its writer is still at it
+        rp.prune_review_checkouts(root, set())
+    assert order == [] and staging.is_dir()
+    report = rp.prune_review_checkouts(root, set(), enough=lambda: True)
+    assert order[0] == (staging.name, True) and f"{staging}: still there" in report["errors"]
+    assert staging.is_dir() and not area.exists()  # its failure holds no other copy up
+    broken.clear()
+    rp.prune_review_checkouts(root, set(), stop=lambda: True)
+    assert staging.is_dir()
+    assert rp.prune_review_checkouts(root, set())["errors"] == [] and not staging.exists()
+
+
+def test_an_unfinished_copy_whose_seat_is_gone_goes_and_makes_no_seat(tmp_path, monkeypatch):
+    """Its writer makes the seat's home first, so nobody writes it; an empty home would be held as unreadable for good."""
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-done")
+    staging = area.parent.parent / ".next-0a1b2c3d.gone.noindex"
+    staging.mkdir()
+    _custody(monkeypatch, settled=[area])
+    for _pass in range(2):
+        report = rp.prune_review_checkouts(root, set())
+        assert report["errors"] == [] and report["holds"] == [], report
+    assert not staging.exists() and not (staging.parent / "gone").exists()
+
+
 def test_a_second_concurrent_pass_skips(tmp_path, monkeypatch):
     root, source = _frozen(tmp_path)
     area = _seat(root, source, "op-done")
@@ -1792,15 +1836,15 @@ def test_the_listing_reads_one_marker_more_only_for_a_home_whose_copy_is_kept_el
 
 
 def _broken_off(tmp_path, monkeypatch, kind):
-    """``(root, source, copy)``: its real maker stopped after some of the files (Git ran into its limit, a full volume)."""
+    """``(root, source, copy)``: an older release wrote directly in place and stopped after a few files."""
     root, source = _candidate(tmp_path) if kind == "git_tree" else _frozen(tmp_path)
-    git = rc._git
+    git = rc.copy_git
 
-    def out_of_time(cwd, *args, **kwargs):
-        if args[0] != "read-tree":
-            return git(cwd, *args, **kwargs)
+    def out_of_time(cmd, *, cwd, **kwargs):
+        if "read-tree" not in cmd:
+            return git(cmd, cwd=cwd, **kwargs)
         (Path(cwd) / "f.txt").write_bytes(b"v")
-        raise subprocess.TimeoutExpired(["git", *args], 600)
+        raise subprocess.TimeoutExpired(cmd, 600)
 
     def full_volume(_view, area):
         area.mkdir()
@@ -1808,7 +1852,8 @@ def _broken_off(tmp_path, monkeypatch, kind):
         raise OSError(errno.ENOSPC, "No space left on device")
 
     with monkeypatch.context() as broken:
-        broken.setattr(rc, "_git", out_of_time)
+        broken.setattr(rc, "_next_area", lambda home: rc.unindexed(home, "area"))  # pre-staging layout
+        broken.setattr(rc, "copy_git", out_of_time)
         broken.setattr(rc, "_copy_folder", full_volume)
         with pytest.raises(rc.CheckingAreaUnavailable, match="could not be created"):
             rc.prepare_seat_area(root, TASK, "op-1", source)

@@ -23,9 +23,13 @@ import pytest
 
 from ouroboros import obligations, review_checking_prune as rp, review_operation
 from ouroboros.force_remove import force_rmtree
+from ouroboros.review_copy_write import OWNED_STOP_EXIT
 from ouroboros.startup_migrations import prepare_startup_state
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.review_subject import CHECKOUT_MARKER, ReviewSubjectSpec, checkout_token, isolated_checkout
+from tests._slow_git import posix_git, slow_git  # noqa: F401
+from tests._task_controls import (ENDINGS, LETTERS, ask_to_stop, copies_recorded, end_the_work, forget, last_turn_asked,
+                                  running)
 
 TASK = "t-reviewer"
 RETRY_KEY = "review:round-1"
@@ -609,6 +613,250 @@ def test_a_checkout_cut_off_while_writing_files_holds_the_round_without_a_perman
     _git(subject.repo, "worktree", "remove", "--force", str(entry / "repo.noindex"))
     force_rmtree(entry)
     assert entry / "repo.noindex" not in _registered(subject.repo)
+
+
+@posix_git
+def test_a_shared_copy_written_past_the_old_five_minute_limit_is_ready(subject, slow_git):  # noqa: F811
+    slow_git.lasting(400)
+    with isolated_checkout(subject.ctx, subject.spec, token=lambda _identity: subject.name) as frozen:
+        assert slow_git.writing and _git(frozen.checkout, "write-tree") == frozen.tree_sha
+        assert (pathlib.Path(frozen.checkout) / "a.txt").read_bytes() == b"two\n"
+
+
+@posix_git
+@pytest.mark.parametrize("ending", ENDINGS)
+def test_a_pooled_works_ending_stops_the_shared_copy_and_the_same_round_prepares_again(
+        subject, monkeypatch, slow_git, ending):  # noqa: F811
+    """#5070: an ordinary pooled worker hears here what it hears while it waits for a reviewer's answer. Git and the
+    process it started are gone, the marker says so, nobody waited for the partial copy's removal, and Wrap up still
+    lies in the mailbox for the work's last turn."""
+    from ouroboros.platform_layer import pid_provably_gone
+    from ouroboros.tools import review_checkout, shell_process
+
+    calls, real, (cause, outcome) = [], review_checkout._checkout_git, ENDINGS[ending]
+
+    def recorded(repo, args, **options):
+        calls.append(list(args))
+        return real(repo, args, **options)
+    monkeypatch.setattr(review_checkout, "_checkout_git", recorded)
+    write_task_result(subject.data, TASK, "running", root_task_id=TASK)
+    slow_git.mode("waiting")
+    entry = subject.data / "state" / "review_checkouts" / subject.name
+    with running(subject.ctx, subject.data, TASK) as waiter:
+        slow_git.once_writing(lambda: end_the_work(ending, waiter, monkeypatch))
+        with pytest.raises(shell_process.CommandStopped if outcome == "stopped" else review_checkout.CheckoutTimeOver) as ended:
+            _wave(subject)
+    if outcome == "time_over":
+        from ouroboros.review_copy_write import TIME_WORDS
+
+        assert TIME_WORDS[cause] in str(ended.value) and "live index" not in str(ended.value)
+    assert all(pid_provably_gone(pid) for pid in slow_git.pids())
+    assert ["worktree", "remove"] not in [args[:2] for args in calls] and (entry / "repo.noindex" / "a.txt").is_file()
+    assert json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8")).get("materializing") is not True
+    [copy] = copies_recorded(subject.data)
+    assert (copy["outcome"], copy["cause"], copy["task_id"]) == (outcome, cause, TASK)
+    assert last_turn_asked(subject.data, TASK) is (ending in LETTERS)
+    forget(subject.data, subject.ctx)
+    slow_git.mode("plain")
+    with isolated_checkout(subject.ctx, subject.spec, token=lambda _identity: subject.name) as frozen:
+        assert _git(frozen.checkout, "write-tree") == frozen.tree_sha
+    assert copies_recorded(subject.data)[-1]["outcome"] == "ready"
+
+
+@posix_git
+@pytest.mark.parametrize("ending", [None, "stop", "deadline"])
+def test_a_work_that_ends_as_git_fails_is_not_answered_as_a_copy_that_could_not_be_made(
+        subject, monkeypatch, slow_git, ending):  # noqa: F811
+    from ouroboros.tools import review_checkout, shell_process
+
+    entry = subject.data / "state" / "review_checkouts" / subject.name
+    slow_git.mode("failing")
+    refusal = {None: review_checkout.StagedDiffUnavailable, "stop": shell_process.CommandStopped,
+               "deadline": review_checkout.CheckoutTimeOver}[ending]
+    with running(subject.ctx, subject.data, TASK) as waiter:
+        control = waiter.control_reason
+
+        def asked(**options):  # the work ends in the moment in which Git gives up
+            if ending and slow_git.writing:
+                end_the_work(ending, waiter, monkeypatch)
+            return control(**options)
+        monkeypatch.setattr(waiter, "control_reason", asked)
+        with pytest.raises(refusal) as ended:
+            _wave(subject)
+    assert (type(ended.value) is refusal) and entry.exists() is bool(ending), "only a failed copy is removed at once"
+    if ending:
+        assert json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))["materializing"] is False
+
+
+def test_a_signalled_add_that_registered_its_copy_before_stop_can_be_retried(subject, monkeypatch):
+    """A work domain may return a negative status with both exits confirmed just as the author stops."""
+    from ouroboros import work_domain
+    from ouroboros.tools.shell_process import CommandStopped
+    from ouroboros.worktree_removal import worktree_registration_identity
+
+    entry = subject.data / "state" / "review_checkouts" / subject.name
+    real = work_domain.run
+
+    def interrupted(cmd, **kwargs):
+        ended = real(cmd, **kwargs)
+        if list(cmd[1:3]) == ["worktree", "add"]:
+            assert ended.returncode == 0
+            ask_to_stop(subject.data, TASK)
+            ended.returncode = -9
+            ended.backend_settled = ended.cli_settled = True
+        return ended
+
+    with monkeypatch.context() as patch, running(subject.ctx, subject.data, TASK):
+        patch.setattr(work_domain, "run", interrupted)
+        with pytest.raises(CommandStopped):
+            _wave(subject)
+    saved = json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))
+    proof = worktree_registration_identity(pathlib.Path(saved["writer_common"][0]), entry / "repo.noindex")
+    assert proof and saved["writer_registration"] == proof and not saved["materializing"]
+    forget(subject.data)
+    with isolated_checkout(subject.ctx, subject.spec, token=lambda _identity: subject.name) as frozen:
+        assert _git(frozen.checkout, "write-tree") == frozen.tree_sha
+
+
+def test_an_add_that_git_refuses_as_the_work_ends_claims_nobodys_registration(subject, monkeypatch):
+    """The path was taken a moment earlier: the next round keeps what it did not make."""
+    from ouroboros.tools import review_checkout, shell_process
+
+    entry = subject.data / "state" / "review_checkouts" / subject.name
+    taken, seen, real = entry / "repo.noindex", [], review_checkout._checkout_git
+
+    def add(repo, args, **options):
+        if args[:2] == ["worktree", "add"] and not seen:
+            seen.append(_git(subject.repo, "worktree", "add", "--detach", str(taken), "HEAD"))
+            ask_to_stop(subject.data, TASK)
+        return real(repo, args, **options)
+    monkeypatch.setattr(review_checkout, "_checkout_git", add)
+    with running(subject.ctx, subject.data, TASK), pytest.raises(shell_process.CommandStopped):
+        _wave(subject)
+    assert json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))["writer_registration"] == []
+    forget(subject.data)
+    with pytest.raises(review_checkout.CheckoutPreparationUnconfirmed, match="registration no longer matches"):
+        _wave(subject)
+    assert (taken / "a.txt").is_file() and taken in _registered(subject.repo)
+
+
+@pytest.mark.parametrize("ending", [None, *ENDINGS])
+def test_a_work_that_ended_while_reviewers_read_leaves_its_copy_to_the_retirement_pass(subject, monkeypatch, ending):
+    """The removal can last five minutes on a loaded disk, longer than a Wrap up leaves for the last answer."""
+    from ouroboros.tools import review_checkout
+
+    removals, real = [], review_checkout._checkout_git
+    monkeypatch.setattr(review_checkout, "_checkout_git", lambda repo, args, **options: (
+        "remove" in args and removals.append(options["timeout"])) or real(repo, args, **options))
+    write_task_result(subject.data, TASK, "running", root_task_id=TASK)
+    with running(subject.ctx, subject.data, TASK) as waiter:
+        with isolated_checkout(subject.ctx, subject.spec, token=lambda _identity: subject.name) as frozen:
+            if ending:
+                end_the_work(ending, waiter, monkeypatch)
+        entry = pathlib.Path(frozen.checkout).parent
+        assert (entry.exists(), removals) == ((True, []) if ending else (False, [300]))
+    if ending:
+        forget(subject.data)
+        write_task_result(subject.data, TASK, "completed", result="done")
+        assert _prune(subject)["checkouts_removed"] == 1 and not entry.exists()
+
+
+@posix_git
+@pytest.mark.parametrize("system, chosen", [("macos", ""), ("macos", "3"), ("another", "")])
+def test_macos_writes_the_shared_copy_with_several_processes_unless_a_setting_says_how_many(
+        subject, monkeypatch, slow_git, system, chosen):  # noqa: F811
+    from ouroboros.platform_layer import IS_MACOS
+
+    if chosen:
+        _git(subject.repo, "config", "checkout.workers", chosen)
+    if IS_MACOS is not (system == "macos"):
+        monkeypatch.setattr("ouroboros.review_copy_write.IS_MACOS", system == "macos")
+    with isolated_checkout(subject.ctx, subject.spec, token=lambda _identity: subject.name) as frozen:
+        assert _git(frozen.checkout, "write-tree") == frozen.tree_sha
+    assert slow_git.workers == (chosen or (str(min(8, os.cpu_count() or 1)) if system == "macos" else ""))
+
+
+@posix_git
+@pytest.mark.parametrize("ending", ["ready", "stop", "deadline"])
+def test_replacing_a_stopped_copy_takes_the_time_git_needs_until_a_stop_or_the_deadline(
+        subject, monkeypatch, slow_git, ending):  # noqa: F811
+    """The removal before the second try has no five-minute end that would send the round to the live index."""
+    from ouroboros.tools import review_checkout, shell_process
+
+    calls, real = [], review_checkout._checkout_git
+
+    def recorded(repo, args, **options):
+        calls.append(" ".join(args[-4:-1] if "remove" in args else args[:1]))
+        return real(repo, args, **options)
+    monkeypatch.setattr(review_checkout, "_checkout_git", recorded)
+    slow_git.mode("waiting")
+    with running(subject.ctx, subject.data, TASK) as waiter:
+        slow_git.once_writing(lambda: end_the_work("stop", waiter, monkeypatch))
+        with pytest.raises(shell_process.CommandStopped):
+            _wave(subject)
+    forget(subject.data)
+    calls.clear()
+    slow_git.mode("plain")
+    slow_git.looking("worktree remove")
+    if ending == "ready":
+        slow_git.lasting(400)
+    else:
+        with running(subject.ctx, subject.data, TASK) as waiter:
+            slow_git.once_writing(lambda: end_the_work(ending, waiter, monkeypatch))
+            with pytest.raises(shell_process.CommandStopped if ending == "stop" else review_checkout.CheckoutTimeOver) as ended:
+                _wave(subject)
+        assert calls == ["worktree remove --force"], "the removal itself was ended, and nothing was written after it"
+        assert ending == "stop" or "the task deadline expired" in str(ended.value)
+        forget(subject.data, subject.ctx)
+        slow_git.looking("never")
+    with isolated_checkout(subject.ctx, subject.spec, token=lambda _identity: subject.name) as frozen:
+        assert _git(frozen.checkout, "write-tree") == frozen.tree_sha
+
+
+@posix_git
+@pytest.mark.parametrize("ending", ["seat's window", "continuation's window", "stop"])
+def test_a_continued_reviewers_window_or_stop_ends_its_returned_copy_in_its_own_words(
+        subject, monkeypatch, slow_git, ending):  # noqa: F811
+    """Its window is not the task's deadline, and a later try puts the copy back."""
+    from ouroboros import review_session_preparation as preparation
+    from ouroboros.review_continuation import PREFIX
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_session_custody import prepare_continuation_send
+
+    entry = _retain(subject)
+    checkout, tree = entry / "repo.noindex", _git(subject.repo, "rev-parse", "HEAD^{tree}")
+    _git(subject.repo, "worktree", "remove", "--force", str(checkout))
+    force_rmtree(entry)
+    record = {"review_subject_restore": {"root": str(checkout), "owner_task": "t-successor", "record_id": "round-1",
+                                         "subject": _recorded(subject, tree)}}
+    monkeypatch.setattr("ouroboros.review_ledger.load_record", lambda *_a: {
+        "task_id": TASK, "subject": {"checkout": str(checkout)}, "rows": [{"slot_id": "first", "status": "responded"}]})
+    deciding = SimpleNamespace(task_id="t-successor", root_task_id="t-successor", drive_root=subject.data)
+    write_task_result(subject.data, deciding.task_id, "running", root_task_id=deciding.task_id)
+    invocation = SimpleNamespace(operation_id=f"{PREFIX}synthetic", reviewer="Result reviewer Astra", progress=(told := []).append)
+    if ending == "stop":
+        slow_git.once_writing(lambda: ask_to_stop(subject.data, deciding.task_id))
+    else:
+        slow_git.passing(120)
+    slow_git.mode("waiting")
+    began = time.monotonic()
+    own_window = preparation.review_first_start_window(60.0 if ending == "seat's window" else 600.0, began, time.monotonic)
+    with own_window, review_operation.bind_review_operation(SimpleNamespace(continuation_author=deciding)):
+        with pytest.raises(ReviewRouteUnavailable) as refused:
+            prepare_continuation_send(invocation, subject.data, record, "", end=began + (
+                60.0 if ending == "continuation's window" else 600.0))
+    assert refused.value.code == {"seat's window": "deadline_exhausted", "stop": "review_continuation_author_fenced",
+                                  "continuation's window": "continuation_window_ended"}[ending], refused.value
+    assert "task deadline" not in str(refused.value) and "live index" not in str(refused.value)
+    if ending == "seat's window":
+        assert "the review's time ran out while the reviewer's code copy was being written" in str(refused.value)
+        assert "copy is kept" in str(refused.value)
+    assert ending == "stop" or len(told) == 1 and "Result reviewer Astra" in told[0], told
+    assert (checkout / "a.txt").is_file()
+    forget(subject.data)
+    slow_git.mode("plain")
+    prepare_continuation_send(invocation, subject.data, record, "")
+    assert _git(checkout, "write-tree") == tree
 
 
 def test_an_unconfirmed_preparation_is_left_to_its_writer_by_the_wave_a_rerun_and_retirement(subject, monkeypatch):
@@ -1905,7 +2153,7 @@ def test_windows_checkout_stop_is_not_an_ordinary_git_exit(subject, monkeypatch,
         fault.setitem(sys.modules, "_winapi", SimpleNamespace(TerminateProcess=unexpected))
         with pytest.raises(review_checkout.StagedDiffUnavailable, match="interrupted fixture") as error:
             _wave(subject)
-    assert requests == ([("fake Git Job", review_checkout._OWNED_STOP_EXIT)] if contained else [("root", 1)])
+    assert requests == ([("fake Git Job", OWNED_STOP_EXIT)] if contained else [("root", 1)])
     assert tracked == (set() if contained else {child})
     assert entry.exists() is (not contained) and (checkout in _registered(subject.repo)) is (not contained)
     assert isinstance(error.value, review_checkout.CheckoutPreparationUnconfirmed) is (not contained)
@@ -2008,7 +2256,7 @@ def test_a_late_storage_stop_keeps_the_unconfirmed_local_review_remover(subject,
 
     def unresolved(argv, **options):
         assert argv[-4:-1] == ["worktree", "remove", "--force"]
-        assert options["require_settled"] and options["stop_code"] == review_checkout._OWNED_STOP_EXIT
+        assert options["require_settled"] and options["stop_code"] == OWNED_STOP_EXIT
         assert options["stop"] == owner._closed and not owner._closed()
         seen.append(argv[-1])
         error = subprocess.SubprocessError("normal process tree exit not proven")

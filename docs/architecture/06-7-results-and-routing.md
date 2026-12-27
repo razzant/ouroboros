@@ -102,7 +102,7 @@ Code: `review_price.py`.
 
 **The review that counts** is recorded with the hash of the result I deliver. When the answer or what it rests on changes, the earlier reviews are marked as superseded. A superseded PASS approves nothing, because its reviewers did not see this answer; a superseded FAIL still counts until a newer review replaces it. A PASS on a result never lets a commit through (§6.4).
 
-**My acceptance is no verdict.** If there is a review and I finish without a PASS on this answer, the host records my own acceptance, with what I had read. It holds for this answer only:
+**My acceptance is no verdict.** If there is a review and I finish without a PASS on this answer, the host as a rule records my own acceptance, with what I had read. It holds for this answer only:
 
 | Reason | What I knew when I finished | The card, if nothing else changes it |
 |---|---|---|

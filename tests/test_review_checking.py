@@ -16,36 +16,25 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import review_checking as rc
 from ouroboros.git_selection import SELECTED_GIT_ENV
+from tests._slow_git import posix_git, slow_git  # noqa: F401 — a Git whose write of a copy runs long or fails
+from tests._task_controls import copies_recorded
+from tests._writable_review_shared import author as _author
 from tests.test_review_checkout_lifecycle import directory_source
+
+# Re-bound through a module attribute: a fixture imported by name that reappears
+# as a test parameter is an F811 redefinition under the CI ruff gate.
+author = _author
 
 
 def _git(cwd, *args):
     return subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True).stdout.strip()
-
-
-@pytest.fixture
-def author(tmp_path):
-    repo = tmp_path / "author"
-    repo.mkdir()
-    for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
-        _git(repo, *args)
-    (repo / ".gitignore").write_text(".review-drive/\nbuild/\n.cache/\n")
-    (repo / "f.txt").write_text("v0\n")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-qm", "init")
-    # Frozen copies preserve bytes; text-mode writes would create CRLF on Windows.
-    (repo / "f.txt").write_bytes(b"A staged\n")
-    _git(repo, "add", "f.txt")
-    (repo / "f.txt").write_bytes(b"A staged\nB unstaged\n")
-    (repo / ".review-drive" / "task").mkdir(parents=True)
-    (repo / ".review-drive" / "task" / "view.txt").write_bytes(b"byte-exact evidence\n")
-    return repo
 
 
 def _author_state(repo):
@@ -301,7 +290,7 @@ def test_named_evidence_is_frozen_with_the_subject_not_read_live_by_each_seat(au
         rc.prepare_seat_area(data, "task", "op-2", source)
     with pytest.raises(rc.CheckingAreaUnavailable, match="no longer retained"):
         rc.thread_seat_area(data, "task", "plan_review:t2", source)
-    assert not (rc.seat_dir(data, "task", "op-2") / "area.noindex").exists()  # refused before any clone
+    assert not (rc.seat_dir(data, "task", "op-2") / "area.noindex").exists()  # refused before any copy
 
 
 def test_an_ordinary_folder_is_read_in_place_and_a_view_keeps_links_modes_and_empty_dirs(tmp_path):
@@ -669,3 +658,249 @@ def test_review_starts_while_task_custody_lock_is_briefly_held(author, tmp_path)
         done.set()
         worker.join(30)
     assert again == area and area.is_dir() and not (area / "left-by-run.txt").exists()  # rebuilt from its frozen source
+
+
+@posix_git
+def test_a_copy_written_past_the_old_ten_minute_limit_is_ready(author, tmp_path, slow_git):  # noqa: F811
+    """#5070: on a loaded Mac tens of thousands of files take longer than that, and nothing else is wrong."""
+    source = rc.freeze_checking_source(author, data_root=tmp_path / "data", subject=rc.SUBJECT_INDEX)
+    slow_git.lasting(700)
+    area = pathlib.Path(rc.prepare_seat_area(tmp_path / "data", "task", "op-1", source))
+    assert slow_git.writing and _git(area, "write-tree") == source["tree"]
+    assert (area / "f.txt").read_text() == "A staged\n" and _git(area, "status", "--porcelain") == "M  f.txt"
+
+
+@posix_git
+def test_a_failed_write_leaves_nothing_under_the_copys_name_and_a_retry_removes_nothing(
+        author, tmp_path, slow_git, monkeypatch):  # noqa: F811
+    data = tmp_path / "data"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    home = rc.seat_dir(data, "task", "op-1")
+    slow_git.mode("failing")
+    with pytest.raises(rc.CheckingAreaUnavailable, match="the disk said no"):
+        rc.prepare_seat_area(data, "task", "op-1", source)
+    assert not (home / "area.noindex").exists()
+    [unfinished] = home.parent.glob(".next-*")
+    assert unfinished.name.endswith(".noindex") and rc.next_area_home(unfinished.name) == home.name
+    assert (unfinished / "f.txt").read_text() == "A staged\n"
+    slow_git.mode("plain")
+    monkeypatch.setattr(rc, "_remove_checking_area", lambda *_a, **_k: pytest.fail("a retry waits for no removal"))
+    area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source))
+    assert area == home / "area.noindex" and _git(area, "write-tree") == source["tree"] and unfinished.is_dir()
+
+
+def test_an_unfinished_copy_an_older_body_left_in_place_is_moved_aside(author, tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source))
+    marker = area.parent / "checking.json"
+    recorded = json.loads(marker.read_text())
+    recorded.pop("git")
+    marker.write_text(json.dumps({**recorded, "materializing": True}))
+    (area / "partial.txt").write_text("half a copy\n")
+    monkeypatch.setattr(rc, "_remove_checking_area", lambda *_a, **_k: pytest.fail("a retry waits for no removal"))
+    assert rc.prepare_seat_area(data, "task", "op-1", source) == str(area)
+    [aside] = area.parent.parent.glob(".next-*")
+    assert (aside / "partial.txt").is_file() and not (area / "partial.txt").exists()
+    assert _git(area, "write-tree") == source["tree"] == _git(aside, "write-tree")  # Git knows both
+
+
+@pytest.mark.parametrize("fault", ["git-refuses", "registered-elsewhere"])
+def test_a_written_copy_git_does_not_register_in_its_place_is_not_a_copy(author, tmp_path, monkeypatch, fault):
+    data = tmp_path / "data"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    real = rc._worktree
+    if fault == "git-refuses":
+        monkeypatch.setattr(rc, "_worktree", lambda common, *args: args[0] != "move" and real(common, *args))
+    else:
+        monkeypatch.setattr("ouroboros.worktree_removal.checkout_identity", lambda *_a: [0, 0, 0, 0, str(tmp_path)])
+    with pytest.raises(rc.CheckingAreaUnavailable):
+        rc.prepare_seat_area(data, "task", "op-1", source)
+    home = rc.seat_dir(data, "task", "op-1")
+    assert not (home / "area.noindex").exists() and len(list(home.parent.glob(".next-*"))) == 1
+    assert json.loads((home / "checking.json").read_text())["materializing"] is True
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="only macOS keeps a folder's letters decomposed and lets Git compose them")
+@pytest.mark.parametrize("seat", ["run", "thread"])
+def test_a_copy_reaches_its_place_under_a_folder_whose_letters_are_spelled_in_two_signs(author, tmp_path, seat):
+    """Finder creates such names; Git writes the same folder's name composed, so the two links differ as text."""
+    data = tmp_path / unicodedata.normalize("NFD", "Мой café") / "data"
+    assert unicodedata.normalize("NFC", str(data)) != str(data)
+    data.mkdir(parents=True)
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+
+    def prepare():
+        if seat == "run":
+            return pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source))
+        return pathlib.Path(rc.thread_seat_area(data, "task", "plan_review:t1", source, operation_id="op-1"))
+    area = prepare()
+    assert _git(area, "write-tree") == source["tree"] and (area / "f.txt").read_bytes() == b"A staged\n"
+    assert not list(area.parent.parent.glob(".next-*")) and prepare() == area  # and the same seat finds it again
+
+
+@pytest.mark.parametrize("kind", ["git", "directory"])
+@pytest.mark.parametrize("scanner", ["lets go", "stays until a Stop", "stays"])
+def test_windows_tries_a_refused_move_again_while_a_scanner_holds_the_new_files(
+        author, tmp_path, monkeypatch, kind, scanner):
+    """The move itself is refused here as Windows refuses it; everything around it is real."""
+    from ouroboros.review_copy_write import CopyWatch
+    from ouroboros.tools.shell_process import CommandStopped
+
+    data, refused, git, rename = tmp_path / "data", [], rc._worktree, pathlib.Path.rename
+    (tmp_path / "skill").mkdir()
+    (tmp_path / "skill" / "run.py").write_bytes(b"pass\n")
+    source = (rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX) if kind == "git"
+              else directory_source(tmp_path / "skill", data))
+    monkeypatch.setattr(rc, "IS_WINDOWS", True)
+    monkeypatch.setattr(rc, "_MOVE_PAUSE_SEC", 0.0)
+    monkeypatch.setattr(rc, "_MOVE_RETRY_SEC", 0.2 if scanner == "stays" else 60.0)
+
+    def held(source_path) -> bool:
+        if ".next-" not in str(source_path) or scanner == "lets go" and len(refused) == 3:
+            return False
+        refused.append(source_path)
+        return True
+
+    def moved(path, target):
+        if held(path):
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return rename(path, target)
+    monkeypatch.setattr(rc, "_worktree", lambda common, *args: not (args[0] == "move" and held(args[-2])) and git(common, *args))
+    monkeypatch.setattr(pathlib.Path, "rename", moved)
+    watch = CopyWatch(control=lambda: "cancelled" if scanner == "stays until a Stop" and len(refused) > 4 else "")
+    if scanner == "lets go":
+        area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source, watch=watch))
+        assert area.is_dir() and len(refused) == 3
+        return
+    with pytest.raises(CommandStopped if scanner == "stays until a Stop" else rc.CheckingAreaUnavailable):
+        rc.prepare_seat_area(data, "task", "op-1", source, watch=watch)
+    home = rc.seat_dir(data, "task", "op-1")
+    assert len(refused) > 1 and not (home / "area.noindex").exists() and len(list(home.parent.glob(".next-*"))) == 1
+
+
+def test_a_refused_move_is_final_at_once_where_nothing_holds_a_file_for_a_moment(author, tmp_path, monkeypatch):
+    data, moves, real = tmp_path / "data", [], rc._worktree
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    monkeypatch.setattr(rc, "IS_WINDOWS", False)
+    monkeypatch.setattr(rc, "_worktree", lambda common, *args: not (
+        args[0] == "move" and not moves.append(args)) and real(common, *args))
+    with pytest.raises(rc.CheckingAreaUnavailable, match="did not move the written checking copy"):
+        rc.prepare_seat_area(data, "task", "op-1", source)
+    assert len(moves) == 1
+
+
+@posix_git
+def test_a_stop_that_comes_as_git_fails_is_the_answer(author, tmp_path, slow_git):  # noqa: F811
+    from ouroboros.review_copy_write import STOPPED, CopyWatch
+    from ouroboros.tools.shell_process import CommandStopped
+
+    data = tmp_path / "data"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    slow_git.mode("failing")
+    watch = CopyWatch(data_root=data, control=lambda: "cancelled" if slow_git.writing else "")
+    with pytest.raises(CommandStopped) as ended:
+        rc.prepare_seat_area(data, "task", "op-1", source, watch=watch)
+    assert ended.value.tree_ended is True and watch.ended == STOPPED
+    [copy] = copies_recorded(data)
+    assert (copy["outcome"], copy["cause"]) == ("stopped", "cancelled")
+
+
+@posix_git
+def test_a_reviewers_own_copy_is_written_by_one_process_on_macos_too(
+        author, tmp_path, slow_git, monkeypatch):  # noqa: F811
+    """Reviewers' copies are written side by side, and several processes each made them slower (#5070)."""
+    source = rc.freeze_checking_source(author, data_root=tmp_path / "data", subject=rc.SUBJECT_INDEX)
+    monkeypatch.setattr("ouroboros.review_copy_write.IS_MACOS", True)
+    rc.prepare_seat_area(tmp_path / "data", "task", "op-1", source)
+    assert slow_git.workers == ""
+
+
+@posix_git
+@pytest.mark.parametrize("look", ["config", "ls-tree"])
+def test_a_stop_is_heard_while_git_answers_beside_the_write(author, slow_git, monkeypatch, look):  # noqa: F811
+    from ouroboros import review_copy_write as copies
+    from ouroboros.tools.shell_process import CommandStopped
+
+    monkeypatch.setattr(copies, "IS_MACOS", True)
+    slow_git.looking(look)
+    watch = copies.CopyWatch(control=lambda: "cancelled" if slow_git.writing else "")
+    began = time.monotonic()
+    with pytest.raises(CommandStopped):
+        copies.write_files(lambda args, **options: copies.copy_git(["git", *args], cwd=author, **options), "HEAD^{tree}",
+                           watch, env=dict(os.environ), parallel=True)
+    assert watch.ended == copies.STOPPED and time.monotonic() - began < 20
+    assert not (slow_git.here / "workers").exists(), "nothing was written after the Stop"
+    assert watch.write_seconds is None, "a write that never started took no time, not zero"
+
+
+@posix_git
+def test_one_copy_tells_the_owner_once_that_it_is_long_and_records_how_it_ended(
+        author, tmp_path, slow_git, monkeypatch):  # noqa: F811
+    from ouroboros import delegate_custody, utils
+    from ouroboros.review_copy_write import CopyWatch
+
+    data, told, unfinished, append = tmp_path / "data", [], [], utils.append_jsonl
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    home = rc.seat_dir(data, "task", "op-1")
+
+    def recorded(path, row, **kwargs):
+        unfinished.append("materializing" in json.loads((home / "checking.json").read_text()))
+        return append(path, row, **kwargs)
+    monkeypatch.setattr(utils, "append_jsonl", recorded)
+    monkeypatch.setattr(delegate_custody, "emit", lambda *_a, **_k: pytest.fail("the task store keeps nothing of a copy"))
+
+    def watch():
+        return CopyWatch("Reviewer A's code copy", data_root=data, task_id="task", progress=told.append)
+    slow_git.mode("failing")
+    with pytest.raises(rc.CheckingAreaUnavailable):
+        rc.prepare_seat_area(data, "task", "op-1", source, watch=watch())
+    assert told == []  # a short write says nothing
+    slow_git.lasting(700)
+    rc.prepare_seat_area(data, "task", "op-1", source, watch=watch())
+    files = len(_git(author, "ls-tree", "-r", "--name-only", source["tree"]).splitlines())
+    [said] = told
+    assert "Reviewer A" in said and str(files) in said and "nothing has been sent" in said
+    failed, ready = copies_recorded(data)
+    assert unfinished == [True, False], '"ready" follows the finished marker'
+    assert failed["outcome"] == "failed" and "the disk said no" in failed["reason"] and failed["ts"]
+    assert (ready["outcome"], ready["files"], ready["task_id"]) == ("ready", files, "task") and ready["seconds"] >= 700
+    assert {"workers", "load", "copy"} <= set(ready) and not {"reason", "cause"} & set(ready)
+    assert 700 <= ready["write_seconds"] <= ready["seconds"] and failed["write_seconds"] is not None
+
+
+def test_a_long_reason_is_recorded_with_its_beginning_its_end_and_its_length(tmp_path):
+    from ouroboros.review_copy_write import CopyWatch
+
+    words = "error: unable to create file a.txt" + "\nerror: unable to create file b.txt" * 500 + "\nfatal: the disk is full"
+    with pytest.raises(rc.CheckingAreaUnavailable) as raised, CopyWatch(data_root=tmp_path).recorded():
+        raise rc.CheckingAreaUnavailable(words)
+    [copy] = copies_recorded(tmp_path)
+    assert str(raised.value) == words, "the caller's refusal is whole"
+    assert "unable to create file a.txt" in copy["reason"] and copy["reason"].endswith("fatal: the disk is full")
+    assert len(copy["reason"]) < len(words) < copy["reason_chars"] and "\n...\n" in copy["reason"]
+
+
+def test_a_journal_that_cannot_be_written_never_costs_the_copy(author, tmp_path):
+    from ouroboros.review_copy_write import CopyWatch
+
+    data = tmp_path / "data"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    (data / "logs").write_text("a file where the journal's folder belongs")
+    assert pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source, watch=CopyWatch(data_root=data))).is_dir()
+
+
+def test_a_write_git_never_started_records_no_time():
+    from ouroboros import review_copy_write as copies
+    from ouroboros.tools.shell_process import CommandStopped
+
+    def git(args, **_options):
+        if args[0] != "read-tree":
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+        stopped = CommandStopped(args, "", "", exit_observed=True)
+        stopped.process_not_started = True
+        raise stopped
+    watch = copies.CopyWatch()
+    with pytest.raises(CommandStopped):
+        copies.write_files(git, "HEAD^{tree}", watch, env={})
+    assert watch.write_seconds is None

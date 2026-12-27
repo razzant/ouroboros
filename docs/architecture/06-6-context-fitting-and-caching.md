@@ -65,15 +65,17 @@ The order goes from what the host can write again to what my human said. Each st
 3. The Body Map becomes titles and addresses, but never in Max: there DESIGN yields first, and then the focus starts in Low.
 4. DESIGN becomes headings.
 5. The news from elsewhere since my human's previous message becomes shorter.
-6. My memory steps down below my tellings, and my human's open words in other conversations become one line each with an address.
+6. My memory steps down below my tellings, and my human's open words in other conversations become one line each with their first words and an address, where the room does not bring them back whole (§6.11).
 7. My map of the world, then the indexes of knowledge and the registry of sources, then the notes I hold open become headings, outlines and the summaries I wrote.
 8. Usually last, and only when the window itself cannot hold them: my human's words in this room that no telling covers.
+
+In a small window, one that would bind the start before Low's target could, the texts of my tools give way before step 6: while my memory does not fit even in my shortest tellings, the tools outside Nano's set and my human's pins stand in `## Connections`, in the end as names, and one call opens a full description. Wider windows keep every text.
 
 A target moves fewer steps than the window. Low's target moves only the first two, and it spares my memory of this room and all words of my human. The target of a chosen Nano also moves steps 3, 4 and 6 and does not spare this room, but it too leaves the words of step 8 alone.
 
 The short form of a host section keeps what I must not miss, such as what I may do, the budget, unfinished reviews, my human's advice on each helper and the reason why a skill cannot run. The exact full text is saved first, and if saving fails, the section stays whole. A Map that was reduced stays so in this focus, even if space becomes free, as a rule until Max is given back; the next focus begins again with the whole Map.
 
-Code: `memory_floor.py` (the order), `section_floor.py` (saving and shortening), `held_notes.py`; the short forms in `context_sections.py`, `subagent_runtime.py`, `work_stop_view.py`, `update_qualification.py`, `return_facts.py` (news).
+Code: `memory_floor.py` (the order), `start_frames.py` (the texts of the tools), `section_floor.py` (saving and shortening), `held_notes.py`; the short forms in `context_sections.py`, `subagent_runtime.py`, `work_stop_view.py`, `update_qualification.py`, `return_facts.py` (news).
 
 ### What I owe, and my tools
 
@@ -91,7 +93,7 @@ The host reads its sources once, draws the view of the mode from them and counts
 
 **Whose word about a window counts.** A Context window that my human set for a role goes before a cloud provider's catalogue, larger or smaller, and no success raises it. A smaller limit can still cap it, when a provider stated it in a refusal or when a local or custom server reports it. Against other claims experience wins: a larger request that was accepted disproves a smaller number, but only for the input, not for input and reply together. A live call has a window of its own, which no setting and as a rule no accepted request changes.
 
-An unknown window never stops a request. Claude Code usually states none before its first reply. Until it does, or my human sets one, the host plans within 1,000,000 tokens. This can shorten my view and even cost Max, but it refuses nothing.
+An unknown window stops no request before a refusal. Claude Code usually states none before its first reply. Until it does, or my human sets one, the host plans within 1,000,000 tokens. This can shorten my view and even cost Max, but by itself it refuses nothing.
 
 Code: `context.py` (the sources), `context_fit.py`, `context_measurement.py`, `capability_evidence.py` and `context_window.py` (what is known about a window), `response_limits.py` (my human's number).
 
@@ -105,7 +107,7 @@ Code: `context_start_bound.py` (the early refusal), `context_start_advice.py` (t
 
 ### When a request does not fit
 
-The host makes space in one order, whether it foresaw the problem or the provider refused the request. It calls no model for this, because only a telling of mine may stand in place of what I saw. First it tries what costs me neither results nor memory, such as a line in place of a picture. Then come two passes, each at most once for a view in a round. The first takes, as far as needed:
+The host makes space in one order, whether it foresaw the problem or the provider refused the request. It calls no model for this, because only a telling of mine may stand in place of what I saw. First it tries what costs me neither results nor memory, such as a line in place of a picture. Then come two passes, each as a rule at most once for a view in a round. The first takes, as far as needed:
 
 1. host rows that a newer copy has replaced;
 2. results I have already been shown, the oldest first;
@@ -116,6 +118,8 @@ After a further refusal, or at once if the first pass saved nothing, the second 
 **A result whose form I chose goes last, and as a rule not on a forecast**, because an estimate can be too high, and I would pay to read the same page again. If only such results are left, the request is normally sent once as it is. The host does not do this on an OpenAI-compatible server other than Ollama that was never seen to refuse a size, because such a server might cut my history without saying so.
 
 **What a refusal teaches.** A limit that the provider states in tokens becomes, as a rule, the window of this route for up to 24 hours. A refusal without a number proves no window. It can confirm that a stated window counts the reply too; otherwise it leaves at most a guess at the limit, which ends after 24 hours or when a larger request is accepted.
+
+**Claude Code never names a number.** After its refusal the window that it stated, or else the one the host plans within, stands in for the number until the round ends. A request that counts clearly above it is then not sent. If a reply had already begun, the retry tries to leave space for one of that length. A pass sized in this way may take too little, so after a further refusal both start over on what is left.
 
 Code: `loop_model_call.py` (the passes), `context_budget.py` and `size_refusal.py` (reading a refusal), `window_learning.py` and `context_window.py` (what it teaches).
 

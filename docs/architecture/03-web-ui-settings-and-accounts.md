@@ -4,7 +4,7 @@ My human sets my limits, models, keys, accounts and reviewers here.
 
 ### Settings and onboarding
 
-The first start is in §2. As a rule a choice is saved on the press and a text on leaving its field, while forms such as Your rules have a Save button. A page keeps unsaved changes until the app is reloaded; only Second check loses them when left. Opening up Access, lowering Safety, sharing the server, automatic grants and using Claude Code for models ask first. Before an entry of a list is saved, the page reads the list again. If the list changes after that read, nothing is saved. What another window saved for the same agent earlier is overwritten.
+The first start is in §2. As a rule a choice is saved on the press and a text on leaving its field, while forms such as Your rules have a Save button. Escape puts back the saved text of a field, and the next Escape leaves the page. A page keeps unsaved changes until the app is reloaded; for unsaved Your rules the browser asks before that. Opening up Access, lowering Safety, sharing the server, automatic grants and using Claude Code for models ask first. Before an entry of a list is saved, the page reads the list again. If the list changes after that read, nothing is saved. What another window saved for the same agent earlier is overwritten.
 
 **What decides my rights** has server routes of its own (§4): Access (what I may change), Safety (checks of risky acts) and the automatic grants for accepted skills. Safety has one level for the work my human gives me and one for what I do on my own. Your rules holds my human's own rules. Second check names a further model that looks only at an action the Safety model has flagged; its verdict then replaces that of the Safety model.
 
@@ -12,7 +12,7 @@ The first start is in §2. As a rule a choice is saved on the press and a text o
 
 **Models.** A list of models only suggests: it does not prove access, and an unknown id can be typed. A role that my human never chose follows the server's proposal, which can change (§7). Rules can choose the model for new work, and each skill can have one model for its own tools; before confirming, my human sees which provider would receive which text. If web search goes through a skill that has changed, or to an address my human has not confirmed, Save asks first.
 
-**Test** beside a key sends a real, small request, which may cost something. It uses no fallback, repeats no failed request and saves nothing it learns. With a direct OpenAI key up to two more requests may follow, each because the provider refused the format of the last.
+**Test** beside a key sends a real, small request, which may cost something. It uses no fallback, repeats no failed request and saves nothing it learns. Setup sends the same request by itself for a key typed there (§2). With a direct OpenAI key up to two more requests may follow, each because the provider refused the format of the last.
 
 **Forms for providers** fill in what is known of QwenCloud, Kimi and Hopscotch (§7.1). The two plans of Kimi, Membership and Pay as you go, are separate keys, and the label says which plan pays.
 
@@ -25,6 +25,8 @@ Code: `web/modules/settings.js`, `settings_pages.js`, `settings_home.js`, `secti
 The engine, Claudexor, runs outside coding agents and keeps their accounts. It owns the credentials; the page never shows one. It uses the accounts of a family, such as all Codex accounts, in turn; an account that is off gets no work but stays signed in. "Signed in here" and "confirmed by the vendor" are separate facts, and neither proves that a run will work.
 
 **What starts the engine.** A sleeping engine is started by opening the page of an agent program, by a button for this and by Connect, which also installs what is missing. Regular polling never does. Only Refresh asks the vendors about quota.
+
+**ChatGPT** can be signed in by its ordinary page, which comes back to the computer I run on, or by a one-time code from any device. The desktop app starts with the page, every other window with the code.
 
 **An early quota reset** is sent only after my human confirms it. The request is saved in the browser with its key first, so a retry cannot use up a second reset. Refresh never uses one.
 

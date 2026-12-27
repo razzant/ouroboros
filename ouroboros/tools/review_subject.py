@@ -78,6 +78,8 @@ from ouroboros.tools.review_checkout import (
     _retained_checkout_proof,
     _write_marker,
     checkout_path,
+    checkout_watch,
+    preparation_ended,
 )
 
 # The staged capture stays resolvable through its owning module at call time:
@@ -862,7 +864,8 @@ def isolated_checkout(ctx: Any, spec: ReviewSubjectSpec, *,
     ``token(frozen)`` is the round's name (else random). A matching finished copy can be reused, including
     a markerless legacy copy. An unavailable marker or unconfirmed writer keeps its folder and registration;
     confirmed refusals remove only what they own, leaving another holder's lock and the failure visible.
-    Remove on exit only if ``retain`` found no open or unknown custody; an interrupted reuse keeps its old claim.
+    Remove on exit only if ``retain`` found no open or unknown custody; an interrupted reuse keeps its old claim, and
+    a work that was stopped or whose time is over waits for no removal: the retirement pass removes that copy.
     A collector names its recorded root and binding: no source is rebuilt and no unproved copy is removed.
     A caller that froze its subject for lookup supplies those same bytes for preparation.
     The retirement pass reads those same holds. Reuse and retirement still share no per-token lock.
@@ -881,9 +884,9 @@ def isolated_checkout(ctx: Any, spec: ReviewSubjectSpec, *,
         checkout = checkout_path(checkout_root)
         frozen = dataclasses.replace(identity, checkout=str(checkout))
     prepared = reused = failed = False
-    unconfirmed = ""
+    unconfirmed, task = "", str(getattr(ctx, "task_id", "") or "")
+    watch = checkout_watch(canonical_data_root(ctx), task, ctx)
     try:
-        task = str(getattr(ctx, "task_id", "") or "")
         if retained_checkout is not None:
             binding = staged_binding or {}
             with contextlib.suppress(OSError, ValueError, RuntimeError):  # a gap lets collection proceed, not removal
@@ -907,13 +910,14 @@ def isolated_checkout(ctx: Any, spec: ReviewSubjectSpec, *,
                 raise CheckoutPreparationUnconfirmed("a review still reads this checkout; it was not replaced") from exc
         if not reused:
             try:
-                _materialize_checkout(spec.root, checkout_root, checkout, frozen, task_id=task)
+                with watch.recorded():
+                    _materialize_checkout(spec.root, checkout_root, checkout, frozen, task_id=task, watch=watch)
             except StagedDiffUnavailable as exc:
                 if isinstance(exc, CheckoutPreparationUnconfirmed):
                     unconfirmed = str(exc)
                 raise  # a confirmed refusal has already removed what it made
             except BaseException as exc:
-                unconfirmed = f"the preparation was interrupted ({type(exc).__name__}) before its end was confirmed"
+                unconfirmed = f"the preparation was interrupted ({type(exc).__name__})"
                 raise
         prepared = True
         yield frozen
@@ -927,8 +931,9 @@ def isolated_checkout(ctx: Any, spec: ReviewSubjectSpec, *,
             held = {"custody_undetermined": "the wave failed before it settled its own custody"}
         if held:
             log.warning("review checkout %s retained: custody unresolved (%s)", checkout, ", ".join(sorted(held)))
-        elif prepared and (kept := _discard_checkout(spec.root, checkout_root, checkout,
-                                                     task_id=str(getattr(ctx, "task_id", "") or ""))):
+        elif prepared and watch.heard():
+            log.info("review checkout %s left to the retirement pass: this work has ended (%s)", checkout, watch.cause)
+        elif prepared and (kept := _discard_checkout(spec.root, checkout_root, checkout, task_id=task)):
             log.warning("review checkout %s kept with its checkout.json: %s", checkout, kept)
 
 
@@ -1167,7 +1172,7 @@ def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocati
 
 def restore_released_subject(data_root: Any, mapping: Dict[str, Any], *, record_task: str = "",
                              handoff: Optional[Callable[[], None]] = None,
-                             hold: Optional[contextlib.ExitStack] = None) -> bool:
+                             hold: Optional[contextlib.ExitStack] = None, watch: Any = None) -> bool:
     """Put back at ``mapping["root"]`` exactly what it recorded (``released_subject``): the frozen subject through the
     isolated checkout's own materialization (``write-tree`` equals the recorded tree), then every recorded view, read
     by its exact ref (an author's frame whose frozen copy cannot be read now is left out: it is optional). Under
@@ -1179,7 +1184,8 @@ def restore_released_subject(data_root: Any, mapping: Dict[str, Any], *, record_
     tree another seat reads is never rebuilt. The original review's task also serializes successors when the marker
     is absent. A caller can transfer the held locks to its local launch admission (``hold``), so no peer can judge
     it unsent between restoration and handoff. Neither lock owner waits on transport. Returns whether it put back
-    a tree or a view; raises ``ValueError``."""
+    a tree or a view; raises ``ValueError``, and as they are a Stop ``watch`` heard (``CommandStopped``) or the ended
+    time of the default watch (``CheckoutTimeOver``)."""
     import re
 
     from ouroboros import work_domain
@@ -1249,7 +1255,9 @@ def restore_released_subject(data_root: Any, mapping: Dict[str, Any], *, record_
                     frozen = FrozenSubject(spec=ReviewSubjectSpec(root_kind="", root=str(subject["root"]), kind=""),
                                            diff_text="", diff_sha=diff_sha, tree_sha=str(subject["tree_sha"]),
                                            parent_sha=str(subject["base"]), checkout=str(checkout), patch=patch)
-                    _materialize_checkout(frozen.spec.root, checkout.parent, checkout, frozen, task_id=owner, prior_owner=current_owner)
+                    with (watch or checkout_watch(data_root, owner)).recorded() as watch:
+                        _materialize_checkout(frozen.spec.root, checkout.parent, checkout, frozen, task_id=owner,
+                                              prior_owner=current_owner, watch=watch)
                 else:  # the tree is there, a view is not: the marker is re-owned as above
                     reowned()
                 for view in views:
@@ -1269,7 +1277,7 @@ def restore_released_subject(data_root: Any, mapping: Dict[str, Any], *, record_
                 handoff()
             if hold is not None:
                 hold.enter_context(held.pop_all())
-    except (ValueError, ReviewRouteUnavailable):
+    except (ValueError, ReviewRouteUnavailable, *preparation_ended()):
         raise
     except Exception as exc:
         raise ValueError(f"the reviewed checkout could not be materialized again ({type(exc).__name__}: {exc})") from exc

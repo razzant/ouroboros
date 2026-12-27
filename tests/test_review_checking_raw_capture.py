@@ -14,7 +14,8 @@ import pytest
 from ouroboros import review_checking as rc
 from ouroboros.config import CLAUDEXOR_DELEGATED_WORKSPACE_ROOT_MIN_VERSION
 from ouroboros.subagents import delegated_run_shape
-from tests.test_review_checking import _author_state, _git, author, old_clone_seat  # noqa: F401
+from tests._writable_review_shared import author  # noqa: F401
+from tests.test_review_checking import _author_state, _git, old_clone_seat  # noqa: F401
 
 
 def _bytes_git(root, *args):

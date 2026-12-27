@@ -658,12 +658,12 @@ function navigationHarness({ pendingWork, exitAtOnce = true, stack = false, cove
         ...pageProfile(proven), forgetProjectPreviews: saved.forget,  // chat_preview.js: a Project's saved text goes
     });
     vm.runInContext(`let projectNavigationGeneration = 0, projectPanelOpeningSince = 0;\n${unreadRule}
-        ${['mainOnScreen', 'enterMain', 'syncMainLifetime', 'cancelProjectPaint', 'closeProjectPanel', 'openProjectPanel',
-        'landInProject', 'registryScope', 'projectAnswer', 'resolveProjectRoom', 'freshProjectRow', 'revealProjectQuestion']
+        ${['mainOnScreen', 'enterMain', 'covered', 'mayLive', 'syncMainLifetime', 'cancelProjectPaint', 'supersedeLandings', 'closeProjectPanel',
+        'openProjectPanel', 'landInProject', 'registryScope', 'projectAnswer', 'resolveProjectRoom', 'freshProjectRow', 'revealProjectQuestion']
         .map(lift).join('\n')}\n${ackSource}
         const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: cancelProjectPaint });
         Object.assign(globalThis, { rooms, openProjectPanel });
-        globalThis.api = { open: (options) => openProjectPanel(lastProjectRows[0], options), close: () => closeProjectPanel(),
+        globalThis.api = { open: (options) => openProjectPanel(lastProjectRows[0], options), close: () => closeProjectPanel(), supersedeLandings,
             openAs: (project, options) => openProjectPanel(project, options) };`,
     context);
     return { acked, built, held, saved, project, captures, navigations, context, api: context.api };
@@ -750,7 +750,8 @@ for (const [answer, says, proven, kept] of [
 }
 
 // The registry announces a change while a Project is open: app.js asks for that Project's exact row. That answer is the
-// registry's word on it, whether the owner is still in the room when it comes or not.
+// registry's word on it, whether the owner is still in the room when it comes or not. Only the very room it was asked for
+// closes on it, and one that is still open does so whatever was pressed in it or opened over it meanwhile.
 const projectsChanged = (() => {
     const from = source.indexOf("ws.on('projects_changed', ");
     const until = source.indexOf('\n});\n', from);
@@ -760,26 +761,32 @@ const projectsChanged = (() => {
 for (const [answer, says, forgets] of [[{ projects: [] }, 'no row', true],
     [{ projects: [{ id: 'p1', chat_id: 9, lifecycle: 'deleting' }] }, 'deleting', true],
     [{ projects: [{ id: 'p1', chat_id: 9, lifecycle: 'active' }] }, 'active', false], [{}, 'unreadable', false],
-    [null, 'a failed read', false]]) {
-    test(`the open Project's exact row read on projects_changed, ${says}, ${forgets ? 'takes' : 'keeps'} its saved text`, async () => {
+    [null, 'a failed read', false]]) for (const [meanwhile, move] of Object.entries({
+    'the room left': (page) => { page.navState.activeProjectId = null; },
+    'another Project chosen': (page) => { page.projectInstances.set('p2', {}); page.navState.activeProjectId = 'p2'; },
+    'the room made anew': (page) => { page.projectInstances.set('p1', {}); },
+    'the room still open': (page) => page.supersedeLandings(),
+})) {
+    test(`the open Project's exact row read on projects_changed, ${says}, ${forgets ? 'takes' : 'keeps'} its saved text (${meanwhile})`, async () => {
         const saved = savedProfiles(), heard = new Map(), closes = [];
         let reply;
         const context = vm.createContext({
             ...pageProfile(true), state: { projectChatIds: new Set() },
             navState: { activeProjectId: 'p1' }, projectsNav: { refresh() {} }, refreshProjectsNav() {},
+            projectInstances: new Map([['p1', {}]]), projectReveals: new Map(),
             apiClient: { projectById: () => new Promise((resolve, reject) => { reply = data => (data ? resolve(data) : reject(new Error('offline'))); }) },
-            forgetProjectPreviews: saved.forget, closeProjectPanel: () => closes.push('closed'),
+            forgetProjectPreviews: saved.forget, closeProjectPanel: () => closes.push(context.navState.activeProjectId),
         });
         context.ws.on = (type, fn) => heard.set(type, fn);
-        vm.runInContext(`let projectNavigationGeneration = 0;\n${lift('registryScope')}\n${lift('projectAnswer')}\n${projectsChanged}
-            globalThis.leave = () => { projectNavigationGeneration += 1; navState.activeProjectId = null; };`, context);
+        vm.runInContext(`let projectNavigationGeneration = 0;\n${['registryScope', 'projectAnswer', 'supersedeLandings'].map(lift).join('\n')}
+            ${projectsChanged}\nglobalThis.supersedeLandings = supersedeLandings;`, context);
         heard.get('projects_changed')({ type: 'projects_changed' });
-        context.leave();  // the owner went elsewhere before the answer came
+        move(context);  // before the answer comes
         reply(answer);
         await flush();
         assert.deepEqual(saved.kept(), forgets ? [OTHER_PROFILE] : [PREVIEW_SCOPE, OTHER_PROFILE],
             'this document\'s profile, which its socket proves, loses p1\'s saved text');
-        assert.deepEqual(closes, [], 'a room no longer on screen is closed by nothing');
+        assert.deepEqual(closes, forgets && meanwhile === 'the room still open' ? ['p1'] : [], 'a room gone closes, no other does');
     });
 }
 
@@ -826,7 +833,7 @@ function sidebarHarness({ page = pageProfile(true), saved = savedProfiles() } = 
         projectActivityIndex: { byChat: new Map() }, buildProjectActivityIndex: () => ({ byChat: new Map() }),
         applyTaskBindings() {}, hydrateOpenChatsFromState() {}, observeMainRevision() {}, markProjectActivityUnknown() {},
         evolution: null, projectHeader: null, settingsControls: null, knownProjectsJson: '', projectsFeedOrder: 0,
-        lastProjectRows: [], rooms: { forget() {} }, IDLE_SUMMARY: {}, pendingProjectPins: new Set(), apiClient: {},
+        lastProjectRows: [], rooms: { forget() {} }, IDLE_SUMMARY: {}, projectPin: { saving: () => false }, apiClient: {},
         markView: () => ({}), markWords: () => '', whenWords: () => '',
         openProjectRowMenu: (_project, options) => menus.push(options) > 0,
         projectsNav: { unreadRows: () => [], row: id => context.lastProjectRows.find(row => row.id === id) || null,
@@ -978,6 +985,26 @@ test('a reference opens what the registry answers for its id, a superseded read 
     assert.equal(h.context.projectPanelTitle.textContent, 'The name it has now');
     assert.equal(h.built.length, 1);
 });
+
+// Closing the Project is one navigation; a place opened over a room that stays open under it is another.
+for (const [leave, says, open] of [['close', 'that closes the Project', null], ['supersedeLandings', 'that leaves the Project open', 'p1']]) {
+    test(`a navigation ${says} drops the question's reveal and the lookup still on their way`, async () => {
+        const h = navigationHarness({ pendingWork: false }), held = [];
+        Object.assign(h.context, { apiClient: { projectById: () => new Promise((resolve) => held.push(resolve)) } });
+        const revealed = h.api.open({ openOnly: true, taskId: 't1', quizId: 'q1' });
+        await flush();
+        h.api[leave]();
+        assert.equal(h.context.navState.activeProjectId, open);
+        h.held[0](true);
+        await revealed;
+        assert.deepEqual(h.acked, [], 'the reveal it dropped decides no read');
+        const door = h.api.openAs({ id: 'p2', name: 'Another' }, { openOnly: true });
+        h.api[leave]();
+        held[0]({ projects: [{ ...h.project, id: 'p2', chat_id: 10 }] });
+        await door;
+        assert.deepEqual([h.built.length, h.context.navState.activeProjectId], [1, open], 'the room it looked up does not open');
+    });
+}
 
 // A reveal's claim and whether a later navigation superseded it, as app.js's two top-level lines stand.
 const claims = source.match(/^revealQuotedSource\.(claim|current) = .*$/gm);

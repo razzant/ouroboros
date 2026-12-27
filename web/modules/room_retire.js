@@ -23,6 +23,9 @@
  * and given back when it returns. `show(pid)` brings a kept room back: the selection, its frames, and a catch-up read
  * of what it missed, as after a reconnect.
  *
+ * A room on screen can also lie under something: an open place, or, Main, a Project that takes its whole column. That is
+ * said to it (`cover`) apart from whether it goes on living there (`suspend`, `restore`; app.js answers both).
+ *
  * Every room visited in this page session stays away, whole, and returns at once (parent decision 2026-11-04: no
  * eviction, no snapshot, no remount): its own owners keep its forms, draft and place. Only the registry's word that its
  * project is going away (`forget`) or the page's end lets one go: at once when it is away, when its exit settles, or on
@@ -89,10 +92,10 @@ export function createRoomRetirement({ instances, cancelPaint = () => {}, restor
     // A room on screen keeps no copy: its live selection is its own. An ordinary press (selection_lifecycle.js) ends
     // the copies of every shown room; the window shown again (`keepCovered`) those of the rooms no layer covers, as a
     // room under an inert layer holds no live selection and its copy waits for the layer's release. A room away keeps
-    // the one it left with.
+    // the one it left with, a covered one the one it was covered with: a press elsewhere on the page is none in it.
     const forgetShownSelections = (others = [], { keepCovered = false } = {}) => {
         for (const inst of [...instances.values(), ...others]) {
-            if (!inst || inst.ws?.paused || inst.page?.hidden) continue;
+            if (!inst || inst.ws?.paused || inst.page?.hidden || inst.page?.dataset?.covered !== undefined) continue;
             if (!keepCovered || !inst.page?.closest?.('[inert]')) releaseSelection(inst);
         }
     };
@@ -162,6 +165,15 @@ export function createRoomRetirement({ instances, cancelPaint = () => {}, restor
         forgetShownSelections,
         retiring,
         exits: () => [...retiring].map(([pid, inst]) => [pid, inst, turns.get(pid)]),
+        // Something came to lie over a room on screen, or it lifted. Only a changed answer is told: `data-covered` on the
+        // room's page and, from there, `ouro:room-covered` to its own modules, which listen at that root. Its selection is
+        // kept first, as what covers the room takes the focus (which ends one in WebKit); nothing in it closes.
+        cover(inst, covered) {
+            if (!inst || (inst.page.dataset.covered !== undefined) === covered) return;
+            if (covered) rememberSelection(inst);
+            if (covered) inst.page.dataset.covered = ''; else delete inst.page.dataset.covered;
+            inst.page.dispatchEvent?.(new CustomEvent('ouro:room-covered', { bubbles: true }));
+        },
         retire(pid) {
             const inst = instances.get(pid);
             if (!inst?.page || inst.page.hidden) { rooms.putAway(pid); return; }
