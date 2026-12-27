@@ -364,6 +364,7 @@ def test_what_the_daemon_says_is_absent_is_closed_not_faulted_forever(tmp_path):
         def get_run(self, rid, **_kw):
             return {"lastSeq": 2, "summary": {"state": "succeeded", "spendUsd": 0.0}}
 
+    from ouroboros.delegate_collection import collect_terminal
     from ouroboros.delegate_custody_reconcile import retire_registrations
     from tests._bound_registration import BoundRegistry, owner_facts
     from tests._store_shared import seed_result
@@ -385,6 +386,7 @@ def test_what_the_daemon_says_is_absent_is_closed_not_faulted_forever(tmp_path):
     passes = []
     for _ in range(3):
         passes.append(dc.reconcile_orphaned_runs(tmp_path, {"t-live"}, gateway_factory=_Router))
+        collect_terminal(tmp_path, "run-owns-a-dead-project", gateway=_Router())  # the body's collector, a tick later
         retire_registrations(tmp_path, lambda: ({"t-live"}, ()), gateway_factory=_Router)
         dc._CUSTODY.clear()
     assert [row["action"] for row in passes[0]] == ["absent", "settle_attempted"], passes[0]

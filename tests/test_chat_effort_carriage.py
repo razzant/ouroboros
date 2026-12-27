@@ -104,6 +104,8 @@ def _answer(payload, script):
 def route(monkeypatch, install_http):
     """One provider route whose HTTP peer records each JSON body it receives. Every client reaches that peer;
     the private gateway's own service reads (the check before each send) find no program and are not bodies."""
+    # Pricing reads use requests, outside the SDK's mock transport.
+    monkeypatch.setattr("ouroboros.llm.fetch_cloudru_pricing", lambda **_kwargs: {})
     opened = []
 
     def make(provider, *, no_proxy=False, script=None):
@@ -153,6 +155,44 @@ def test_the_standard_field_reaches_the_wire_on_every_compatible_route(isolated,
         "requested": "xhigh", "sent": {"reasoning_effort": "xhigh"}, "sent_state": "explicit",
         "sent_source": "host_candidate", "reported": None, "report_source": None,
     }
+
+
+@pytest.mark.parametrize(("requested", "applied"), [
+    ("none", "low"), ("minimal", "low"), ("low", "low"), ("medium", "high"),
+    ("high", "high"), ("xhigh", "max"), ("max", "max"), ("ultra", "max"),
+])
+def test_cloudru_gets_only_the_levels_it_lists_for_glm_53(isolated, route, monkeypatch, requested, applied):
+    """At its own address, on an added key too; another server saved under the same provider gets the chosen level as
+    it is. A changed level is said in the usage and on the attempt's row."""
+    from tests._usage_store_testing import ledger_rows
+
+    client, _model, sent = route("cloudru")
+    public, native = "https://foundation-models.api.cloud.ru/v1", "zai-org/GLM-5.3"
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_BASE_URL", public)
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([
+        {"kind": "cloudru", "name": "work", "base_url": "https://Foundation-Models.API.cloud.ru:443/v1/",
+         "api_key": "added-fixture-key"},
+        {"kind": "cloudru", "name": "own", "base_url": "https://cloudru.invalid/v1", "api_key": "own-fixture-key"}]))
+    for connection, level in (("cloudru", applied), ("cloudru@work", applied), ("cloudru@own", requested)):
+        _msg, usage = _chat(client, f"{connection}::{native}", requested)
+        assert (sent[-1]["model"], sent[-1]["reasoning_effort"]) == (native, level)
+        assert (usage["effort"]["requested"], usage["effort"]["sent"]) == (requested, {"reasoning_effort": level})
+        assert usage.get("reasoning_effort_clamped") == (None if level == requested else {
+            "requested": requested, "applied": level, "model": native, "reason": "provider_wire_mapping"})
+        assert ledger_rows(isolated)[-1]["effort"] == usage["effort"]
+    assert len(sent) == 3
+
+
+@pytest.mark.parametrize("base", [
+    "http://foundation-models.api.cloud.ru/v1", "https://foundation-models.api.cloud.ru:8443/v1",
+    "https://foundation-models.api.cloud.ru/V1", "https://foundation-models.api.cloud.ru/v1?tenant=other",
+    "https://tenant@foundation-models.api.cloud.ru/v1", "https://foundation-models.api.cloud.ru/v1#other",
+])
+def test_a_custom_cloudru_endpoint_keeps_the_requested_effort(isolated, route, monkeypatch, base):
+    client, _model, sent = route("cloudru")
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_BASE_URL", base)
+    _chat(client, "cloudru::zai-org/GLM-5.3", "medium")
+    assert [body["reasoning_effort"] for body in sent] == ["medium"]
 
 
 def test_a_refusal_naming_the_field_adapts_only_that_route(isolated, route):

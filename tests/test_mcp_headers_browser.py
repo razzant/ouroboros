@@ -507,14 +507,14 @@ def test_late_status_keeps_tools_disclosure(direct_server_with_data, loopback, e
             expect(badge).to_have_text(re.compile(r'^0 tools · listed [^·]+$'))
             assert card.locator('.mcp-tools-disclosure').count() == 0
 
-            # The chip says the state with a relative age; the server page has the exact stamps and engine's text.
+            # The lead says the cause in plain words; the server page has the exact stamps and engine's text.
             def stamp(iso):
                 return page.evaluate("async (iso) => (await import('/static/modules/utils.js')).absoluteTime(iso)", iso)
 
             expect(card.locator('[data-mcp-facts]')).to_be_visible()
             answer(lambda entry: entry.update(last_error='offline', latest_attempt={
                 'at': '2026-10-21T10:00:00+00:00', 'ok': False, 'error': 'offline', 'partial': False}))
-            expect(badge).to_have_text(re.compile(r'^1 tool · listed [^·]+ · listing failed [^·]+$'))
+            expect(badge).to_have_text('Stopped · its tools could not be listed')
             assert not re.search(r'2026-10-21|offline', badge.inner_text()), badge.inner_text()
             facts = _facts(card)
             assert facts['Listed'] and (facts['Last attempt'], facts['Error']) == (
@@ -527,7 +527,7 @@ def test_late_status_keeps_tools_disclosure(direct_server_with_data, loopback, e
             expect(badge).to_have_text('Not listed yet')
             answer(lambda entry: entry.update(tools=[], tool_count=0, listed_at=None, last_error='offline',
                 latest_attempt={'at': '2026-10-21T10:00:00+00:00', 'ok': False, 'error': 'offline', 'partial': False}))
-            expect(badge).to_have_text(re.compile(r'^Listing failed [^·]+$'))
+            expect(badge).to_have_text('Stopped · its tools could not be listed')
             assert _facts(card) == {'Last attempt': f"{stamp('2026-10-21T10:00:00+00:00')} · failed",
                                     'Error': 'Details'}, _facts(card)  # never listed: no Listed stamp
             _reveal(card.locator('[data-mcp-facts] > div').filter(has_text='Error'), 'offline')
@@ -553,7 +553,7 @@ def test_late_status_keeps_tools_disclosure(direct_server_with_data, loopback, e
             answer(lambda entry: entry.update(latest_attempt={'at': '2026-10-21T11:00:00+00:00',
                 'ok': False, 'error': 'offline', 'partial': False}), expected='Listing failed.')
             _reveal(message, 'offline')
-            expect(badge).to_have_text(re.compile(r'^1 tool · listed [^·]+ · listing failed [^·]+$'))
+            expect(badge).to_have_text('Stopped · its tools could not be listed')
             facts = _facts(card)
             assert (facts['Last attempt'], facts['Error']) == (f"{stamp('2026-10-21T11:00:00+00:00')} · failed",
                                                                'Details'), facts

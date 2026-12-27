@@ -34,6 +34,7 @@ _PRICE_ONLY = {
     "ouroboros.context_source_view._emergency_host_copies",
     "ouroboros.context_source_view.fresh_room_rows",
     "ouroboros.context_review_menu.bounded_review_menu",
+    "ouroboros.delegate_output._staged_name",  # spells the name a run's output already has, to find its row
     "ouroboros.mermaid_repair._shown",  # reads its done words by their key
     "ouroboros.plan_intention_ledger.producer_answer",  # rebuilds the saved reply's address from its receipt
     "ouroboros.section_floor.predicted_section",

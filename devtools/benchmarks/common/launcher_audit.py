@@ -22,12 +22,8 @@ INVARIANT A — ADMISSION IS THE OUTER BOUNDARY.
     needing a durable record. A bare EXISTENCE probe is the one permitted middle, and becomes a
     violation the moment the helper holding it can RAISE.
 
-    One ownership primitive may precede admission: the canonical host-local
-    campaign lock. It exists specifically so a losing launcher cannot race and
-    overwrite the winning launcher's manifest. The exemption is resolved to one
-    exact first-party module and is shape-checked: hashing the absolute run-root,
-    opening the host temp lock, and using the canonical platform lock are allowed;
-    any additional denied read, mutation, network call, or deferred dependency revokes it.
+    Only the exact campaign lock and exclusive folder claim may protect a winner's manifest before admission:
+    hash the absolute root and take its host-local lock, or create a new folder. Other denied effects revoke the exemption.
 
 INVARIANT B — CONFINEMENT IS COMPUTED FROM THE ACTIVE CHECKOUT.
     A launcher whose provenance is attested against a checkout it was HANDED (``--repo-dir``,
@@ -496,6 +492,17 @@ def _approved_pre_admission_lock(dotted: str, unit: _Unit) -> bool:
                 and _safe_pre_admission_lock_helper(target, imported))
 
 
+def _approved_launch_folder_claim(dotted: str, unit: _Unit) -> bool:
+    leaf, module = "claim_launch_folder", "devtools.benchmarks.common.launch_folder"
+    if dotted != leaf or unit.imports.get(leaf) != module or _pre_admission_lock_binding_shadowed(unit, leaf, module=module):
+        return False
+    if (home := _unit_for_module(module)) is None or (target := home.functions.get(leaf)) is None or _helper_effects(target):
+        return False
+    return all((not node.args and all(word.arg == "parents" for word in node.keywords))
+               if (callee := _dotted_callee(node.func)).split(".")[-1] == "mkdir" else not resolve_denied(callee, home, depth=1)
+               for node in ast.walk(target) if isinstance(node, ast.Call))
+
+
 def _pre_admission_violations(unit: _Unit) -> list[str]:
     owners = [node.name for node in ast.walk(unit.tree)
               if isinstance(node, ast.FunctionDef)
@@ -510,7 +517,7 @@ def _pre_admission_violations(unit: _Unit) -> list[str]:
         prefix += calls_before(unit.functions["main"], owner)
     violations: list[str] = []
     for dotted in prefix:
-        if _approved_pre_admission_lock(dotted, unit):
+        if _approved_pre_admission_lock(dotted, unit) or _approved_launch_folder_claim(dotted, unit):
             continue
         denied = resolve_denied(dotted, unit)
         if denied:

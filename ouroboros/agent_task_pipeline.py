@@ -951,7 +951,8 @@ def emit_task_results(
     )
     if ctx is not None and failed_or_forced:
         ctx._presence_completion_accepted = False
-    if is_presence_task(task):
+    _presence = is_presence_task(task)
+    if _presence:
         _stamp_presence_terminal_facts(task, usage, llm_trace, ctx, reason_code)
     # A Stop marker already on the task suppresses paid synthesis, not the durable outbox or free facts.
     _root_outbox = _is_root_post_task({k: v for k, v in task.items() if k != "_skip_post_task_synthesis"})
@@ -959,7 +960,6 @@ def emit_task_results(
     _local_return = restricted_return(task)
     if getattr(ctx, "_skip_post_task_synthesis", False) or _local_return:
         task["_skip_post_task_synthesis"] = True
-    _presence = is_presence_task(task)
     # Its conversation hears the Presence result alone; a root that lives in an internal Project (an
     # inline turn too, once turned into one) also answers there through the ordinary final below, as
     # every root does (never a place room). A room the strict read cannot answer now (None) is owed
@@ -967,9 +967,6 @@ def emit_task_results(
     _local_room = presence_root_project_room(env.drive_root, task) if _presence and _root_outbox else 0
     _ordinary, _room_owed = not _presence or bool(_local_room), _local_room is None
     _typed_routing_action = str(getattr(ctx, "_typed_routing_action_emitted", "") or "").strip()
-    # The final frame's durable identity: the child lineage and the turn's
-    # origin label (a wake-up's "consciousness"), so the chat row keeps both.
-    _message_meta = {**subagent_message_meta(task, task_id=str(task.get("id") or "")), **initiator_meta(task)}
     from ouroboros.post_task_synthesis import task_tool_metrics
     tool_metrics = task_tool_metrics(llm_trace)
     attempt = source_task_attempt(task)
@@ -981,10 +978,9 @@ def emit_task_results(
         **attempt_field,  # the producing attempt travels with the owed answer, never inferred at send
         **({"address": LOCAL_FINAL_ADDRESS} if task.get("admission_author") else {}),
     }
-    if _message_meta:
-        # Final frames carry their own durable identity; replay must not depend
-        # on a nearby progress row that may age out independently.
-        send_event["progress_meta"] = dict(_message_meta)
+    # Terminal frames carry child lineage and turn provenance; replay never needs a nearby progress row.
+    if meta := {**subagent_message_meta(task, task_id=str(task.get("id") or "")), **initiator_meta(task)}:
+        send_event["progress_meta"] = meta
     send_event = prepare_terminal_send_event(env.drive_root, task, text if legacy_schedule else published, usage, send_event,
                                              presence=not (_ordinary or _room_owed), custody_audit=custody_audit, ctx=ctx)
     if notice:  # the host's words, never the model's: a System row with its own delivery identity
@@ -993,13 +989,16 @@ def emit_task_results(
         send_event.setdefault("progress_meta", {}).update(said)
         send_event = project_terminal_result_event(env.drive_root, task, str(task.get("id") or ""), result_text=notice,
                                                    terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE, base_event=send_event)
+    if _root_outbox and not (_presence or quiet):
+        from ouroboros.tools.owner_delivery import stamp_final_attachment_receipt
+
+        stamp_final_attachment_receipt(task, usage, llm_trace, ctx, send_event)
     if _room_owed:  # no chat until the replay's room rule reads: never the conversation's, maybe a place
         send_event.pop("chat_id", None)
         send_event.update(address=PROJECT_ROOM_ADDRESS, **{key: task[key] for key in ("parent_task_id", "root_task_id")
                                                            if task.get(key)})
-    buffered, prior_events = pending_events, len(pending_events)
-    if publication:
-        pending_events = list(buffered)
+    buffered = pending_events
+    pending_events = [] if publication else buffered
     if _presence:
         pending_events.append(build_presence_result_event(
             task, text, ctx, terminal_origin=str(usage.get("terminal_origin") or ""),
@@ -1047,7 +1046,7 @@ def emit_task_results(
         """Flush staged events after a confirmed handoff, deliver live (1A(1)), and record completion."""
         nonlocal pending_events, _live_delivered
         if pending_events is not buffered:
-            buffered.extend(pending_events[prior_events:])
+            buffered.extend(pending_events)
             pending_events = buffered
         _live_delivered = bool(_root_outbox and not quiet and _deliver_answer_first(
             env, task, event_queue, pending_events, register=not _ordinary,

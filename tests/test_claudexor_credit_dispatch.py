@@ -898,7 +898,7 @@ def test_kept_quota_retry_cannot_move_a_credit_grant_to_the_replacement_account(
     """K4's existing passive Settings race may still address the old model on the new login. Its physical approval must
     be freshly read for the new login and payer. No change to the upstream route replay behavior or its strict xfail."""
     from ouroboros import route_choice
-    from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _FILTERED, _QUOTA, _edit_settings, _says, _scripted_round
+    from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _QUOTA, _edit_settings, _says, _scripted_round
 
     ctx, gateway, _, _, _, _ = main_call
     gateway.operation_catalog = OPERATIONS
@@ -921,7 +921,7 @@ def test_kept_quota_retry_cannot_move_a_credit_grant_to_the_replacement_account(
 
     monkeypatch.setattr(route_choice, "wait_watch_change", change_during_card)
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
-                          {A: [_BAD], B: [_QUOTA, _says("Spare answered")], C: [_FILTERED]})
+                          {A: [_BAD], B: [_QUOTA, _says("Spare answered")], C: [_BAD]})
     assert run.cards == 1 and edited and run.text == "Spare answered"
     by_key = {key: payload for payload, key in gateway.uploads}
     retries = [(key, options) for key, options in zip(gateway.creates, gateway.capture_requests)

@@ -757,15 +757,17 @@ test('the route a work is on, on a server engine, chosen again is sent: the serv
         body: { ok: false, reason_code: 'remote_recipient_unconfirmed', recipients: { needed: true, fingerprint: FINGERPRINT,
             recipients: [{ engine: 'vps', label: 'vps', source: 'codex', store: 'store-vps',
                 sends: [{ scope: 'work', role: 'lead', model: VPS, carries: 'This work\'s conversation' }] }] } } });
-    c.reply.value = (act) => (act.recipient_confirmation ? { ok: true, task_id: 't1', applied: 'next_step', lead: lead(VPS, 'owner') }
-        : unconfirmed);
+    c.reply.value = (act) => (act.recipient_confirmation && !act.recipient_confirmation.preview
+        ? { ok: true, task_id: 't1', applied: 'next_step', lead: lead(VPS, 'owner') } : unconfirmed);
     c.paint({ lead: lead(VPS, 'room', { copied: true }) });
     c.fact().click();
     await flush();
     await c.take(`route|${VPS}`);
     await flush();
     const set = { action: 'set', model: VPS, use_local: false };
-    assert.deepEqual(c.calls, [['t1', set], ['t1', { ...set, recipient_confirmation: { fingerprint: FINGERPRINT } }]]);
+    const preview = { ...set, recipient_confirmation: { preview: true, media_scope: 'work' } };
+    const saved = { ...set, recipient_confirmation: { fingerprint: FINGERPRINT } };
+    assert.deepEqual(c.calls, [['t1', preview], ['t1', set], ['t1', saved]]);
     assert.deepEqual(asked, [['Confirm and switch', 'This work · This work']], 'the shared dialog, for this work alone');
     assert.deepEqual([c.toasts, c.popup(), c.said('why')], [[[APPLIED_WORDS.next_step, 'ok']], null, 'you chose it']);
     // Cancelled: one refused set, nothing more; the card says what it said before and closes nothing itself (on the
@@ -778,7 +780,7 @@ test('the route a work is on, on a server engine, chosen again is sent: the serv
     await flush();
     // Still the room's initial model, not this work's choice: the face says no inherited basis, its sheet and the
     // fact's accessible name say which one.
-    assert.deepEqual([c.calls.length, c.calls.at(-1), c.toasts.length, c.said('why')], [3, ['t1', set], 1, '']);
+    assert.deepEqual([c.calls.slice(3), c.toasts.length, c.said('why')], [[['t1', preview], ['t1', set]], 1, '']);
     assert.ok(c.popup(), 'a decline closes nothing by itself');
     assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Model for this work · this room\'s initial model');
     assert.ok(c.fact().getAttribute('aria-label').includes('this room\'s initial model'));
@@ -790,7 +792,7 @@ test('the route a work is on, on a server engine, chosen again is sent: the serv
     await flush();
     await c.take(`route|${VPS}`);
     await flush();
-    assert.deepEqual([c.calls.length, c.calls.at(-1), c.said('why')], [4, ['t1', set], 'you chose it']);
+    assert.deepEqual([c.calls.slice(5), c.said('why')], [[['t1', preview], ['t1', set]], 'you chose it']);
     // A key route and the local lane, chosen again: no act, the sheet closes.
     for (const own of [route(GLM), route('qwen3-8b-q4_k_m.gguf', true)]) {
         const plain = card({ recents: [own] });
@@ -1749,14 +1751,37 @@ test('remote server engine cards render the computer glyph, expose full Details 
         body: { ok: false, reason_code: 'remote_recipient_unconfirmed', recipients: { needed: true, fingerprint: FINGERPRINT,
             recipients: [{ engine: 'vps', label: 'vps', source: 'codex', store: 'store-vps',
                 sends: [{ scope: 'work', role: 'lead', model: VPS, carries: 'This work\'s conversation' }] }] } } });
-    c.reply.value = (act) => (act.recipient_confirmation ? { ok: true, task_id: 't1', applied: 'next_step', lead: lead(VPS, 'owner') } : unconfirmed);
+    c.reply.value = (act) => (act.recipient_confirmation && !act.recipient_confirmation.preview
+        ? { ok: true, task_id: 't1', applied: 'next_step', lead: lead(VPS, 'owner') } : unconfirmed);
     c.paint({ lead: lead(VPS, 'fallback', { role: 'fallback:0', primary: lead(GLM, 'owner') }) });
     c.fact().click();
     await flush();
     await c.pressAct('keep');
     await flush();
-    assert.deepEqual(c.calls, [['t1', { action: 'keep' }], ['t1', { action: 'keep', recipient_confirmation: { fingerprint: FINGERPRINT } }]]);
+    assert.deepEqual(c.calls, [['t1', { action: 'keep' }], ['t1', { action: 'keep', recipient_confirmation: { fingerprint: FINGERPRINT } }],
+        ['t1', { action: 'set', model: VPS, use_local: false, recipient_confirmation: { preview: true, media_scope: 'work' } }]]);
     assert.deepEqual(asked, ['Confirm and keep']);
+    closeCardModel();
+});
+
+test('Media sharing on a work with no basis to send there says the server\'s reason in the work\'s own sheet', async () => {
+    const VPS = 'claudexor@vps::codex=gpt-6-astra';
+    const c = card();
+    const reason = 'This work may no longer send this model anything on that server engine, '
+        + 'and Media sharing only adds files to that permission. Choose the model again and confirm what goes there first. Nothing was saved.';
+    c.reply.value = Object.assign(new Error(reason), { status: 409, body: { ok: false, error: reason,
+        reason_code: 'remote_recipient_unconfirmed', recipients: { needed: false, recipients: [], fingerprint: '' } } });
+    c.paint({ lead: lead(VPS, 'owner') });
+    c.fact().click();
+    await flush();
+    const refusal = () => c.popup().querySelector('.card-model-refusal');
+    assert.equal(refusal().hidden, true, 'reading the status refuses nothing');
+    assert.deepEqual(c.acts().map(([action]) => action), ['media']);
+    await c.pressAct('media');
+    await flush();
+    assert.deepEqual([refusal().hidden, c.popup().querySelector('.card-model-refusal-words').textContent,
+        refusal().querySelector('button').hidden], [false, reason, true]);
+    assert.deepEqual(c.toasts, []);
     closeCardModel();
 });
 

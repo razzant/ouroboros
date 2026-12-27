@@ -449,3 +449,115 @@ def test_departure_cause_hides_wait_on_later_trial_and_clears_when_primary_chang
     # Primary replaced by Settings: stale departure cause no longer applies to the new primary.
     owner.primary_route = {"model": "new/primary", "use_local": False, "role": "main"}
     assert observation.primary_departed_on_content_refusal(usage, owner) is False
+
+
+@pytest.mark.parametrize("executor", ["followed", "frozen-row", "frozen-supervisor"])
+def test_pinned_supervisor_primary_return_matches_accepted_response(executor):
+    """record_primary_return_request must record the supervisor's actual pinned account (followed or frozen)
+    so a matching return records accepted_response instead of answered_by_other_route."""
+    from ouroboros import route_choice
+    from tests.test_subscription_send_binding import CODEX, EXECUTORS, ROLE, SETTINGS
+
+    task, account = EXECUTORS[executor]
+    owner = SimpleNamespace(
+        task_metadata=task["task_metadata"],
+        primary_route={"model": CODEX, "use_local": False, "role": ROLE},
+        _execution_trace={},
+    )
+    receipt = {"round": 1, "llm_call_id": "call-ret", "model": CODEX, "use_local": False, "requested_profile": account}
+    usage = {"_last_round_cache_usage": {"round": 1}, "_last_llm_call_meta": receipt}
+    ctx = SimpleNamespace(
+        tools=SimpleNamespace(_ctx=owner), active_model=CODEX, active_use_local=False,
+        round_idx=1, accumulated_usage=usage,
+    )
+    with route_choice.live_route_scope(read_only_settings=SETTINGS):
+        observation.record_primary_return_request(owner, CODEX, False, ROLE)
+        assert owner._execution_trace["primary_return_requests"][0]["requested_binding"] == (CODEX, False, account)
+        observation.record_round_route_result(ctx, ROLE, accepted=True, own_call=receipt)
+    result = usage["primary_return_results"][0]
+    assert result["status"] == "accepted_response"
+    assert result["requested_binding"] == (CODEX, False, account)
+    assert result["actual_binding"] == (CODEX, False, account)
+
+
+def test_pinned_supervisor_fallback_candidates_and_content_refusal_observation(monkeypatch):
+    """R14 remaining P1: A pinned supervisor inheriting Main's account keeps same-model Auto fallbacks distinct in
+    fallback_candidates, records its inherited pin in primary_and_acting, and drops content-refusal suppression when
+    Main's pin moves to another account."""
+    import json
+    from ouroboros import loop_routes, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from tests.test_subscription_send_binding import CODEX, EXECUTORS, ROLE
+
+    task, _orig_account = EXECUTORS["followed"]
+    monkeypatch.setenv("OUROBOROS_MODEL", CODEX)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", CODEX)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner = SimpleNamespace(
+        task_metadata=task["task_metadata"],
+        primary_route={"model": CODEX, "use_local": False, "role": ROLE},
+    )
+    candidates = loop_routes.fallback_candidates(owner, CODEX, False, ROLE, waiter=None)
+    assert candidates == [(CODEX, "fallback:0", False, False)]
+
+    ctx = SimpleNamespace(
+        tools=SimpleNamespace(_ctx=owner), active_model=CODEX, active_use_local=False,
+        context_fit_plan=SimpleNamespace(model_role="fallback:0"),
+    )
+    assert observation.primary_and_acting(ctx, waiter=None) == ((CODEX, False, "account-a"), (CODEX, False, ""))
+
+    usage = {}
+    observation.update_primary_departure_cause(
+        usage, owner, model=CODEX, use_local=False, role="fallback:0",
+        entry_model=CODEX, entry_use_local=False, entry_role=ROLE,
+        entry_failure={"failure_code": "content_filter"}, round_idx=1, answered=True, waiter=None,
+    )
+    assert usage["_primary_departure_cause"] == {"binding": [CODEX, False, "account-a"], "cause": "content_filter"}
+    assert observation.primary_departed_on_content_refusal(usage, owner) is True
+
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+    with route_choice.live_route_scope():
+        assert observation.primary_departed_on_content_refusal(usage, owner) is False
+
+    # R15-P1c: If inherited pin A was refused and Main moved to D BEFORE fallback adoption, adoption uses the
+    # failed request's recorded binding (A) and never attaches content-refusal suppression to D.
+    usage_moved = {"llm_call_refs": [
+        {"round_id": "exec:round:1", "model": CODEX, "use_local": False, "requested_profile": "account-a",
+         "failure_code": "content_filter"},
+    ], "execution_id": "exec"}
+    with route_choice.live_route_scope():
+        observation.update_primary_departure_cause(
+            usage_moved, owner, model=CODEX, use_local=False, role="fallback:0",
+            entry_model=CODEX, entry_use_local=False, entry_role=ROLE,
+            entry_failure={"model": CODEX, "use_local": False, "requested_profile": "account-a",
+                           "failure_code": "content_filter"},
+            round_idx=1, answered=True, waiter=None,
+        )
+        assert "_primary_departure_cause" not in usage_moved
+        assert observation.primary_departed_on_content_refusal(usage_moved, owner) is False
+
+    # R16-P1c: Same-round skipped denial carrying only failure_code + refusal_id (no model/profile fields) resolves
+    # through recorded_denial() so Main and inherited supervisor never attach suppression to the new pin D.
+    for role_under_test, target_owner in (
+        (ROLE, owner),
+        ("main", SimpleNamespace(task_metadata={}, primary_route={"model": CODEX, "use_local": False, "role": "main"})),
+    ):
+        usage_skip = {
+            "execution_id": "exec-skip",
+            "llm_call_refs": [
+                {"round": 1, "round_id": "exec-skip:round:1", "llm_call_id": "call-ref-a",
+                 "model": CODEX, "use_local": False, "requested_profile": "account-a",
+                 "failure_code": "content_filter"},
+            ],
+            loop_routes.UNSENT_DECLINE_KEY: {"failure_code": "content_filter", "refusal_id": "call-ref-a"},
+        }
+        skipped = loop_routes.skipped_denial(usage_skip, {})
+        assert skipped == {"failure_code": "content_filter", "refusal_id": "call-ref-a"}
+        with route_choice.live_route_scope():
+            observation.update_primary_departure_cause(
+                usage_skip, target_owner, model=CODEX, use_local=False, role="fallback:0",
+                entry_model=CODEX, entry_use_local=False, entry_role=role_under_test,
+                entry_failure=skipped, round_idx=1, answered=True, waiter=None,
+            )
+            assert "_primary_departure_cause" not in usage_skip
+            assert observation.primary_departed_on_content_refusal(usage_skip, target_owner) is False

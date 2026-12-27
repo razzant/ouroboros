@@ -73,12 +73,12 @@ def _owner_revision(ctx: Any) -> int:
 
 
 def binding(ctx: Any) -> list:
-    from ouroboros.model_slots import route_binding
+    from ouroboros.lead_fact import named_route_binding
     from ouroboros.model_wait import current_model_wait
     waiter = current_model_wait()
     role = ctx.model_role or getattr(ctx.context_fit_plan, "model_role", "") or "main"
-    return list(route_binding(ctx.active_model, ctx.active_use_local, role,
-                              overrides=waiter.overrides if waiter else None))
+    return list(named_route_binding(ctx.active_model, ctx.active_use_local, role,
+                              overrides=waiter.overrides if waiter else None, tool_ctx=ctx.tools._ctx))
 
 
 def response_facts(tool_ctx: Any) -> dict:

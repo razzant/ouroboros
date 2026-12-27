@@ -21,7 +21,8 @@ export function bridgeChunkBuffer(view) {
 //                   ouro-widget-theme {op: subscribe | unsubscribe}
 //                   ouro-widget-error {kind: error | rejection | csp, message, source, line}
 //                   ouro-widget-resize {height, window?, held?, echoed?, fit?}
-//   parent → child  ouro-widget-ready {routeBase} · ouro-widget-fetch-chunk {id, phase: headers | data | end | error, …}
+//   parent → child  ouro-widget-ready {routeBase, input?} (`input`: the message card's object, a frame in a message only)
+//                   · ouro-widget-fetch-chunk {id, phase: headers | data | end | error, …}
 //                   ouro-widget-open-external-result {id, result}
 //                   ouro-widget-event {event, data} · ouro-widget-theme {theme: light | dark}
 //                   · ouro-widget-viewport {floor, ceiling, frame, fit?, shown?} (a Widgets card's self-sizing module)

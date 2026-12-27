@@ -90,14 +90,15 @@ from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
 from ouroboros.desktop_files import FileBridge
 from ouroboros.desktop_media import (attach_media_permissions, display_ready as _display_ready, host_environment,
                                      prepare_linux_bundle, require_host_gles, route_gtk_browser)
-from ouroboros.desktop_renderer import RendererWatch
+from ouroboros.desktop_renderer import MAIN_FACE, RendererWatch
 from ouroboros.git_selection import GitUnverified, select_git
 from ouroboros.loopback_http import open_url
 from ouroboros.runtime_venv import PREPARATION_DEPS_TIMEOUT_SEC, RuntimeVenvRefused, mark_ready, prepare_runtime_venv
 from ouroboros.stay_awake import hold as hold_computer_awake
 from ouroboros.launcher_onboarding import (
+    first_run_page as _first_run_page,
+    first_setup_due,
     prepare_first_run_settings as _prepare_first_run_settings,
-    present_first_run_onboarding as _present_first_run_onboarding,
     setup_recovery_menu,
 )
 from ouroboros.launcher_background import (Background, DesktopApi, activate_running_instance, background_env, other_copy_line,
@@ -272,10 +273,6 @@ _shutdown_event = threading.Event()
 _panic_exiting = PanicExit()  # one thread's _panic_exit owns the process: every other end yields to it (#5015)
 _background = None  # main()'s desktop Background: the terminal exit is one decision with its Panic's acceptance
 _quit = QuitEngineStop(LAUNCHER_STOP_GRACE_SEC)  # only an explicit Quit ends the owned engine (ARCHITECTURE §9)
-# Set by _request_agent_restart(): the next agent exit is a REQUESTED recycle
-# (first-run configuration adopted), not a crash — same shape as the exit-code-42
-# branch, for the case where the launcher, not the agent, decided the restart.
-_agent_restart_requested = threading.Event()
 _agent_exit_before_ready = threading.Event()  # the child exited before it served: the UI wait ends now
 _start_output: Optional[StartOutput] = None  # the latest start's own output: what its Startup Failed window shows
 _crash_fuse = CrashFuse(APP_VERSION, _log_dir, CRASH_WINDOW_SEC)  # the main window after a served server's fuse
@@ -819,7 +816,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
             hold_computer_awake()
         if proved and renderer is not None:
             renderer.endpoint_changed()
-        if not proved and exit_code not in (RESTART_EXIT_CODE, PANIC_EXIT_CODE) and not _agent_restart_requested.is_set():
+        if not proved and exit_code not in (RESTART_EXIT_CODE, PANIC_EXIT_CODE):
             _agent_exit_before_ready.set()  # a child that died before serving: the UI wait fails now, not at a deadline
         if exit_code == RESTART_EXIT_CODE and not stopping():
             try:
@@ -835,13 +832,6 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
 
         if _shutdown_event.wait(2):
             break
-
-        if _agent_restart_requested.is_set():
-            # Launcher-requested recycle (first-run configuration): deliberate, so it skips crash accounting exactly
-            # like the agent's own code-42 restart. No dependency sync — nothing about the checkout changed.
-            _agent_restart_requested.clear()
-            log.info("Restarting the agent to adopt the saved first-run configuration.")
-            continue
 
         if exit_code == RESTART_EXIT_CODE:
             log.info("Agent requested restart (exit code 42). Restarting...")
@@ -882,28 +872,12 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
         log.info("Agent exited unexpectedly or failed to start. Restarting in 3s...")
         time.sleep(3)
 
-def _request_agent_restart() -> None:
-    """Recycle the managed server so it adopts freshly saved settings.
 
-    The lifecycle loop owns the restart; this flags intent and stops the child.
-    """
-    global _generation_at
-    if _agent_proc is None:  # one published reference: read without the lock, as Panic reads it
-        # Leaving the flag set would make the NEXT ordinary agent exit look like
-        # a requested restart and skip the crash fuse.
-        log.info("No managed agent to recycle; the next start reads the saved settings.")
-        return
-    _agent_restart_requested.set()
-    _generation_at = None  # the next generation proves its own endpoint
-    stop_agent()
-
-
-def _await_server_ready(port: int, abort_event=None, lifecycle_thread=None, *, after_setup=False) -> tuple:
-    """The first boot uses its health proof; after Setup rebind to the current serving generation."""
+def _await_server_ready(port: int, abort_event=None, lifecycle_thread=None) -> tuple:
+    """The first boot's own health proof: ``(True, (host, port))`` or ``(False, None)``."""
     return wait_for_ready_endpoint(
-        _setup_handoff_endpoint if after_setup else lambda: _generation_at,
-        None if after_setup else _agent_exit_before_ready, abort_event, lifecycle_thread, sleep=time.sleep,
-        native_child=(lambda: _agent_proc) if _external_host_update is not None and not after_setup else None,
+        lambda: _generation_at, _agent_exit_before_ready, abort_event, lifecycle_thread, sleep=time.sleep,
+        native_child=(lambda: _agent_proc) if _external_host_update is not None else None,
     )
 
 
@@ -918,10 +892,6 @@ def _ready_endpoint() -> tuple[tuple[str, int], subprocess.Popen] | None:
     if (at is not None and process is not None and process.poll() is None and process is _agent_proc and at == _generation_at
             and _agent_stopping is not process and _agent_start is None and not _shutdown_event.is_set()):
         return at, process
-
-
-def _setup_handoff_endpoint() -> tuple[str, int] | None:
-    return at[0] if (at := _ready_endpoint()) is not None and _setup_listener_is_current(at[0][1], at[1]) else None
 
 
 def _setup_listener_is_current(port: int, process) -> bool:
@@ -1267,7 +1237,7 @@ def main(argv=()):
     # Listen before the long boot: a manual second launch meanwhile is kept and opens the window once it exists.
     background = _background = None if _headless else Background(_on_closing, _read_port_file, _shutdown_event,
         panic_child=lambda: (_agent_proc, _agent_job), owner_exit=_quit.requested, panic_exiting=_panic_exiting,
-        endpoint=lambda: _generation_at)
+        endpoint=lambda: _generation_at, first_setup=first_setup_due)
     renderer = None
     if background is not None:
         background.renderer = renderer = RendererWatch(_ready_setup_endpoint, _open_browser_detached, background,
@@ -1367,22 +1337,17 @@ def main(argv=()):
 
     server_ready, at = _await_server_ready(port, _shutdown_event, lifecycle_thread)
 
+    face = MAIN_FACE
     if server_ready and onboarding_required and not _shutdown_event.is_set() and (
             _headless or at[0] == DESKTOP_HOST):  # elsewhere the browser's own setup serves it (#5995)
-        onboarding = _present_first_run_onboarding(
+        face = _first_run_page(
             onboarding_settings, at[1], headless=_headless, attach=background and background.attach_setup,
-            open_external_url=_open_external_url, read_endpoint=_ready_setup_endpoint, stopping=_shutdown_event.is_set,
-            renderer=renderer, crash_fuse=_crash_fuse, background=background,
+            stopping=_shutdown_event.is_set, renderer=renderer, crash_fuse=_crash_fuse, background=background,
         )
-        if onboarding is None and not _shutdown_event.is_set():  # the two-404 notice was dismissed
+        if face is None and not _shutdown_event.is_set():  # the two-404 notice was dismissed
             _shutdown_event.set()  # no successor window or generation
             background.ended_before_main(lambda: _startup_teardown("setup_unavailable", stop_agent()))
             return
-        if not _headless and _crash_fuse.failure is None and not _shutdown_event.is_set():
-            if onboarding["restart_required"]:
-                _request_agent_restart()  # adopt boot-pinned settings instead of leaving a restart nag
-            # The browser wizard has no desktop bridge and may have restarted the core on a new port.
-            server_ready, at = _await_server_ready(port, _shutdown_event, lifecycle_thread, after_setup=True)
 
     if _shutdown_event.is_set():
         yield_to_panic_exit(_panic_exiting, background)  # _panic_exit owns the exit: a return here would end it early
@@ -1496,7 +1461,8 @@ def main(argv=()):
     def publish_main():
         global _webview_window
         _webview_window = webview.create_window(
-            f"Ouroboros v{APP_VERSION}", **_crash_fuse.document(url), js_api=ElsewhereApi(_log_dir, background) if notice else MainApi(),
+            f"Ouroboros v{APP_VERSION}", **_crash_fuse.document(url and url + face.path.rstrip("/")),
+            js_api=ElsewhereApi(_log_dir, background) if notice else MainApi(),
             width=1100, height=750, min_size=(800, 500), background_color="#0f0f11", text_select=True,
             hidden=hidden and _crash_fuse.failure is None,
         )
@@ -1507,7 +1473,7 @@ def main(argv=()):
         return yield_to_panic_exit(_panic_exiting, background)
     enable_quote_menu(window, url)  # an empty origin grants no quote or media binding on the terminal page
     # Persist cookies and website data (ouroboros.theme); rebuild/limits: ARCHITECTURE §3.
-    _crash_fuse.attach(attach_media_permissions(background.attach(window), url), background, renderer)
+    _crash_fuse.attach(attach_media_permissions(background.attach(window), url), background, renderer, face=face)
     if _shutdown_event.is_set():
         return yield_to_panic_exit(_panic_exiting, background)
     webview.start(func=background.run, debug=False, private_mode=False,

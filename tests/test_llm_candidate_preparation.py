@@ -63,6 +63,18 @@ def test_preparation_receives_exact_sealed_bytes_after_identity_gate(tmp_path):
     assert (seal["pre_redaction_sha256"], seal["size_bytes"]) == (facts["sha256"], facts["size_bytes"])
 
 
+def test_a_preparation_that_fails_names_the_candidate_already_kept(tmp_path):
+    candidate, request, reservation = _prepared(tmp_path)
+
+    def refuse(*_args, **_facts):
+        raise ConnectionError("The engine was replaced before the upload")
+
+    with pytest.raises(ConnectionError) as stopped:
+        attempts._candidate_before_dispatch(candidate, request, prepare=refuse)(reservation)
+    with open(stopped.value.candidate_manifest_ref["path"]) as stream:
+        assert json.load(stream)["model_send_seal"]["pre_redaction_sha256"] == request.candidate_raw_sha256
+
+
 def test_physical_candidate_keeps_its_defensive_copy():
     source = {"messages": [{"role": "user", "content": ["original"]}]}
     candidate = attempts._physical_candidate(source)

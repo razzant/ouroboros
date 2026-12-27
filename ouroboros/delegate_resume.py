@@ -272,7 +272,7 @@ def _admit_start(root, task_id, iid, *, wait=True):
             if not wait and exc.reason == "contention":
                 if isinstance(exc, store.StoreBusy):
                     raise
-                raise LaunchBusy("contention") from exc
+                raise LaunchBusy("contention", wait_kind="actor_decision_wait") from exc
             busy = getattr(exc, "reason", "") == "contention" or isinstance(exc, store.StoreBusy)
             raise StartHeld(BUSY if busy else UNREADABLE) from exc
         except Exception as exc:
@@ -295,14 +295,20 @@ def checked_start(root, task_id, iid, submit, *, first=False, claimed=False, his
     return CheckedSubmission(submit, partial(_admit_start, root, task_id, iid), defer_review_arm=defer_review_arm)
 
 
-def close_unsent_start(root, member, iid, reason, proof=None):
-    """A fresh sender whose request never left (stopped before its handoff, or its connection never made: ``proof``,
-    ``unsent_proof``) must close its claim before retiring its resources."""
-    return _close_start(root, member, iid, "START_UNSENT", {"reason": reason, "definite": True, **(proof or {})})
+def close_unsent_start(root, member, iid, reason, proof=None, facts=None):
+    """A fresh sender whose start is unsent must close its claim before retiring its resources.
+
+    An entered POST with its typed ``proof`` (``unsent_proof``) closes with its one START_FAILED, which carries the
+    start's ``facts`` (history, registration). Releases through 7.10 take no other row as this closure and send again
+    a start they find open. Any other unsent start closes with START_UNSENT, and its cleanup adds the result."""
+    if not proof:
+        return _close_start(root, member, iid, "START_UNSENT", {"reason": reason, "definite": True})
+    return _close_start(root, member, iid, "START_FAILED", {**(facts or {}), "run_id": "", "reason": reason,
+                        "definite": True, "project_retired": False, **proof})
 
 
 def unsent_proof(exc):
-    """The typed proof that this start's own create never left (``claudexor_observation.tag_unsent_create``), as the
+    """The typed proof that this start's own create began no run (``claudexor_observation.tag_unsent_create``), as the
     fact its closing row keeps; ``{}`` when the failure carries none."""
     proof = getattr(exc, "unsent_proof", None)
     return {"unsent_proof": dict(proof)} if proof else {}
@@ -668,6 +674,7 @@ class AnswerHeld(Exception):
 
     def park(self, ctx):
         from ouroboros.budget_pause import RAIL_CONTROL_AUTHORITY, enter_owner_pause, request_pause
+        from ouroboros.delivery_facts import release_candidate
         from ouroboros.model_wait import ModelWaitInterrupted
         from ouroboros.loop_round_limits import _handle_model_wait_control
 
@@ -689,7 +696,7 @@ class AnswerHeld(Exception):
                 raise
             return _handle_model_wait_control(limit, control)
         finally:
-            ctx._delivery_candidate, ctx._delivery_control_required = None, False
+            release_candidate(ctx)  # a rail may have left other words
 
 
 def finish_selected_answer(ctx, emit, result, events, worker_stopped):

@@ -976,17 +976,148 @@ def test_a_local_refusal_before_sending_is_not_a_server_failure_but_a_timeout_is
     assert call_now() == opened
 
 
-def test_a_call_mark_never_rewrites_the_published_catalog_and_a_new_listing_keeps_the_mark():
+def test_a_call_mark_never_rewrites_the_published_catalog():
     manager = publisher()
     assert manager.refresh_server("demo")["published"]
     catalog = mcp_catalog.catalog_path("demo")
     published = catalog.stat().st_mtime_ns, catalog.read_bytes()
     assert call_with(manager, TimeoutError("slow")).code == "MCP_TIMEOUT"
-    mark = call_now()
-    assert mark["ok"] is False  # the call is dated...
+    assert call_now()["ok"] is False  # the call is dated...
     assert (catalog.stat().st_mtime_ns, catalog.read_bytes()) == published  # ...and the server's listing is untouched
-    assert manager.refresh_server("demo")["published"] and catalog.read_bytes() != published[1]
-    assert call_now() == mark  # a new listing does not erase it
+
+
+def test_a_complete_listing_ends_an_older_series_of_unanswered_calls_and_the_same_stop_opens_a_new_one():
+    from ouroboros.tools.tool_result import ToolResult
+
+    def row():
+        return manager.status_payload()["servers"][0]
+
+    async def partial(cfg, timeout):
+        return [*listing("ping"), {"_pagination_truncated": True}]
+
+    manager = publisher()
+    whole = manager._async_list_tools
+    assert manager.refresh_server("demo")["published"]
+    call_with(manager, TimeoutError("slow"))
+    first = call_now()
+    assert first["ok"] is False
+    fail(manager)
+    manager._async_list_tools = partial
+    assert manager.refresh_server("demo")["partial"] and call_now() == first  # neither says that the server answers
+    manager._async_list_tools = whole
+    assert manager.refresh_server("demo")["published"] and call_now() is None and "latest_call" not in row()
+    call_with(manager, TimeoutError("slow"))  # the same kind of failure as before
+    again = row()["latest_call"]
+    assert again["ok"] is False and again["since"] >= row()["listed_at"]  # seen, with its own start
+    cfg = manager.server_config("demo")
+    later = {"ok": False, "code": "MCP_ERROR", "method": "ping", "at": "2999-01-01T00:00:00+00:00"}
+    assert mcp_catalog.record_call(cfg, **later)  # another process saw the server stop after this listing answered
+    assert manager.refresh_server("demo")["published"] and call_now()["at"] == later["at"]
+    mcp_catalog.calls_path("demo").unlink()
+    call_with(manager, ToolResult(status="ok", code="OK", text="pong"))
+    answered = call_now()
+    assert manager.refresh_server("demo")["published"] and call_now() == answered  # an answering server stays so
+
+
+def asks(manager):
+    """The servers ``manager`` asks for their tools from now on, each noted before its real listing."""
+    asked, list_tools = [], manager._async_list_tools
+
+    async def noted(cfg, timeout):
+        asked.append(cfg.id)
+        return await list_tools(cfg, timeout)
+    manager._async_list_tools = noted
+    return asked
+
+
+def test_a_failed_listing_is_asked_for_again_by_the_next_answered_call_alone(loopback):  # noqa: F811
+    unlisted, silent = threading.Event(), threading.Event()
+    without_list, without_calls = refuses(503, "busy", method="tools/list", when=unlisted.is_set), refuses(0, when=silent.is_set)
+    _app, url = loopback("http", {}, wrap=lambda app: without_list(without_calls(app)))
+    manager = mcp_client.MCPManager()
+    manager.reconfigure(settings(url=url, transport="streamable_http"))
+    manager.become_lister()
+    assert manager.refresh_server("demo")["ok"]
+    asked = asks(manager)
+
+    def call():
+        """Whether the server answered the call, how often it was asked for its list so far, and how that ended last."""
+        manager._call_tool_result("mcp_demo__echo", {"text": "hi"})
+        assert manager.discovery.wait(30)
+        row = manager.status_payload()["servers"][0]
+        return row["latest_call"]["ok"], len(asked), row["latest_attempt"]["ok"]
+
+    assert call() == (True, 0, True)  # nothing failed: nothing is asked
+    unlisted.set()
+    assert manager.refresh_server("demo")["ok"] is False and names(manager) == ["mcp_demo__echo"]  # the last tools stay
+    silent.set()
+    assert call() == (False, 1, False)  # no answer, no reason to ask
+    silent.clear()
+    assert call() == (True, 2, False)  # one answer, one question, while the server still refuses its list
+    unlisted.clear()
+    assert call() == (True, 3, True)
+    assert call() == (True, 3, True) and names(manager) == ["mcp_demo__echo"]
+
+
+@pytest.mark.parametrize("meanwhile, asked_in_all", [("mended", 1), ("still_failing", 2), ("owed_anyway", 2)])
+def test_a_worker_reports_an_answered_call_and_the_lister_asks_while_the_listing_stands_failed(
+        monkeypatch, meanwhile, asked_in_all):
+    import queue
+    from types import SimpleNamespace
+    from ouroboros.tools.tool_result import ToolResult
+    from supervisor.events import dispatch_event
+
+    lister = publisher()
+    lister.become_lister()
+    monkeypatch.setattr(mcp_client, "_manager", lister)
+    assert lister.refresh_server("demo")["published"]
+    worker, reports = publisher(), queue.Queue()
+    asked_by_worker = asks(worker)
+
+    def call(outcome):
+        async def transport(cfg, name, arguments, timeout):
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        worker._async_call_tool = transport
+        worker._call_tool_result("mcp_demo__ping", {}, SimpleNamespace(event_queue=reports))
+
+    unfinished = TimeoutError("the client ran out of time after the answer")
+    unfinished.mcp_server_answered = True
+    pong, report = ToolResult(status="ok", code="OK", text="pong"), {"type": "mcp_call_answered", "server_id": "demo"}
+    call(pong)
+    assert reports.empty()  # the list stands: there is nothing to say
+    fail(lister)
+    for answer in (pong, unfinished, ToolResult(status="error", code="MCP_ERROR", text="bad argument", meta={"mcp_is_error": True})):
+        call(answer)
+        assert reports.get_nowait() == report and reports.empty()
+    call(TimeoutError("no answer"))
+    assert reports.empty() and asked_by_worker == []
+
+    entered, release, tried = threading.Event(), threading.Event(), []
+
+    async def slow(cfg, timeout):
+        tried.append(cfg.id)
+        entered.set()
+        assert release.wait(10)
+        if meanwhile == "still_failing":
+            raise ConnectionError("still down")
+        return listing("ping")
+    lister._async_list_tools = slow
+    for malformed in ({}, {"server_id": 7}, {"server_id": "other"}):
+        dispatch_event({"type": "mcp_call_answered", **malformed}, SimpleNamespace())
+    assert lister.discovery.wait(10) and tried == []
+    dispatch_event(report, SimpleNamespace())
+    try:
+        assert entered.wait(10)
+        if meanwhile == "owed_anyway":  # a settings change wants this listing whatever came of the one before
+            lister.discovery.relist("settings", ["demo"])
+        dispatch_event(report, SimpleNamespace())  # more answers while the first question is still out
+        dispatch_event(report, SimpleNamespace())
+    finally:
+        release.set()
+    assert lister.discovery.wait(10) and len(tried) == asked_in_all
+    assert envelope_now()["latest_attempt"]["ok"] is (meanwhile != "still_failing")
 
 
 def test_a_call_record_goes_with_its_server_at_a_configuration_event():

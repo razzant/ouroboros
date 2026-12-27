@@ -31,8 +31,8 @@ separately, every scope is compared with the plain control and must show its
 declared effects and nothing else, so a declared exception that stops
 diverging, or reaches wider than its scope, fails too.
 
-The exact direct MiniMax Flash tier exception has a separate test below: it
-diverges only at none/minimal/ultra. The high comparison remains unchanged.
+The effort maps of one exact model on one route (MAPPED_EFFORTS) have a separate
+test below: they diverge only at the tiers named there, never at high.
 
 Out of reach: decisions made outside request assembly (which model a VLM call
 picks, whether a screenshot is attached), cache-TTL finalization after the
@@ -178,9 +178,14 @@ def _messages(*, declared: bool):
 
 
 PROMPT_SHAPES = ("main-declared-prefix", "undeclared-multiblock")
-# Evidence: the comment above provider_models.MINIMAX_FLASH_EFFORT_ALIASES.
-MINIMAX_FLASH_NAME = "MiniMax-M3.1-Flash"
-MINIMAX_FLASH_TIERS = ("none", "minimal", "ultra")
+# Route, exact model, the tiers its map changes, close names it leaves alone. Evidence: the comments above
+# provider_models.MINIMAX_FLASH_EFFORT_ALIASES and provider_models.CLOUDRU_GLM_53.
+MAPPED_EFFORTS = [
+    ("minimax", "MiniMax-M3.1-Flash", ("none", "minimal", "ultra"),
+     ("MiniMax-M3", "minimax-m3.1-flash", "MiniMax-M3.1-Flash-next")),
+    ("cloudru", "zai-org/GLM-5.3", ("none", "minimal", "medium", "xhigh", "ultra"),
+     ("zai-org/GLM-4.7", "zai-org/glm-5.3", "zai-org/GLM-5.3-Flash")),
+]
 
 
 class _CaptionModel:
@@ -373,20 +378,24 @@ def test_physical_payload_does_not_depend_on_the_model_name(empty_evidence):
     )
 
 
-def test_host_only_tiers_change_only_the_exact_direct_minimax_flash(empty_evidence):
+@pytest.mark.parametrize(("own_route", "exact_name", "tiers", "close_names"), MAPPED_EFFORTS,
+                         ids=[row[0] for row in MAPPED_EFFORTS])
+def test_an_effort_map_changes_only_its_exact_model_on_its_route(
+    empty_evidence, own_route, exact_name, tiers, close_names,
+):
     from ouroboros.llm import LLMClient
 
     client = LLMClient(api_key="sk-probe")
-    names = sorted({*_probe_names(), "minimax-m3.1-flash", f"{MINIMAX_FLASH_NAME}-next"})
-    assert {MINIMAX_FLASH_NAME, "MiniMax-M3"} <= set(names)
+    assert exact_name in _probe_names()
+    names = sorted({*_probe_names(), *close_names})
     wrong: list[str] = []
     try:
-        for tier in MINIMAX_FLASH_TIERS:
-            for route in ("minimax", "openai-compatible"):
+        for tier in tiers:
+            for route in (own_route, "openai-compatible"):
                 control = _normalized_payload(client, ROUTES[route] + CONTROL, declared=False, effort=tier)
                 for name in names:
                     payload = _normalized_payload(client, ROUTES[route] + name, declared=False, effort=tier)
-                    exact = route == "minimax" and name == MINIMAX_FLASH_NAME
+                    exact = route == own_route and name == exact_name
                     paths = _paths(control, payload)
                     if paths != ({"/send/reasoning_effort"} if exact else set()):
                         wrong.append(f"{tier} route={route} name={name}: {sorted(paths)}")

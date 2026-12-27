@@ -13,7 +13,7 @@ import logging
 from typing import Any, Mapping
 
 from ouroboros import route_choice, route_rules
-from ouroboros.model_slots import MODEL_ROLE_SETTINGS, route_binding, task_model_binding
+from ouroboros.model_slots import MODEL_ROLE_SETTINGS, kept_route_binding, task_model_role
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -59,6 +59,59 @@ def is_integrating_focus(ctx: Any) -> bool:
                 or getattr(ctx, "_nanny_route_dispatched", False))
 
 
+def named_route_binding(model: str, use_local: bool, role: str, *, overrides: dict | None = None,
+                        tool_ctx: Any = None) -> tuple[str, bool, str | None]:
+    """``model_slots.route_binding`` to name or compare a route, honoring ``tool_ctx``'s frozen or inherited pin.
+    Account ``None`` is a pin of another source: no account of this route, and not its Auto (``""``) either."""
+    from ouroboros.compatible_profiles import (
+        _same_route_dest, carried_excluded_pin, carried_fallback_route, carried_ignored_slot,
+        exclusion_slots, settings_pin, slot_is_excluded, standing_carried_pin,
+    )
+
+    chosen = (overrides or {}).get(role) or {}
+    with route_choice.live_route_scope():
+        if tool_ctx is not None and role not in (overrides or {}):
+            if (carried := standing_carried_pin(tool_ctx, role, (model, use_local))) is not None:
+                bound = kept_route_binding(model, use_local, role, overrides={role: {"model_account_override": carried}})
+                return (bound[0], bound[1], carried) if bound else (str(model or ""), bool(use_local), carried)
+            if role.startswith("fallback:") and (kept_fb := carried_fallback_route(tool_ctx, role)) is not None:
+                if any(item[0] == role and _same_route_dest((model, use_local), item[1:3])
+                       for item in exclusion_slots(getattr(kept_fb[2], "ignored_slot", ()))):
+                    return kept_fb
+        name, local, account = kept_route_binding(model, use_local, role, overrides=overrides) or (
+            str(chosen.get("model", model) or ""), bool(chosen.get("use_local", use_local)), None)
+        if tool_ctx is not None:
+            from ouroboros.llm_attempt import ConnectionUnavailable
+            from ouroboros.model_slots import task_model_binding
+            from ouroboros.provider_models import provider_for_model
+
+            if provider_for_model(name, use_local=local) == "claudexor":
+                try:
+                    _, bound = task_model_binding(
+                        {"model_role": role, "task_metadata": getattr(tool_ctx, "task_metadata", {})},
+                        overrides=overrides, send_route=(name, local))
+                except ConnectionUnavailable:
+                    return name, local, None
+                if bound is not None:
+                    account = bound.strip()
+        if (account is not None and tool_ctx is not None and role not in (overrides or {})
+                and not getattr(account, "ignored_slot", ())
+                and (role_ignored := carried_ignored_slot(tool_ctx, role))):
+            if slot_is_excluded(role, (name, local, str(account)), role_ignored):
+                kept = carried_fallback_route(tool_ctx, role)
+                return kept if kept is not None else (name, local, None)
+            prior = carried_excluded_pin(tool_ctx, role, (name, local))
+            account = settings_pin(account, (name, local, account),
+                                   restore_none=True if prior is None else bool(getattr(prior, "restore_none", False)),
+                                   ignored_slot=role_ignored)
+    return name, local, account
+
+
+def same_route_binding(ours: tuple, our_role: str, theirs: tuple, their_role: str) -> bool:
+    """Two named bindings match when equal and either carries a valid account (or both name the same role)."""
+    return bool(ours and theirs) and ours == theirs and (ours[2] is not None or our_role == their_role)
+
+
 def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = None,
               role: str | None = None) -> dict:
     """Build one fact from the loop's route, retaining the departure's date and cause.
@@ -77,13 +130,13 @@ def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = No
         return {}
     local = bool(getattr(ctx, "active_use_local", False) if use_local is None else use_local)
     source = (getattr(ctx, "route_choice", None) or {}).get("source")
-    role = role or (getattr(ctx, "_lead_role", None) if source == "fallback" else None) or task_model_binding({"task_metadata": getattr(ctx, "task_metadata", {})},
-                                     context_fit_plan=getattr(ctx, "context_fit_plan", None))[0]
+    role = role or (getattr(ctx, "_lead_role", None) if source == "fallback" else None) or task_model_role({"task_metadata": getattr(ctx, "task_metadata", {})},
+                                     context_fit_plan=getattr(ctx, "context_fit_plan", None))
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
-    home = route_binding(primary["model"], bool(primary.get("use_local")), primary["role"])
-    acting = route_binding(model, local, role, overrides=overrides)
+    home = named_route_binding(primary["model"], bool(primary.get("use_local")), primary["role"], tool_ctx=ctx)
+    acting = named_route_binding(model, local, role, overrides=overrides, tool_ctx=ctx)
     basis = primary_basis(ctx)
-    departed = acting != home
+    departed = not same_route_binding(acting, role, home, primary["role"])
     fact = {"model": model, "use_local": local, "basis": basis}
     if source == "fallback" and departed:
         fact.update(basis="fallback", role=role)
@@ -143,9 +196,23 @@ def wait_card_switched(waiter: Any, role: str, held: Any) -> bool:
     return bool(entry) and entry is not held
 
 
-def apply_wait_card_switch(ctx: Any, role: str, waiter: Any, held: Any) -> None:
+def apply_wait_card_switch(ctx: Any, usage: dict, role: str, waiter: Any, held: Any) -> None:
     """Apply a new owner choice before preparing its send; Retry and credential wakes keep the hold."""
     if wait_card_switched(waiter, role, held):
+        from ouroboros.llm_substitution import choose_again
+        from ouroboros.provider_models import claudexor_route, parse_claudexor_model, parse_model_route
+
+        entry = waiter.overrides[role]
+        model = str(entry.get("model") or "").strip()
+        route = parse_model_route(model, use_local=bool(entry.get("use_local")))
+        if route.valid and route.kind == "claudexor":
+            try:
+                # Use the same key as resolve_target, including for the built-in engine written @default.
+                key = claudexor_route(route.connection, *parse_claudexor_model(model))
+            except ValueError:
+                key = ""  # no matching send; route resolution reports the malformed id
+            if key:
+                choose_again(usage, key, str(entry.get("model_account_override") or ""))
         ctx.route_choice = route_choice.explicit("wait_card")
         if route_choice.primary_wait_holds(ctx, role):
             ctx.route_wait_on_primary = False
@@ -203,7 +270,7 @@ def accepted_return(ctx: Any, model: str, use_local: bool, role: str, binding: t
     primary = getattr(ctx, "primary_route", None) or {}
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None)
     if (getattr(ctx, "_lead_return_from", None) and primary.get("model")
-            and binding == route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides)):
+            and same_route_binding(binding, role, named_route_binding(primary["model"], bool(primary["use_local"]), primary["role"], overrides=overrides, tool_ctx=ctx), primary["role"])):
         ctx._lead_return_from = None
         publish_lead(ctx, model=model, use_local=use_local, role=role)
 
@@ -348,7 +415,7 @@ def _lead_primary_role(lead: Mapping | None, task: Mapping | None = None) -> str
 def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict:
     """The card's tier fact of a root (``/api/state`` only: the model's routing context does not carry it)."""
     task = task if isinstance(task, Mapping) else {}
-    from ouroboros.model_slots import route_binding, task_model_binding, task_processing_preference
+    from ouroboros.model_slots import task_processing_preference
 
     task = dict(task)
     lead = lead or task.get("lead") or {}
@@ -374,7 +441,7 @@ def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict
         role = primary_role
 
     def acting():
-        return route_binding(str(shown.get("model") or ""), bool(shown.get("use_local")), role or task_model_binding(task)[0])
+        return kept_route_binding(str(shown.get("model") or ""), bool(shown.get("use_local")), role or task_model_role(task))
 
     fact = processing_fact(task.get("metadata"), task.get("processing_last"), acting)
     fact["resolved"] = task_processing_preference(task, model_role=role, route=acting, primary_role=primary_role)

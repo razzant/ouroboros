@@ -51,13 +51,11 @@ separately:
 The launcher fails loudly when any of these are absent; `--dry-run` works
 without them.
 
-The launcher renders and exports Required result review. Its fidelity report
-separates that request from the external adapter's executing configuration and
-pre-review output producer, which this tree cannot attest. Checked-in patch
-recipes are historical examples, not deployment evidence. Qualification of the
-launcher with synthetic callable inputs establishes neither a live external
-adapter nor score parity; the selected external `src/systems/ouroboros/` source
-and its runtime configuration are needed to establish that chain.
+A real launch also needs `operator_patches/clb_server_profile.v7149.patch` in the
+runner checkout: with it the adapter starts each server on this run's settings and
+sends no task until the server is read back. Without it, or with an earlier copy of it,
+the launcher starts nothing and says why. The launcher and the patch are tested with made-up server answers only;
+no external adapter has run with them yet.
 
 ## v6.56.0 operator patches for the pinned adapter
 
@@ -93,24 +91,34 @@ cd repo
 python devtools/benchmarks/continual_learning/run_clb.py \
   --runner-path ~/continual-learning-bench \
   --ouroboros-clone ~/ouroboros-bench-src \
-  --dry-run
+  --no-resume --dry-run
 
-# Standard "clean path" (per-action, runner owns the loop) — DB domain, 1-seed smoke:
+# Standard "clean path" (per-action, runner owns the loop) — DB domain, 1-seed smoke;
+# add --no-docker for the host engine:
 python devtools/benchmarks/continual_learning/run_clb.py \
   --runner-path ~/continual-learning-bench \
   --ouroboros-clone ~/ouroboros-bench-src \
-  --path standard --domain database_exploration --runs 1
+  --path standard --no-resume --domain database_exploration --runs 1
 
-# Bridge path (whole-question; the shape of the reference full40 2026-07-01 run):
+# Bridge path, plan only (whole-question; the shape of the reference full40 2026-07-01 run):
 python devtools/benchmarks/continual_learning/run_clb.py \
   --runner-path ~/continual-learning-bench \
   --ouroboros-clone ~/ouroboros-bench-src \
   --path bridge --domain database_exploration \
-  --phases stateless,stateful_noevo --num-instances 40
+  --phases stateless,stateful_noevo --num-instances 40 --dry-run
+
+# The separate self-evolution experiment (METHODOLOGY.md §6 says how it differs):
+python devtools/benchmarks/continual_learning/run_clb.py \
+  --runner-path ~/continual-learning-bench \
+  --ouroboros-clone ~/ouroboros-bench-src \
+  --path standard --no-resume --evolution --cadence every_n:1 --runs 1
 
 # Re-normalize an existing run dir:
 python devtools/benchmarks/continual_learning/run_clb.py --collect-only bench_runs/continual_learning/<run>
 ```
+
+A real bridge launch and conversation resume are refused for now; a dry run names the
+reasons (METHODOLOGY.md §6).
 
 Provider keys are taken from the environment first (`OPENROUTER_API_KEY`,
 ...), falling back to the live `data/settings.json` (not a key it keeps for a
@@ -120,13 +128,19 @@ has all secret-shaped values and the added keys' rows blanked).
 
 ## Run layout (append-only, one fresh dir per launch)
 
+An `--out-dir` that does not exist yet is used as named. One that exists, even empty, is left
+as it is: the new launch, a dry run too, goes to exactly one new `attempt_<stamp>_<pid>/`
+inside it, prints that path and names the requested folder in the manifest's `extra.requested_out_dir`. Pass the folder of one launch
+to `--collect-only`.
+
 ```
 bench_runs/continual_learning/continual_learning_<stamp>_<pid>/
   run_manifest.json     # provenance + template-fidelity report + disclosures
-  _run_settings.json    # rendered settings template, secrets blanked
+  _run_settings.json    # planned settings: a fresh install's plus named choices, no keys
   traces/               # bridge path: <condition>/<domain>/q###/{prompt.txt,task_outcome.json,...}
-  runner_state/         # adapter sidecar ledgers + isolated engine run roots
-  results.json          # normalized per-condition means + memory/evolution effects
+  runner_state/         # adapter sidecar ledgers + isolated engine run roots, each with
+                        # server_observation.json: what its server served before the first task
+  results.json          # means over assigned questions + memory/evolution effects
   result_index.jsonl    # denominator-preserving per-instance ledger
 ```
 
@@ -136,14 +150,7 @@ audit sidecar of raw per-instance rewards.
 
 ## Template fidelity (read the warnings)
 
-The pinned external adapter enforces model slots, effort, worker pool,
-evolution flag, budget, and OpenRouter provider routing through its own
-interface; the launcher feeds those from `settings_base.json`. Two template
-knobs are **declared but not forwarded** by the pinned adapter —
-`OUROBOROS_SAFETY_MODE=light` (the docker path drops it; the retired
-`OUROBOROS_REVIEW_ENFORCEMENT=blocking` left the template on 2026-11-12, and
-rows after that release are a new methodology) and
-`CLBENCH_SOLVE_DISABLED_TOOLS` (incl. `claude_code_edit`) — the launcher
-exports them, records the gap in the manifest, and prints loud warnings. See
-METHODOLOGY.md "Template fidelity" for the two-line adapter patch that closes
-this.
+With `clb_server_profile.v7149` the servers start on `_run_settings.json` and are
+checked against it before the first task. For an adapter without it a dry run's
+`fidelity` block says which settings it passes on, which it drops and which this
+launcher cannot confirm. See METHODOLOGY.md §6.

@@ -135,12 +135,16 @@ def test_two_conversations_of_one_skill_run_beside_each_other(tmp_path, monkeypa
         assert list(calls.map(lambda room: asyncio.run(handler(room)), ("kitchen", "office"))) == ["kitchen", "office"]
 
 
-def _plugin_catalog(skill):
+def _plugin(skill):
     spec = importlib.util.spec_from_file_location(f"_catalog_{skill}", REPO / "skills" / skill / "plugin.py",
                                                   submodule_search_locations=[str(REPO / "skills" / skill)])
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.CATALOG
+    return module
+
+
+def _plugin_catalog(skill):
+    return _plugin(skill).CATALOG
 
 
 def test_openai_states_its_measured_accepted_input_reserve_and_raise():
@@ -169,6 +173,34 @@ def test_built_in_engines_declare_labelled_dated_windows(skill, window, credenti
         assert facts.accepted_input_tokens is None or facts.accepted_input_tokens >= facts.conversation_window_tokens
     assert catalog.credential_settings == (credential,)
     assert catalog.privacy
+
+
+@pytest.mark.parametrize("saved", ["made-up-key", " made-up-key\n"])
+@pytest.mark.parametrize("skill,setting,session_class,sent", [
+    ("gemini_live", "GEMINI_API_KEY", "GeminiSession", {"x-goog-api-key": "made-up-key"}),
+    ("grok_realtime", "XAI_API_KEY", "GrokSession", {"Authorization": "Bearer made-up-key"}),
+])
+def test_a_voice_sends_its_own_key_without_outer_whitespace(skill, setting, session_class, sent, saved, monkeypatch):
+    """To the host these two keys are custom secrets, so it hands them over exactly as saved."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ouroboros import realtime_session
+
+    module, sessions, opened = _plugin(skill), [], []
+    monkeypatch.setattr(module, session_class, lambda *args, connect, **kwargs: connect)  # the voice's own connect
+    monkeypatch.setattr(realtime_session, "connect_provider",
+                        lambda uri, *, headers: opened.append(headers) or nullcontext())
+    module.register(SimpleNamespace(
+        get_settings=lambda keys: {setting: saved},
+        register_realtime_provider=lambda name, *, session, **kwargs: sessions.append(session)))
+
+    async def call():
+        async with sessions[0](None, None, observe=None)("model"):
+            pass
+
+    asyncio.run(call())
+    assert opened == [sent]
 
 
 def test_plugin_api_keeps_memory_voice_and_every_prior_minimum(monkeypatch):

@@ -1,9 +1,6 @@
-"""A reviewed message tool's one local return address. The extension never supplies a room or authority.
-
-An opaque random reference names a short host record for a bound call. The named inbound dialogue row owns
-result deduplication and dispatch custody. Nothing wakes at boot just because a call exists; submit and intake
-both check the source's room and controls. An indeterminate origin is not Main.
-"""
+"""The host binds a reviewed call's opaque reference to one local address. A call alone never wakes at boot.
+Submission and intake check the originating room and controls. An unknown origin never defaults to Main.
+The inbound dialogue row owns deduplication and dispatch."""
 from __future__ import annotations
 
 import hashlib
@@ -92,10 +89,13 @@ def _panic_identity(root: pathlib.Path) -> dict:
     return receipt
 
 
-def _read_work(root: pathlib.Path, tid: str) -> dict:
+def _read_work(root: pathlib.Path, tid: str, stamps: dict | None = None, *, body_only=False) -> dict:
     from ouroboros.task_results import load_task_result
 
-    row = load_task_result(root, tid, strict=True)
+    if stamps is None:
+        row = load_task_result(root, tid, strict=True, body_only=body_only)
+    else:
+        row, stamps[tid] = load_task_result(root, tid, strict=True, signed=True, body_only=True)
     if not row or row.get("task_id") != tid:
         raise LateResultWaiting("source work unavailable")
     return row
@@ -195,50 +195,57 @@ def check_address(root: pathlib.Path, binding: dict, work: dict | None = None) -
         raise LateResultUnavailable("source room changed")
 
 
-def _source_rows(root: pathlib.Path, binding: dict) -> dict[str, dict]:
-    """Read only the addressed lineage, root first. Every enclosing work keeps its own limits."""
-    tid, root_id = binding["task_id"], binding["root_task_id"]
-    seen = {root_id: _read_work(root, root_id)}
-    while tid != root_id:
-        if not tid or tid in seen:
-            raise LateResultUnavailable("source lineage unavailable")
-        row = seen[tid] = _read_work(root, tid)
-        if row.get("root_task_id") != root_id:
-            raise LateResultUnavailable("source work changed")
-        tid = str(row.get("parent_task_id") or (row.get("metadata") or {}).get("parent_task_id") or "")
-    return seen
-
-
-def current_source(root: pathlib.Path, binding: dict, *, addressed: bool = True) -> tuple[str, dict[str, dict]]:
-    """The live originating root or ordinary completion; holds never authorize a new turn."""
-    from ouroboros.budget_pause import budget_pause_row, LIVE_PAUSE_STATES
-    from ouroboros.cancel_intents import cancel_pending
+def current_source(root: pathlib.Path, binding: dict, *, addressed: bool = True,
+                   verify: bool = False, room_matches=None) -> tuple[str, dict[str, dict]]:
+    """A grant verifies the whole origin including its room, then checks every clock without another store read."""
+    from ouroboros.budget_pause import budget_pause_row, saved_budget_pause, LIVE_PAUSE_STATES
+    from ouroboros.cancel_intents import active_intents, cancel_pending
     from ouroboros.dialogue_provenance import is_presence_task
-    from ouroboros.owner_pause import fence_closed, owner_stopped, read_fence
+    from ouroboros.owner_pause import fence_closed, read_fence
     from ouroboros.outcomes import EXECUTION_OK
     from ouroboros.review_records import recorded_stop_rationale
     from ouroboros.task_finalization import TERMINAL_ORIGIN_MODEL_FINAL
+    from ouroboros.task_store import check_revisions
     from ouroboros.work_stop import current_stop
 
-    root_id = binding["root_task_id"]
-    rows = _source_rows(root, binding)
-    if addressed:  # a work with no return address (``letter_source_state``) skips the room and Place checks
-        check_address(root, binding, rows[root_id])
+    def lineage(stamps=None):
+        tid = binding["task_id"]
+        source = _read_work(root, tid, stamps)
+        root_id = binding["root_task_id"] if addressed else str(source.get("root_task_id") or tid)
+        rows = {root_id: source if root_id == tid else _read_work(root, root_id, stamps)}
+        while tid != root_id:
+            if not tid or tid in rows:
+                raise LateResultUnavailable("source lineage unavailable")
+            row = rows[tid] = source if tid == binding["task_id"] else _read_work(root, tid, stamps)
+            if row.get("root_task_id") != root_id:
+                raise LateResultUnavailable("source work changed")
+            tid = str(row.get("parent_task_id") or (row.get("metadata") or {}).get("parent_task_id") or "")
+        if addressed:
+            check_address(root, binding, rows[root_id])
+        elif room_matches and not room_matches(letter_room(root, root_id, root_work=rows[root_id])):
+            raise LateResultUnavailable("source room changed")
+        fence = read_fence(root, root_id, _observations=rows if verify else None)
+        if (any(r.get("status") in {"cancelled", "cancel_requested", "failed"} for r in rows.values())
+                or (verify and rows.keys() & active_intents(root, strict=True).keys())):
+            raise LateResultUnavailable("source no longer admits consideration")
+        return root_id, rows, fence_closed(fence)
+
+    root_id, rows, paused = check_revisions(root, lineage) if verify else lineage()
     _deadline(binding)
-    if fence_closed(read_fence(root, root_id)):
-        raise LateResultWaiting("source is held")
     for tid, row in rows.items():
         status = row.get("status")
         meta = row.get("metadata") or {}
-        if ((addressed and (is_presence_task(row) or meta.get("execution_transport") is not None))
-                or owner_stopped(row) or row.get("followup_stop") or row.get("cancel_origin")
-                or status in {"cancelled", "cancel_requested", "failed", "interrupted"}
-                or cancel_pending(root, tid, strict=True, propagate_busy=True)):
+        if (row.get("followup_stop") or row.get("cancel_origin")
+                or (addressed and (is_presence_task(row) or meta.get("execution_transport") is not None))
+                or (not verify and cancel_pending(root, tid, strict=True, propagate_busy=True))):
             raise LateResultUnavailable("source no longer admits consideration")
-        if (current_stop(row) or budget_pause_row(root, tid).get("state") in LIVE_PAUSE_STATES
-                or status not in {"running", "completed"}):
-            raise LateResultWaiting("source is held")
         _deadline(row)
+        pause = saved_budget_pause(row) if verify else budget_pause_row(root, tid)
+        held = paused or current_stop(row) or pause.get("state") in LIVE_PAUSE_STATES
+        if status == "interrupted" and not held:
+            raise LateResultUnavailable("source interrupted")
+        if held or status not in {"running", "completed"}:
+            raise LateResultWaiting("source is held")
         spoken = not addressed and meta.get("execution_transport") is not None  # a call ends by the host's own notice
         if status == "completed" and (not spoken and row.get("terminal_origin") != TERMINAL_ORIGIN_MODEL_FINAL
                 or (row.get("outcome_axes") or {}).get("execution", {}).get("status") != EXECUTION_OK
@@ -254,45 +261,39 @@ def current_source(root: pathlib.Path, binding: dict, *, addressed: bool = True)
 def _deadline(row: dict) -> str:
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
 
-    selected = []
     metadata = row.get("metadata") or {}
-    for source in (row, metadata, row.get("task_contract") or {}, metadata.get("task_contract") or {}):
-        if raw := source.get("deadline_at"):
-            deadline = parse_deadline_ts(str(raw))
-            if deadline is None or deadline <= utc_now():
-                raise LateResultUnavailable("source deadline unavailable or expired")
-            selected.append(deadline)
-    return min(selected).isoformat() if selected else ""
+    sources = row, metadata, row.get("task_contract") or {}, metadata.get("task_contract") or {}
+    deadlines = [parse_deadline_ts(str(raw)) for source in sources if (raw := source.get("deadline_at"))]
+    if any(d is None or d <= utc_now() for d in deadlines):
+        raise LateResultUnavailable("source deadline unavailable or expired")
+    return min(deadlines).isoformat() if deadlines else ""
 
 
 def current_target(root: pathlib.Path, binding: dict) -> str:
     return current_source(root, binding)[0]
 
 
-def letter_source_state(root: pathlib.Path, ref: str = "", task_id: str = "") -> str:
-    """Would the work that sent a letter still take its answer, as ``POST /late_result`` reads it: ``""`` while it
-    runs or after its ordinary end; ``"held"`` (Pause, another hold, anything unreadable, a missing work row included:
-    the letter is neither handed over nor dropped); ``"gone"`` (Stop, failure, interruption, a passed deadline, and
-    for a call reference Panic or a closed or changed room). ``ref`` is that send's call reference, else ``task_id``."""
+def letter_source_state(root: pathlib.Path, ref: str = "", task_id: str = "", *,
+                        distinguish_busy=False, room_matches=None) -> str:
+    """Return '' to grant, 'held' on a hold or read error ('busy' if requested), 'gone' to withdraw."""
+    from ouroboros.store import StoreBusy
     try:
-        if ref:
-            current_source(root, binding_for_report(root, _report_id(ref)))
-        elif task_id:
-            root_id = str(_read_work(root, task_id).get("root_task_id") or task_id)
-            current_source(root, {"task_id": task_id, "root_task_id": root_id}, addressed=False)
+        if ref or task_id:
+            binding = binding_for_report(root, _report_id(ref)) if ref else {"task_id": task_id}
+            current_source(root, binding, addressed=bool(ref), verify=True, room_matches=room_matches)
+    except StoreBusy:
+        return "busy" if distinguish_busy else "held"
     except Exception as exc:  # noqa: BLE001 - unreadable controls keep the letter
         return "gone" if isinstance(exc, LateResultUnavailable) else "held"
     return ""
 
 
-def letter_room(root: pathlib.Path, task_id: str) -> dict:
-    """The local room a work lives in now, as a late result is addressed (``chat_id``, ``project_id``, ``incarnation``;
-    ``{}`` for none: hidden, unknown, a Place; ``{"unavailable": why}``: a Project proved not open). Raises when
-    unreadable or unproved: that is never Main, nor no room."""
-    work = _read_work(root, task_id)
-    root_id = str(work.get("root_task_id") or task_id)
+def letter_room(root: pathlib.Path, task_id: str, *, root_work=None) -> dict:
+    """Current room, {} for hidden, unknown or Place, unavailable for closed. Unreadable raises."""
+    work = root_work if root_work is not None else _read_work(root, task_id, body_only=True)
+    root_id = task_id if root_work is not None else str(work.get("root_task_id") or task_id)
     try:
-        address = _address(root, root_id, work if root_id == task_id else _read_work(root, root_id))
+        address = _address(root, root_id, work if root_id == task_id else _read_work(root, root_id, body_only=True))
     except LateResultUnavailable as exc:
         return {"unavailable": _NOT_OPEN} if str(exc) == _NOT_OPEN else {}
     return dict(zip(("chat_id", "project_id", "incarnation"), address))
@@ -818,10 +819,10 @@ def take_letter_send(ctx: Any, *, role: str, account: str | None):
                 continue
             pin = route.get("credential_profile_id")
             if pin:
-                from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+                from ouroboros.model_slots import kept_route_binding
 
-                current = account if account is not None else model_role_option(MODEL_ACCOUNTS_KEY, role)
-                if current and current != pin:
+                current = account if account is not None else (kept_route_binding(ctx.active_model, ctx.active_use_local, role) or (None, None, None))[2]
+                if current is None or (current and current != pin):
                     continue
             # The preference this round sends (as ``_dispatch_round_model`` computes it) must be the captured one.
             if route.get("processing_preference", ()) != send_processing_preference(

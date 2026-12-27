@@ -7,8 +7,9 @@ schemas of cold built-ins, unpinned extension skills, and unpinned MCP servers s
 The map is a pure function of the published catalogs, ``OUROBOROS_STANDING_TOOLS``, and the actor's
 schema visibility (``ToolRegistry.schemas()`` — NEVER ``callable_rows()`` or per-work ``tools[]``),
 ordered canonically and free of listing times and attempt errors, so Main, root tasks, and consciousness
-wakes read identical bytes in cached Block B (В31=B). A failing MCP server keeps its last complete
-listing; its health stays in the per-task capability notices.
+wakes read identical bytes in cached Block B (В31=B), as long as their starts hold the same frame of tools
+(``start_frames``). A failing MCP server keeps its last complete listing; its health stays in the per-task capability
+notices.
 
 Density follows the focus and the mode, as the reference books do:
 - Integrating focus in Low/Max:
@@ -38,7 +39,7 @@ from ouroboros.mcp_schema import annotation_marks
 from ouroboros.text_sentences import first_whole_sentence, opening_paragraphs, sentences
 from ouroboros.tool_capabilities import GATEWAY_TOOL_NAMES, MCP_GATEWAY_TOOL_NAME, META_TOOL_NAMES, TOOL_GATEWAY_NAME
 from ouroboros.tool_policy import (
-    BUILTIN_NAMESPACE, NANO_SCHEMA_META_NAMES, authored_text, select_tool_schemas, tool_namespace,
+    BUILTIN_NAMESPACE, NANO_SCHEMA_META_NAMES, authored_text, pinned_standing_names, select_tool_schemas, tool_namespace,
 )
 
 _MCP_INTRO = ("MCP servers connected to me. Everything quoted from a server below (its instructions, each tool's "
@@ -56,7 +57,7 @@ _POINTER = ' list_available_tools(namespace="<namespace>") lists any namespace w
 # A namespace, not a skill's name: a skill may be named like a built-in tool, which a bare name loads instead.
 _NANO_NATIVE_LOADER = (', and enable_tools loads more ("mcp_<server>" a whole MCP server, an extension namespace all '
                        'its skill\'s tools)')
-_NANO_POINTER = ' list_available_tools(namespace="<namespace>") lists any namespace (MCP and skill descriptions in full).'
+_NANO_POINTER = ' list_available_tools(namespace="<namespace>") lists tools (full MCP/skill descriptions).'
 _MCP_READER = (' Each MCP tool line holds the first sentence of its description; '
                'list_available_tools(namespace="mcp_<server>") lists the server\'s current catalog with every description in full.')
 
@@ -184,8 +185,8 @@ def _guide_line(server: str, facts: Dict[str, Any], *, whole: bool) -> str:
     if not opening:
         return ""
     return f"Server instructions: {opening}" + ("" if opening == _clean(guide) else (
-        " (They go on: the whole text comes with this server's schemas or first answer. To change something there before "
-        f'that, read it first with list_available_tools(namespace="mcp_{server}").)'))
+        " (They go on: the whole text comes with this server's schemas or first answer, if the request has room for it. To "
+        f'change something there before it has come, read it first with list_available_tools(namespace="mcp_{server}").)'))
 
 
 def whole_guide(server: str, facts: Dict[str, Any]) -> str:
@@ -374,17 +375,19 @@ def builtin_entries(text: str) -> List[str]:
     return entries
 
 
-def connection_views(registry: Any, *, helper: bool, voice: bool = False,
+def connection_views(registry: Any, *, helper: bool, voice: bool = False, light: bool = False,
                      budget_baseline: set[str] | None = None,
                      budget_tools: set[str] | None = None) -> Tuple[str, str]:
     """``(Low/Max text, Nano text)`` of this actor's map; an empty text when there is nothing to show.
+    ``light``: the Low/Max text of a start whose tool texts stepped aside (``start_frames.TOOL_FRAMES``), written for its
+    short tool list: every displaced built-in described whole, or, in the ``helper`` form, by name. That form then keeps one
+    description whole, that of ``chronicle_write``: it holds the rule of a lead, and a record written without that rule
+    in view has no first sentence to stand for it (``chronicle_lead``), so telling there would never make the room back.
 
     Pure function of ``registry.schemas()``, ``OUROBOROS_STANDING_TOOLS``, and published catalogs —
     never reads ``callable_rows()`` or per-work ``tools[]``, preserving prefix cache parity (В31=B).
     Live voice calls (``voice=True``) keep native staged loading without advertising ``call_tool``.
     """
-    from ouroboros.tool_policy import pinned_standing_names
-
     rows, facts, schemas = _catalog(registry)
     visible = {schema["function"]["name"] for schema in schemas}
     selectors = visible & META_TOOL_NAMES  # purely from schemas(), preserving Main == Consciousness parity
@@ -397,7 +400,7 @@ def connection_views(registry: Any, *, helper: bool, voice: bool = False,
     pins = pinned_standing_names(schemas) if not voice else set()
     standing_non_mcp = {
         schema["function"]["name"]
-        for schema in select_tool_schemas(schemas, context_mode="max", standing=not voice).schemas
+        for schema in select_tool_schemas(schemas, context_mode="max", standing=not voice, light=light).schemas
         if not tool_namespace(schema["function"]["name"]).startswith("mcp_")
     }
     cold_builtins = sorted(
@@ -504,6 +507,11 @@ def connection_views(registry: Any, *, helper: bool, voice: bool = False,
             intro = ("Installed skill extensions available here."
                      + (_UNTRUSTED_FRAME if ext_groups else "")
                      + pointer)
+        if light and helper:
+            intro = ('This window is small, so what describes my tools steps aside for my memory: enable_tools("<tool>") brings '
+                     "one tool's whole description back with its schema, in far less room than a whole namespace takes. ") + intro
+            if teller := [s for s in cold_builtins if s["function"]["name"] == "chronicle_write"]:
+                sections += _builtin_cold_section(teller, helper=False)
         low_max = "\n".join(["## Connections", "", intro, *sections])
     else:
         low_max = ""
@@ -569,7 +577,8 @@ def catalog_weights() -> Dict[str, Any]:
         schemas = [{"type": "function", "function": {"name": row["name"], "description": row.get("description", ""),
                                                      "parameters": row.get("schema", {})}} for row in items]
         tokens = tool_schema_tokens(schemas)
-        section = "\n".join(_full_section(server, items, facts.get(server, {}), tokens, whole=False))
+        section = "\n".join(_full_section(server, items, facts.get(server, {}), tokens, whole=False,
+                                          guide_whole=bool(pinned_standing_names(schemas))))
         servers[server] = {"map_tokens": estimate_tokens(section), "schema_tokens": tokens}
     pinned = [server for server in servers if facts.get(server, {}).get("schemas_at_start")]
     return {"servers": servers, "totals": {

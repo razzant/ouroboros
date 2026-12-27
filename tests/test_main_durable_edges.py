@@ -246,7 +246,7 @@ def test_legacy_answer_absence_is_not_replay_authority(runtime, monkeypatch, del
     assert not owner_quiz.quiz_delivery_due(legacy)
     assert not owner_quiz.claim_quiz_delivery(runtime.root, tid, 'old', force=True)
     report = server_maintenance._run_startup_task_recovery(runtime.root, runtime.root,
-                                                          skip_live_data=False, prior_worker_pids=set())
+                                                          skip_live_data=False, prior_worker_pids={})
     assert {key, coarse}.isdisjoint(obligations.members(runtime.root, 'unknowns'))
     assert tid not in report['script_blockers'] and not report['errors']
     # Boot also settles the completed task's own terminal projection. Only that
@@ -479,7 +479,7 @@ def test_unsettled_answer_is_not_a_discharge_for_an_old_address_hold(runtime, mo
     obligations.record_gap(runtime.root, key, task_id=tid, quiz_id='old', reason='publication_address_missing')
     claim = obligations.members(runtime.root, 'unknowns')[key]
     report = server_maintenance._run_startup_task_recovery(runtime.root, runtime.root,
-                                                          skip_live_data=False, prior_worker_pids=set())
+                                                          skip_live_data=False, prior_worker_pids={})
     assert obligations.members(runtime.root, 'unknowns')[key] == claim
     assert owner_quiz.quiz_states(runtime.root, tid)['old'] == question
     assert (tid in report['script_blockers']) is not confirmed

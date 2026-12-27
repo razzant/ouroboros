@@ -16,6 +16,7 @@ import json
 import logging
 import pathlib
 from functools import cache
+from itertools import chain
 from typing import Any, Callable, Dict, Optional
 
 from ouroboros import dialogue_store as ds
@@ -36,9 +37,10 @@ from ouroboros.gateway.history_paging import (
     HistoryCursorError, RegistryUnavailable, deferred_before, delivered_history_gaps, history_page_coverage, history_page_tokens, progress_quota_predicate,
     replay_evidence_rows, room_lens, room_view_fingerprint, select_history_page,
     latest_arrival, notes_stamp, parse_around, QUESTION_EVIDENCE_KINDS, QUESTION_HISTORY_KINDS, show_rows,
-    chat_quota_predicate, IMPORTING, PROJECTION_FAILED, _PROBE_ROWS, _RECENT_WINDOW_BYTES, _RECENT_WINDOW_ROWS,
+    chat_quota_predicate, window_metadata, IMPORTING, PROJECTION_FAILED, _PROBE_ROWS, _RECENT_WINDOW_BYTES, _RECENT_WINDOW_ROWS,
 )
 from ouroboros.gateway.history_deliveries import delivery_fields
+from ouroboros.gateway.history_lineage import quiet_helpers
 from ouroboros.gateway.history_live import LIVE
 from ouroboros.gateway.history_response import make_history_endpoint
 from ouroboros.cost_projection import carry_cost_meta, live_root_cost_projection
@@ -906,10 +908,10 @@ def _collect_chat_rows(
             if role == "assistant" and entry.get("terminal_origin"):  # a child's own report, as its ending's notice names it
                 rec.update(delivery_id=str(entry.get("delivery_id") or ""), terminal_origin=str(entry["terminal_origin"]))
             _copy_task_summary_metadata(rec, entry)
-            # Lineage, the origin label, the host's card placement (card_row / card_row_id), a late-review row's evidence (#1369),
-            # a call's spoken provenance (its caption identity) and the row it is a later version of replay verbatim, or are absent.
+            # Lineage, the origin label, the host's card placement (card_row / card_row_id), a late-review row's evidence (#1369), a call's spoken
+            # provenance (its caption identity), the row it is a later version of and what its model received of each owner file replay verbatim.
             rec.update({field: entry[field] for field in (*SUBAGENT_MESSAGE_FIELDS, "initiator", "continue_requester", "place_origin", "convertible_to_project", "main_message_sent",
-                        "card_row", "card_row_id", "card_row_revision", "about_work_task_id", "late_evidence", "narration", "spoken", "version_of") if field in entry})
+                        "card_row", "card_row_id", "card_row_revision", "about_work_task_id", "late_evidence", "narration", "spoken", "version_of", "attachment_access") if field in entry})
             rec.update(notice_view(entry, chat_path.parent.parent, stop_notices=stop_receipts))
             combined.append(rec)
         show_rows(_chat_entries, show, stream_gaps, "chat")
@@ -1352,38 +1354,6 @@ def _apply_window_quotas(
     )
 
 
-def _window_metadata(
-    stream_limits: tuple[tuple[int, int, bool], ...],
-    rows_dropped: bool,
-    lineage_truncated: bool,
-    stream_gaps: Optional[Dict[str, set[str]]] = None,
-    importing: tuple = (),
-) -> Dict[str, Any]:
-    """Additive window metadata (perf2 P3; frozen contract extended explicitly).
-
-    The reader learns WHETHER this window is the complete reachable history
-    and WHAT bounded it. Excess matching rows mean quota slicing. A requested
-    stream can also stop short of its start at its quota or read ceiling ("quota").
-    A zero quota requests no rows. Other bounds are the lineage cap ("lineage_cap"),
-    a stream gap (``<stream>_<gap>``) or the archive import's frontier
-    (``<stream>_importing``: older rows exist and are not readable yet). The client
-    gates its "Load older" affordance on this instead of guessing; no existing
-    field changes meaning."""
-    stream_limited = any(
-        rows > quota or (quota != 0 and not reached_start)
-        for rows, quota, reached_start in stream_limits
-    )
-    truncated_by = ["quota"] if rows_dropped or stream_limited else []
-    if lineage_truncated:
-        truncated_by.append("lineage_cap")
-    for stream in ("chat", "progress"):
-        for gap in (*sorted((stream_gaps or {}).get(stream, set())), *([IMPORTING] if stream in importing else [])):
-            cause = f"{stream}_{gap}"
-            if cause not in truncated_by:
-                truncated_by.append(cause)
-    return {"complete": not truncated_by, "truncated_by": truncated_by}
-
-
 def _assemble_history_response(
     data_dir: pathlib.Path,
     thread_id: int,
@@ -1520,14 +1490,17 @@ def _render_history_response(
         parent_chat = rooms(parent) or rooms.lineage(parent).get("chat_id")
         if parent_chat is not None and row_matches_thread.evidence_matches(parent_chat, {"task_id": parent}):
             evidence_anchors.setdefault(parent, str(row.get("ts") or ""))
+
+    def in_room(task_id):  # whether a card of this task belongs in this room
+        return row_matches_thread.evidence_matches(rooms(task_id) or thread_id, {"task_id": task_id})
+
     timed(
         "truth", _annotate_terminal_task_truth, messages, data_dir, result_cache=result_cache,
         floor=floor, anchored_children=anchored_children,
         historical_terminals=historical_terminals, ending_rows=ending_rows,
         deferred_lineage=deferred_lineage,
         evidence_anchors=evidence_anchors,
-        evidence_scope=lambda task_id: row_matches_thread.evidence_matches(
-            rooms(task_id) or thread_id, {"task_id": task_id}),
+        evidence_scope=in_room,
         exact_row=(page.get("anchor") or {}).get("history_id", "") if exact else "",  # the exact target, not its room
     )
     for source in ("chat", "progress"):
@@ -1553,8 +1526,15 @@ def _render_history_response(
             message["model_waits"] = {key: served_wait(row, roles) for key, row in waits.items()}
     messages.extend(replay_evidence_rows(messages, replay_evidence))
     reads = result_cache[_READS]
+    quiet, teams = [], None
+    if recent:  # read before ``partial`` is known, since a failed read decides it; sent after the tokens, which skip them
+        carded = {str(row.get("presentation_owner_task_id") or row.get("task_id") or "") for row in messages
+                  if row.get("system_type") not in (*alone, *QUESTION_EVIDENCE_KINDS)} - {""}
+        quiet, teams = timed("truth", quiet_helpers, reads, rooms, thread_id,
+                             chain(filter(in_room, carded), evidence_anchors), carded, _LINEAGE_CAP)
     partial = reads.failed or reads.projection_failed or PROJECTION_FAILED in (chat_gaps | progress_gaps)
     tokens = history_page_tokens(page, messages, reads, partial)
+    messages.extend(quiet)
     stream_gaps = delivered_history_gaps(data_dir, page, {
         "chat": chat_gaps | selections["chat"][2], "progress": progress_gaps | selections["progress"][2]})
     if not classified and not named:  # direct-address reads can miss rows a Project would inherit
@@ -1566,7 +1546,7 @@ def _render_history_response(
             gaps.add(PROJECTION_FAILED)
     if partial:  # a read that failed part-way is read whole again, never continued: no settlement is answered either
         tokens.pop("after_cursor", None)
-    window = _window_metadata(
+    window = window_metadata(
             (
                 (chat_quota_rows, n_human, selections["chat"][1] == 0),
                 (progress_quota_rows, n_progress, selections["progress"][1] == 0),
@@ -1582,7 +1562,7 @@ def _render_history_response(
         window["truncated_by"] = window["truncated_by"] or ["quota"]
     payload = {
         "messages": [short_gist(message) for message in messages],
-        "window": {**window, **arrival},
+        "window": {**window, **arrival, **({"teams": teams} if teams is not None else {})},
         "coverage": history_page_coverage(page, stream_gaps),
         **tokens, **({"profile_scope": profile_scope} if profile_scope else {}),  # the generation's frozen scope (#3294)
     }

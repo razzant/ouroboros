@@ -185,8 +185,9 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # R4 (2026-12-25): both aliases' opening says the two calls, what each takes and which paths, and leaves the panel rule
     # to reviewers and reason; preflight_reviewer, author_disposition and continue_seats say their own facts once. Words
     # only, the structure is unchanged from b43f96b9….
+    # #5070: only preflight_reviewer in both aliases changed from e6f4bd3f…: stopping copy preparation ends the call.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "e6f4bd3fc84f0509ee3a2d5e8ba54d58659f45783876ed354a4da2261e7aab21"
+        "143bba96f358e3b0a9080ece0431512cd99adc56ffb4543c4422b7a4b14a8442"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

@@ -339,8 +339,19 @@ def test_apply_runtime_provider_defaults_cloudru_only_elevates_to_direct():
     gets cloudru:: proposals for every slot, so they can fully use Ouroboros with only a
     Cloud.ru key."""
     normalized = _loaded({"CLOUDRU_FOUNDATION_MODELS_API_KEY": "cr-key"})
-    assert normalized["OUROBOROS_MODEL"].startswith("cloudru::")
-    assert "OUROBOROS_MODEL_HEAVY" not in normalized
+    assert [normalized[key] for key in _SLOTS] == ["cloudru::zai-org/GLM-5.3"] * 3
+    assert "OUROBOROS_MODEL_HEAVY" not in normalized and "OUROBOROS_MODEL_DEEP_SELF_REVIEW" not in normalized
+    assert set(_factory_pool_models(normalized)) == {"cloudru::zai-org/GLM-5.3"}
+
+
+def test_cloudru_keeps_saved_slots_and_a_saved_heavy_it_never_shipped():
+    """GLM-5.3 is proposed for the slots now, but no release shipped it as Heavy: a saved one is somebody's choice."""
+    previous, proposed = "cloudru::zai-org/GLM-4.7", "cloudru::zai-org/GLM-5.3"
+    normalized = _loaded({"CLOUDRU_FOUNDATION_MODELS_API_KEY": "cr-key", **dict.fromkeys(_SLOTS, previous),
+                          "OUROBOROS_MODEL_HEAVY": proposed})
+    assert [normalized[key] for key in _SLOTS] == [previous] * 3
+    rows = resolve_configured_subagents(normalized).config.items
+    assert [row.route.target_id for row in rows if row.subagent_id == "legacy-heavy"] == [proposed]
 
 
 def test_cloudru_only_factory_pool_stays_on_cloudru():

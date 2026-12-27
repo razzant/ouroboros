@@ -18,9 +18,18 @@ def image_placeholder(block, *, reader_available=True):
     head, view = ((f'image not in view, a message shows at most {MAX_LIVE_IMAGE_BLOCKS} attached pictures', 'view') if why == PAST_LIMIT
                   else ('image evicted', 're-view'))
     return {'type': 'text', '_evicted_image': why, '_caption': caption, '_source_path': source,
+            **({'_admitted_path': block['_admitted_path']} if block.get('_admitted_path') else {}),
             'text': (f'[{head}' + (f': {caption}' if caption else '')
             + ((f'; {view}: view_image path={source}' if reader_available else f'; path={source}')
                if source else '') + ']')}
+
+
+def admitted_path(messages, path):
+    """The file whose bytes ``path`` holds: a retained copy read again stands for the one it was made of."""
+    made_of = {block['_admitted_path'] for row in messages or () if isinstance(row.get('content'), list)
+               for block in row['content'] if isinstance(block, dict) and block.get('_source_path') == path
+               and block.get('_admitted_path')}
+    return made_of.pop() if len(made_of) == 1 else path
 
 
 def render_image_placeholders(rows, *, reader_available=True):

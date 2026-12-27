@@ -58,6 +58,9 @@ def fixture_receiver(evidence, nonce):
             self.wfile.write(json.dumps(body).encode())
 
         def do_GET(self):
+            if self.path == '/receipt':
+                self.answer(200, self.server.receipt)
+                return
             self.answer(200 if self.path == '/v1/models' else 404,
                         {'object': 'list', 'data': [{'id': 'native-qualification-inert', 'object': 'model'}]}
                         if self.path == '/v1/models' else {'error': 'fixture route not supported'})
@@ -82,6 +85,7 @@ def fixture_receiver(evidence, nonce):
             pass
 
     receiver = ThreadingHTTPServer(('127.0.0.1', 0), Receiver)
+    receiver.receipt = {}  # the completion's own answer, once there is one: the witness hands it to the live page
     threading.Thread(target=receiver.serve_forever, daemon=True).start()
     return receiver, received, unexpected
 
@@ -105,15 +109,20 @@ def complete_setup(port, base_url, evidence):
     with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/onboarding', timeout=10) as response:
         (evidence / 'setup-readiness.json').write_text(json.dumps({'status': response.status}))
         assert response.status == 204, 'Completed fixture must be structurally configured'
+    return result
 
 
 def install_witness(page, receiver_port, nonce, evidence):
+    """Setup standing over the main page, then the main page without it, each told once by the page that shows it.
+
+    Only the setup page's own message ends setup: the frame posts the receipt to its live parent as the wizard does,
+    and the parent takes its overlay down and reloads. The suffix is in the file, so the reloaded page has it too."""
     original = page.read_text()
     # Keep the original UI. In particular, never dismiss its blocking overlay.
     suffix = """<script>
     (() => {
-        function visible(node) {
-            if (!node || !node.innerText.trim()) return false;
+        function visible(node, text = node?.innerText) {
+            if (!node || !text?.trim()) return false;
             const box = node.getBoundingClientRect(), style = getComputedStyle(node);
             return box.width > 0 && box.height > 0 && box.bottom > 0 && box.right > 0 &&
                 box.top < innerHeight && box.left < innerWidth &&
@@ -125,18 +134,39 @@ def install_witness(page, receiver_port, nonce, evidence):
                 document.querySelector('#primary-sidebar').innerText.includes('Main Chat') &&
                 visible(document.querySelector('#content'));
         }
-        let busy = false;
+        const painted = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const tell = (facts) => fetch('http://127.0.0.1:PORT/bridge', {method:'POST',
+            body:JSON.stringify({nonce:'NONCE', title:document.title, href:location.href, ...facts})});
+        let busy = false, told = false, handed = false;
+        async function setup(frame) {
+            const page = frame.contentDocument;
+            // The wizard's own control: the page's static heading stands also when its module never ran.
+            if (handed || page?.readyState !== 'complete' || !visible(frame, 'frame') || !visible(page.querySelector('#next-btn'))) return;
+            if (!told) {
+                await painted();
+                await tell({setup_visible:true, setup_href:frame.contentWindow.location.href,
+                    parent_bridge:typeof frame.contentWindow.parent.pywebview.api.open_external_url,
+                    text:page.body.innerText.slice(0,2000)});
+                told = true;
+                return;
+            }
+            const receipt = await (await fetch('http://127.0.0.1:PORT/receipt')).json();
+            if (!receipt.ok) return;
+            handed = true;
+            new frame.contentWindow.Function('receipt', `parent.postMessage({type:'ouroboros:onboarding-complete',
+                restart_required:receipt.restart_required}, location.origin)`)(receipt);
+        }
         const witness = setInterval(async () => {
-            if (busy || !window.pywebview?.api?.shell_info || !ready()) return;
+            const frame = document.querySelector('#onboarding-overlay iframe');
+            if (busy || !window.pywebview?.api?.shell_info || !(frame || ready())) return;
             busy = true;
             try {
+                if (frame) return await setup(frame);
                 await document.fonts.ready;
-                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                await painted();
                 const info = await window.pywebview.api.shell_info();
                 if (!ready()) return;
-                await fetch('http://127.0.0.1:PORT/bridge', {method:'POST',
-                    body:JSON.stringify({nonce:'NONCE', info, title:document.title, href:location.href,
-                        overlay_absent:true, main_visible:true, text:document.body.innerText.slice(0,2000)})});
+                await tell({info, overlay_absent:true, main_visible:true, text:document.body.innerText.slice(0,2000)});
                 clearInterval(witness);
             } finally { busy = false; }
         }, 200);
@@ -145,6 +175,13 @@ def install_witness(page, receiver_port, nonce, evidence):
     page.write_text(original + suffix)
     (evidence / 'bridge-instrumentation.html').write_text(suffix)
     return original
+
+
+def assert_setup(proof, port):
+    """Setup stands in the main window's own page, and its frame reaches that window's bridge for sign-in links."""
+    assert proof.get('setup_visible') is True and proof.get('parent_bridge') == 'function', proof
+    assert proof.get('href') == f'http://127.0.0.1:{port}/', proof
+    assert proof.get('setup_href') == f'http://127.0.0.1:{port}/onboarding', proof
 
 
 def assert_bridge(proof, source, revision, port):
@@ -338,12 +375,16 @@ def one_case(appimage, state, evidence, *, source=False, display=True, native=Tr
         if configured:
             refresh_fixture_endpoint(settings_path, base_url, evidence)
             if native:
-                # Configured launches skip Setup; Main can load before health is read.
+                # Main can load before health is read.
                 original = install_witness(page, receiver.server_port, nonce, evidence)
         with (evidence / 'stdout.log').open('w') as log:
             process = subprocess.Popen(command or [str(appimage)], env=env, stdout=log, stderr=subprocess.STDOUT)
             launcher_pid = wait_for(lambda: int(pid_file.read_text()), 'launcher pid', process=process)
             port = wait_for(lambda: int(port_file.read_text()), 'server port', process=process)
+            if native and not configured:
+                # The checkout exists since this start's bootstrap; the launcher opens Main only after its own health
+                # proof and setup probe, so the page it loads already carries the witness.
+                original = install_witness(page, receiver.server_port, nonce, evidence)
             def health():
                 with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health', timeout=2) as response:
                     return json.load(response)
@@ -353,22 +394,21 @@ def one_case(appimage, state, evidence, *, source=False, display=True, native=Tr
                 assert 'Loading managed source launcher through' in (state / 'data/logs/launcher.log').read_text()
             if native:
                 wm_class = 'Launcher.py' if source else 'Ouroboros.bin'
-                if not configured:
-                    setup = wait_for(lambda: find_window('Ouroboros — Setup', evidence, launcher_pid, wm_class),
-                                     'Setup', process=process)
-                    (evidence / 'setup-identity.json').write_text(json.dumps(setup, indent=2))
-                    (evidence / 'setup-title.txt').write_text(setup['title'], encoding='utf-8')
-                    run('import', '-window', str(setup['id']), str(evidence / 'setup-window.png'))
-                    original = install_witness(page, receiver.server_port, nonce, evidence)
-                    complete_setup(port, base_url, evidence)
-                    # Ask Openbox for an ordinary WM close; XDestroyWindow bypasses GTK cleanup.
-                    run('wmctrl', '-ic', hex(setup['id']))
                 version = (state / 'app/repo/VERSION').read_text().strip()
-                identity = wait_for(lambda: find_window(f'Ouroboros v{version}', evidence, launcher_pid, wm_class),
-                                    'Main window', process=process)
+                main_window = lambda: find_window(f'Ouroboros v{version}', evidence, launcher_pid, wm_class)
+                told = lambda fact: next((data for data in received if data.get(fact)), None)
+                identity = wait_for(main_window, 'Main window', process=process)
                 (evidence / 'main-identity.json').write_text(json.dumps(identity, indent=2))
                 window = str(identity['id'])
-                proof = wait_for(lambda: received[0] if received else None, 'real MainApi shell_info roundtrip', process=process)
+                if not configured:
+                    setup = wait_for(lambda: told('setup_visible'), 'setup over the main page', process=process)
+                    (evidence / 'setup.json').write_text(json.dumps(setup, indent=2))
+                    assert_setup(setup, port)
+                    assert not find_window('Ouroboros — Setup', evidence, launcher_pid, wm_class), 'a second window'
+                    run('import', '-window', window, str(evidence / 'setup-window.png'))
+                    receiver.receipt = complete_setup(port, base_url, evidence)
+                proof = wait_for(lambda: told('overlay_absent'), 'real MainApi shell_info roundtrip', process=process)
+                assert main_window()['id'] == identity['id'], 'setup ended in the window it began in'
                 (evidence / 'bridge.json').write_text(json.dumps(proof, indent=2))
                 assert_bridge(proof, source, run('git', '-C', str(state / 'app/repo'), 'rev-parse', 'HEAD'), port)
                 geometry = run('xwininfo', '-id', window)
@@ -385,6 +425,7 @@ def one_case(appimage, state, evidence, *, source=False, display=True, native=Tr
                     assert matches and all('/_internal/linux-gtk/' in r['exe'] for r in matches), helper
                 assert any(r['environment'].get('OUROBOROS_PRESENTATION') == 'desktop_window' for r in records)
                 tracked = descendants(process.pid)
+                # Ask Openbox for an ordinary WM close; XDestroyWindow bypasses GTK cleanup.
                 run('wmctrl', '-ic', hex(identity['id']))
             else:
                 records = process_evidence(process.pid, evidence)

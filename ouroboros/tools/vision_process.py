@@ -97,12 +97,13 @@ _RECEIPT = _object({
 })
 _RESULT = _object({
     **_RECEIPT["properties"],
-    "kind": {"enum": ["success", "model", "not_dispatched", "send_refused", "interrupted", "error"]},
+    "kind": {"enum": ["success", "model", "not_dispatched", "send_refused", "media_refused", "interrupted", "error"]},
     "text": _STRING, "usage": _DICT, "ledger_attempt_ids": {"type": "array", "items": _STRING},
     "error": _STRING, "problem": _DICT, "operation_id": _STRING,
     "model_role": _STRING, "route": _DICT, "unknown": {"type": "boolean"},
     "control_reason": _STRING, "model_result": {"type": ["object", "null"]},
 })
+_RESULT["properties"]["query"] = _DICT  # what a failed call carried (``LLMClient.vision_query``'s receipt), when it says
 
 
 def _read_receipt(value: Any, receipt_id: str, *, terminal: bool = False) -> dict:
@@ -121,13 +122,21 @@ def _read_receipt(value: Any, receipt_id: str, *, terminal: bool = False) -> dic
         status = problem.get("context", {}).get("httpStatus", 0)
         if type(status) is not int:
             raise ValueError("VLM typed HTTP status must be an integer")
-        if value["kind"] == "not_dispatched" and (value["unknown"] or capture is None or capture["state"] != "released"):
-            raise ValueError("VLM non-dispatch requires its released physical attempt receipt")
         if custody and custody["operation_id"] and custody["operation_id"] != value["operation_id"]:
             raise ValueError("VLM terminal error belongs to another model operation")
-    if terminal and value["kind"] == "send_refused" and (value["unknown"] or value["control_reason"] != "deadline"
-                                                         or (capture is not None and capture["state"] != "released")):
-        raise ValueError("A refused VLM send names its own window and holds no open physical attempt")
+    # A child that lost its capture still names what it admitted, each before a create: the reservation its id
+    # (``usage_accounting.reserve_attempt``), the operation its custody (``_ModelInvocation._receive``).
+    if terminal and value["kind"] in {"not_dispatched", "send_refused"} and (value["unknown"] or (
+            capture["state"] != "released" if capture else
+            custody or value["operation_id"] or value["ledger_attempt_ids"])):
+        raise ValueError("VLM non-dispatch requires its released physical attempt receipt, or no attempt at all")
+    if terminal and value["kind"] == "send_refused" and value["control_reason"] != "deadline":
+        raise ValueError("A refused VLM send names its own window")
+    if terminal and value["kind"] == "media_refused" and (
+            not value["error"] or value["unknown"] or custody or value["operation_id"] or value["control_reason"]
+            or (capture is not None and capture["state"] != "released")
+            or set(value["ledger_attempt_ids"]) - ({capture["attempt_id"]} if capture else set())):
+        raise ValueError("An original's local refusal cannot have dispatched a model operation")
     return value
 
 
@@ -140,6 +149,17 @@ def _restore_capture(raw: dict | None) -> PhysicalAttemptCapture | None:
     if values["physical_context"] is not None:
         values["physical_context"] = PhysicalAttemptContext(**values["physical_context"])
     return PhysicalAttemptCapture(**values)
+
+
+def _capture_row(capture: Any) -> dict | None:
+    """The physical attempt as IPC carries it, with the image digests only this process kept
+    (``vision_routing.candidate_images``); a candidate nobody recorded stays unknown, never an empty set."""
+    from ouroboros.vision_routing import candidate_images
+
+    if not isinstance(capture, PhysicalAttemptCapture):
+        return None
+    digests = candidate_images(capture)
+    return {**asdict(capture), "candidate_image_digests": None if digests is None else sorted(digests)}
 
 
 def _private_json(path: Path, value: dict) -> None:
@@ -158,6 +178,7 @@ def child_main(payload_path: str) -> None:
     from ouroboros.llm_claudexor import ClaudexorModelError, ClaudexorModelNotDispatched
     from ouroboros.model_concurrency import owner_action_calls
     from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.tools.vision_media import MediaRecipientChanged
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
     payload_file = Path(payload_path)
@@ -181,10 +202,9 @@ def child_main(payload_path: str) -> None:
         if projected == receipted_custody:
             return
         custody = projected
-        capture = last_physical_attempt_capture()
         _private_json(payload_file.with_name("receipt.json"), {
             "receipt_id": receipt_id, "custody": custody,
-            "capture": asdict(capture) if capture else None,
+            "capture": _capture_row(last_physical_attempt_capture()),
         })
         receipted_custody = custody  # A failed write stays eligible at the next observation.
 
@@ -214,6 +234,9 @@ def child_main(payload_path: str) -> None:
         except BaseException as exc:
             envelope["kind"] = "error"
             envelope["error"] = f"{type(exc).__name__}: {exc}"
+            envelope["query"] = getattr(exc, "vision_query_receipt", None) or {}
+            if isinstance(exc, MediaRecipientChanged):
+                envelope.update(kind="media_refused", error=str(exc))
             if subscription and isinstance(exc, PhysicalDispatchInterrupted):
                 refused = getattr(exc, "physical_attempt_capture", None)
                 if exc.control_reason != "deadline":  # a real control read here keeps its rail at the parent
@@ -233,12 +256,10 @@ def child_main(payload_path: str) -> None:
                                 unknown=getattr(cause, "code", "") == "model_outcome_unknown",
                                 control_reason=getattr(exc, "control_reason", ""),
                                 usage=getattr(exc, "usage", {}), model_result=getattr(exc, "model_result", None))
-            capture = getattr(exc, "physical_attempt_capture", None)
-            envelope["capture"] = asdict(capture) if isinstance(capture, PhysicalAttemptCapture) else None
+            envelope["capture"] = _capture_row(getattr(exc, "physical_attempt_capture", None))
             envelope["ledger_attempt_ids"] = list(getattr(exc, "ledger_attempt_ids", []))
         else:
-            capture = last_physical_attempt_capture()
-            envelope["capture"] = asdict(capture) if capture else None
+            envelope["capture"] = _capture_row(last_physical_attempt_capture())
         envelope["ledger_attempt_ids"] = list(dict.fromkeys([*attempts, *envelope["ledger_attempt_ids"]]))
     envelope["custody"] = custody
     # Stdout is the terminal channel of our own tracked child. A failed sidecar
@@ -271,6 +292,7 @@ def _unknown(receipt_id: str, receipt_path: Path, role: str, reason: str):
 def _decode_terminal(value: dict, receipt_id: str) -> tuple[str, dict]:
     from ouroboros.llm_claudexor import ClaudexorModelError, ClaudexorModelNotDispatched
     from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.tools.vision_media import MediaRecipientChanged
 
     data = _read_receipt(value, receipt_id, terminal=True)
     capture = _restore_capture(data["capture"])
@@ -282,7 +304,9 @@ def _decode_terminal(value: dict, receipt_id: str) -> tuple[str, dict]:
         if attempts or "ledger_attempt_ids" in data["usage"]:
             data["usage"]["ledger_attempt_ids"] = attempts
         return data["text"], data["usage"]
-    if data["kind"] in {"error", "send_refused"}:  # a tool failure; no task control a waiter could rewrap
+    if data["kind"] == "media_refused":
+        error = MediaRecipientChanged(data["error"])
+    elif data["kind"] in {"error", "send_refused"}:  # a tool failure; no task control a waiter could rewrap
         error = RuntimeError(data["error"])
     else:
         problem = data["problem"]
@@ -298,6 +322,7 @@ def _decode_terminal(value: dict, receipt_id: str) -> tuple[str, dict]:
         error.physical_attempt_capture = capture
     error.ledger_attempt_ids = data["ledger_attempt_ids"]
     error.usage = data["usage"]
+    error.vision_query_receipt = data.get("query") or {}
     if data["model_result"] is not None:
         error.model_result = data["model_result"]
     raise error
@@ -364,6 +389,7 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool, **kw
                     adopt_physical_attempt_capture(capture)
                 error.ledger_attempt_ids = value["ledger_attempt_ids"]
                 error.usage = value["usage"]
+                error.vision_query_receipt = value.get("query") or {}
                 raise error
             return _decode_terminal(value, receipt_id)
         except subprocess.TimeoutExpired as exc:

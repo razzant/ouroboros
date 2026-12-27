@@ -148,7 +148,7 @@ export function focusSettingRow(panel, id, free = focusWaits()) {
     const fold = node.closest('details');
     if (fold) fold.open = true;
     node.scrollIntoView?.({ block: 'center' });
-    const control = node.matches('[data-setting-door]') ? node : node.querySelector('[data-setting-control], [data-setting-value], button');
+    const control = node.matches('[data-setting-door]') ? node : node.querySelector('[data-setting-control], [data-setting-value]') || node.querySelector('button');
     if (free()) control?.focus?.({ preventScroll: true });
     return true;
 }

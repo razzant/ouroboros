@@ -204,6 +204,28 @@ def emit_main_live_log(event_queue: Optional[queue.Queue], payload: Dict[str, An
     timed("event_put", emit_log_event, event_queue, {"ts": now(), **payload}, log_label="LLM live")
 
 
+def emit_empty_response(
+    event_type: str, *, event_queue: Optional[queue.Queue], drive_logs: pathlib.Path,
+    base: Dict[str, Any], task_type: str, details: Dict[str, Any], now: Callable[[], str],
+) -> None:
+    """Emit the live log + durable event for an empty/incomplete LLM response.
+
+    ``details`` carries the durable-event-only payload: content, tool_calls,
+    request_ref, response_ref.
+    """
+    content = details.get("content")
+    tool_calls = details.get("tool_calls")
+    emit_main_live_log(event_queue, {"type": event_type, "task_type": task_type, **base}, now=now)
+    append_jsonl(drive_logs / "events.jsonl", {
+        "ts": now(), "type": event_type,
+        **base,
+        "raw_content": repr(content)[:500] if content else None,
+        "raw_tool_calls": repr(tool_calls)[:500] if tool_calls else None,
+        "request_ref": (details.get("request_ref") or {}).get("manifest_ref"),
+        "response_ref": (details.get("response_ref") or {}).get("manifest_ref"),
+    })
+
+
 def emit_main_round_finished(
     event_queue: Optional[queue.Queue], drive_logs: pathlib.Path, facts: Dict[str, Any], live_identity: Dict[str, Any], *,
     usage: Dict[str, Any], message: Dict[str, Any], context_fit_fields: Dict[str, Any], rounds: int, now: Callable[[], str],
@@ -852,6 +874,7 @@ def record_main_response(
     from ouroboros.transport_custody import attempt_end_known
 
     accumulated_usage[PROCESSING_LAST_KEY] = usage.get("processing")
+    recipient = usage.pop("_media_recipient", None)  # whom a Claudexor reply's originals reached: this call's fact only
     response_ref = persist(
         drive_root,
         task_id=task_id,
@@ -903,6 +926,8 @@ def record_main_response(
                 **({"processing_preference": physical.processing_preference}
                    if hasattr(physical, "processing_preference") else {}),
             } if bound and physical.state == "settled" else {}),
+            **({"media_recipient": dict(recipient)}  # the settled physical reply's own receipt (``accepted_recipient``)
+               if bound and physical.state == "settled" and isinstance(recipient, dict) and recipient.get("key") else {}),
             **wire,
         },
         model=model, display_model=display_model, provider=provider,

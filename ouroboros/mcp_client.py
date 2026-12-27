@@ -1477,7 +1477,7 @@ class MCPManager:
                 raise  # caller control is not a provider error; exited() already settled proven no-send custody
             timed_out = isinstance(exc, (asyncio.TimeoutError, TimeoutError))  # distinct before Python 3.11
             if mcp_catalog.call_answered(exc):
-                mcp_catalog.note_call(cfg, ok=True, method=tool.raw_name)
+                self.discovery.answered(cfg, tool.raw_name, getattr(ctx, "event_queue", None))
                 marker = "MCP_TOOL_TIMEOUT" if timed_out else "MCP_TOOL_ERROR"
                 detail = _model_facing_result(cfg, tool.raw_name, f"⚠️ {marker}: " + _exception_text(exc, masks[-1], after_mcp_answer=True))
                 note = ("The MCP server answered the tool call, but the client could not finish handling its response. "
@@ -1528,8 +1528,8 @@ class MCPManager:
                               producer_text=detail if note else None, host_annotations=note,
                               meta={"dynamic_provider": True, "mcp_call_not_sent": not_sent or closing,
                                     "operation_outcome": "completed_no_effect" if not_sent else "unknown"})
-        # The remote call is complete here; projecting it never turns it into a failure.
-        mcp_catalog.note_call(cfg, ok=True, method=tool.raw_name)  # the server answered (an isError answer is an answer)
+        # The remote call is complete here; projecting it never turns it into a failure. An isError answer is an answer.
+        self.discovery.answered(cfg, tool.raw_name, getattr(ctx, "event_queue", None))
         if result.status == "ok" and getattr(ctx, "drive_root", None):  # a post I made as an account: never my human's
             from ouroboros.own_sends import record_result
             from ouroboros.tool_access import canonical_data_root

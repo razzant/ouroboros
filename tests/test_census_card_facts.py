@@ -81,6 +81,51 @@ def test_moved_work_uses_narration_and_incremental_counts_without_history_reads(
     assert reads == []  # new task signature refreshes the memo, without a history replay
 
 
+def _run_said(*parts, **extra):
+    """One observation of a delegated run as its progress frame carries it (``delegate_activity``)."""
+    return {"v": 1, "task_id": "kid", "run_id": "run-1", "after_seq": 0, "through_seq": 9,
+            "source": {"kind": "run_events", "read_through": 9}, "parts": list(parts), **extra}
+
+
+def test_a_helpers_line_is_the_newest_of_its_own_words_and_of_the_run_it_watches(tmp_path, monkeypatch):
+    """Claude Code or Codex speaks while its helper sleeps. The helper's line follows the time each was said; a root's
+    stays its own narration, whatever run it watches."""
+    _delivery(monkeypatch, tmp_path)
+    kin = {"delegation_role": "subagent", "parent_task_id": "work", "root_task_id": "work"}
+    write_task_result(tmp_path, "work", "running", chat_id=1)
+    write_task_result(tmp_path, "kid", "running", chat_id=1, **kin)
+    _queue(monkeypatch, tmp_path, running={tid: {"task": {"id": tid, "chat_id": 1, **extra}, "attempt": 1, "started_at": 100.0}
+                                           for tid, extra in (("work", {}), ("kid", kin))})
+
+    def line(task_id):
+        rows = []
+        _chat_activities_snapshot_safe(tmp_path, {}, direct_turns=[], decision_owners=rows)
+        [row] = [row for row in rows if row["activity_id"] == task_id]
+        return row["last_line"], row["last_line_at"]
+
+    def heard(second, activity, task_id="kid", lineage=kin):
+        message_bus.send_with_budget(1, "\U0001f4ac \U0001f6f0 delegated run run-1", is_progress=True, task_id=task_id, narration=False,
+                                     progress_meta={**lineage, "delegated_activity": {**activity, "task_id": task_id}},
+                                     ts=f"2026-10-16T12:00:{second:02d}Z")
+
+    said = lambda text: {"kind": "message", "actor": "codex/a01", "text": text}  # noqa: E731
+    heard(5, _run_said(said("Reading the queue."), said("Found the double requeue."),
+                       {"kind": "thinking", "actor": "codex/a01", "text": "maybe a race"}))
+    assert line("kid") == ("Found the double requeue.", "2026-10-16T12:00:05Z")
+    message_bus.send_with_budget(1, "\U0001f4ac Codex has it; I wait for its tests", is_progress=True, task_id="kid", narration=True,
+                                 progress_meta=kin, ts="2026-10-16T12:00:09Z")
+    assert line("kid")[0] == "Codex has it; I wait for its tests"
+    heard(7, _run_said(said("A frame that arrived late.")))
+    heard(11, _run_said(technical={"count": 3}, latest_message={"actor": "codex/a01", "text": "Found the double requeue."}))
+    heard(12, _run_said({"kind": "problem", "actor": "codex/a01", "text": "exit 1"}))
+    assert line("kid") == ("Codex has it; I wait for its tests", "2026-10-16T12:00:09Z"), "nothing newer was said"
+    heard(13, _run_said(said("**All** 12 tests pass. " + "The log follows. " * 40)))
+    text, at = line("kid")
+    assert text.startswith("All 12 tests pass. The log follows.") and len(text) <= 240 and at == "2026-10-16T12:00:13Z"
+    heard(14, _run_said(said("The root's own run speaks.")), task_id="work", lineage={"delegation_role": "root"})
+    assert line("work") == ("", "")
+
+
 @pytest.mark.parametrize(("detached", "carrier"), [(False, "direct"), (False, "running"), (True, "pending")])
 def test_detached_is_a_durable_fact_independent_of_carrier(tmp_path, monkeypatch, carrier, detached):
     task = {"id": "work", "chat_id": 1, "_is_direct_chat": True, "detached": True,

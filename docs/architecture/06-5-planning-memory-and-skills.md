@@ -9,7 +9,7 @@ Four reviews judge four subjects: the review of a plan judges an intention, that
 `plan_task` keeps one record of the plan for each task and can ask other models, the council, about it. The council discusses and does not vote, because the plan is my judgment and the council is advice (BIBLE P3). No work needs a plan.
 
 - **Write.** `goal`, `done_when`, `affected_paths` and `plan` add a revision, free of charge. The first one must name the files the work will change, or give an empty list.
-- **Ask.** `ask="council"` asks the review pool: the rows of the list of helpers that my human marked Reviewer and left on, or my Main model if no row is marked. A list asks exactly the rows it names. Only an ask and the choice to continue a stopped reviewer cost money.
+- **Ask.** `ask="council"` asks the review pool: the rows of the list of helpers that my human marked Reviewer and left on, or my Main model if there is none. A list asks exactly the rows it names. A row on Auto works at the top of my human's effort range unless I name another level in `reviewer_effort`. Only an ask and the choice to continue a stopped reviewer cost money.
 - **Read.** Without arguments the tool collects the answers that have arrived and shows the open objections.
 
 An ask is finished when all its reviewers from the pool have finished. Any other row I name is an adviser: its objections are recorded, but as a rule the ask does not wait for it. The subject of a plan is one folder, first of all the workspace of the task or the folder of its room.
@@ -26,9 +26,9 @@ Each reviewer gets, among other things, the task, my human's words, the room, th
 
 For a plan that changes my body the host adds `BIBLE.md`, the invariants (§10), the frozen contracts (§11) and the chapters that own the files. What does not fit into a packet is named (`books_left_out`). Of `docs/DESIGN.md` only the headings are given, so for a reviewer without tools I attach the sections that matter.
 
-**Evidence.** In `attach` I list files, results of tasks (`task:<id>`) and rooms (`chat:<id>`), whole or in part. A file may be any that I can read myself, but from my runtime data only one of this task. A file named like a store of credentials, such as `.env`, is left out, and a web address is not fetched. The prompt shows the first 40,000 bytes of an item that I attach whole, and a reviewer with tools can read on in it. All evidence together may take 120,000 bytes. What no longer fits is not attached, so I name the most important first.
+**Evidence.** In `attach` I list files, results of tasks (`task:<id>`) and rooms (`chat:<id>`), whole or in part. A file may be any that I can read myself, but from my runtime data only one of this task. A file named like a store of credentials, such as `.env`, is left out, and a web address is not fetched. The prompt shows the first 40,000 bytes of an item that I attach whole; only in a file can a reviewer with tools read on. All evidence together may take 120,000 bytes. What no longer fits is not attached, so I name the most important first.
 
-**Live files or a copy.** A reviewer that may write gets a private copy of a Git folder, frozen for this ask. Any other reviewer with tools reads the live files, so what I change meanwhile reaches it. While a reviewer may still be working in its copy, a new ask that would let it write skips this reviewer and records it as not sent.
+**Live files or a copy.** A reviewer that may write gets a private copy of a Git folder, frozen for this ask. Any other reviewer with tools, and in a folder without Git every reviewer with tools, reads the live files, so what I change meanwhile reaches it. While a reviewer may still be working in its copy, a new ask that would let it write skips this reviewer and records it as not sent.
 
 **The room:** a reviewer gets the newest rows that fit, with my human's answers on cards. Other rooms are only named, and I may attach one. In a managed deployment the host copies the room, the evidence and the books to the engine, but only for the reviewers that it sends there.
 
@@ -40,7 +40,7 @@ Code: `tools/plan_packet.py` (the prompt), `tools/plan_body_pack.py` (the books)
 
 **An objection to a revision stands until the reviewer who raised it withdraws it.** No revision, no other reviewer and no silence closes it, or a live objection would vanish from what is reported with my final answer.
 
-**Delivery.** An ask returns when its requests are handed over. While the task runs, each answer reaches me at my next step. A background job collects what comes after the end of the task, free of charge, and marks it in the room.
+**Delivery.** An ask may return before any request goes out. Answers reach my next step. After the task ends, a background job collects late answers for free and marks them in the room.
 
 **At the finish.** A refusal, silence, a pending ask or a spent budget never holds my final answer; the host lists the open objections with it. As a rule an answer that I have not read yet is shown to me first, which costs one more step; Hurry up skips this. One hold remains outside Cyber Pro: if the plan record cannot be read, my answer waits (`[PLAN_REVIEW_HOLD]`) until the record can be read, I stop, or a limit or Wrap up forces the answer out. This can hit work without a plan. In every mode a task that a worker starts again while the record is unreadable ends with `authority_source_unavailable`.
 
@@ -64,7 +64,7 @@ Code: `tools/plan_ask.py`, `delegate_custody_reconcile.py`.
 
 One reviewer reads my whole system against my Constitution (`BIBLE.md`) and writes a report. The review gives no verdict, blocks nothing and authorises neither a change nor a publication.
 
-My human starts it with "Run review…" or `/review [row]`, I with `request_deep_self_review`; then the report goes to my human's own chat, wherever I work. The reviewer is the enabled row that the call names, or my Main model. If another deep review waits or runs, mine is dropped silently, although the tool said it will be queued. `review_change(subject=system, surface=system)` runs it inside my current task, and only there can I ask a particular question. Outside Cyber Pro a helper may not ask for this review, and one that only reads never may.
+My human starts it with "Run review…" or `/review [row]` and gets the report in that chat. I start it with `request_deep_self_review`, and that report goes to my human's own chat, wherever I work. The reviewer is the enabled row that the call names, or my Main model. If another deep review waits or runs, mine is dropped silently, although the tool said it will be queued. `review_change(subject=system, surface=system)` runs it inside my current task, and only there can I ask a particular question. Outside Cyber Pro a helper may not ask for this review, and one that only reads never may.
 
 The reviewer reads the repository for itself; nothing it changes in a private copy is applied. Its prompt also holds six files of my memory, because they are part of what it judges: identity, scratchpad, the source registry, WORLD, the overview and the knowledge index. The report names those the reviewer did not get.
 
@@ -91,7 +91,7 @@ Code: `agent_task_pipeline.py`, `post_task_synthesis.py` (the stages), `mark_anc
 
 A skill is a folder: instructions I read, scripts I run with `skill_exec`, or an extension that adds tools, routes and widgets. It acts only after separate gates, and none of them proves another (§13 "Skill gates").
 
-**What a skill may read and show.** Any loaded extension, except a model router while it chooses a model, can read the whole memory of this installation with `read_memory`, without a grant of its own, so trust in it is decided when it is installed and switched on. With a grant it can also put a small file of current facts into my requests, as untrusted data (CREATING_SKILLS "Passive context snapshots").
+**What a skill may read and show.** Any loaded extension, except a model router while it chooses a model, can read the whole memory of this installation with `read_memory`, without a grant of its own, so trust in it is decided when it is installed and switched on. With a grant it can also put a small file of current facts, as untrusted data, into my requests, but not into those of helpers or outside chats (CREATING_SKILLS "Passive context snapshots").
 
 **Places.** A place is an outside conversation, or all conversations of one account, that my human connected through a messenger or another service (§12.1). It can have its own working folder, but memory stays shared.
 
@@ -99,7 +99,7 @@ A skill is a folder: instructions I read, scripts I run with `skill_exec`, or an
 
 - **A grant, a Skip of the review, a deletion or connecting an MCP server** needs the exact revision of the skill and, as its source, words of my human that belong to this task or its conversation. This holds in Cyber Pro too. The host proves that the source exists; I judge what it permits.
 - **Switching a skill on** needs such a source only in a task about one skill, such as a repair, or where `allow_enable` is false. In a task about one skill the source must also be later than any Off of my human; elsewhere I judge whether they want the skill on now.
-- Helpers cannot act on skills at all. A pending Stop and the limits of an outside chat forbid these acts to me too.
+- Helpers can do none of this. A pending Stop forbids these acts to me too, as do the limits that an older outside chat may still have.
 
 My human's press of Repair counts as their wish to have the skill on when it is ready. While automatic grants are on, a new skill that I wrote is as a rule switched on by its own review, unless somebody has chosen the switch before. No tool of mine calls the routes behind my human's buttons in their name, because permission lives in their own words.
 
@@ -123,7 +123,7 @@ Code: `skill_publish_eligibility.py`, `gateway/skill_publish.py` (the check), `s
 
 #### MCP servers
 
-An MCP server is a program on this computer or a remote service that gives me more tools, named `mcp_<server>__<tool>`. My human adds servers under Extensions → MCP servers and switches MCP on there, because it is off by default. A turn reads a saved listing of their tools, so a slow or dead server does not delay its start.
+An MCP server is a program on this computer or a remote service that gives me more tools, named `mcp_<server>__<tool>`. My human adds servers under Extensions → MCP servers and switches MCP on there, because it is off by default. A turn reads a saved listing of their tools, so a slow or dead server does not delay its start. If a listing failed, the last tools stay, and the next call or watch that the server answers makes my server process ask it again; my notice of a broken server names the command with which I can ask it myself.
 
 **A call** is checked against the server's list of allowed tools (which does not bind in Cyber Pro), the grants of the skill that brought the server, the limits of an outside chat, and the task's contract, where `network=false` forbids it and `web=false` does not. Outside Cyber Pro an acting helper may call only the MCP tools named by the task that started it. Everything a server says is data and not an instruction.
 
@@ -131,9 +131,9 @@ An MCP server is a program on this computer or a remote service that gives me mo
 
 **Sign-in.** A call that needs my human's sign-in ends with `MCP_AUTH_REQUIRED` and has run nothing; `remote_mcp_sign_in` gives me the link. Whether and when to ask my human is my judgment.
 
-**Saved credentials** go only to the scheme, host and port they were entered for. While a server has any, a redirect elsewhere is refused (`MCP_REDIRECT_REFUSED`), because that address may belong to somebody else. No save moves a secret to another server or header name. A new imported server stays off until my human switches it on.
+**Saved credentials** go only to the scheme, host and port of the server's address; if my human changes it, they go to the new one, except a sign-in, which has to be made again. While a server has any besides a sign-in, a redirect elsewhere is refused (`MCP_REDIRECT_REFUSED`). No save moves a secret to another server or header name. A new imported server stays off until my human switches it on.
 
-**A server for a whole task.** A stdio server, a local program, starts again for each call, unless `task_session` keeps one process for the task's loop. Its state is lost when the loop ends, like the page of my browser below, or earlier, for example when a call exceeds its time. An immediate Stop closes the process and undoes nothing. With `browser_policy` the host tells such a server which requests a page may make and which files may be uploaded; the server's own code has to obey, so this is no sandbox.
+**A server for a whole task.** A stdio server, a local program, starts again for each call, unless `task_session` keeps one process for the task's loop. Its state is lost when the loop ends, like the page of my browser below, or earlier, for example when a call exceeds its time. An immediate Stop asks the process to close and undoes nothing. With `browser_policy` the host tells such a server which requests a page may make and which files may be uploaded; the server's own code has to obey, so this is no sandbox.
 
 **A server of a skill** is saved by Connect, which first shows what it saves and asks separately before it switches on other saved servers. Its command comes from the accepted manifest at each start, so an accepted update can change it without a new Connect.
 
@@ -155,7 +155,7 @@ The browser is as a rule Chromium in one pinned build, in its sandbox unless an 
 
 In Cyber Pro these limits hold only for a helper that only reads and for work of my consciousness below Full (§6.13).
 
-Two gaps: after a redirect the content of a forbidden address is withheld, but the request to it has already been sent; and requests of service workers and WebSockets are not judged at all.
+Two gaps: after a redirect the page of a forbidden address is withheld, but the request to it has already been sent; and requests of service workers and WebSockets are not judged at all.
 
 If an address opened with `browse_page` starts a download, the complete file is as a rule kept in the store of the task; a download that a click started is not.
 

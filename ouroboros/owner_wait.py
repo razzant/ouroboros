@@ -33,8 +33,7 @@ from typing import Any
 from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes
 from ouroboros.delegate_output import read_coverage, restore_read_coverage
 from ouroboros.native_task_wait import cursors_json
-from ouroboros.transcript_prefix import OBSERVER_STATE_ATTRS as _SEND_OBSERVER_KEYS  # a resumed task keeps the send observer's state
-from ouroboros.transcript_prefix import route_key, sanction_rewrite
+from ouroboros.transcript_prefix import OBSERVER_STATE_ATTRS, route_key, sanction_rewrite
 from ouroboros.observability import without_finalization_timing
 from ouroboros.owner_held_state import capture_held_rows, restore_held_rows
 from ouroboros.owner_mailbox import OwnerMailboxPeek
@@ -51,7 +50,8 @@ _RESULT_REVIEW_SHOWN = ("_result_review_shown", "_result_review_request_asked", 
 # Saved and restored across a resume: exposure gating compaction, ``mark_anchors``, Max wish, forms, breakage told.
 _CONTEXT_OBSERVATION_KEYS = ("_last_context_observation", "_inspected_context_view", "_pending_compaction",
                              "_max_wish", "_view_forms", "_historical_author_inputs", "_pending_owner_dialogue",
-                             "_mark_changes_since", *_SEND_OBSERVER_KEYS, "_capability_breakage_told", "_held_note_relay", "_update_quiz_post_answer")
+                             "_mark_changes_since", *OBSERVER_STATE_ATTRS, "_capability_breakage_told", "_held_note_relay",
+                             "_update_quiz_post_answer", "_attachment_files", "_attachment_observed")
 log = logging.getLogger(__name__)
 
 
@@ -214,14 +214,14 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         from copy import copy
 
         ctx = copy(ctx)
-        ctx.context_fit_plan, ctx.active_context_mode = context_view
-        messages = ctx.context_fit_plan.reproject_transcript(messages, ctx.active_context_mode)
-    candidate = getattr(ctx, "_delivery_candidate", None)
+        ctx.context_fit_plan, ctx.active_context_mode = plan, mode = context_view
+        messages = plan.reproject_transcript(messages, mode)
+    candidate = asdict(value) if (value := getattr(ctx, "_delivery_candidate", None)) is not None else None
+    receipt = candidate.pop("file_receipt", None) if candidate else None
     cost_ceiling = getattr(ctx, "_cost_ceiling", None)
     model_wait = getattr(ctx, "model_wait_context", None)
     model_state = model_wait.continuation_state() if model_wait is not None else {}
-    plan = getattr(ctx, "context_fit_plan", None)
-    from ouroboros.context_fit import UNKNOWN_START
+    from ouroboros.compatible_profiles import serialize_carried_excluded_pins; from ouroboros.context_fit import UNKNOWN_START
     from ouroboros.delegate_resume import without_answer_projection  # a continuation states no exit's projection
     from ouroboros.held_notes import continuation_capture
     from ouroboros.settings_integrity import captured_cognition
@@ -236,10 +236,10 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         "messages": messages, "trace": trace,
         **continuation_capture(plan, getattr(ctx, "active_context_mode", None)),
         **lease_record(ctx, plan),
-        # Live timing cannot retain a monotonic origin across a reboot.
-        "usage": without_finalization_timing(usage),
+        # Live timing and a prospective attachment projection belong to the originating process.
+        "usage": without_finalization_timing({key: value for key, value in usage.items() if key != "_media_projection"}),
         "cost_ceiling": asdict(cost_ceiling) if cost_ceiling is not None else None,
-        "model_wait": model_state,
+        "model_wait": model_state, **({"carried_excluded_pins": cep} if (cep := serialize_carried_excluded_pins(ctx)) else {}),
         "cognition": captured_cognition(),
         "nanny_activity": {key: getattr(ctx, key, None) for key in (
             "_nanny_metered_progress", "_nanny_delegate_baseline",
@@ -251,7 +251,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
                               else getattr(plan, "start", None) or ("", "")),
         "context_observations": {key: value for key in _CONTEXT_OBSERVATION_KEYS
                                  if (value := getattr(ctx, key, None)) is not None},
-        "round_idx": round_idx, "tool_schemas": tool_schemas,
+        "round_idx": round_idx, "tool_schemas": tool_schemas, "tool_frame": getattr(plan, "tool_frame", ""),
         **capture_schema_choices(ctx),
         "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []), "owner_evidence": list(getattr(ctx, "_owner_evidence", None) or ()),
         "sleep_interaction_seen": dict(getattr(ctx, "_sleep_interaction_seen", None) or {}),
@@ -286,11 +286,12 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "_owner_model_applied_id",  # only a completed handover survives a checkpoint
             "_owner_processing_applied_id",  # a tier act the mind was already told of
         )}, "work_route_options": work_route_checkpoint(ctx)},
-        "delivery_candidate": asdict(candidate) if candidate is not None else None,
+        "delivery_candidate": candidate,
+        **({"delivery_candidate_file_receipt": receipt} if receipt is not None else {}),  # old constructor
         "delivery": {key: getattr(ctx, key, None) for key in (
             "_delivery_candidate_revision", "_delivery_control_required", "_delivery_author",  # who wrote its bytes
             "_delivery_evidence_revision", "_delivery_evidence_fingerprint", "_restored_owner_revision",
-            "_delivery_effective_criteria",
+            "_delivery_effective_criteria", "_completion_held_file_receipt",
             "_acceptance_ack_source_sha256", "_completion_request", "_completion_conflict", "_completion_selected",
             "_completion_observation", "_completion_held_sha256", "_completion_riding_send", "_presence_completion",
             "_presence_completion_owner_revision",
@@ -321,7 +322,7 @@ def store_continuation_source(ctx: Any, state: dict, source_id: str) -> dict:
     """Persist one continuation state through the existing actor source store."""
     root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
     return store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints", source_id=source_id,
-                                    data=json.dumps(state, ensure_ascii=False).encode(), extension="json")
+                                    data=json.dumps(state, ensure_ascii=False).encode("utf-8", "backslashreplace"), extension="json")
 
 
 REASON_OWNER_PAUSE_WARM = "owner_pause"
@@ -1253,7 +1254,8 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     restore_context_exposure(ctx, messages, source_task_id=context_source_task_id)
     restore_schema_choices(ctx, state)
     trace.update(state["trace"])
-    usage.update({key: value for key, value in state["usage"].items() if key not in (ROUND_REFUSALS_KEY, FRESH_FACTS_KEY)})
+    usage.update({key: value for key, value in state["usage"].items()
+                  if key not in (ROUND_REFUSALS_KEY, FRESH_FACTS_KEY, "_media_projection")})
     restore_transport_round(usage)  # suppress the obsolete retry flag for rollback readers
     seen.update(state["seen"])
     ctx._loop_mailbox_seen_ids = seen
@@ -1283,8 +1285,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     ctx._shown_wakes = dict(state.get("shown_wakes") or {}) if same else {}  # for ``delegate_hold``; a legacy state names none
     restart = state.get("restart") or {}
     request = restart.get("request") or {}
-    # Cold Pause/Resume keeps the requester's obligation without sending again.
-    # A new task or attempt inherits no authority to finish this Restart.
+    # Cold Resume keeps the Restart obligation only for its exact requester and attempt.
     if (request.get("task_id"), request.get("task_attempt")) == (
             ctx.task_id, int(getattr(ctx, "task_attempt", None) or 1)):
         ctx.pending_restart_request = dict(request)
@@ -1300,6 +1301,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
               if key in {"_acceptance_pending_review_choice", "_left_review_wait", *_RESULT_REVIEW_SHOWN}}
     for key, value in {**restore_work_route_checkpoint(ctx, state["route"]), **state["delivery"], **review}.items():
         setattr(ctx, key, value)
+    from ouroboros.compatible_profiles import restore_route_exclusions; restore_route_exclusions(ctx, state)
     from ouroboros.loop_nudges import restore_authoring_handover
     from ouroboros.task_finalization import schedule_report_ctx
 
@@ -1337,6 +1339,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
         if key in DeliveryCandidate.__dataclass_fields__}) if candidate else None
     ctx._delivery_repair = owed_repair(state, ctx._delivery_candidate)  # only its writer's own row, for these bytes
     if (value := ctx._delivery_candidate) is not None:
+        value.file_receipt = state.get("delivery_candidate_file_receipt", value.file_receipt)
         if schedule_report:
             value.quiet = True  # a pre-upgrade report, selected or not, stays a record on every place state
         if value.control_episode_seen or value.finalization_control not in {"candidate", *FRESH_ANSWER_CONTROLS}:
@@ -1359,10 +1362,12 @@ def _conversation_account(ctx: Any, messages: list, role: str, account: Any) -> 
         return {}
     from ouroboros.llm_claudexor import cache_key_for_model
     from ouroboros.llm_substitution import send_account
+    from ouroboros.model_slots import kept_route_binding
 
-    target = {"source": source, "resolved_model": native, "connection": claudexor_engine(model, use_local=False)}
+    target = {"source": source, "resolved_model": native, "usage_model": model, "connection": claudexor_engine(model, use_local=False)}
+    override = str(account) if account is not None else (kept_route_binding(model, False, role) or ("", False, ""))[2]
     return send_account(target, messages, {
-        "model_role": role, "model_account_override": account, "cache_affinity": cache_key_for_model(model)},
+        "model_role": role, "model_account_override": override, "cache_affinity": cache_key_for_model(model)},
         plan=getattr(ctx, "context_fit_plan", None))[1]
 
 
@@ -1381,30 +1386,29 @@ def _continuation_fit_route(ctx: Any, state: dict, messages: list, *, initial_ef
     from copy import deepcopy
     from types import SimpleNamespace
     from ouroboros import owner_model, route_choice
-    from ouroboros.loop_routes import pending_runtime_route
-    from ouroboros.model_slots import task_model_binding
+    from ouroboros.compatible_profiles import isolate_preview_exclusions, resolve_carried_wrapup_account; from ouroboros.loop_routes import pending_runtime_route
+    from ouroboros.model_slots import prepared_model_binding
 
     preview = SimpleNamespace(**vars(ctx))
     if initial_effort is not None:
         preview.__dict__.update(deepcopy(state.get("route") or {}))
-    preview.task_metadata = deepcopy(getattr(ctx, "task_metadata", {}) or {})
-    preview.primary_route = deepcopy(getattr(preview, "primary_route", None))
+    preview.task_metadata, preview.primary_route = deepcopy(getattr(ctx, "task_metadata", {}) or {}), deepcopy(getattr(preview, "primary_route", None))
     waiter = getattr(ctx, "model_wait_context", None)
     preview.model_wait_context = SimpleNamespace(overrides=deepcopy(getattr(waiter, "overrides", {}) or {}))
     if initial_effort is not None:
-        preview.route_choice = route_choice.restored_choice(preview, state)
-        preview._route_binding = None
-    owner_model.restore_current(preview)
+        preview.route_choice, preview._route_binding = route_choice.restored_choice(preview, state), None
+    isolate_preview_exclusions(preview, ctx, state); owner_model.restore_current(preview)
     acting = preview.active_model, preview.active_use_local
     if current := route_choice.round_route(preview, None, acting):
         preview.active_model_override, preview.active_use_local_override = current
     preview.active_model, preview.active_use_local, effort = pending_runtime_route(preview, *acting,
         str(getattr(preview, "active_effort", None) or initial_effort or ""))
-    role, account = task_model_binding(
+    role, account = prepared_model_binding(
         {"model_role": (getattr(preview, "active_role_override", None) or getattr(preview, "_switch_role", None)
                         or state.get("context_model_role")),
          "task_metadata": preview.task_metadata}, context_fit_plan=getattr(preview, "context_fit_plan", None),
         overrides=preview.model_wait_context.overrides, send_route=(preview.active_model, preview.active_use_local))
+    account = resolve_carried_wrapup_account(preview, role, (preview.active_model, bool(preview.active_use_local)), account, preview.model_wait_context.overrides)
     load_window = _saved_native_load_window(ctx, state)
     return {"model": preview.active_model, "use_local_model": preview.active_use_local,
             "model_role": role, "task_metadata": preview.task_metadata, "credential_profile_id": account,

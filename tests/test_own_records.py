@@ -10,7 +10,11 @@ from __future__ import annotations
 import ast
 import json
 import os
+import pathlib
 import re
+import sqlite3
+import threading
+from contextlib import closing, contextmanager
 
 import pytest
 
@@ -482,3 +486,140 @@ def test_dates_and_damage_in_the_files(files):
     assert "none in the part that was read; 1 of my" in listed(ctx, ["zebra"], room_id=room)[0]
     (root / "state" / "projects.json").write_text("{broken", encoding="utf-8")  # no Project's room is known: said, not guessed
     assert "my journals, workpads and scratchpad were not read (" in said(root, ctx, ["juniper"])[0]
+
+
+# --- a thousand Projects ------------------------------------------------------------------------------
+
+def many_projects(root, count: int) -> None:
+    """Projects as a busy install keeps them: a journal, a workpad and a note of each."""
+    row = {"ts": "2026-10-02T00:00:00+00:00", "kind": "note", "text": "The juniper of this one."}
+    for number in range(count):
+        home = root / "projects" / f"many-{number:03d}"
+        (home / "knowledge").mkdir(parents=True)
+        (home / "journal.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        (home / "workpad.md").write_text("# Pad\n\nThe juniper waits.\n", encoding="utf-8")
+        (home / "knowledge" / "wood.md").write_text("# Wood\n\nThe juniper smells.\n", encoding="utf-8")
+
+
+def test_a_search_opens_each_file_once_and_resolves_no_path_anew_for_each(files, monkeypatch):
+    """The cost at a number of Projects, not at two: with 1 300 of them the paths alone were 82 000 calls."""
+    root, _room = files
+    many_projects(root, 60)
+    opened, looked, real_open, real_lstat = [], [], pathlib.Path.open, os.lstat
+    monkeypatch.setattr(pathlib.Path, "open", lambda path, *args, **kwargs: (
+        opened.append(str(path)), real_open(path, *args, **kwargs))[1])
+    monkeypatch.setattr(os, "lstat", lambda path, **kwargs: (looked.append(str(path)), real_lstat(path, **kwargs))[1])
+    found = own_records.find(root, dialogue_words.parse(["juniper"]), ctx=actor(root))
+    assert sum(hit.kind == "journal row" for hit in found.records) == 64 and len(found.notes) == 60 and found.gaps == []
+    mine = [path for path in opened if "many-" in path]
+    assert len(mine) == len(set(mine)) == 180, mine
+    # one walk down to the shelf and a look at the note: twice the depth is already a second resolving of each
+    assert len(looked) < 62 * 1.5 * len((root / "projects" / "many-000" / "knowledge").resolve().parts), len(looked)
+
+
+def test_small_files_are_read_side_by_side_and_told_in_their_order(files, monkeypatch):
+    root, _room = files
+    many_projects(root, 20)
+    begun, together, real = [], threading.Event(), own_records._workpad_hits
+
+    def meeting(*args):  # one after another, the first would wait here for a second that never begins
+        begun.append(args)
+        if len(begun) > 1:
+            together.set()
+        return real(*args) if together.wait(30) else ([], 1)
+
+    monkeypatch.setattr(own_records, "_workpad_hits", meeting)
+    pads = [hit.ident for hit in own_records._file_hits(actor(root), root, dialogue_words.parse(["juniper"]), "", None, [])[0]
+            if hit.kind == "workpad"]
+    assert together.is_set() and pads == sorted(pads) and len(pads) == 22
+
+
+@pytest.mark.parametrize("allowed", [0, 1])
+def test_where_no_more_threads_start_the_same_is_read_and_counted_once(files, monkeypatch, allowed):
+    root, _room = files
+    many_projects(root, 40)
+    (root / "projects" / "many-000" / "knowledge" / "bad.md").write_bytes(b"juniper \xff")
+    whole, start = own_records.find(root, dialogue_words.parse(["juniper"]), ctx=actor(root)), threading.Thread.start
+
+    def limited(thread):  # each pool numbers its threads from nought
+        if int(thread.name.rsplit("_", 1)[1]) >= allowed:
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", limited)
+    monkeypatch.setattr(own_records, "_BATCH", 1, raising=False)
+    for _ in range(3):
+        assert own_records._note_hits(root, dialogue_words.parse(["juniper"]), None, gaps := []) == (whole.notes, 0)
+        assert gaps == whole.gaps == ["1 note was not read"]
+
+
+def test_a_page_of_records_is_handed_over_as_one_row(tmp_path, monkeypatch):
+    ctx, _ids = install(tmp_path)
+    handed, real = [], own_records._open
+
+    @contextmanager
+    def counting(*args, **kwargs):
+        with real(*args, **kwargs) as db:
+            db.row_factory = lambda _cursor, row: (handed.append(str(row)), row)[1]
+            yield db
+
+    monkeypatch.setattr(own_records, "_open", counting)
+    hits, _outside, _gaps = own_records._record_hits(tmp_path, dialogue_words.parse(["lantern"]), "", None, False)
+    assert len(hits) == 5 and len([row for row in handed if "antern" in row]) == 1, handed
+
+
+def test_a_span_stored_as_text_reads_as_before(tmp_path):
+    """What a record holds under a name the search asks for keeps its old reading: an object, an object written as text, no object."""
+    install(tmp_path)
+    words, span = dialogue_words.parse(["cinnabar"]), {"start": "2020-01-01T00:00:00Z", "end": "2020-01-03T00:00:00Z"}
+    store, then = ChronicleStore(tmp_path), own_records.bound_of({"date_from": "2020-01-02T00:00:00Z", "date_to": "2020-01-02T12:00:00Z"})
+    body = {"ts": "2026-10-01T00:00:00Z", "text": "Cinnabar.", "author": {"kind": "helper"}, "metadata": {"candidate": {}}}
+    with closing(sqlite3.connect(store.index_path)) as db:
+        for number, kept in enumerate((span, json.dumps(span), None)):
+            db.execute("INSERT INTO records (id, kind, room, target, body) VALUES (?, 'telling', '1', '', ?)",
+                       (f"tel-{number}", json.dumps({**body, "over": {"scope": {"ts_span": kept}}})))
+        db.execute("INSERT INTO records (id, kind, room, target, body) VALUES ('odd', 'legacy', '1', '', ?)",
+                   (json.dumps({"ts": "2020-01-02T01:00:00Z", "text": {"note": "Киноварь, cinnabar"}}),))
+        db.commit()
+    hits, outside, _gaps = own_records._record_hits(tmp_path, words, "", then, False)
+    assert ([hit.ident for hit in hits], outside, hits[1].state) == (["odd", "tel-1", "tel-0"], 1, "offered, not accepted")
+    assert hits[0].said == '{"note":"Киноварь, cinnabar"}'
+
+
+def test_a_link_leads_out_of_no_shelf(files):
+    root, _room = files
+    many_projects(root, 1)
+    shelf, outside = root / "projects" / "many-000" / "knowledge", root / "outside"
+    for folder in (outside / "deep", shelf / " deep"):
+        folder.mkdir(parents=True)
+        (folder / "secret.md").write_text(f"The juniper of {folder.parent.name}.\n", encoding="utf-8")
+    try:
+        (shelf / "leak.md").symlink_to(outside / "deep" / "secret.md")
+        (shelf / "deep").symlink_to(outside / "deep", target_is_directory=True)
+        (shelf / "alias.md").symlink_to(shelf / "wood.md")
+    except OSError:
+        pytest.skip("no links here")
+    # a topic is trimmed: the name of the real folder " deep" would read through the link "deep"
+    found = own_records.find(root, dialogue_words.parse(["juniper"]), records=False)
+    assert sorted(note.topic for note in found.notes) == ["alias", "wood"] and found.gaps == []
+    listed = [row["topic"] for row in knowledge.inventory_knowledge(found.notes[0].address, navigation=True)]
+    assert listed == ["alias", "wood"]
+
+
+def test_what_was_not_listed_is_said_in_the_old_order(files, monkeypatch):
+    root, _room = files
+    real = knowledge._shelf_addresses
+
+    def broken(address, **kwargs):
+        def some():
+            yield next(iter(real(address, **kwargs)))
+            raise PermissionError("no")
+        return some() if address.scope == "global" else real(address, **kwargs)
+
+    for topic in ("a", "b"):
+        shelf_note(root, topic, "The juniper on a shelf.\n")
+    monkeypatch.setattr(knowledge, "_shelf_addresses", broken)
+    monkeypatch.setattr("ouroboros.memory_reader._project_dirs", lambda _root: (_ for _ in ()).throw(PermissionError("no")))
+    found = own_records.find(root, dialogue_words.parse(["juniper"]), records=False)
+    assert [note.topic for note in found.notes] == ["a"]  # what was met before the listing broke off is kept
+    assert found.gaps == ["part of the global shelf was not read", "the shelves of my Projects were not read"]

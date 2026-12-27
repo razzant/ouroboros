@@ -177,7 +177,8 @@ def dry_launcher(tmp_path, monkeypatch):
         },
     })
     monkeypatch.setattr(launcher, "_git", lambda *_a: "")
-    monkeypatch.setattr(launcher.subprocess, "run", clone)
+    # Fake only the launcher's clone. The profile reader uses Git to verify the shipped template.
+    monkeypatch.setattr(launcher, "subprocess", SimpleNamespace(run=clone))
     argv = ["--bench-root", str(bench), "--repo-dir", str(repo), "--run-root", str(out),
             "--docker-host", "unix:///fake.sock", "--min-free-gib", "0", "--dry-run"]
     return out, argv
@@ -187,7 +188,7 @@ def test_empty_resume_never_calls_official_runner_with_zero_task_arguments(dry_l
     out, argv = dry_launcher
     args = launcher.parse_args(argv)
     template = json.loads(launcher.SETTINGS_TEMPLATE.read_text(encoding="utf-8"))
-    settings, _actor = launcher.render_settings(template, args)
+    settings, _actor, _record = launcher.compile_profile(template, args)
     config = launcher.bench_config(args, settings)
     previous = out.parent / "previous-run"
     write_json(previous / "run_manifest.json", {
@@ -450,13 +451,13 @@ def test_web_and_delegated_vision_mirrors_follow_the_actual_tool_catalog():
     from ouroboros.tools.vision import get_tools
 
     assert set(launcher.WEB_TOOLS) == set(_WEB_TOOLS)
-    # As in Terminal-Bench, local images stay available to the measured model;
-    # the vision module's other entries call a separate model.
-    assert {tool.name for tool in get_tools()} == set(launcher.DELEGATED_VISION_TOOLS) | {"view_image"}
+    # Both local readers prepare input for the measured model. Neither calls another model.
+    local_readers = {"view_image", "view_media"}
+    assert {tool.name for tool in get_tools()} == set(launcher.DELEGATED_VISION_TOOLS) | local_readers
     for allow_subagents in (False, True):
         disabled = set(launcher.disabled_tools(subagents=allow_subagents))
         assert set(_WEB_TOOLS) | set(launcher.DELEGATED_VISION_TOOLS) <= disabled
-        assert "view_image" not in disabled
+        assert local_readers.isdisjoint(disabled)
 
 
 def recovery_manifest(root, previous, config, *, selected, generation, settled):

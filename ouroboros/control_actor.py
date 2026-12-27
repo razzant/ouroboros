@@ -145,9 +145,9 @@ def owner_door_bound() -> dict:
 
 
 def resume_author() -> dict:
-    """Who grants a Resume, recorded as its grant's ``by``: a mind's control, else the owner's own door, else nobody
-    (the host's own act); a cold Resume's notice names it (``model_sleep.resumer_words``)."""
-    return control_actor() or owner_door_bound()
+    """Who grants a Resume, recorded as its grant's ``by``: a mind's control, else the owner's own door, else the host
+    where its act says why (``host_control``), else nobody; a cold Resume's notice names it (``model_sleep.resumer_words``)."""
+    return control_actor() or owner_door_bound() or dict(_HOST_ACT.get() or {})
 
 
 _PANIC_RELEASE = ContextVar("lifecycle_panic_release", default=None)
@@ -170,16 +170,22 @@ def panic_release_bound() -> dict:
     return dict(_PANIC_RELEASE.get() or {})
 
 
+_HOST_ACT = ContextVar("lifecycle_host_act", default=None)
+
+
 @contextmanager
-def host_control():
+def host_control(why: str = ""):
     """Bind, for this one call, the host's own act: an automatic path a door's call can reach
     (``continuation_admission.release_settled_continuations``) runs as the host, not as that door, so neither
-    the caller's authorship, the owner's door nor the caller's named decision reads through it."""
+    the caller's authorship, the owner's door nor the caller's named decision reads through it. ``why`` is what the
+    resumed mind is told instead of a person (``resume_author``); it is no permission."""
     tokens = (_ACTOR.set(None), _OWNER_DOOR.set(None), _ACCEPT_UNKNOWN.set(None), _LIST_ROW.set(""),
-              _PANIC_RELEASE.set(None), _CHILD_REQUEST.set(None))
+              _PANIC_RELEASE.set(None), _CHILD_REQUEST.set(None),
+              _HOST_ACT.set({"actor": "host", "text": why} if why else None))
     try:
         yield
     finally:
+        _HOST_ACT.reset(tokens[6])
         _CHILD_REQUEST.reset(tokens[5])
         _PANIC_RELEASE.reset(tokens[4])
         _LIST_ROW.reset(tokens[3])

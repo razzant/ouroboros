@@ -1487,21 +1487,6 @@ def test_an_owner_quit_after_a_startup_closes_decision_runs_that_body_again(clos
     assert events == ["not_requested", "engine stop", "stopped"] and not background._closing
 
 
-def test_recycle_and_restart_keep_the_engine(monkeypatch, stops):
-    """The settings/onboarding recycle sends the same quit pipe; it is never a Quit."""
-    import launcher
-
-    quit_ = reaper.QuitEngineStop()
-    proc = SimpleNamespace(pid=4242, stdin=None, poll=lambda: 0, terminate=lambda: None, wait=lambda **kw: 0)
-    for name, value in (("_quit", quit_), ("_agent_proc", proc), ("_agent_job", None), ("_agent_start", None),
-                        ("_agent_stopping", None), ("_agent_restart_requested", threading.Event()),
-                        ("_cleanup_recorded_server_group_for_pid", lambda *a: True)):
-        monkeypatch.setattr(launcher, name, value)
-    launcher._request_agent_restart()
-    assert launcher._agent_restart_requested.is_set() and not quit_.requested.is_set()
-    assert quit_.stop_engine(server_stopped=True) == "not_requested" and stops == []
-
-
 def test_a_real_panic_during_a_quit_stop_requests_the_ledgered_engine_at_once(monkeypatch, tmp_path):
     """The real ``execute_panic_stop`` while the Quit's own cooperative stop is still running.
 

@@ -527,9 +527,11 @@ const SUMMARY_FIRST = {
 };
 const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
-function completionServer({ posted = SAVE_TIMEOUT, attempts = {}, language = null, starter = {} } = {}) {
+function completionServer({ posted = SAVE_TIMEOUT, attempts = {}, language = null, starter = {}, offered = '' } = {}) {
     const server = { requests: [], sent: [], bodies: [], attempts, replaced: [], held: [], hold: () => false };
-    const answer = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => '', json: async () => body });
+    // `offered`: the Access a first setup's answer offers to restart into (setup_restart.js).
+    const headers = { get: (name) => (name === 'X-Ouroboros-First-Access' ? offered || null : null) };
+    const answer = (status, body) => ({ ok: status >= 200 && status < 300, status, headers, text: async () => '', json: async () => body });
     server.fetch = async (url, init = {}) => {
         const call = `${init.method || 'GET'} ${String(url)}`;
         if (!PASSIVE_READS.has(call)) server.requests.push(call);
@@ -637,9 +639,44 @@ test('a confirmed restart comes from the attempt\'s own receipt, never from a gu
     }, { fetch: server.fetch, location: server.location });
 });
 
+test('a first setup\'s own answer says that its restart is offered, whether it came at once or was read back', async () => {
+    // Offered: a plain tab goes to the main page, which restarts. Any other keeps the card. The readiness probe is never read.
+    for (const [offered, late] of [['pro', false], ['pro', true], ['', false]]) {
+        const server = completionServer({ offered, ...(late ? {} : { posted: { status: 200, body: receipt('pro', true) } }) });
+        await withWizard(SUMMARY_FIRST, `save=first-setup-${offered || 'used'}-${late}`, async ({ doc }) => {
+            doc.getElementById('next-btn').fire('click');
+            await settle();
+            if (late) {
+                server.attempts[server.sent[0]] = { saved: true, receipt: receipt('pro', true) };
+                doc.getElementById('check-save-btn').fire('click');
+                await settle();
+            }
+            assert.deepEqual(server.replaced, offered ? ['/'] : []);
+            assert.equal(/restart to apply it/.test(doc.getElementById('root').innerHTML), !offered);
+            assert.ok(!server.requests.includes('GET /api/onboarding'));
+        }, { fetch: server.fetch, location: server.location });
+    }
+});
+
+test('an older app\'s setup window gets the exact receipt: the page reads nothing more and goes nowhere', async () => {
+    const server = completionServer({ offered: 'pro', posted: { status: 200, body: receipt('pro', true) } });
+    await withWizard(SUMMARY_FIRST, 'save=older-launcher', async ({ doc }) => {
+        const finished = [];
+        window.pywebview = { api: { onboarding_finished: (message) => finished.push(message) } };
+        try {
+            doc.getElementById('next-btn').fire('click');
+            await settle();
+            assert.deepEqual(finished, [{ ok: true, restart_required: true, runtime_mode: 'pro' }]);
+            assert.deepEqual([server.requests, server.replaced], [['POST /api/onboarding/complete'], []]);
+        } finally {
+            delete window.pywebview;
+        }
+    }, { fetch: server.fetch, location: server.location });
+});
+
 test('a framed wizard tells its host the chosen access level by its label as well as its id', async () => {
     // The browser twin of the restart screen (onboarding_overlay.js) prints the label; without it a person reads only "The chosen access…".
-    const server = completionServer();
+    const server = completionServer({ offered: 'cyber_pro' });
     await withWizard(SUMMARY_FIRST, 'save=framed-restart', async ({ doc }) => {
         const posted = [];
         window.parent = { postMessage: (message) => posted.push(message) };
@@ -648,8 +685,8 @@ test('a framed wizard tells its host the chosen access level by its label as wel
         server.attempts[server.sent[0]] = { saved: true, receipt: receipt('cyber_pro', true) };
         doc.getElementById('check-save-btn').fire('click');
         await settle();
-        assert.deepEqual(posted.map((message) => [message.type, message.restart_required, message.runtime_mode, message.runtime_label]),
-            [['ouroboros:onboarding-complete', true, 'cyber_pro', 'Cyber Pro']]);
+        assert.deepEqual(posted, [{ type: 'ouroboros:onboarding-complete', restart_required: true, runtime_mode: 'cyber_pro',
+            runtime_label: 'Cyber Pro', restart_offered: true }]);
     }, { fetch: server.fetch, location: server.location });
 });
 
@@ -718,28 +755,148 @@ test('the API section is badged by what is entered: a key or a local model reads
     assert.match(html, /id="wizard-more-providers-badge" class="selection-badge">Optional</);
 });
 
-test('typing a key or a local source updates the inner disclosure badges live; clearing it reverts the badge', async () => {
+// A provider test answered per key: `answers[key]` is its body, held while it is a function's promise; `asked` collects the requests.
+function keyServer(answers, rest = () => ({})) {
+    const asked = [];
+    const fetch = async (url, init = {}) => {
+        let body = rest(String(url), init);
+        if (String(url) === '/api/providers/test') {
+            const request = JSON.parse(init.body);
+            asked.push(request);
+            body = answers[Object.entries(request.overrides).find(([key]) => key.endsWith('_KEY'))[1]];
+            if (typeof body === 'function') body = await body();
+        }
+        return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+    };
+    return { asked, fetch };
+}
+const typeInto = (doc) => (id, value) => { const input = doc.getElementById(id); input.value = value; input.fire('input'); };
+const leaveField = (doc) => async (id) => { doc.getElementById('root').fire('change', { target: { id } }); await settle(); };
+
+test('a typed key turns its disclosure\'s badge to Configured once its provider took it, a local source at once; clearing it reverts the badge', async () => {
+    const { asked, fetch } = keyServer({ 'zai-test-key-not-real': { ok: true }, 'zai-test-key-refused': { ok: false, error: 'Invalid key' } });
     await withWizard(BOOTSTRAP, 'badge=live-typing', async ({ doc }) => {
         const badgeText = (id) => doc.getElementById(id).textContent;
-        const type = (id, value) => { const input = doc.getElementById(id); input.value = value; input.fire('input'); };
+        const type = typeInto(doc), leave = leaveField(doc);
         // The outer Accounts badge is drawn by accessRowState (its own test); here the two inner ones, which
         // used to stay as rendered until the next full render.
         type('zai-key', 'zai-test-key-not-real');
-        assert.equal(badgeText('wizard-more-providers-badge'), 'Configured', 'typing a "more options" key live-badges that disclosure');
+        assert.deepEqual([badgeText('wizard-more-providers-badge'), asked], ['Optional', []], 'typed is not yet configured');
+        await leave('zai-key');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Configured', 'answered it is');
         assert.equal(badgeText('wizard-local-model-badge'), 'Optional', 'unrelated to the local model disclosure');
         type('zai-key', '');
         assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'clearing it by typing reverts the badge the same way');
         // A region or plan holds the section open but is no credential: no connection becomes ready, so it stays Optional.
         type('zai-plan', 'coding');
         type('minimax-region', 'cn_zh');
-        assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'a plan or region alone configures nothing');
+        await leave('zai-plan');
+        assert.deepEqual([badgeText('wizard-more-providers-badge'), asked.length], ['Optional', 1], 'a plan or region alone configures and asks nothing');
+        type('zai-key', 'zai-test-key-refused');
+        await leave('zai-key');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'a refused key configures nothing');
         type('zai-key', 'zai-test-key-not-real');
-        assert.equal(badgeText('wizard-more-providers-badge'), 'Configured', 'its key makes the connection ready');
-        type('zai-key', '');
-        assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'the plan and region left behind configure nothing');
+        await leave('zai-key');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Configured');
+        assert.deepEqual(asked.at(-1), { provider_id: 'zai', overrides: { ZAI_API_KEY: 'zai-test-key-not-real', ZAI_PLAN: 'coding' } });
         type('local-source', '/models/local-test.gguf');
         assert.equal(badgeText('wizard-local-model-badge'), 'Configured', 'typing a local source live-badges that disclosure');
-    });
+    }, { fetch });
+});
+
+test('Continue hears the provider first: a refused key holds it with one sentence, an edit frees it, no credits goes on and Summary says so', async () => {
+    let answer;
+    const { asked, fetch } = keyServer({ 'sk-or-mistyped': () => new Promise((resolve) => { answer = resolve; }),
+        'sk-or-unpaid': { ok: false, error: 'No credits' } }, () => ({ items: [], model_sources: [], errors: [] }));
+    const REFUSED = 'OpenRouter rejected this key. Copy it again or clear it.';
+    const held = { ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, zaiKey: BOOTSTRAP.secretPlaceholder } };  // a key saved before
+    await withWizard(held, 'key-refused', async ({ doc }) => {
+        const line = doc.getElementById('root').querySelector('.wizard-error').firstElementChild, next = doc.getElementById('next-btn');
+        const title = () => doc.getElementById('root').innerHTML.match(/class="step-title">([^<]*)/)[1];
+        const type = typeInto(doc), click = async (id) => { doc.getElementById(id).fire('click'); await settle(); };
+        await leaveField(doc)('zai-key');
+        type('openrouter-key', 'sk-or-mistyped');
+        assert.deepEqual([line.textContent, next.disabled], ['', false], 'nothing is asked while the key is typed');
+        await click('next-btn');
+        assert.deepEqual([title(), line.textContent, next.disabled], ['Accounts', 'Checking the key…', true]);
+        answer({ ok: false, error: 'Invalid key' });
+        await settle();
+        assert.deepEqual([title(), line.textContent, next.disabled], ['Accounts', REFUSED, true]);
+        type('openrouter-key', 'sk-or-unpaid');
+        assert.deepEqual([line.textContent, next.disabled], ['', false]);
+        await click('next-btn');
+        assert.equal(title(), 'Choose models', 'a key without credits is told and goes on');
+        assert.deepEqual(asked, ['sk-or-mistyped', 'sk-or-unpaid'].map((key) => ({ provider_id: 'openrouter', overrides: { OPENROUTER_API_KEY: key } })),
+            'each key typed here is asked about once, a saved one never');
+        await click('back-btn');
+        await click('next-btn');
+        assert.equal(asked.length, 2, 'and not again on the way back');
+        for (let step = 1; step < BOOTSTRAP.stepOrder.length - 1; step += 1) await click('next-btn');
+        assert.match(doc.getElementById('root').innerHTML, /<strong>Z\.ai \(GLM\)<\/strong><span>configured<\/span>[\s\S]*<strong>OpenRouter<\/strong><span>This key has no credits<\/span>/);
+    }, { fetch });
+});
+
+test('a key this install sends to an address of its own is not tried by setup: the bootstrap names its kind and Continue goes on', async () => {
+    const { asked, fetch } = keyServer({}, () => ({ items: [], model_sources: [], errors: [] }));
+    const own = { ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, ownAddressKinds: ['cloudru'] } };
+    await withWizard(own, 'key-own-address', async ({ doc }) => {
+        typeInto(doc)('cloudru-key', 'fixture-cloudru');
+        await leaveField(doc)('cloudru-key');
+        assert.equal(doc.getElementById('wizard-more-providers-badge').textContent, 'Configured', 'it counts as entered');
+        doc.getElementById('next-btn').fire('click');
+        await settle();
+        assert.deepEqual([doc.getElementById('root').innerHTML.match(/class="step-title">([^<]*)/)[1], asked], ['Choose models', []]);
+    }, { fetch });
+});
+
+test('a refusal goes with the answer that replaces it: after Try again nothing of it stands beside an open Continue', async () => {
+    const answers = [{ ok: false, error: 'Invalid key' }, { ok: true }];
+    const { asked, fetch } = keyServer({ 'sk-or-fixture': () => answers.shift() }, () => ({ items: [], model_sources: [], errors: [] }));
+    await withWizard(BOOTSTRAP, 'key-again', async ({ doc }) => {
+        const root = doc.getElementById('root'), line = root.querySelector('.wizard-error').firstElementChild, next = doc.getElementById('next-btn');
+        typeInto(doc)('openrouter-key', 'sk-or-fixture');
+        next.fire('click');
+        await settle();
+        assert.deepEqual([line.textContent, next.disabled], ['OpenRouter rejected this key. Copy it again or clear it.', true]);
+        const again = { closest: (at) => (at.includes('key-check-again') ? { closest: () => ({ dataset: { keyCheck: 'openrouter-key' } }) } : null) };  // Try again in that key's line
+        root.fire('click', { target: again });
+        await settle();
+        assert.deepEqual([asked.length, line.textContent, next.disabled], [2, '', false]);
+    }, { fetch });
+});
+
+test('an edit takes back a press of Continue that waits: nobody is carried off the key he is typing', async () => {
+    let answer;
+    const { asked, fetch } = keyServer({ 'sk-or-first': () => new Promise((resolve) => { answer = resolve; }) }, () => ({ items: [], model_sources: [], errors: [] }));
+    await withWizard(BOOTSTRAP, 'key-edited', async ({ doc }) => {
+        const root = doc.getElementById('root'), line = root.querySelector('.wizard-error').firstElementChild, next = doc.getElementById('next-btn');
+        typeInto(doc)('openrouter-key', 'sk-or-first');
+        next.fire('click');
+        await settle();
+        assert.deepEqual([line.textContent, next.disabled], ['Checking the key…', true]);
+        typeInto(doc)('openrouter-key', 'sk-or-first-and-mo');
+        assert.deepEqual([line.textContent, next.disabled], ['', false]);
+        answer({ ok: true });
+        await settle();
+        assert.deepEqual([root.innerHTML.match(/class="step-title">([^<]*)/)[1], asked.length], ['Accounts', 1], 'and the unfinished key is not sent');
+    }, { fetch });
+});
+
+test('Review & start waits for the answer about a key typed there, and a refused one keeps it on Accounts', async () => {
+    const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
+    for (const [query, answer, reached] of [['quick-refused', { ok: false, error: 'Invalid key' }, 'Accounts'], ['quick-limited', { ok: false, error: 'Rate limited' }, 'Consciousness']]) {
+        const { asked, fetch } = keyServer({ 'sk-ant-fixture': answer }, (url) => (url === '/api/claudexor/status' ? subscription.status
+            : url.includes('model-catalog') ? subscription.catalog : url === '/api/onboarding/subagents/preview' ? subscription.preview : {}));
+        await withWizard(BOOTSTRAP, query, async ({ doc }) => {
+            await settle();
+            assert.equal(doc.getElementById('quick-start-btn').hidden, false);
+            typeInto(doc)('anthropic-key', 'sk-ant-fixture');
+            doc.getElementById('quick-start-btn').fire('click');
+            await settle();
+            assert.equal(doc.getElementById('root').innerHTML.match(/class="step-title">([^<]*)/)[1], reached, query);
+            assert.deepEqual(asked, [{ provider_id: 'anthropic', overrides: { ANTHROPIC_API_KEY: 'sk-ant-fixture' } }]);
+        }, { fetch });
+    }
 });
 
 test('setup says why the built-in model runs on the processor, offers Stop while it loads, and takes an 80,000 window', async () => {

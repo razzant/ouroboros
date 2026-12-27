@@ -14,6 +14,12 @@ export const ROWS = [
         control: { kind: 'number', unit: '$', from: 'setup:totalBudget', nonPositiveIsUnlimited: true },
         aliases: ['Total Budget (USD)', 'Total budget ($)', 'spending limit'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+    // Its codec and hidden-when entry, and the words the month's money adds to it, are costs.js's.
+    { id: 'OUROBOROS_MONTHLY_BUDGET_USD', keys: ['OUROBOROS_MONTHLY_BUDGET_USD'], page: 'costs', fold: false,
+        name: 'Limit for each month', meta: 'Paid work stops when the month\u2019s known spend reaches it.', more: '',
+        control: { kind: 'number', unit: '$', min: 0.01, noLimit: 'Remove the monthly limit', empty: 'none' },
+        aliases: ['Monthly limit', 'Monthly budget', 'Monthly budget ($)', 'spending limit'],
+        writer: 'monthlySum', codec: 'monthlySum', confirm: '', hiddenWhen: 'noMonthlySum' },
     { id: 'OUROBOROS_PER_TASK_COST_USD', keys: ['OUROBOROS_PER_TASK_COST_USD'], page: 'costs', fold: false,
         name: 'One task', meta: 'A task and its subagents stop when their known spend reaches it.', more: '',
         control: { kind: 'number', unit: '$', from: 'setup:perTaskCostUsd', nonPositiveIsUnlimited: true },

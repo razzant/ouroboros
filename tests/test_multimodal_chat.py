@@ -162,8 +162,9 @@ class TestImageEviction:
 
         live = SimpleNamespace(messages=[{"role": "user", "content": [_image_block(str(idx))]}
                                          for idx in range(MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER)])
-        monkeypatch.setattr(vision, "_load_local_image_payload", lambda _ctx, _path, retain_original=False: (
-            {"base64": "QUFB", "mime": "image/png", "source_path": "/tmp/shot.png", "source_sha256": "fixture"}, ""))
+        monkeypatch.setattr(vision, "_load_local_image_payload", lambda _ctx, _path, retain_original=False, **_k: (
+            {"base64": "QUFB", "mime": "image/png", "input_path": "/tmp/shot.png", "source_path": "/tmp/shot.png",
+             "source_sha256": "fixture"}, ""))
         staged = SimpleNamespace(messages=live.messages)
         ok, _note = vision.attach_local_image_to_context(staged, "shot.png", stamp=live)
         assert ok and getattr(live, SANCTION_ATTR, None) == "image_eviction"

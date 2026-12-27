@@ -51,6 +51,35 @@ def test_resolve_vlm_model_follows_route_evidence_not_names(recorded, monkeypatc
     assert V._resolve_vlm_model(client, "", ctx=SimpleNamespace()) == ""
 
 
+def test_a_sort_shortcut_reads_the_row_of_the_model_it_names(recorded):
+    """``:nitro`` and ``:floor`` sort one model's endpoints and no catalog lists them; ``:free`` is another model."""
+    from ouroboros.vision_routing import record_catalog_image_input, route_image_input, route_media_input
+
+    def facts(model):
+        return route_image_input(model).verdict, route_media_input(model, "video").verdict
+
+    rows = [{"id": "vendor/seen", "architecture": {"input_modalities": ["text", "image", "video"]}},
+            {"id": "vendor/words", "architecture": {"input_modalities": ["text"]}},
+            {"id": "vendor/words:nitro", "architecture": {"input_modalities": ["text", "image", "video"]}}]
+    record_catalog_image_input("openrouter", "https://openrouter.ai/api/v1", rows, source="OpenRouter /models")
+    for model in ("vendor/seen", "vendor/seen:floor", "openrouter::vendor/seen:nitro"):
+        assert facts(model) == (True, True), model
+    assert facts("vendor/words:floor") == (False, False)  # a stated absence is one for the shortcut too
+    assert facts("vendor/words:nitro") == (True, True)  # an exact row outranks the base model's
+    assert facts("vendor/seen:free") == facts("vendor/unlisted:floor") == (None, None)
+
+
+def test_a_private_gateway_answers_only_for_the_exact_id(recorded, monkeypatch):
+    from ouroboros.vision_routing import record_catalog_image_input, route_image_input
+
+    monkeypatch.setattr("ouroboros.openrouter_attribution.OPENROUTER_BASE_URL", "https://gateway.invalid/v1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    record_catalog_image_input("openrouter", "https://gateway.invalid/v1", [
+        {"id": "vendor/seen", "architecture": {"input_modalities": ["text", "image"]}}], source="gateway /models")
+    assert route_image_input("vendor/seen").verdict is True
+    assert route_image_input("vendor/seen:floor").verdict is None
+
+
 def test_slot_candidates_prefer_active_then_light_dedup(monkeypatch):
     from ouroboros.tools import vision as V
     monkeypatch.setenv("OUROBOROS_MODEL_HEAVY", "google/gemini-3.5-flash")

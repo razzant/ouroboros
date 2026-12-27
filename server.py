@@ -45,7 +45,7 @@ from ouroboros.launcher_bootstrap import automatic_launch_allowed
 from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, starlette_backport, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
 from ouroboros.config import resolve_port_file
-from ouroboros import usage_store  # the boot import of the retired journal (run_startup_phase below)
+from ouroboros import usage_days, usage_store  # the boot import of the retired journal (run_startup_phase below), its calls by day
 from ouroboros.gateway import collect_routes
 from ouroboros.gateway import settings as _gateway_settings
 from ouroboros.gateway.ws import (
@@ -633,7 +633,7 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         except Exception:
             log.debug("Failed to stop previous consciousness instance", exc_info=True)
         _consciousness = None
-    prior_worker_pids: set[int] | None = None
+    prior_worker_pids: dict[int, dict] | None = None
     _watchdog_stop = threading.Event()  # per-generation: set on EVERY exit of this generation
     def stop_requested(stop=_watchdog_stop, *, include_restart=True) -> bool:
         return (stop.is_set() or (body_stop is not None and body_stop.is_set())
@@ -1053,7 +1053,6 @@ routes = [
     *collect_routes(
         data_dir=DATA_DIR,
         settings_handlers={
-            "api_onboarding": _gateway_settings.api_onboarding,
             "api_settings_get": api_settings_get,
             "api_settings_post": api_settings_post,
         },
@@ -1208,6 +1207,7 @@ async def lifespan(app):
         ("owned_stops", lambda: live and finish_unconfirmed_stops(lifespan_drive_root)),  # before any extension/replacement process (§9)
         ("inherited_records", lambda: live and start_inherited_import(lifespan_drive_root)),  # the one-time disk walk, off the ready path
         ("usage_store", _usage_store),
+        ("usage_days", lambda: live and usage_days.start_count(lifespan_drive_root)),  # the calls by day, off the ready path
         ("event_queue_preparation", lambda: live and startup_provider_ready and server_boot.prepare_event_queue(lifespan_drive_root, stopping)),
         ("pinned_node", lambda: live and server_boot.prepare_pinned_node(lifespan_drive_root)),  # local, before any Playwright
         ("skills", lambda: live and server_boot.seed_skills(lifespan_drive_root, settings, provider_ready=startup_provider_ready)),

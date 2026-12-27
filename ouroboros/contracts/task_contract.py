@@ -125,6 +125,7 @@ def normalize_attachment_manifest(value: Any) -> list[Dict[str, Any]]:
         "abs_path", "mime", "is_image", "size", "sha256", "rule",
         "limit_bytes",  # the transport's cap beside media it never received (``chat_uploads.DELIVERY_FAILURES``)
         "path_only",  # an inherited file: read by path, never injected as pixels (artifacts.stage_task_attachments)
+        "admitted_to",  # an opaque word for where the owner's Send let the file go (vision_media_recipient.admitted_to)
     )
     for index, item in enumerate(value):
         if not isinstance(item, Mapping):
@@ -141,8 +142,15 @@ def normalize_attachment_manifest(value: Any) -> list[Dict[str, Any]]:
         receipts = normalize_engine_import_receipts(item.get("engine_imports"), row)
         if receipts:  # additive: a row without receipts keeps its historical shape
             row["engine_imports"] = receipts
+        if item.get("engine_import_unavailable") is True:
+            row["engine_import_unavailable"] = True
         rows.append(row)
     return rows
+
+
+def attachment_input_kind(row: Mapping[str, Any]) -> str:
+    """Engine kind follows the host's staged manifest, never the selection string."""
+    return "image" if row.get("is_image") is True else "file"
 
 
 def normalize_engine_import_receipts(value: Any, row: Mapping[str, Any]) -> list[Dict[str, Any]]:
@@ -151,7 +159,7 @@ def normalize_engine_import_receipts(value: Any, row: Mapping[str, Any]) -> list
     A receipt carries one observed engine import across tasks, including finished or gapped keys
     (``ouroboros.delegate_documents``): the store id, the saved key and exact request,
     the resource id when observed, and any non-ready state. Its request must
-    declare ROW's bytes and the same kind (``file``),
+    declare ROW's bytes and the same kind,
     MIME and file name the row would declare; anything else is dropped, so a copied row
     never selects a resource admitted as other bytes or under another MIME or name. A managed
     import keeps its ``lifetime: "managed"`` (bound into the key: every replay resends it; any
@@ -161,12 +169,13 @@ def normalize_engine_import_receipts(value: Any, row: Mapping[str, Any]) -> list
     A present but incomplete remote reference stays present: it is not a legacy receipt.
     """
     content = {"sizeBytes": row.get("size"), "sha256": f"sha256:{row.get('sha256')}"}
-    semantics = {"kind": "file", "mime": row.get("mime"), "name": str(row.get("relpath") or "").rsplit("/", 1)[-1]}
+    semantics = {"kind": attachment_input_kind(row), "mime": row.get("mime"),
+                 "name": str(row.get("relpath") or "").rsplit("/", 1)[-1]}
     receipts: Dict[tuple, Dict[str, Any]] = {}
     for item in value if isinstance(value, list) else []:
         request = item.get("request") if isinstance(item, Mapping) else None
         state = item.get("state", "ready") if isinstance(item, Mapping) else None
-        if (isinstance(request, Mapping) and request.get("content") == content
+        if (isinstance(request, Mapping) and "purpose" not in request and request.get("content") == content
                 and request.get("expectedStoreId") == item.get("store_id")
                 and all(isinstance(item.get(name), str) and item[name] for name in ("store_id", "import_key"))
                 and isinstance(state, str)
@@ -299,16 +308,14 @@ def _opt_cost_hard_stop_pct(value: Any) -> Any:
 
 
 def normalize_budget_profile(value: Any) -> Dict[str, Any]:
-    """The typed improvement-pacing block (v6.54.4) — how the acceptance-review
-    improvement loop spends the task's remaining time budget. Lives INSIDE the
-    task contract (no new top-level gateway field); subagents inherit via the
+    """The typed pacing block of a task contract (v6.54.4). Lives INSIDE the
+    contract (no new top-level gateway field); subagents inherit via the
     parent-contract spread. Absent input -> None fields, meaning the config
-    defaults apply — which reproduce today's behavior exactly (one bounded
-    improvement pass, finalization reserve = the grace window).
+    defaults apply (finalization reserve = the grace window).
 
-    ``improvement_policy``: fixed (default; the configured/max pass cap decides) |
-    adaptive (passes stop early when the remaining window can no longer fit a
-    review comfortably).
+    ``improvement_policy`` (fixed | adaptive) and ``max_improvement_passes``
+    belong to the automatic improvement loop, which no longer exists. They are
+    still normalized and recorded for older callers; nothing is paced by them.
 
     ``cost_hard_stop_pct`` (v6.56.0, additive): an EXPLICIT experiment's
     in-task cost stop as a percentage of the budget remaining at task start.

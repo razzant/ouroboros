@@ -20,13 +20,13 @@ At its start the server chooses its interface until the next start: the built-in
 
 A page keeps each room's newest messages and drafts in the browser. If it was closed when my human's sign-in ended, the messages stay on that device.
 
-`GET /api/state` names what it could not read, so a work missing there may still be running (§3.1).
+`GET /api/state` says in `works_complete` whether it read all works; if not, one missing there may still be running (§3.1).
 
 Code: `server_web.py`, `gateway/state_publication.py`.
 
 ### How to read the route tables
 
-`tests/test_docs_sync.py` checks the rows. The files under a table are in `gateway/` or beside it.
+The files under a table are in `gateway/` or beside it.
 
 200 or 202 often says only that the request was taken; the answer or a status route tells the rest. After a lost reply read the state before repeating: the first request may have acted. "Paid" means model requests.
 
@@ -49,8 +49,10 @@ Code: `server_web.py`, `gateway/state_publication.py`.
 | GET | `/api/onboarding/bootstrap` | What it starts from |
 | POST | `/api/onboarding/complete` | Saves the setup whole or not at all |
 | GET | `/api/onboarding/complete` | What became of it; `null` is unknown |
-| POST | `/api/onboarding/subagents/preview` | Agents it would switch on |
-| POST | `/api/onboarding/model-catalog` | Models it can reach |
+| POST | `/api/onboarding/restart` | The one restart a first setup offers, into the access level it chose |
+| DELETE | `/api/onboarding/restart` | My human goes on without it, and it is offered no more |
+| POST | `/api/onboarding/subagents/preview` | Agents it proposes |
+| POST | `/api/onboarding/model-catalog` | Models it can offer |
 | POST | `/api/onboarding/connection/identity` | Whose account a typed token is |
 | GET | `/api/onboarding/starter-skills` | Skills to offer at setup |
 | GET | `/api/ui/contributions` | What skills add to the interface |
@@ -61,7 +63,7 @@ Code: `server_web.py`, `gateway/state_publication.py`.
 | GET | `/api/ui/i18n` | Language and translations |
 | POST | `/api/ui/i18n/language` | Sets it; can be paid |
 | POST | `/api/ui/i18n/missing` | Reports missing translations; paid |
-| POST | `/api/ui/i18n/import` | Replaces imported ones; paid |
+| POST | `/api/ui/i18n/import` | Replaces imported ones; can be paid |
 | GET | `/api/ui/i18n/export` | One language as a file |
 | POST | `/api/ui/i18n/regenerate` | Makes model ones anew; paid |
 | GET | `/api/desktop/autostart` | Whether the app starts at sign-in |
@@ -73,33 +75,33 @@ Code: `server_web.py`, `state.py`, `onboarding.py`, `onboarding_host.py`, `onboa
 
 ### Routes: settings and my human's choices
 
-One writer saves settings (§7.1). Where a page names what it showed, a change since then gets 409; elsewhere the last save wins. After an error `saved: null` means that the save may still land. Where an `/api/owner/` route takes `project_id`, the choice is that Project's, otherwise Main's; for Main, the two `chat-` routes also want `scope: "main_chat"`.
+One writer saves settings (§7.1). Where a page names what it showed, a change since then gets 409; elsewhere the last save wins. After an error `saved: null` means that the save may still land. Where an `/api/owner/` route takes `project_id`, the choice is that Project's, without it Main's; for Main, the two `chat-` routes also want `scope: "main_chat"`.
 
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/settings` | Settings, secrets masked |
-| POST | `/api/settings` | Saves them, except `ignored_keys` |
+| POST | `/api/settings` | Saves them; `ignored_keys` names some it skipped |
 | POST | `/api/settings/secret` | One secret in clear text, for anyone in the app |
 | GET | `/api/settings/github-origin` | Where my code's copy points |
-| POST | `/api/settings/github-origin` | Sets that once confirmed; pushes nothing |
+| POST | `/api/settings/github-origin` | Sets that once confirmed, `local_only` ends automatic pushes at once; pushes nothing |
 | GET | `/api/review-pool` | Reviewers and their cost |
 | GET | `/api/model-catalog` | Models of connected providers |
 | POST | `/api/openai-compatible/models` | Models of one server |
 | POST | `/api/providers/test` | One small paid request |
 | POST | `/api/model-routing` | Rules that choose models; confirms a new recipient |
 | POST | `/api/owner/runtime-mode` | Access (§6.1), from the next start |
-| POST | `/api/owner/auto-grant` | Whether reviewed skills get grants unasked |
+| POST | `/api/owner/auto-grant` | Whether accepted skills get grants unasked |
 | POST | `/api/owner/context-mode` | How much context I work with |
 | POST | `/api/owner/effort-range` | My effort and my helpers' |
 | POST | `/api/owner/subagents-mode` | Helpers: `off`, `auto` or `swarm` |
 | POST | `/api/owner/chat-model` | Model for new work in a room |
 | POST | `/api/owner/chat-processing` | Its speed class |
-| POST | `/api/owner/safety-mode` | Level of the Safety check |
+| POST | `/api/owner/safety-mode` | Safety level, for my human's work or my own |
 | POST | `/api/owner/safety-model` | Its model |
 | POST | `/api/owner/safety-rules` | My human's rules for it |
 | POST | `/api/owner/capability-ack` | Accepts an unconfirmed model limit |
 | GET | `/api/route-observation` | What is known of a model route |
-| DELETE | `/api/route-preferences` | Forgets saved OpenRouter providers |
+| DELETE | `/api/route-preferences` | Forgets the saved choices of OpenRouter providers, limits too |
 
 Code: `settings.py`, `owner_effort.py`, `safety_settings.py`, `settings_secrets.py`, `github_origin.py`, `models.py`, `model_routing.py`, `route_preferences_api.py`.
 
@@ -108,7 +110,7 @@ Code: `settings.py`, `owner_effort.py`, `safety_settings.py`, `settings_secrets.
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/extensions` | Skills: review, grants, what is live |
-| GET | `/api/extensions/{skill}/manifest` | One manifest |
+| GET | `/api/extensions/{skill}/manifest` | Part of one manifest |
 | GET | `/api/extensions/{skill}/module/{entry:path}` | A widget's script, for any site |
 | GET | `/api/extensions/{skill}/ui/{revision}/{path:path}` | A file of a skill's page |
 | GET | `/api/extensions/{skill}/settings_section` | Its fields in Settings |
@@ -119,18 +121,18 @@ Code: `settings.py`, `owner_effort.py`, `safety_settings.py`, `settings_secrets.
 | POST | `/api/widgets/asset-leases` | Opens a lease for two minutes |
 | POST | `/api/widgets/asset-leases/{op}` | Renews or revokes it |
 | GET | `/api/skills/daemons` | Companion processes (§12) |
-| GET | `/api/skills/lifecycle-queue` | Jobs since the last start |
-| POST | `/api/skills/{skill}/toggle` | On, after review and grants, or off |
-| POST | `/api/skills/{skill}/delete` | Deletes a local one, its grants and sign-ins for good |
+| GET | `/api/skills/lifecycle-queue` | Recent jobs since the last start |
+| POST | `/api/skills/{skill}/toggle` | On, once accepted and granted, or off |
+| POST | `/api/skills/{skill}/delete` | Deletes a local one, its grants and sign-ins for good; revokes no token |
 | POST | `/api/skills/{skill}/uninstall` | Removes one from a source; grants and sign-ins stay |
 | POST | `/api/skills/{skill}/update` | Takes, merges or skips a release |
 | POST | `/api/skills/{skill}/review` | Paid review; 200 is not a pass; can switch it on |
-| GET | `/api/skills/{skill}/review-history/{job_id}` | One finished review |
+| GET | `/api/skills/{skill}/review-history/{job_id}` | One review |
 | POST | `/api/owner/skills/{skill}/attest-review` | My human accepts it without models |
 | POST | `/api/skills/{skill}/grants` | Gives named keys and permissions; can switch it on |
 | GET | `/api/skills/{skill}/mcp-connect` | What its MCP server would change |
 | POST | `/api/skills/{skill}/mcp-connect` | Connects it, switches MCP on; my human confirms all servers that start |
-| POST | `/api/skills/{skill}/reconcile` | Checks again whether it may load |
+| POST | `/api/skills/{skill}/reconcile` | Loads or unloads it after a new check |
 | POST | `/api/skills/{skill}/publish-preflight` | Whether it can be published |
 | POST | `/api/skills/{skill}/publication/clear` | Forgets a publication; the pull request stays |
 | GET | `/api/marketplace/clawhub/search` | Searches ClawHub |
@@ -139,49 +141,49 @@ Code: `settings.py`, `owner_effort.py`, `safety_settings.py`, `settings_secrets.
 | GET | `/api/marketplace/clawhub/installed` | Installed from ClawHub |
 | GET | `/api/marketplace/ouroboroshub/installed` | Installed from the hub |
 | POST | `/api/marketplace/clawhub/install` | Installs; as a rule paid review |
-| POST | `/api/marketplace/clawhub/update/{name}` | Updates; paid review |
+| POST | `/api/marketplace/clawhub/update/{name}` | Updates; paid review can bring the old one back |
 | POST | `/api/marketplace/clawhub/uninstall/{name}` | Removes it |
 | GET | `/api/skill-sources` | Sources and the trust in each |
 | POST | `/api/skill-sources` | Adds a source |
-| POST | `/api/skill-sources/my-skills` | Trusts or creates my human's own source |
+| POST | `/api/skill-sources/my-skills` | Connects or creates my human's own source, trusted if new |
 | POST | `/api/skill-sources/probe` | Reads an address, saves nothing |
-| POST | `/api/skill-sources/{source_id}` | Changes a source or its trust; its skills stay |
-| POST | `/api/skill-sources/{source_id}/remove` | Removes it; its skills stay |
+| POST | `/api/skill-sources/{source_id}` | Changes a source's name or trust; its skills stay |
+| POST | `/api/skill-sources/{source_id}/remove` | Removes it; installed copies stay |
 | POST | `/api/skill-sources/{source_id}/refresh` | Fetches it in the background |
-| GET | `/api/skill-catalog` | What all sources offer |
+| GET | `/api/skill-catalog` | What all sources but ClawHub offer |
 | GET | `/api/skill-catalog/search` | Searches that and ClawHub |
 | GET | `/api/skill-catalog/item/{source_id}/{name:path}` | One offered skill |
 | POST | `/api/skill-catalog/install` | Starts to install and, by default, switch on; paid review if untrusted |
 | POST | `/api/sign-in` | One step of a skill's sign-in |
-| GET | `/api/sign-in/status` | Signed-in accounts |
+| GET | `/api/sign-in/status` | Accounts and their state |
 
 Code: `extensions.py`, `widgets.py`, `widget_assets.py`, `marketplace.py`, `skill_sources.py`, `skill_my_skills.py`, `skill_publish.py`, `sign_in.py`.
 
 ### Routes: the engine, its accounts and remote engines
 
-No GET here starts the engine. The same `Idempotency-Key` with the same body lets a repeated quota reset or program install join the first one. A sign-in and a test session have none: each call may start another.
+No GET here starts the engine. The same `Idempotency-Key` and body let a repeated quota reset or program install join the first. A sign-in and a test session have none: each call may start another.
 
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/claudexor/status` | Engine, accounts, models; may be old or empty |
 | POST | `/api/claudexor/wake` | Starts it |
 | GET | `/api/claudexor/restart` | Runs a restart would end; unknown is not none |
-| POST | `/api/claudexor/restart` | Ends all runs, other programs' too; needs that list's `token` |
+| POST | `/api/claudexor/restart` | Ends all runs, other programs' too; needs that list's `token`; see `restart.stop` |
 | POST | `/api/claudexor/quota/refresh` | Reads quota anew |
-| POST | `/api/claudexor/account-resets` | Uses up an early quota reset for good |
+| POST | `/api/claudexor/account-resets` | Uses up an early quota reset |
 | GET | `/api/claudexor/account-resets/{operation_id}` | Its receipt |
 | GET | `/api/owner/claudexor/account-credits` | Consent to paid credits after the limit |
 | PATCH | `/api/owner/claudexor/account-credits` | My human gives or withdraws it |
 | GET | `/api/claudexor/maintenance/harnesses` | Agent programs |
-| POST | `/api/claudexor/maintenance/operations` | Installs one |
+| POST | `/api/claudexor/maintenance/operations` | Installs or updates one |
 | GET | `/api/claudexor/maintenance/operations/{operation_id}` | What became of it |
 | POST | `/api/claudexor/maintenance/operations/{operation_id}/cancel` | Asks to cancel it |
 | POST | `/api/claudexor/login` | Starts a sign-in |
 | GET | `/api/claudexor/login/{job_id}` | Its state and code |
-| DELETE | `/api/claudexor/login/{job_id}` | Cancels it |
+| DELETE | `/api/claudexor/login/{job_id}` | Asks to cancel it |
 | POST | `/api/claudexor/login/{job_id}/input` | What my human typed for it |
 | POST | `/api/claudexor/login/{job_id}/reconcile` | Whether it has really ended |
-| DELETE | `/api/claudexor/credential-profiles/{harness}/{profile_id}` | Removes an account from the engine; the vendor's own sign-in may stay |
+| DELETE | `/api/claudexor/credential-profiles/{harness}/{profile_id}` | Removes an account here; the vendor's own sign-in may stay |
 | PATCH | `/api/claudexor/credential-profiles/{harness}/{profile_id}` | Switches it on or off |
 | GET | `/api/engine-connections` | Engines on other computers (§6.9) |
 | GET | `/api/engine-connections/ssh-hosts` | Hosts in my SSH configuration |
@@ -192,7 +194,7 @@ No GET here starts the engine. The same `Idempotency-Key` with the same body let
 | POST | `/api/engine-connections/{name}/preflight` | What an install would find |
 | POST | `/api/engine-connections/{name}/install` | Installs the confirmed build |
 | POST | `/api/engine-connections/{name}/silent-period` | How long new sessions go on without contact |
-| POST | `/api/remote-sessions/{invocation}/permission` | The same for one running session; see `outcome` |
+| POST | `/api/remote-sessions/{invocation}/permission` | For a running one: its own silent period or a fixed end; see `outcome` |
 | POST | `/api/remote-sessions/{invocation}/release-copy` | Lets files there be deleted |
 | GET | `/api/update/remote-impact` | What an update does to those computers |
 
@@ -207,7 +209,7 @@ Code: `claudexor_accounts.py`, `claudexor_quota.py`, `claudexor_credits.py`, `ha
 | GET | `/api/places` | Places, circles, connectors |
 | POST | `/api/places` | Connects a place |
 | POST | `/api/places/{place_id}` | Changes my human's choices for it |
-| GET | `/api/places/{place_id}/rooms` | Its rooms; `coverage` names gaps |
+| GET | `/api/places/{place_id}/rooms` | Its rooms heard from; `coverage` flags gaps in the history |
 | DELETE | `/api/places/{place_id}` | Disconnects it; history stays, choices go |
 | POST | `/api/circles` | Adds a circle |
 | POST | `/api/circles/{circle_id}` | Changes it |
@@ -215,8 +217,8 @@ Code: `claudexor_accounts.py`, `claudexor_quota.py`, `claudexor_credits.py`, `ha
 | POST | `/api/letters` | Takes a letter; repeat it after a 503 |
 | GET | `/api/letters/{letter_id}` | Its state and question |
 | GET | `/api/letters/{letter_id}/state` | Its state without words |
-| GET | `/api/letters/{letter_id}/result` | The result of its work |
-| POST | `/api/letters/{letter_id}/cancel` | The sender stops that work |
+| GET | `/api/letters/{letter_id}/result` | The result of its work; see `result_held` |
+| POST | `/api/letters/{letter_id}/cancel` | The sender asks to stop that work |
 | POST | `/api/peer-links/invite` | Makes a one-time invitation |
 | POST | `/api/peer-links/accept` | Accepts or only shows one |
 | POST | `/api/peer-links/connect-ssh` | Links both sides over SSH |
@@ -225,16 +227,16 @@ Code: `claudexor_accounts.py`, `claudexor_quota.py`, `claudexor_credits.py`, `ha
 | GET | `/api/peer-links/{link_id}` | State of a pairing |
 | POST | `/api/peer-links/{link_id}/remote-code` | Reads the other side's code |
 | POST | `/api/peer-links/{link_id}/confirm` | My human confirms it; no letter passes before |
-| POST | `/api/peer-links/{link_id}/revoke` | Ends the link here; for the other side see `remote_revoked` |
+| POST | `/api/peer-links/{link_id}/revoke` | Ends the link here, one made over SSH also there if asked; see `remote_revoked` |
 | POST | `/api/peer-links/{link_id}/reconnect` | Wakes the connection |
 | GET | `/api/windows-hosting/status` | What is ready or missing |
 | POST | `/api/windows-hosting/preview` | Describes one change |
 | GET | `/api/windows-hosting/preview/{preview_id}` | Whether it was approved |
-| POST | `/api/windows-hosting/enable` | Switches hosting on or off; off leaves the start at sign-in on |
+| POST | `/api/windows-hosting/enable` | Switches hosting on or off; off keeps links and the start at sign-in |
 | POST | `/api/windows-hosting/setup` | Sets the computer up |
-| POST | `/api/windows-hosting/undo` | Reverses that |
+| POST | `/api/windows-hosting/undo` | Reverses most of that |
 | POST | `/api/windows-hosting/authorize-key` | Admits a public key |
-| POST | `/api/windows-hosting/revoke-key` | Removes one; refused for an administrator |
+| POST | `/api/windows-hosting/revoke-key` | Removes one; see `elsewhere`; refused for an administrator |
 | POST | `/api/windows-hosting/commands` | The setup as commands |
 | GET | `/api/windows-hosting/passkeys` | Passkeys that can approve |
 | POST | `/api/windows-hosting/passkeys/register/begin` | Starts registering one |
@@ -261,15 +263,15 @@ Most presses carry an id; sent again with it, a press joins the first. Resume, K
 | GET | `/api/tasks/{task_id}/reviews/skill/{job_id}` | One skill review |
 | GET | `/api/tasks/{task_id}/reviews/{record_id}/{seat_id}` | One reviewer's text |
 | GET | `/api/tasks/{task_id}/events` | Its events; can miss a late row |
-| POST | `/api/tasks/{task_id}/events` | The same; with the full cursor misses none |
+| POST | `/api/tasks/{task_id}/events` | The same; with the full cursor names its gaps |
 | GET | `/api/tasks/{task_id}/artifacts/{name}` | One of its files |
-| POST | `/api/tasks/{task_id}/cancel` | Stops it; `cascade: true`: helpers too |
+| POST | `/api/tasks/{task_id}/cancel` | Stops it, on 202 not yet; `cascade: true`: helpers too |
 | POST | `/api/tasks/{task_id}/hurry` | Asks it to finish soon |
 | POST | `/api/tasks/{task_id}/model` | Its main model or speed class |
 | POST | `/api/tasks/{task_id}/pause` | Asks it and its helpers to pause |
 | POST | `/api/tasks/{task_id}/continue` | A successor to unfinished work |
 | POST | `/api/tasks/{task_id}/resume` | Lets a paused work go on |
-| POST | `/api/tasks/{task_id}/owner-keep` | Keeps its own files, not its helpers', from cleanup, or ends that |
+| POST | `/api/tasks/{task_id}/owner-keep` | Keeps its remaining files, not its helpers', from cleanup, or ends that |
 | POST | `/api/call/open` | Starts or joins a live call |
 | POST | `/api/decisions` | My human's answer or press |
 | POST | `/api/decisions/secret` | A skill's secret; `allow` also grants |
@@ -293,13 +295,13 @@ Code: `tasks.py`, `task_events.py`, `task_reviews.py`, `task_archive.py`, `task_
 | POST | `/api/projects` | Creates one or returns the one of that name |
 | POST | `/api/projects/from-task` | Turns a work into one; can be paid |
 | POST | `/api/projects/{project_id}/update` | Its name, pin, open or closed |
-| POST | `/api/projects/{project_id}/delete` | Stops its work, deletes it for good; chat, folder, memory stay |
+| POST | `/api/projects/{project_id}/delete` | Stops its work, then deletes it for good; chat, folder, memory stay |
 | GET | `/api/projects/{project_id}/folder` | Inspects its folder |
 | POST | `/api/projects/{project_id}/folder` | Gives it one if none is usable |
 | GET | `/api/fs/dirs` | The server's folders |
-| GET | `/api/chat/history` | Saved rows of a room |
+| GET | `/api/chat/history` | Rows of a room |
 | GET | `/api/chat/receipts` | Which sent messages are saved; a missing one may still wait |
-| GET | `/api/chat/archive` | A room while the registry is broken |
+| GET | `/api/chat/archive` | Part of a room while the registry is broken |
 | GET | `/api/chat/search` | Rows that may match |
 | GET | `/api/recall` | Every room, only for programs on this computer |
 
@@ -307,7 +309,7 @@ Code: `projects.py`, `history.py`, `chat_receipts.py`, `chat_archive.py`, `chat_
 
 ### Routes: files and uploads
 
-The Files page works inside one folder, the root. Deleting, copying or moving a link touches only the link, and requests through one that leads outside are refused. If the root is set but missing, everybody is refused. If none is set, this computer and a phone in Telegram, whose bridge runs here, get the home folder; others get 400. Chat files are in `data/uploads`, whatever the root.
+The Files page works inside one folder, the root. Deleting, copying or moving a link touches only the link, and requests through one that leads outside are refused. If the root is set but missing, everybody is refused. If none is set, all who look local, also through the Telegram bridge, get the home folder; others get 400. Chat uploads are in `data/uploads`, whatever the root.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -331,24 +333,24 @@ Code: `files.py`.
 |---|---|---|
 | GET | `/api/update/status` | What is known of a newer version |
 | POST | `/api/update/check` | Looks for one; see `check_ok` |
-| POST | `/api/update/preflight` | Tries it in a copy |
+| POST | `/api/update/preflight` | Checks whether it would merge |
 | POST | `/api/update/description` | I write what it brings, as a task |
-| POST | `/api/update/apply` | Applies it: stops work and restarts, or starts a task |
+| POST | `/api/update/apply` | Stops work, then applies it and restarts, or starts a task; can be paid |
 | GET | `/api/git/log` | Versions that Recovery offers |
 | POST | `/api/git/rollback` | Restores one, stops work; never send twice |
-| POST | `/api/git/promote` | Marks my commit as the stable one |
+| POST | `/api/git/promote` | Marks my newest commit as the stable one |
 | GET | `/api/reset` | State of a reset |
-| POST | `/api/reset/v1` | Erases all data once confirmed; never send twice |
+| POST | `/api/reset/v1` | Erases most data once confirmed; never send twice |
 | POST | `/api/reset` | Old form, always refused |
 | GET | `/api/evolution-data` | How my code and memory grew |
 | GET | `/api/cost-breakdown` | What was spent; 503 is unknown, not zero |
-| GET | `/api/storage` | The last count of the disk |
+| GET | `/api/storage` | The last count of my files |
 | POST | `/api/storage/measure` | Counts anew |
 | POST | `/api/storage/measure/cancel` | Ends the count |
 | POST | `/api/storage/free/preview` | Lists what could go; removes nothing |
 | POST | `/api/storage/free/measure` | Sizes of that list |
 | GET | `/api/storage/free/items` | One page of it |
-| POST | `/api/storage/free` | Removes the shown items; hand-picked ones need `accept_loss: true` |
+| POST | `/api/storage/free` | Removes listed items or whole groups; hand-picked ones need `accept_loss: true` |
 | POST | `/api/storage/free/cancel` | Asks it to stop; what is gone stays gone |
 | GET | `/api/services/kept` | Services left running; see `complete` |
 | POST | `/api/services/kept/{launch_id}/stop` | Stops one; see `outcome` |
@@ -364,13 +366,13 @@ Code: `files.py`.
 | POST | `/api/mcp/sign-in` | One step of a sign-in |
 | POST | `/api/mcp/test` | Tries one; starts a local one, so trust it first |
 | POST | `/api/mcp/import/preview` | Pasted configuration into drafts |
-| GET | `/auth/mcp-client.json` | My public client document (§7) |
+| GET | `/auth/mcp-client.json` | My public client document, if set up (§7) |
 
 Code: `control.py`, `cost_breakdown.py`, `storage.py`, `kept_services.py`, `logs.py`, `models.py`, `mcp.py`.
 
 ### Routes for skills: the Host Service
 
-A skill's own process calls a second listener on this computer with its token (§12). A skill that is switched off, may not run or lacks the grant is refused before anything is written. `/chat/…` and `/ui/language` need the grant `inject_chat`; `/call/…` needs `call_peer`; `/presence/…`, `/telegram/…` and as a rule `/late_result` need `presence`; `/notify` needs `notify_owner`; `/project-notice` needs `project_notice`, or `notify_owner` for Main. The routes in the earlier tables keep out no local program.
+A skill's own process calls a second listener on this computer with its token (§12). A skill that is switched off, may not run or lacks the grant is refused before anything is written. `/chat/…` and `/ui/language` need the grant `inject_chat`; `/call/…` needs `call_peer`; `/presence/…`, `/telegram/…` and as a rule `/late_result` need `presence`; `/notify` needs `notify_owner`; `/project-notice` needs `project_notice`, or `notify_owner` for Main. As a rule the routes in the earlier tables keep out no local program.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -384,7 +386,7 @@ A skill's own process calls a second listener on this computer with its token (�
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/operations/{operation_ref:path}` | Its state; never resend a `lost` one |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/cancel` | Stops the work it started, not a message still waiting |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/decision` | My human's answer to a question |
-| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/open` | Joins a call, with `presence` starts one |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/open` | Lets it join a call, with `presence` start one |
 | WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/{call_id}/peer` | Its sound and pictures |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | State of a place |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | Whether my message may still go to my human's private chat |
@@ -395,7 +397,7 @@ A skill's own process calls a second listener on this computer with its token (�
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/work/{work_ref}` | Reports messages waiting for me |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/late_result` | An answer after its tool call ended |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/accounts` | Its accounts at services |
-| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/token` | A short-lived token for one |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/token` | An access token for one |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/handover` | Moves its sign-ins to the host; see each result |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/notify` | One line to my human |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/project-notice` | One line in a Project |

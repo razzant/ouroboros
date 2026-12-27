@@ -257,3 +257,25 @@ def test_direct_round_wait_wakes_on_fallback_added_from_empty_and_fallback_key_r
     assert route_choice.wait_watch_change(waiter, state2) == ("", None)
     monkeypatch.setenv("OUROBOROS_CONNECTIONS", '[{"kind":"openrouter","name":"work","label":"Work","enabled":true,"api_key":"sk-or-test"}]')
     assert route_choice.wait_watch_change(waiter, state2) == (route_choice.ROUTE_MOVED_WAKE, None)
+
+
+def test_helper_slot_wait_does_not_crash_on_empty_slot_binding(tmp_path, monkeypatch):
+    """A helper wait (round_wake=False) must never pass () to apply_wait_rebind when _slot_role_binding returns ();
+    it stays waiting until the slot holds a sendable route, then rebinds cleanly."""
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.02)
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "claudexor::codex=gpt-6.1-terra")
+    monkeypatch.delenv("OUROBOROS_MODEL_SAFETY", raising=False)
+
+    waiter = _waiter(tmp_path)
+    state = route_choice.wait_watch_entry(waiter, "safety", "claudexor::codex=gpt-6.1-terra", False, round_wake=False)
+    monkeypatch.setattr(route_choice, "_slot_role_binding", lambda _role: ())
+    assert route_choice.wait_watch_change(waiter, state) == ("", None)
+
+    # Full wait loop: survives an empty binding transition and wakes once a valid route appears.
+    readings = iter([("claudexor::codex=gpt-6.1-terra", False, ""), (), (), ("openai/gpt-6.1-terra", False, "")])
+    last = ("openai/gpt-6.1-terra", False, "")
+    monkeypatch.setattr(route_choice, "_slot_role_binding", lambda _role: next(readings, last))
+    rebound = waiter.wait(_StubLLM(), _quota_error(), {
+        "model": "claudexor::codex=gpt-6.1-terra", "model_role": "safety", "use_local": False,
+    })
+    assert rebound["model"] == "openai/gpt-6.1-terra" and rebound["use_local"] is False

@@ -31,13 +31,17 @@
  * chat_reply.js `cardRef`/`start`) in the room's composer, keeping the typed words, their caret and a reply already
  * staged to the same work; with a reply to another message staged, nothing is added. Nothing is ever sent.
  *
+ * Words. The page's translator leaves cards alone, so when the language or its dictionary changes the room has each
+ * card say its door, note, panel and open views again (`resayWindowPreview`, from chat.js resayHistory).
+ *
  * DOM contract (B5's selectors): the door `[data-window-preview-toggle]` (`aria-expanded`, `aria-controls`,
  * `data-count`), the note `[data-window-preview-note]` (`data-reason` browser|launcher), the panel
  * `[data-window-preview]` (`data-task-id`), and each view's (window_preview_view.js).
  */
 import { isTelegramHost } from './host_telegram.js';
-import { fmt, tr } from './i18n.js';
+import { catalogLabel, fmt, tr } from './i18n.js';
 import { controlIcon } from './page_icons.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { shellBridgeApi } from './ui_helpers.js';
 import { appendBlock } from './window_preview_point.js';
 import { createWindowView } from './window_preview_view.js';
@@ -160,7 +164,7 @@ function loseWindows(member, offered) {
 // Such a claim asks only while a window offered now has not answered since: a later one may be the held app's.
 const asks = (claim, targets) => !claim.gone || targets.some((target) => !claim.gone.has(target.session));
 function doorWords(targets) {
-    const words = targets.length > 1 ? fmt('window_preview.doors', { n: targets.length }, '{n} windows')
+    const words = targets.length > 1 ? fmt('code:window_preview.doors', { n: targets.length }, '{n} windows')
         : tr('window_preview.door', 'Window');
     const mine = targets.length
         ? [...(claims.get(memberKey(targets[0]))?.values() || [])].filter((claim) => asks(claim, targets)) : [];
@@ -316,22 +320,30 @@ function stageFile(record, file) {
 }
 
 // The owner's yes before a view's Take control: `signal` withdraws the question (the view ended or went meanwhile),
-// `app` is the window's app as the title names it ('' when not known: the title then says "this app").
-async function confirmTake(control, signal = null, app = '') {
+// `app` is the window's app as the title names it ('' when not known: the title then says "this app", by its own
+// catalogue code). The dialog fills the title from its template and reads the parameters anew each time, so all its
+// words are said again when the language changes while it waits.
+async function confirmTake(returnFocus, signal = null, app = '') {
     const { openConfirmDialog } = await import('./confirm_dialog.js');
     if (signal?.aborted) return false;
     return (await openConfirmDialog({
-        title: app ? fmt('window_preview.take_title_app', { app }, 'Take control of {app}?')
-            : tr('window_preview.take_title', 'Take control of this app?'),
-        body: tr('window_preview.take_body', 'This task pauses its window actions across the app until you give control back. Other tasks and tools can still act. Wait for confirmation, then work in the app itself.'),
-        confirmLabel: tr('window_preview.take', 'Take control'),
-        returnFocus: control,
+        title: app ? 'Take control of {app}?' : undefined,
+        titleParams: app ? { app } : null,
+        composed: true,
+        recompose: ({ title, body, confirmLabel }) => ({
+            title: app ? undefined : catalogLabel(title, 'window_preview.take_title', 'Take control of this app?'),
+            body: catalogLabel(body, 'window_preview.take_body', 'This task pauses its window actions across the app until you give control back. Other tasks and tools can still act. Wait for confirmation, then work in the app itself.'),
+            confirmLabel: catalogLabel(confirmLabel, 'window_preview.take', 'Take control'),
+        }),
+        returnFocus,
         focusCancel: true,
         signal,
     })) === true;
 }
 
 // ---- The card's door and panel ---------------------------------------------------------------------------------
+
+const panelName = () => tr('window_preview.panel_all', 'The task’s windows');
 
 function mount(record) {
     const doc = record.root.ownerDocument || globalThis.document;
@@ -351,7 +363,7 @@ function mount(record) {
     toggle.append(glyph, label, make('span', 'ui-caret', { 'aria-hidden': 'true' }));
     toggle.hidden = true;
     const panel = make('div', 'chat-live-window', { id: panelId, 'data-window-preview': '', 'data-task-id': String(record.groupId),
-        role: 'group', 'aria-label': tr('window_preview.panel_all', 'The task’s windows') });
+        role: 'group', 'aria-label': panelName() });
     panel.hidden = true;
     // Where the view cannot open, a card it was offered on says where it can, quietly, in the door's place.
     const note = make('span', 'chat-live-window-note', { 'data-window-preview-note': '' });
@@ -594,6 +606,22 @@ function applyOffers(records, offers, viewport, room) {
             note: offer.length ? note : '' }) || changed;
     }
     return changed;
+}
+
+/** One card's words again after a change of language or dictionary, on the nodes that stand: nothing opens or closes,
+ *  and no window is asked for anything. `retained` are the ranges a room that is not shown keeps selected. */
+export function resayWindowPreview(record, retained) {
+    const card = record.windowPreview;
+    if (!card) return;
+    writeTextInPlace(card.label, doorWords(card.targets), retained);
+    const { reason } = card.note.dataset;  // a hidden note's too: it comes back without being said anew
+    if (NOTE_WORDS[reason]) writeTextInPlace(card.note, tr(...NOTE_WORDS[reason]), retained);
+    card.panel.setAttribute('aria-label', panelName());
+    card.targets.forEach(({ session }, index) => {
+        const view = card.views.get(session)?.view;
+        view?.setIndex(index, card.targets.length, retained);
+        view?.resay(retained);
+    });
 }
 
 /** Closes the open panels of `records` (a room left, covered or destroyed); its next state's follow offers the doors

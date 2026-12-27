@@ -8,7 +8,7 @@ skills/browser_speech/, skills/device_voice/, skills/templates/ — built-in spe
 skills/live_conversation/, skills/gemini_live/, skills/grok_realtime/, skills/openai_realtime/ — built-in live calls and the providers behind them (§13.1)
 ```
 
-In a row the first name carries the folder of the names after it (`ouroboros/` is left out; `server.py` and `launcher.py` stand above it), files that belong together share a row, and `query_code` with `module_map` gives the first words of each file (§1 "Code navigation").
+In a row a name without a folder takes the last one shown before it (`ouroboros/` is left out; `server.py` and `launcher.py` stand above it), files that belong together share a row, and `query_code` with `module_map` gives the first words of each file (§1 "Code navigation").
 
 The folders: `supervisor/` runs in a thread of the server (§5). In `ouroboros/`, `contracts/` holds the frozen contracts (§11.1), `gateway/` everything that comes in over HTTP and WebSocket (§1, §4), `gateways/` thin adapters for what I call outside, without rules of their own (§1), `tools/` my tools, where a file is found by itself (§6.1), and `marketplace/` the skill hub ClawHub (§13).
 
@@ -31,7 +31,7 @@ supervisor/events_schedule_task.py, events_subagent_admission.py, workspace_prep
 supervisor/events_runtime_controls.py, events_evolution_done.py, consciousness_carriers.py — Evolution, consciousness, rollback (§6.13)
 supervisor/events_budget.py, budget_resume.py, budget_resume_unstarted.py, exact_resume_publication.py — usage, the money limit and the return of paused work (§6.8)
 supervisor/owner_pause_control.py, owner_pause_resume.py, events_mind_controls.py, ouroboros/tools/control_mind.py — Pause and Resume of a whole tree, by my human or me (§6.8)
-supervisor/worker_owner_wait.py, park_confirmation.py, sleep_wake.py, ended_work_helpers.py — tasks that wait or sleep: the kept worker, wake and close (§5.1, §6.8)
+supervisor/worker_owner_wait.py, park_confirmation.py, sleep_wake.py, month_return.py, ended_work_helpers.py — tasks that wait or sleep: the kept worker, wake, the return on the first of the month and close (§5.1, §6.8)
 supervisor/continuation_admission.py, tree_census.py, ouroboros/local_custody_repair.py, custody_owed.py — Continue after an interruption (§6.8)
 supervisor/queue_schedules.py, schedule_lifecycle.py, schedule_occurrence.py, schedule_time.py, schedule_watch.py, schedule_notes.py, schedule_view.py, followup_policy.py — schedules: the table, due times, watches and notes (§5)
 tools/followup.py, followup_trigger.py, ouroboros/schedule_contract.py, ouroboros/gateway/schedules.py — making schedules, tool and API (§5)
@@ -73,7 +73,7 @@ gateway/control.py, agent_note.py — commands, reset, Git, update and Evolution
 gateway/tasks.py, task_list_projection.py, task_archive.py, task_reviews.py — `/api/tasks`, task files and reviews (§1, §4)
 gateway/task_pause.py, task_continue.py, task_close.py, task_hurry.py, task_owner_keep.py, task_model.py, task_model_wait.py — my human's controls on one work, such as Pause and model (§5.1, §6.8)
 gateway/task_decision.py, secret_decision.py, card_decision.py, routing_decision.py, cards.py — cards, answers, requested secrets (§11.1)
-gateway/history.py, history_paging.py, history_chronology.py, history_response.py, history_deliveries.py, place_history.py, completion_gist.py — the pages of a room's history, their rows and order (§3.1)
+gateway/history.py, history_paging.py, history_lineage.py, history_chronology.py, history_response.py, history_deliveries.py, place_history.py, completion_gist.py — the pages of a room's history, their rows, order and helpers (§3.1)
 gateway/history_reader.py, history_live.py, history_attribution.py — the child process that builds history pages (§3.1)
 gateway/chat_search.py, chat_archive.py, recall.py, logs.py — read-only search of chats, room archive, log tails (§4)
 gateway/window_preview.py — the Window panel: one checked picture or command (§4)
@@ -90,7 +90,7 @@ gateway/call_ws.py, host_call.py, ouroboros/call_peers.py — live calls and who
 gateway/host_service.py, host_service_places.py, host_notify.py, host_project_notice.py, host_late_result.py — the local API by which reviewed skills call back (§12)
 gateway/host_telegram_feed.py, reply_preparation.py, supervisor/message_origin.py — Telegram: reply typing, source labels, my human's own bot (§13.1)
 gateway/contracts.py, client_contracts.py, management_contracts.py, health_contracts.py, update_contracts.py, project_folder_contracts.py — described shapes of the HTTP and WebSocket API (§11.1, CLIENT_CONTRACT)
-gateway/work_contracts.py, history_contracts.py, decision_contracts.py, card_contracts.py, attachment_contracts.py, schedule_contracts.py — described shapes of work and chat data (CLIENT_CONTRACT)
+gateway/work_contracts.py, history_contracts.py, decision_contracts.py, card_contracts.py, attachment_contracts.py, schedule_contracts.py — shapes of work and chat data, including attachment receipts (CLIENT_CONTRACT)
 gateway/local_model_contracts.py, model_route_contracts.py, mcp_contracts.py, mcp_import_contracts.py, claudexor_contracts.py — described shapes of models, the engine and MCP (CLIENT_CONTRACT)
 gateway/skill_source_contracts.py, skill_mcp_contracts.py, sign_in_contracts.py, engine_connection_contracts.py, ui_i18n_contracts.py — described shapes of skills, computers and language (CLIENT_CONTRACT)
 ```
@@ -108,7 +108,7 @@ desktop_media.py, desktop_files.py, desktop_notifications.py — the app's micro
 packaged_cli.py, packaged_cli_install.py, cli.py, cli_peer.py, cli_local_http.py — the `ouroboros` command, a client of the server (§1)
 cli_interactive.py, cli_interactive_view.py, cli_interactive_wire.py, cli_rooms.py, cli_questions.py, cli_work_controls.py, cli_attachments.py, cli_receipts.py — `ouroboros interactive`, the chat in a terminal (§1)
 runtime_venv.py, git_selection.py, node_runtime.py — which Python environment, Git and Node are used (§2, §6.5)
-platform_layer.py, platform_win32_abi.py, platform_darwin_abi.py, platform_process_target.py, platform_drives.py, platform_file_rename.py, host_memory.py — one set of operating system calls for all three systems (§1)
+platform_layer.py, platform_lock_stamp.py, platform_win32_abi.py, platform_darwin_abi.py, platform_process_target.py, platform_drives.py, platform_file_rename.py, host_memory.py — OS calls and lock stamps (§1)
 loopback_http.py, platform_tcp_owner.py, platform_peer.py — local connections: no proxy, and who is at the other end
 win_hosting.py, win_hosting_setup.py, win_hosting_script.py, win_hosting_copy.py, win_hosting_keys.py, ouroboros/gateway/win_hosting.py — SSH access to a Windows computer: needs, Setup, Undo, keys (§12.1)
 win_hosting_consent.py, win_hosting_passkeys.py, ouroboros/gateway/win_hosting_passkeys.py — my human's approval of one exact Windows hosting change (§12.1)

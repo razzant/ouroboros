@@ -22,6 +22,7 @@ from ouroboros.utils import error_fields, utc_now_iso
 from supervisor.log_addressing import task_event_queue
 
 log = logging.getLogger(__name__)
+WORKER_CUSTODY_FAILED = 74  # boot failed before readiness; the watcher bounds retries just as for a silent start
 
 
 # Log types the worker sink does NOT forward: each already reaches the dashboard
@@ -417,6 +418,25 @@ def _configure_worker_logging() -> None:
         configure_process_logging(drive_logs=None)
 
 
+def _register_own_process(wid: int, drive_root: str) -> None:
+    """Enter this pool child in the process ledger (``process_custody``) before it does any work.
+
+    It writes its own number while it runs, so the row can name nobody else. Its parent cannot promise that: a
+    forkserver frees an ended child's number before it tells the parent, and a ``waitpid`` on another thread hides
+    the end, so ``is_alive()`` may still say yes of a number that already belongs to another program. The row names
+    no group: the next start ends an orphan by its measured tree. ``worker_main`` run inside another process writes none.
+    """
+    import multiprocessing
+    import os
+
+    if multiprocessing.parent_process() is None:
+        return
+    from ouroboros.process_custody import record_process
+
+    record_process(pathlib.Path(drive_root), pid=os.getpid(), cmd=f"ouroboros-worker-{wid}", purpose=f"worker:{wid}",
+                   scope="session", reap_process_group=False)
+
+
 def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
                 custody_session_id: str = "", stop_socket=None, transport_no_proxy: Any = None,
                 preload_base: str = "", *, launch_inputs: dict[str, str] | None = None) -> None:
@@ -481,25 +501,33 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     # foreign to the server's reaper and gets killed at the next reap tick —
     # even a still-running task's services. Passed as an arg (not env) so it
     # cannot survive a server re-exec. See process_custody.adopt_session_id.
-    if custody_session_id:
-        try:
+    import traceback as _tb
+
+    try:
+        if custody_session_id:
             from ouroboros.process_custody import adopt_session_id
             adopt_session_id(custody_session_id)
+        elif stop_socket is not None:
+            raise RuntimeError("missing worker custody session")
+        # Lifeline: if the supervisor dies abruptly, this worker would keep running
+        # LLM rounds invisibly — group-suicide instead. It watches the spawner's
+        # parent sentinel, not the ppid: under forkserver the parent is the
+        # forkserver, which outlives a dead supervisor while any worker lives.
+        try:
+            from ouroboros.process_custody import start_parent_lifeline
+
+            start_parent_lifeline(label=f"worker-{wid}", stop_socket=stop_socket,
+                                  before_exit=lambda: request_worker_owned_stops(drive_root))
         except Exception:
             pass
+        # The ledger must know this child before it leaves the server's group (check_stray_server_processes).
+        _register_own_process(wid, drive_root)
+    except Exception as _e:
+        birth_window.close()
+        _log_worker_crash(wid, pathlib.Path(drive_root), "process_custody", _e, _tb.format_exc())
+        raise SystemExit(WORKER_CUSTODY_FAILED) from _e
     from ouroboros.platform_layer import create_new_session
     create_new_session()
-    # Lifeline: if the supervisor dies abruptly, this worker would keep running
-    # LLM rounds invisibly — group-suicide instead. It watches the spawner's
-    # parent sentinel, not the ppid: under forkserver the parent is the
-    # forkserver, which outlives a dead supervisor while any worker lives.
-    try:
-        from ouroboros.process_custody import start_parent_lifeline
-
-        start_parent_lifeline(label=f"worker-{wid}", stop_socket=stop_socket,
-                              before_exit=lambda: request_worker_owned_stops(drive_root))
-    except Exception:
-        pass
     # This worker's memory views are captured by short jobs (``memory_view_job``): a read that grows with the
     # installation's history stays in no process that outlives it. A module changed on disk from here on is another source.
     from ouroboros import memory_view_job
@@ -541,7 +569,6 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     except Exception:
         pass
     import sys as _sys
-    import traceback as _tb
     import pathlib as _pathlib
     if not getattr(_sys, 'frozen', False):
         _sys.path.insert(0, repo_dir)

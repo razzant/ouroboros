@@ -75,6 +75,8 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "model_wake_failed": (False, "owner_model.py: primary saved, wake unconfirmed; the same request can repair delivery"),
     "settings_undo_unavailable": (False, "gateway/owner_settings.py: Undo refused with HTTP 409 before a write, no task ends"),
     "settings_unreadable": (False, "gateway/onboarding_host.py: HTTP 409, the setup page is refused over a settings file nobody could read; no task ends"),
+    "setup_restart_not_due": (False, "gateway/onboarding_host.py: HTTP 409, no first setup is waiting for its restart; nothing restarts and no task ends"),
+    "setup_restart_unavailable": (False, "gateway/onboarding_host.py: HTTP 409, a server without a restart door refuses the one a first setup asks for; no task ends"),
     "main_binding_invalid": (False, "gateway/owner_settings.py and task_model_wait.py: a Main model/account binding refused with HTTP 400 before it is saved or served; no execution is truncated"),
     "provider_response_failed": (False, "tools/search.py: a web-search provider's failed or incomplete response is reported to the calling tool as its own error; the task continues, never a task terminal"),
     "authoring_handover_incomplete": (False, "loop_nudges.py: after a handover reminder the successor returned text without doing work or selecting the result; a degraded outcome, not a runtime cutoff"),
@@ -121,6 +123,26 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "letter_words_invalid": (False, "gateway/task_archive.py: malformed letter-part name or extra selector; HTTP 400 on the read-only letter-words route, the task keeps running, never a task terminal"),
     "upload_unavailable": (False, "gateway/files.py: a chat attachment is missing or not a regular file; HTTP 404, not a task terminal"),
     "upload_unreadable": (False, "gateway/files.py: a chat attachment's confined read failed; HTTP 503, not a task terminal"),
+    # These describe what one attachment carried or omitted, not how the trial ended.
+    "image_recovered": (
+        False, "tools/vision.py and attachment_access.py: recovered pixels are credited as a sample, not original bytes",
+    ),
+    "media_refused": (
+        False, "vision_routing.py and tools/vision_media.py: a refused original is noted when retrying Main without it",
+    ),
+    "no_media_form": (
+        False, "tools/vision_media.py: the selected wire cannot carry this original; the Main request keeps its text",
+    ),
+    "recipient_changed": (
+        False, "tools/vision_media.py: a changed or unproven recipient withholds the original from the Main request",
+    ),
+    "request_too_large": (
+        False, "tools/vision_media.py and vision_image_limits.py: omit a part to meet a request, engine or image limit; "
+        "the same spelling as a round error kind is also not a root terminal reason",
+    ),
+    "unreadable": (
+        False, "tools/vision_media.py and vision_image_limits.py: note an unreadable, changed or unpreparable file and keep the other input",
+    ),
     "history_source_unavailable": (False, "gateway/history_paging.py: readable recent projection with explicit source gap; no task attempt was truncated"),
     "review_history_unavailable": (False, "gateway/task_reviews.py: a task's saved review history could not be read; HTTP 503 on a read-only route, not a task terminal"),
     "review_source_invalid": (False, "gateway/task_reviews.py: the exact saved-review selector is malformed; HTTP 400, not a task terminal"),

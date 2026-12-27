@@ -1842,14 +1842,17 @@ def test_real_loop_checks_short_served_pass_before_idling(monkeypatch, tmp_path,
 
     idle = [("wait", 1), ("sleep", 0.5)]
     expected = [("first", 0), ("first", 1)]
-    expected += [("wait", 0)] if tail_polled and late_control else idle
-    if late_control:
-        expected.append(("control", "other"))
+    second_pass = tail_polled and late_control  # the control seen after dispatch is served in the same turn
+    if second_pass:
+        expected += [("control", "other"), ("wait", 0)]
+    else:
+        expected += [*idle, ("control", "other")] if late_control else idle
     assert trace == [*expected, *idle]
     assert polls == [(4, None, 2, False),
                      *([(0, 0, 0, late_control)] if tail_polled else []),
                      (4, None, int(late_control), False),
-                     *([(0, 0, 0, False)] if split and late_control else [])]
+                     *([(0, 0, 0, False)] if split and late_control else []),
+                     *([(4, None, 0, False)] if second_pass else [])]
     assert bus.empty()
 
 
@@ -1863,7 +1866,7 @@ def test_real_loop_paces_only_the_refused_progress_and_never_waits_in_panic(monk
     from supervisor import event_observation, events, events_chat_delivery, message_bus, workers
 
     dispatch, make_bridge = events.dispatch_event, message_bus.LocalChatBridge
-    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * 4 + ["stop"])
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * 3 + ["stop"])
     bus, bridge, trace = event_observation.ObservedEventQueue(), make_bridge(), []
     now, waits, takes, restores = [100.0], [], [], []
     clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time,
@@ -1901,10 +1904,10 @@ def test_real_loop_paces_only_the_refused_progress_and_never_waits_in_panic(monk
 
     def intake(connected, offset, _ctx, *, timeout, offset_state=None):
         waits.append(timeout)
-        if len(waits) == 2:  # a bridge message arrives part-way through the first bounded wait
+        if len(waits) == 1:  # a bridge message arrives part-way through the first bounded wait
             now[0] += ACQUISITION_SLICE_SEC / 2
             connected.enqueue_local_message("owner message")
-        elif len(waits) == 3:
+        elif len(waits) == 2:
             now[0] += timeout
         for update in connected.get_updates(offset, timeout=0):
             trace.append((update["message"]["text"], now[0]))
@@ -1927,7 +1930,7 @@ def test_real_loop_paces_only_the_refused_progress_and_never_waits_in_panic(monk
         assert bus.qsize() == 2
     else:
         at_retry = 100.0 + ACQUISITION_SLICE_SEC
-        assert waits == [0, ACQUISITION_SLICE_SEC, ACQUISITION_SLICE_SEC / 2, 1]
+        assert waits == [ACQUISITION_SLICE_SEC, ACQUISITION_SLICE_SEC / 2, 1]
         assert trace == [("step", 100.0), ("steer_task", 100.0), ("owner message", 100.0 + ACQUISITION_SLICE_SEC / 2),
                          ("step", at_retry), ("send_video", at_retry), ("untouched", at_retry)]
         assert takes == [[1, 2], [3], [], [], [1], [4, 2], []] and bus.empty()

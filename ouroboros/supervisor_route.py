@@ -193,7 +193,7 @@ def _inherited_cognition(ctx: Any, settings: dict) -> dict:
     down (``follows_role``, the nanny follows it live); a parent on its own route (``switch_model``, a
     wait-card choice) hands a frozen ``parent_switch``. An emergency fallback answers the parent only:
     children inherit its primary (or follow its role). Historical ``parent_fallback`` bindings remain readable."""
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, task_model_binding, task_processing_preference
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, task_model_binding, task_model_role, task_processing_preference
     from ouroboros.provider_models import claudexor_engine, provider_for_model
     from ouroboros.route_choice import LEAD_KEY, LEAD_ROLE, following_route, follows, lead_snapshot, opening_choice
     from ouroboros.route_rules import APPROVAL_KEY, SOURCE
@@ -204,7 +204,7 @@ def _inherited_cognition(ctx: Any, settings: dict) -> dict:
     waiter = getattr(ctx, "model_wait_context", None)
     overrides = getattr(waiter, "overrides", None) or {}
     task = {"task_metadata": metadata}
-    role = task_model_binding(task, context_fit_plan=plan)[0]
+    role = task_model_role(task, context_fit_plan=plan)
     choice = getattr(ctx, "route_choice", None)
     followed = follows(choice)
     # Older parents can carry only the fit role; current parents record the
@@ -259,7 +259,7 @@ def work_tier(ctx: Any, settings: dict) -> str | None:
     tier, a fallback row's while the work runs on it; a nanny's model still inherits the primary). A resolved
     ``""`` (calls asking no tier) is inherited too; ``None`` when the work's binding cannot be read: the helper
     keeps its row's resolution."""
-    from ouroboros.model_slots import task_model_binding, task_processing_preference
+    from ouroboros.model_slots import task_model_role, task_processing_preference
     from ouroboros.route_choice import task_processing
 
     carried = task_processing(getattr(ctx, "task_metadata", None))
@@ -268,8 +268,7 @@ def work_tier(ctx: Any, settings: dict) -> str | None:
     try:
         acting = cognitive_parent_context(ctx)
         task = {"task_metadata": getattr(acting, "task_metadata", None) or {}}
-        role, _pin = task_model_binding(task, context_fit_plan=getattr(acting, "context_fit_plan", None),
-                                        overrides=getattr(getattr(acting, "model_wait_context", None), "overrides", None))
+        role = task_model_role(task, context_fit_plan=getattr(acting, "context_fit_plan", None))
         if role.startswith("fallback:"):
             return task_processing_preference(task, model_role=role)
         return str(_inherited_cognition(ctx, settings).get("processing_preference") or "")

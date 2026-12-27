@@ -131,13 +131,13 @@ def _room_page(root, notes, waits, n_progress, waits_first=False):
 def test_a_room_page_keeps_the_tasks_note_beside_a_burst_of_waits(tmp_path):
     own, waits, window = _room_page(tmp_path, notes=1, waits=40, n_progress=60)
     assert own == ["note 0"] and waits == 80
-    assert window == {"complete": True, "truncated_by": []}
+    assert window == {"complete": True, "truncated_by": [], "teams": {}}
 
 
 def test_a_complete_room_page_keeps_the_waits_before_the_first_note(tmp_path):
     own, waits, window = _room_page(tmp_path, notes=2, waits=3, n_progress=60, waits_first=True)
     assert own == ["note 0", "note 1"] and waits == 6
-    assert window == {"complete": True, "truncated_by": []}
+    assert window == {"complete": True, "truncated_by": [], "teams": {}}
 
 
 def test_a_room_page_still_discloses_own_rows_cut_by_its_quota(tmp_path):

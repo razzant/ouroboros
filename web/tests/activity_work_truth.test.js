@@ -194,6 +194,36 @@ test('Activity rechecks each work control against accepted state before queue re
     await pressDuringRefresh('stop_now', ['/api/tasks/prior-two/cancel', '/api/tasks/prior-one/cancel']);
 });
 
+test('a queue row no work speaks for offers Pause while its task will go on by itself', async (t) => {
+    const { setup } = await import('./dashboard_dom_fixture.js');
+    const { closeTaskControlMenu } = await import('../modules/task_control_menu.js');
+    let activity;
+    t.after(() => { closeTaskControlMenu(); activity?.destroy(); });
+    const { mount, routes, ws, document, window } = setup(t);
+    const { press } = menusOf(t, { mount, document, window });
+    const response = (data) => ({ ok: true, status: 200, json: async () => data });
+    const id = 'root-1';
+    // One helper nobody can confirm keeps the whole work unconfirmed: its controls are not offered, the root's own state is known.
+    const show = (more) => routes.set('/api/state', response({ supervisor_ready: true, works_complete: true, active_chat_activities: [], active_chat_activities_complete: true,
+        works: [{ ...work('unknown', 'none', running, []), confirmed: false, work_id: 'w', episode: { task_id: id, live: true },
+            members: { ids: [id], states: { [id]: { activity: 'paused', confirmed: true, tails: [], turn: [], because: [{ code: 'spending_limit', text: 'Spending limit reached' }], ...more } } } }] }));
+    routes.set('/api/tasks?queue_only=1', response({ queue: { running: [], pending: [{ id, task: { id } }] } }));
+    routes.set('/api/schedules', response({ tasks: [] }));
+    routes.set('/api/services/kept', response({ services: [], complete: true }));
+    routes.set(`/api/tasks/${id}`, response({ status: 'scheduled' }));
+    show({ returns_on: '2100-12-31T21:00:00+00:00' });
+    activity = initActivity({ mount, ws });
+    await activity.refresh();
+    const button = () => mount.querySelector(`[data-act="task-control"][data-id="${id}"]`);
+    assert.match(button().closest('.activity-row').textContent, /Monthly limit reached · goes on by itself on January 1/);
+    const offered = (await press(button())).querySelectorAll('[role="menuitem"]').map((row) => row.dataset.taskControl);
+    assert.deepEqual(offered, ['pause', 'stop_now']);
+    closeTaskControlMenu();
+    show({});
+    await activity.refresh();
+    assert.equal(button().textContent, 'Stop now', 'one that waits for a person is stopped by its one act, as today');
+});
+
 function setDictionary(applyPayload, payload) {
     const dom = globalThis.document;
     try { globalThis.document = undefined; applyPayload(payload); } finally { globalThis.document = dom; }

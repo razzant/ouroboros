@@ -23,6 +23,9 @@ test('provider test status uses only the controlled compact vocabulary', () => {
     const moved = { error: 'Enter its key again to test the new address.', code: 'masked_key_endpoint_changed' };
     assert.equal(providerTestNetworkErrorStatus(refusal(400, moved)),
         'Not ready — Enter its key again to test the new address.');
+    const duplicate = { code: 'duplicate_connection_name', error: 'Duplicate ID. Use unique internal names in OUROBOROS_CONNECTIONS. The Name field only changes the label.' };
+    assert.equal(providerTestNetworkErrorStatus(refusal(400, duplicate)), `Not ready — ${duplicate.error}`);
+    assert.equal(providerTestNetworkErrorStatus(refusal(409, duplicate)), 'Not ready');
     assert.equal(providerTestNetworkErrorStatus(refusal(400, { error: 'raw upstream text' })), 'Not ready');
     assert.equal(providerTestNetworkErrorStatus(refusal(502, moved)), 'Not ready');
     const stale = { code: 'launch_rows_changed', error: 'API connections changed. Reload setup before testing the key.' };

@@ -981,8 +981,8 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     first, so nothing was written. The START records that instant (``generation_end_at``, where the executor admits
     its POST and stops it generating) and asks the engine for no more than what remains of it once written. A
     read-only seat's released checkout is resolved from ``record`` into the START row's exact mapping (``RESTORE_KEY``)
-    and put back before the START is written; every POST puts it back again (``review_session_custody.prepare_continuation_send``). A failure
-    here is the choice's typed unsent refusal."""
+    and put back before the START is written, within that window; every POST puts it back again
+    (``review_session_custody.prepare_continuation_send``). A failure here is the choice's typed unsent refusal."""
     from ouroboros import delegate_custody as custody_module
     from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
     from ouroboros.claudexor_credit_dispatch import add_session_approval, native_credit_route
@@ -1007,17 +1007,25 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
             return None
     restore = _readonly_restore(custody, record, body, origin, str(decision.get("decided_by_task") or task_id))
     if restore:
+        from ouroboros.tools.review_checkout import CheckoutTimeOver, checkout_watch
         from ouroboros.tools.review_subject import restore_released_subject
+        from ouroboros.tools.shell_process import CommandStopped
 
         try:
-            restore_released_subject(custody, restore, record_task=task_id)
+            restore_released_subject(custody, restore, record_task=task_id,
+                                     watch=checkout_watch(custody, task_id, ctx, closes=closes))
+        except CheckoutTimeOver:  # ``closes``, or the task's own time that narrows it
+            return None
+        except CommandStopped as exc:
+            raise ContinuationRefused("stopped_or_paused", "the owning task was stopped while the reviewed copy was "
+                                      "being put back") from exc
         except ValueError as exc:
             raise ContinuationRefused("subject_unavailable", str(exc)) from exc
     from ouroboros.claudexor_daemon import ensure_owned_gateway
     from ouroboros.delegate_custody_current import run as custody_run
     from ouroboros.delegate_pending import replay_store_unproven
-    from ouroboros.delegate_registration_policy import continued_binding, engine_facts, resolve_for_start, retire_unstarted
-    from ouroboros.delegate_workspace_hold import prepare_workspace_use, start_workspace
+    from ouroboros.delegate_registration_policy import continued_binding, resolve_for_start, retire_unstarted
+    from ouroboros.delegate_workspace_hold import start_workspace
 
     stopped = custody_run(custody, str(decision["continues_run"])) if decision.get("continues_run") else None
     predecessor_store = str(getattr(stopped, "daemon_store_id", "") or "")
@@ -1041,10 +1049,8 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
             project_id, owned_id, persistent, _, registration_resolution = resolve_for_start(
                 custody, gateway, str(scope.get("root") or ""), "", str(body.get("access") or "readonly"),
                 task_id=task_id, invocation_id=token, preparation=registry_preparation,
-                used_workspace=workspace, bound_project_id=bound_project, bound_resolution=bound_binding)
+                bound_project_id=bound_project, bound_resolution=bound_binding)
             owned = bool(owned_id)
-        elif workspace:
-            prepare_workspace_use(custody, gateway, workspace, engine_facts(gateway), token, registry_preparation)
         if native_credit_route(body.get("primaryHarness", ""), gateway):
             from ouroboros.review_substrate import continuation_payer_scope
             from ouroboros.usage_accounting import usage_scope

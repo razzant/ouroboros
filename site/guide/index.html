@@ -2,11 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <script>
-    // Russian for a reader who chose it here before, or has chosen nothing and reads the web in Russian; the EN button adds "?en"
+  <script data-hub-only>
+    // Russian for a reader who chose it here before, or has chosen nothing and reads the web in Russian; the EN button adds "?en".
+    // Only on the guide's main page: a lesson's address opens the language it names, so a lesson page goes without this.
     let chosen = null;
     try { chosen = localStorage.getItem("ouroboros-guide-lang"); } catch { /* private mode */ }
     if (!new URLSearchParams(location.search).has("en") && (chosen || navigator.language).startsWith("ru")) location.replace("/guide/ru/" + location.search + location.hash);
+  </script>
+  <script>
     // every lesson also stands below as plain text; it is hidden only if the page's script has come to life
     document.documentElement.classList.add("js");
     addEventListener("load", () => { if (!document.documentElement.classList.contains("live")) document.documentElement.classList.remove("js"); });

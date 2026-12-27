@@ -18,9 +18,9 @@ Code: `supervisor/queue.py`, `supervisor/queue_timeouts.py`, `server_liveness.py
 
 ### Events and their order
 
-**The bus.** Workers, turns inside the server and reviews report through one queue, the event bus, which a small separate process holds. Which messages still have to be delivered is known only from the outbox, a saved list (§5.1 "From a step to the chat"). As a rule a row inside a `log_event` is only shown, so the code that sends one must save it itself.
+**The bus.** Workers, turns inside the server and reviews report through one queue, the event bus, which a small separate process holds. Which closing messages still have to be delivered is known only from the outbox, a saved list (§5.1 "From a step to the chat"). As a rule a row inside a `log_event` is only shown, so the code that sends one must save it itself.
 
-**What passes and what waits.** A tick serves events for about two seconds at most and stops early for a message of my human, though a slow handler can still delay it. Controls such as a Pause overtake the progress steps of other work. Answers, files, questions and the end of a task wait on purpose until the earlier steps of their work are out, so a card does not close before its last step.
+**What passes and what waits.** A pass serves events for about two seconds at most and stops early for a message of my human, though a slow handler can still delay it. If events still wait then, and no message of my human, stop or restart does, the tick makes one more pass before it starts, wakes and times tasks, because under load that rest takes longer than a pass. Controls such as a Pause overtake the progress steps of other work. Answers, files, questions and the end of a task wait on purpose until the earlier steps of their work are out, so a card does not close before its last step.
 
 **Finding the room.** The room is looked up when a message is sent, because its conversation may have moved to a Project meanwhile. If the store is too busy to name the room, a message that must arrive stays owed, while a progress step is tried for two seconds and then lost. Such a step of a delegated run is shown when the run ends. No step of a run goes to an outside chat or a hidden room.
 
@@ -38,25 +38,27 @@ Code: `supervisor/event_taxonomy.py` (the table of all kinds), `supervisor/event
 
 **Words of another program** go the same way under the program's own name, without my human's authority, but in a closed Project they start nothing. What a turn opened by a program says stays in the app as a rule, because nobody on a connector asked for it, and so a message of my human from a connector does not join it.
 
-**An answer to a question** waits for the work that asked, as long as that work lives, and resumes nothing. If the work ended without reading the answer, it goes to the work's Continue, else into the chat as my human's message; if nobody can prove that it was not read, it stays owed. After a crash it is delivered again unless a saved state of the reader already holds it. If an update kept it waiting, the turn that it opens first reads what my human wrote since, because they may have withdrawn it. Those words can only narrow the answer, and if they cannot be read, the turn does not run and my human is asked again.
+**An answer to a question** goes to the work that asked, while that work lives. It can end a wait or a sleep, but lifts no Pause or hold. If the work ended without reading the answer, it goes to the work's Continue, else into the chat as my human's message; if nobody can prove that it was not read, it stays owed. After a crash it is delivered again unless a saved state of the reader already holds it. If an update kept it waiting, the turn that it opens first reads what my human wrote in that conversation since, because they may have withdrawn it. Those words can only narrow the answer, and if they cannot be read, the turn does not run and my human is asked again.
 
-**Which model may see an original file.** When my human sends a video, an audio or a PDF from the web, the model and the connection that may receive the original are fixed at acceptance, as the window showed them and for a Reply as its work recorded them, because the same model name can later mean another account. Only a reference to the file goes along, with a note why, if the recipient cannot be confirmed, a fallback model answers, Settings changed later, the work gets the message only as context or, as a rule, my routing rules chose the model.
+**Which model may see an original file.** At acceptance the host fixes the recipient of video, audio and PDF: the same model name can mean another account. Browser and terminal use the displayed choice (`composer_cognition.accepted_web_choices`); following Main can use its pinned account where the same model by name uses Auto. An addressed Reply uses the work's recorded main model before the mailbox is locked. The bundled bot's verified private Telegram intake uses the accepting room; a file answering a question uses the live work or, if none, the card's room. A later reader gets no grant.
+
+Task copies and replay keep the choice. Routing rules do not grant originals automatically; a work's recorded approval must still match. Fallback, changed or unconfirmed choices, and context-only copies get a reference with the reason (`tools/vision_media_recipient.py`, §6.14).
 
 Code: `supervisor/message_bus.py`, `supervisor/message_ingress.py` (acceptance), `room_reader.py`, `server_owner_routing.py`, `work_reply.py`, `supervisor/update_quiz_turn.py`; rows with writers of their own: `live_conversation.py`, `gateway/host_project_notice.py`, `presence_runner.py`.
 
 ### Commands
 
-A command is a whole message made of a known word and its arguments: `/restart`, `/status`, `/review [reviewer id]`, `/bg [on|off|status]`, `/evolve [on [objective]|off]` and `/panic`, which as a rule also acts with more text behind it. The two switches know other words too, such as `start` and `stop`, and a bare `/evolve` switches Evolution on. Everything else that begins with a slash is dialogue. A program's note, the label of a card and a late answer to a card are dialogue too, except `/panic` typed as such an answer in the app.
+A command is a whole message made of a known word and its arguments: `/restart`, `/status`, `/review [reviewer id]`, `/bg [on|off|status]`, `/evolve [on [objective]|off]` and `/panic`, which as a rule also acts with more text behind it. The two switches know other words too, and a bare `/evolve` switches Evolution on. Everything else that begins with a slash is dialogue. A program's note, the label of a card and a late answer to a card are dialogue too, except `/panic` typed as such an answer in the app when no Continue of the work takes it.
 
 From an outside chat a command needs real sender and chat ids and a readable record of my human's account there. If that record is empty, the first command only writes its sender into it and asks to send it again, so one stray message cannot both claim the account and control me. From then on only this sender in this chat commands me.
 
-`/panic` waits for no loop, store or lock (§9), and typed in the app it always works. From outside it works for my human's sender and chat, once this server has read them from the record. As long as the record is known to be empty, any private sender with real ids can stop me, because there is nobody to compare them with; a Panic records no sender.
+`/panic` waits for no loop, store or lock (§9), and typed into a chat of the app it always works. From outside it works for my human's sender and chat, once this server has read them from the record. As long as the record is known to be empty, any private sender with real ids can stop me, because there is nobody to compare them with; a Panic records no sender.
 
 Code: `owner_commands.py`, `skills/telegram/SKILL.md`.
 
 ### Admission and addressing
 
-**Which room a task gets.** A task from the API, a program or `ouroboros run` that names an active Project belongs to its room. Without a Project it is hidden: no conversation shows it, its result is in the terminal, on the Logs page and at `GET /api/tasks/<id>`, and only a question to its human appears in Main. Two kinds are shown even so: the publishing of a skill in Main, and a letter from a linked Ouroboros in the room of that link. `source` is the caller's own word and does not prove who called.
+**Which room a task gets.** A task from the API, a program or `ouroboros run` that names an active Project, or whose workspace is its folder, belongs to its room. Without a Project it is hidden: no conversation shows it, its result is in the terminal, on the Logs page and at `GET /api/tasks/<id>`, and only a question to its human appears in Main. Two kinds are shown even so: the publishing of a skill in Main, and a letter from a linked Ouroboros in the room of that link. `source` is the caller's own word and does not prove who called.
 
 **One id, one task.** The API, `start_task` and Continue reserve the id of a new task before they prepare anything, so two requests with one id cannot both make a folder and enter the queue. If the outcome of a write is unknown, the host reads it back and does not start the work a second time.
 
@@ -70,7 +72,7 @@ Code: `supervisor/task_admission.py`, `supervisor/worker_promotion.py` (starts f
 
 **One table.** Every schedule is a row of `state/scheduled_tasks.json`. If the file cannot be read, nothing fires, every edit is refused and the lists call the state unknown, because an empty table would quietly drop what my human had planned. Only the notice that my consciousness was switched off then leaves the schedules out and does not say why.
 
-**One occurrence, one task.** The host saves the accepted task under a fixed id and marks it `possible` before a worker can get it. After a restart a task that provably never reached a worker is queued again under the same id. One marked `possible` is not repeated, because the work may have been done. A run that cannot start leaves no failed task and no message. It waits as a `hold`, which `manage_schedules` shows with its reason, and is tried again later; only the hold of a Stop waits for a Restore. A run waits like this too if nothing proves its folder, since a guess could put the work into another tree.
+**One occurrence, one task.** The host saves the accepted task under a fixed id and marks it `possible` before a worker can get it. After a restart a task that provably never reached a worker is queued again under the same id. One marked `possible` is not repeated, because the work may have been done. A run that cannot start leaves no failed task and no message. It waits as a `hold`, which `manage_schedules` shows with its reason, and is as a rule tried again later; the hold of a Stop, or of a Pause whose work has ended, waits for a Restore. A run waits like this too if nothing proves its folder, since a guess could put the work into another tree.
 
 **Whose assignment it is.** The row records who gave the assignment. A new time or name keeps the author. If I change the text, the assignment is recorded anew: from a work of my human it is as a rule theirs, from a wake that cites none of their words it is mine. My own schedules wait unspent while my consciousness is off, and only my human can take over a live one (`make_owner`). The text binds the run as its assignment, but it permits nothing that only my human can permit, even if they wrote it, because it may be old or have come from a program. An accepted run keeps its text, folder and author even if its schedule is changed or withdrawn; a withdrawn schedule can be restored until it is cleaned up.
 
@@ -96,7 +98,7 @@ Code: `supervisor/schedule_watch.py`, `schedule_contract.py` (the definition), `
 
 **Who goes first.** Tasks, reviews and skill publications come first, then Evolution, then everything else. Within a kind the order of arrival decides as a rule.
 
-**Why a task still waits.** Something holds it, and the card says what: a Pause, a Stop or a limit on the task or its tree, a hold that a restart or an unread receipt left (§5.1 "What a start restores"), an unfinished move into a Project, an earlier copy of the same task, the limit on helpers at work, another tree that writes in its folder (§6.15 "Project registry and lease"), its schedule, a Restart that I asked for, a spent money limit, or no free worker and no room for another.
+**Why a task still waits.** The card may say only Queued, but something holds it: a Pause, a Stop or a limit on the task or its tree, a hold that a restart or an unread receipt left (§5.1 "What a start restores"), an unfinished move into a Project, an earlier copy of the same task, the limit on helpers at work, another tree that writes in its folder (§6.15 "Project registry and lease"), its schedule, a Restart that I asked for, a spent money limit, or no free worker and no room for another.
 
 **How a start is made safe.** Before a task is handed to a worker, the host saves the queue and writes that the task may have started, because after a crash nobody could otherwise tell whether it had run. So as a rule such a task is held after a restart, and whoever releases it should first check what it may already have done outside. It goes on by itself only if saved work proves where to go on, or if it provably never reached a worker.
 
@@ -106,13 +108,13 @@ Code: `supervisor/dispatch_choice.py`, `supervisor/worker_assignment.py`, `super
 
 **Room for another.** A new worker starts for work that no idle worker will take, if one more of the expected size fits into the free memory above a reserve of a tenth of the machine. `OUROBOROS_MAX_WORKERS`, empty by default, limits only workers that act; one whose task waits in place does not count (§5.1). If no project worker acts or is starting, one may start without room, because a small machine must be able to work at all. Confirmed critical memory pressure refuses that one too: running work and conversation go on, an idle worker still takes work, what needs a new one waits, and neither a Restart nor a higher cap helps. Idle workers beyond the need end as soon as their own late work is over, to free memory.
 
-**A worker is ready when it says so,** because a living process can still be stuck in its start. After three silent starts in a row its slot closes until a Restart, so a broken installation does not start processes forever. If every project slot is closed like that, new work is refused with `worker_pool_unavailable`, and queued work that had never started fails with the advice to restart. Paused work, conversation and the recovery of an update go on.
+**A worker is ready when it says so.** It first records itself in the process ledger (§9) or exits. Three silent starts or registration failures close its slot until Restart; other deaths at start have no such limit. If all project slots close, new work is refused with `worker_pool_unavailable`, and queued work that never started fails with advice to restart. Paused work is kept; conversation and update recovery go on.
 
 Code: `supervisor/pool_admission.py`, `supervisor/worker_pool_lifecycle.py`, `host_memory.py`, `process_overload.py`.
 
 ### Conversation lane
 
-Turns of my human, my wakes, turns in outside chats and the turn that resumes me after a restart as a rule run in workers kept for conversation. The worker cap, the memory check and the rule of one writer per folder do not bind them, so a person never waits behind project work.
+Turns of my human, my wakes, turns in outside chats and the turn that resumes me after a restart as a rule run in workers kept for conversation. The worker cap, the memory check and the rule of one writer per folder do not bind them, so a person never waits for a worker behind project work.
 
 **Preparing** stands on the card until the row of the turn is saved and a worker has taken it. No worker may hold a turn whose row is not on disk, because after a crash nothing would name a turn that has already acted. While an update changes the files, my human's new words are saved in the queue, and wakes and calls are refused.
 
@@ -134,7 +136,7 @@ Code: `server_maintenance.py`, `display_projections.py`, `delegate_collection.py
 
 Imports, clean-ups and compression run in child processes (`python -m ouroboros.maintenance`), because on a thread of the server they would make every request wait. After a start whose recovery left a gap, they delete no task tree and no service log until a later start leaves none, because the task that owns one may be among what was not recovered.
 
-**What wakes a job** is, among other things, a start, an ended task, a removal or a changed setting, never a fixed interval.
+**What wakes a job** is as a rule a start, an ended task, a removal or a changed setting; a pass every five minutes finds the rest.
 
 **Reading whole tasks.** A stored task can be hundreds of kilobytes long, so nothing that runs again and again may open all of them. A question about what runs now should use `queue_only=1`, which reads no task record. The list by status still reads each open row one by one (issue #6151), and with `limit=0` it opens every match.
 

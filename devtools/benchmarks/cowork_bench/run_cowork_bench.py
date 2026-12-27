@@ -36,11 +36,15 @@ from devtools.benchmarks.common.manifests import (
     openrouter_key_remaining,
     write_json,
 )
-from devtools.benchmarks.common.model_slots import fixed_model_actor_snapshot
 from devtools.benchmarks.common.result_index import (
     RUNTIME_TRUNCATION_REASON_CODES,
     task_result_row,
     write_result_index,
+)
+from devtools.benchmarks.common.run_profile import (
+    NO_WEB_TOOLS,
+    task_receipt,
+    with_no_web_tools,
 )
 from devtools.benchmarks.common.run_roots import assert_outside_repo, repo_root_from_devtools, run_root, timestamp_run_id
 from devtools.benchmarks.common.secrets import credential_fingerprint
@@ -56,6 +60,9 @@ from devtools.benchmarks.cowork_bench.eval_attempt import FLAG as DIAGNOSTIC_FLA
 from devtools.benchmarks.cowork_bench.eval_attempt import attempt_facts, claim_protocol
 from devtools.benchmarks.cowork_bench.official_receipt import read_linked_runtime_result, read_official_receipt
 from devtools.benchmarks.cowork_bench.resource_limits import LABEL_KEY, prepare_resource_env
+from devtools.benchmarks.cowork_bench.run_settings import (
+    SETTINGS_TEMPLATE, compile_profile, setting_choices as setting_choices,
+)
 from ouroboros.platform_layer import kill_process_group_id, terminate_process_group_id
 from ouroboros.process_custody import spawn_supervised
 from ouroboros.provider_models import ROUTE_CREDENTIAL_SETTING_KEYS
@@ -67,9 +74,9 @@ DEFAULT_MODEL = "moonshotai/kimi-k3"
 CONTAINER_DIR = pathlib.Path(__file__).with_name("container")
 # Stdlib helpers the image copies beside the entrypoint (the eval phase imports them there).
 CONTAINER_HELPERS = tuple(pathlib.Path(__file__).with_name(name) for name in ("eval_attempt.py", "official_receipt.py"))
-SETTINGS_TEMPLATE = pathlib.Path(__file__).with_name("settings_base.json")
 CONFIG_NAME = "ouroboros_bench.json"
 SECRET_NAME = "ouroboros_bench.secret.json"
+OBSERVATION_NAME = "server_observation.json"  # the container adapter writes it before it sends the task
 # The agent's own LLM-backed web/vision tools stay off: the benchmark's answer keys live in a
 # public GitHub repository, and the reference engines have no such tools. Mirrors the
 # Terminal-Bench adapter's web-off set; a sync test pins the mirror.
@@ -98,38 +105,7 @@ def disabled_tools(*, subagents: bool) -> list[str]:
     tools = [*WEB_TOOLS, *DELEGATED_VISION_TOOLS, "claude_code_edit"]
     if not subagents:
         tools.append("schedule_subagent")
-    return tools
-
-
-def render_settings(template: dict[str, Any], args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Pin every execution route to the measured model and apply the disclosed scaffold knobs.
-
-    Returns ``(settings, fixed_model_actor)``; the actor snapshot is compiled from the SAME
-    mapping the container receives, so the manifest cannot name a model the run did not use.
-    """
-    settings = {key: value for key, value in template.items()
-                if not key.endswith("_API_KEY") and key not in ROUTE_CREDENTIAL_SETTING_KEYS}
-    actor = fixed_model_actor_snapshot(
-        args.model, review_slots=args.review_slots, review_effort=args.review_effort, target=settings
-    )
-    settings.update(
-        {
-            "OUROBOROS_EFFORT_TASK": args.effort,
-            "OUROBOROS_TASK_REVIEW_MODE": args.task_review_mode,
-            "OUROBOROS_REVIEW_MAX_CYCLES": str(args.review_max_cycles),
-            "OUROBOROS_SAFETY_MODE": args.safety_mode,
-            "OUROBOROS_RUNTIME_MODE": args.runtime_mode,
-            "OUROBOROS_MAX_ROUNDS": int(args.max_steps),
-            "OUROBOROS_MAX_WORKERS": int(args.max_workers),
-            "OUROBOROS_MAX_SUBAGENT_DEPTH": int(args.subagent_depth) if args.subagents else 0,
-            "OUROBOROS_PER_TASK_COST_USD": float(args.per_task_cost_usd),
-            "TOTAL_BUDGET": float(args.per_task_cost_usd),
-            "OUROBOROS_POST_TASK_EVOLUTION": "false",
-        }
-    )
-    if args.or_provider:
-        settings["OUROBOROS_OR_PROVIDER"] = args.or_provider
-    return settings, actor
+    return with_no_web_tools(tools).split(",")
 
 
 def bench_config(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
@@ -337,6 +313,15 @@ def ledger_row(task: str, task_dump: pathlib.Path, runner_row: dict[str, str],
     details: dict[str, Any] = {"runner": runner_row, "adapter": summary, "official_receipt": receipt,
                                "official_attempt": {**attempt, "protocol": protocol},
                                "runtime_result_source": runtime_source}
+    observed_server = _load(task_dump / OBSERVATION_NAME)
+    details["server_observation"] = {
+        "available": observed_server.get("available") is True, "refuse": observed_server.get("refuse") or [],
+        "mismatches": observed_server.get("mismatches") or [],
+        **{k: observed_server[k] for k in ("settings", "different_from_fresh", "running_runtime_mode", "unknown",
+                                          "open_web_routes", "declared_web_routes") if k in observed_server}
+    } if observed_server else {"available": "unknown"}
+    details["task_receipt"] = task_receipt(runtime_result, model=str(summary.get("model") or ""),
+                                           withheld_tools=NO_WEB_TOOLS, no_web=True)
     runtime = {"runtime_result": runtime_result}
     if runner_row.get("status") == "pg_fail":
         return task_result_row(benchmark=BENCHMARK, instance_id=task, status="infra_failed",
@@ -750,6 +735,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--effort", default="high")
     parser.add_argument("--review-effort", default="high")
     parser.add_argument("--review-slots", type=int, default=3)
+    parser.add_argument("--review-delivery", choices=("native", "packet"), default="",
+                        help="review delivery for the measured model; choose packet to repeat a legacy series")
     parser.add_argument("--task-review-mode", default="required")
     parser.add_argument("--review-max-cycles", default="2")
     parser.add_argument("--safety-mode", default="off", choices=["full", "light", "off"])
@@ -860,7 +847,9 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("resource filesystem is below the free-space reserve")
         (out_root / "tmp").mkdir(exist_ok=True)
         template = json.loads(SETTINGS_TEMPLATE.read_text(encoding="utf-8"))
-        settings, actor = render_settings(template, args)
+        settings, actor, manifest["settings_source"] = compile_profile(template, args)
+        manifest["server_observation"] = {"read_by": "the container adapter, before each task",
+                                          "recorded_in": f"{ledger_output.name} details, and {OBSERVATION_NAME} per task"}
         manifest["model_slots"] = actor["model_slots"]
         manifest["available_subagents"] = actor["available_subagents"]
         seed_head = str((manifest.get("source") or {}).get("head") or "")

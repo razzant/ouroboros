@@ -29,8 +29,8 @@ callers retain the original (``retain_original``) and show that note beside the 
   remote incapability. Without the decoder at all, recognized bytes within budget
   pass unchanged with an unverified note.
 
-Host budgets belong to callers: 8 MiB per automatic attachment, 20 MiB per explicit
-read and 6 MiB per explicit representation. Every strict and tolerant decode here pins
+Byte preparation uses each caller’s bound: 8 MiB per automatic attachment, 20 MiB per explicit
+read and the shared 6 MiB bound for an explicit representation. Every strict and tolerant decode here pins
 Pillow's process-global truncation switch under one lock; a decoder outside this
 helper could still observe the tolerant window.
 """
@@ -44,6 +44,8 @@ import pathlib
 import threading
 from dataclasses import dataclass
 
+# Shared by explicit Vision sends and canonical tool-media parts; not a provider limit.
+EXPLICIT_IMAGE_MAX_BYTES = 6 * 1024 * 1024
 _DECODE_LOCK = threading.RLock()
 _NATIVE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 # Wide grayscale modes decoders produce. Not I;16N: Pillow 12.3 clips it to 255 on convert("I").

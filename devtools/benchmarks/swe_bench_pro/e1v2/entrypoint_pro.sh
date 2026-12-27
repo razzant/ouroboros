@@ -9,7 +9,6 @@ export OUROBOROS_SETTINGS_PATH=/obo-data/settings.json
 export OUROBOROS_RETURN_REASONING=true
 export PYTHONPATH=/obo-repo
 export PYTHONDONTWRITEBYTECODE=1
-export OUROBOROS_DATA_DIR=/obo-data
 export NO_PROXY=127.0.0.1,localhost,::1 ; export no_proxy="$NO_PROXY"
 mkdir -p /obo-data /out
 IID="${OBO_INSTANCE_ID:-task}"
@@ -49,8 +48,6 @@ OBO_OVERRIDABLE_SEED_REASON="runtime_skew"
 }
 git -C /obo-repo config user.name  "Ouroboros"          2>/dev/null || true
 git -C /obo-repo config user.email "ouroboros@local.mac" 2>/dev/null || true
-cp /opt/oboros-settings-ro.json /obo-data/settings.json
-
 # --- Transport: install-in-image (musl/Alpine task images that have no prebuilt
 # 'oboros-env-musl' conda volume). Use the task image's system python rather than
 # upgrading it: upgrading python without the exact expat runtime broke pyexpat on
@@ -83,28 +80,34 @@ if [ "${OBO_INSTALL_IN_IMAGE:-0}" = "1" ]; then
       OBO_INSTALL_READY=1
     } >/out/install.log 2>&1
   fi
-  PYBIN="$(command -v python3 || command -v python)"
-  if PYTHONPATH=/obo-repo "$PYBIN" -c "import server" 2>>/out/install.log; then
-    OBO_PY="$PYBIN"
-    echo "[pro] install-in-image OK: OBO_PY=$OBO_PY ($("$OBO_PY" --version 2>&1))" >&2
-  else
+  OBO_PY="$(command -v python3 || command -v python)"
+fi
+
+# Claim a fresh root before creating anything in it. The budget-rotation sentinel and /obo-data
+# mount name do not establish its identity. Use the mounted adapter's code, not an evolved copy.
+if ! (cd /opt/ouroboros-ro && PYTHONPATH=/opt/ouroboros-ro "$OBO_PY" - <<'PYEOF'
+from pathlib import Path
+from devtools.benchmarks.common.run_profile import claim_data_root
+
+print(f"[pro] data root: {claim_data_root(Path('/obo-data'))}")
+PYEOF
+) >&2; then
+  echo "SOLVE_INFRA_SUSPECT reason=data_root_unproven" >&2
+  exit 88
+fi
+if ! (umask 077; cp /opt/oboros-settings-ro.json /obo-data/.settings.pro.tmp &&
+    mv -f /obo-data/.settings.pro.tmp "$OUROBOROS_SETTINGS_PATH"); then
+  echo "SOLVE_INFRA_SUSPECT reason=settings_unobserved" >&2
+  exit 88
+fi
+touch /obo-data/.ouroboros_isolated_benchmark
+if [ "${OBO_INSTALL_IN_IMAGE:-0}" = "1" ]; then
+  if ! "$OBO_PY" -c "import server" 2>>/out/install.log; then
     echo "SOLVE_INFRA_SUSPECT reason=server_import_failed" >&2
     echo "[pro] install-in-image FAILED (server import) — see /out/install.log" >&2
     exit 87
   fi
-fi
-
-touch /obo-data/.ouroboros_isolated_benchmark
-# Seed owner_chat_id BEFORE the budget reset. reset_per_task_budget() does a
-# load-modify-write that creates state.json with ONLY the zeroed budget keys on
-# a fresh volume; if the seed ran after it, the "[ ! -f ]" guard would be false
-# and owner_chat_id would never be set -> post_task_evolution drops every cycle
-# and E1v2 silently degrades to E0. Seeding first (then letting the reset
-# preserve all non-budget keys) keeps native evolution active on fresh runs.
-if [ ! -f /obo-data/state/state.json ]; then
-  mkdir -p /obo-data/state
-  printf '{"owner_chat_id": 1}' > /obo-data/state/state.json
-  echo "[pro] seeded owner_chat_id (fresh state.json)" >&2
+  echo "[pro] install-in-image OK: OBO_PY=$OBO_PY ($("$OBO_PY" --version 2>&1))" >&2
 fi
 "$OBO_PY" - <<'PYEOF' 2>/dev/null || true
 from supervisor.state import reset_per_task_budget
@@ -291,9 +294,38 @@ if [ -n "$SEED_REASON" ]; then
   fi
 fi
 
-"$OBO_PY" -m ouroboros.cli --url http://127.0.0.1:8765 evolve stop >/dev/null 2>&1 || true
-
-cp /opt/oboros-settings-ro.json /obo-data/settings.json   # Close the short window where the model could be overwritten in settings.
+# The default baseline turns evolution off. A post-task run must not set the sticky owner stop:
+# it prevents the supervisor from accepting the explicit post-task promotion.
+if [ "${OBO_SELFIMPROVE:-0}" != "1" ]; then
+  "$OBO_PY" -m ouroboros.cli --url http://127.0.0.1:8765 evolve stop >/dev/null 2>&1 || true
+fi
+# The tool denylist is a passthrough knob (run_pro --disable-tools, which completes it for a no-web run).
+# Methodology default: web/browser/vision/transcript lookup, the external coding
+# gateway, and model switching are disabled explicitly by the task contract.
+OBO_DISABLE_TOOLS="$(cd /opt/ouroboros-ro && PYTHONPATH=/opt/ouroboros-ro "$OBO_PY" -c \
+  'import sys; from devtools.benchmarks.common.run_profile import with_no_web_tools; print(with_no_web_tools(sys.argv[1]))' \
+  "${OBO_DISABLE_TOOLS-claude_code_edit,switch_model,view_image}")" || {
+  echo "SOLVE_INFRA_SUSPECT reason=settings_unobserved" >&2
+  kill "$SRV" 2>/dev/null || true
+  exit 88
+}
+# What THIS server serves, against the file and environment it was started on, before anything is
+# spent. A setting that reads differently, or a web route still open (a web-capable skill left on
+# this volume, for one), refuses the task; a server that could not be read is retried as infra. The
+# reader is the mounted seed's own code, never the volume's evolved copy.
+observe_settings() {
+  local rc=0 reason=settings_unobserved
+  (cd /opt/ouroboros-ro && PYTHONPATH=/opt/ouroboros-ro "$OBO_PY" -m devtools.benchmarks.common.run_profile observe \
+    --url http://127.0.0.1:8765 --settings /opt/oboros-settings-ro.json --no-web "$OBO_DISABLE_TOOLS" \
+    --skills-root /obo-data --output /out/served_settings.json) 2>/out/served_settings.stderr || rc=$?
+  [ "$rc" -ne 0 ] || return 0
+  [ "$rc" -ne 3 ] || reason=settings_mismatch
+  tail -5 /out/served_settings.stderr >&2
+  echo "SOLVE_INFRA_SUSPECT reason=$reason" >&2
+  kill "$SRV" 2>/dev/null || true
+  exit 88
+}
+observe_settings
 # OPTIONAL pre-task self-evolution phase (default OFF). Runs ONLY when the driver
 # passed --pretask-evolution (OBO_PRETASK_EVOLUTION=1); the baseline path skips
 # this entire block and behaves exactly as before.
@@ -410,16 +442,14 @@ PYEOF
   else
     echo "[pro] pretask health-gate OK" >&2
   fi
+  observe_settings   # that cycle could change settings, install skills or restart the server
 fi
 if [ "${OBO_SELFIMPROVE:-0}" = "1" ]; then
   echo "[pro] ROOT-RUN $IID (self_modification; /app as active external workspace; post-task evolution=native)" >&2
 else
   echo "[pro] ROOT-RUN $IID (self_modification; /app as active external workspace; post-task evolution=disabled baseline)" >&2
 fi
-# Tool denylist + per-task memory mode are passthrough knobs (run_pro --disable-tools / --memory-mode).
-# Methodology default: web/browser/vision/transcript lookup, the external coding
-# gateway, and model switching are disabled explicitly by the task contract.
-OBO_DISABLE_TOOLS="${OBO_DISABLE_TOOLS:-web_search,browse_page,browser_action,analyze_screenshot,vlm_query,view_image,youtube_transcript,claude_code_edit,switch_model}"
+# The per-task memory mode is a passthrough knob (run_pro --memory-mode).
 # Benchmark default is a FRESH child memory drive (v6.56.0): the measured artifact
 # is the harness on this task, not memory accreted across tasks. Explicitly export
 # OBO_MEMORY_MODE=shared/forked to opt back into carried memory.
@@ -433,14 +463,24 @@ SOLVE_ARGS=(
   --jsonl --result-json-out /out/solve_result.json --timeout "${OBO_SOLVE_TIMEOUT:-3000}"
   --disable-tools "$OBO_DISABLE_TOOLS"
   --memory-mode "$OBO_MEMORY_MODE"
-  --task-metadata-json '{"budget_profile": {"improvement_policy": "fixed", "max_improvement_passes": 6, "cost_hard_stop_pct": 0}}'
+  --task-metadata-json '{"allowed_resources": {"web": false}, "budget_profile": {"improvement_policy": "fixed", "max_improvement_passes": 6, "cost_hard_stop_pct": 0}}'
 )
 [ -n "$OBO_SOLVE_WORKSPACE_ROOT" ] && SOLVE_ARGS+=(--workspace "$OBO_SOLVE_WORKSPACE_ROOT")
 echo "[pro] solve tools-disabled=[$OBO_DISABLE_TOOLS] memory=[$OBO_MEMORY_MODE] workspace=[${OBO_SOLVE_WORKSPACE_ROOT:-none}]" >&2
 "$OBO_PY" -m ouroboros.cli --url http://127.0.0.1:8765 run \
   "${SOLVE_ARGS[@]}" \
   "$(cat /opt/problem_statement.txt)" >/out/solve_events.jsonl 2>/out/solve.stderr || true
-bash /opt/ouroboros-ro/devtools/benchmarks/swe_bench_pro/capture_patch.sh "$WORK" "$OBO_BASE_COMMIT" /out/patch.diff /out/base_untracked.snapshot 2>/out/capture_patch.stderr || true
+# The driver takes /out/patch.diff for this attempt's answer only when this note names the same bytes:
+# a capture that failed, or was cut short with the container, leaves a file and no note.
+if bash /opt/ouroboros-ro/devtools/benchmarks/swe_bench_pro/capture_patch.sh "$WORK" "$OBO_BASE_COMMIT" /out/patch.diff /out/base_untracked.snapshot 2>/out/capture_patch.stderr; then
+  "$OBO_PY" - "${OBO_ATTEMPT_ID:-}" <<'PYEOF' || true
+import hashlib, json, os, sys
+data = open("/out/patch.diff", "rb").read().decode("utf-8", "replace").encode("utf-8", "replace")
+with open("/out/patch_capture.json.tmp", "w") as note:
+    json.dump({"attempt_id": sys.argv[1], "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}, note)
+os.replace("/out/patch_capture.json.tmp", "/out/patch_capture.json")
+PYEOF
+fi
 cp /out/patch.status.txt /out/app_status.txt 2>/dev/null || true     # ARCHIVE: what the agent left in /app
 git -C "$WORK" reset -q 2>/dev/null || true                                    # restore the index (leave the working tree untouched)
 git -C "$WORK" diff --binary "$OBO_BASE_COMMIT" >/out/patch_tracked_only.diff 2>/dev/null || true

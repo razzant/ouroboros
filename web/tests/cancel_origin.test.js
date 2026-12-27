@@ -3,6 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { cardMetaKeys } from '../modules/chat_activity.js';
 import { summarizeChatLiveEvent, taskReasonDetail, taskTerminalSummary } from '../modules/log_events.js';
+import { inZone } from './helpers/time_zone.js';
 
 test('recorded cancellation: Python/browser parity including absent cause and punctuation', () => {
     const cases = JSON.parse(readFileSync(new URL('./fixtures/cancel_cause_parity.json', import.meta.url)));
@@ -55,9 +56,7 @@ test('retained origin does not replace a non-cancelled child frame', () => {
 });
 
 test('a saved end row says when the task ended when its line was added later', t => {
-    const zone = process.env.TZ;
-    t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
-    process.env.TZ = 'UTC';
+    inZone(t, 'UTC');
     const row = (terminal_time, ts = '2026-09-26T19:21:43+00:00') => ({ task_id: 'late', system_type: 'task_summary',
         status: 'failed', ts, text: '', ...(terminal_time === undefined ? {} : { terminal_time }) });
     const known = { v: 1, source: 'executor_terminal', occurred_at: '2026-09-24T18:18:27+00:00', attempt: {} };
@@ -75,9 +74,7 @@ test('a saved end row says when the task ended when its line was added later', t
 });
 
 test('an end row published an hour later across a DST fallback still says when the task ended', t => {
-    const zone = process.env.TZ;
-    t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
-    process.env.TZ = 'America/New_York';
+    inZone(t, 'America/New_York');
     const [ended, added] = ['2026-11-01T05:30:10Z', '2026-11-01T06:30:40Z'];
     const row = ts => ({ task_id: 'late', system_type: 'task_summary', status: 'failed', ts, text: '',
         terminal_time: { v: 1, source: 'executor_terminal', occurred_at: ended, attempt: {} } });

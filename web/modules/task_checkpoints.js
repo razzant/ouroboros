@@ -36,6 +36,7 @@ export const CHECKPOINT_LABELS = {
     continuation_tools_changed: 'Tools changed since this work last ran',
     host_state_retired: 'Outdated status notes removed from the context',
     image_refusal_retry: 'A request with images did not go through',
+    media_refusal_retry: 'A request with files did not go through',
     task_input_by_source: 'The task text did not fit whole: Ouroboros has a saved copy to read',
     wake_input_by_source: 'The wake-up overview did not fit whole: Ouroboros has a saved copy to read',
     wake_input_inline: 'The wake-up overview fits whole now',
@@ -57,6 +58,9 @@ function holdWords(evt) {
 }
 
 const WAIT_LABELS = {
+    launch_lock_wait: ['Waiting for launch.lock', 'launch.lock wait ended', 'launch.lock waits'],
+    model_control_wait: ['Waiting for model controls', 'Model control wait ended', 'Model control waits'],
+    actor_decision_wait: ['Waiting for the delegated start lock', 'Delegated start wait ended', 'Delegated start waits'],
     usage_lock_wait: ['Waiting for accounting access', 'Accounting wait ended', 'Accounting waits'],
     control_store_wait: ['Waiting for control storage', 'Control storage wait ended', 'Control storage waits'],
     // The Safety Supervisor's check of one tool call; an open one also shows on the closed card's face (chat.js).
@@ -69,7 +73,7 @@ function waitSeconds(s) {
     return whole < 60 ? `${whole} s` : `${Math.floor(whole / 60)} min${whole % 60 ? ` ${whole % 60} s` : ''}`;
 }
 
-/** A host wait (accounting, control storage, a Safety check) is how the host ran, not the turn's work. Its episode
+/** A host wait (admission or a Safety check) is how the host ran, not the turn's work. Its episode
  *  facts, or null for any other checkpoint; the producer still writes both phases of every episode.
  *  Python twin: ``ouroboros/checkpoint_waits.py`` (cases in ``web/tests/fixtures/wait_fold_parity.json``). */
 export function waitEpisode(evt = {}) {
@@ -295,7 +299,7 @@ export function taskCheckpointIdentity(evt = {}) {
 export function checkpointHasProgressRow(evt = {}) {
     // These exact producer paths already emit a visible host progress note.
     return (!evt.checkpoint_kind && Number(evt.checkpoint_number) > 0)
-        || (evt.checkpoint_kind === 'image_refusal_retry' && ['answered', 'failed'].includes(evt.outcome))
+        || (['image_refusal_retry', 'media_refusal_retry'].includes(evt.checkpoint_kind) && ['answered', 'failed'].includes(evt.outcome))
         || (evt.checkpoint_kind === 'context_reclaim_manual'
             && ['checkpoint_failed', 'summarizer_failed', 'binding_mismatch'].includes(evt.status));
 }

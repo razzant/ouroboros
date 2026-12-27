@@ -2,7 +2,7 @@
 
 How my work waits, ends and is stopped (`cancel_task`). A saved Stop proves neither the work's end nor its cost.
 
-The words are explained in §10 "Words used here". **Warm** means that a waiting task keeps its process, **cold** that it gives it up. I choose this for a sleep; a Pause is warm only while reviewers of the task are still at work.
+The words are explained in §10 "Words used here". **Warm** means that a waiting task keeps its process, **cold** that it gives it up. I choose this for a sleep; a Pause is as a rule warm only if reviewers of the task were at work when it began.
 
 | State | Where the task is | What moves it on |
 |---|---|---|
@@ -18,9 +18,9 @@ The queue lives in the server's memory, and after a change one thread as a rule 
 
 **What may spend.** `state/queue_dispatch.json` tells every sender of a model call which trees a limit has stopped (§6.2 "Monetary authority and projections"). A change that only stops more is written before the queue, one that allows more after it, so nobody spends on a permission whose queue was never saved. While this file is missing beside a saved queue or cannot be read, no task sends a model call.
 
-**What a start restores.** Queued and paused work comes back, however old the Pause is. A Stop or a finished result outranks everything restored. As a rule a root that was cut off unsaved is cancelled, and so are its helpers, which would otherwise work for nobody. This spares only a helper that was itself paused at a saved point. A parent whose work was saved keeps its helpers, with one gap: if any running helper was cut off unsaved, those that had not started are cancelled too. A damaged file is copied aside and named in a warning in Main.
+**What a start restores.** Queued and paused work comes back, however old the Pause is. A Stop or a finished result outranks everything restored. As a rule a root that was cut off unsaved is cancelled, and so are its helpers, which would otherwise work for nobody. This spares only a helper that was itself paused at a saved point. A parent whose work was saved keeps its helpers, with one gap: if any running helper was cut off unsaved, those that had not started can be cancelled too. A damaged file is copied aside and named in a warning in Main.
 
-If a task that shall come back cannot be read, it may still exist, so as a rule the start stops with "The saved task queue could not be restored": the server shows its pages, assigns nothing, and only a Restart tries again.
+If a task that shall come back cannot be read, it may still exist, so as a rule the start stops with "The saved task queue is whole, so do not replace it": the server shows its pages, assigns nothing, and only a Restart tries again.
 
 Code: `supervisor/queue_publication.py`, `supervisor/queue_snapshot.py`, `queue_observation.py` (reading), `supervisor/restart_returns.py`, `supervisor/workspace_preparation.py` (helpers whose start was cut off).
 
@@ -30,17 +30,17 @@ Code: `supervisor/queue_publication.py`, `supervisor/queue_snapshot.py`, `queue_
 
 **What ends a wait.** As a rule any new message ends a wait for my human, but only what they answer on the card of the question counts. After anything else, their free words included, the question stays open: I may go on with what does not need the answer, and nothing that needed a yes is allowed. My own sleep: §6.8 "The model's own sleep".
 
-**A pause is confirmed in two steps.** The record reads `pausing` until the saved queue holds the pause and no delegated run beside it is open, then `paused`.
+**A pause is confirmed in two steps.** The record reads `pausing` until the saved queue holds the pause and, if my human paused, no run of the task itself is open, then `paused`; reviewers may still be at work.
 
 **Resume answers one Pause.** If another Pause came meanwhile, the later one counts. Resume refuses, among other cases, while a Stop, a restart or an update is under way, when time or money is used up, when the saved work cannot be read or when a delegated run has not settled. If the Resume cannot be saved, the pause is put back.
 
-**A restart or a crash during a wait.** A planned restart ends the browser and the services, but a task that waits for an answer or a review as a rule goes on waiting under the same id. My own sleep goes on by itself after an update or a restart I asked for; after my human's manual Restart it needs a Resume. After a crash an attempt that has waited in place is not retried, because a replay could repeat finished actions. Unless a saved Pause brings it back, it ends as failed, and my human may choose Continue. A sleep and a Pause stop the clock of the running time, a wait for an answer or a review does not.
+**A restart or a crash during a wait.** A planned restart ends the browser and the services, but a task that waits for an answer or a review as a rule goes on waiting under the same id. My own sleep goes on by itself after an update or a restart I asked for; after my human's manual Restart it needs a Resume. After a crash of its worker an attempt that has waited in place is not retried, because a replay could repeat finished actions. Unless a saved Pause brings it back, it ends as failed, and my human may choose Continue. After a crash of the server the saved wait comes back and needs a Resume. A sleep and a Pause stop the clock of the running time, a wait for an answer or a review does not.
 
 Code: `owner_wait.py`, `supervisor/park_confirmation.py`, `pause_notices.py`.
 
 ### Keeping the computer awake
 
-While something acts, the host asks the computer not to fall asleep, on battery too, for example a work, a review, a delegated run or a live call. If nothing acts but something will come by itself, such as a wake time, a schedule or the reset of a limit, the host asks only on confirmed mains power. What waits for a person, a watch and the ordinary rhythm of my wakes do not keep it awake. Whether a time I name keeps the computer awake is as a rule my choice (`keep_awake`); if I say nothing, a recurring schedule does not and most others do. The request ends after about 100 quiet seconds, and a delegated run whose engine gives no news holds it for 600 seconds at most. Only macOS, Windows and a GNOME session can be asked.
+While something acts, the host asks the computer not to fall asleep, on battery too, for example a work or a live call. If nothing acts but something will come by itself, such as a wake time, a schedule or the reset of a limit, the host asks only on confirmed mains power. What waits without a time limit for a person, a watch and the ordinary rhythm of my wakes do not keep it awake. Whether a time I name keeps the computer awake is as a rule my choice (`keep_awake`); if I say nothing, a recurring schedule does not and most others do. The request ends after about 100 quiet seconds. Only macOS, Windows and a GNOME session can be asked.
 
 Code: `supervisor/unfinished_work.py`, `stay_awake.py`.
 
@@ -48,15 +48,15 @@ Code: `supervisor/unfinished_work.py`, `stay_awake.py`.
 
 **Silence stops nothing.** If neither a task nor its helpers make progress for `OUROBOROS_TASK_IDLE_TIMEOUT_SEC` (900 seconds by default) and no open model call, tool or known wait explains it, the task and the nearest one above that waits for it get a notice, and the card reads `No recorded progress since …`.
 
-**Two limits end running work.** One is its deadline, a calendar time. The other, on running time, is the narrower of its own limit and `OUROBOROS_TASK_ABS_CEILING_SEC` and ends no root that already has its result. That ceiling is off by default and does not bind a turn in the conversation lane. At a limit the task is asked once for its final answer, with a model call, and gets 120 seconds for it (`OUROBOROS_FINALIZATION_GRACE_SEC`; 0 leaves out both). Then its worker is killed, unless the limit was raised meanwhile. A result or an answer already saved wins; otherwise the task fails as `deadline` or `absolute_ceiling` and is never tried again. If the exit of the worker cannot be confirmed, the task gets no result and no retry, because a process that lives can still act and spend, and my human hears that a Restart is the next step. One gap: the repair of stale records can later write `failed` while that process still lives. In the queue only the deadline counts.
+**Two limits end running work.** One is its deadline, a calendar time. The other, on running time, is the narrower of its own limit and `OUROBOROS_TASK_ABS_CEILING_SEC` and ends no root that already has its result. That ceiling is off by default and does not bind a turn in the conversation lane. At a limit the task is asked once for its final answer and gets 120 seconds for it (`OUROBOROS_FINALIZATION_GRACE_SEC`; 0 leaves out both), after a deadline without a new model call. Then its worker is killed, unless the limit was raised meanwhile. A result or an answer already saved wins; otherwise the task fails as `deadline` or `absolute_ceiling` and is never tried again. If the exit of the worker cannot be confirmed, the task gets no result and no retry, because a process that lives can still act and spend, and my human hears that a Restart is the next step. One gap: the repair of stale records can later write `failed` while that process still lives. In the queue only the deadline counts.
 
-**A pause can outlive its deadline.** Work that was paused after it had run, and everything that my human paused, stays when its deadline passes. It can no longer resume, but only a Stop or a Close ends it, because a clock has no right to throw saved work away. My human or the parent task can choose Close, which keeps the saved material.
+**A pause can outlive its deadline.** Work that waits in the queue and was paused after it had run, or by my human, stays when its deadline passes. It can no longer resume, but only a Stop or a Close ends it, because a clock has no right to throw saved work away. My human or the parent task can choose Close, which keeps the saved material.
 
 Code: `supervisor/queue_timeouts.py`, `supervisor/task_reaper.py` (the kill), `supervisor/expired_park_close.py`, `parked_deadline.py`.
 
 ### From a step to the chat
 
-**Working steps** are saved by one thread, so a slow disk does not stop the loop. A step not saved yet is shown already but cannot be answered. Unsaved rows wait in memory, where too many push out the oldest: an ordinary stop tries to save them, a crash or Panic as a rule loses them.
+**Working steps** are saved by one thread, so a slow disk does not stop the loop. A step not saved yet is shown already but cannot be answered. Unsaved rows wait in memory, where room is limited: an ordinary stop tries to save them, a crash or Panic as a rule loses them.
 
 **An answer is owed before it is sent.** The host saves its text and its room in the outbox, `state/terminal_deliveries.json`. If that fails, the answer is as a rule sent anyway, but a crash could lose it. A message whose delivery is not confirmed is as a rule sent again for about an hour; then the host keeps the text and calls the delivery unconfirmed. An answer waits until the earlier steps of its work are saved or given up.
 
@@ -68,7 +68,7 @@ Code: `supervisor/progress_writer.py` and `dialogue_retry.py` (steps), `supervis
 
 **The answer goes first.** The final answer of a root is registered in the outbox and sent before the cost, the evidence for reviews and the result are stored, because my human should not wait for bookkeeping. A helper, a turn that an outside request waits for and a few other cases wait for the stored result. If my human's Pause came before an answer that I chose with `finish_task`, nothing is sent; after Resume new words give me another round, and without them the same answer is delivered.
 
-**The files come next.** Unless the work was cancelled, the card stays open and the worker stays taken until a helper's result is taken over from its own folder and owed changes in a workspace are saved. If that saving failed, the card reads Done with warnings, and nobody can apply the changes. Then `task_done` frees the worker, and Done is shown; a parent does not report before the ending of its helper is seen.
+**The files come next.** Unless the work was cancelled, the card stays open and the worker stays taken until a helper's result is taken over from its own folder and owed changes in a workspace are saved. If that saving failed, the card reads Done with warnings, and nobody can apply the changes. Then `task_done` frees the worker, and Done is shown; a parent's answer waits until the endings of its finished helpers are seen.
 
 **If a worker dies after its answer was registered** and before the result is stored, the task ends as failed with that answer and does not run again. An outbox that cannot be read counts as registered, because a second run could answer twice. An answer that was never registered and is lost is not sent again, and the card says that delivery is unconfirmed.
 
@@ -76,17 +76,17 @@ Code: `agent_task_pipeline.py`, `headless.py` (files), `supervisor/events_task_d
 
 ### Cancellation
 
-**A Stop is a saved request** in `state/cancel_intents.json`, apart from the status of the task, because a request kept in the status could be read back as a result (§10 invariants 14 and 15). If it cannot be saved, as a rule nothing is stopped, nothing tries again later, and the work goes on costing money. My tool then answers `CANCEL_INTENT_WRITE_FAILED`, or `CANCEL_INTENT_PROJECTION_CORRUPT` if the file is damaged, and the API 503. Repair the cause before you stop the work again. A Restart ends the workers all the same, and Panic needs no request.
+**A Stop is a saved request** in `state/cancel_intents.json`, apart from the status of the task, because a request kept in the status could be read back as a result (§10 invariants 14 and 15). If it cannot be saved, as a rule nothing is stopped, nothing tries again later, and the work goes on costing money. My tool then answers `CANCEL_INTENT_WRITE_FAILED`, or `CANCEL_INTENT_PROJECTION_CORRUPT` if the file is damaged, and the API 503. Repair the cause before you stop the work again. A Restart that can save its own record ends the workers all the same, and Panic needs no request.
 
-**One task or its whole tree.** Stop in the app and my `cancel_task` cover everything below the task too, because nobody would read what its helpers still work out. Running work is ended first. A request can be widened and never narrowed, and the tree takes no new helper.
+**One task or its whole tree.** Stop in the app and my `cancel_task` cover everything below the task too, because nobody would read what its helpers still work out. Running work is ended first. A request can be widened and never narrowed, and a stopping tree takes no new helper.
 
-**How running work is ended.** One handler claims the request, kills the worker and waits until its exit is confirmed; a worker that survives leaves the request open. A running turn in an outside chat is not killed but ends itself at its next check. A turn inside the server has no process to kill. An immediate Stop (Stop now) ends the command it runs, and then the turn itself at its next step, without another model call.
+**How running work is ended.** One handler claims the request, kills the worker and waits until its exit is confirmed; a worker that survives leaves the request open. A running turn in an outside chat is not killed but ends itself at its next check. A turn inside the server has no process to kill. Stop now tries to end the command it runs, and ends the turn itself at its next step, without another model call.
 
-**Which ending stays.** An ending that the work reached by itself stays, with its answer. The Stop still puts the related follow-ups of the work on hold until my human restores them.
+**Which ending stays.** An ending that the work reached by itself stays, with its answer. The Stop still puts the related follow-ups of the work on hold until my human or I restore them.
 
 **What is saved before `cancelled`:** the last text of the task and the changes in its folder. Its delegated runs are told to end first, because a folder read while somebody writes in it would give half an edit. As a rule a failure to save does not hold the Stop up.
 
-**What `cancelled` says, and what it does not.** `delegated_runs_unreconciled` lists runs that did not stop or could not be checked, so they may still cost money. `workspace_capture_gap: not_saved_at_stop` says that edits are not in the result; they may still be in the folder. As a rule my human gets one closing message, which a crash can repeat. The cost comes from the ledger or stays unknown. `cancel_origin` proves the way a Stop came and not who sent it, even where it says `owner`.
+**What `cancelled` says, and what it does not.** `delegated_runs_unreconciled` lists runs that did not stop or could not be checked, so they may still cost money. `workspace_capture_gap: not_saved_at_stop` says that edits are not in the result; they may still be in the folder. As a rule my human gets one closing message, which a crash can repeat. The cost comes from the ledger or stays unknown. `cancel_origin` proves the way a Stop came and not which person sent it, even where it says `owner`.
 
 **When a Stop hangs,** read the `cancel_intent` rows of `logs/supervisor.jsonl`: `waiting_for` names what the Stop still waits for. The host tries open requests again every 20 seconds. While a Stop is open, new messages to the task are refused and it never starts; while the file of requests cannot be read, no task is assigned.
 
@@ -98,15 +98,15 @@ Code: `cancel_intents.py`, `supervisor/task_lifecycle.py`, `supervisor/inline_ca
 
 The last turn has the same 120 seconds as at a time limit, from the moment the root has received the request, and it ends at the root's own limits or ten minutes after the Stop at the latest. For a tree the host lists for my human what each helper and run had saved. Stop now, chosen meanwhile, ends the work at once, and no later Wrap up changes that.
 
-**Hurry** is my human's wish that a work finish sooner. It wakes a waiting work, answers none of its questions and leaves out no review and no Safety check; it only lets me answer without first reading reviews that have just arrived. It changes no setting and lasts for one attempt.
+**Hurry** is my human's wish that a work finish sooner. It ends a sleep and a wait for my human or for reviewers, answers no question and leaves out no review and no Safety check; it only lets me answer without first reading reviews that have just arrived. It changes no setting and lasts for one attempt.
 
 Code: `owner_stop_receipt.py` (the list), `owner_hurry.py`, `gateway/task_hurry.py`.
 
 ### When a worker dies
 
-The host asks in this order whether the attempt left a saved ending, was paused, or had its final answer in the outbox, and the first yes decides; a paused task waits for Resume. If one of these cannot be read, the case waits, as a rule without a time limit.
+The host asks in this order whether the attempt left a saved ending, was paused, or had its final answer in the outbox, and the first yes decides; a task whose pause or sleep was saved stays so. If one of these cannot be read, the case waits, as a rule without a time limit.
 
-**One retry.** A death may be followed by one retry; a Restart or a Resume uses up none. The retry keeps the id and goes on from the newest saved working state that is still whole. If the host finds all of them lost at the death, the retry as a rule starts from the original request. Without a retry a cycle of Evolution that was switched off meanwhile ends as `cancelled`, any other task as `failed` with `infra_failed` and the reason: `worker_crash_retry_exhausted`, `worker_crash_owner_wait` (it had waited in place), `worker_crash_budget_pausing` (its state from a Pause or Resume is lost) or `worker_crash_retry_admission_blocked` (the queue refused it).
+**One retry.** A death may be followed by one retry; a Restart or a Resume uses up none. The retry keeps the id and goes on from the last working state the dead attempt saved, else from the one it had started with. If that state is damaged or there is none, the retry as a rule starts from the original request. Without a retry a cycle of Evolution that was switched off meanwhile ends as `cancelled`, any other task as `failed` with `infra_failed` and the reason: `worker_crash_retry_exhausted`, `worker_crash_owner_wait` (it had waited in place), `worker_crash_budget_pausing` (its state from a Pause or Resume is lost) or `worker_crash_retry_admission_blocked` (the queue refused it).
 
 **What the dead attempt had started outside.** After an ordinary exit the retry takes over the task's own delegated runs. After a death by a signal the host first asks for their cancellation. Without a retry they go on as a rule, because a crash is not a decision to stop paid work.
 
@@ -116,7 +116,7 @@ Code: `supervisor/worker_health.py`, `supervisor/task_reaper.py`.
 
 What a saved state holds is in §6.8 "Saved working state and application stops". If the archive cannot give it now, the next attempt waits in the queue, and the host tries again every 20 seconds. If the state proves lost only then, the task is as a rule held (`saved_work_unverified`) and does not start from its request.
 
-**A Restart or an update names the work that is to return** before anything is stopped (§9). An update that cannot save this list stops nothing. A Restart goes on without it: after a Restart that I asked for, the work waits for Resume, while my human's Restart cancels running work that it could not name. A turn of my human that was cut before its first save starts again if the ledger proves that no call had been made and the outbox proves that no answer is registered. A deep self-review and a live call save no midpoint and end.
+**A Restart or an update names the work that is to return** before anything is stopped (§9). An update that cannot save this list stops nothing. A Restart goes on without it: after a Restart that I asked for, the work waits for Resume, while my human's Restart cancels running work that it could not name. A turn of my human that was cut before its first save starts again if the ledger proves that no call had been made and the outbox proves that no answer is registered. A deep self-review and a live call do not go on.
 
 **Keep** is my human's protection of a task from cleanup. When it is lifted, copies that nothing can load any more are removed after `OUROBOROS_GC_RETENTION_DAYS`, as a rule counted from the end of the task, so perhaps at once.
 

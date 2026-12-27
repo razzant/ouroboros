@@ -7,11 +7,13 @@ not a second context-view store or cleanup loop. Unknown producers stay whole.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import logging
 import math
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple, Union
 
 from ouroboros.context_layout import GLOBAL_NAVIGATION, INDEX_STEPS, TIER0_ALWAYS_FULL
 
@@ -128,14 +130,35 @@ def relocated_text(section: HostSection, reader: str, *, start_room: Union[bool,
     return section.operative_view + "\n\n" + f"[Host section details omitted for {bound}; {held}: {reader}.]"
 
 
+_RETAINED: contextvars.ContextVar[Optional[Dict[tuple, dict]]] = contextvars.ContextVar("start_retained_sections", default=None)
+
+
+@contextlib.contextmanager
+def retained_once() -> Iterator[None]:
+    """One start walks the same host sections several times (Max, Low, each trial of a shorter tool list): a text this
+    block has retained is not written again, which cost a store lock and a database opening each time."""
+    token = _RETAINED.set({})
+    try:
+        yield
+    finally:
+        _RETAINED.reset(token)
+
+
 def retain_section(section: HostSection, *, root: str, task_id: str) -> dict:
-    """Capture before publishing its pointer; existing source custody owns lifetime."""
+    """Capture before publishing its pointer; existing source custody owns lifetime. Inside ``retained_once`` a text
+    already captured gives the same row; a failed capture is tried again."""
     from ouroboros.artifacts import store_actor_source_bytes
 
+    held, key = _RETAINED.get(), (str(root), task_id, section.section_id, section.full_text)
+    if held is not None and key in held:
+        return dict(held[key])
     ref = store_actor_source_bytes(root, task_id, category="context_checkpoints",
                                    source_id="host-" + section.section_id,
                                    data=section.full_text.encode("utf-8"), extension="md")
-    return {"section_id": section.section_id, "source_ref": ref, "reader": _reader(ref)}
+    row = {"section_id": section.section_id, "source_ref": ref, "reader": _reader(ref)}
+    if held is not None:
+        held[key] = row
+    return dict(row)
 
 
 def predicted_section(section: HostSection, *, root: str = "", task_id: str = "") -> dict:

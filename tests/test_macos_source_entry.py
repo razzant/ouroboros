@@ -264,8 +264,7 @@ def _lifecycle(l, monkeypatch, *, returncode=42, landed=lambda: None, waited=lam
     from tests.test_launcher_generation_custody import Latch
 
     module = l.module
-    for event in ("_agent_restart_requested", "_agent_exit_before_ready"):
-        monkeypatch.setattr(module, event, threading.Event())
+    monkeypatch.setattr(module, "_agent_exit_before_ready", threading.Event())
     monkeypatch.setattr(module, "_shutdown_event", Latch())
     monkeypatch.setattr(module, "_launch_intent", "owner")
     monkeypatch.setattr(module, "_pre_generation_cleanup", lambda: [])

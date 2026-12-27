@@ -144,7 +144,7 @@ forwards a focused run. Inside Ouroboros a reviewed commit (`commit_reviewed` /
 `vcs_commit_reviewed`) runs a selected set in its hermetic gate unless `skip_tests`
 is set: the Python floor, changed tests, direct importers of changed code, a
 changed `web/` file's static tests, a changed book's named witnesses and your
-`extra_tests`, with the six-file Node floor (all web tests after a `web/` or
+`extra_tests`, with the Node floor (all web tests after a `web/` or
 other Node-input change). A test that is red the same way without your change is
 named and does not count against it; what your change broke stops it. Verifier
 changes and `full_tests` run the whole battery (a selected pass is not);

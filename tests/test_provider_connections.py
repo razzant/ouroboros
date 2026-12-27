@@ -17,7 +17,7 @@ from ouroboros.provider_connections import (
     configured_connections, connection_references, connections_meta, model_routes, normalize_connections,
 )
 from ouroboros.provider_models import (
-    CONNECTIONS_KEY, DEEPSEEK_BASE_URL, capability_base_url,
+    CONNECTIONS_KEY, DEEPSEEK_BASE_URL, PROVIDER_KINDS, capability_base_url,
     compatible_only_main_model, exclusive_direct_kind, model_has_credentials, model_has_credentials_in_settings,
     provider_credential_plan,
 )
@@ -84,6 +84,33 @@ def test_the_ambient_resolver_reads_the_runtime_view(monkeypatch):
     monkeypatch.setenv(CONNECTIONS_KEY, json.dumps(ROWS))  # an operator's variable; WP3 adds the live document view
     assert resolve_target("openrouter@byok::x/y")["api_key"] == "row-or"
     assert resolve_target("x/y")["api_key"] == "env-or"
+
+
+@pytest.mark.parametrize("kind", list(PROVIDER_KINDS))
+def test_a_key_kept_with_outer_whitespace_is_sent_clean(kind, monkeypatch):
+    """Saved, given at launch or on an added row. A password goes as it is: its spaces may be its own."""
+    import json
+
+    spec, padded, clean = PROVIDER_KINDS[kind], "\t fixture-key-0123456789 \r\n", "fixture-key-0123456789"
+    key_field, flat = spec.fields[0][:2]
+    fields = {key_field: padded, **({"password": padded, "user": "u"} if kind == "gigachat" else {}),
+              **({"base_url": "https://models.example/v1"} if kind == "openai-compatible" else {})}
+    built_in = {spec.flat_key(field): value for field, value in fields.items()}
+    rows = [{"kind": kind, "name": "added", **fields}]
+    routes = (f"{kind}::model", f"{kind}@added::model")
+    saved = [resolve_target(route, {**built_in, CONNECTIONS_KEY: rows}) for route in routes]
+    for key, value in {**built_in, CONNECTIONS_KEY: json.dumps(rows)}.items():
+        monkeypatch.setenv(key, value)
+    launched = [resolve_target(route) for route in routes]
+    assert [target["api_key"] for target in (*saved, *launched)] == [clean] * 4
+    if kind == "gigachat":
+        assert [target["password"] for target in (*saved, *launched)] == [padded] * 4
+    if kind != "openai-compatible":  # there blanks are the endpoint's no-auth setting
+        assert resolve_target(routes[0], {flat: "   "})["api_key"] == "   "
+
+
+def test_a_key_passed_for_one_request_is_sent_clean():
+    assert resolve_target("x/y", api_key_override=" fixture-override\n")["api_key"] == "fixture-override"
 
 
 @pytest.mark.parametrize("route,rows,reason", [
@@ -294,8 +321,25 @@ def test_masking_round_trip_keeps_secrets_by_row_identity():
     assert rehydrate_connections(renamed, long_rows)[0]["api_key"] == ""  # a new identity gets no saved key
     with pytest.raises(ConnectionSecretIdentityAmbiguous):
         rehydrate_connections(shown[:1], [long_rows[0], dict(long_rows[0])])
+    padded = {**long_rows[0], "api_key": " Bonjour-original"}
+    echo = [{**padded, "api_key": " Bonjour..."}]
+    with pytest.raises(ConnectionSecretIdentityAmbiguous):
+        rehydrate_connections(echo, [long_rows[0], padded])
+    assert rehydrate_connections(echo, long_rows)[0]["api_key"] == "Bonjour..."
     typed = [{**shown[0], "api_key": "sk-typed-new-key"}]
     assert rehydrate_connections(typed, long_rows)[0]["api_key"] == "sk-typed-new-key"
+
+
+def test_a_kept_key_returns_byte_for_byte_on_a_row_of_a_kind_this_version_does_not_know():
+    """Many kinds name that field: it is judged once, by what the client sent, never again by the key put back."""
+    from ouroboros.gateway.secret_rows import mask_connections, rehydrate_connections
+
+    padded, clean = " \tsynthetic-key-0123456789\r\n", "synthetic-key-0123456789"
+    row = {"kind": "later", "name": "added", "api_key": padded, "credentials": padded, "password": padded}
+    shown = mask_connections([row])
+    assert shown == [{**row, "api_key": "syntheti...", "credentials": "***set***", "password": "***set***"}]
+    assert rehydrate_connections(shown, [row]) == [row]
+    assert rehydrate_connections([row], []) == [{**row, "api_key": clean, "credentials": clean}]  # entered now
 
 
 # --- Built-in fingerprints stay byte-identical (golden recorded on base 135965a2f) ----------------

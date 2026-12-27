@@ -9,7 +9,7 @@ into an exact set before the publication lock, in this order:
 2. *The read floor, for every author* (``memory_coverage.sort_rows``, ``knows``, over ``memory_reading``'s record):
    a row or record is taken when its author was shown it whole or read it; the author's own work's rows and the
    opening that work was delivered are its own; a finished work's task rows and established replies are taken
-   through that work's gist when the gist was carried whole, and the host's facts of a finished work with its end;
+   through that work's gist when the gist was carried whole, and the host's facts of a finished work, nobody's words, with its end;
    both are recorded as such (``over.through_gist``), never as rows read. A delegated author takes no row of running
    work. What is not taken is left where it stood and named with its exact reader (``over.left``); only when nothing at all is taken is the write refused.
 3. *My human's words* (``memory_coverage.owner_words``): a telling over them alone stands beside them. ``told`` without

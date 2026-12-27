@@ -40,6 +40,7 @@ class RecipientConfirmation(TypedDict, total=False):
     fingerprint: str
     checker: Literal["keep", "send"]
     engine: str
+    media_scope: Literal["main", "vision", "main_chat", "room", "work"]
 
 
 class RecipientRoute(TypedDict):
@@ -55,6 +56,7 @@ class RecipientRoute(TypedDict):
     room: NotRequired[str]
     room_name: NotRequired[str]
     rooms_following: NotRequired[List[str]]  # Main's scope: the rooms that follow Main now
+    media: NotRequired[bool]  # this confirmation adds (true) or removes (false) the media extension
 
 
 class RecipientEngine(TypedDict):
@@ -377,6 +379,7 @@ class OwnerChatModelResponse(TypedDict):
     choice_token: str  # the saved choice as one word: ``ChatInbound.new_work`` names it
     processing_choice: NotRequired[ProcessingTier]
     processing_choice_copied: NotRequired[bool]
+    media_recipients: NotRequired[Dict[str, str]]  # the saved own model's word, as ``GET /api/state`` spells it
 
 
 class ConfirmedChatUltrafast(TypedDict):
@@ -561,7 +564,13 @@ class WorkMemberState(TypedDict):
     window_previews: NotRequired[Optional[List[str]]]  # local window offers, no right to look; None: the host could not look
     standard_retry: NotRequired[Literal[True]]  # that attempt's provider answered the host's Standard resend
     last_resume: NotRequired[LastResume]
+    returns_on: NotRequired[str]  # when this task, stopped by the monthly limit, goes on by itself; past: it is due
     close_expired: NotRequired[WorkControl]
+    # A helper's own row on its task's card; a root's are its ``active_chat_activities`` row's. Absent: nothing said yet
+    # in this attempt, a retry whose start is not known, or a member this read cannot confirm.
+    last_line: NotRequired[str]  # its newest words, or those of the run it watches: at most 240 characters
+    last_line_at: NotRequired[str]
+    started_at: NotRequired[float]  # when its running attempt began, epoch seconds; absent while no worker holds it
 
 
 class WorkMembers(TypedDict):

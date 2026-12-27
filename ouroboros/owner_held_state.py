@@ -566,7 +566,6 @@ def settle_carried_files(ctx, messages: list) -> bool:
     from ouroboros import loop
     from ouroboros.chat_uploads import retained_attachments_note, row_attachments, selected_birth_files
     from ouroboros.delegate_documents import task_contract
-    from ouroboros.owner_relay import quote_content
     from ouroboros.tool_access import canonical_data_root
 
     root, upper = canonical_data_root(ctx), (getattr(ctx, "task_metadata", None) or {}).get(ATTACHMENT_SELECTION_UPPER)
@@ -589,6 +588,28 @@ def settle_carried_files(ctx, messages: list) -> bool:
     if changed:
         persist_held_state(ctx)
     return changed
+
+
+def quote_content(ctx, entry, row, body):
+    """Stage the held row's files; only the exact addressed Reply registers an owner's input for the answer."""
+    from ouroboros.artifacts import attachment_manifest_projection, render_attachment_lines
+    from ouroboros.attachment_access import note_files
+    from ouroboros.chat_chain import format_address
+    from ouroboros.chat_uploads import row_attachments, stage_quoted
+    from ouroboros.tools.vision_media import quoted_content
+
+    if ctx is None or not row_attachments(row, row.get("_owner_source_root") or entry.get("relay_canonical_root")):
+        return body  # a card answer row's files are its recorded winner's (``row_attachments``)
+    manifest = stage_quoted(ctx, entry, row)
+    body += "\n[Host attachment delivery]\n" + render_attachment_lines(
+        attachment_manifest_projection(ctx.drive_root, ctx.task_id, manifest))
+    source = (entry.get("relay") or {}).get("source") or {}
+    address = source.get("address") if entry.get("work_reply") is True else None
+    facts = {} if address and address == format_address(owner_row_identity(row)) else None
+    content = quoted_content(entry, {"text": body, "attachment_manifest": manifest}, ctx.drive_root, ctx.task_id, attachment_facts=facts)
+    if facts:
+        note_files(ctx, facts, address)  # before the durable mailbox ACK
+    return content
 
 
 def capture_held_rows(ctx) -> dict:

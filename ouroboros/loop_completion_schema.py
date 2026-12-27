@@ -13,6 +13,8 @@ import hashlib
 import json
 from typing import TYPE_CHECKING, Any
 
+from ouroboros.attachment_access import file_receipt
+
 if TYPE_CHECKING:
     from ouroboros.loop_delivery import DeliveryCandidate
 
@@ -463,6 +465,8 @@ def staged_selection(ctx: Any, checked: dict, *, source: str, reply_later: bool)
     staged = {**checked, "source": source, "reply_later": reply_later,
               **({"_staged_by": by} if type(by := getattr(ctx, "authoring_attempt", None)) is int else {}),
               "observation": deepcopy(getattr(ctx, "_completion_observation", {}))}
+    if ("answer" in checked or reply_later) and not fixed_arguments(ctx, source, {"answer"}):
+        staged["_file_receipt"] = file_receipt(ctx)
     if (source == "finish_task" and mermaid_check.names_mermaid(checked.get("answer"))
             and not fixed_arguments(ctx, source, {"answer"}) and (route := mermaid_repair.authoring_route(ctx))):
         staged["_answer_route"] = route

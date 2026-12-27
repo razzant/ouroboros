@@ -105,9 +105,11 @@ def _staged_answer_files(root, drive, recipient: str, block: dict) -> tuple[str,
         return "", []
     from ouroboros.chat_uploads import staging_specs
     from ouroboros.server_owner_routing import _stage_mailbox_attachments
+    from ouroboros.tools.vision_media_recipient import admitted_to
 
-    note, manifest, _ = _stage_mailbox_attachments(
-        None, Path(drive), recipient, {"chat_attachment_uploads": staging_specs(block["attachments"], root)})
+    word = admitted_to(block.get("_attachment_route"))  # each copy keeps the answer's own acceptance
+    note, manifest, _ = _stage_mailbox_attachments(None, Path(drive), recipient, {
+        "chat_attachment_uploads": [{**spec, **word} for spec in staging_specs(block["attachments"], root)]})
     return note, manifest
 
 
@@ -672,10 +674,13 @@ def _deliver_answer_unlocked(
                 # A secret outcome is host metadata: no owner words to route. A pressed label is the asker's text.
                 letter = recorded_answer_frame(block, asker=asker, reader=recipient)
                 letter += "" if not ordinary else "\n" + MAILBOX_ROUTE_FACT
+                # The recipient its winner recorded for this very reader; any other reads the file without one.
+                route = block.get("_attachment_route") or {}
                 if not write_owner_message(drive, letter + note, recipient, msg_id=msg_id,
                         kind=KIND_QUIZ_ANSWER, quiz_delivery={"task_id": asker, "quiz_id": quiz_id,
                                                           "canonical_root": str(root), "answer_snapshot": dict(block)},
-                        attachment_manifest=staged or None):
+                        attachment_manifest=staged or None,
+                        attachment_route=route if route.get("task_id") == recipient else None):
                     return False, "mailbox_write_failed"  # the append's outcome is unknown: its copies stay
                 _update_delivery(root, asker, quiz_id, {"mailbox_at": utc_now_iso()})
                 written = True

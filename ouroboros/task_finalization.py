@@ -532,15 +532,14 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
     origin = str(usage.get("terminal_origin") or "")
     if origin in _STAMPED_TERMINAL_ORIGINS:
         fields["terminal_origin"] = origin
+    if "_terminal_attachment_access" in usage or "answer_attachment_receipt" in prior:
+        fields["answer_attachment_receipt"] = usage.get("_terminal_attachment_access")  # clears another answer's receipt
     if UNREGISTERED_FINAL_DELIVERY in usage or (
         isinstance(early := prior.get(UNREGISTERED_FINAL_DELIVERY), dict) and early.get("delivery_id", "") is None
     ):
         fields[UNREGISTERED_FINAL_DELIVERY] = usage.get(UNREGISTERED_FINAL_DELIVERY)
     if isinstance(stamp := usage.get("peer_reply"), dict):  # what a letter root's final gives its sender (peer_letters)
         fields["peer_reply"] = dict(stamp) if origin == TERMINAL_ORIGIN_MODEL_FINAL else {}
-    path = str(usage.get("terminal_salvage_path") or "")
-    if path:
-        fields["terminal_salvage_path"] = path
     # Presence silence records a conscious accepted silence with no delivered answer.
     for key in ("wake_silent", "presence_explicit_silence", "spoke_elsewhere", "owner_message_sent", "main_message_sent",
                 "main_message_sent_latest", "terminal_plan_review_open"):
@@ -555,7 +554,7 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
         fields.update(own_summary(usage.get("wake_summary_own"), prior))
     from ouroboros.memory_reading import finish_stamp  # what this work was shown whole or read; empty: nothing
     fields["read_spans"] = finish_stamp(usage)
-    for key in ("terminal_provider_notice", "terminal_provider_cause", "terminal_host_notice"):
+    for key in ("terminal_salvage_path", "terminal_provider_notice", "terminal_provider_cause", "terminal_host_notice"):
         if isinstance(usage.get(key), str) and usage[key]:
             fields[key] = usage[key]
     handovers = usage.get("authoring_handovers")

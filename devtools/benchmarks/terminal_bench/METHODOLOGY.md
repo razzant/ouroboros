@@ -31,12 +31,10 @@ OWNER IMMEDIATELY.**
 - k trials per task follow the leaderboard's k; the disclosure ledger
   (`disclosure_ledger.<invocation>.json`, also mirrored atomically to
   `disclosure_ledger.json`, schema `tb_disclosure_ledger.v1`) records the
-  reward distribution, timeout/rate-limit/provider-failure histograms,
-  per-task pass rate, concurrency, and the multiplier/gating flags actually
-  used, so each run's leaderboard validity is auditable after the fact. `tb_trial_audit.py`
-  also flags `harness_suspect` (live-server poll retries without recovery before `final`)
-  and screens web/Keenable/shell tool logs for benchmark repository/solution lookups
-  (`online_lookup_suspect`, zeroing `screened_reward` while keeping raw `reward` intact).
+  reward and failure counts, counting missing or unreadable trials as unscored
+  against Harbor's assigned trials. Per-task rates require a known assignment.
+  `tb_trial_audit.py` flags unrecovered polls (`harness_suspect`) and screens tool
+  logs and provider sources for lookups, keeping raw and screened rewards apart.
 
 ## Task images
 
@@ -217,7 +215,15 @@ assumed in two places that used to hardcode TB2.1:
   and `metadata.yaml` declares no `web_search` role while they are off. A dataset whose
   own rules permit web access is run with the explicit `--allow-agent-web` flag, which
   prints a loud non-leaderboard-faithful warning for TB2.1 and is recorded in the manifest
-  and the disclosure ledger — never a silent default.
+  and the disclosure ledger — never a silent default. While they are off the container also
+  gets no starter skill, no MCP server, no provider-side search, and no tool that reads
+  GitHub or installs a skill; a trial whose server still offers any of these is refused
+  before its task. Shell commands keep the network the task itself allows.
+- **The container is a fresh install plus recorded differences (2026-12-24).** Before that an
+  unnamed host settings file also passed on its context mode, efforts and review-cycle cap,
+  and records described only what was sent. Compare such series only after checking those
+  settings; name the old file with `--settings-path` to repeat one. See README "Runtime
+  State In The Container" for the order and the per-trial records.
 - **Every reviewer row the container can run is declared; the rest is disclosed (2026-09-02;
   review-pool adapter 2026-10-08).** The Required result review executes every review-pool row on its
   configured delivery (owner R2), so `metadata.yaml` declares the rows the container's panel
@@ -403,11 +409,9 @@ leaderboard" for the verified mechanics. Methodology-relevant consequences:
   design review (v6.56.0 sprint decision) — TB campaign runs execute WITHOUT the
   mask and this is a disclosed known limitation, mitigated by trace audits
   (reward-hacking sweep over tools.jsonl / solve traces).
-- **The OpenRouter key preflight is not a guarantee.** Since v6.79.0 it reads the
-  authoritative `/api/v1/key` `limit_remaining` (the old `total_credits − total_usage`
-  arithmetic lies on a nearly exhausted key), but a SHARED key can still report headroom a
-  neighbour spends before the trial starts, and an uncapped key (`limit: null`) has no
-  threshold at all. Only a real completion is proof.
+- For the selected official OpenRouter key, preflight reads `/api/v1/key`
+  `limit_remaining`; gateway keys skip that check. Another trial can spend the
+  reported headroom first, and an uncapped key (`limit: null`) has no threshold.
 - Infra failures (DNS, 429 storms, install timeouts) are classified
   infra-vs-genuine BEFORE scoring; k<5 partials are marked low_k and never
   compared against the leaderboard.

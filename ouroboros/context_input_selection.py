@@ -124,25 +124,25 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         return bool(texts) and folded in {"\n\n".join(texts), "\n".join(texts), "".join(texts)}
 
     def split_matches(composed, rows):
-        """Whether the sealed rows are the OpenAI-family ``before_task`` split of the composed message.
+        """Whether the sealed rows open with a lane's split of the composed message.
 
         The comparison is the lane's own declared projection of the same message
         (``llm_messages.split_leading_system_prefix``): its leading system items and the one
         notice row it puts before the task, at their own positions, with the same roles and
-        text, in either form a sender takes: resident memory cut at its shared head (an item-end
-        cache) or whole (``keep_marked``, a route whose marks are breakpoints). The ``after_task``
-        placement is another shape, and keeps the ordinary delivery.
+        text, in each form a sender takes: resident memory cut at its shared head (an item-end
+        cache) or whole (``keep_marked``, a route whose marks are breakpoints), and the notice as
+        the last system item (Claude Code's split start). The ``after_task`` placement is another
+        shape, and keeps the ordinary delivery.
         """
         from ouroboros.llm_messages import split_leading_system_prefix
 
-        for marked in (False, True):
+        for placement, marked in (("before_task", False), ("before_task", True), ("in_system", False)):
             sent, moved = split_leading_system_prefix([composed, {"role": "user", "content": ""}],
-                                                      placement="before_task", keep_marked=marked)
-            lead = next((index for index, row in enumerate(sent) if row.get("role") != "system"), len(sent))
-            if (moved and len(rows) > lead and all(isinstance(row, dict) for row in rows[:lead + 1])
-                    and all(row.get("role") == sent[index].get("role")
-                            and block_texts(row.get("content")) == block_texts(sent[index].get("content"))
-                            for index, row in enumerate(rows[:lead + 1]))):
+                                                      placement=placement, keep_marked=marked)
+            own = sent[:-1]  # without the task made up for the projection
+            if moved and len(rows) >= len(own) and all(
+                    isinstance(row, dict) and row.get("role") == mine["role"]
+                    and block_texts(row.get("content")) == block_texts(mine["content"]) for row, mine in zip(rows, own)):
                 return True
         return False
 

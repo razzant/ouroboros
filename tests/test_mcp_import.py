@@ -460,11 +460,6 @@ Object.defineProperty(nodes, 'innerHTML', {
     get() { return this.html || ''; },
     set(value) { this.replaceChildren(); this.html = String(value); mount(this, this.html); },
 });
-// The double's grammar has no #id, and reads one as a compound that matches every node.
-const matches = nodes.matches;
-nodes.matches = function matchesWithIds(selector, scope) {
-    return matches.call(this, selector.replace(/#([\w-]+)/g, '[id="$1"]'), scope);
-};
 const page = doc.createElement('div');
 doc.body.appendChild(page);
 

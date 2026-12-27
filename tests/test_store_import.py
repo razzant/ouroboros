@@ -406,6 +406,23 @@ def test_p6_keeps_the_store_only_set_rows_and_moves_only_what_the_old_body_chang
         assert set(txn.set_rows("custody_open")) == {"run:r1", "invocation:new", "invocation:old"}
 
 
+def test_p6_neither_reads_nor_empties_a_retired_set(tmp_path):
+    """An earlier body's baseline may name a million rows of a retired set. A reconciliation leaves them to their paced
+    remover: it reads no such file, not even a broken one, and deletes no row in its own transaction."""
+    root = fixture_root(tmp_path)
+    ensure_current_store(root, with_children=False)
+    name = o.RETIRED_SETS[0]
+    with store.open_store(root, write=True) as txn:
+        txn.put_row(name, "left", {"by": "an earlier body"})
+        txn.set_meta("sets_baseline", {**txn.meta("sets_baseline"), name: {"left": "0" * 64}})
+    set_file_path(root, name).write_text("{", encoding="utf-8")
+    write_result(root, result("fresh2"))
+    report = reconcile_legacy(root)
+    assert report["status"] == "reconciled" and report["set_rows"] == 0, report
+    with store.open_store(root, write=False) as txn:
+        assert set(txn.set_rows(name)) == {"left"} and name not in txn.meta("sets_baseline")
+
+
 def test_cause_owned_unknowns_survive_export_and_legacy_set_edits(tmp_path):
     root = fixture_root(tmp_path)
     ensure_current_store(root, with_children=False)
@@ -458,14 +475,12 @@ def test_export_overwrites_the_last_closed_registration_in_both_set_files(tmp_pa
     ensure_current_store(tmp_path, with_children=False)
     facts = {"daemon_store_id": "s"}
     current.mark_removal(tmp_path, "p", facts, "custody", creator={"task_id": "t"})
-    assert c.emit(tmp_path, c.START_REQUESTED, {"invocation_id": "i", "task_id": "t", "root_task_id": "t",
-                                                 "registration_links": [current.owed_key("p", facts)]})
     export_facts(tmp_path)
     files = [set_file_path(tmp_path, name) for name in current.REGISTRATION_SETS]
-    assert all(json.loads(path.read_bytes()) for path in files), "the duty, its removal mark and its linked use"
+    assert all(json.loads(path.read_bytes()) for path in files), "the duty and its removal mark"
     assert c.emit(tmp_path, c.PROJECT_RETIRED, {"project_id": "p", **facts, "removal_lane": ""})
     export_facts(tmp_path)
-    assert [json.loads(path.read_bytes()) for path in files] == [{}, {}, {}]
+    assert [json.loads(path.read_bytes()) for path in files] == [{}, {}]
     before = current.removal_status(tmp_path, "p", facts)
     _retire(tmp_path)
     assert ensure_current_store(tmp_path, with_children=False)["status"] == "completed"
@@ -473,30 +488,32 @@ def test_export_overwrites_the_last_closed_registration_in_both_set_files(tmp_pa
     assert current.removal_status(tmp_path, "p", facts) == before and before[0] == ""
 
 
-def test_closed_historical_window_cannot_reappear_from_its_export(tmp_path):
-    from ouroboros import delegate_workspace_hold as hold
+def test_a_retired_sets_rows_leave_with_no_export_and_never_return(tmp_path):
+    """Rows of a set nothing reads any more (``obligations.RETIRED_SETS``), as an earlier body left them: an export
+    writes the set empty, over that body's own file too, and an import takes none of them from such a file."""
+    from ouroboros import obligations
     from ouroboros.store_switch import _retire
 
     ensure_current_store(tmp_path, with_children=False)
-    hold.HistoricalWindow("p").open(tmp_path, "/fixture/project", {"daemon_store_id": "s"}, [])
+    for name in obligations.RETIRED_SETS:
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.put_row(name, "left", {"by": "an earlier body"})
+        path = set_file_path(tmp_path, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"left": {"by": "its export"}}), encoding="utf-8")
     export_facts(tmp_path)
-    path = set_file_path(tmp_path, hold.HISTORICAL_WINDOWS)
-    assert set(json.loads(path.read_bytes())) == {"!p"}
-    _retire(tmp_path)
-    assert ensure_current_store(tmp_path, with_children=False)["status"] == "completed"
-    with store.open_store(tmp_path, write=True) as txn:
-        assert hold.close_window_in(txn, "p"), "the open window was recoverable"
-    export_facts(tmp_path)
-    assert json.loads(path.read_bytes()) == {}
+    assert all(json.loads(set_file_path(tmp_path, name).read_bytes()) == {} for name in obligations.RETIRED_SETS)
+    for name in obligations.RETIRED_SETS:
+        set_file_path(tmp_path, name).write_text(json.dumps({"left": {"by": "its export"}}), encoding="utf-8")
     _retire(tmp_path)
     assert ensure_current_store(tmp_path, with_children=False)["status"] == "completed"
     with store.open_store(tmp_path, write=False) as txn:
-        assert txn.set_rows(hold.HISTORICAL_WINDOWS) == {}
+        assert not {name for name in obligations.RETIRED_SETS if txn.set_rows(name)}
 
 
 @pytest.mark.parametrize("entry", ["boot", "first_touch"])
 def test_started_index_builds_once_and_indexes_old_writer_facts(tmp_path, monkeypatch, entry):
-    from ouroboros import delegate_workspace_hold as hold, store_hot_facts
+    from ouroboros import store_hot_facts
 
     ensure_current_store(tmp_path, with_children=False)
     names = ("custody_started_order", "custody_started_unordered")
@@ -544,7 +561,6 @@ def test_started_index_builds_once_and_indexes_old_writer_facts(tmp_path, monkey
         assert pages.count(",") == 1
         assert txn.meta("job:hot_facts") == job
         assert txn.custody_raw_rows() == rows
-        assert [row[1] for row in hold._start_page(txn, (2, "a"), 2)] == ["b", "c"]
         # Old SQL writers don't supply a new fact or column. Only a change to their unordered source stamps it.
         rev = store_hot_facts.CUSTODY_UNORDERED_REVISION
         assert txn.meta(rev) is None
@@ -553,7 +569,6 @@ def test_started_index_builds_once_and_indexes_old_writer_facts(tmp_path, monkey
         for rid, facts in (("older", "{}"), ("mine", '{"daemon_store_id":"s"}'), ("foreign", '{"daemon_store_id":"t"}')):
             txn.conn.execute("INSERT INTO custody_runs(run_id,task_id,project_id,invocation_id,state,facts,updated_at) "
                              "VALUES (?,'','','','closed',?,'')", (rid, facts))
-        assert [row[2] for row in hold._unordered(txn, {"daemon_store_id": "s"}, "q", 3)] == ["mine", "older"]
         before = txn.meta(rev)
         assert before
         txn.conn.execute("UPDATE custody_runs SET facts=facts WHERE run_id='older'")

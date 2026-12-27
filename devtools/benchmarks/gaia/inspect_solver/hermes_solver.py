@@ -31,18 +31,20 @@ if str(pathlib.Path(__file__).resolve().parents[4]) not in sys.path:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[4]))
 
 from devtools.benchmarks.gaia.inspect_solver.claude_code_solver import _extract_final_answer  # noqa: E402
+from devtools.benchmarks.gaia.inspect_solver.harness_auth import prepare_api_key  # noqa: E402
 from devtools.benchmarks.gaia.inspect_solver.ouroboros_solver import (  # noqa: E402
     _attachment_paths_from_state,
-    _ensure_gaia_run_root,
     _state_prompt,
+    new_attempt_dir,
 )
-from devtools.benchmarks.common.run_roots import run_root  # noqa: E402
 from devtools.benchmarks.gaia.inspect_solver import (  # noqa: E402
     GAIA_ANTI_LEAK_INSTRUCTION,
     GAIA_EPISTEMIC_INSTRUCTION,
     GAIA_FORMAT_INSTRUCTION,
+    invoke_harness,
+    trace_metadata,
+    write_trace,
 )
-from devtools.benchmarks.gaia.bwrap_isolate import wrap as _bwrap_wrap  # noqa: E402
 
 try:
     from inspect_ai.solver import Generate, TaskState, solver
@@ -52,30 +54,6 @@ except Exception:  # pragma: no cover
 
     def solver(fn):  # type: ignore
         return fn
-
-
-def _resolve_provider_key() -> tuple[str, str]:
-    """Return (env_var_name, key) for the configured provider. Env first, then
-    data/settings.json, then ~/file1.txt. Never logged."""
-    provider = os.environ.get("GAIA_HERMES_PROVIDER", "openrouter").lower()
-    env_var = "OPENAI_API_KEY" if provider == "openai" else "OPENROUTER_API_KEY"
-    if os.environ.get(env_var):
-        return env_var, os.environ[env_var]
-    repo = pathlib.Path(__file__).resolve().parents[4]
-    try:
-        s = json.loads((repo.parent / "data" / "settings.json").read_text(encoding="utf-8"))
-        if s.get(env_var):
-            return env_var, str(s[env_var])
-    except Exception:
-        pass
-    file1_key = "openai" if provider == "openai" else "openrouter"
-    try:
-        for line in (pathlib.Path.home() / "file1.txt").read_text(encoding="utf-8").splitlines():
-            if line.strip().lower().startswith(f"{file1_key}:"):
-                return env_var, line.split(":", 1)[1].strip()
-    except Exception:
-        pass
-    return env_var, ""
 
 
 def run_hermes(
@@ -111,33 +89,23 @@ def run_hermes(
     # `_extract_final_answer` still recovers "FINAL ANSWER:" from the noisy stream.
     cmd = ["hermes", "chat", "-q", full_prompt, "--verbose", "-m", model, "--provider", provider]
     env = dict(os.environ)
-    env_var, key = _resolve_provider_key()
-    if key:
-        env[env_var] = key
+    if provider.lower() in {"openai", "openrouter"}:
+        if refusal := prepare_api_key(env, provider.lower()):
+            return refusal
     env.pop("PYTHONPATH", None)  # avoid shadowing hermes's own venv (installer warns about this)
 
-    try:
-        proc = subprocess.run(
-            _bwrap_wrap(cmd), capture_output=True, text=True, timeout=timeout_sec,
-            cwd=str(work), env=env, stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired as exc:
-        return {"final_answer": "", "returncode": -1, "raw": "", "stderr_tail": f"TIMEOUT: {str(exc)[:300]}"}
-    except Exception as exc:  # noqa: BLE001
-        return {"final_answer": "", "returncode": -1, "raw": "", "stderr_tail": f"SPAWN ERROR: {type(exc).__name__}: {str(exc)[:300]}"}
+    proc = invoke_harness(cmd, timeout=timeout_sec, cwd=str(work), env=env, stdin=subprocess.DEVNULL)
+    if isinstance(proc, dict):
+        return proc
 
     # verbose trace merges the tool activity (stdout) + hermes logs (stderr).
     result_text = proc.stdout or ""
     full_trace = result_text + "\n" + (proc.stderr or "")
-    if trace_path is not None:
-        try:
-            trace_path.parent.mkdir(parents=True, exist_ok=True)
-            trace_path.write_text(full_trace, encoding="utf-8")  # full, unclipped, for audit_leakage
-        except Exception:
-            pass
+    trace_sha256 = write_trace(trace_path, full_trace) if trace_path is not None else ""  # unclipped, for audit_leakage
     return {
         "final_answer": _extract_final_answer(result_text),
         "returncode": proc.returncode,
+        "trace_sha256": trace_sha256,
         "raw": result_text[-4000:],  # tail: FINAL ANSWER lives at the end of the verbose stream
         "model": model,
         "provider": provider,
@@ -149,13 +117,8 @@ def run_hermes(
 def hermes_solver():
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         sample_id = str(getattr(state, "sample_id", "") or getattr(state, "id", "") or "sample")
-        repo = pathlib.Path(__file__).resolve().parents[4]
-        root = _ensure_gaia_run_root(
-            pathlib.Path(os.environ.get("GAIA_HARNESS_RUN_ROOT") or run_root("gaia_harness")).resolve(strict=False),
-            repo,
-        )
-        safe = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in sample_id)
-        sample_dir = root / "samples" / safe
+        # A folder per attempt: a re-run or another epoch must not read this one's files or trace.
+        sample_dir = new_attempt_dir(sample_id, root_env="GAIA_HARNESS_RUN_ROOT", benchmark="gaia_harness")
         workdir = sample_dir / "workdir"
         prompt = _state_prompt(state)
         attachments = _attachment_paths_from_state(state, sample_dir, prompt)
@@ -171,10 +134,12 @@ def hermes_solver():
                     dest.write_bytes(a.read_bytes())
             except Exception:
                 pass
+        trace = sample_dir / "hermes_trace.txt"
         result = run_hermes(prompt, sample_id=sample_id, attachments=attachments, workdir=workdir,
-                            trace_path=sample_dir / "hermes_trace.txt")
+                            trace_path=trace)
         if getattr(state, "metadata", None) is None:
             state.metadata = {}
+        state.metadata.update(trace_metadata(trace, result))  # what audit_leakage.py reads for this answer
         state.metadata["hermes_raw"] = result.get("raw", "")
         state.metadata["hermes_stderr"] = result.get("stderr_tail", "")
         state.metadata["hermes_model"] = result.get("model", "")

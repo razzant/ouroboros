@@ -136,21 +136,27 @@ test('a sibling clearing the attempt also clears its obsolete retry note', async
     } finally { fx.restore(); }
 });
 
-// The shared fixture omits HTML parsing. Only supply the dialog container/focus
-// surface here; its actual asynchronous confirmation handler remains production.
+// The shared fixture omits HTML parsing. Supply the dialog and its confirm
+// button here; the asynchronous confirmation handler remains production.
 function dialogSurface() {
     const doc = globalThis.document, create = doc.createElement;
     doc.body = new NodeStub('body'); doc.body.appendChild = node => doc.body.append(node);
     doc.addEventListener = doc.removeEventListener = () => {};
     doc.createElement = tag => {
-        const backdrop = create(tag), dialog = new NodeStub();
+        const backdrop = create(tag), dialog = new NodeStub(), ok = new NodeStub('button');
         backdrop.ownerDocument = dialog.ownerDocument = doc; dialog.removeEventListener = () => {};
         dialog.querySelectorAll = () => [];
+        ok.closest = selector => selector === '[data-confirm-ok]' ? ok : null;
+        ok.getClientRects = () => [];
+        dialog.append(ok);
         backdrop.append(dialog);
-        backdrop.querySelector = selector => selector === '[role="dialog"]' ? dialog : null;
+        backdrop.querySelector = selector => selector === '[role="dialog"]' ? dialog : ok.closest(selector);
         return backdrop;
     };
-    return () => doc.body.children[0].click({ target: { closest: selector => selector === '[data-confirm-ok]' ? {} : null } });
+    return () => {
+        const backdrop = doc.body.children[0];
+        backdrop.click({ target: backdrop.querySelector('[data-confirm-ok]') });
+    };
 }
 
 for (const replaced of [false, true]) test(`Forget confirmation ${replaced ? 'adopts the newer shared answer' : 'deletes the unchanged selected answer'}`, async () => {

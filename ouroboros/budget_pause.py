@@ -1306,6 +1306,7 @@ def _ceiling_words(refresh: Dict[str, Any]) -> str:
     total budget leaves less of it now, that observation beside it (never in the ceiling's place); else the current
     producer ceiling, which an earlier Resume may have moved from the one the wake started with."""
     from ouroboros.cost_projection import usd_text
+    from ouroboros.host_notice import limit_word
 
     def amount(key: str) -> Optional[float]:
         value = refresh.get(key)
@@ -1313,7 +1314,7 @@ def _ceiling_words(refresh: Dict[str, Any]) -> str:
 
     room, now, ceiling = amount("additional_usd"), amount("available_now_usd"), amount("ceiling_usd")
     if room is not None:
-        less = f" (the total budget leaves {usd_text(now)} of it now)" if now is not None and now < room else ""
+        less = f" (the {limit_word()} leaves {usd_text(now)} of it now)" if now is not None and now < room else ""
         return f"; the owner granted {usd_text(room)} of additional known room for this wake{less}"
     if refresh.get("reason") == "producer_allowance_not_expanded" and ceiling is not None:
         return f"; the current {usd_text(ceiling)} producer ceiling still binds for this Resume"

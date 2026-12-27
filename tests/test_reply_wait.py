@@ -437,7 +437,7 @@ def engine_lost(clock, monkeypatch):
         monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 1.0)
 
-    def run(*, sent, silent, chat=PRIVATE, seat="", reach=None, server="", unread=None):
+    def run(*, sent, silent, chat=PRIVATE, seat="", reach=None, server="", unread=None, before=None, proof=None):
         spans = silent if isinstance(silent, list) else [(0.0, silent)]
 
         class Gateway:
@@ -484,6 +484,10 @@ def engine_lost(clock, monkeypatch):
             (said, tell), clock.heard = _phone(), []
             owner.reply_wait.emit_progress = lambda text, **facts: (clock.heard.append(clock.passed), tell(text, **facts))[1]
             owner.reply_wait.chat = chat
+            if before:
+                before(owner.reply_wait)
+            if proof:
+                monkeypatch.setattr(llm_claudexor, "require_model_inputs", lambda *_args: proof() or {})
             if not sent and silent is spans:
                 call.open(SimpleNamespace(attempt_id="attempt", drive_root=clock.root))
             if sent or silent is spans:
@@ -511,6 +515,26 @@ def test_an_engine_that_stays_silent_within_one_call_is_told_after_a_minute_and_
         assert wait.on_connection(660.0, 60.0, reply_wait.ENGINE, confirm=False) is None
     _answer(wait)
     assert said[1:] == [("recovered", BACK)]
+
+
+def test_a_catalog_silent_twice_in_an_outage_already_told_is_the_engine_s_own_silence(clock, engine_lost):
+    """The chat was told of the provider; now the engine answers its handshake each time and not what proves the file."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    reads = [60.0, 60.0, 0.0]
+
+    def proof():
+        if waited := reads.pop(0):
+            clock.passed += waited
+            raise ClaudexorUnavailable("daemon_not_answering", "the read timed out")
+
+    def provider(wait):
+        clock.passed = 60.0
+        assert wait.on_connection(60.0, 60.0, PROVIDER, confirm=False)
+
+    wait, said = engine_lost(sent=False, silent=[(0.0, 0.0), (400.0, 400.0)], before=provider, proof=proof)
+    assert [mark for mark, _line in said] == ["entered"] and "waiting for the Claudexor engine" in said[0][1]
+    assert not reads and wait.told == Waits(CONNECTION, reply_wait.ENGINE)
 
 
 @pytest.mark.parametrize("read", ["fails at once", "hangs", "does not match its hash"])

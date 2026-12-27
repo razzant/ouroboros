@@ -20,8 +20,10 @@ from tests._delegated_transport_shared import (
 from tests._review_session_route_shared import (
     FakeGateway, _agent_request, _agent_slot, _run_session_directly, fake_route as _fake_route,
 )
+from tests._slow_git import posix_git, slow_git  # noqa: F401
 from tests._store_journal_shared import use_journal
 from tests.test_delegated_start_contention import hold_request
+from tests._writable_review_shared import author as reviewed_repo, writable_engine  # noqa: F401
 
 _owned_gateway_uses_each_test_transport = _owned_gateway_fixture
 fake_route = _fake_route
@@ -668,6 +670,47 @@ def test_a_review_seat_outwaits_the_start_holding_its_registration_and_sends_onc
     waiting = seat("freed")
     waiting._run_session()
     assert waiting._run_id and len(FakeGateway.instances[-1].start_requests) == 1
+    holder.join(5)
+    assert not holder.is_alive()
+
+
+@posix_git
+def test_a_seat_whose_copy_took_minutes_still_outwaits_a_busy_registration(
+        reviewed_repo, tmp_path, monkeypatch, writable_engine, slow_git):  # noqa: F811
+    """#5070: the wait for its peers' registrations is counted from the first such lock, not from before the copy."""
+    import os
+    import threading
+    import time
+
+    from ouroboros import delegate_custody_usage as usage, review_checking
+    from ouroboros.delegate_registration_policy import engine_facts
+    from ouroboros.review_execution import AgentSessionReviewExecutor, ReviewAssignment
+
+    monkeypatch.setattr(usage, "REGISTRATION_LOCK_SEC", 0.05)
+    drive = tmp_path / "drive"
+    source = review_checking.freeze_checking_source(reviewed_repo, data_root=drive, subject=review_checking.SUBJECT_INDEX)
+    taken, copied, real = threading.Event(), threading.Event(), review_checking.session_checking
+    held = "root:" + os.path.normcase(os.path.realpath(reviewed_repo))
+
+    def another_start():
+        with usage.project_retirement_lock(drive, held, engine=engine_facts(FakeGateway()), timeout_sec=5):
+            taken.set()
+            copied.wait(60)
+            time.sleep(0.5)
+    holder = threading.Thread(target=another_start, daemon=True)
+    holder.start()
+    assert taken.wait(5)
+
+    def session_checking(*args, **kwargs):
+        binding = real(*args, **kwargs)
+        copied.set()
+        return binding
+    monkeypatch.setattr(review_checking, "session_checking", session_checking)
+    slow_git.lasting(400)
+    AgentSessionReviewExecutor(ReviewAssignment(
+        _agent_request(session_root=str(reviewed_repo), checking_source=source), _agent_slot(session_access="full", timeout_sec=3600),
+        "long-copy", custody_root=drive))._run_session()
+    assert slow_git.writing and len(FakeGateway.instances[-1].start_requests) == 1
     holder.join(5)
     assert not holder.is_alive()
 

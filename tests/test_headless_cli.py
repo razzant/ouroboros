@@ -494,11 +494,15 @@ def test_swebench_helper_records_cli_timeout_with_continue(tmp_path, monkeypatch
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
     monkeypatch.setattr(module, "get_finalization_grace_sec", lambda: 7)
+    # The server's own checks have their tests in test_swe_bench_run_server.py; nothing listens here.
+    monkeypatch.setattr(module.PredictionServer, "ensure", lambda self: self.base_url)
     monkeypatch.setattr(
         sys,
         "argv",
         [
             "swebench_predictions.py",
+            "--url",
+            "http://127.0.0.1:9",
             # --allow-dirty-seed: this test exercises the CLI-timeout ledger path, not the
             # v6.75.0 seed-provenance gate, so it must not depend on the developer's tree state.
             "--allow-dirty-seed",
@@ -530,14 +534,18 @@ def test_swebench_helper_takes_a_patch_in_any_encoding(tmp_path, monkeypatch):
     workspace, rows, command, output = (tmp_path / name for name in ("workspace", "rows.jsonl", "command.py", "predictions.jsonl"))
     workspace.mkdir()
     rows.write_text(json.dumps({"instance_id": "inst1", "workspace_root": str(workspace), "problem_statement": "fix"}) + "\n", encoding="utf-8")
-    command.write_text(r'import sys; sys.stdout.buffer.write(b"+caf\xe9\n")', encoding="utf-8")
+    command.write_text(
+        r'import pathlib, sys; data = b"diff --git a/a b/a\n+caf\xe9\n"; sys.stdout.buffer.write(data); '
+        r'pathlib.Path(sys.argv[sys.argv.index("--patch-out") + 1]).write_bytes(data)', encoding="utf-8")
+    monkeypatch.setattr(helper.PredictionServer, "ensure", lambda self: "http://127.0.0.1:9")
     run = subprocess.run
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: run(cmd, **kwargs) if cmd[0] != "git" else
                         subprocess.CompletedProcess(cmd, 0, stdout="abc\n" if cmd[1] == "rev-parse" else "", stderr=""))
     monkeypatch.setattr(sys, "argv", ["swebench_predictions.py", "--allow-dirty-seed", "--input", str(rows), "--output", str(output),
                                       "--cli", shlex.join([sys.executable, str(command)])])
     assert helper.main() == 0
-    assert [json.loads(line)["model_patch"] for line in output.read_text(encoding="utf-8").splitlines()] == ["+caf\ufffd\n"]
+    assert [json.loads(line)["model_patch"] for line in output.read_text(encoding="utf-8").splitlines()] == [
+        "diff --git a/a b/a\n+caf\ufffd\n"]
 
 
 def test_terminal_bench_harbor_adapter_imports_without_harbor():

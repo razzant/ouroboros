@@ -211,7 +211,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
             if (settingsPageFor(level.path)?.revealRow?.(node, { focus: free() })) return;
             for (let fold = node.closest('details'); fold; fold = fold.parentElement?.closest('details')) fold.open = true;
             node.scrollIntoView?.({ block: 'center' });
-            const control = node.querySelector('[data-setting-control], [data-setting-value], button, input, select, textarea');
+            const control = node.querySelector('[data-setting-control], [data-setting-value]') || node.querySelector('button, input, select, textarea');
             if (free()) (control || node).focus?.({ preventScroll: true });
         };
         const node = find();

@@ -94,6 +94,8 @@ def test_ordinary_receipt_and_cleanup_consume_the_same_proof(
     failure = ClaudexorUnavailable('fixture_refusal', 'fixture refusal')
     if flag:
         setattr(failure, flag, True)
+    if flag == 'unsent' and not staged:
+        failure.unsent_proof = {'transport': 'ConnectTimeout'}  # the local engine's client always names its cause
     lookups, closures, retirements = [], [], []
     monkeypatch.setattr(delegate, '_start_lineage', lambda *a: None)
     monkeypatch.setattr(delegate, 'accepted_refused_start', lambda *a, **k: lookups.append(True))
@@ -111,7 +113,7 @@ def test_ordinary_receipt_and_cleanup_consume_the_same_proof(
         drive='fixture-drive', inputs=SimpleNamespace(selected=[]))
     assert bool(lookups) is (not staged or not closed), 'a local start first reads what custody already bound'
     assert closures == ([closed] if closed else [])
-    one_row = closed == 'sent' and definite  # its own START_FAILED landed: cleanup writes no second failure row
+    one_row = definite and (closed == 'sent' or not staged)  # its own START_FAILED landed: cleanup writes no second one
     assert retirements == [(definite, '' if one_row else 'inv', closed == 'sent')]
     assert result.get('definitely_unrun', False) is definite
     assert result.get('pending_invocation_id') == (None if definite else 'inv')

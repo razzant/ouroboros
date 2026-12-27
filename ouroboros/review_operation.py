@@ -187,30 +187,30 @@ class _OperationWait(TaskModelWait):
             stamp = signature(pathlib.Path(self.canonical_root), self.task_id)
         except Exception:
             return
-        if stamp is None:
-            return
+        if stamp is None: return
         with self.lock:
-            if stamp == self.mailbox_stamp:
-                return
+            if stamp == self.mailbox_stamp: return
             waiting = [wait_id for wait_id, row in self.waits.items() if row.get("state") == "waiting"]
         try:
             stored = self.read_rows() if waiting else {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, StoreBusy):
             return  # no control is applied without its canonical row; the next poll reads again
         with self.lock:
             for wait_id in waiting:
                 row, canonical = self.waits.get(wait_id) or {}, stored.get(wait_id)
                 action = canonical.get("pending_action") if isinstance(canonical, dict) else None
-                if not isinstance(action, dict):
-                    continue
+                if not isinstance(action, dict): continue
                 control_id = f"model_wait:{wait_id}:{action.get('request_id') or ''}"
                 if (row.get("state") != "waiting" or canonical.get("state") != "waiting"
                         or not self._owns_wait(canonical) or control_id in self.seen_controls):
                     continue
                 if action.get("action") == "auto_continue":
                     staged = dict(row, auto_continue=action["auto_continue"])
-                    if self._publish(staged, applied_request_id=action["request_id"]) is not None:
-                        continue  # The gateway withdrew this press after our read.
+                    try:
+                        if self._publish(staged, applied_request_id=action["request_id"]) is not None:
+                            continue  # The gateway withdrew this press after our read.
+                    except StoreBusy:
+                        return
                     row.pop("pending_action", None)
                     row.update(staged)
                     row["_check_now"] = self.auto_continue[row["role"]] = staged["auto_continue"]
@@ -382,18 +382,12 @@ def local_reviews_settled() -> bool:
 
 
 def drain_local_review_attempts(task_id: str, *, timeout_sec: float, spare_detached: bool = False) -> Dict[str, Any]:
-    """Bounded quiescence barrier over THIS task's in-flight review attempts.
-
-    Observation only: the fence already refuses new sends; this waits for the
-    requests that were ALREADY sent to settle through their own custody path
-    (``review_custody`` records each actor and its response reference before
-    signalling the attempt's event). An attempt still open at the bound is
-    recorded by operation id as ``unsettled`` — its durable identity is what the
-    late-result custody adopts when the provider answers after release; it is
-    never marked settled, PASS, failed or refunded here. ``spare_detached``: an
-    attempt of an operation ``review_pause.live_detached_operations`` names is listed
-    as ``spared``, never waited for; its operation and this process keep it.
+    """Observe this task's attempts without settling them. Pause waits behind its send fence. Cold sleep
+    probes before fencing, so even an unsent attempt counts. ``review_custody`` records the response before
+    signalling settlement. Open operation ids stay under late-result custody. With ``spare_detached``,
+    live detached operations keep their workers in this process without a wait.
     """
+    task_id = str(task_id)
     settled: List[Dict[str, str]] = []
     unsettled: List[Dict[str, str]] = []
     spared: List[Dict[str, str]] = []
@@ -404,15 +398,16 @@ def drain_local_review_attempts(task_id: str, *, timeout_sec: float, spare_detac
         if spare_detached:
             with _LOCK:  # the live_detached_operations predicate, read before (never under) the attempt lock
                 live = {id(op) for op in _LIVE.values()
-                        if op.task_id == str(task_id) and not op.closed and op.author_detached}
+                        if op.task_id == task_id and not op.closed and op.author_detached}
         with rc._ACTIVE_LOCK:
-            # A successor's continued worker keeps its predecessor's wave and billing keys but is its own operation.
-            mine = [entry for entry in rc._ACTIVE.values()
-                    if str(task_id) in str(getattr(entry, "wave_key", "") or "").split("|")
-                    or f"|{task_id}|" in f"|{getattr(entry, 'key', '')}|"
-                    or getattr(rc.worker_custodian(entry), "task_id", None) == str(task_id)]
+            mine = []
+            for entry in rc._ACTIVE.values():
+                author = (getattr(entry, "recovery_binding", None) or {}).get("task_id")
+                # A successor owns its continued worker even though the request still names the predecessor.
+                if author == task_id or getattr(rc.worker_custodian(entry), "task_id", None) == task_id:
+                    mine.append(entry)
     except Exception:
-        log.debug("Review attempt registry unavailable at budget pause", exc_info=True)
+        log.debug("Review attempt registry unavailable", exc_info=True)
         return {"drained": False, "registry": "unavailable", "settled": settled, "unsettled": unsettled}
     deadline = time.monotonic() + max(0.0, float(timeout_sec or 0.0))
     for entry in mine:

@@ -7,6 +7,7 @@ import { censusTaskPhase, desiredLiveCardPhase } from '../modules/task_phase_chi
 import { roomSocket } from '../modules/room_retire.js';
 import { TASK_CAUSE_PHRASES } from '../modules/task_reason_words.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { domDouble } from './dom_double.js';
 import { projection, work } from './work_fixture.js';
 
 // Retain each parsed row's markup, as in chat_activity_block.test.js.
@@ -139,20 +140,19 @@ for (const [name, flags, headline, notice] of cases) {
                 assert.equal(reportReads, 0, 'Details alone does not open the report');
                 assert.ok(nodes(messages).every(node => !String(node.innerHTML || '').includes(RETAINED_REPORT)),
                     'the report is absent from the whole transcript before Show full');
-                const key = /data-live-line-toggle="([^"]+)"/.exec(markup)?.[1];
-                assert.ok(key, 'the saved report is available on demand');
                 const timeline = card.querySelector('.chat-live-timeline');
-                const line = { dataset: { liveLineKey: key }, contains: () => false };
-                const header = { matches: () => true };
+                const { doc } = domDouble({ parseHtml: true });
+                doc.body.innerHTML = timeline.children.map(node => node.innerHTML || '').join('\n');
+                const toggle = doc.body.querySelector('[data-live-line-toggle]');
+                assert.ok(toggle, 'the saved report is available on demand');
+                const key = toggle.dataset.liveLineToggle;
                 // The stub keeps the original innerHTML string after keyed DOM patches.
                 // Observe the production renderer's new row markup at its parse boundary.
                 const renders = [];
                 observeTimelineMarkup = html => {
                     if (html.includes(`data-live-line-key="${key}"`)) renders.push(html);
                 };
-                timeline.listeners.get('click')[0]({ stopPropagation() {},
-                    target: { closest: selector => selector === '.chat-live-line.expandable' ? line
-                        : selector === '[data-live-line-read]' ? null : header } });
+                timeline.listeners.get('click')[0]({ stopPropagation() {}, target: toggle });
                 await new Promise(resolve => setImmediate(resolve));
                 assert.equal(reportReads, 1);
                 assert.match(renders.at(-1) || '', /Retained reference report\./);

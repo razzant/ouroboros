@@ -67,38 +67,6 @@ def test_the_ui_wait_fails_at_once_when_the_child_exits_before_it_served(launche
     assert clock.sleeps == 0, "no polling after the exit: the failure is immediate"
 
 
-@pytest.mark.parametrize("ending", ["serving", "fuse", "abort"])
-def test_setup_handoff_waits_past_a_retired_listener_and_failed_retry(launcher, monkeypatch, ending):
-    """The old process can outlive its listener; a failed retry is not the lifecycle's terminal outcome."""
-    shutdown, lifecycle = threading.Event(), SimpleNamespace(is_alive=lambda: True)
-    old, new = (SimpleNamespace(poll=lambda: None) for _ in range(2))
-    retired, serving = {"port": 8124}, {"port": 8125}
-    reads, steps = [], []
-    for name, value in {"_shutdown_event": shutdown, "_agent_proc": old, "_generation_at": ("127.0.0.1", 8124),
-                        "_generation_binding": (old, retired), "_agent_stopping": None, "_agent_start": None,
-                        "binding_is_current": lambda _root, binding: reads.append(binding) or binding is serving}.items():
-        monkeypatch.setattr(launcher, name, value)
-
-    def advance(delay):
-        steps.append(delay)
-        if len(steps) == 1:
-            launcher._generation_at = None
-            launcher._agent_exit_before_ready.set()
-        elif ending == "abort":
-            shutdown.set()
-        elif ending == "fuse":
-            lifecycle.is_alive = lambda: False
-        else:
-            launcher._agent_proc, launcher._generation_at = new, ("127.0.0.1", 8125)
-            launcher._generation_binding = (new, serving)
-
-    monkeypatch.setattr(launcher, "time", SimpleNamespace(sleep=advance))
-    observed = launcher._await_server_ready(1, shutdown, lifecycle, after_setup=True)
-    assert steps == [0.1, 0.1]
-    assert observed == ((True, ("127.0.0.1", 8125)) if ending == "serving" else (False, None))
-    assert reads == ([retired, serving] if ending == "serving" else [retired])
-
-
 def test_generation_publication_retains_a_proven_binding_but_not_a_legacy_port_file(launcher, monkeypatch):
     from ouroboros import server_process
 
@@ -136,28 +104,23 @@ def test_port_published_during_the_wait_retains_its_binding(monkeypatch):
 
 def test_the_lifecycle_loop_marks_an_exit_before_readiness_but_not_a_restart_or_a_proven_one(launcher, monkeypatch):
     """The event behind the immediate failure: set by a crash before the port was proven; never by
-    an exit-42 restart, a launcher-requested recycle or a crash of a generation that already served."""
+    an exit-42 restart or a crash of a generation that already served."""
     import launcher as mod
 
-    def run_generation(exit_code, *, proved, restart_requested=False):
+    def run_generation(exit_code, *, proved):
         mod._agent_exit_before_ready.clear()
         mod._generation_at = ("127.0.0.1", 9876) if proved else None
-        mod._agent_restart_requested.clear()
-        if restart_requested:
-            mod._agent_restart_requested.set()
         # The exact bookkeeping of agent_lifecycle_loop after proc.wait().
         proved_now = mod._generation_at is not None
         mod._generation_at = None
-        if not proved_now and exit_code not in (mod.RESTART_EXIT_CODE, mod.PANIC_EXIT_CODE) and not mod._agent_restart_requested.is_set():
+        if not proved_now and exit_code not in (mod.RESTART_EXIT_CODE, mod.PANIC_EXIT_CODE):
             mod._agent_exit_before_ready.set()
-        mod._agent_restart_requested.clear()
         return mod._agent_exit_before_ready.is_set()
 
     source = open(mod.__file__, encoding="utf-8").read()
-    assert "if not proved and exit_code not in (RESTART_EXIT_CODE, PANIC_EXIT_CODE) and not _agent_restart_requested.is_set():" in source
+    assert "if not proved and exit_code not in (RESTART_EXIT_CODE, PANIC_EXIT_CODE):" in source
     assert run_generation(1, proved=False) is True
     assert run_generation(mod.RESTART_EXIT_CODE, proved=False) is False
-    assert run_generation(1, proved=False, restart_requested=True) is False
     assert run_generation(1, proved=True) is False
 
 

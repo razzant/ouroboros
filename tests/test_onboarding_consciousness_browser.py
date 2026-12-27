@@ -126,7 +126,7 @@ def setup_server(tmp_path, ui_candidate_checkout):
                 (data_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
 
         try:
-            yield types.SimpleNamespace(url=url, data_dir=data_dir, llm_url=llm.base_url, start=start, stop=stop,
+            yield types.SimpleNamespace(url=url, data_dir=data_dir, llm_url=llm.base_url, start=start, stop=stop, env=env,
                                         seed=seed, prove=prove, live=live)
         finally:
             stop()
