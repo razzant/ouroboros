@@ -1099,12 +1099,12 @@ test('a press that takes Main off the screen folds its open groups without searc
             if (away) awayReads += 1;
             return page.hidden ? { top: 0, bottom: 0, height: 0 } : row.rect;
         };
-        const settings = el('div', { className: 'page' }, el('h1', { text: 'Settings' }));
-        settings.hidden = true;
-        const nav = el('button', { className: 'nav-item', text: 'Settings' });
-        doc.body.append(settings, nav);
+        const project = el('div', { className: 'project-panel' }, el('h1', { text: 'A Project over Main' }));
+        project.hidden = true;
+        const nav = el('button', { className: 'nav-project-row', text: 'A Project over Main' });
+        doc.body.append(project, nav);
         nav.addEventListener('click', () => {
-            generation += 1; away = true; page.hidden = !retained; settings.hidden = false; settings.children[0].focus();
+            generation += 1; away = true; page.hidden = !retained; project.hidden = false; project.children[0].focus();
         });
         for (retained of [false, true]) {
             await settle();
@@ -1118,12 +1118,45 @@ test('a press that takes Main off the screen folds its open groups without searc
             assert.deepEqual([front.dataset.deck, other.dataset.deck], ['closed', 'closed'], 'both groups fold while Main is away');
             assert.equal(writes, 1, 'both groups share one viewport write');
             assert.equal(f.feed.querySelector('.chat-deck-head'), null);
-            assert.equal(doc.activeElement, settings.children[0], 'the focus stays where the page shown put it');
+            assert.equal(doc.activeElement, project.children[0], 'the focus stays where the room shown put it');
             assert.deepEqual(calls, [], 'nothing is placed in a room away');
             assert.equal(awayReads, 0, 'no row measurements even when the hidden feed keeps its box');
             away = page.hidden = false;
-            settings.hidden = true;
+            project.hidden = true;
         }
+    } finally { f.close(); }
+});
+
+test('the press that opens a place over Main folds nothing in it: open under the window, or resting under a sheet', async () => {
+    let resting = false;
+    const f = fixture({ chatId: 1, present: () => !resting }), { el, doc } = f.env;
+    try {
+        f.note('first', { summary: 'First' });
+        const front = f.note('second', { summary: 'Second' }), closest = f.feed.closest.bind(f.feed);
+        const page = el('div'), icon = el('button', { className: 'nav-row' });
+        page.append(f.feed);
+        doc.body.append(page, icon);
+        doc.documentElement = el('html');
+        await settle();
+        f.act(front).click();
+        await settle();
+        const covers = (on, sheet) => {  // app.js commitPage: covered at once, the room's `inert` may come later
+            f.feed.closest = selector => (on && selector.includes('[data-covered]') ? f.feed : closest(selector));
+            if (on) doc.documentElement.dataset.placeOpen = 'settings'; else delete doc.documentElement.dataset.placeOpen;
+            resting = on && sheet;
+        };
+        for (const sheet of [false, true]) {
+            const opens = () => covers(true, sheet);
+            icon.addEventListener('click', opens);
+            pressOn(icon);
+            await settle();
+            assert.equal(front.dataset.deck, 'open', sheet ? 'a sheet' : 'a window');
+            icon.removeEventListener('click', opens);
+            covers(false);
+        }
+        pressOn(icon);
+        await settle();
+        assert.equal(front.dataset.deck, 'closed', 'any other press outside folds it as before');
     } finally { f.close(); }
 });
 

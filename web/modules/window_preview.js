@@ -23,8 +23,9 @@
  * (window_preview_wire.js); one session's requests go one at a time, as the core's single flight does, and every
  * other window's beside them, so no window waits behind another's slow request. A window that the
  * state stops naming goes, a new one joins an open panel, another attempt or a withdrawn offer closes it. A view out of
- * sight asks for no frame; a hidden page ends every stream and blanks its pixels, and showing the page again opens
- * them anew. Leaving the room, covering it, a disposed card or a finished one closes the panel.
+ * sight asks for no frame; a hidden page, or an open place over the room, ends every stream and blanks its pixels, and
+ * showing them again opens them anew. Leaving the room, a Project over it, a disposed card or a finished one closes the
+ * panel.
  *
  * Reply. A view's Add to reply and Attach crop stage a Reply to the card's root work (a helper's card goes to its root,
  * chat_reply.js `cardRef`/`start`) in the room's composer, keeping the typed words, their caret and a reply already
@@ -246,8 +247,8 @@ function unwatchSight(entry) {
 }
 
 function onVisibility() {
-    const hidden = Boolean(globalThis.document?.hidden);
     for (const record of [...openCards]) {
+        const hidden = unseen(record);
         for (const entry of record.windowPreview.views.values()) {
             if (hidden) {
                 entry.stream?.end();
@@ -257,7 +258,8 @@ function onVisibility() {
         }
     }
 }
-const listenVisibility = (on) => globalThis.document?.[on ? 'addEventListener' : 'removeEventListener']?.('visibilitychange', onVisibility);
+const listenVisibility = (on) => ['visibilitychange', 'ouro:room-covered'].forEach((type) =>
+    globalThis.document?.[on ? 'addEventListener' : 'removeEventListener']?.(type, onVisibility));
 
 // ---- The Reply and the attachment a view hands over ------------------------------------------------------------
 
@@ -369,15 +371,18 @@ function mount(record) {
 
 const viewportOf = (card) => card.viewport || ((run) => run());
 
+// Nobody sees the card: the page is hidden, or an open place lies over its room (room_retire.js `cover`).
+const unseen = (record) => Boolean(globalThis.document?.hidden || record.root?.closest?.('[data-covered]'));
+
 function eligible(record) {
     const card = record.windowPreview;
     return Boolean(card?.targets.length) && !card.toggle.hidden && !record.finished && Boolean(record.root?.isConnected)
-        && record.root.dataset?.portal !== '1' && !globalThis.document?.hidden && Boolean(bridge());
+        && record.root.dataset?.portal !== '1' && !unseen(record) && Boolean(bridge());
 }
 
 function startStream(record, entry) {
     const card = record.windowPreview;
-    if (entry.stream || globalThis.document?.hidden || !card?.open || !eligible(record)) return;
+    if (entry.stream || !card?.open || !eligible(record)) return;
     const api = bridge();
     const { view } = entry;
     const target = view.target;
@@ -403,7 +408,7 @@ function startStream(record, entry) {
         paused: () => !entry.inSight,
         gone: () => {
             if (entry.stream === stream) entry.stream = null;
-            if (card.open && !globalThis.document?.hidden && !eligible(record)) closePanel(record);
+            if (card.open && !unseen(record) && !eligible(record)) closePanel(record);
         },
         lane: lanes(target.session),
     });

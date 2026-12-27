@@ -233,7 +233,7 @@ export function createCapsule({
     };
     const onDocKeyDown = (event) => {
         keyboardFocus = true;
-        if (event.key !== 'Escape' || !state.open || event.defaultPrevented) return;
+        if (event.key !== 'Escape' || !state.open || event.defaultPrevented || el.closest?.('[inert]')) return;
         event.preventDefault();  // the capsule took this Escape: the Project room under it stays open
         state.pinned = false;
         setOpen(false);

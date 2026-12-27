@@ -907,6 +907,18 @@ test('in the desktop app a helper\'s card opens its window; its point goes to th
             env.doc.hidden = false;
             env.doc.emit('visibilitychange');
             await within(() => live.dataset.seq === '4', 'showing the page opens it anew');
+
+            // An open place over the room (room_retire.js `cover`) is as good as a hidden page for its windows.
+            helper.root.dataset.covered = '';
+            env.doc.emit('ouro:room-covered');
+            assert.deepEqual([live.width, view.dataset.state, tray.hidden, panel.hidden], [0, 'opening', false, false], 'the panel stays open, unasked');
+            const quiet = requests.length;
+            followWindowPreviews(records, state, { room: 7, replies, composer: () => composer, viewport: (write) => write() });
+            await new Promise((resolve) => setTimeout(resolve, 260));
+            assert.equal(requests.length, quiet, 'a covered room asks for no picture, a state read later either');
+            delete helper.root.dataset.covered;
+            env.doc.emit('ouro:room-covered');
+            await within(() => live.dataset.seq === '4', 'uncovered, its picture comes back');
         } finally { closeWindowPreviews(records); }
         const door = helper.root.querySelector('[data-window-preview-toggle]');
         assert.deepEqual([helper.root.querySelector('[data-window-preview]').hidden, door.getAttribute('aria-expanded')], [true, 'false']);
