@@ -3303,11 +3303,13 @@ dollars, the spend rounded up and what is left rounded down, so the two add up t
 overstated; a positive amount below a dollar is said in words (`less than $1`); a limit set with cents keeps cents;
 an amount that is not known is a dash, never `$0`. A task's or a call's cost keeps cents (Conversation activity
 block). A row that names the limit elsewhere (Settings' Costs, Dashboard's list, Main's bar) shows the same
-reading written the same way (`web/modules/costs.js`). An emptied field lifts no limit: that is an act of its own
+reading written the same way (`web/modules/costs.js`); under a monthly limit the row of the two lists says until when it
+lasts. An emptied field lifts no limit: that is an act of its own
 in the row's line, in its own words (`Remove the monthly limit`), there only while a limit is set.
 
 **The month's calendar.** While a monthly limit is set Costs opens on the month (`web/modules/cost_month.js`), and all of the
-cards above are its second level, `Full breakdown`, read only while it is on screen. In order: what is left, in the one
+cards above are its second level, `Full breakdown`, read only while it is on screen; every door or search row that names
+a limit lands there on its row, and the band names the level beside its Back. In order: what is left, in the one
 large size of the product, `of` the limit; how long it lasts and when it starts over; what is spent so far; Consciousness
 in one row with its state, its day and the most that day can take of the month; every day with its sum. Both limits are
 numbers in the text: a press turns the number into its field in place, leaving it or Enter saves, Escape gives the old

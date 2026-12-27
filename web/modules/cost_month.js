@@ -138,7 +138,7 @@ function cellHtml({ day, n, kind, words, share, value, unit }) {
     if (!['spent', 'today', 'out'].includes(kind)) return `<div class="costs-day" data-row-key="${day}" data-kind="${kind}" style="${start}">${inside}</div>`;
     const label = kind !== 'spent' ? fmt('{date}, today', { date }) : value === null ? fmt('{date}, no price known', { date }) : fmt('{date}, {amount}', { date, amount: money(value, unit) });
     return `<button type="button" class="costs-day" data-row-key="${day}" data-day="${day}" data-kind="${kind}"${kind === 'spent' && share < 0.42 ? ' data-low' : ''}`
-        + ` style="${start}--share:${share.toFixed(3)}" aria-haspopup="dialog" aria-label="${esc(label)}"><i aria-hidden="true"></i>${inside}</button>`;
+        + ` style="${start}--share:${share.toFixed(3)}" aria-haspopup="dialog" aria-label="${esc(label)}">${kind === 'spent' ? '<i aria-hidden="true"></i>' : ''}${inside}</button>`;
 }
 const lastDayHtml = ({ day, n, value, unit, share }) => `<button type="button" class="costs-last-day" data-row-key="${day}" data-day="${day}" aria-haspopup="dialog">`
     + `<span class="costs-last-date"><b>${esc(tx(WEEK[weekday(day)]))}</b> ${n}</span><span class="costs-last-bar" aria-hidden="true"><i style="--share:${share.toFixed(3)}"></i></span>`
@@ -191,8 +191,7 @@ const PAGE = `
             <div class="costs-last-head"><h3 data-costs-last-name data-i18n-fmt=""></h3><span data-costs-last-sum data-i18n-fmt=""></span></div>
             <div data-costs-last-days data-i18n-fmt=""></div>
         </section>
-        <p class="costs-month-note" data-costs-note data-i18n-fmt="" hidden></p>
-        <div class="costs-month-foot"><button type="button" class="costs-full" data-costs-full>Full breakdown${fluentIcon('chevron-right', 16, 'regular')}</button><span>Subscriptions are not counted here</span></div>`;
+        <div class="costs-month-foot"><button type="button" class="costs-full" data-costs-full>Full breakdown${fluentIcon('chevron-right', 16, 'regular')}</button><p><span data-costs-note data-i18n-fmt=""></span> <span>Subscriptions are not counted here</span></p></div>`;
 
 const readView = async (query, signal) => (await apiFetch(`/api/cost-breakdown?${query}`, { signal })).json();
 
@@ -310,7 +309,6 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
             first && fmt('Counted by day from {date}.', { date: { own: dayName(`${since}-01`) } }),
             first && earlier > 0 && fmt('{amount} was spent before that.', { amount: formatLimitUsd(earlier, 0) }));
         writeText(parts.note, note);
-        parts.note.hidden = !note;
         const failed = view === null || view?.available === false;
         const status = ahead ? '' : view === undefined ? (out ? tx('Reading the days…') : '') : failed ? tx('The days could not be read.')
             : view.no_days === 'counting' ? tx('Counting this month…') : view.no_days ? tx('This month is not counted by day yet.') : '';
