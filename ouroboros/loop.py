@@ -1121,7 +1121,7 @@ def run_llm_loop(
                 pending_candidate = False  # a ready answer is context, not consideration of new mail
             active_model, active_use_local, active_effort, context_fit_plan, active_context_mode = after_mail(
                 limit_ctx, context_fit_plan, active_context_mode, _preferred_context_mode, _controls)
-            if _controls.get("owner_carried_addressed") or owner_input_revision(ctx) != _pre_owner_rev:
+            if _controls.get("owner_carried_addressed") or _controls.get("place_event") or owner_input_revision(ctx) != _pre_owner_rev:
                 passive_route_moved = False
             _held = _delegate_hold_round_top(tools, limit_ctx, _controls, emit_progress,
                                              new_input=transcript_growth_signature(messages) != _pre_drain_sig)

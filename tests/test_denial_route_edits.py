@@ -234,6 +234,50 @@ def test_passive_move_hold_survives_context_only_agent_note_but_clears_on_owner_
         assert run.models == [A, C, A] and run.text == "primary-after-owner", (run.models, run.text)
 
 
+@pytest.mark.parametrize("wake", [True, False], ids=["place-wake", "place-background"])
+def test_passive_move_hold_clears_on_waking_place_event_but_survives_background_place_event(main_call, monkeypatch, wake):
+    """A -> 400, B -> quota, C -> content refusal; Settings removes B leaving only C.
+    - A waking external-chat place_event (wake=True) clears passive_route_moved so A receives the new words -> [A, C, A].
+    - A background place_event (wake=False) keeps passive_route_moved active so A stays held -> [A, C]."""
+    from ouroboros import loop
+
+    ctx, _gateway, _owner, _events, _decide, _observations = main_call
+    polls, edited, injected = [], [], []
+    real_watch, real_drain = route_choice.wait_watch_change, loop._drain_incoming_messages
+
+    def watching(waiter, *args, **kwargs):
+        passive = real_watch(waiter, *args, **kwargs)
+        polls.append(1)
+        if len(polls) == 1:
+            edited.append(1)
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", THIRD)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-c"]}))
+        return passive
+
+    def draining(*args, **kwargs):
+        if edited and not injected:
+            injected.append(wake)
+            text = "Waking external chat request" if wake else "Background external chat context"
+            arrival = {"wake": wake, **({"owner_words": text} if wake else {})}
+            assert write_task_message(ctx.drive_root, text, "task-one", source_task_id="place-bridge",
+                                      provenance="place_event", place_arrival=arrival, msg_id=f"place-{wake}")
+        return real_drain(*args, **kwargs)
+
+    monkeypatch.setattr(route_choice, "wait_watch_change", watching)
+    monkeypatch.setattr(loop, "_drain_incoming_messages", draining)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                          {A: [_BAD, _says("primary-after-place")], B: [_QUOTA, _says("never-b")], C: [_FILTERED]},
+                          accounts=("account-b", "account-c"))
+    assert injected == [wake] and run.cards == 1, (injected, run.cards)
+    if wake:
+        assert any("Waking external chat request" in str(m.get("content", "")) for m in ctx.messages), ctx.messages
+        assert run.models == [A, C, A] and run.text == "primary-after-place", (run.models, run.text)
+    else:
+        assert any("Background external chat context" in str(m.get("content", "")) for m in ctx.messages), ctx.messages
+        assert run.models == [A, C] and run.text != "primary-after-place", (run.models, run.text)
+        assert run.usage.get("execution_status") == "infra_failed" and run.usage.get("reason_code") == "provider_unavailable"
+
+
 @pytest.mark.parametrize("refusal", [_DENIED, _FILTERED], ids=["codex-denial", "content-filter"])
 def test_stale_deferred_quota_from_later_spare_never_leaks_to_primary_account_after_passive_move(
     main_call, monkeypatch, refusal,
