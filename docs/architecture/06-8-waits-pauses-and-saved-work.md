@@ -121,7 +121,7 @@ Continue turns a root that ended unfinished into exactly one new root. The same 
 | `late_result_continue_unsupported` | the task only assesses a skill's late result |
 | `billing_lineage_refused` | the record of who pays was refused |
 
-**What travels.** My human's words, read or not, go along word for word with their files, but an answer to a question card only if the old work had read it. What a schedule, a program or another task wrote never counts as theirs. If a source of their words is missing, Continue is refused (`owner_source_missing`). The successor has the same deadline, money cap with the spend so far, depth, tools, rights and the model chosen at its start. It gets a brief of the old result and my notes, but no approved plan or verdict.
+**What travels.** My human's words, read or not, go along word for word with their files, but an answer to a question card only if the old work had read it. What a schedule, a program or another task wrote never counts as theirs. If a source of their words is missing, Continue is refused (`owner_source_missing`). The successor has the same deadline, money cap with the spend so far, depth, tools, rights and the old work's choice of model. It gets a brief of the old result and my notes, but no approved plan or verdict.
 
 **Two writers never share a folder.** If anything of the old work could still write, the successor is held (`continuation_writer_unsettled`, with `blockers`) and starts by itself once that has settled, never by a time limit. A call counts as ended when its process has provably ended, never because of its age, and what it started outside holds the successor until that is confirmed. A Stop cancels a held Continue for good; after a Pause, a Restart or a Panic it waits for a Resume.
 

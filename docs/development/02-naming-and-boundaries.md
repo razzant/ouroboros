@@ -144,7 +144,7 @@ Who speaks decides what a message may do, so the host records the speaker and no
 
 ### The owner corpus archives inputs; the owner door's stamp is the only authority
 
-A row of the owner corpus proves only that the task received those words, and its label states what the host knows of their source (`loop_messages.py`). Two kinds of first message never become a row: an objective that another task drafted for independent work and a note from a program, which Safety reads under the program's name. No label decides acceptance: the task contract (or else the plan's `done_when`) and the owner's recorded words do.
+A row of the owner corpus proves only that the task received those words, and its label states what the host knows of their source (`loop_messages.py`). An objective that another task drafted for independent work never becomes a row, nor does a note from a program, which Safety reads under the program's name. No label decides acceptance: the task contract (or else the plan's `done_when`) and the owner's recorded words and choices do.
 
 Whether the owner opened a task is one recorded fact, `owner_ingress`. Only the stamp of the owner door (`server_owner_routing.py`) proves it, never the way a turn runs or a client id, and a program's note does not count even with the stamp. Read it with `run_origin` (`dialogue_provenance.py`). No caller can supply the stamp. A task that the owner's turn starts with `start_task` inherits it, except with `mine=true`, but speaks as a task (`tests/test_run_origin_provenance.py`).
 
@@ -199,7 +199,7 @@ Smaller records are in `openai_chat_custom.py`, `openrouter_attribution.py`, `re
 
 **One configured provider is enough** for the agent loop, Safety, context, memory and commit review with its coupling question. None of them may quietly need OpenRouter or a second provider.
 
-**Tool schemas are a contract with every provider.** `tests/test_provider_contract_catalog.py` checks every tool that ships against the subset of JSON Schema that all providers take, and a release run of CI (`scope=release`) also sends each route as many of them as it takes. Wrong arguments and a refused schema stay red: never make them pass with a parser of prose, another provider or retries without a limit.
+**Tool schemas are a contract with every provider.** `tests/test_provider_contract_catalog.py` checks every tool that ships against the subset of JSON Schema that all providers take, and a release run of CI (`scope=release`) also sends each route it tests as many of them as it takes. Wrong arguments and a refused schema stay red: never make them pass with a parser of prose, another provider or retries without a limit.
 
 **A change of a provider covers the whole route:**
 

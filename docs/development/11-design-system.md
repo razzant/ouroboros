@@ -126,7 +126,7 @@ Code: `chat.js`, `chat_decision.js`, `main_waiting.js`, `project_answer.js`, `wo
 **Who did the work, and on which model.** Never fill one of these facts from another or from prose, or a model that was only asked for would pass for the one that did the work.
 
 - `executor_observation` is what a delegated run, the work of an outside agent, last reported while it was running.
-- `execution_evidence` and `actual_substrate` are what the records of the runs prove. If they are missing or `evidence_read_failed` is set, they leave open whether a run took place.
+- `execution_evidence` and `actual_substrate` are what the records of the runs prove. If they are missing, they leave open whether a run took place; with `evidence_read_failed` the recorded starts are only a minimum.
 - `model_execution` names the task's own models, not an outside agent's: the one asked for first and the one that gave the last usable answer, not who worded the final text. Later updates of the same attempt keep it.
 
 Names and icons of outside agents come only from `harness_presentation.js`.
@@ -207,6 +207,6 @@ Code: `widget_module.js`; `web/tests/widget*.test.js`, `tests/test_widget_esm_br
 
 Hidden traffic, other agents' traffic, live events of a known helper and frames of a Project that stays unknown are silent. Give each ending of a task one key, so that it rings once. A click on a notice from a Project looks the room up in the full registry, never in the sidebar.
 
-Keep the preferences in this browser, outside `/api/settings`. A live alert never asks the system for permission; only the owner's own switch or test may. For a live alert the app's own tone plays only when the system's has definitely failed, and only if the system allows alerts and their sound. When the system does not answer, show nothing more, because its alert may still appear. Add no field for importance, no matching of words and no model call.
+Keep the preferences in this browser, outside `/api/settings`. A live alert never asks the system for permission; only the owner's own switch or test may. For a live alert the app's own tone plays only when the system's alert has definitely failed, and only if the system allows alerts and their sound. When the system does not answer, show nothing more, because its alert may still appear. Add no field for importance, no matching of words and no model call.
 
 Code: `notifications.js`, `chat.js`; `web/tests/notifications*.test.js`, `tests/test_notifications_browser.py`.

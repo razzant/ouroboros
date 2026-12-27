@@ -12,7 +12,7 @@ Read this before you call one operating system directly, start a program, store 
 
 **If a call has to stay outside the layer,** put the import inside the function that needs it, guard it by a check of the system or by handling the failed import, and say in the code why. Good reasons: the layer cannot be imported there (`body_switch.py`), the choice belongs to one module (`launcher_appearance.py`, `windows_autostart.py`, `confined_files.py`, `artifact_storage.py`, `storage.py`), or the layer has nothing for it (`server_process.py`, `extension_process_runner.py`).
 
-**What the tests see.** `tests/test_platform_guard.py` finds the calls above in `ouroboros/`, `supervisor/` and `server.py`. It also fails when launcher code starts a program that may open a console window, and when any code detaches a process from its console. A unit test of the launcher uses a port where nothing listens and keeps `tests/launcher_network_guard.py`, or it could reach the running installation.
+**What the tests see.** `tests/test_platform_guard.py` finds the calls above in `ouroboros/`, `supervisor/` and `server.py`. It also fails when launcher code starts a program that may open a console window, and when any code detaches a process from its console. The rest is left to review. A unit test of the launcher uses a port where nothing listens and keeps `tests/launcher_network_guard.py`, or it could reach the running installation.
 
 Code: `platform_layer.py`, `platform_darwin_abi.py`, `platform_win32_abi.py`, `platform_process_target.py`, `platform_peer.py`, `platform_tcp_owner.py`; `tests/test_launcher_source_handoff.py`.
 
@@ -26,7 +26,7 @@ Code: `platform_layer.py`, `platform_darwin_abi.py`, `platform_win32_abi.py`, `p
 
 ### Shared state-file helpers
 
-**Write whole files with `atomic_write_json`, `write_text_atomic` or `write_bytes_atomic`,** not with `Path.write_text`: after a crash the old file or the new one is complete. A secret needs `write_owner_only_bytes`. With `fsync=True` the content as a rule survives a power cut, but the new name may not. So before you remove the only other copy of a file, call `fsync_folder` on every folder with a new name, and keep the original if that fails. `append_jsonl` adds a line; a crash can cut it, and without `ensure_record_boundary=True` the next one joins it.
+**Write whole files with `atomic_write_json`, `write_text_atomic` or `write_bytes_atomic`,** not with `Path.write_text`: after a crash the old file or the new one is complete. A secret needs `write_owner_only_bytes`. In the first three `fsync=True` as a rule saves the content through a power cut, but the new name may not survive. So before you remove the only other copy of a file, call `fsync_folder` on every folder with a new name, and keep the original if that fails. `append_jsonl` adds a line; a crash can cut it, and without `ensure_record_boundary=True` the next one joins it.
 
 **Use `read_json_dict` only to show something,** because it answers `None` for a missing and a damaged file alike. Whoever decides or writes by the answer takes `read_json_strict`, where a damaged or unreadable file raises an error. If several processes change one JSON file, use its own writer or `update_json_locked`, or changes are lost.
 

@@ -115,7 +115,7 @@ The host makes space in one order, whether it foresaw the problem or the provide
 
 After a further refusal, or at once if the first pass saved nothing, the second pass shortens the Map if it is still whole, then takes results I have not been shown yet and the rest of my memory. A row stands in place of the removed results and names the calls that read the originals.
 
-**A result whose form I chose goes last, and as a rule not on a forecast**, because an estimate can be too high, and I would pay to read the same page again. After a refusal, those I have already seen go with the other results. If only such results are left, the request is normally sent once as it is. The host does not do this on an OpenAI-compatible server other than Ollama that was never seen to refuse a size, because such a server might cut my history without saying so.
+**A result whose form I chose goes last, and as a rule not on a forecast**, because an estimate can be too high, and I would pay to read the same page again. After a refusal by the provider, those I have already seen go with the other results. If only such results are left, the request is normally sent once as it is. The host does not do this on an OpenAI-compatible server other than Ollama that was never seen to refuse a size, because such a server might cut my history without saying so.
 
 **What a refusal teaches.** A limit that the provider states in tokens becomes, as a rule, the window of this route for up to 24 hours. A refusal without a number proves no window. It can confirm that a stated window counts the reply too; otherwise it leaves at most a guess at the limit, which ends after 24 hours or when a larger request is accepted.
 

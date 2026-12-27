@@ -14,7 +14,7 @@ Read this before you add or change a route, a socket message, a request of the w
 
 ### A route or a socket message
 
-**Declare it in Python, and `GET /api/contract` publishes it.** Mount a route in `gateway/router.py`, list it in `HTTP_ENDPOINTS` and, with its types, in `HTTP_SHAPES` (`gateway/endpoint_index.py`), and give it a row in ARCHITECTURE §4. A route served outside the router, such as sign-in, stands in `AUTH_ENDPOINTS` instead. Routes that only Host Service or the door for letters from other Ouroboroses serves do not belong in this contract. A message of the main socket stands in `WS_MESSAGE_TYPES` (`gateway/contracts.py`) and `WS_SHAPES`, one of a live call in `gateway/call_contracts.py`. Do not repeat a Python type in JSDoc.
+**Declare it in Python, and `GET /api/contract` publishes it.** Mount a route in `gateway/router.py`, list it in `HTTP_ENDPOINTS` and, with its types, in `HTTP_SHAPES` (`gateway/endpoint_index.py`), and give it a row in ARCHITECTURE §4. A route served outside the router, such as sign-in, stands in `AUTH_ENDPOINTS` instead. Routes that only Host Service or the door for letters from other Ouroboroses serves do not belong in this contract, except the two for calls. A message of the main socket stands in `WS_MESSAGE_TYPES` (`gateway/contracts.py`) and `WS_SHAPES`, one of a live call in `gateway/call_contracts.py`. Do not repeat a Python type in JSDoc.
 
 **Change `docs/CLIENT_CONTRACT.md` together with the code when a client has to behave differently.** If a repeated request would now start a second piece of work, the types stay the same, so write a test of it.
 

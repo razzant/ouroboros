@@ -46,13 +46,13 @@ Code: `supervisor/update_candidate.py`; `tests/test_update_stash_recovery.py`.
 
 **A resolution is tested twice,** before the review and again on the commit, whatever `skip_tests` or `OUROBOROS_PRE_PUSH_TESTS` says. What the resolution broke stops the commit or rolls the merge back; in Cyber Pro the author decides (chapter 14, "The tiered commit and CI gates"). A merge without a conflict gets no tests, only a check that the new code loads.
 
-**The resolver owes three things:** the merge commit, its tests and the load check. `request_restart` then lands the update. If it is stopped or ends before the load check begins, the update is rolled back, because an open merge blocks every other commit; the attempt is kept on a branch `failed-update-*` if Git can write it. A HEAD that has moved on without this merge is never reset. Pause keeps the work instead.
+**The resolver owes three things:** the merge commit, its tests and the load check. `request_restart` then lands the update. If it is stopped or ends before the load check begins, the update is rolled back, because an open merge blocks every other commit; the attempt is kept on a branch `failed-update-*` if Git can write it. This never resets a HEAD that has moved on without the merge. Pause keeps the work instead.
 
 Code: `supervisor/update_merge_policy.py`, `supervisor/update_carriers.py`; `tests/test_update_merge_policy.py`, `tests/test_update_merge_assisted.py`.
 
 ### After a crash
 
-**Unknown is not absent.** If boot cannot read HEAD, the branch, the merge marker, the status, the conflicts, or whether the resolver was stopped or paused, it holds: it rolls nothing back, stages nothing and spends no attempt. An interrupted Replace is still rolled back. A resolver the owner has paused stays paused (ARCHITECTURE §2 "An update that is still open at boot").
+**Unknown is not absent.** If boot cannot read HEAD, the branch, the merge marker, the status, the conflicts, or whether the resolver was stopped or paused, it holds: it rolls nothing back, stages nothing and spends no attempt. An interrupted Replace is as a rule still rolled back. A resolver the owner has paused stays paused (ARCHITECTURE §2 "An update that is still open at boot").
 
 **Before you destroy, prove that Git acts on this very checkout, and save what is there.** Ask `boot_checkout_refusal` before a rollback or a clean-up, and take a fresh rescue copy before a rollback or a new staging, because the first copy is older than the resolver's edits. If the copy fails, go on and log it, because broken code must stay removable (BIBLE P9).
 

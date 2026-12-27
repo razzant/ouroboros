@@ -12,7 +12,7 @@ This handbook says how to change Ouroboros's body, its own code, by the kind of 
 
 ### Which domain a module belongs to
 
-**`ouroboros/domains.toml` assigns every runtime module to exactly one domain** and names the manuals of each. Add, move or delete the row with the module, and give a new one a docstring that says what it does: outside Cyber Pro a commit of one without either is refused, except that an `__init__.py` needs no docstring. No program writes the row, because where a module belongs is a judgment. `query_code(op="architecture", query="owner_of <path>")` names a module's domain, `python scripts/check_domains.py --map` prints all.
+**`ouroboros/domains.toml` assigns every runtime module to exactly one domain** and names the manuals of each. Add, move or delete the row with the module, and give a new one a docstring that says what it does: outside Cyber Pro a commit that adds one without either is refused, except that an `__init__.py` needs no docstring. No program writes the row, because where a module belongs is a judgment. `query_code(op="architecture", query="owner_of <path>")` names a module's domain, `python scripts/check_domains.py --map` prints all.
 
 **The manifest also records which domain imports which,** and `tests/test_domain_manifest.py` fails when the code differs. `python scripts/check_domains.py --write` records whatever the code does: this check then passes, but nothing is approved. Three cases ask for more:
 

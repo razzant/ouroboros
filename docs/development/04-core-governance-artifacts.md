@@ -48,13 +48,13 @@ A delegated run, a session of an outside coding agent, gets it in its start inst
 
 **Ouroboros itself chooses which old reviews it sees in short,** with `review_notes` in `compact_context`. Code never shortens one because it is old, its change was merged or the work has ended, since what still matters in a dispute is a judgment (BIBLE P5). Only if the window cannot hold the request may the host show a review whose change has ended as the list of its decisions, with the address of the whole text. Always in view, at most reworded by a note, are the plan in force, where the author and each reviewer stand now, and what is open, deferred or pending.
 
-A note is a short remark with its reason, bound to the decisions it names. Only when a change has ended may a note also join its last answers or reword a single finding; the others stay whole. Every choice can be withdrawn, and none gives a verdict, closes anything or changes what a paid reviewer was sent. All the words return if the fact that ended the change no longer holds, or if the task may no longer open the source of an answer.
+A note is a short remark with its reason, bound to the decisions it names. Only when a change has ended may a note also cover settled answers of reviewers, and each finding there stays whole unless the note rewords it. Every choice can be withdrawn, and none gives a verdict, closes anything or changes what a paid reviewer was sent. All the words return if the fact that ended the change no longer holds, or if the task may no longer open the source of an answer.
 
 Whoever changes this code (`ouroboros/review_history_view.py`, `tests/test_review_history_view.py`, `tests/test_review_finding_notes.py`) keeps these things:
 
 - A field the code does not know stays whole, and so does a text whose note cannot be read, with the gap named.
 - A choice is checked against the exact version of each decision it names, when it is made and whenever a packet or a context is built from it.
-- Until the view is rewritten, a sent row stays as it is, and a decision is sent again only if it has changed since its last copy.
+- Until the view is rewritten, a sent row stays as it is; a new copy goes out only if the row's facts have changed since the last one.
 
 ### Context mode (Nano / Low / Max)
 

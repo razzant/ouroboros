@@ -40,7 +40,7 @@ A helper is a task started by another task, its parent. Its work is done by its 
 
 #### Whose run it is and how it goes on
 
-**A review's run belongs to the review.** It stays when the author, the task whose work is judged, finishes. Only cancelling the author's task, Panic, the review's own time limit or a question that cannot be answered in time stops it. The run of a deep self-review is the task's own. Code for money, access checks and folder registrations covers every run, whoever started it. Add a new reader of a task's own runs to `tests/test_custody_owner_kinds.py`.
+**A review's run belongs to the review.** It stays when the author, the task whose work is judged, finishes. Only cancelling the author's task, Panic, the review's own time limit or a blocking question that will not expire in time stops it. The run of a deep self-review is the task's own. Code for money, access checks and folder registrations covers every run, whoever started it. Add a new reader of a task's own runs to `tests/test_custody_owner_kinds.py`.
 
 **Continuing a run.** `continue_from` refuses only for a condition in `ouroboros/delegate_continuation.py` or `ouroboros/delegate_plan.py`. The new run goes to the earlier one's computer; every other fact about that run is advice in the new prompt, because a resumed session may keep its first `instructions`.
 
@@ -106,7 +106,7 @@ See ARCHITECTURE §2 and §3.2 "Settings and onboarding".
 
 On the server these saves end in `ouroboros/gateway/owner_settings.py`. Refuse an invalid value before the bytes are on disk, with `unsaved_error`, which answers `saved: false`; if a step fails after that, say that the settings were saved.
 
-**Facts that the environment may not supply,** such as the time setup was finished, are in `config.ENDPOINT_AUTHORED_SETTINGS`. Only their own endpoint sets them, or an inherited variable could end setup before the owner has seen it (`tests/test_settings_env_on_disk.py`). One that other processes need goes into `ENDPOINT_WRITTEN_SETTINGS` instead, like the language, or into `_DISK_AUTHORED_SETTINGS`, like Safety.
+**Facts that the environment may not supply,** such as the time setup was finished, are in `config.ENDPOINT_AUTHORED_SETTINGS`. Only their own endpoint sets them, or an inherited variable could end setup before the owner has seen it (`tests/test_settings_env_on_disk.py`). One that other processes need goes into `_DISK_AUTHORED_SETTINGS` instead, like Safety, or, if the environment may supply it until it is saved, into `ENDPOINT_WRITTEN_SETTINGS`, like the language.
 
 **Saved, proposed and observed are three facts.** A status or a catalog that cannot be read never empties a row. A list of agents that the host has proposed is saved only when somebody edits it, when setup ends or when Colab starts (`ouroboros/server_runtime.py`). A late proposal never replaces what the owner is editing. Save an empty choice that has a meaning as a word, such as `auto` (`EXPLICIT_EMPTY_CHOICES`), or as a marked blank (`EXPLICIT_BLANK_KEYS`), or the launch environment decides.
 

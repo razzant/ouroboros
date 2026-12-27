@@ -26,7 +26,7 @@ Code: `places.py`, `gateway/places_api.py`, `places_migration.py`, `place_projec
 
 1. **It is checked and saved.** The message and its files are recorded in the room before anything is decided, so a Paused place or an empty budget loses no message. An event for a place that is not connected, or with a file from outside the skill's own state folder, is refused and not recorded.
 2. **Four cases end here.** The event is only recorded, reaches no running work and does not come back later, if the place is Paused, Consciousness is Off (work letters of a linked Ouroboros are an exception), a Panic is in force, or it came from the account I write under, unless that is my human's own.
-3. **Work that is already there may take it.** One **author** at a time speaks in a conversation, and a new event goes to that author, or else, if it can wake me, to the one unfinished work that still reads this conversation. It arrives as a message, without my human's authority unless it is theirs. The host gives no event to two receivers.
+3. **Work that is already there may take it.** One **author** at a time speaks in a conversation, and a new event goes to that author, or else as a rule to the one unfinished work that still reads this conversation. It arrives as a message, without my human's authority unless it is theirs. The host gives no event to two receivers.
 4. **Otherwise a new turn may begin,** but not if it needs paid requests and the total budget is spent or, as a rule, if the kind is not on the list. If the day's allowance is spent or the ledger cannot be read, the connector is asked to send it again later.
 5. **The connector gets a neutral answer:** wait, try again or let the event go.
 
@@ -83,7 +83,7 @@ Code: `presence_bindings.py`, `place_arrivals.py`, `presence_history.py`, `loop_
 
 ### Linked Ouroboros
 
-A linked Ouroboros is another installation, connected as a place. It is an agent and never my human, even if it belongs to them. My human decides two things about it: `mine`, set with the link, without which nothing it sends is accepted here, and `may_start`, which lets its letters start paid work here; an ordinary message can wake me without it. No letter passes here until my human has confirmed the code of the link.
+A linked Ouroboros is another installation, connected as a place. It is an agent and never my human, even if it belongs to them. My human decides two things about it: `mine`, set with the link, without which nothing new it sends is accepted here, and `may_start`, which lets its letters start paid work here; an ordinary message can wake me without it. No letter passes here until my human has confirmed the code of the link.
 
 **Letters** are messages, orders for work and answers. On one computer they travel over loopback, between two through SSH. Those from another computer arrive at the **letters door**, a separate listener that serves only letters and introductions, so a link's key never opens my interface.
 

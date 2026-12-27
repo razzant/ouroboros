@@ -6,7 +6,7 @@ I start an outside agent with `delegate_start` and steer, continue and end its r
 
 What the engine and a nanny are: §6.3. The host talks to an engine on this computer only over a loopback address and never through a proxy, because the token it sends opens the whole engine.
 
-If no engine of mine runs, the host starts the build that belongs to my release, or a newer one that has already served my data (§9). `OUROBOROS_CLAUDEXOR_BIN` names another program to start, `OUROBOROS_CLAUDEXOR_ATTACH_HOME` the engine of another installation of mine; the host then only joins that one, starts none and never turns to one that my human runs for themselves. A run stays with the engine that started it: every later question, answer, continuation and Stop goes there or fails.
+If no engine of mine runs, the host starts the build that belongs to my release, or a newer one that has already served my data (§9). `OUROBOROS_CLAUDEXOR_BIN` names another program to start, `OUROBOROS_CLAUDEXOR_ATTACH_HOME` the engine of another installation of mine; the host then only joins that one, starts none and never turns to one that my human runs for themselves. A run stays with the engine that started it: every later look, answer, continuation and Stop goes there or fails.
 
 **Custody** is the host's record of the runs it answers for. The server goes through it every ten minutes (the sweep).
 
@@ -38,7 +38,7 @@ Code: `delegate_custody_current.py` (the store), `delegate_invocation.py` (one r
 
 ### Claimed starts
 
-A **claim** is a permission of the engine for one exact request, so that it can say later for good what became of it. Asking for one starts nothing, and it can create one run once. After a lost answer nobody sends the request again, not even `retry_of`; the host asks the engine for its decision instead. That question can make the engine refuse for good, so the host asks only when the first attempt can no longer be on its way. Under a Panic, a Pause or a money limit as a rule nobody asks; a Resume may, because it must know which starts became runs. The lost starts of a review are recovered, as a rule, by the review itself (§6.10).
+A **claim** is a permission of the engine for one exact request, so that it can say later for good what became of it. Asking for one starts nothing, and it can create one run once. After a lost answer nobody sends the request again, not even `retry_of`; the host asks the engine for its decision instead. That question can make the engine refuse for good, so the host asks only when the first attempt can no longer be on its way. Under a Panic, a Pause or a money limit as a rule nobody asks; under a Pause my human's Resume of the root may, because it must know which starts became runs. The lost starts of a review are recovered, as a rule, by the review itself (§6.10).
 
 A claimed start without a run closes only if its request provably never left, which cost nothing, or if the engine says for good that it refused, and then the cost of examining it stays unknown. The engine is asked to decide a review's lost start without a claim only when nobody is left to send it: once that review is over, or in "Reset all data".
 
@@ -104,7 +104,7 @@ Code: `delegate_continuation.py`, `delegate_plan.py`.
 
 ### The work order a run receives
 
-A scheduled helper's whole assignment stands in the `prompt`. For a run that I start directly my text stands there, and the contract with my human's words in `instructions`; a continuation brings those words in the `prompt`, because an old session may keep to its first `instructions`. The host adds, among other things, my human's standing rules, a list of the enabled and reviewed skills that are written instructions and, for work on my body, the core of DESIGN and the address of BIBLE. If a knowledge note that applies to this work links another conversation to its room (§6.15), the messages written there since come whole, as far as this work may read them, but none under `declared` inputs. They stand only in the `prompt`: other people's words are context, not orders.
+A scheduled helper's whole assignment stands in the `prompt`. For a run that I start directly my text stands there, and the contract with my human's words in `instructions`; a continuation brings those words in the `prompt`, because an old session may keep to its first `instructions`. The host adds, among other things, my human's standing rules, a list of the enabled and reviewed skills that are written instructions, some in full (`always_in_context`), and, for work on my body, the core of DESIGN and the address of BIBLE. If a knowledge note that applies to this work links another conversation to its room (§6.15), the messages written there since come whole, as far as this work may read them, but none under `declared` inputs. They stand only in the `prompt`: other people's words are context, not orders.
 
 None of this widens what a run may do or lets it change my rules, skills or memory. The host never cuts an order; one that is too long is refused. If an order arrived only in part, its patch cannot be applied until the rest is delivered and checked.
 

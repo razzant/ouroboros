@@ -68,7 +68,7 @@ Code: `preflight_runner.py`, `test_selection.py`, `preflight_inventory.py`, `pre
 
 ### Commit review evidence
 
-All reviewers of a commit get one record of the browser and vision calls in this run of the task and of my replies to them, with secrets masked in the arguments but not in the results; a reviewer without tools gets an excerpt if there is room. With `frames_manifest` I show pictures of my work and name those I could not take. The reviewers of a change also get the plan of its work, those without tools only if there is room.
+All reviewers of a commit get one record of the browser and vision calls in this run of the task and of my replies to them, with secrets masked in the arguments and replies but not in the results; a reviewer without tools gets an excerpt if there is room. With `frames_manifest` I show pictures of my work and name those I could not take. The reviewers of a change also get the plan of its work, those without tools only if there is room.
 
 Code: `review_evidence.py`, `review_frames.py`, `tools/plan_delivery.py`.
 
@@ -110,7 +110,7 @@ The enabled reviewers my human marked in Settings are the review pool (§7 "Revi
 |---|---|---|
 | a commit to my body | `commit_reviewed` | both questions |
 | my body before the commit | I, for an early look | both questions |
-| a change in any repository | I, with `review_change` | both questions, under the common checklist |
+| a change in any repository | I, with `review_change` | both questions, under the common checklist, for my body with its own layer |
 | what I intend to do | I, with `plan_task` | the Plan Review Checklist |
 | a skill (§13) | I, with `skill_review`, or my human on the Skills page | the Skill Review Checklist |
 | the result of a task (§6.7) | I, with `review_change(subject="result")`, or the host if a required review is missing | one question |

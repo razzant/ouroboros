@@ -26,7 +26,7 @@ What a wake or a turn in an outside chat starts is work of my own, helpers inclu
 
 Below Full my own work runs in Light mode, even in a Cyber Pro installation: it may not change my repository, my data except memory, my settings or the permissions of skills. A command that does so without showing it in its text is not stopped. In Act it may change a skill's own files. A withheld tool stays in the list and is refused at the call, because my prompt must begin like that of my human's turns for both to share one cache.
 
-Any task may read the schedules, and only a root may change them; a turn in an outside chat, or work for one, sees only the follow-ups of that place and may withdraw but not edit them.
+Any task may read the schedules, and only a root may change them; a turn in an outside chat, or work for one, sees only the follow-ups of that place and may only withdraw them.
 
 **The allowance** covers what my own life spent in the last 24 hours, helpers included. Zero lets nothing of my own start, even on free models; what runs goes on. If the ledger cannot be read, nothing of my own starts. The queue has `OUROBOROS_CONSCIOUSNESS_MAX_TASKS` places for new roots of my own; wakes take none. A wake that itself reaches the allowance or the total budget as a rule ends as Stopped. If a helper reached the allowance first, or the wake reached the limit for one task, the wake pauses. Changed settings do not resume it; a Resume does, my human's or mine. If the allowance caused the pause, only my human's Resume helps, once the allowance has room again.
 
