@@ -463,9 +463,9 @@ def test_a_long_last_reply_takes_nothing_from_my_humans_words_elsewhere_nor_from
         paid = 0 if chars == 1_000 else mf.tokens_of(mv.json_chars(last["line"])) + 1  # a short one needs nothing of that room
         assert last["line"] in room and tokens(snapshot, level) <= 8_000 + paid
         if paid:
-            seen.add((frozenset(gone["F7"]), len(gone.get("F6a", ())), len(gone["F2"])))
+            seen.add((frozenset(gone["F7"]), len(gone.get("F6a", ())), len(gone["F2"]), frozenset(gone.get("F5w", ())), len(gone["F5"])))
         assert sum(ident.startswith("bare:") for ident in gone["F7"]) < 10  # of eighty: the older order left 44 so
-    assert len(seen) == 1, [(len(words), chats, replies) for words, chats, replies in seen]
+    assert len(seen) == 1, [(len(words), *rest) for words, *rest in seen]
     held = {word["id"] for group in groups for word in group["rooms"][0]["words"]} - {ident.removeprefix("bare:") for ident in gone["F7"]}
     assert len(held) > 36  # what the older order, which gave them the whole room, kept
 
