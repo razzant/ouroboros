@@ -93,6 +93,17 @@ def test_after_a_reload_every_helper_is_on_the_page_and_its_team_whole(tmp_path)
         "task_attempt": 1, "last_line": "Reading the queue", "last_line_at": _at(30, 5), "task_phase": "unfinished"}
 
 
+def test_a_helper_whose_only_row_is_its_skill_review_still_has_a_card(tmp_path):
+    """The review stands on the card of the task it was asked for: it names the helper and draws nothing of it."""
+    names = _team(tmp_path, 1)
+    write(tmp_path / "logs" / "chat.jsonl", [{"ts": _at(30, 6), "chat_id": 1, "direction": "system", "type": "skill_review", "text": "review",
+          "task_id": names[-1], "root_task_id": "work", "presentation_owner_task_id": "work", "group_id": "task:work:alpha", "skill": "alpha", "job_id": "job-1"}])
+    page = request(tmp_path)[1]
+    [review] = [row for row in page["messages"] if row.get("review_group")]
+    assert (review["task_id"], review["presentation_owner_task_id"]) == (names[-1], "work")
+    assert set(_by_helper(page)) == set(names) == set(page["window"]["teams"]["work"])
+
+
 def test_the_missing_helpers_cost_two_reads_however_many_they_are(tmp_path, monkeypatch):
     """Each has a store of its own, and the page opens none of them."""
     monkeypatch.setattr(task_reads, "_STAMP_GRAIN_SEC", 0)  # a child store written this moment counts as settled

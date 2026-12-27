@@ -1528,7 +1528,7 @@ def _render_history_response(
     reads = result_cache[_READS]
     quiet, teams = [], None
     if recent:  # read before ``partial`` is known, since a failed read decides it; sent after the tokens, which skip them
-        carded = {str(row.get("task_id") or "") for row in messages
+        carded = {str(row.get("presentation_owner_task_id") or row.get("task_id") or "") for row in messages
                   if row.get("system_type") not in (*alone, *QUESTION_EVIDENCE_KINDS)} - {""}
         quiet, teams = timed("truth", quiet_helpers, reads, rooms, thread_id,
                              chain(filter(in_room, carded), evidence_anchors), carded, _LINEAGE_CAP)
