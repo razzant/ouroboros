@@ -765,6 +765,23 @@ test('a room keeps its own draft: setDraft and insertAtCursor keep it, a reopene
     } finally { instance.destroy(); restoreDom(env.prior); }
 });
 
+test('words that join the draft while another field has the cursor go in at their place, are kept, and call no focus', () => {
+    const env = installDom(fetchStub());
+    const instance = mount(env, PROJECT);
+    try {
+        const { composer } = instance, field = composer.input, other = document.createElement('input');
+        composer.setDraft('Buy  today');
+        field.selectionStart = field.selectionEnd = 0;
+        // An older WebKit gives a field the focus with a selection set in it, so none is set.
+        field.setSelectionRange = () => assert.fail('no selection is set in a field without the cursor');
+        other.focus();
+        composer.insertAtCursor('milk', { start: 4, end: 4, focus: false });
+        assert.equal(composer.getDraft(), 'Buy milk today', 'the place the caller kept, not the field\'s caret');
+        assert.equal(document.activeElement, other);
+        assert.equal(ownDraft(7), 'Buy milk today', 'kept for the room like typed words');
+    } finally { instance.destroy(); restoreDom(env.prior); }
+});
+
 test('the input recall is seeded once from the room\'s own sent words, newest nearest', async () => {
     const row = (id, role, text) => ({ role, text, ts: `2026-10-17T10:0${id}:00.000Z`, history_id: `chat:${id}`,
         history_position: { source: 'chat', offset: id } });

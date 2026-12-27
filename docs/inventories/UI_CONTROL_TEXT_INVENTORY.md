@@ -405,6 +405,7 @@ An owner intent that has a door is raised by exactly one module (`ouro:open-proj
 | `ouro:panic` | modules/chat_activity.js |
 | `ouro:project-created` | modules/work_portal.js |
 | `ouro:quiz-reply` | modules/quiz_submission.js |
+| `ouro:room-covered` | modules/room_retire.js |
 | `ouro:settings-page-shown` | modules/section_levels.js |
 | `ouro:settings-updated` | modules/settings_controls.js ×2, modules/settings_extension_forms.js, modules/settings_model_rules.js |
 | `ouro:skill-lifecycle` | modules/speech_providers.js, modules/utils.js |

@@ -10,7 +10,7 @@ The feed orders rows by their time, then by their position in the history. A mes
 
 **Finding a source.** A reply, a search, a link to a row and a quoted question look for the exact row, inside cards too. A dead link changes nothing, and a jump to an old passage marks nothing as read. Any move except a choice in the sidebar remembers the place for Back. A room with unread messages opens at the message that arrived last, unless my human left it while reading older history (DESIGN "Unread").
 
-**A room that is not in view** draws nothing. On return it draws what it has collected, if the connection and the data profile (§4.1) are the same, and reads what is missing. Sending continues. A room under another page still raises an alert at once, a hidden window when it is shown again.
+**A room that is not in view** draws nothing. On return it draws what it has collected, if the connection and the data profile (§4.1) are the same, and reads what is missing. Sending continues. The shell tells a room when something covers it (`ouro:room-covered`), so its parts, such as a dictation, never guess that from the name of the page shown. A room under another page still raises an alert at once, a hidden window when it is shown again.
 
 Code: `web/modules/chat.js`, `chat_timeline_order.js`, `chat_text_bubble.js`, `chat_cards.js`, `chat_history.js` (drawing), `host_notice_text.js`, `chat_media_rows.js`, `chat_attachments.js`, `message_actions.js`, `message_share.js`, `chat_send_receipts.js`, `page_navigation.js` (Back), `chat_reply.js`, `chat_history_reveal.js`, `room_retire.js`, `chat_row_sleep.js`.
 

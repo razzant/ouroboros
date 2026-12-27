@@ -4,6 +4,8 @@ import { NodeStub, countPropertyWrites, fixture, frameBubble, layOut, laidOutFee
 import { questionPresentation, resayDecisionNotices } from '../modules/question_presentation.js';
 import { applyPayload, currentPayload, pendingMisses, withPassiveLookups } from '../modules/i18n.js';
 import { PREVIEW_SCOPE_META } from '../modules/chat_preview.js';
+import { domDouble } from './dom_double.js';
+import { roomWithFeed } from './helpers/room_cover.js';
 // The head's shared status mark (web/modules/status_mark.js): [shape, hue, hidden].
 const markOf = (card) => { const mark = card.querySelector('.chat-quiz-mark'); return [mark.dataset.shape, mark.dataset.hue, mark.hidden]; };
 // Settled options: the recorded choice stays inert yet focusable (aria-disabled, out of the tab order) so a Reply
@@ -154,6 +156,48 @@ test('a late targeted question read cannot steal a newer navigation or a hidden 
         pending.get('reopened')(detail('reopened'));
         assert.equal(await reopened, false);
         assert.deepEqual(appended, ['new']);
+    } finally { fx.restore(); }
+});
+
+test('a question read late takes the focus from nowhere or from its own room, never from where the person went meanwhile', async () => {
+    const env = domDouble(), { el } = env, { feed, room } = roomWithFeed('chat-instance-panel', env);
+    const [message, frame, expand, find, row] = [el('textarea'), el('iframe'), el('button'), el('input', { attrs: { type: 'search' } }), el('button')];
+    room.append(message, frame, expand);
+    env.doc.body.append(room, find, row);
+    let land, card;
+    const fx = fixture({ feed, fetchDetail: () => new Promise(resolve => { land = resolve; }) });
+    const nowhere = globalThis.document.body = env.doc.body;
+    let asked = 0;
+    // One jump to a question not drawn yet: the focus as it begins and, unless nobody moves it, as its read lands.
+    const jump = async (from, at = from, options = {}) => {
+        const task_id = `late-${asked += 1}`;
+        let placed = 0;
+        document.activeElement = from;
+        const landing = fx.decision.revealQuestion(task_id, 'qz-1', 'p1', 23, msg => { card = fx.decision.buildQuizCard(msg); },
+            () => true, () => {}, () => { placed += 1; }, options);
+        await Promise.resolve();
+        document.activeElement = at;
+        land({ task_id, project_id: 'p1', owner_quiz: { 'qz-1': WS_MSG } });
+        assert.deepEqual([await landing, placed], [true, 1], 'the question itself lands in every case');
+        return document.activeElement;
+    };
+    const answer = () => card.querySelector('.chat-quiz-comment');
+    try {
+        for (const [from, at, why] of [[feed, feed, 'the room as it opened'], [row, feed, 'the shell moved the focus into the room'],
+            [row, nowhere, 'the pressed row has left'], [feed, expand, 'a control of the room, where nothing is typed'],
+            [message, message, 'a press that leaves the cursor in the message field moved nothing']]) {
+            assert.equal(await jump(from, at), answer(), why);
+        }
+        for (const [at, why] of [[message, 'the message field of the same room'], [frame, 'a frame in the room'],
+            [find, 'a field outside the room'], [row, 'a control outside the room']]) {
+            assert.equal(await jump(feed, at), at, why);
+            assert.equal(await jump(feed, at, { focus: 'question' }), at, `${why}, from the work list too`);
+        }
+        assert.equal(await jump(feed, feed, { focus: 'question' }), card.querySelector('.chat-quiz-question'));
+        // A question already drawn is the press itself: nobody had time to go anywhere.
+        document.activeElement = message;
+        assert.equal(await fx.decision.revealQuestion(`late-${asked}`, 'qz-1', 'p1', 23, () => assert.fail('drawn already'), () => true), true);
+        assert.equal(document.activeElement, answer());
     } finally { fx.restore(); }
 });
 

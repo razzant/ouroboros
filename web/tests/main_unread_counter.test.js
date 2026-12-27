@@ -529,7 +529,7 @@ function pageHarness({ unread = 0, page = 'files', project = null } = {}) {
         // chat.js: `showLatest` goes to the present (with `arrive`, onto what came); `resume` is a return, as left.
         mainChat: { showLatest(options) { claims.push(options?.arrive === true ? 'land' : 'latest'); },
             resume(arrive) { claims.push(['resume', arrive]); }, closeTransient() {}, ws: { paused: page !== 'chat' } },
-        rooms: { suspend(room) { room.ws.paused = true; }, restore(room) { room.ws.paused = false; }, rememberSelection() {},
+        rooms: { suspend(room) { room.ws.paused = true; }, restore(room) { room.ws.paused = false; }, cover() {},
             forgetShownSelections(others, options) { context.forgottenSelections += 1; context.forgetOptions = options; } },
         // page_places.js: the page going reads its scrolls still waiting for their frame (commitPage).
         restorePlaces: { take() {} },
@@ -549,7 +549,7 @@ function pageHarness({ unread = 0, page = 'files', project = null } = {}) {
         },
         mainUnreadCount: () => unread,
     });
-    vm.runInContext(`${['showPage', 'commitPage', 'mainOnScreen', 'enterMain', 'syncMainLifetime'].map(lift).join('\n')}
+    vm.runInContext(`${['showPage', 'commitPage', 'mainOnScreen', 'enterMain', 'covered', 'mayLive', 'coverRooms', 'syncMainLifetime'].map(lift).join('\n')}
         Object.assign(globalThis, { show: showPage, syncMainLifetime, enterMain });`, context);
     return { context, claims };
 }
@@ -571,16 +571,20 @@ test('Main shown from another page is a return: chat.js `resume` puts it as left
     assert.equal(leaving.context.mainChat.ws.paused, true, 'Main behind another page is away');
 });
 
-test('a Project over Main keeps its selection before the next page is shown and takes focus', async () => {
-    for (const [page, project, kept] of [['chat', 'p1', [['kept', 'p1'], ['shown', 'settings']]], ['files', null, [['shown', 'settings']]]]) {
-        const { context } = pageHarness({ page, project });
-        const order = [];
-        if (project) context.projectInstances.set(project, { id: project });
-        context.rooms.rememberSelection = (room) => { if (room) order.push(['kept', room.id]); };
-        context.window.dispatchEvent = (event) => order.push(['shown', event.detail?.page]);
-        await context.show('settings');
-        assert.deepEqual(order.slice(0, 2), kept, `from ${page}`);
-    }
+test('the rooms hear of the page that comes over them, or leaves them, before it is shown and takes the focus', async () => {
+    // room_retire.js `cover` keeps a room's selection then, which ends in WebKit as the focus goes; told twice, it does nothing.
+    const { context } = pageHarness({ page: 'chat', project: 'nova' }), order = [];
+    context.projectInstances.set('nova', { id: 'nova' });
+    context.rooms.cover = (room, covered) => { if (room) order.push([room.id || 'main', covered]); };
+    context.rooms.suspend = () => { if (context.state.activePage === 'chat') order.push(['main rests']); };
+    context.window.dispatchEvent = (event) => order.push(['shown', event.detail?.page]);
+    await context.show('settings');
+    assert.deepEqual(order.splice(0), [['main rests'], ['main', true], ['nova', true], ['shown', 'settings']],
+        'Main rests while it still has the box its place is measured in');
+    await context.show('files');
+    assert.deepEqual(order.splice(0), [['main', true], ['shown', 'files']], 'the Project closed as the first page came');
+    await context.show('chat');
+    assert.deepEqual(order, [['main', false], ['shown', 'chat']]);
 });
 
 test("Main pressed again while shown (its row) lands what came; read, under a Project, or for a task's place it does not", async () => {
@@ -659,6 +663,23 @@ test('a hidden window leaves Main live, and only a Main already away returns whe
         assert.equal(stateReads, 1, 'shown again, the page reads its state once');
         assert.equal(h.context.forgottenSelections, 1, 'shown again, the live selection is the rooms\' own');
         assert.equal(h.context.forgetOptions?.keepCovered, true, 'a room a layer still covers keeps its copy');
+    }
+});
+
+test('a window shown again brings the open Project back, over Main or beside it, but not under an open place', () => {
+    for (const [page, covers, back, mainAway] of [['chat', false, ['nova'], false], ['chat', true, ['nova'], true],
+        ['settings', false, [], true]]) {
+        const h = pageHarness({ page, project: 'nova' }), restored = [];
+        h.context.projectInstances.set('nova', { id: 'nova' });
+        h.context.roomCoversMain = () => covers;
+        h.context.mainChat.ws.paused = false;
+        h.context.rooms.restore = (room) => { if (room) restored.push(room.id); };
+        vm.runInContext(liftBlock("document.addEventListener('visibilitychange'"), Object.assign(h.context, {
+            document: Object.assign(h.context.document, { addEventListener: (type, listener) => { h.context.shown = listener; } }),
+            refreshProjectsNav() {},
+        }));
+        for (const hidden of [true, false]) { h.context.document.hidden = hidden; h.context.shown(); }
+        assert.deepEqual([restored, h.context.mainChat.ws.paused], [back, mainAway], `${page}, ${covers ? 'covering' : 'beside'} Main`);
     }
 });
 

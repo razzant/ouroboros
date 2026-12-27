@@ -10,6 +10,9 @@ function editable(node) {
     return Boolean(node?.closest?.(EDITABLE));
 }
 
+/** Whether what is typed goes to `node`, the focused element: a field, or a frame, whose own fields this page cannot see. */
+export const takesTyping = (node) => editable(node) || node?.tagName === 'IFRAME';
+
 function chromeTarget(doc, target) {
     const element = target?.nodeType === 1 ? target : target?.parentElement;
     if (!element) return false;

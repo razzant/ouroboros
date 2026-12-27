@@ -716,8 +716,8 @@ for (const scenario of ['history arrives first', 'gap arrives first', 'newer liv
         // The subscription's state read is the real page reader, with project navigation inactive in this fixture.
         const listener = APP_SOURCE.match(/^ws\.on\('projects_changed',[^]*?^\}\);/m)?.[0];
         assert.ok(listener);
-        new Function('ws', 'state', 'navState', 'projectNavigationGeneration', 'refreshProjectsNav', 'projectsNav', listener)(
-            ws, main.state, {}, 0, appRefreshProjectsNav(main.stateSnapshots), { refresh() {} });
+        new Function('ws', 'state', 'navState', 'projectInstances', 'refreshProjectsNav', 'projectsNav', listener)(
+            ws, main.state, {}, new Map(), appRefreshProjectsNav(main.stateSnapshots), { refresh() {} });
         const frame = body => ws.ws.onmessage({ data: JSON.stringify(body) });
         const connect = () => { open(); frame({ type: 'connection_profile', profile_scope: PREVIEW_SCOPE }); };
         connect(); await flush();

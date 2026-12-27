@@ -219,7 +219,7 @@ const speech = (chatId, n, content, extra = {}) => ({ role: 'assistant', chat_id
 // Main's actual shell listener (app.js) beside the room's own (chat.js), as one window change dispatches both.
 function mainVisibility(f) {
     const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
-    const functions = ['mainOnScreen', 'enterMain', 'syncMainLifetime'].map(name =>
+    const functions = ['mainOnScreen', 'enterMain', 'covered', 'mayLive', 'syncMainLifetime'].map(name =>
         source.match(new RegExp(`^function ${name}\\([^\\n]*\\{[\\s\\S]*?^}`, 'm'))[0]);
     const listener = source.match(/^document\.addEventListener\('visibilitychange', [^\n]+\{[\s\S]*?^\}\);/m)[0];
     let change;
