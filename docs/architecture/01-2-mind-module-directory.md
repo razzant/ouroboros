@@ -67,7 +67,7 @@ memory_view.py, memory_view_job.py, memory_view_parts.py, memory_view_rows.py, m
 memory_view_conversations.py, memory_view_conversation_forms.py, memory_view_events.py, memory_view_work.py, memory_room_activity.py — other conversations and rooms (§6.11)
 memory_view_telling.py, memory_view_account.py, memory_view_legacy.py — tellings, accounts, old memory in my story (§6.11)
 memory_forms.py, memory_floor.py, memory_form_facts.py — shorter forms of memory for a tight window (§6.11)
-memory_reading.py, memory_coverage.py, memory_waiting.py — what I have read, may cover and still owe (§6.11)
+memory_reading.py, memory_coverage.py, memory_waiting.py, memory_occasion.py — what I have read, may cover and still owe (§6.11)
 memory_budget.py, nano_budget_reference.py, local_index_form.py, memory_budget_counter.py — exact token counts of a Nano start (§6.12)
 ```
 
@@ -80,7 +80,6 @@ chronicle_records.py, chronicle_pages.py, chronicle_heads.py — fast reads of t
 chronicle_import.py, memory_nomination_receipts.py — memory from before the chronicle (PERSISTENCE)
 memory_inventory.py, memory_sealing.py, memory_members.py, memory_fold_receipt.py — what is folded and what is still open (§6.11)
 memory_fallback.py, consolidator.py — the Light model's draft after a root ends (§6.11)
-memory_occasion.py — opens a work about my memory when the talk new to it no longer fits (§6.11)
 late_review_marks.py, mark_anchors.py — marks that keep late reviews and tied notes before a work (§6.5, §6.7)
 memory_reader.py — the read of my memory for extensions (CREATING_SKILLS "Reading memory")
 chat_chain.py, dialogue_recall.py, own_records.py, dialogue_words.py — reading and searching talk and my writing (§6.15)
