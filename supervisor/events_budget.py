@@ -1276,9 +1276,9 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
     points = ("_budget_pause", "_owner_wait_resume", "_working_recovery", SELECTION_KEY, BUDGET_HOLD_KEY,
               "metadata", "root_cost_ceiling_usd")
     prior_points = {key: copy.deepcopy(task[key]) for key in points if key in task}
-    from ouroboros.model_wait import end_queue_pause
     from ouroboros.presence_carrier import owner_resume_lift
     from supervisor.budget_resume import take_back_owner_resume_lift
+    from supervisor.budget_resume_unstarted import end_queue_pause
     # Every other refusal has passed and only the stop is on disk: the owner's own Resume of a moved Presence turn
     # (#2566) decides now, or there was no Resume, so a refusal has nothing to withdraw whatever a crash restores.
     if refusal := owner_resume_lift(task, result_root):
