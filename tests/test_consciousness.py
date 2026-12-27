@@ -649,12 +649,12 @@ def _spent_window(resets_at, settled=20.4):
     return window
 
 
-def test_a_changed_daily_limit_retries_a_money_skip_after_min(clock, monkeypatch):
+def test_a_changed_daily_limit_is_checked_at_the_next_tick(clock, monkeypatch):
     """A46 (R2_fable_arch §1 №20): an exhausted allowance waits for its window to free, a time chosen under
     the limit it met; raising the limit in Settings left the clock asleep until that reset. A changed limit
-    turns that wait into any skip's retry: the same window is re-checked no sooner than MIN after the skip,
-    and admits or skips again under the new limit. The same limit stays not due, and a not-due tick reads
-    only the settings (no ledger, no window)."""
+    ends that wait: the same window is checked at the next tick, not a quarter of an hour later, and admits or
+    skips again under the new limit. The same limit stays not due, and a not-due tick reads only the settings
+    (no ledger, no window)."""
     from ouroboros.deadline_utils import parse_deadline_ts
 
     resets_at = "2027-02-01T00:00:00+00:00"
@@ -666,26 +666,25 @@ def test_a_changed_daily_limit_retries_a_money_skip_after_min(clock, monkeypatch
     assert clock.clock.next_wake_at == parse_deadline_ts(resets_at).timestamp()
     assert clock.clock.tick(now + 60) == "not_due" and len(window.reads) == 1
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "19")  # lowered: still spent, skipped again under it
-    assert clock.clock.tick(now + FLOOR - 1) == "not_due" and len(window.reads) == 1
-    assert clock.clock.tick(now + FLOOR) == "skipped:allowance_exhausted"
+    skipped = now + 61
+    assert clock.clock.tick(skipped) == "skipped:allowance_exhausted"
     assert clock.store[LAST_SKIP_STATE_KEY]["allowance"]["limit_usd"] == 19.0
-    assert clock.clock.tick(now + FLOOR + 60) == "not_due" and len(window.reads) == 2
+    assert clock.clock.tick(skipped + 60) == "not_due" and len(window.reads) == 2
     # the status and its line show the time the clock will act on: the reset while the limit stands ...
     from ouroboros import consciousness_view as view
 
-    monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: now + FLOOR + 60))
+    monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: skipped + 60))
     assert clock.clock.status_snapshot()["next_wake_at"] == clock_module._iso(parse_deadline_ts(resets_at).timestamp())
     line = view.describe_consciousness_state(clock.clock.status_snapshot(), True)["detail"]
     assert line.endswith(f"next check at {view._clock_of(resets_at)}."), line
-    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "50")  # raised: MIN after the repeated skip, not the reset
-    # ... and MIN after the skip once the limit changed
-    assert clock.clock.status_snapshot()["next_wake_at"] == clock_module._iso(now + 2 * FLOOR)
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "50")  # raised: due at once, not at the reset
+    # ... and says it is due once the limit changed
+    assert clock.clock.status_snapshot()["next_wake_at"] == clock_module._iso(skipped)
     line = view.describe_consciousness_state(clock.clock.status_snapshot(), True)["detail"]
-    assert line.endswith(f"next check at {view._clock_of(clock_module._iso(now + 2 * FLOOR))}."), line
-    assert clock.clock.tick(now + 2 * FLOOR - 1) == "not_due" and len(window.reads) == 2
+    assert line.endswith(f"next check due since {view._clock_of(clock_module._iso(skipped))}."), line
     # The status view read its own display windows, a changed limit included; a tick never read for it.
     assert len(window.shown) >= 2
-    assert clock.clock.tick(now + 2 * FLOOR) == "launched"
+    assert clock.clock.tick(skipped + 61) == "launched"
     assert clock.launches[-1]["metadata"]["root_cost_ceiling_usd"] == pytest.approx(29.6)
 
 
@@ -970,6 +969,30 @@ def test_rejected_wake_is_typed_and_retried_on_its_schedule(clock):
     assert clock.clock.next_wake_at == now + DEFAULT * 4
 
 
+@pytest.mark.parametrize("met, now_rules", [
+    ((40000.0, "2026-12"), (40000.0, "2027-01")), ((40000.0, "2026-12"), (50000.0, "2026-12")), ((10.0, ""), (20.0, ""))])
+def test_a_wake_the_spent_limit_refused_looks_again_as_soon_as_it_is_another_limit(clock, monkeypatch, met, now_rules):
+    """On the first of the month and after a raise, not at the retry up to four hours later; the same limit keeps it."""
+    now, limit = T0 + FLOOR + 1, [met]
+    monkeypatch.setattr(clock_module, "limit_identity", lambda: limit[0])
+    clock.receipt.update({"admitted": False, "task_id": "", "reason": "budget_exhausted"})
+    assert clock.clock.tick(now) == "rejected:budget_exhausted"
+    assert clock.clock.tick(now + 60) == "not_due"
+    limit[0] = now_rules
+    clock.receipt.update({"admitted": True, "task_id": "wake0001", "reason": ""})
+    assert clock.clock.tick(now + 61) == "launched"
+
+
+@pytest.mark.parametrize("why", ["repo_writer_gate_closed", "admission_failed"])
+def test_another_limit_hurries_no_wake_that_money_did_not_refuse(clock, monkeypatch, why):
+    now, limit = T0 + FLOOR + 1, [(20.0, "")]
+    monkeypatch.setattr(clock_module, "limit_identity", lambda: limit[0])
+    clock.receipt.update({"admitted": False, "task_id": "", "reason": why})
+    assert clock.clock.tick(now) == f"rejected:{why}"
+    limit[0] = (50.0, "")
+    assert clock.clock.tick(now + 60) == "not_due"
+
+
 def test_a_wake_whose_tariff_is_being_read_is_due_again_at_the_next_tick(clock):
     """#5062: at a reached limit the own wake's tariff may still be read off the loop (``tariff_reading``): no
     back-off, no rejection record, the outcome unchanged; the next tick asks again and launches once it is known."""
@@ -1046,6 +1069,7 @@ def test_a_longest_wait_my_human_gives_reaches_the_sleep_under_way_once_and_no_s
         assert alarm.tick(now + later) == "not_due" and alarm.next_wake_at == alarm._appointment_at == now + 3600
     assert clock.store[NEXT_WAKE_STATE_KEY] == clock.store[clock_module.APPOINTMENT_STATE_KEY] == now + 3600
     freed = now + 3600 + 20 * 3600
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", str(AVAILABLE["limit_usd"]))  # the limit that window met
     monkeypatch.setattr(clock_module, "allowance_window", lambda root, now=None, **_read: {
         **AVAILABLE, "status": "exhausted", "remaining_usd": 0.0, "resets_at": _iso(freed)})
     assert alarm.tick(now + 3600) == "skipped:allowance_exhausted" and alarm.next_wake_at == freed
@@ -1057,8 +1081,8 @@ def test_a_longest_wait_my_human_gives_reaches_the_sleep_under_way_once_and_no_s
     assert alarm.tick(now + 3900) == "not_due" and alarm.next_wake_at == freed
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "40")
     retry, done = now + 3600 + FLOOR, now + 3600 + FLOOR + 60
-    assert alarm._due_at() == retry, "MIN after the skip, as before the switch"
-    # That retry is a wake like any other: the next one, chosen for the very hour the skip had named, is a sleep of
+    assert alarm._due_at() == now + 3600, "the next tick, as before the switch"
+    # That check is a wake like any other: the next one, chosen for the very hour the skip had named, is a sleep of
     # its own, here and after a restart, not that skip's wait due again at once.
     monkeypatch.setattr(clock_module, "allowance_window", lambda root, now=None, **_read: AVAILABLE)
     monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MAX", "")

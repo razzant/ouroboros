@@ -18,7 +18,7 @@ guessed chat or chat 0 → launch. A skip keeps the window it met
 (``allowance_fact``, the projection a wake's preparation carries) in its event and in the one
 overwritten ``consciousness_last_skip`` state key, which the mind's status read shows. An exhausted
 allowance waits for its window to free, a time chosen under the limit it met: a changed daily limit
-retries it like any skip, MIN after the skip and after boot (``_due_at``; appointment untouched).
+is checked at the next tick, MIN after boot at the earliest (``_due_at``; appointment untouched).
 What is left of that allowance is the launched tree's producer ceiling
 (``metadata.root_cost_ceiling_usd``, В26=A): the in-task stop pauses the wake when its known
 spend reaches it — no extra planning margin is subtracted or skipped (owner 2026-10-07) — while the
@@ -99,6 +99,7 @@ from ouroboros.consciousness_controls import (
 from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY, wake_continuity, wake_continuity_after, wake_task_metadata
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.deadline_utils import parse_deadline_ts
+from ouroboros.settings_setup_contract import limit_identity
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -223,6 +224,7 @@ class BackgroundConsciousness:
         self._backoff, self._allowance = 1, ((0, 0.0), 0.0, {})  # its read began (wakes settled, instant), ended; what it shows
         self._last_skip = None  # a skip decided by this clock; an inherited record already lives in the state
         self._skip_basis = _money_skip_basis(state.get(LAST_SKIP_STATE_KEY), persisted)
+        self._limit_met = None  # the limit of all works that refused the last wake (``limit_identity``)
         self._in_flight = ""  # the id this process is binding, until its admission answers
         self._binding: WakeBinding | None = None
         self._archive_legacy_inbox()
@@ -513,11 +515,14 @@ class BackgroundConsciousness:
 
     def _due_at(self) -> float:
         """When the next check can come: the stored time, or, after a changed limit turned a money skip's wait into
-        any skip's retry, MIN after that skip and after boot (#2654). No ledger or state read."""
+        a check at the next tick, MIN after boot at the earliest (#2654). The same for a wake the limit of all works
+        refused, once that limit is another one: raised, or the first of the month. No ledger or state read."""
+        if self._last_wake_outcome == "rejected:budget_exhausted" and self._limit_met != limit_identity():
+            return min(self._next_wake_at, self._booted_at + self.floor)
         skip = self._money_skip()
         if skip is None or skip[1] == float(get_consciousness_daily_usd()):
             return self._next_wake_at
-        return min(self._next_wake_at, max(skip[2], self._booted_at) + self.floor)
+        return min(self._next_wake_at, max(skip[2], self._booted_at + self.floor))
 
     def _sleeps_past(self, due: float) -> bool:
         """Whether a sleep is under way that lies further ahead than ``due``. A wait a skip or a refused admission chose
@@ -706,7 +711,7 @@ class BackgroundConsciousness:
             with self._lock:
                 if not current():
                     return PASS_CHANGED
-                self._last_wake_outcome = f"rejected:{why}"
+                self._last_wake_outcome, self._limit_met = f"rejected:{why}", limit_identity()
                 if why == "admission_failed":
                     self._backoff = min(self._backoff * 2, 1024)
                 delay = self.floor if why == "repo_writer_gate_closed" else self._next_delay(now, state, missed=True)
