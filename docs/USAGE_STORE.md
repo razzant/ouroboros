@@ -624,8 +624,11 @@ failure does not lose the price lookup identity; contradictory IDs record a conf
 On a non-stream HTTP error to the original Chat POST, headers precede the body
 and the ID or conflict is stored with the physical failure.
 Ordinary generation makes no `GET /generation`; `--fetch` requires the recorded
-SDK API base (repeated separators kept) and exact key fingerprint. Legacy bindings
-stripped all trailing slashes, even on canonical-looking public records. They do
+SDK API base (repeated separators kept) and exact key fingerprint. One settings
+read including launch choices supplies each enabled key. Its original spelling
+can match a pre-trim fingerprint. Only after binding verification does the GET
+strip outer whitespace from a nonblank key. Receipts keep the original binding.
+Legacy bindings stripped all trailing slashes, even on public records. They do
 not establish a new GET's path. For one nonfinal attempt with no retained price,
 inspection or an unconfirmed fetch can show `legacy_endpoint_candidate`: the full
 GET address without a query, if exactly one configured recipient matches the old

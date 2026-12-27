@@ -122,8 +122,9 @@ def connector_token_held(root: Any) -> bool | None:
 
 def hand_settings(skill: str, values: Mapping[str, Any], root: Any = None, *, claim: bool = True) -> dict:
     """What an authorized settings read hands ``skill`` (``root``: the reader's data root), by one rule in every
-    process that reads settings (the server, a worker, an extension child, a companion's environment). A token held
-    back reads as not saved: its reader never polls nor deletes its webhook with it.
+    process that reads settings (the server, a worker, an extension child, a companion's environment). Provider keys
+    are handed clean (``clean_keys``). A token held back reads as not saved: its reader never polls nor deletes its
+    webhook with it.
 
     The owner's own bot A is never handed to the connector, whichever version reads: the connector reaches A only
     through the relay. When Settings cannot be read, whose bot it is stays unknown and the token waits for a readable
@@ -131,7 +132,9 @@ def hand_settings(skill: str, values: Mapping[str, Any], root: Any = None, *, cl
     one, which polls whatever it reads, is given it by the read unless the bridge here already holds it. ``claim``
     false (a passive catalog/discovery read) filters the same way but records no holder: discovery never moves a
     bot's reader."""
-    values = dict(values)
+    from ouroboros.provider_models import clean_keys
+
+    values = clean_keys(values)
     bot = bot_id_of(values.get(_TRANSPORT_TOKEN)) if skill == FEED_CONNECTOR else ""
     if not bot:
         return values

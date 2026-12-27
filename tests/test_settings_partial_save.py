@@ -147,6 +147,56 @@ def test_a_save_writes_and_reports_no_respelling_of_a_value_it_did_not_choose(do
     assert set(response.json()["changes"]) == {"TOTAL_BUDGET"}
 
 
+def test_a_mask_echo_is_reported_separately_from_retyping_the_secret(document, monkeypatch):
+    stored, echo = " Bonjour-original", " Bonjour..."
+    keys = ("MY_CUSTOM_TOKEN", "GITHUB_TOKEN")
+    document.write_text(json.dumps(dict.fromkeys(keys, stored)), encoding="utf-8")
+    client = _client(monkeypatch, document)
+    view = client.get("/api/settings").json()
+    assert all(view[k] == "Bonjour-..." for k in keys)
+    response = _save(client, dict.fromkeys(keys, echo))
+    assert response.status_code == 200 and response.json()["no_changes"]
+    assert _stored(document) == dict.fromkeys(keys, stored) and "Bonjour" not in response.text
+    assert response.json()["ignored_keys"] == dict.fromkeys(keys, "POST /api/settings")
+    for value in (stored, "other-value", echo, echo):
+        response = _save(client, dict.fromkeys(keys, value))
+        assert response.status_code == 200 and not response.json().get("ignored_keys")
+        assert _stored(document) == dict.fromkeys(keys, value)
+
+
+def test_a_mask_stays_ignored_even_if_hot_reload_fails_after_the_write(document, monkeypatch):
+    from tests._client_contract import assert_bound, declared
+
+    document.write_text(json.dumps({"MY_CUSTOM_TOKEN": " Bonjour-original"}), encoding="utf-8")
+    client = _client(monkeypatch, document)
+    monkeypatch.setattr("ouroboros.gateway.settings._apply_settings_save_side_effects", _refuse)
+    response = _save(client, {"MY_CUSTOM_TOKEN": " Bonjour...", "TOTAL_BUDGET": 25})
+    assert response.status_code == 500 and response.json()["saved"] is True
+    assert _stored(document) == {"MY_CUSTOM_TOKEN": " Bonjour-original", "TOTAL_BUDGET": 25}
+    assert response.json()["ignored_keys"] == {"MY_CUSTOM_TOKEN": "POST /api/settings"}
+    assert "ignored_keys" in declared(assert_bound("POST /api/settings", response))
+    assert "Bonjour" not in response.text
+
+
+def test_a_key_kept_in_a_save_stays_in_the_file_byte_for_byte_and_an_entered_one_lands_clean(document, monkeypatch):
+    """Outer whitespace leaves a saved provider key where the key is handed on, never through another setting's Save."""
+    rows = "OUROBOROS_CONNECTIONS"
+    kept = {"OPENROUTER_API_KEY": f"\t{KEY_A}\r\n", "GIGACHAT_CREDENTIALS": f" {KEY_A}", "GITHUB_TOKEN": f" {KEY_A} ",
+            "MY_CUSTOM_TOKEN": " Bonjour...", rows: [{"kind": "anthropic", "name": "added", "api_key": f"\n{KEY_A} "}, {
+                "kind": "gigachat", "name": "added", "user": "u", "credentials": f"\t{KEY_A}\n", "password": f" {KEY_A} "}]}
+    document.write_text(json.dumps({"TOTAL_BUDGET": 10, **kept}), encoding="utf-8")
+    client = _client(monkeypatch, document)
+    view = client.get("/api/settings").json()
+    response = _save(client, {"TOTAL_BUDGET": 25, **{key: view[key] for key in kept}})
+    assert response.status_code == 200, response.text
+    assert _stored(document) == {"TOTAL_BUDGET": 25, **kept}
+    entered = f" {KEY_B}\n"
+    response = _save(client, {"OPENROUTER_API_KEY": entered, rows: [{**view[rows][0], "api_key": entered}, view[rows][1]]})
+    assert response.status_code == 200, response.text
+    assert _stored(document) == {"TOTAL_BUDGET": 25, **kept, "OPENROUTER_API_KEY": KEY_B,
+                                 rows: [{**kept[rows][0], "api_key": KEY_B}, kept[rows][1]]}
+
+
 @pytest.mark.parametrize("saved, expected, limit", [
     ({WAKE_MIN: 30, WAKE_MAX: " 35 "}, {WAKE_MIN: 60, WAKE_MAX: 60}, (60, 60)),
     ({WAKE_MAX: " 35 "}, {WAKE_MAX: 60}, (60, 60)),

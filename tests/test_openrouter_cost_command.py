@@ -30,7 +30,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(queue, "INITIALIZED", True)
     monkeypatch.setattr(queue, "task_has_live_ownership", lambda *a, **k: False)
-    monkeypatch.setattr(command, "_target", lambda: TARGET)
+    monkeypatch.setattr(command, "_target", lambda _settings: TARGET)
     monkeypatch.setattr(command, "_saved_settings", lambda: {})
     monkeypatch.setattr("httpx.get", lambda *a, **k: pytest.fail("unexpected HTTP"))
     return tmp_path
@@ -100,6 +100,102 @@ def test_a_row_is_fetched_with_the_saved_key_that_bought_it(tmp_path, monkeypatc
         "status": "credential_unavailable"}
 
 
+@pytest.mark.parametrize("given", ["saved", "launch"])
+def test_a_row_bought_with_a_key_given_after_a_space_is_found_by_either_fingerprint(given, tmp_path, monkeypatch):
+    """The key is sent and fingerprinted clean now; an earlier receipt fingerprinted it as it was given."""
+    from ouroboros import config
+    from ouroboros.llm_routing import resolve_target
+    builtin, added = " synthetic-builtin-key", "\tsynthetic-added-key"
+    settings = {"OPENROUTER_API_KEY": builtin, "OUROBOROS_CONNECTIONS": [
+        {"kind": "openrouter", "name": "credits", "api_key": added}]}
+    settings_path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings_path)
+    monkeypatch.setattr("httpx.get", lambda *a, **k: pytest.fail("unexpected HTTP"))
+
+    def give(rows):
+        document = {**settings, "OUROBOROS_CONNECTIONS": rows}
+        settings_path.write_text(json.dumps(document if given == "saved" else {}), encoding="utf-8")
+        for key, value in document.items() if given == "launch" else ():
+            monkeypatch.setenv(key, value if isinstance(value, str) else json.dumps(value))
+
+    give(settings["OUROBOROS_CONNECTIONS"])
+    turned_off = []
+    for route, key in (("openrouter::m", builtin), ("openrouter@credits::m", added)):
+        sent = resolve_target(route, settings)
+        assert sent["api_key"] == key.strip()
+        for bought in (sent, {**sent, "api_key": key}):
+            binding = cost.binding_for_target(bought)
+            for endpoint in (binding["endpoint"], binding["endpoint"].rstrip("/")):  # and a legacy receipt's lossy one
+                row = {"provider": "openrouter", "provider_receipt_binding": {
+                    **binding, "endpoint": endpoint, "generation_id": "gen-1"}}
+                assert cost.binding_for_target(command._target_for(row)) == binding
+                turned_off += [row] if key == builtin else []
+    # The built-in key turned off: neither spelling brings back its address, so nothing is sent for its rows.
+    give([*settings["OUROBOROS_CONNECTIONS"], {"kind": "openrouter", "name": "default", "enabled": False}])
+    assert [cost.fetch_generation_receipt(tmp_path, row, command._target_for(row))["status"] for row in turned_off] == [
+        "credential_unavailable", "legacy_endpoint_unverified"] * 2
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_old_binding_keeps_its_identity_but_get_sends_the_clean_launch_key(tmp_path, monkeypatch, named):
+    from ouroboros import config
+    from ouroboros.settings_launch_inputs import list_layer_key
+
+    key, api = " synthetic-launch-key\t", "OUROBOROS_CONNECTIONS"
+    target = {**TARGET, "base_url": "https://openrouter.ai/api/v1", "api_key": key}
+    row = attempt(tmp_path, binding=cost.binding_for_target(target))
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "other-key" if named else key)
+    monkeypatch.setenv(api, json.dumps([{"kind": "openrouter", "name": "credits", "api_key": key}] if named else []))
+    layer = {api: [], list_layer_key(api): {"choices": {}}}
+    path.write_text(json.dumps(layer))
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append((url, kwargs["headers"]["Authorization"]))
+        return httpx.Response(200, json={"data": {"id": "generation-selected", "total_cost": 0.25}})
+
+    monkeypatch.setattr(httpx, "get", get)
+    result = cost.fetch_generation_receipt(tmp_path, row, command._target_for(row))
+    assert result["status"] == "price" and result["credential_sha256"] == row["provider_receipt_binding"]["credential_sha256"]
+    assert current(tmp_path, row["attempt_id"]) == row
+    assert calls == [(target["base_url"] + "/generation", "Bearer synthetic-launch-key")]
+    layer[list_layer_key(api)]["choices"]["openrouter@" + ("credits" if named else "default")] = {"enabled": False}
+    if not named:
+        layer[api] = [{"kind": "openrouter", "name": "default", "enabled": False}]
+    path.write_text(json.dumps(layer))
+    refused = cost.fetch_generation_receipt(tmp_path, row, command._target_for(row))
+    assert refused["status"] == ("credential_mismatch" if named else "credential_unavailable")
+    assert len(calls) == 1
+
+
+def test_a_second_read_cannot_mix_an_enabled_key_and_a_disabled_replacement(tmp_path, monkeypatch):
+    from ouroboros import config
+    from ouroboros import settings_integrity as si
+
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: pytest.fail("unexpected HTTP"))
+    path.write_text(json.dumps({"OPENROUTER_API_KEY": "key-a"}))
+    disabled = {"OPENROUTER_API_KEY": " key-b", "OUROBOROS_CONNECTIONS": [
+        {"kind": "openrouter", "name": "default", "enabled": False}]}
+    binding = cost.binding_for_target({**TARGET, "base_url": "https://openrouter.ai/api/v1", "api_key": " key-b"})
+    row = {"provider": "openrouter", "provider_receipt_binding": {**binding, "generation_id": "gen-1"}}
+    read, reads = si.read_settings_json_strict, []
+
+    def rotate(*args, **kwargs):
+        reads.append(read(*args, **kwargs))
+        path.write_text(json.dumps(disabled))
+        return reads[-1]
+
+    monkeypatch.setattr(si, "read_settings_json_strict", rotate)
+    target = command._target_for(row)
+    assert len(reads) == 1 and target["api_key"] == "key-a"
+    assert cost.fetch_generation_receipt(tmp_path, row, target) == {"status": "credential_mismatch"}
+    assert command._target_for(row)["api_key"] == ""
+
+
 def test_configured_target_reads_existing_key_without_settings_migration(tmp_path, monkeypatch):
     from ouroboros import config
     settings_path = tmp_path / "settings.json"
@@ -108,10 +204,18 @@ def test_configured_target_reads_existing_key_without_settings_migration(tmp_pat
     monkeypatch.setattr(config, "SETTINGS_PATH", settings_path)
     monkeypatch.setattr(config, "load_settings", lambda: pytest.fail("no settings migrations in operator lookup"))
     monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-environment-key")
-    target = command._target()
+    target = command._target(command._saved_settings())
     assert target["provider"] == "openrouter" and target["api_key"] == "synthetic-original-key"
     assert target["base_url"] == "https://openrouter.ai/api/v1"
     assert settings_path.read_bytes() == original
+    # A mirror of the old document cannot bring its key back after removal.
+    mirror = {}
+    config.apply_settings_to_env(json.loads(original), environ=mirror, keys={"OPENROUTER_API_KEY"})
+    assert mirror["OPENROUTER_API_KEY"] == target["api_key"]
+    for name, value in mirror.items():
+        monkeypatch.setenv(name, value)
+    settings_path.write_text("{}")
+    assert not command._saved_settings()["OPENROUTER_API_KEY"]
 
 
 def test_default_missing_store_never_creates_or_imports_history(tmp_path, capsys):
@@ -188,7 +292,7 @@ def test_fetch_is_one_explicit_get_and_does_not_imply_apply(env, capsys, monkeyp
     assert current(env, row["attempt_id"]) == row
     # Restart at receipt-before-ledger window: even --fetch --apply reads the
     # retained source first, with the original key now unavailable.
-    monkeypatch.setattr(command, "_target", lambda: pytest.fail("retained price needs no key"))
+    monkeypatch.setattr(command, "_target", lambda _settings: pytest.fail("retained price needs no key"))
     code, result = invoke(env, row, capsys, "--fetch", "--apply")
     assert code == 0 and result["status"] == "applied" and len(calls) == 1
 
@@ -205,7 +309,7 @@ def test_new_bindings_preserve_sdk_path_for_explicit_get(env, capsys, monkeypatc
     binding = cost.binding_for_target(target)
     assert binding["endpoint"] == expected
     row = attempt(env, binding=binding)
-    monkeypatch.setattr(command, "_target", lambda: target)
+    monkeypatch.setattr(command, "_target", lambda _settings: target)
     calls = []
 
     def handle(request):
@@ -227,7 +331,7 @@ def test_new_bindings_preserve_sdk_path_for_explicit_get(env, capsys, monkeypatc
 def test_other_namespace_cannot_reconcile_even_with_the_same_key(env, capsys, monkeypatch):
     target = {**TARGET, "base_url": "https://router.example/Tenant//"}
     row = attempt(env, binding=cost.binding_for_target(target))
-    monkeypatch.setattr(command, "_target", lambda: {**target, "base_url": "https://router.example/Tenant/"})
+    monkeypatch.setattr(command, "_target", lambda _settings: {**target, "base_url": "https://router.example/Tenant/"})
     assert invoke(env, row, capsys, "--fetch")[1]["status"] == "credential_mismatch"
     assert current(env, row["attempt_id"]) == row
 
@@ -236,11 +340,11 @@ def test_legacy_public_spelling_cannot_fetch_but_exact_retained_price_still_appl
     target = {**TARGET, "base_url": "https://openrouter.ai/api/v1"}
     binding = {**cost.binding_for_target(target), "endpoint": target["base_url"]}
     row = attempt(env, binding=binding)
-    monkeypatch.setattr(command, "_target", lambda: target)
+    monkeypatch.setattr(command, "_target", lambda _settings: target)
     assert invoke(env, row, capsys, "--fetch")[1]["status"] == "legacy_endpoint_unverified"
     assert current(env, row["attempt_id"]) == row
     receipt(env, row, 0.125)
-    monkeypatch.setattr(command, "_target", lambda: pytest.fail("retained price needs no key"))
+    monkeypatch.setattr(command, "_target", lambda _settings: pytest.fail("retained price needs no key"))
     assert invoke(env, row, capsys, "--fetch", "--apply")[1]["status"] == "applied"
     assert current(env, row["attempt_id"])["cost_usd"] == 0.125
 
@@ -257,11 +361,11 @@ def test_legacy_preview_confirm_one_get_and_apply_later(env, capsys, monkeypatch
     target = {**TARGET, "base_url": "https://router.example/api/v1//"}
     if named:
         target = {**TARGET, "base_url": "https://openrouter.ai/api/v1"}
-        monkeypatch.setattr(command, "_target", lambda: {**target, "api_key": "synthetic-builtin-key"})
+        monkeypatch.setattr(command, "_target", lambda _settings: {**target, "api_key": "synthetic-builtin-key"})
         monkeypatch.setattr(command, "_saved_settings", lambda: {"OUROBOROS_CONNECTIONS": [
             {"kind": "openrouter", "name": "credits", "api_key": target["api_key"]}]})
     else:
-        monkeypatch.setattr(command, "_target", lambda: target)
+        monkeypatch.setattr(command, "_target", lambda _settings: target)
     row = legacy_attempt(env, target)
     expected = cost.binding_for_target(target)["endpoint"] + "generation"
     calls = []
@@ -293,7 +397,7 @@ def test_legacy_preview_confirm_one_get_and_apply_later(env, capsys, monkeypatch
         "recipient": expected, "confirmed_recipient": expected}
     assert not cost.validate_retained_receipt(env, row["attempt_id"], {**retained, "legacy_lookup": None})
     assert current(env, row["attempt_id"]) == row
-    monkeypatch.setattr(command, "_target", lambda: pytest.fail("retained price needs no credential"))
+    monkeypatch.setattr(command, "_target", lambda _settings: pytest.fail("retained price needs no credential"))
     assert invoke(env, row, capsys, "--fetch")[1]["status"] == "retained"
     assert invoke(env, row, capsys, "--apply")[1]["status"] == "applied"
     final = current(env, row["attempt_id"])
@@ -331,7 +435,7 @@ def test_legacy_wrong_confirmation_or_incompatible_target_is_unsent(env, capsys,
     elif change == "ambiguous":
         monkeypatch.setattr(command, "_saved_settings", lambda: {"OUROBOROS_CONNECTIONS": [
             {"kind": "openrouter", "name": "credits", "api_key": TARGET["api_key"]}]})
-    monkeypatch.setattr(command, "_target", lambda: target)
+    monkeypatch.setattr(command, "_target", lambda _settings: target)
     code, result = invoke(env, row, capsys, "--fetch", "--confirm-legacy-endpoint", expected)
     assert code == 1 and result["status"] == {
         "other_id": "attempt_not_found", "typed_path": "legacy_endpoint_confirmation_mismatch",
@@ -436,7 +540,7 @@ def test_a_receipt_prices_what_the_reply_consumed_and_never_zeroes_a_byok_amount
 
 def test_changed_key_refuses_get_and_foreign_receipt_refuses_application(env, capsys, monkeypatch):
     row = attempt(env)
-    monkeypatch.setattr(command, "_target", lambda: {**TARGET, "api_key": "test-rotated-key"})
+    monkeypatch.setattr(command, "_target", lambda _settings: {**TARGET, "api_key": "test-rotated-key"})
     code, result = invoke(env, row, capsys, "--fetch", "--apply")
     assert code == 1 and result["status"] == "credential_mismatch"
     peer = attempt(env, generation="different-generation", task="peer")
@@ -490,7 +594,7 @@ def test_real_system_probe_scope_can_fetch_then_apply(env, capsys, monkeypatch, 
     code, fetched = invoke(env, row, capsys, "--fetch")
     assert code == 0 and fetched["status"] == "retained", fetched
     assert current(env, row["attempt_id"]) == row
-    monkeypatch.setattr(command, "_target", lambda: pytest.fail("retained system price needs no key or GET"))
+    monkeypatch.setattr(command, "_target", lambda _settings: pytest.fail("retained system price needs no key or GET"))
     code, applied = invoke(env, row, capsys, "--fetch", "--apply")
     assert code == 0 and applied["status"] == "applied"
     assert len(sends) == len(gets) == 1

@@ -1173,11 +1173,12 @@ accepted, such a key the last grant decision did not cover is not passed and doe
 does not then block whatever the state of the files. Readiness
 names it in `notes`, shown in Installed Skills and `list_skills` without the value. A key the
 decision covered and did not grant still stops it, and so does a new key of a version awaiting its check (a built-in
-re-seed, an update before its review or Skip). A granted key is read as currently saved: each
-`api.get_settings` call, script run, out-of-process call and companion start sees a
-value the owner saved, rotated or deleted during a running task, while that task keeps
-its own model, account and review settings; a value your code already copied or cached,
-a running companion's environment included, is not refreshed for you ("Asking the owner for a secret"). Host permissions such as `inject_chat`, `presence`,
+re-seed, an update before its review or Skip). `hand_settings` trims nonblank provider keys, including
+those in connection lists. Passwords and custom secrets keep their exact bytes.
+Each `api.get_settings` call, script run, out-of-process call and companion start sees current
+granted values, including rotations and deletions during a task. The task keeps its model, account
+and review settings. Cached copies, including a running companion's environment, stay unchanged
+("Asking the owner for a secret"). Host permissions such as `inject_chat`, `presence`,
 `notify_owner`, `project_notice` and chat event subscriptions also require explicit owner consent for the accepted version. The
 desktop launcher's owner-grant bridge records these grants.
 

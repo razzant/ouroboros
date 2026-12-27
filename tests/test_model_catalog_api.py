@@ -939,6 +939,39 @@ def test_a_draft_read_sends_a_kept_key_only_where_it_was_saved_for(monkeypatch, 
     assert asked == [("openai-compatible", "sk-kept-compatible-key-123456", "https://saved.example/v1", True)]
 
 
+def test_setup_catalog_keeps_the_saved_password_when_omitted_or_masked(monkeypatch, tmp_path):
+    saved = {"GIGACHAT_USER": "fixture", "GIGACHAT_PASSWORD": " padded "}
+    passwords = []
+
+    async def catalog(target):
+        passwords.append(target["password"])
+        return []
+
+    monkeypatch.setattr(model_catalog_api, "_fetch_gigachat_model_catalog", catalog)
+    for draft in ({}, {"GIGACHAT_PASSWORD": "***set***"}, {"GIGACHAT_PASSWORD": " typed "}):
+        response, _ = _draft_catalog(monkeypatch, tmp_path, saved, draft, provider="gigachat")
+        assert response.status_code == 200
+    assert passwords == [" padded ", " padded ", "typed"]
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_setup_catalog_distinguishes_an_old_echo_from_a_typed_key(monkeypatch, tmp_path, named):
+    def draft(url, key):
+        if named:
+            return {"OUROBOROS_CONNECTIONS": [
+                {"kind": "openai-compatible", "name": "lab", "api_key": key, "base_url": url}]}
+        return {"OPENAI_COMPATIBLE_API_KEY": key, "OPENAI_COMPATIBLE_BASE_URL": url}
+
+    saved = draft("https://lab.example/v1", " \r\nABCDE-older-key ")
+    other = "https://elsewhere.example/v1"
+    for value in (" ABCDE...", " Bonjour..."):
+        response, asked = _draft_catalog(monkeypatch, tmp_path, saved, draft(other, value))
+        if value == " ABCDE...":
+            assert asked == [] and [error["stage"] for error in response.json()["errors"]] == ["kept_key"]
+        else:
+            assert asked == [("openai-compatible", "Bonjour...", other, False)]
+
+
 def test_a_draft_read_binds_a_kept_key_to_its_own_saved_row_or_pair(monkeypatch, tmp_path):
     """The binding is the kept key's own saved row or pair, whatever serves today (Provider Test prepares the same):
     a draft that only switches a saved connection on, or clears the dedicated compatible pair to use the saved legacy

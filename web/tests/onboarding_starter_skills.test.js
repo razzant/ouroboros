@@ -325,7 +325,8 @@ test('the OpenAI voice checkbox follows matching saved or newly entered key pres
     const cases = [
         ['unavailable draft field keeps the saved fact', {}, true, true],
         ['configured marker keeps a matching saved key', { openaiKey: marker }, true, true],
-        ['older marker does not supply a missing key', { openaiKey: 'stub...' }, false, false],
+        ['an eight-character mask keeps the saved fact', { openaiKey: 'abcdefgh...' }, false, false],
+        ['a four-character prefix is a literal key', { openaiKey: 'abcd...' }, false, true],
         ['blank draft clears a saved key', { openaiKey: ' ' }, true, false],
         ['a direct draft key can coexist with a compatible connection', { ...dedicated, openaiKey: 'fixture-key' }, false, true],
         ['a legacy address keeps the OpenAI voice default off', { ...legacy, openaiKey: 'fixture-key' }, false, false],
