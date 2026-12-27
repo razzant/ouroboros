@@ -96,6 +96,7 @@ def test_mobile_onboarding_keeps_all_four_access_choices_usable(direct_server_wi
             choices = page.locator("[data-runtime-mode]")
             choices.last.wait_for(state="visible")
             assert choices.count() == 4
+            page.wait_for_function("() => document.getAnimations().every((move) => move.playState !== 'running')")  # the step slides in
             geometry = choices.evaluate_all("nodes => nodes.map(n => {const r=n.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width};})")
             assert all(row["x"] >= 0 and row["x"] + row["w"] <= 390 and row["w"] > 150 for row in geometry), geometry
             page.locator('[data-runtime-mode="cyber_pro"]').click()
@@ -348,7 +349,7 @@ def _the_successor_before_setup(page, url: str, root: pathlib.Path, own_time, ac
     assert first_state_pending(root) is True
     due = page.request.get(url + "/api/onboarding/bootstrap").json()["bootstrap"]
     assert (due["consciousnessOffer"]["offered"], due["consciousnessOffer"]["enabled"]) == (True, None)
-    assert "consciousness" in due["stepOrder"]
+    assert due["stepOrder"] == ["accounts", "skills", "budget", "summary"]  # the switch stands on the Limits step
     for observed, pending in ((("unreadable", None, ""), False),
                               (("ok", {"initialization_id": accepted["reset_id"]}, ""), False),
                               (("ok", {"initialization_id": earlier}, ""), True)):
