@@ -239,9 +239,12 @@ RESUME_REFUSAL_WORDS = {
     "work_cap_export_unverified": "this work's cap is used up, and a retained cap decision is unverified. Verify that record before trying Resume again.",
     "work_cap_reconcile_pending": "this work's cap is used up, and exported cap reconciliation is pending. Complete startup migration before amending it or trying Resume again.",
 }
-# The two that name the money all works share, while a monthly sum is its limit.
-MONTH_REFUSAL_WORDS = {error: RESUME_REFUSAL_WORDS[error].replace("total budget has nothing left", "monthly limit is reached")
-                       for error in ("budget_still_exhausted", "tariff_reading")}
+# The two that name the money all works share, while a monthly sum is its limit: raising it continues what it stopped by
+# itself, but not a work stopped before it was set, so the words promise neither.
+MONTH_REFUSAL_WORDS = {
+    "budget_still_exhausted": "the monthly limit is reached; raise it in Costs first.",
+    "tariff_reading": RESUME_REFUSAL_WORDS["tariff_reading"].replace("total budget has nothing left", "monthly limit is reached"),
+}
 
 
 def cap_exhausted_error(money: dict, axis: str | None = None) -> str:
@@ -296,6 +299,12 @@ def _pause_notice(notice: dict) -> tuple[str, dict]:
     if authority:
         return phrase("pause_authority", "The task could not read a saved decision about spending or permission to work. "
                       "Its work is saved. Use Resume to check again.")
+    from ouroboros.settings_setup_contract import budget_month
+
+    # The row stays in the chat while the card moves on: a work the month's money stopped goes on by itself, one at its own
+    # cap waits for Resume, and only the card knows which this is.
+    if budget_month():
+        return phrase("pause_budget", "The task paused at a spending limit. Its work is saved, and its card says how it goes on.")
     return phrase("pause_budget", "The task paused because of its budget limit. Its work is retained. "
                   "Use Resume on the task when available.")
 

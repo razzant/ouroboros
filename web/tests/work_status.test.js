@@ -200,6 +200,35 @@ test('a turn still preparing says its start step beside Preparing on the bar and
     assert.equal(roomStatusView(stateOf('held_continue')).text, 'Working');
 });
 
+test('work the monthly limit stopped says when it goes on by itself, by the member of its live episode', (t) => {
+    const prior = process.env.TZ;
+    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
+    const at = (returns_on, more = {}) => {
+        const stopped = { ...work('spending_limit'), ...more };
+        stopped.members.states[stopped.episode.task_id].returns_on = returns_on;
+        return stopped;
+    };
+    const january = 'Monthly limit reached · goes on by itself on January 1';
+    // The same first of the month at the limit's midnight in Moscow, New York and Auckland, whatever zone reads it.
+    for (const reader of ['America/New_York', 'UTC', 'Pacific/Auckland']) {
+        process.env.TZ = reader;
+        for (const midnight of ['2100-12-31T21:00:00+00:00', '2101-01-01T05:00:00+00:00', '2100-12-31T11:00:00+00:00']) {
+            assert.equal(workLine(at(midnight)), january, `${midnight} read in ${reader}`);
+        }
+    }
+    const stopped = at('2100-12-31T21:00:00+00:00');
+    assert.equal(workRowView(stopped).secondary, january);
+    assert.equal(cardWorkView(stopped).secondary, january);
+    assert.equal(workLine(stopped.members.states[stopped.episode.task_id]), january, 'a helper\'s card says its own');
+    // Its moment has come: it only waits for its turn, and a date would be wrong.
+    assert.equal(workLine(at('2026-01-01T00:00:00+00:00')), 'Monthly limit reached · goes on by itself soon');
+    // An older server, or work that waits for a person: today's words.
+    assert.equal(workLine(work('spending_limit')), 'Spending limit reached');
+    // Past its deadline nothing continues it, and another stop's words stay its own.
+    assert.equal(workLine(at('2100-12-31T21:00:00+00:00', { deadline_expired: true })), 'Spending limit reached');
+    assert.match(workLine(at('2100-12-31T21:00:00+00:00', { because: work('paused_by_owner').because })), /^You paused it/);
+});
+
 test('reasons read their code through the catalog; counts stay parameters; an unknown code reads its sentence', () => {
     const held = work('held_continue');
     assert.equal(reasonText(held.because[0]), 'Continue starts when 3 subagents of the earlier attempt finish');

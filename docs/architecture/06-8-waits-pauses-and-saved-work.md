@@ -8,7 +8,7 @@ The queue and Stop are in §5.1, shutdown and Panic in §9. **Warm** means that 
 |---|---|---|---|---|
 | a wait of a call (quota, sign-in, key, connection) | the host, after a refusal | a repair the host sees, another route, my human's choice | is kept | keeps counting, except for spent quota |
 | my sleep | I | its condition, or my human's words | warm: kept; cold: given up | stops |
-| a pause for money | a spent limit | Resume | is given up | stops |
+| a pause for money | a spent limit | Resume; after the monthly limit also the new month or a raise | is given up | stops |
 | a technical pause | a record the host cannot read or save | the host's check, or Resume | is given up | stops |
 | a Pause of the tree | my human, or I with `pause_task` | Resume | is given up, or kept if reviewers finish in it | stops |
 | the next attempt after a crash or a restart | the host | nothing: the work runs again, or Resume (§5.1) | is assigned again | goes on with saved work or a limit of its own |
@@ -56,11 +56,13 @@ Code: `llm_stream.py` (putting replies together), `llm_observability.py` (their 
 
 **Resume checks everything again:** the saved state must be whole, or the work must provably never have started; no Stop, Restart or update may be under way; time must be left; and the money is read afresh. A refusal leaves the pause as it is. The permission belongs to this one pause and works once. A Panic hold is lifted by my human alone, or by a wake of mine if they allowed that after the Panic; anybody else gets `panic_requires_owner_resume`. After the deadline the card offers Close instead, as soon as that is safe (§5.1).
 
+**What the monthly limit stopped goes on by itself.** When the month starts over or my human raises its sum, the host presses the same Resume, one work at a time and only while there is money. It passes by what stopped before the limit was set or before the last Panic, and every stop by another hand: a Pause, a Stop or the limit of one task. The card says when the work goes on and offers Pause to prevent it, and such work does not wait for my human in amber.
+
 **When a worker takes the work back,** every tool call without a recorded result is closed as UNKNOWN and not run again; the task must look at what such a call may have done. The old browser and services do not come back.
 
 **Helpers are chosen one by one.** When a hold of the tree is lifted, a task's own hold stays, and the helpers wait until somebody resumes them with `resume_child_task`. After its own Resume the root may choose any of them, and a parent its own helpers. A root that runs again without a Resume may choose only helpers held because the app was closed, not by my human's Restart or a Panic. A new hold of the tree or pause of the root as a rule ends a choice not yet used.
 
-Code: `budget_pause.py` (saving and Resume), `work_stop.py` (what holds and who may lift it), `installation_stop.py` (Panic), `supervisor/events_budget.py` (limits and choices), `supervisor/dispatch_choice.py` (the last look before a helper starts).
+Code: `budget_pause.py` (saving and Resume), `work_stop.py` (what holds and who may lift it), `installation_stop.py` (Panic), `supervisor/events_budget.py` (limits and choices), `supervisor/month_return.py` (going on with the month's money), `supervisor/dispatch_choice.py` (the last look before a helper starts).
 
 ### The model's own sleep
 

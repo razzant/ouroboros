@@ -76,8 +76,8 @@
     {
       "t": ["Продолжите остановленную задачу", "Continue a paused task"],
       "p": [
-        "Общий лимит или лимит на месяц повысьте в `Costs`, а лимит уже начатой задачи попросите поднять в чате, назвав сумму. Затем нажмите `Resume` на карточке задачи.",
-        "Raise the total or the monthly limit in `Costs`. For a task already started, ask in chat to raise its limit and name the amount, then click `Resume` on the task card."
+        "Повысьте в `Costs` лимит на месяц, и задачи, которые он остановил, продолжатся сами. 1-го числа это произойдёт и без вас. После общего лимита повысьте его там же, а лимит начатой задачи попросите поднять в чате, назвав сумму. Затем нажмите `Resume` на карточке задачи.",
+        "Raise the monthly limit in `Costs`, and the tasks it stopped go on by themselves. On the 1st they do so without you. After the total limit, raise it there; for a task already started, ask in chat to raise its limit and name the amount. Then click `Resume` on the task card."
       ]
     }
   ],
@@ -91,8 +91,8 @@
       "`Total budget` applies to new paid calls right away, while changing `One task` affects only new tasks. In-flight requests may exceed the limit slightly."
     ],
     [
-      "Пока задан `Limit for each month`, действует он, а не `Total budget`. Считаются траты календарного месяца, и 1-го числа счёт начинается заново по часовому поясу устройства, с которого лимит задан впервые. `Remove the monthly limit` возвращает `Total budget`.",
-      "While `Limit for each month` is set, it rules instead of `Total budget`. It counts the calendar month’s spending, which starts over on the 1st in the time zone of the device that first set it. `Remove the monthly limit` puts `Total budget` back."
+      "Пока задан `Limit for each month`, действует он, а не `Total budget`. Считаются траты календарного месяца, и 1-го числа счёт начинается заново по часовому поясу устройства, с которого лимит задан впервые. `Remove the monthly limit` возвращает `Total budget`. Чтобы задача, остановленная этим лимитом, не продолжилась сама, нажмите на её карточке `Stop…` → `Pause`.",
+      "While `Limit for each month` is set, it rules instead of `Total budget`. It counts the calendar month’s spending, which starts over on the 1st in the time zone of the device that first set it. `Remove the monthly limit` puts `Total budget` back. To keep a task this limit stopped from going on by itself, open `Stop…` on its card and click `Pause`."
     ],
     [
       "Вызовы без цены в каталоге записываются без суммы, а не как $0.00, чтобы итог не занижался.",
@@ -118,8 +118,8 @@
         "New paid work is refused at the total or monthly limit"
       ],
       "a": [
-        "Расход достиг лимита `Total budget` или `Limit for each month`. Увеличьте его в `Dashboard` → `Costs`, затем нажмите `Resume` на карточках задач.",
-        "Recorded spending reached `Total budget` or `Limit for each month`. Raise it under `Dashboard` → `Costs`, then click `Resume` on paused tasks."
+        "Расход достиг лимита `Total budget` или `Limit for each month`. Увеличьте его в `Dashboard` → `Costs`. После лимита на месяц задачи продолжатся сами, после общего нажмите `Resume` на их карточках.",
+        "Recorded spending reached `Total budget` or `Limit for each month`. Raise it under `Dashboard` → `Costs`. After the monthly limit tasks go on by themselves; after the total one, click `Resume` on their cards."
       ]
     },
     {

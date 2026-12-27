@@ -9,8 +9,9 @@ import {
     taskCostProjection,
 } from '../modules/chat_activity.js';
 import { costPresentationDetail, costPresentationMeta, renderLiveCardMeta } from '../modules/chat_activity.js';
-import { TABLES, allowancePresentation, breakdownRowName, costBucketPresentation, costDashboardPresentation, initCosts, monthPresentation, totalBudgetHoldLine,
+import { TABLES, allowancePresentation, breakdownRowName, costBucketPresentation, costDashboardPresentation, initCosts, totalBudgetHoldLine,
     roomTimeText } from '../modules/costs.js';
+import { monthPresentation } from '../modules/limit_words.js';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { monthRules } from '../modules/consciousness_words.js';
 import { summarizeLogEvent } from '../modules/log_events.js';
@@ -421,6 +422,19 @@ test('the month is said in the money of its limit: what is left, reached, the fi
     assert.deepEqual([lead({ limit_usd: 12.5, spent_usd: 12.1, left_usd: 0.4 }).left, lead({ spent_usd: 39999.6, left_usd: 0.4 }).left], ['$0.40 left', 'Less than $1 left']);
     assert.equal(monthPresentation(december({ limit_usd: null, spent_usd: 0.2 })).line, 'Less than $1 spent since December 1');
     assert.equal(monthPresentation(december({ limit_usd: null, spent_usd: 0 })).line, '$0 spent since December 1');
+});
+
+test('the work the month stopped is counted under its dates: what starts it again, while nothing is left, and only that it goes on otherwise', (t) => {
+    inMoscow(t);
+    const out = { spent_usd: 40000, left_usd: 0, lasts_until: null };
+    const resets = 'Starts over on January 1 (Europe/Moscow).';
+    assert.equal(underBar(december({ ...out, waiting: 7 })), `${resets} 7 stopped tasks go on by themselves then, or as soon as you raise the limit.`);
+    assert.equal(underBar(december({ ...out, waiting: 1 })), `${resets} 1 stopped task goes on by itself then, or as soon as you raise the limit.`);
+    // Room is back (the first of the month, a raise): the queue takes them one by one, so no date and no step is said.
+    assert.equal(underBar(december({ lasts_until: null, waiting: 3 })), `${resets} 3 stopped tasks go on by themselves.`);
+    assert.equal(underBar(december({ lasts_until: null, waiting: 1 })), `${resets} 1 stopped task goes on by itself.`);
+    assert.equal(underBar(december({ ...out, spent_usd: null, waiting: 2 })), `${resets} 2 stopped tasks go on by themselves.`, 'unknown spend is not a spent limit');
+    for (const waiting of [0, undefined, null]) assert.equal(underBar(december({ ...out, waiting })), resets, `nothing waits: ${waiting}`);
 });
 
 test('an amount of the month that is not known is said as not known, never as $0; a server without the month says nothing', () => {
@@ -990,6 +1004,17 @@ test('a wake held by the total budget is said under that card: raising it alone 
     assert.deepEqual([monthly.wake, monthly.text, monthly.note], [HELD.live_wake_task_id, 'The consciousness wake-up stopped when the spending limit was reached.',
         'Raising the limit alone does not resume it; Resume or Stop now on its card.']);
     assert.equal(totalBudgetHoldLine(null, { monthly: true }), null);
+    // The month's own money stopped it: it needs nobody's press, and the line says what it waits for.
+    const returning = totalBudgetHoldLine(state({ ...HELD, live_wake_hold: { cause: 'total_budget', returns_on: '2026-12-31T21:00:00+00:00' } }), { monthly: true });
+    assert.deepEqual([returning.tone, returning.text], ['muted', 'The consciousness wake-up stopped when the monthly limit was reached.'], 'no move of a person, so no amber');
+    assert.equal(returning.note, 'It goes on by itself when the month starts over, or as soon as you raise the limit.');
+});
+
+test('a wake the month refused is said in the host\'s sentence under the 24 hours, whatever those have left', () => {
+    const detail = 'Rests with the month, until January 1.';
+    const lines = (status) => allowancePresentation(state({ enabled: true, status, detail, spent_24h_usd: 2, daily_usd: 300 })).lines;
+    assert.deepEqual(lines('month_exhausted'), [{ text: detail, tone: 'muted' }]);
+    assert.deepEqual(lines('sleeping'), [], 'the ordinary state is the Consciousness page\'s to say');
 });
 
 test('a held wake says what Resume on its card may add only as the host says it', () => {

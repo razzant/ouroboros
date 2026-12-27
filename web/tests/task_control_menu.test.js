@@ -469,6 +469,9 @@ test('the chat card re-offers the escalation during a pending soft stop', () => 
 
 test('a budget-paused member offers Resume (where its work asks for it) and the stop escalation only', () => {
     assert.deepEqual(taskControlActions({ budgetPaused: true, resume: true }), [ACTION_RESUME, ACTION_STOP_NOW]);
+    // Work that goes on by itself can be kept still by its tree's Pause; a child's Pause would not name its own tree.
+    assert.deepEqual(taskControlActions({ budgetPaused: true, resume: true, returns: true }), [ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_NOW]);
+    assert.deepEqual(taskControlActions({ budgetPaused: true, returns: true, wholeTree: false }), [ACTION_STOP_NOW]);
     assert.deepEqual(taskControlActions({ budgetPaused: true }), [ACTION_STOP_NOW],
         'a paused phase alone offers no Resume (a held Continue is never the owner\'s to resume)');
     // A pending cancel outranks the pause: only the hard escalation remains.

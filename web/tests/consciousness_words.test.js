@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
-import { authorWord, costsMove, deadlineWords, heldWake, heldWakeState, splitWakes, totalBudgetNow, wakeResumeRoomWords } from '../modules/consciousness_words.js';
+import { authorWord, consciousnessMark, costsMove, deadlineWords, heldWake, heldWakeState, splitWakes, totalBudgetNow, wakeResumeRoomWords } from '../modules/consciousness_words.js';
 import { createHeldWake, heldWakeView } from '../modules/consciousness_held_wake.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
 import { initActivity } from '../modules/activity.js';
@@ -161,6 +161,26 @@ test('while a monthly sum is the limit, the held wake names that money and its C
     assert.match(allowance({}), /\$2\.00 available now because the total budget has less left/);
     assert.equal(wakeResumeRoomWords({ holdAdditionalUsd: null, holdAvailableUsd: 0 }, { month: true }),
         'Estimated room on Resume: none now, the monthly limit has nothing left');
+});
+
+test('a wake the month\'s money stopped asks nothing of a person; one that waits for them keeps its step and its amber', () => {
+    const wake = (hold) => normalizeConsciousness({ enabled: true, status: 'wake_paused', live_wake_task_id: 'quill-7f3a', live_wake_held: true,
+        live_wake_hold: { cause: 'total_budget', ...hold }, detail: 'Its own wake-up stopped.', detail_note: 'What follows.' });
+    const accounting = { limit_usd: 40000, remaining_known_usd: 0, month: { limit_usd: 40000 } };
+    const said = (hold) => {
+        const view = heldWakeView(wake(hold), { accounting });
+        return [view.mark, view.word.source, view.note, view.sayAdvice?.({ closest: () => null }) ?? null, view.costs, view.costsLeads];
+    };
+    assert.deepEqual(said({ returns_on: '2026-12-31T21:00:00+00:00' }), [{ shape: 'pause', hue: 'ink' }, 'Paused', 'What follows.', null, true, false]);
+    assert.deepEqual(said({}), [{ shape: 'dot', hue: 'owner' }, 'Paused', 'What follows.',
+        'The monthly limit has nothing left now: raise it in Costs, then Resume.', true, true]);
+    assert.equal(consciousnessMark(wake({ returns_on: '2026-12-31T21:00:00+00:00' })).hue, 'ink', 'the chip in the bar as well');
+});
+
+test('a wake the month refused rests: no amber and no red mark, and Costs, where the sum is raised, one press away', () => {
+    const snapshot = normalizeConsciousness({ enabled: true, status: 'month_exhausted', detail: 'Rests with the month, until January 1.' });
+    assert.deepEqual(consciousnessMark(snapshot), { shape: 'none', hue: 'ink' });
+    assert.equal(costsMove(snapshot), true);
 });
 
 test('a held wake\'s sentence is asked for as the sentence it is, its amount a slot, and words saved while it was a code still answer', (t) => {

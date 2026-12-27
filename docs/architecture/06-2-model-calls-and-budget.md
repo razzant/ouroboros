@@ -140,7 +140,7 @@ Code: `task_pacing.py`, `loop_budget.py`, `usage_admission.py`, `_usage_cache_sp
 
 **Views decide nothing.** `state.json`, results, `llm_usage` events, `/api/state` and `/api/cost-breakdown` are views of the ledger; added up they count a charge several times.
 
-**Before work opens,** the host applies the same rule to its first route, so work whose first call would be refused does not start. Work that goes on from a saved state usually pauses instead, or that state would be lost. As a rule waiting work that never ran or was saved waits for Resume, and other work ends with `budget_exhausted`. Raising the limit resumes nothing by itself: only Evolution, my wakes, a sleep that is due and work paused by a technical fault check again. An unreadable ledger is never taken for a spent budget.
+**Before work opens,** the host applies the same rule to its first route, so work whose first call would be refused does not start. Work that goes on from a saved state usually pauses instead, or that state would be lost. As a rule waiting work that never ran or was saved waits for Resume, and other work ends with `budget_exhausted`. Raising the total budget resumes nothing by itself: only Evolution, my wakes, a sleep that is due and work paused by a technical fault check again. What the monthly limit stopped goes on by itself (§6.8). An unreadable ledger is never taken for a spent budget.
 
 Code: `settings_setup_contract.py` (the total), `usage_accounting.py`, `usage_admission.py`.
 
