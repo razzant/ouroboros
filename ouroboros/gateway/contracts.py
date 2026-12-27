@@ -32,7 +32,7 @@ from ouroboros.gateway.claudexor_contracts import (  # noqa: F401 -- public re-e
     ClaudexorStatusResponse, ClaudexorAccountCredit, ClaudexorAccountCredits, ClaudexorAccountCreditsPatchRequest,
 )
 from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-exports
-    ComputersFields, MainChatChoice, ProcessingTiers, RecipientConfirmation, TaskCancelRequest, WorkLeadFields,
+    ComputersFields, MainChatChoice, ProcessingTier, ProcessingTiers, RecipientConfirmation, TaskCancelRequest, WorkLeadFields,
     WorkStateFields, ModelRoutingResult, ModelRoutingResultFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
@@ -536,9 +536,7 @@ class ExtensionLifecycleOutbound(TypedDict):
 
 
 class ProjectsChangedOutbound(TypedDict):
-    """Outbound notice that the project registry changed server-side (e.g. the agent's ``promote_chat_to_task``
-    created/bound a project). The client refreshes its project nav + WS-fan-out ``projectChatIds`` on receipt;
-    ``chat_id`` lets it learn the new project thread immediately, before the /api/state round-trip."""
+    """Registry changed. Refresh navigation and projectChatIds. Use chat_id before /api/state returns."""
 
     type: Literal["projects_changed"]
     project_id: NotRequired[str]
@@ -608,8 +606,7 @@ class ProjectClosure(TypedDict):
 
 
 class ProjectEntry(TypedDict, total=False):
-    """Create/update: full row, ``created: false`` on repeat. List: compact, with ``has_thread_activity``.
-    ``provenance`` and ``clone_url`` record history; current Git facts come from ``.git``."""
+    """Full on create/update (repeat: created false), compact with has_thread_activity on lists."""
 
     id: str
     name: str
@@ -622,10 +619,12 @@ class ProjectEntry(TypedDict, total=False):
     cognition: ProjectCognition
     model_choice: ChatModelChoice  # the room's own model for new owner work: a new room starts with one
     model_choice_copied: bool  # true while that is the starting model, not an owner's choice in the room
-    processing_choice: Literal["", "standard", "fast", "economy", "ultrafast"]  # the room's own tier for new owner work; '' = Default
-    processing_choice_copied: bool  # true while that is Main's tier copied at creation, not a choice in the room
+    processing_choice: ProcessingTier  # new work, '' = Default
+    processing_choice_copied: bool  # an ordinary seed
+    processing_choice_cleared: bool  # explicit Default
+    choice_generation: int  # model or tier saves
     provenance: str  # attached|cloned|genesis|none
-    clone_url: str
+    clone_url: str  # historical like provenance, current facts come from .git
     trusted_at: str
     origin: str
     created_at: str

@@ -58,21 +58,23 @@ Code: `config.py` (`settings_of_document`), `settings_scales.py`, `deployment_po
 
 ### When a change takes effect
 
-Settings shows for each key when a change counts, from now to after a restart.
+Settings shows when each change takes effect.
 
-**A task keeps most of what it started with,** its context mode, effort, review settings and catalog of helpers; restored after a stop, it keeps the first two and reads the others anew. Its lifetime and the silence before it draws attention follow Settings at once, so a shorter lifetime can end running work. Before each model call the task reads again the routes that follow Settings, the keys, the prices and what may go to engines on other computers. So no later request uses a provider key that my human removed; the work goes on over a fallback, waits or ends. Skills, and commands that name a setting, read values from the file at that moment. My GitHub tools read the token at each call; without one they use the sign-in of `gh`.
+**A task keeps** its starting context mode, effort, review settings and helper catalog. Restoring work after a stop refreshes the last two. Changes to lifetime and when to flag silence apply immediately, so a shorter lifetime can end running work. Before every model call the task refreshes routes that follow Settings, keys, prices and permissions for other computers. Removing a provider key leaves work to use a fallback, wait or end. Skills and commands that name settings read them from disk. My GitHub tools read the token at each call and use the sign-in of `gh` if absent.
 
-If the file becomes unreadable while the server runs, a new task uses the last values read, without provider keys and whatever else only the file holds. The named reviewers are then as a rule refused, never replaced by Main.
+If the running server loses access to the file, new tasks use the last values read except provider keys and other file-only values. Named reviewers are usually refused and never replaced by Main.
 
-**Each room keeps its own** context mode, effort and switch for helpers. A new Project copies them from Main once, though as a rule not a Low that only the launch gave; a later change of Main moves no Project. If the switch for all rooms in Settings → Agents is off, no room can start a helper.
+**Each Project copies** Main's context mode, effort and helper switch once, usually excluding Low set only at launch. Settings → Agents can still turn helpers off everywhere.
 
-Code: `settings_scales.py` (`setting_effect`), `settings_integrity.py` (`TaskSettingsSnapshot`), `route_choice.py`, `composer_cognition.py`.
+**Room edits.** Bulk edits cover open Projects. `switch_model` rejects lists with closed rooms and groups ids by prior choice. Filters skip Rules and Follow Main. A chosen Default survives tier migration. My human can restore tiers after closure if the profile (Reset can reuse ids) and room choices, including reselections, still match (CLIENT_CONTRACT §9).
+
+Code: `settings_scales.py` (`setting_effect`), `settings_integrity.py` (`TaskSettingsSnapshot`), `route_choice.py`, `composer_cognition.py`, `room_choices.py`.
 
 ### How a change is saved
 
-Every endpoint that saves settings uses one entry point, which locks the file, checks the edit and writes. I change ordinary settings through it too, under my own name and without extra rights (CLIENT_CONTRACT §9). A new writer is added to `tests/_shared.py::SETTINGS_WRITERS`.
+One writer locks, checks and saves settings for every endpoint and for my own edits under my own name and rights (CLIENT_CONTRACT §9). Register writers in `tests/_shared.py::SETTINGS_WRITERS`.
 
-**What lands** is what the edit decides and what follows from it. A proposal or launch value that was only shown is as a rule not saved, because a saved value no longer follows a new access or launch. `unset` lets the launch or the default count again; secrets, Access, granting, the context mode, the levels of Safety and some others cannot be unset.
+**What lands** is the edit and its consequences. Displayed proposals and launch values usually stay unsaved so future access and launch changes reach them. `unset` restores the launch or default except for secrets, Access, grants, context mode, Safety levels and some other keys.
 
 Before the write, the whole file is judged:
 
@@ -81,9 +83,9 @@ Before the write, the whole file is judged:
 - If calls of Main, of a role that follows it or of the Main chat would now go to an engine on another computer, my human has to confirm it first (CLIENT_CONTRACT §13).
 - A role that moves to another provider or engine loses, as a rule, the account and the window chosen for it.
 
-**Two edits at once.** The server binds an edit to the file it read; a client protects its earlier reading with `if_unchanged`. If the file has changed, the Settings page checks and saves once more; other endpoints as a rule answer 409 and save nothing. At the endpoint for the Safety level (`POST /api/owner/safety-mode`) the later of two edits wins.
+**Concurrent edits.** The server checks the file it read. Where supported, `if_unchanged` protects the client's read (usually 409 on conflict). Settings checks and retries once. At `POST /api/owner/safety-mode` the last edit wins.
 
-Many saves write an event to `events.jsonl`, never with the value of a secret. The file is written first, so a missing event does not prove that nobody chose a value. If a save did not come from the app's own page, Main as a rule gets a notice; Access, granting, effort and routing rules changed through their own endpoints give none.
+Many saves log an event without secrets in `events.jsonl` after writing the file, so a missing event cannot prove a choice absent. For saves outside the app's page Main usually gets a notice, except for dedicated Access, grant, effort and routing rule edits.
 
 Code: `gateway/owner_settings.py` (`_owner_update_settings`), `gateway/owner_authorship.py` (what lands), `remote_recipients.py`, `colab_bootstrap.py` (Colab saves its whole document).
 

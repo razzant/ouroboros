@@ -844,14 +844,22 @@ def _write_grants(prepared: Dict[str, Any], stored: Mapping[str, Any], known: Ma
         prepared[SCOPES_KEY] = json.dumps(standing, sort_keys=True, separators=(",", ":"))
 
 
-def judge_room_choice(project: Dict[str, Any], choice: Mapping[str, Any]) -> None:
+def room_choice_engines(choice: Mapping[str, Any]) -> dict:
+    """One engine view for the whole room edit, before the registry lock. Local and API choices need none."""
+    if choice.get("kind") == "model" and _remote_engine(choice["model"], choice["use_local"]):
+        return engines(_saved_settings())
+    return {}
+
+
+def judge_room_choice(project: Dict[str, Any], choice: Mapping[str, Any], *, known: Optional[dict] = None) -> None:
     """Inside the room's own registry write (``composer_cognition.update_project_model_choice``), on its row as that
     lock reads it: its own model reaching an active engine's recipient this room has not consented to is previewed
     and refused unanswered; answered, the consent joins the row (``ROOM_KEY``) in the same write. A choice does
     not withdraw any earlier room grant. Nothing else is granted: no other room, no role."""
     model = str(choice.get("model") or "") if choice.get("kind") == "model" else ""
     engine = _remote_engine(model, bool(choice.get("use_local")))
-    known = engines(_saved_settings()) if engine else {}  # a room on this Mac or a key reads no settings here
+    if known is None:
+        known = room_choice_engines(choice)
     found = _reaches(known, model, False) if engine else None
     if engine and found is None:
         raise RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, _unavailable(engine))
