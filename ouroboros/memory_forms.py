@@ -567,7 +567,7 @@ def by_turns(snapshot, table, taken, added, target, current, level, measure, pri
     rest, left, firm = dict(held), target - current, set()
     for pair in reversed(first):  # what stood whole and all this room would hold whole never stands as a bare address
         if (whole := ("F7", pair[1].removeprefix("bare:"))) not in taken.old:
-            left -= first[pair] + rest.get(whole, 0)
+            left -= first[pair] + rest.get(whole, 0) - 1  # each line's price is rounded up on its own
             if left < 0:
                 break
             firm.add(pair)

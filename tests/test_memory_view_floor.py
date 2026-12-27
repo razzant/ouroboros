@@ -414,31 +414,39 @@ def test_whatever_else_a_start_holds_no_message_of_my_humans_it_could_hold_whole
     snapshot = syn.snapshot(room_facts={**base.room, "lane1": [*base.room["lane1"], *lane]}, conversations=groups, story=(
         *[account(n, rng.choice((2_000, 9_000))) for n in range(rng.choice((0, 3)))], *base.story))
     words = sorted((word for group in groups for word in group["rooms"][0]["words"]), key=lambda word: -word["pos"])
-    least = mf.fit_memory_view(snapshot, frame(0, 0))
-    low, short = tokens(snapshot, least), dict(least.addressed)
+    low = tokens(snapshot, mf.fit_memory_view(snapshot, frame(0, 0)))
     for _n in range(5):
         margin = low + rng.randrange(200, 9_000)
-        level = mf.fit_memory_view(snapshot, frame(margin, margin + rng.choice((0, 3_000, 20_000))))
-
-        def holds(count):  # all of the room, the newest of them whole beside the shortest form of all that yields before them
-            held = {word["id"] for word in words[:count]}
-            left = tuple(ident for ident in short["F7"] if ident.removeprefix("bare:") not in held and not ident.startswith(("row:", "quote:")))
-            return tokens(snapshot, mv.FloorLevel(tuple(
-                (step, left if step == "F7" else ids) for step, ids in least.addressed if step != "F7" or left))) <= margin
-        count = len(words) if holds(len(words)) else next(n for n in range(len(words)) if not holds(n + 1))
-        assert not {"bare:" + word["id"] for word in words[:count]} & set(dict(level.addressed).get("F7", ())), (margin - low, count, len(words))
+        assert sinks(snapshot, words, margin, margin + rng.choice((0, 3_000, 20_000))) == [], margin - low
 
 
-def test_a_few_short_messages_that_fit_whole_together_never_stand_by_addresses_for_what_explains_one():
-    """The first address brings the line that says how to read one, which weighs as much as three short messages save. Lifted
-    one by one, the last three of six did not fit beside that line, at every start again, though all six whole did."""
-    groups = [syn.conversation(20 + i, words=1, notes=0, word_chars=131, owner=True) for i in range(6)]
-    snapshot = syn.snapshot(conversations=groups)
+def sinks(snapshot, words, margin, physical):
+    """Of my human's ``words`` elsewhere, newest first, those that all of the room holds whole, the newer ones whole too,
+    beside the shortest form of all that yields before them, and that stand by a bare address all the same."""
     least = mf.fit_memory_view(snapshot, frame(0, 0)).addressed
-    assert len(dict(least)["F7"]) == 6
-    whole = tokens(snapshot, mv.FloorLevel(tuple((step, ids) for step, ids in least if step != "F7")))
-    for spare in (0, 20, 40, 60, 80, 100):
-        assert "F7" not in dict(mf.fit_memory_view(snapshot, frame(whole + spare)).addressed), spare
+    def holds(count):
+        held = {word["id"] for word in words[:count]}
+        left = tuple(ident for ident in dict(least)["F7"] if ident.removeprefix("bare:") not in held and not ident.startswith(("row:", "quote:")))
+        return tokens(snapshot, mv.FloorLevel(tuple(
+            (step, left if step == "F7" else ids) for step, ids in least if step != "F7" or left))) <= margin
+    count = len(words) if holds(len(words)) else next(n for n in range(len(words)) if not holds(n + 1))
+    bare = dict(mf.fit_memory_view(snapshot, frame(margin, physical)).addressed).get("F7", ())
+    return [n for n, word in enumerate(words[:count]) if "bare:" + word["id"] in bare]
+
+
+@pytest.mark.parametrize("sizes", [(131,) * 6, (254,) * 4 + (110,) * 10], ids=["all fit together", "the newest fit to a token"])
+def test_at_the_very_edge_of_the_room_a_message_that_fits_whole_does_not_sink_for_the_way_it_is_priced(sizes):
+    """The first address brings the line that says how to read one, which weighs as much as three short messages save: lifted
+    one by one, the last three of six did not fit beside it, though all six whole did. And a price rounds each line up: four
+    that fitted to a token were counted as three. Both stood by addresses at every start again."""
+    groups = [syn.conversation(20 + i, words=1, notes=0, word_chars=size, owner=True) for i, size in enumerate(sizes[::-1])]
+    words = [group["rooms"][0]["words"][0] for group in groups[::-1]]
+    for word in words:  # named by its address alone, as a row of theirs is
+        head = f"[Owner; {word['address']}]"
+        word.update(mark=word["address"], line=word["line"].replace(word["head"], head), head=head)
+    snapshot = syn.snapshot(conversations=groups)
+    low = tokens(snapshot, mf.fit_memory_view(snapshot, frame(0, 0)))
+    assert [(room, sunk) for room in range(420) if (sunk := sinks(snapshot, words, low + room, low + room))] == []
 
 
 def test_a_long_last_reply_takes_nothing_from_my_humans_words_elsewhere_nor_from_the_other_sides():
