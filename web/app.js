@@ -256,7 +256,6 @@ function commitPage(pageName, options = {}, turn = () => {}) {
     turn();
     if (changingPage) {
         window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: pageName, reveal: Boolean(options.reveal) } }));
-        updateUnreadBadge();  // Main's number shows only away from Main
     }
     // Main pressed again while it is the page shown is an opening; shown from elsewhere it is a return (enterMain).
     if (pageName === 'chat' && !changingPage && options.closeProject !== false && !options.reveal) enterMain('land');
@@ -297,8 +296,7 @@ function mainUnreadCount() {
     return Number.isSafeInteger(revision) && Number.isSafeInteger(seen) ? unreadCount(revision, seen, readAheadFor(1)) : 0;
 }
 
-// Main is the room on screen only while no place is open and no Project over it: a covered or dimmed Main's new
-// messages count on its row and in ☰'s dot (DESIGN "Shell"), where the owner sees them from the Project.
+// Main is the room on screen only while no place is open and no Project over it.
 function mainOnScreen() {
     return state.activePage === 'chat' && !navState.activeProjectId;
 }
@@ -314,10 +312,13 @@ function isReadExposed(page) {
     return projectPanel?.hidden !== false || (Boolean(navState.activeProjectId) && !roomCoversMain());
 }
 
+// Its new messages count on its row and in ☰'s dot (DESIGN "Shell") while a Project is the room chosen; a place chooses none.
+const awayMainUnread = () => (navState.activeProjectId ? mainUnreadCount() : 0);
+
 function updateUnreadBadge() {
     const btn = document.querySelector('[data-nav-page="chat"]');
     let badge = btn?.querySelector('.unread-badge');
-    const count = mainOnScreen() ? 0 : mainUnreadCount();
+    const count = awayMainUnread();
     if (count > 0) {
         if (!badge) {
             badge = document.createElement('span');
@@ -1293,7 +1294,7 @@ function paintMainRow() {
 // header's, a room's composer row) are painted; a composer that mounted later is painted by the navigation sync.
 function paintNavToggles() {
     const owner = pictureOwner(projectRooms, projectActivityIndex).any;
-    const unread = (!mainOnScreen() && mainUnreadCount() > 0) || projectsNav.unreadRows().length > 0;
+    const unread = awayMainUnread() > 0 || projectsNav.unreadRows().length > 0;
     // update_status.js sets html[data-update-mark]; it takes the dot only where nothing else does.
     const update = owner || unread ? '' : document.documentElement?.dataset?.updateMark || '';
     const view = markView({ owner, unread, outcome: update === 'error' ? 'error' : update ? 'done' : '' });

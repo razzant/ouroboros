@@ -340,7 +340,7 @@ function listHarness({ host = {}, beyond = [], seen = {}, main = [90, 90], updat
     });
     vm.runInContext(liftLine('let mainBaselineRevision') + liftLine('let mainOpening') + ['mainOnScreen', 'mainUnreadCount', 'observeMainRevision', 'enterMain',
         'renderProjectsNav', 'mergeMainSeenRevision', 'mergeProjectSeenRevisions',
-        'paintProjectsNav', 'paintNavToggles', 'applySharedSeen'].map(lift).join('\n') + '\n'
+        'paintProjectsNav', 'paintNavToggles', 'applySharedSeen'].map(lift).join('\n') + '\n' + liftLine('const awayMainUnread = ')
         + liftLine('const refreshSharedProjectSeen = ') + `
 let knownProjectsJson = null, lastProjectRows = [];
 const projectRooms = new Map(), projectActivityIndex = { aggregate: { owner: false } }, navToggleNames = new WeakMap();
@@ -379,6 +379,17 @@ test('the Main-only unread count reconciles on every visible Project snapshot ev
     assert.equal(h.api.mainUnreadCount(), 0);
     h.api.observeMainRevision(4);
     assert.equal(h.answers.length, 0, 'visible snapshots with neither missing nor unread cursors do not poll');
+});
+
+test("Main's new messages wait in the ☰ while a Project is the room chosen; a place over Main changes nothing there", () => {
+    const h = listHarness({ main: [4, 2] }), name = () => h.toggle.attrs['aria-label'];
+    for (const [page, project, said] of [['chat', null, 'Open navigation'], ['files', null, 'Open navigation'],
+        ['chat', 'p1', 'Open navigation · new messages'], ['files', 'p1', 'Open navigation · new messages']]) {
+        h.context.state.activePage = page;
+        h.context.navState.activeProjectId = project;
+        h.api.projectsWait(false);
+        assert.equal(name(), said, `${page} over ${project || 'Main'}`);
+    }
 });
 
 test("a Project row is unread by the same count as Main's number: its revision, its cursor, what was read ahead", () => {
@@ -599,6 +610,7 @@ test('a place opens in one order: what lies over the app closes, the rooms are c
     const { show } = context.placeWindow;
     Object.assign(context.placeWindow, { show: (page) => { order.push(['window', page]); show(page); }, takeFocus: () => order.push(['focus']), letGo: () => order.push(['the place left lets go']) });
     context.supersedeLandings = () => order.push(['landings end']);
+    context.updateUnreadBadge = () => order.push(['a count of the list']);  // the navigation sync paints it, once
     await context.show('settings');
     assert.deepEqual(order.splice(0), [['main', 'closes'], ['nova', 'closes'], ['main', true], ['nova', true], ['window', 'settings'], ['returns'],
         ['shown', 'settings'], ['landings end'], ['focus']]);
