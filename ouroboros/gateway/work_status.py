@@ -406,8 +406,9 @@ def member_with_words(row: Mapping[str, Any], raw: Mapping[str, Any], names: Map
                       works: Mapping[str, str]) -> Dict[str, Any]:
     """``classify_member``, and for a helper what its own card needs: its doors (``helper_controls``), what it said last
     (``subagent_messages.last_words``) and when its running attempt began, facts its census row already holds. A root
-    has them on its work and its own census row, and a member this read cannot confirm has none. A row that is not running carries the time it was queued there, which starts no attempt:
-    nothing then tells whether a retry's stored words are its own or the attempt's before it, so it says none."""
+    has them on its work and its own census row, and a member this read cannot confirm has none. A row that is not
+    running carries the time it was queued there, which starts no attempt: nothing then tells whether a
+    retry's stored words are its own or the attempt's before it, so it says none."""
     state = classify_member(row, raw, names, works)
     if not state["confirmed"] or not row.get("parent_task_id"):
         return state

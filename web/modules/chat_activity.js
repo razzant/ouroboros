@@ -14,6 +14,7 @@ import { mappedRuns, ownLiveDetail, paintLiveDetail, resetChildStart } from './t
 import { fmt, tr, tx } from './i18n.js';
 import { retriedOnStandardWords, signalStandardRetry, standardRetryStands, takeExecution } from './standard_retry.js';
 import { receiptWords } from './processing_choice.js';
+import { clearHelperFaceState } from './tool_steps.js';
 import { CHILD_REPORT_PARTS, owesFullRead, ownerMessageBubble, shownLine } from './chat_history_replay.js';
 import { placeIngressNote } from './chat_attachments.js';
 import { hostRowDisplayText, hostSentenceText, hostWords, noticeBody, noticeLine } from './host_notice_text.js';
@@ -758,6 +759,7 @@ export function clearStickyCardState(record) {
     record.latestActivityTs = '';
     record.latestActivityRaw = '';
     resetChildStart(record);
+    clearHelperFaceState(record);
     if (record.activityEl) {
         fitText(record.activityEl, '', 0);  // also drops a portal line's word-cut fit
         record.activityEl.removeAttribute('title');

@@ -13,11 +13,12 @@
 import { dockChildParts, metaLineHtml, refitCollapsedActivity } from './chat_activity.js';
 import { keepSelection, ownLiveActionsEl, restoreSelection } from './chat_render_batch.js';
 import { keepPlace, measure, scrollPlace } from './layout_batch.js';
+import { runWords } from './helper_facts.js';
 import { renderBackControl } from './page_header.js';
 import { tr } from './i18n.js';
+import { stepsOf } from './tool_steps.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 
-const runWords = () => [], stepsOf = () => [];
 const node = (tag, className) => Object.assign(document.createElement(tag), { className });
 const write = (el, html) => { if (el.dataset.said !== html) { el.innerHTML = html; el.dataset.said = html; } };
 

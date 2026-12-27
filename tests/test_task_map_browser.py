@@ -3982,12 +3982,13 @@ def test_team_held_while_unplaced_helpers_are_counted_keeps_their_count_and_one_
             and "still working" not in page.evaluate(FACE, "o-root")["line"], (drawn, page.evaluate(FACE, "o-root"))
 
 
-@pytest.mark.parametrize("engine,theme", [("webkit", "light"), ("chromium", "dark")])
-def test_the_member_read_keeps_its_open_notes_while_its_first_child_comes_under_a_hold_of_its_card(engine, theme):
+@pytest.mark.parametrize("engine,theme,hold", [("webkit", "light", "press"), ("chromium", "dark", "menu")])
+def test_the_member_read_keeps_its_open_notes_while_its_first_child_comes_under_a_hold_of_its_card(engine, theme, hold):
     """The root and the member its fork reads are one layout. Tides, read in the root's place at the end of a followed feed,
     has its Details open on fourteen saved notes of its own (the room's history read again: a live note replaces the one
-    before it) when its own first child comes, under a press on those Details: its notes keep their height, so the
-    pressed Details stand. The pointer leaving them lets that press go with no click: then its notes shorten."""
+    before it) when its own first child comes, under a press on those Details (WebKit) or under the menu of its own Stop
+    (Chromium): its notes keep their height, so the pressed Details, or the menu and the end, stand. The pointer leaving
+    Details lets that press go with no click, Escape closes the menu: then its notes shorten."""
     playwright = _skip_without_smoke()
     member = '.chat-live-card.subagent[data-task-id="o-a"]'
     disclosure = f"{member} > .chat-live-summary-button [data-live-disclosure]"
@@ -4004,12 +4005,17 @@ def test_the_member_read_keeps_its_open_notes_while_its_first_child_comes_under_
         pick_on_map(page, "o-a")
         _plate_is(page, "o-root", "o-a")
         tall = _open_notes(room, member, 1200, ("one more tide series", 14))
-        target = page.locator(disclosure)
+        target = page.locator(disclosure if hold == "press" else f"{member} > .chat-live-foot [data-cancel-run]")
         box, feed = target.bounding_box(), page.locator("#chat-messages").bounding_box()
         at = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
         assert feed["y"] <= box["y"] and box["y"] + box["height"] <= feed["y"] + feed["height"], (box, feed)
-        page.mouse.move(*at)
-        page.mouse.down()
+        if hold == "press":
+            page.mouse.move(*at)
+            page.mouse.down()
+        else:
+            page.mouse.click(*at)
+            page.wait_for_selector(".task-control-menu")
+        before = page.evaluate(HELD, ["o-root", None])
         state = _ferry_state("o-a", "o-a1", root="o-root")
         state["active_chat_activities"][-1]["parent_task_id"] = "o-a"
         room["state"].update(state)
@@ -4018,16 +4024,24 @@ def test_the_member_read_keeps_its_open_notes_while_its_first_child_comes_under_
                            model="glm-5.3")])
         page.wait_for_function("() => document.querySelector('.chat-live-card[data-task-id=\"o-a1\"]')")
         _settle(page)
-        kept = target.bounding_box() == box and page.evaluate(
-            "([x, y, sel]) => document.querySelector(sel).contains(document.elementFromPoint(x, y))", [*at, disclosure])
+        now = page.evaluate(HELD, ["o-root", None])
+        if hold == "press":
+            kept = target.bounding_box() == box and page.evaluate(
+                "([x, y, sel]) => document.querySelector(sel).contains(document.elementFromPoint(x, y))", [*at, disclosure])
+        else:
+            kept = now["menu"] and now["reaches"] and _near(now["menuBox"], before["menuBox"]) and page.evaluate(AT_END)
         assert kept and page.evaluate(OPEN_NOTES, member) == {"height": tall, "children": False}, \
-            (box, target.bounding_box(), page.evaluate(OPEN_NOTES, member))
-        page.mouse.move(5, 5)   # off Details and every card: the press lets go, and its release presses nothing
+            (box, target.bounding_box(), before, now, page.evaluate(OPEN_NOTES, member))
+        if hold == "press":
+            page.mouse.move(5, 5)   # off Details and every card: the press lets go, and its release presses nothing
+        else:
+            page.keyboard.press("Escape")
         page.wait_for_function("sel => document.querySelector(sel).hasAttribute('data-children')", arg=member)
-        page.mouse.up()
+        if hold == "press":
+            page.mouse.up()
         _settle(page)
         assert page.evaluate(OPEN_NOTES, member)["height"] < tall - 100 \
-            and _clicks(page) == [], \
+            and _clicks(page) == ([] if hold == "press" else [["click", True, "Stop this one…"]]), \
             (tall, page.evaluate(OPEN_NOTES, member), page.evaluate("window.presses"))
 
 

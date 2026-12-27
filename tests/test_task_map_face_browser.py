@@ -83,7 +83,7 @@ def _open_room(room, n=6, extra=()):
     frames, state = maps._readers(n)
     room["state"].update(state)
     room["emit"]([*frames, *extra])
-    page.evaluate("giveState", with_work_fields(room["state"]))
+    page.evaluate("giveState", with_work_fields(room["state"], room["raw"], **room["reads"]))
     drawn = min(n, 4) + 1
     page.wait_for_function("([root, n]) => (" + maps.MAP + ")(root)?.drawn.length === n", arg=[ROOT, drawn])
     page.evaluate("() => { const f = document.querySelector('#chat-messages'); f.scrollTop = f.scrollHeight; }")
@@ -325,3 +325,95 @@ def test_escape_on_the_helpers_card_is_the_way_back_and_no_ones_else(engine):
         page.locator(f"{CARD} > .chat-live-summary-button [data-live-disclosure]").focus()
         page.keyboard.press("Escape")
         assert page.evaluate("() => window.heard.at(-1)") == ["Escape", False], json.dumps(page.evaluate("() => window.heard"))
+
+
+def _spent(amount, tokens=None):
+    return {"cost_presentation": {"scope": "own", **maps._cost(amount)["cost_presentation"]}, **({"total_tokens": tokens} if tokens else {})}
+
+
+def _call(task_id, tool, args, second, **extra):
+    """A call of a helper's own that has ended, as its live frame and as its row of the tool log."""
+    return {"type": "tool_call", "task_id": task_id, "tool": tool, "args": args, "status": "ok", "is_error": False, "task_attempt": 1,
+            "ts": _at(f"22:45:{second:02d}"), "invocation_id": f"{task_id}-{second}", **extra}
+
+
+HEAD = f"{FACE} > .chat-live-summary-button > .chat-live-summary .chat-live-run"
+STEPS = f"{FACE} > .chat-live-summary-button > .chat-live-steps > div"
+
+
+@pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])
+def test_the_face_says_time_tokens_price_and_two_steps_of_the_helper_read_and_moves_nothing(engine, width, height, coarse):
+    """A page opened in the middle of the work asks a helper's own tool log once, when it is read and says fewer than two
+    steps; a live call takes its place there without another read. A lead is not asked, its log holds its helpers' calls.
+    What a state body then tells changes the words at the card's head and nothing on the graph."""
+    playwright = _skip_without_smoke()
+    lead = [maps._kid("p-c0", "p-c", ROOT, "Page reader", "running", "Reading page 1.", _at("22:42"), model="glm-5.3")]
+    asked, spent = [], {"p-a": _spent(4.1, 1_200_000), "p-b": {"cost_presentation": {
+        "scope": "own", "has_rows": True, "tracked_amount": 0.04, "has_unpriced": True, "tracked_final": True, "accounting_open": True}}}
+    log = {"p-a": [_call("p-a", "read_file", {"path": "ouroboros/queue.py"}, 1), _call("p-c0", "read_file", {"path": "other.py"}, 2)]}
+
+    def tools(route):
+        task_id = route.request.url.split("task_id=")[1].split("&")[0]
+        asked.append(task_id)
+        route.fulfill(content_type="application/json", body=json.dumps({"entries": log.get(task_id, [])}))
+
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=coarse, reads={"usage": spent},
+                                                   raw={kid: {"running": True} for kid in ("p-a", "p-b", "p-c")}) as room:
+        room["page"].route("**/api/logs/tools?*", tools)
+        page = _open_room(room, n=4, extra=lead)
+        give = lambda: page.evaluate("giveState", with_work_fields(room["state"], room["raw"], **room["reads"]))
+        give()
+        _press(page, _row(page, "p-a"), coarse)
+        page.wait_for_function("sel => document.querySelector(sel)", arg=STEPS)
+        read = _stands(page)
+        assert page.locator(HEAD).inner_text().replace("\xa0", " ") == "46 min · 1.2M tokens · $4.10"
+        assert page.locator(STEPS).all_inner_texts() == ["Read queue.py"]
+        assert page.locator(STEPS).first.get_attribute("aria-label") == "Read ouroboros/queue.py" and asked == ["p-a"]
+        room["emit"]([("log", {"chat_id": 1, "data": _call("p-a", "run_command", {"cmd": "npm test"}, 5, status="non_zero_exit", is_error=True, exit_code=1)})])
+        room["reads"]["usage"] = {**spent, "p-a": _spent(5.2, 1_300_000)}
+        give()
+        page.wait_for_function("sel => document.querySelectorAll(sel).length === 2", arg=STEPS)
+        now = _stands(page)
+        assert page.locator(STEPS).all_inner_texts() == ["Read queue.py", "Ran npm test, exit 1"]
+        assert page.locator(HEAD).inner_text().replace("\xa0", " ") == "46 min · 1.3M tokens · $5.20"
+        assert _moved(read, now)[0] <= (1 if coarse else 0.01), _moved(read, now)
+        # A session of Claude Code or Codex still open: a tracked part, and no tokens. A lead's log is not read.
+        _press(page, _row(page, "p-b"), coarse)
+        assert _stands(page)["face"] == "p-b" and page.locator(HEAD).inner_text().replace("\xa0", " ") == "46 min · Tracked: $0.04"
+        _press(page, _row(page, "p-c"), coarse)
+        assert _stands(page)["face"] == "p-c" and page.locator(HEAD).inner_text() == "46 min"
+        _press(page, _row(page, "p-a"), coarse)
+        assert _stands(page)["face"] == "p-a" and asked == ["p-a", "p-b"]   # two steps known: nothing to ask
+
+
+@pytest.mark.parametrize("engine,width,height,coarse", [WIDE, NARROW])
+def test_the_face_stops_its_own_helper_and_escape_closes_its_menu_first(engine, width, height, coarse):
+    """`Stop this one…` stands on the helper's card alone and sends the Stop of that helper; the task's own Stop comes back with
+    the task's words. Escape closes the open menu before it is the way home."""
+    playwright = _skip_without_smoke()
+    sent = []
+
+    def cancel(route):
+        sent.append((route.request.url.split("/api/tasks/")[1], json.loads(route.request.post_data)["stop_policy"]))
+        route.fulfill(status=202, content_type="application/json", body=json.dumps({"ok": True, "cancel_state": "pending"}))
+
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=coarse) as room:
+        page = _open_room(room, n=4)
+        page.route("**/api/tasks/*/cancel", cancel)
+        _press(page, _row(page, "p-b"), coarse)
+        read = _stands(page)
+        button = page.locator(f"{FACE} > .chat-live-foot .chat-live-actions > [data-cancel-run]")
+        assert button.inner_text() == "Stop this one…" and page.locator(f"{CARD} [data-cancel-run]:visible").count() == 1
+        _press(page, button, coarse)
+        menu = page.locator(".task-control-menu")
+        assert menu.locator("[data-task-control]").all_inner_texts() == ["Wrap up", "Stop now"]
+        page.keyboard.press("Escape")
+        assert menu.count() == 0 and _stands(page)["face"] == "p-b"
+        _press(page, button, coarse)
+        menu.locator("[data-task-control]", has_text="Stop now").click()
+        page.wait_for_function("sel => /Cancelling/.test(document.querySelector(sel).textContent)", arg=f"{FACE} [data-live-phase]")
+        after = _stands(page)
+        assert sent == [("p-b/cancel", "immediate")] and after["face"] == "p-b", sent
+        assert _moved(read, after)[0] <= (1 if coarse else 0.01), _moved(read, after)
+        page.keyboard.press("Escape")
+        assert _stands(page)["taskShown"] and "Cancelling" not in page.locator(f"{CARD} > .chat-live-summary-button [data-live-phase]").inner_text()
