@@ -1,6 +1,6 @@
 /** The money limits in words: a limit card's figures and what its spend leaves out (Costs, the consciousness allowance),
- *  and the month's money with its dates. */
-import { fmt } from './i18n.js';
+ *  the month's money with its dates, and when the work it stopped goes on by itself (the work's line). */
+import { fmt, tr } from './i18n.js';
 import { formatLimitUsd, limitUsdParts, number } from './storage_format.js';
 
 export function optionalFiniteNumber(value) {
@@ -46,7 +46,8 @@ const DATE_SPACE = /(\p{L}) (?=\d)|(\d) (?=\p{L})/gu;
 /** This month's money from the page's state body (`accounting.month`); null from a server that sends none. `lead` is the first
  *  card's view while a monthly sum is the limit, null while none is; `line` is what the monthly row says before there is one,
  *  and `counting` that the month's days are not counted yet, so it takes no sum. An amount that is not known is never $0.
- *  `unresolved` is the bound of the month's charges that have not settled, from the same body. */
+ *  `unresolved` is the bound of the month's charges that have not settled, from the same body. The stopped work that goes on
+ *  by itself is counted under the dates: with nothing left it waits for one of two things, else for its turn alone. */
 export function monthPresentation(facts, unresolved = 0) {
     if (!facts) return null;
     const { zone, starts_at: starts, resets_at: resets, lasts_until: lasts } = facts;
@@ -64,9 +65,26 @@ export function monthPresentation(facts, unresolved = 0) {
     const lasting = !lasts ? '' : Date.parse(lasts) >= Date.parse(resets)
         ? fmt('Enough for all of {month}.', { month: { own: date(starts, { month: 'long' }) } })
         : fmt('Lasts until about {date}.', { date: { own: date(lasts, { month: 'short', day: 'numeric' }) } });
-    const when = since && [lasting, fmt('Starts over on {date} ({zone}).', { date: { own: date(resets) }, zone })].filter(Boolean).join(' ')
+    const n = Math.trunc(optionalFiniteNumber(facts.waiting) || 0), count = number(n);
+    const waiting = n <= 0 ? '' : spent !== null && spent >= limit
+        ? fmt(n === 1 ? '{count} stopped task goes on by itself then, or as soon as you raise the limit.'
+            : '{count} stopped tasks go on by themselves then, or as soon as you raise the limit.', { count, n })
+        : fmt(n === 1 ? '{count} stopped task goes on by itself.' : '{count} stopped tasks go on by themselves.', { count, n });
+    const when = since && [lasting, fmt('Starts over on {date} ({zone}).', { date: { own: date(resets) }, zone }), waiting].filter(Boolean).join(' ')
         .replace(DATE_SPACE, '$1$2\u00a0');
     return { counting: false, line: '', lead: spent === null ? { state: 'unavailable', when }
         : { state: 'available', ...limitFigures(spent, limit, optionalFiniteNumber(facts.left_usd) ?? Math.max(0, limit - spent)),
             open: coverageLine(facts.unpriced, unresolved, limit), when } };
+}
+
+/** When work the month's money stopped goes on (`returns_on` of its reason, an instant: supervisor/month_return.py), as a
+ *  clause of its line: `goes on by itself on January 1`; '' for work that waits for a person. The instant is always the first
+ *  midnight of a month, and a day later is inside that month in every zone, so the date needs neither the limit's zone nor
+ *  the reader's. One that has passed leaves only the work's turn in the queue. */
+export function returnClause(on, now = Date.now()) {
+    const at = Date.parse(String(on || ''));
+    if (!Number.isFinite(at)) return '';
+    if (at <= now) return tr('work.returns.soon', 'goes on by itself soon');
+    const month = new Date(at + 864e5).toLocaleDateString('en-US', { month: 'long', timeZone: 'UTC' });
+    return fmt('goes on by itself on {date}', { date: { own: `${month} 1` } });
 }

@@ -268,6 +268,8 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
         // its own start as its pause record keeps it (ISO; '' when none is recorded): its block names it in this clock.
         holdCause: text(object(bg.live_wake_hold)?.cause),
         liveWakeStartedAt: text(object(bg.live_wake_hold)?.started_at),
+        // When a wake the month's money stopped goes on by itself ('' while it waits for a person).
+        holdReturnsOn: text(object(bg.live_wake_hold)?.returns_on),
         holdCeilingUsd: amount(object(bg.live_wake_hold)?.ceiling_usd),
         // What an explicit Resume of a wake held at its daily share may add now (an estimate until the press): a number,
         // null when the host cannot tell, undefined when it does not say. The

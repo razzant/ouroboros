@@ -197,6 +197,11 @@ export function allowancePresentation(snapshot, { now = Date.now(), timeZone, re
     } else if (snapshot.allowanceStatus === 'allowance_unknown' || snapshot.status === 'allowance_unknown') {
         lines.push({ text: 'The usage ledger could not be read, so whether consciousness has room is unknown.', tone: 'muted' });
     }
+    // The month's money refused its own next wake, whatever these 24 hours have left: the host's sentence says until when.
+    if (snapshot.status === 'month_exhausted' && snapshot.detail) {
+        const said = snapshot.detailNotice;
+        lines.push({ text: said ? fmt(said.template, said.values) : snapshot.detail, tone: 'muted' });
+    }
     const wake = snapshot.liveWakeTaskId;
     if (allowanceHold(snapshot)) {
         // Its ceiling is where the wake stopped, which an earlier Resume may have moved; the room estimate's absence
@@ -223,7 +228,8 @@ export function allowancePresentation(snapshot, { now = Date.now(), timeZone, re
  *  consciousness_hold.hold_cause), with its card's door, or null: raising the limit alone does not resume a paused wake, so
  *  the line says what does. One neutral sentence, true whatever the limit holds now: the meter above it says what is left, and
  *  whether Resume can continue it is said by the block and Main's card, from one state body. While a monthly sum is the limit
- *  (`monthly`) neither is named: either may have stopped it. Read-only: Resume and Stop now stay on its card and its block
+ *  (`monthly`) neither is named: either may have stopped it; a wake the month's own money stopped goes on by itself
+ *  and says so. Read-only: Resume and Stop now stay on its card and its block
  *  (consciousness_held_wake.js). */
 export function totalBudgetHoldLine(snapshot, { monthly = false } = {}) {
     const wake = snapshot ? heldWake(snapshot) : '';
@@ -231,8 +237,9 @@ export function totalBudgetHoldLine(snapshot, { monthly = false } = {}) {
     return { wake, tone: 'warn',
         text: monthly ? 'The consciousness wake-up stopped when the spending limit was reached.'
             : 'The consciousness wake-up stopped when the total budget was spent.',
-        note: monthly ? 'Raising the limit alone does not resume it; Resume or Stop now on its card.'
-            : 'Raising Total budget alone does not resume it; Resume or Stop now on its card.' };
+        note: snapshot.holdReturnsOn ? 'It goes on by itself when the month starts over, or as soon as you raise the limit.'
+            : monthly ? 'Raising the limit alone does not resume it; Resume or Stop now on its card.'
+                : 'Raising Total budget alone does not resume it; Resume or Stop now on its card.' };
 }
 
 /** The consciousness limit as a meter: its spend of the 24-hour limit in the limit's money, the share, what is left,
@@ -627,7 +634,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         // Its own wake held by the money all work shares is said under the first card, from this same snapshot. Its words are
         // one sentence, so the same wake said again keeps the line and its door (a reader's focus stays on it).
         const total = totalBudgetHoldLine(snapshot, { monthly });
-        const line = total ? `${total.wake} ${monthly}` : '';
+        const line = total ? `${total.wake} ${total.note}` : '';
         if (line !== heldLine) totalState.innerHTML = total ? lineHtml(total) : '';
         heldLine = line;
         sayHeldWakeAgain();

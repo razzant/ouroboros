@@ -579,8 +579,9 @@ export function initActivity({ mount, ws, openDashboardTab = null, stateSnapshot
             const root = phases.has(ownId) || isRootTaskRow(t, ownId);
             const work = root ? ownWork : null;
             const budgetPaused = parked || resumable.has(ownId);
+            const returns = root && !expired && Boolean(lineReason(shown || {})?.returns_on);  // its tree's Pause keeps it from going on by itself
             const actions = work ? workMenuActions(workControls(work), { resume: true })
-                : taskControlActions({ budgetPaused: budgetPaused || expired, resume: resumable.has(ownId) && !expired, wholeTree: root });
+                : taskControlActions({ budgetPaused: budgetPaused || expired, resume: resumable.has(ownId) && !expired, wholeTree: root, returns });
             // A deadline that has passed leaves Resume, Hurry and Pause nothing to do: the set is the Stop the host
             // grants (a root's work control or census `cancelable`; for a helper outside the root-only census, its
             // own confirmed paused member joined to this exact child queue row by equal safe-integer attempt, never
@@ -590,7 +591,7 @@ export function initActivity({ mount, ws, openDashboardTab = null, stateSnapshot
             const granted = work ? workControls(work).stop.length > 0
                 : root ? censusRow?.cancelable === true : helperAttempt !== null;
             const control = (expired && !granted) || (censusBehind && expiredIds.has(ownId)) ? ''
-                : `<button type="button" class="btn btn-sm btn-default" data-act="task-control" data-id="${id}"${budgetPaused || expired ? ' data-budget-paused="1"' : ''}${resumable.has(ownId) && !expired ? ' data-resume="1"' : ''}${root ? ' data-root="1"' : ''}${expired && helperAttempt !== null ? ` data-helper-expired-attempt="${helperAttempt}"` : ''}${work?.unbound_start ? ' data-unbound-start="1"' : ''} data-task-control-direct="1">${esc(taskControlTriggerLabel(actions))}</button>`;
+                : `<button type="button" class="btn btn-sm btn-default" data-act="task-control" data-id="${id}"${budgetPaused || expired ? ' data-budget-paused="1"' : ''}${resumable.has(ownId) && !expired ? ' data-resume="1"' : ''}${returns ? ' data-returns="1"' : ''}${root ? ' data-root="1"' : ''}${expired && helperAttempt !== null ? ` data-helper-expired-attempt="${helperAttempt}"` : ''}${work?.unbound_start ? ' data-unbound-start="1"' : ''} data-task-control-direct="1">${esc(taskControlTriggerLabel(actions))}</button>`;
             const nameId = `activity-name-${ownId}`;
             // The whole order is the record: it waits behind the row's Details (owner seed S2).
             const order = t._presence_turn ? '' : String(t.description || t.objective || t.text || '');
@@ -896,6 +897,7 @@ export function initActivity({ mount, ws, openDashboardTab = null, stateSnapshot
                 cancelPending,
                 budgetPaused: btn.dataset.budgetPaused === '1',
                 resume: !hasHelperAttempt && btn.dataset.resume === '1',
+                returns: btn.dataset.returns === '1',
                 // A child's Pause would not name its own tree (the server refuses it).
                 wholeTree: !hasHelperAttempt && btn.dataset.root === '1',
                 ...(hasHelperAttempt ? { actions: [ACTION_STOP_NOW], canAct: (action) => action === ACTION_STOP_NOW && canStopHelper(false) } : {}),

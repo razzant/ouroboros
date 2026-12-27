@@ -243,6 +243,7 @@ export const allowanceHold = (snapshot) => Boolean(heldWake(snapshot)) && ALLOWA
 /** The held wake's one mark (DESIGN "Status marks") and its status word, from the cause its records prove. */
 export function heldWakeState(snapshot, translate = tr) {
     const cause = snapshot.holdCause;
+    if (snapshot.holdReturnsOn) return { mark: { shape: 'pause', hue: 'ink' }, word: translate(...PAUSED) };  // no move of a person
     if (OWNER_HOLDS.has(cause)) return { mark: { shape: 'dot', hue: 'owner' }, word: translate(...PAUSED) };
     const [key, fallback] = HELD_WORDS[cause] || ['task.phase.unknown', 'State unknown'];
     return { mark: { shape: HELD_MARKS[cause] || 'ring', hue: 'ink' }, word: translate(key, fallback) };
@@ -300,10 +301,10 @@ export function wakeResumeRoomWords(snapshot, { costs = false, render = fmt, mon
     return say('Estimated room on Resume: {amount}', { amount: formatUsd(more) });
 }
 
-/** Whether the next step is a limit edited in Costs: new starts refused by the allowance, or its own wake held by the
- *  allowance, the limit it started with or the total budget. */
+/** Whether a limit edited in Costs is what lets it go on: new starts refused by the allowance or by the month's money (which
+ *  it also waits out by itself), or its own wake held by the allowance, the limit it started with or the total budget. */
 export const costsMove = (snapshot) => snapshot.enabled === true
-    && (snapshot.status === 'allowance_exhausted' || (Boolean(heldWake(snapshot)) && COSTS_HOLDS.has(snapshot.holdCause)));
+    && (['allowance_exhausted', 'month_exhausted'].includes(snapshot.status) || (Boolean(heldWake(snapshot)) && COSTS_HOLDS.has(snapshot.holdCause)));
 
 /** The one status mark of a consciousness state, for the bar's chip and the Dashboard's headline alike; `owner` adds
  *  an owner's move the caller knows of (an Evolution campaign that waits for the owner). */

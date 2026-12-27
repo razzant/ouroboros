@@ -200,6 +200,30 @@ test('a turn still preparing says its start step beside Preparing on the bar and
     assert.equal(roomStatusView(stateOf('held_continue')).text, 'Working');
 });
 
+test('work the monthly limit stopped says when it goes on by itself, by the date of its reason', (t) => {
+    const prior = process.env.TZ;
+    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
+    // The server says it with the reason, of a work and of each member alike.
+    const at = (returns_on, more = {}) => ({ ...work('spending_limit'), because: [{ code: 'spending_limit', text: 'The month\'s limit is reached', returns_on }], ...more });
+    const january = 'The month\'s limit is reached · goes on by itself on January 1';
+    // The same first of the month at the limit's midnight in Moscow, New York and Auckland, whatever zone reads it.
+    for (const reader of ['America/New_York', 'UTC', 'Pacific/Auckland']) {
+        process.env.TZ = reader;
+        for (const midnight of ['2100-12-31T21:00:00+00:00', '2101-01-01T05:00:00+00:00', '2100-12-31T11:00:00+00:00']) {
+            assert.equal(workLine(at(midnight)), january, `${midnight} read in ${reader}`);
+        }
+    }
+    const stopped = at('2100-12-31T21:00:00+00:00');
+    assert.equal(workRowView(stopped).secondary, january);
+    assert.equal(cardWorkView(stopped).secondary, january);
+    // Its moment has come: it only waits for its turn, and a date would be wrong.
+    assert.equal(workLine(at('2026-01-01T00:00:00+00:00')), 'The month\'s limit is reached · goes on by itself soon');
+    // An older server, or work that waits for a person: today's words.
+    assert.equal(workLine(work('spending_limit')), 'Spending limit reached');
+    // Past its deadline nothing continues it.
+    assert.equal(workLine(at('2100-12-31T21:00:00+00:00', { deadline_expired: true })), 'The month\'s limit is reached');
+});
+
 test('reasons read their code through the catalog; counts stay parameters; an unknown code reads its sentence', () => {
     const held = work('held_continue');
     assert.equal(reasonText(held.because[0]), 'Continue starts when 3 subagents of the earlier attempt finish');

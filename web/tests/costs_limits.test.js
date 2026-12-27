@@ -551,6 +551,26 @@ test('a decimal comma is a sum\'s point in every dollar row; a thousands comma i
     }
 });
 
+test('a reached month counts the work that goes on by itself, and says it of a held wake among them', async (t) => {
+    const out = { limit_usd: 40000, spent_usd: 40000, left_usd: 0 };
+    const page = await monthPage(t, { month: monthFacts({ ...out, waiting: 7 }) });
+    const held = (hold) => page.routes.set('/api/consciousness', response({ enabled: true, status: 'wake_paused', spent_24h_usd: 1, daily_usd: 20,
+        live_wake_task_id: 'wake-1', live_wake_held: true, live_wake_hold: { cause: 'total_budget', ceiling_usd: null, ...hold } }));
+    held({ returns_on: '2026-12-31T21:00:00+00:00' });
+    await page.poll();
+    await page.refresh();
+    assert.equal(page.when(), 'Starts over on January 1 (Europe/Moscow). 7 stopped tasks go on by themselves then, or as soon as you raise the limit.');
+    assert.match(page.text('#cost-total-state'), /It goes on by itself when the month starts over, or as soon as you raise the limit\./);
+    assert.doesNotMatch(page.text('#cost-total-state'), /does not resume/);
+    // An older server says neither: no count, and a held wake waits for a person.
+    page.server.month = monthFacts(out);
+    held({});
+    await page.poll();
+    await page.refresh();
+    assert.equal(page.when(), 'Starts over on January 1 (Europe/Moscow).');
+    assert.match(page.text('#cost-total-state'), /Raising the limit alone does not resume it/);
+});
+
 test('while the days are counted the row says so and takes no sum', async (t) => {
     const counting = { counting: true, spent_usd: null, unpriced: null, since: '' };
     const page = await monthPage(t, { month: monthFacts(counting) });

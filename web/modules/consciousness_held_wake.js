@@ -53,7 +53,9 @@ export function heldWakeView(snapshot, data = null) {
     const expired = Boolean(close) || deadlineExpiredIn(data, taskId);
     const cause = snapshot.holdCause;
     const month = monthRules(data?.accounting);
-    const budget = !expired && cause === 'total_budget' ? totalBudgetNow(data?.accounting, mountedAdvice) : null;
+    // One that goes on by itself with the month's money needs no step of a person: the host's note says the whole.
+    const returns = Boolean(snapshot.holdReturnsOn);
+    const budget = !expired && !returns && cause === 'total_budget' ? totalBudgetNow(data?.accounting, mountedAdvice) : null;
     const room = !expired && allowanceHold(snapshot) ? wakeResumeRoomWords(snapshot, { render: mountedAdvice, month }) : '';
     const costs = !expired && costsMove(snapshot);
     return {
@@ -65,7 +67,7 @@ export function heldWakeView(snapshot, data = null) {
         note: !expired && snapshot.detailNote ? snapshot.detailNote : '',
         sayAdvice: room || budget?.words || null,
         costs, costsRow: (cause === 'total_budget' && month ? MONTH_ROW : COSTS_ROWS[cause]) || '',
-        costsLeads: costs && cause === 'total_budget' && budget?.room !== true,
+        costsLeads: costs && cause === 'total_budget' && !returns && budget?.room !== true,
         resume: controls?.resume || '', stop: controls?.stop || [], close, unboundStart: work?.unbound_start === true,
     };
 }
