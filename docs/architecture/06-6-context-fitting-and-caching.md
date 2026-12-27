@@ -69,11 +69,13 @@ The order goes from what the host can write again to what my human said. Each st
 7. My map of the world, then the indexes of knowledge and the registry of sources, then the notes I hold open become headings, outlines and the summaries I wrote.
 8. Usually last, and only when the window itself cannot hold them: my human's words in this room that no telling covers.
 
+In a small window, one that would bind the start before Low's target could, the texts of my tools give way before step 6: while my memory does not fit even in my shortest tellings, the tools outside Nano's set and my human's pins stand in `## Connections`, in the end as names, and one call opens a full description. Wider windows keep every text.
+
 A target moves fewer steps than the window. Low's target moves only the first two, and it spares my memory of this room and all words of my human. The target of a chosen Nano also moves steps 3, 4 and 6 and does not spare this room, but it too leaves the words of step 8 alone.
 
 The short form of a host section keeps what I must not miss, such as what I may do, the budget, unfinished reviews, my human's advice on each helper and the reason why a skill cannot run. The exact full text is saved first, and if saving fails, the section stays whole. A Map that was reduced stays so in this focus, even if space becomes free, as a rule until Max is given back; the next focus begins again with the whole Map.
 
-Code: `memory_floor.py` (the order), `section_floor.py` (saving and shortening), `held_notes.py`; the short forms in `context_sections.py`, `subagent_runtime.py`, `work_stop_view.py`, `update_qualification.py`, `return_facts.py` (news).
+Code: `memory_floor.py` (the order), `start_frames.py` (the texts of the tools), `section_floor.py` (saving and shortening), `held_notes.py`; the short forms in `context_sections.py`, `subagent_runtime.py`, `work_stop_view.py`, `update_qualification.py`, `return_facts.py` (news).
 
 ### What I owe, and my tools
 

@@ -7,8 +7,9 @@ schemas of cold built-ins, unpinned extension skills, and unpinned MCP servers s
 The map is a pure function of the published catalogs, ``OUROBOROS_STANDING_TOOLS``, and the actor's
 schema visibility (``ToolRegistry.schemas()`` — NEVER ``callable_rows()`` or per-work ``tools[]``),
 ordered canonically and free of listing times and attempt errors, so Main, root tasks, and consciousness
-wakes read identical bytes in cached Block B (В31=B). A failing MCP server keeps its last complete
-listing; its health stays in the per-task capability notices.
+wakes read identical bytes in cached Block B (В31=B), as long as their starts hold the same frame of tools
+(``start_frames``). A failing MCP server keeps its last complete listing; its health stays in the per-task capability
+notices.
 
 Density follows the focus and the mode, as the reference books do:
 - Integrating focus in Low/Max:
@@ -374,10 +375,14 @@ def builtin_entries(text: str) -> List[str]:
     return entries
 
 
-def connection_views(registry: Any, *, helper: bool, voice: bool = False,
+def connection_views(registry: Any, *, helper: bool, voice: bool = False, light: bool = False,
                      budget_baseline: set[str] | None = None,
                      budget_tools: set[str] | None = None) -> Tuple[str, str]:
     """``(Low/Max text, Nano text)`` of this actor's map; an empty text when there is nothing to show.
+    ``light``: the Low/Max text of a start whose tool texts stepped aside (``start_frames.TOOL_FRAMES``), written for its
+    short tool list: every displaced built-in described whole, or, in the ``helper`` form, by name. That form then keeps one
+    description whole, that of ``chronicle_write``: it holds the rule of a lead, and a record written without that rule
+    in view has no first sentence to stand for it (``chronicle_lead``), so telling there would never make the room back.
 
     Pure function of ``registry.schemas()``, ``OUROBOROS_STANDING_TOOLS``, and published catalogs —
     never reads ``callable_rows()`` or per-work ``tools[]``, preserving prefix cache parity (В31=B).
@@ -397,7 +402,7 @@ def connection_views(registry: Any, *, helper: bool, voice: bool = False,
     pins = pinned_standing_names(schemas) if not voice else set()
     standing_non_mcp = {
         schema["function"]["name"]
-        for schema in select_tool_schemas(schemas, context_mode="max", standing=not voice).schemas
+        for schema in select_tool_schemas(schemas, context_mode="max", standing=not voice, light=light).schemas
         if not tool_namespace(schema["function"]["name"]).startswith("mcp_")
     }
     cold_builtins = sorted(
@@ -504,6 +509,10 @@ def connection_views(registry: Any, *, helper: bool, voice: bool = False,
             intro = ("Installed skill extensions available here."
                      + (_UNTRUSTED_FRAME if ext_groups else "")
                      + pointer)
+        if light and helper:
+            intro = "This window is small, so what describes my tools steps aside for my memory. " + intro
+            if teller := [s for s in cold_builtins if s["function"]["name"] == "chronicle_write"]:
+                sections += _builtin_cold_section(teller, helper=False)
         low_max = "\n".join(["## Connections", "", intro, *sections])
     else:
         low_max = ""
