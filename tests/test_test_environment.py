@@ -484,7 +484,16 @@ def test_an_isolated_shell_keeps_the_bundled_gits_helper_paths_and_no_other_git_
 def test_boundary_is_established_before_runtime_imports_in_nested_collection(tmp_path):
     root = tmp_path / "boundary"
     env = isolated_environment(root, REPO)
-    result = subprocess.run([suite_python(), "-c", "import tests.conftest\n" + _WRITE_ROOTS],
+    env.update(OUROBOROS_IN_WORKER="1", OUROBOROS_UI_LANGUAGE="ru")
+    probe = """
+import os
+assert os.environ['OUROBOROS_IN_WORKER'] == '1'
+assert os.environ['OUROBOROS_UI_LANGUAGE'] == 'ru'
+import tests.conftest
+assert 'OUROBOROS_IN_WORKER' not in os.environ
+assert 'OUROBOROS_UI_LANGUAGE' not in os.environ
+"""
+    result = subprocess.run([suite_python(), "-c", probe + _WRITE_ROOTS],
                             cwd=REPO, env=env, text=True, capture_output=True, timeout=120)
     assert result.returncode == 0, result.stderr
     paths = json.loads(result.stdout.splitlines()[-1])

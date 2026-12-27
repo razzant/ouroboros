@@ -851,7 +851,8 @@ if __name__ == "__main__":
 
 # Host-only fields never reach a provider (review 8, Fable): each key in ``HOST_ONLY_MESSAGE_KEYS`` is placed where the
 # host carries it, on a message row or inside a content block, and every send path's wire is read for it.
-from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY  # noqa: E402  (beside the test it parametrizes)
+from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY  # noqa: E402
+from ouroboros.llm_messages import HOST_ONLY_MESSAGE_KEYS  # noqa: E402
 
 _HOST_ROW_KEYS = frozenset({
     NATIVE_TOOL_FOLD_HOLD_KEY,
@@ -859,7 +860,6 @@ _HOST_ROW_KEYS = frozenset({
     "_stable_prefix_blocks", "_context_capsule", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_review_image_id", "_display", "cache_control",
 })
-from ouroboros.llm_messages import HOST_ONLY_MESSAGE_KEYS  # noqa: E402  (beside the test it parametrizes)
 
 _SEND_PATH_CASES = [case for case in _CASES if case["id"] in {
     "openrouter.dispatch.happy_path", "openai.dispatch.happy_path", "compatible.dispatch.happy_path",
@@ -867,51 +867,60 @@ _SEND_PATH_CASES = [case for case in _CASES if case["id"] in {
 }]
 
 
-def _carrying(key: str, base: list) -> list:
-    marker = {"text": "HOST-ONLY-MARK"}
-    if key in _HOST_ROW_KEYS:
-        return [*base, {"role": "assistant", "content": "An earlier answer.", key: marker},
-                {"role": "user", "content": "Go on."}]
-    return [*base, {"role": "user", "content": [{"type": "text", "text": "An earlier block.", key: marker}]}]
+def _carrying(keys: list[str], ordinary: str) -> list:
+    """Alternate roles so no adapter merges away a marked row or block."""
+    rows = [{"role": "user", "content": ordinary}]
+    for key in keys:
+        marker = {"text": f"HOST-ONLY-MARK[{key}]"}
+        visible = f"VISIBLE[{key}]"
+        if key in _HOST_ROW_KEYS:
+            rows.append({"role": "assistant", "content": visible, key: marker})
+            rows.append({"role": "user", "content": "Go on."})
+        else:
+            rows.append({"role": "assistant", "content": "An earlier answer."})
+            rows.append({"role": "user", "content": [{"type": "text", "text": visible, key: marker}]})
+    return rows
 
 
-@pytest.mark.parametrize("key", sorted(HOST_ONLY_MESSAGE_KEYS | {NATIVE_TOOL_FOLD_HOLD_KEY}))
-def test_no_send_path_carries_a_host_only_field(key, monkeypatch, install_http):
+def test_no_send_path_carries_a_host_only_field(subtests, monkeypatch, install_http):
     from ouroboros import llm_claudexor
     from tests.test_openai_responses import MODEL, _body, _install, _message
 
     assert len(_SEND_PATH_CASES) == 6
-    ordinary = json.dumps({"nested": [{key: "USER-DATA-MARK"}]})
-    user_data = [{"role": "user", "content": ordinary}]
+    keys = sorted(HOST_ONLY_MESSAGE_KEYS | {NATIVE_TOOL_FOLD_HOLD_KEY})
+    ordinary = json.dumps({"nested": [{key: "USER-DATA-MARK"} for key in keys]})
+    history = _carrying(keys, ordinary)
     wires = {}
     for case in _SEND_PATH_CASES:
         spec = copy.deepcopy(case["spec"])
-        spec["call"]["kwargs"]["messages"] = _carrying(key, spec["call"]["kwargs"]["messages"] + user_data)
+        spec["call"]["kwargs"]["messages"].extend(history)
         observed = _observe(spec)
-        assert observed.get("sends") and "raised" not in observed, case["id"]
+        assert "raised" not in observed and len(observed["sends"]) == 1, case["id"]
         wires[case["id"]] = json.dumps(observed["sends"], ensure_ascii=False)
-    claudexor = _carrying(key, [{"role": "user", "content": "Hi."}] + user_data)
+    native_history = [{"role": "user", "content": "Hi."}, *history]
     wires["claudexor"] = json.dumps(llm_claudexor._request(
-        {"source": "codex", "resolved_model": "fixture"}, claudexor, None, {}))
+        {"source": "codex", "resolved_model": "fixture"}, copy.deepcopy(native_history), None, {}))
     client = LLMClient(api_key="openai-fixture-key")
     sent = _install(monkeypatch, client, [_body(_message("Done.", "final_answer"))])
-    messages = _carrying(key, user_data)
-    original = copy.deepcopy(messages)
+    messages = copy.deepcopy(history)
     client.chat(messages=messages, model=MODEL, tools=[])
     assert len(sent) == 1 and sent[0]["input"]  # the actual responses.create input, past the shared dispatch
-    assert messages == original
+    assert messages == history
     wires["openai.responses"] = json.dumps(sent[0]["input"], ensure_ascii=False)
     from tests._ollama import OllamaHTTP, chat
 
     for stream in (False, True):
-        native = _carrying(key, [{"role": "user", "content": "Hi."}] + user_data)
-        before = copy.deepcopy(native)
+        native = copy.deepcopy(native_history)
         server = install_http(OllamaHTTP())
         chat(messages=native, stream=stream)
-        assert native == before
+        assert native == native_history
         assert len(server.posts) == 1
         wires[f"ollama/{stream}"] = json.dumps(server.posts)
     for path, wire in wires.items():
-        assert "HOST-ONLY-MARK" not in wire, (key, path)
-        assert key == "cache_control" or f'"{key}"' not in wire, (key, path)  # a cache mark is translated, not carried
-        assert json.dumps(ordinary)[1:-1] in wire, (key, path)  # same names in opaque user JSON stay byte-identical
+        with subtests.test(path=path, check="opaque user JSON"):
+            assert json.dumps(ordinary)[1:-1] in wire  # same names in opaque user JSON stay byte-identical
+        for key in keys:
+            with subtests.test(path=path, key=key):
+                assert f"VISIBLE[{key}]" in wire  # dropping the carrier would hide a leak
+                assert f"HOST-ONLY-MARK[{key}]" not in wire
+                assert key == "cache_control" or f'"{key}"' not in wire  # a cache mark is translated, not carried

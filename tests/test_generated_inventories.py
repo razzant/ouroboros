@@ -36,6 +36,11 @@ def layout():
 
 
 @pytest.fixture(scope="module")
+def ui_inventory():
+    return inv.build_ui_control_inventory()[0]
+
+
+@pytest.fixture(scope="module")
 def facades():
     scan = inv.scan_facade_bindings
     bindings = None
@@ -113,18 +118,16 @@ def test_facade_inventory_is_byte_identical(facades):
             assert cross_domain == (None if modules[leaf] == domain else modules[leaf]), (path, leaf)
 
 
-def test_ui_control_text_inventory_is_byte_identical():
-    _assert_identical(inv.UI_CONTROLS_OUT, inv.build_ui_control_inventory()[0])
+def test_ui_control_text_inventory_is_byte_identical(ui_inventory):
+    _assert_identical(inv.UI_CONTROLS_OUT, ui_inventory)
 
 
-def test_fixed_translated_selection_and_menu_actions_are_in_the_inventory():
-    text = inv.build_ui_control_inventory()[0]
-    assert "| Reply to quote | `btn btn-float btn-sm ui-hit-area chat-reply-selection-action`" in text
-    assert "| Select text | `(no class)` | modules/chat_row_menu.js |" in text
+def test_fixed_translated_selection_and_menu_actions_are_in_the_inventory(ui_inventory):
+    assert "| Reply to quote | `btn btn-float btn-sm ui-hit-area chat-reply-selection-action`" in ui_inventory
+    assert "| Select text | `(no class)` | modules/chat_row_menu.js |" in ui_inventory
 
 
-def test_inventory_lists_fixed_names_of_decorative_glyph_controls():
-    text = inv.build_ui_control_inventory()[0]
+def test_inventory_lists_fixed_names_of_decorative_glyph_controls(ui_inventory):
     for label, classes, rel in (
         ("More actions", "chat-plus-btn ui-hit-area", "modules/composer.js"),
         ("Move fallback up", "btn btn-default", "modules/model_roles.js"),
@@ -135,7 +138,7 @@ def test_inventory_lists_fixed_names_of_decorative_glyph_controls():
         ("Move widget: drag or use arrow keys", "btn btn-ghost btn-sm widgets-card-drag", "modules/widgets.js"),
         ("Close project thread", "shell-icon-control project-panel-close", "app.js"),
     ):
-        assert f"| [icon] {label} | `{classes}` | {rel} |" in text
+        assert f"| [icon] {label} | `{classes}` | {rel} |" in ui_inventory
 
 
 def test_inventory_does_not_treat_interpolated_words_as_a_decorative_glyph():
@@ -184,16 +187,15 @@ def test_row_menu_entries_are_listed_however_the_menu_is_built():
     assert interpolated == 0, "a computed entry label is counted, never invented"
 
 
-def test_the_row_menu_entries_the_source_has_are_in_the_generated_inventory():
+def test_the_row_menu_entries_the_source_has_are_in_the_generated_inventory(ui_inventory):
     """The tracked snapshot carries the English Reply row-menu action (PR #3759 moved it to the
     front of the menu) beside the menu's other fixed entries."""
-    text = inv.build_ui_control_inventory()[0]
     for row in ("| Reply | `(no class)` | modules/chat_row_menu.js | 1 |",
                 "| Open project | `(no class)` | modules/chat_row_menu.js | 1 |",
                 "| Resume | `(no class)` | modules/chat_row_menu.js | 1 |",
                 "| Pause | `(no class)` | modules/chat_row_menu.js | 1 |",
                 "| Copy | `(no class)` | modules/chat_row_menu.js | 2 |"):
-        assert row in text, row
+        assert row in ui_inventory, row
 
 
 def test_ui_control_scan_lists_fixed_text_and_only_counts_the_rest():
