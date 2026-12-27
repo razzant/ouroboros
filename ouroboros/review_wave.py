@@ -394,9 +394,22 @@ def worker_unstarted(entry, slot, retry_state, pending_attempts, usage_ctx, resu
     release_review_operation(entry)
 
 
-def start_observed(fn, *args, unstarted=None, name=None, done=None, report_uncaught: bool = False):
-    """Start ``fn(*args)`` in its own daemon thread under a copy of this context; return its future
-    (``done``, when the caller already holds it to handle a start that raises).
+def copy_review_context() -> contextvars.Context:
+    """Copy the caller's context (usage scope, fence, wait owner, settings, deadlines) for a
+    review thread that may outlive its tool call, clearing invocation-scoped tool custody
+    bindings that would otherwise pin the turn's ``ToolContext``."""
+    from ouroboros.owner_pause import _TOOL_OPERATION
+
+    copied = contextvars.copy_context()
+    copied.run(_TOOL_OPERATION.set, None)
+    return copied
+
+
+def start_observed(fn, *args, unstarted=None, name=None, done=None, report_uncaught: bool = False,
+                   context: contextvars.Context | None = None):
+    """Start ``fn(*args)`` in its own daemon thread under ``context`` (default: a copy of this
+    context); return its future (``done``, when the caller already holds it to handle a start that
+    raises).
 
     A caller waiting on the future never joins the thread: interrupted, it leaves at once while
     the producer goes on to settle into custody, and process exit does not wait for it either."""
@@ -414,7 +427,8 @@ def start_observed(fn, *args, unstarted=None, name=None, done=None, report_uncau
         else:
             done.set_result(result)
 
-    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True,
+    run_context = contextvars.copy_context() if context is None else context
+    thread = threading.Thread(target=run_context.run, args=(run,), daemon=True,
                               name=name or f"ouroboros-review-observed-{getattr(fn, '__name__', 'call')}")
     try:
         thread.start()
@@ -430,14 +444,14 @@ def start_observed(fn, *args, unstarted=None, name=None, done=None, report_uncau
     return done
 
 
-def run_review_coroutine(coro, leave=None):
+def run_review_coroutine(coro, leave=None, *, context: contextvars.Context | None = None):
     """Run a review coroutine from synchronous code: its loop always runs in its own thread, and
     a failure of the started run is its result, never a reason to run it again. A caller leaving
     while the run still goes, from its start or its wait, calls ``leave(run)`` before its own
     unwinding and never joins; a run it can still cancel has sent nothing and never will."""
     run = concurrent.futures.Future()
     try:
-        return start_observed(asyncio.run, coro, unstarted=coro.close, done=run).result()
+        return start_observed(asyncio.run, coro, unstarted=coro.close, done=run, context=context).result()
     finally:
         if run.cancel():
             coro.close()
@@ -450,7 +464,7 @@ _DETACHED, _DETACHED_LOCK = {}, threading.Lock()
 
 class ReviewCallView:
     """The caller's live ctx while it waits on its started review run (normal path: every read
-    and write is the caller's own), then a shallow copy of that call once the caller has left."""
+    and write is the caller's own), then an allowlisted snapshot of that call once the caller has left."""
 
     def __init__(self, ctx):
         object.__setattr__(self, "_target", ctx)
@@ -464,11 +478,23 @@ class ReviewCallView:
     def __copy__(self):  # a collector's copy isolates itself from this call as ``copy.copy(ctx)`` does
         return copy.copy(object.__getattribute__(self, "_target"))
 
+    def _live_weak_target(self):
+        # Before detach_review_call swaps _target to an allowlisted SimpleNamespace, expose the
+        # underlying live ToolContext so a released ReviewUsageProxy still sees same-turn updates
+        # after this temporary view returns.
+        return object.__getattribute__(self, "_target")
+
 
 def detach_review_call(view, task_id, checkout, run):
-    """The caller left a started run: keep its call (stamp, reserved roster, results) as it was
-    at leaving, apart from the next call on the same ctx, and keep its checkout read until it ends."""
-    call = copy.copy(object.__getattribute__(view, "_target"))
+    """The caller left a started run: keep only its allowlisted review/custody state (stamp,
+    reserved roster, results) apart from the next call on the same ctx, dropping all turn-scoped
+    transcript/registry/agent bindings by construction, and keep its checkout read until it ends."""
+    from ouroboros.review_dispatch import snapshot_review_context
+
+    call = snapshot_review_context(object.__getattribute__(view, "_target"), include_call_state=True)
+    stamp = getattr(call, "_review_paid_stamp", None)
+    if callable(getattr(stamp, "release_live_context", None)):
+        stamp.release_live_context()
     object.__setattr__(view, "_target", call)
     if not checkout:
         return

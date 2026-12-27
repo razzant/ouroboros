@@ -44,7 +44,7 @@ def invocation_outcome(source: Any, name: str, operation_id: str = "", *, future
     bound = owner is not None and owner.task_id == task and not owner.closed
     return {"not_started": True, "operation_id": operation_id or uuid.uuid4().hex,
             "claim_root": root, "claim_task": task, "task_id": task, "root_task_id": tree,
-            "tool": name, "claimed_at": utc_now_iso(), "source": source,
+            "tool": name, "claimed_at": utc_now_iso(), "task_lifecycle_bound": getattr(source, "task_lifecycle_bound", None),
             "local_owner": ({"pid": os.getpid(), "process_birth": owner.answer_owner_birth,
                              "task_attempt": owner.attempt} if bound else {}),
             "owner_proof": owner_proof(),
@@ -139,7 +139,7 @@ def retain_invocation(outcome: dict, update=None) -> None:
                 holder = outcome["root_task_id"]
             outcome["claim_task"] = holder
             if not exists(root, holder):
-                if getattr(outcome["source"], "task_lifecycle_bound", None) is not False:
+                if outcome.get("task_lifecycle_bound") is not False:
                     raise OwnerPauseRefused("owner_pause_authority_unreadable")
                 return
         outcome["durable_attempted"] = True  # an unknown COMMIT still needs settlement

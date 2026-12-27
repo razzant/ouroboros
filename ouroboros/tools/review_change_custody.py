@@ -533,7 +533,7 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
     (``settle_completed_round``): an explicit repeat after a wave without a verdict
     is a new physical attempt, while open or unknown custody is still collected and a
     usable verdict was already reused by the ledger (``reuse_or_none``)."""
-    from ouroboros.review_dispatch import ReviewPaidStamp
+    from ouroboros.review_dispatch import ReviewPaidStamp, ReviewUsageProxy
     from ouroboros.review_state import (
         checkpoint_pending_review_invocation, make_repo_key, mark_review_attempt_paid, settle_completed_round,
         update_state,
@@ -546,9 +546,10 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
     identity = {"repo_key": make_repo_key(wave.root), "tool_name": _tool_name(wave), "task_id": task_id}
     if getattr(wave, "rejoin", None) is None:
         settle_completed_round(ctx, drive, review_retry_key=wave.retry_key, **identity)
+    stamp_ctx = ctx if isinstance(ctx, ReviewUsageProxy) else ReviewUsageProxy(ctx)
 
     def _record(*, paid: bool) -> None:
-        reserved = getattr(ctx, "_review_reserved_roster", None)
+        reserved = getattr(stamp_ctx, "_review_reserved_roster", None)
         reserved = reserved if isinstance(reserved, dict) else {}
         triad = copy.deepcopy(list(reserved.get("multi_model_review") or []))
 
@@ -556,7 +557,7 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
             number = holder["attempt"] or state.next_attempt_number(
                 identity["repo_key"], identity["tool_name"], task_id)
             state.record_attempt(attempt_record(
-                wave, ctx, status="reviewing", phase="review", paid=paid, attempt=number,
+                wave, stamp_ctx, status="reviewing", phase="review", paid=paid, attempt=number,
                 late_result_pending=not paid, triad_raw_results=triad))
             holder["attempt"] = number
 
@@ -581,13 +582,13 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
         if not holder["attempt"] or holder["paid"]:
             return []
         words = f"its review record could not be opened ({cause}); no seat was sent"
-        reserved = getattr(ctx, "_review_reserved_roster", None)
+        reserved = getattr(stamp_ctx, "_review_reserved_roster", None)
         unsent = [{**row, "status": "not_dispatched", "operation_state": "not_dispatched", "late_result_pending": False,
                    "failure_code": "", "error": words, "reported_cause": words, "cost_usd": 0.0}
                   for row in copy.deepcopy(list((reserved if isinstance(reserved, dict) else {}).get("multi_model_review") or []))]
         try:
             update_state(drive, lambda state: state.record_attempt(attempt_record(
-                wave, ctx, status="failed", phase="infra", paid=False, attempt=holder["attempt"],
+                wave, stamp_ctx, status="failed", phase="infra", paid=False, attempt=holder["attempt"],
                 late_result_pending=False, block_reason="infra_failure",
                 block_details=f"The review record could not be opened before any seat was sent ({cause}).",
                 triad_raw_results=unsent)))
@@ -596,8 +597,9 @@ def install_paid_stamp(ctx: Any, wave: Any) -> Dict[str, int]:
             return []
         return unsent
 
-    ctx._review_paid_stamp = ReviewPaidStamp(_write, fail_closed=True, reserve=opened_reservation(
-        ctx, wave, lambda: _record(paid=False), _withdraw))
+    ctx._review_paid_stamp = ReviewPaidStamp(
+        _write, fail_closed=True, on_release=stamp_ctx.release_live_context,
+        reserve=opened_reservation(stamp_ctx, wave, lambda: _record(paid=False), _withdraw))
     ctx._review_pending_invocation_checkpoint = _checkpoint
     return holder
 
@@ -847,8 +849,10 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
     request.reconcile_only = True
     # Every physical collector can outlive this drain, including an unselected same-key replay whose wave leaves.
     # Only the execution of a seat returned by this call may enter its author's per-call projection.
+    from ouroboros.review_dispatch import live_progress_ctx_ref
     collector = copy.copy(ctx)
     collector._last_review_slot_executions = {}
+    collector._live_progress_ctx_ref = live_progress_ctx_ref(ctx)
     if continuation:
         collector._review_receptive_continuation = True  # This exact pending invocation, not a cold read.
         collector._review_continuation_first_send_only = first_send_only

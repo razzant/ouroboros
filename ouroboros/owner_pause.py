@@ -1253,7 +1253,7 @@ def tool_handoff(source: Any, name: str):
         raise
     finally:
         with outcome["phase_lock"]:
-            outcome["closed"] = True
+            outcome["closed"], outcome["admission_context"] = True, None
             if refusal is not None:
                 # Snapshot with closure, not before a competing admitted start.
                 refusal.invocation_not_started = outcome.get("not_started") is True

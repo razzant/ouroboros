@@ -118,6 +118,7 @@ from ouroboros.outcomes import OUTCOME_TIER_BEST_EFFORT, OUTCOME_TIER_BLOCKED, O
 from ouroboros.review_dispatch import (  # noqa: E402,F401 — re-exports
     PLAN_SLOT_ID_PREFIX,
     ReviewPaidStamp,
+    ReviewUsageProxy,
     SCOPE_SLOT_ID_PREFIX,
     SLOT_ID_PREFIX,
     slot_id_for_row,
@@ -316,23 +317,29 @@ class ReviewCoordinator:
             from ouroboros import config
 
             self.drive_root = pathlib.Path(config.DATA_DIR)
-        self.usage_ctx = usage_ctx
+        self._owns_usage_proxy = usage_ctx is not None and not isinstance(usage_ctx, ReviewUsageProxy)
+        self.usage_ctx = ReviewUsageProxy(usage_ctx) if self._owns_usage_proxy else usage_ctx
         # This call's own ledger (``review_price.note_send``), held now with its stamp: a worker admitted later, after
         # mail released its author or an identical reissue installed another, still notes into this call's.
-        self._continuation_sends = getattr(usage_ctx, "_review_continuation_sends", None)
-        paid_stamp = getattr(usage_ctx, "_review_paid_stamp", None)
-        self._review_paid_stamp = (
-            paid_stamp
-            if isinstance(paid_stamp, ReviewPaidStamp) or not callable(paid_stamp)
-            else ReviewPaidStamp(
-                paid_stamp,
-                fail_closed=bool(getattr(paid_stamp, "fail_closed", False)),
-            )
-        )
+        self._continuation_sends = getattr(self.usage_ctx, "_review_continuation_sends", None)
+        stamp = getattr(usage_ctx, "_review_paid_stamp", None)
+        self._review_paid_stamp = (stamp if isinstance(stamp, ReviewPaidStamp) or not callable(stamp)
+                                   else ReviewPaidStamp(stamp, fail_closed=bool(getattr(stamp, "fail_closed", False))))
 
     def run(self, request: ReviewRequest, slots: List[ReviewSlot], *,
             bind_pending_invocation: Callable[[str, str, str, bool], None] | None = None,
             reserved_operations: Dict[str, str] | None = None) -> ReviewRunResult:
+        try:
+            return self._run_impl(request, slots, bind_pending_invocation=bind_pending_invocation,
+                                  reserved_operations=reserved_operations)
+        finally:
+            if self._owns_usage_proxy:
+                self.usage_ctx.release_live_context()
+            if isinstance(self._review_paid_stamp, ReviewPaidStamp):
+                self._review_paid_stamp.release_live_context()
+
+    def _run_impl(self, request: ReviewRequest, slots: List[ReviewSlot], *,
+                  bind_pending_invocation=None, reserved_operations=None) -> ReviewRunResult:
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
 
@@ -587,7 +594,10 @@ class ReviewCoordinator:
         from ouroboros.review_seat_outcome import answer_received
 
         executor.answer_observer = lambda: answer_received(self.usage_ctx, request, slot)
-        executor.progress_observer = getattr(self.usage_ctx, "emit_progress_fn", None)
+        executor.progress_observer = (
+            (lambda text, **kw: fn(text, **kw) if callable(fn := getattr(self.usage_ctx, "emit_progress_fn", None)) else None)
+            if self.usage_ctx is not None else None
+        )
         executor.usage_observer = lambda usage: self._emit_usage(request, slot, usage, prompt_chars=executor.prompt_chars())
         executor._logical_deadline_monotonic = logical_deadline_monotonic
         executor._first_send_only = bool(getattr(self.usage_ctx, "_review_continuation_first_send_only", False))

@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import logging
 import threading
+import weakref
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from ouroboros.physical_attempt_context import (
@@ -75,15 +77,26 @@ class ReviewPaidStamp:
     def __init__(
         self, write: Callable[[], None], *, fail_closed: bool = False,
         reserve: Callable[[], None] | None = None,
+        on_release: Callable[[], None] | None = None,
     ) -> None:
-        self._write = write
+        self._write: Callable[[], None] | None = write
         # The wave's roster row, written before any worker starts; ``write`` then
         # adds only the paid fact to it at the first physical send.
         self.reserve = reserve
+        self._on_release = on_release
         self._lock = threading.Lock()
+        self._release_lock = threading.Lock()
         self.fail_closed = bool(fail_closed)
         self._failure: Exception | None = None
         self.fired = False
+
+    def release_live_context(self) -> None:
+        """Drop live turn context references held by stamp closures without waiting on an in-flight write."""
+        with self._release_lock:
+            release = self._on_release
+            self._on_release = None
+        if callable(release):
+            release()
 
     def __call__(self) -> None:
         with self._lock:
@@ -93,15 +106,19 @@ class ReviewPaidStamp:
                     raise RuntimeError(str(self._failure)) from self._failure
                 return
             try:
-                self._write()
+                write = self._write
+                if write is not None:
+                    write()
             except ReviewStampControlRefused:
                 raise  # No paid write; this seat's expired authority does not govern the others.
             except BaseException as exc:
                 self.fired = True
+                self._write = None
                 if isinstance(exc, Exception):
                     self._failure = exc
                 raise
             self.fired = True
+            self._write = None
 
 
 def invoke_late_review_paid_stamp(stamp: Any, *, error: BaseException | None = None) -> bool:
@@ -349,3 +366,194 @@ def review_reconciliation_identity(request: Any, slots: list, *, root_task_id: s
         **supplied,
         "root_task_id": str(root_task_id), "task_attempt": getattr(request, "task_attempt", None),
     }
+
+
+def _noop_emit_progress(_text: str = "", **_kw: Any) -> None:
+    return None
+
+
+def _weak_emit_progress(ctx_ref: Any) -> Callable[..., Any]:
+    """Forward late progress while the originating ToolContext is still alive; no-op once collected."""
+    def _emit(text: str = "", **kw: Any) -> Any:
+        target = ctx_ref() if ctx_ref is not None else None
+        fn = getattr(target, "emit_progress_fn", None) if target is not None else None
+        return fn(text, **kw) if callable(fn) else None
+
+    return _emit
+
+
+def _weak_target_for_release(target: Any) -> Any:
+    """Resolve the underlying live context for weak-referencing after wave exit."""
+    resolver = getattr(target, "_live_weak_target", None)
+    return resolver() if callable(resolver) else target
+
+
+def live_progress_ctx_ref(ctx: Any) -> weakref.ReferenceType | None:
+    """Weak-reference the originating turn ``ToolContext`` behind ``ctx``, preserving an
+    already-recorded ref across nested ``copy.copy`` collectors and unwrapping ``ReviewCallView``."""
+    existing = getattr(ctx, "_live_progress_ctx_ref", None)
+    if isinstance(existing, weakref.ReferenceType):
+        return existing
+    owner = _weak_target_for_release(ctx)
+    try:
+        return weakref.ref(owner)
+    except TypeError:
+        return None
+
+
+_REVIEW_USAGE_SNAPSHOT_ATTRS = (
+    "drive_root",
+    "budget_drive_root",
+    "repo_dir",
+    "serving_repo_dir",
+    "system_repo_dir",
+    "workspace_root",
+    "branch_dev",
+    "project_id",
+    "task_id",
+    "root_task_id",
+    "task_attempt",
+    "task_started_at",
+    "execution_id",
+    "task_lifecycle_bound",
+    "current_chat_id",
+    "server_usage_bus",
+    "event_queue",
+    "pending_events",
+    "_review_continuation_sends",
+    "_review_continuation_first_send_only",
+    "_review_continuation_seats",
+    "_review_settled_attempts",
+    "_review_pending_invocations",
+    "_review_detached_operations",
+    "_review_custody_lost",
+    "_last_review_slot_executions",
+    "_review_receptive_continuation",
+    "_current_review_contract_fingerprint",
+    "_current_review_retry_key",
+    "_current_review_tool_name",
+    "_current_review_attempt_number",
+    "_current_review_rebuttal_sha256",
+    "_current_review_record_id",
+    "_review_reconcile_only",
+    "_review_read_only",
+    "_review_reserved_roster",
+    "_pending_review_attempt",
+    "_review_frozen_rows",
+    "_review_frozen_scope_raw",
+    "_review_live_join_only",
+    "_last_triad_raw_results",
+    "_last_scope_raw_result",
+)
+
+_REVIEW_DETACHED_CALL_EXTRA_ATTRS = (
+    "_review_paid_stamp",
+    "_review_pending_invocation_checkpoint",
+    "_review_reserved_operations",
+)
+
+_REVIEW_LATE_CONTAINERS = (
+    ("_review_settled_attempts", dict),
+    ("_review_pending_invocations", dict),
+    ("_review_detached_operations", list),
+)
+
+
+def snapshot_review_context(live: Any, *, include_call_state: bool = False) -> SimpleNamespace:
+    """Copy only allowlisted review/custody fields off a live ``ToolContext``.
+
+    Turn-scoped state (``messages``, ``_schema_reference_registry``, ``context_fit_plan``,
+    agent callbacks, waiter handles, and any future dynamic attributes) is excluded by
+    construction. ``emit_progress_fn`` forwards weakly while an originating context (when
+    recorded via ``_live_progress_ctx_ref``) is still alive and becomes a no-op once collected,
+    so an outliving seat never pins ``Agent`` while durable ledger/plan/mailbox settlement
+    continues normally.
+    """
+    progress_ref = None if include_call_state else getattr(live, "_live_progress_ctx_ref", None)
+    emitter = _weak_emit_progress(progress_ref) if isinstance(progress_ref, weakref.ReferenceType) else _noop_emit_progress
+    snapshot = SimpleNamespace(emit_progress_fn=emitter)
+    names = _REVIEW_USAGE_SNAPSHOT_ATTRS + (_REVIEW_DETACHED_CALL_EXTRA_ATTRS if include_call_state else ())
+    for name in names:
+        if hasattr(live, name):
+            setattr(snapshot, name, getattr(live, name))
+    meta = getattr(live, "task_metadata", None)
+    if isinstance(meta, dict):
+        snapshot.task_metadata = dict(meta)
+    return snapshot
+
+
+class ReviewUsageProxy:
+    """Forward ``usage_ctx`` while a review wave runs; drop the strong reference afterwards.
+
+    While ``ReviewCoordinator.run`` executes, reads and writes reach the live context directly.
+    Once ``run`` returns, ``release_live_context`` drops the strong reference and keeps only a
+    weak reference plus an allowlisted snapshot of review/custody fields (never ``messages``,
+    registry/agent references, or other heavy turn state). Same-turn callers keep seeing
+    mutations (and live ``emit_progress_fn``) through the weak reference; once the turn ends
+    and ``ToolContext`` is collected, an outliving review worker settles against the snapshot
+    with a no-op progress emitter (matching ``TaskModelWait.close()`` clearing
+    ``reply_wait.emit_progress``) without pinning the ended turn.
+    """
+
+    def __init__(self, target: Any) -> None:
+        object.__setattr__(self, "_lock", threading.RLock())
+        object.__setattr__(self, "_live", target)
+        try:
+            ref = weakref.ref(target)
+        except TypeError:
+            ref = None
+        object.__setattr__(self, "_weak", ref)
+        object.__setattr__(self, "_detached", None)
+
+    def _active_target(self) -> Any:
+        with object.__getattribute__(self, "_lock"):
+            live = object.__getattribute__(self, "_live")
+            if live is not None:
+                return live
+            ref = object.__getattribute__(self, "_weak")
+            if ref is not None:
+                alive = ref()
+                if alive is not None:
+                    return alive
+            return object.__getattribute__(self, "_detached")
+
+    def release_live_context(self) -> None:
+        with object.__getattribute__(self, "_lock"):
+            live = object.__getattribute__(self, "_live")
+            if live is None:
+                return
+            weak_target = _weak_target_for_release(live)
+            try:
+                ref = weakref.ref(weak_target)
+            except TypeError:
+                ref = None
+            if ref is None:
+                # Non-weakrefable context stubs (e.g. SimpleNamespace) cannot be reached via
+                # weakref after release, so pre-bind shared late-custody containers on live
+                # before snapshotting: late settlements still land on the caller's context
+                # while the snapshot holds zero reference back to live or its turn transcript.
+                for attr, factory in _REVIEW_LATE_CONTAINERS:
+                    if not isinstance(getattr(live, attr, None), factory):
+                        try:
+                            setattr(live, attr, factory())
+                        except (AttributeError, TypeError):
+                            pass
+            snapshot = snapshot_review_context(live)
+            object.__setattr__(self, "_weak", ref)
+            object.__setattr__(self, "_detached", snapshot)
+            object.__setattr__(self, "_live", None)
+
+    def __getattr__(self, name: str) -> Any:
+        target = self._active_target()
+        if target is None:
+            raise AttributeError(name)
+        return getattr(target, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        with object.__getattribute__(self, "_lock"):
+            target = self._active_target()
+            if target is not None:
+                setattr(target, name, value)
+            detached = object.__getattribute__(self, "_detached")
+            if detached is not None and target is not detached and name in _REVIEW_USAGE_SNAPSHOT_ATTRS:
+                setattr(detached, name, value)

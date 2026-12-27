@@ -192,7 +192,7 @@ def _install_paid_dispatch_stamp(
     after dispatch keeps the paid fact (write-ahead). The coordinator captures
     ``ctx._review_paid_stamp`` and each route executor invokes that exact object
     at its point of no return."""
-    from ouroboros.review_dispatch import ReviewPaidStamp
+    from ouroboros.review_dispatch import ReviewPaidStamp, ReviewUsageProxy
     from ouroboros.review_state import (
         checkpoint_pending_review_invocation, load_state, make_repo_key, mark_review_attempt_paid)
 
@@ -206,13 +206,14 @@ def _install_paid_dispatch_stamp(
     reserved_tool_name = _current_review_tool_name(ctx)
     reserved_task_id = str(getattr(ctx, "task_id", "") or "")
     drive = pathlib.Path(ctx.drive_root)
+    stamp_ctx = ctx if isinstance(ctx, ReviewUsageProxy) else ReviewUsageProxy(ctx)
 
     def _record(*, paid: bool) -> None:
         nonlocal reserved_attempt_number, reserved_repo_key, reserved_retry_key
-        retry_key = str(getattr(ctx, "_current_review_retry_key", "") or "")
+        retry_key = str(getattr(stamp_ctx, "_current_review_retry_key", "") or "")
         if not retry_key:
             raise RuntimeError("commit review paid write-ahead has no retry identity")
-        reserved = getattr(ctx, "_review_reserved_roster", None)
+        reserved = getattr(stamp_ctx, "_review_reserved_roster", None)
         triad_rows = (
             copy.deepcopy(reserved.get("multi_model_review") or [])
             if isinstance(reserved, dict)
@@ -233,7 +234,7 @@ def _install_paid_dispatch_stamp(
             )
         )
         _record_commit_attempt(
-            ctx,
+            stamp_ctx,
             commit_message,
             "reviewing",
             duration_sec=time.time() - commit_start,
@@ -241,13 +242,13 @@ def _install_paid_dispatch_stamp(
             pre_review_fingerprint=pre_fingerprint.get("fingerprint", ""),
             fingerprint_status="pending",
             paid=paid,
-            rebuttal_sha256=str(getattr(ctx, "_current_review_rebuttal_sha256", "") or ""),
+            rebuttal_sha256=str(getattr(stamp_ctx, "_current_review_rebuttal_sha256", "") or ""),
             review_contract_fingerprint=str(
-                getattr(ctx, "_current_review_contract_fingerprint", "") or ""
+                getattr(stamp_ctx, "_current_review_contract_fingerprint", "") or ""
             ),
             review_retry_key=retry_key,
             late_result_pending=(
-                roster_pending or bool(getattr(ctx, "_review_reconcile_only", False))
+                roster_pending or bool(getattr(stamp_ctx, "_review_reconcile_only", False))
             ),
             triad_raw_results=triad_rows,
             scope_raw_result=(
@@ -257,10 +258,10 @@ def _install_paid_dispatch_stamp(
             _bind_owner=True,
         )
         recorded = load_state(drive).latest_attempt_for(
-            repo_key=make_repo_key(pathlib.Path(ctx.repo_dir)),
-            tool_name=_current_review_tool_name(ctx),
-            task_id=str(getattr(ctx, "task_id", "") or ""),
-            attempt=int(getattr(ctx, "_current_review_attempt_number", 0) or 0),
+            repo_key=make_repo_key(pathlib.Path(stamp_ctx.repo_dir)),
+            tool_name=_current_review_tool_name(stamp_ctx),
+            task_id=str(getattr(stamp_ctx, "task_id", "") or ""),
+            attempt=int(getattr(stamp_ctx, "_current_review_attempt_number", 0) or 0),
         )
         if recorded is None or (paid and not recorded.paid) or recorded.review_retry_key != retry_key:
             raise RuntimeError("commit review paid write-ahead could not be verified")
@@ -284,7 +285,7 @@ def _install_paid_dispatch_stamp(
                 raise RuntimeError("commit review custody roster could not be verified")
         reserved_attempt_number = int(recorded.attempt or 0)
         reserved_retry_key = retry_key
-        reserved_repo_key = make_repo_key(pathlib.Path(ctx.repo_dir))
+        reserved_repo_key = make_repo_key(pathlib.Path(stamp_ctx.repo_dir))
 
     def _write() -> None:
         if reserved_attempt_number:  # the reserved or rejoined row: only the paid fact, whenever the first send happens
@@ -293,10 +294,11 @@ def _install_paid_dispatch_stamp(
                                      review_retry_key=reserved_retry_key)
         else:  # nothing reserved or rejoined: this call's own row
             _record(paid=True)
-        note_paid_code_wave(ctx, drive, repo_key=reserved_repo_key, tool_name=reserved_tool_name,
+        note_paid_code_wave(stamp_ctx, drive, repo_key=reserved_repo_key, tool_name=reserved_tool_name,
                             task_id=reserved_task_id, attempt=reserved_attempt_number)
 
-    ctx._review_paid_stamp = ReviewPaidStamp(_write, fail_closed=True, reserve=lambda: _record(paid=False))
+    ctx._review_paid_stamp = ReviewPaidStamp(
+        _write, fail_closed=True, on_release=stamp_ctx.release_live_context, reserve=lambda: _record(paid=False))
 
     def _checkpoint_pending_invocation(
         *, surface: str, slot_id: str, operation_id: str, invocation_id: str,
@@ -330,6 +332,8 @@ def _reconcile_and_clear_review_roster(ctx: ToolContext) -> None:
 
             reconcile_reserved_review_roster(ctx, reserved_roster)
     finally:
+        if callable(release := getattr(getattr(ctx, "_review_paid_stamp", None), "release_live_context", None)):
+            release()
         ctx._review_paid_stamp = None
         ctx._review_pending_invocation_checkpoint = None
         ctx._review_reserved_roster = None

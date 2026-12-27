@@ -385,8 +385,12 @@ def _published_tool_result(ctx: Any, sentinel: object) -> object:
 
 
 def _restore_tool_result_sidecar(token: Token) -> None:
-    """Restore the enclosing invocation's context-local sidecar."""
+    """Restore the enclosing invocation's context-local sidecar and drop its ctx reference."""
+    active = _TOOL_RESULT_STATE.get()
     _TOOL_RESULT_STATE.reset(token)
+    if active is not None and active is not token.old_value:
+        active.ctx = None
+        active.result = active.sentinel
 
 
 def publish_no_effect(ctx: Any, result: str | ToolResult, *, tool_name: str = "") -> str:

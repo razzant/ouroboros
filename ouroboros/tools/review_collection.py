@@ -435,7 +435,8 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     from ouroboros.review_ledger import ledger_root, load_record, open_additional_seats, revise_record
     from ouroboros.review_session_usage import with_open_gaps
     from ouroboros.review_state_records import ReviewStateLockError
-    from ouroboros.review_wave import review_wave_scope, start_observed
+    from ouroboros.review_dispatch import ReviewPaidStamp, live_progress_ctx_ref
+    from ouroboros.review_wave import copy_review_context, review_wave_scope, start_observed
     from ouroboros.store import StoreError
     from ouroboros.tool_custody import hold_invocation
     from ouroboros.tools.review_change import review_result
@@ -486,6 +487,7 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
         release_recorded_frames(ctx, attempt, record)  # settled while its author was away: the frames' copies go
         return result
     collector = copy.copy(ctx)
+    collector._live_progress_ctx_ref = live_progress_ctx_ref(ctx)
     collector._pending_review_attempt = attempt
     collector._current_review_retry_key = attempt.review_retry_key
     collector._review_detached_operations = []
@@ -497,7 +499,6 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     if attempt.tool_name != "commit_reviewed":  # a commit's collection keeps its own gate's stamp
         # A carried start this collection may send first pays the reserved row it collects, once, before that POST: its
         # coordinates are this row's, taken now, and a row gone or rekeyed refuses the send (``mark_review_attempt_paid``).
-        from ouroboros.review_dispatch import ReviewPaidStamp
         from ouroboros.review_state import mark_review_attempt_paid
         owed = not read_only and not attempt.paid and attempt.task_id == str(ctx.task_id)
         collector._review_paid_stamp = ReviewPaidStamp(partial(
@@ -520,7 +521,7 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
             return {**raw, "slot_id": seat.slot.slot_id, "parts": list(seat.parts),
                     "model": raw.get("model") or raw.get("model_id"),
                     "raw_text": raw.get("raw_text") or raw.get("text") or ""}
-        futures = [start_observed(collect_seat, seat, hold := hold_invocation(), unstarted=hold) for seat in panel.seats]
+        futures = [start_observed(collect_seat, seat, hold := hold_invocation(), unstarted=hold, context=copy_review_context()) for seat in panel.seats]
         seats = [future.result() for future in futures]
     coordinates = {"record_id": record["record_id"], "drive_root": str(ctx.drive_root),
                    "canonical_root": str(ledger_root(ctx)), "retry_key": attempt.review_retry_key}

@@ -913,3 +913,694 @@ class _Entered:
 
     def __exit__(self, *exc):
         return self.scope.__exit__(*exc)
+
+
+class _WeakrefableTranscript(list):
+    """Plain list subclass so weakref.ref can observe when a turn transcript is collected."""
+
+
+def test_outliving_review_releases_turn_context_and_transcript_while_keeping_wall_origin(env, tmp_path, monkeypatch):
+    """When a review outlives its turn, TaskModelWait.close(), ReviewUsageProxy and ReviewPaidStamp
+    drop ToolContext/agent/messages while preserving task_started_at on started_wall so
+    execution_window_bounds survives machine sleep without mocking the remainder."""
+    import gc
+    import weakref
+    from ouroboros import deadline_utils
+    from ouroboros.tools.review_change_custody import install_paid_stamp
+    from ouroboros.tools.tool_context import ToolContext
+
+    f = env
+    started_wall = 1_700_000_000.0
+
+    class _TempAgent:
+        """Models a temporary Presence agent whose emit_progress_fn closes over self -> tools -> ctx."""
+
+        def __init__(self, ctx):
+            self.tools = SimpleNamespace(_ctx=ctx)
+            self.seen = []
+
+        def emit_progress(self, text, **_kw):
+            self.seen.append((text, self.tools._ctx.task_id))
+
+    def _run_turn():
+        transcript = _WeakrefableTranscript([{"role": "user", "content": "x" * 4096}])
+        ctx = ToolContext(
+            repo_dir=tmp_path,
+            drive_root=f.root,
+            task_id=TASK,
+            event_queue=f.events,
+            messages=transcript,
+        )
+        ctx.task_attempt = 1
+        ctx.budget_drive_root = f.root
+        ctx.task_started_at = started_wall
+        agent = _TempAgent(ctx)
+        ctx.emit_progress_fn = agent.emit_progress
+
+        # Install a real review_change/result ReviewPaidStamp closing over the wave's context.
+        wave = SimpleNamespace(
+            root=tmp_path,
+            request=SimpleNamespace(surface="result"),
+            rejoin=None,
+            retry_key="outlive-transcript-free",
+            reuse_key="reuse-outlive",
+            record_id="rec-outlive-1",
+            label="result review",
+            root_task_id=TASK,
+            rebuttal_sha="",
+            contract_fp="fp-1",
+            frozen=SimpleNamespace(diff_sha="sha-outlive"),
+            panel=SimpleNamespace(facts={}),
+        )
+        install_paid_stamp(ctx, wave)
+        stamp = ctx._review_paid_stamp
+        assert callable(stamp.reserve)
+        req = ReviewRequest(
+            surface="multi_model_review",
+            task_id=TASK,
+            goal="goal",
+            subject="complete answer",
+            messages=["complete answer"],
+            retry_key="outlive-transcript-free",
+            drain_deadline=time.monotonic(),
+        )
+        with _parent(f, execution_timeout_sec=600) as parent:
+            parent.tool_context = ctx
+            parent.reply_wait.emit_progress = agent.emit_progress
+            run = run_review_request(req, slots=[_slot()], drive_root=f.root, usage_ctx=ctx, llm=f.model)
+            row = until(lambda: _rows(f.root))[0]
+        return (
+            row["review_operation"]["owner_id"],
+            row["wait_id"],
+            run,
+            stamp,
+            weakref.ref(ctx),
+            weakref.ref(agent),
+            weakref.ref(transcript),
+        )
+
+    owner_id, wait_id, run, stamp, ctx_ref, agent_ref, transcript_ref = _run_turn()
+    operation = review_operation._LIVE[owner_id]
+    assert not operation.closed, "review must still be running when the turn exits"
+    assert callable(stamp.reserve), "prepaid-start contract still sees a callable reserve"
+
+    gc.collect()
+    assert ctx_ref() is None, "outliving review must not pin the finished turn's ToolContext"
+    assert agent_ref() is None, "outliving review must not pin a temporary agent via emit_progress_fn"
+    assert transcript_ref() is None, "outliving review must not pin the finished turn's transcript"
+
+    author = operation.wait.author_frame
+    assert author.tool_context is None
+    assert author.started_wall == started_wall
+    assert deadline_utils.task_wall_origin(author) == started_wall
+
+    # Simulate a 1-hour machine sleep with module-local fake clocks (never mutating global time.monotonic)
+    # and verify the real execution_window_remaining() and execution_window_bounds().
+    clock = SimpleNamespace(wall=started_wall + 3600.0, mono=author.started_monotonic + 10.0)
+    with monkeypatch.context() as mp:
+        mp.setattr(model_wait, "time", SimpleNamespace(time=lambda: clock.wall, monotonic=lambda: clock.mono))
+        mp.setattr(deadline_utils, "time", SimpleNamespace(monotonic=lambda: clock.mono))
+        mp.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(clock.wall, tz=timezone.utc))
+        mp.setattr(config, "get_task_abs_ceiling_sec", lambda: None)
+        left, end = deadline_utils.execution_window_bounds(author, opened=clock.wall)
+        assert left == pytest.approx(590.0)
+        assert end == pytest.approx(started_wall + 10.0 + 590.0)
+
+    # The outliving review still finishes, resolves its wait row, and collects cleanly after GC.
+    f.model.ready.set()
+    until(lambda: operation.closed)
+    resolved = [r for r in (load_task_result(f.root, TASK)["model_waits"] or {}).values() if r["wait_id"] == wait_id][0]
+    assert resolved["state"] == "resolved" and resolved["resolution"] == "resource_available"
+    assert _collect(run, f) == ("PASS", review_operation.COLLECTED)
+    assert len(f.model.calls) == 2
+
+
+def test_plan_review_usage_ctx_releases_transcript_after_early_release(env, tmp_path):
+    """plan_review waves (plan_ask.py) pass ToolContext as usage_ctx; early release must not pin transcript."""
+    import gc
+    import weakref
+    from ouroboros.tools.tool_context import ToolContext
+
+    f = env
+
+    def _run_plan_turn():
+        transcript = _WeakrefableTranscript([{"role": "assistant", "content": "plan draft " * 256}])
+        ctx = ToolContext(
+            repo_dir=tmp_path,
+            drive_root=f.root,
+            task_id=TASK,
+            event_queue=f.events,
+            messages=transcript,
+        )
+        ctx.task_attempt = 1
+        ctx.budget_drive_root = f.root
+        req = ReviewRequest(
+            surface="plan_review",
+            task_id=TASK,
+            goal="plan",
+            subject="plan body",
+            messages=["plan body"],
+            retry_key="plan-outlive-free",
+            drain_deadline=time.monotonic(),
+            reconciliation_identity={"plan_ask_id": "ask-1", "plan_record_id": "rec-1"},
+        )
+        with _parent(f) as parent:
+            parent.tool_context = ctx
+            run = run_review_request(req, slots=[_slot()], drive_root=f.root, usage_ctx=ctx, llm=f.model)
+            row = until(lambda: _rows(f.root))[0]
+        return row["review_operation"]["owner_id"], row["wait_id"], run, weakref.ref(ctx), weakref.ref(transcript)
+
+    owner_id, wait_id, run, ctx_ref, transcript_ref = _run_plan_turn()
+    operation = review_operation._LIVE[owner_id]
+    assert not operation.closed
+
+    gc.collect()
+    assert ctx_ref() is None
+    assert transcript_ref() is None
+
+    f.model.ready.set()
+    until(lambda: operation.closed)
+    resolved = [r for r in (load_task_result(f.root, TASK)["model_waits"] or {}).values() if r["wait_id"] == wait_id][0]
+    assert resolved["state"] == "resolved" and resolved["resolution"] == "resource_available"
+    assert _collect(run, f) == ("PASS", review_operation.COLLECTED)
+    assert len(f.model.calls) == 2
+
+
+def test_review_usage_proxy_preserves_snapshot_updates_across_release_and_gc(tmp_path):
+    """Writes to snapshotted review state survive release_live_context() and ToolContext GC."""
+    import gc
+    import weakref
+    from ouroboros.review_dispatch import ReviewUsageProxy
+    from ouroboros.tools.tool_context import ToolContext
+
+    def _make():
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=TASK, messages=[{"role": "user", "content": "z"}])
+        proxy = ReviewUsageProxy(ctx)
+        proxy._last_review_slot_executions = {"slot-a": {"ok": True}}
+        proxy.release_live_context()
+        # Same-turn writes after release still mirror into the detached snapshot.
+        proxy._last_review_slot_executions = {"slot-a": {"ok": True}, "slot-b": {"ok": False}}
+        proxy._review_settled_attempts = [{"attempt": 1}]
+        return proxy, weakref.ref(ctx)
+
+    proxy, ctx_ref = _make()
+    gc.collect()
+    assert ctx_ref() is None
+    assert proxy._last_review_slot_executions == {"slot-a": {"ok": True}, "slot-b": {"ok": False}}
+    assert proxy._review_settled_attempts == [{"attempt": 1}]
+    assert proxy.emit_progress_fn("late") is None
+
+
+def test_review_paid_stamp_release_does_not_block_on_in_flight_write(tmp_path):
+    """ReviewPaidStamp.release_live_context() must not wait on an in-flight _write holding _lock."""
+    import gc
+    import weakref
+    from ouroboros.review_dispatch import ReviewPaidStamp, ReviewUsageProxy
+    from ouroboros.tools.tool_context import ToolContext
+
+    entered = threading.Event()
+    proceed = threading.Event()
+    observed: list[str] = []
+
+    def _start_blocked_stamp():
+        transcript = _WeakrefableTranscript([{"role": "user", "content": "large turn " * 256}])
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=TASK, messages=transcript)
+        stamp_ctx = ReviewUsageProxy(ctx)
+
+        def _slow_write():
+            entered.set()
+            assert proceed.wait(timeout=5.0)
+            observed.append(str(stamp_ctx.task_id))
+
+        stamp = ReviewPaidStamp(_slow_write, fail_closed=True, on_release=stamp_ctx.release_live_context)
+        worker = threading.Thread(target=stamp, daemon=True)
+        worker.start()
+        assert entered.wait(timeout=5.0)
+        t0 = time.monotonic()
+        stamp.release_live_context()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"release_live_context blocked on in-flight write ({elapsed:.2f}s)"
+        return stamp, worker, weakref.ref(ctx), weakref.ref(transcript)
+
+    stamp, worker, ctx_ref, transcript_ref = _start_blocked_stamp()
+    try:
+        gc.collect()
+        assert ctx_ref() is None
+        assert transcript_ref() is None
+        assert worker.is_alive()
+    finally:
+        proceed.set()
+        worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert observed == [TASK]
+    assert stamp.fired is True
+    assert stamp._write is None
+
+
+def test_interrupted_review_call_detach_releases_transcript_and_agent_before_seat_returns(tmp_path):
+    """detach_review_call drops transcript and production agent links immediately so an interrupted review does not pin the turn."""
+    import concurrent.futures
+    import copy
+    import gc
+    import weakref
+    from ouroboros.model_wait import TaskModelWait
+    from ouroboros.review_dispatch import ReviewPaidStamp, ReviewUsageProxy
+    from ouroboros.review_wave import ReviewCallView, detach_review_call
+    from ouroboros.tools.tool_context import ToolContext
+
+    class _FakeRegistry:
+        def __init__(self):
+            self._ctx = None
+
+        def set_context(self, ctx):
+            self._ctx = ctx
+
+    class _ProductionShapedAgent:
+        def __init__(self):
+            self.tools = _FakeRegistry()
+
+        def emit_progress(self, _text: str, **_kwargs):
+            return None
+
+        def _begin_acceptance_fence(self, *_args, **_kwargs):
+            return None
+
+        def _inspect_acceptance_fence(self, *_args, **_kwargs):
+            return None
+
+        def _end_acceptance_fence(self, *_args, **_kwargs):
+            return None
+
+        def owner_wait_callback(self, *_args, **_kwargs):
+            return None
+
+        def review_wait_callback(self, *_args, **_kwargs):
+            return None
+
+    started = threading.Event()
+    release_seat = threading.Event()
+    stamped: list[str] = []
+
+    def _start_and_interrupt():
+        transcript = _WeakrefableTranscript([{"role": "assistant", "content": "turn body " * 256}])
+        agent = _ProductionShapedAgent()
+        ctx = ToolContext(
+            repo_dir=tmp_path,
+            drive_root=tmp_path,
+            task_id=TASK,
+            messages=transcript,
+            emit_progress_fn=agent.emit_progress,
+        )
+        # Mirror agent.py:804-833 + context.py:1470-1473 production ToolContext wiring
+        # (including Agent -> registry._ctx -> ctx and ctx._schema_reference_registry -> registry cycles).
+        ctx.owner_message_admission_lock = threading.Lock()
+        ctx.owner_message_admission_agent = agent
+        ctx.begin_acceptance_fence = agent._begin_acceptance_fence
+        ctx.inspect_acceptance_fence = agent._inspect_acceptance_fence
+        ctx.end_acceptance_fence = agent._end_acceptance_fence
+        ctx.owner_wait_callback = agent.owner_wait_callback
+        ctx.review_wait_callback = agent.review_wait_callback
+        ctx._schema_reference_registry = agent.tools
+        ctx.context_fit_plan = {"sections": ["large fit plan"]}
+        ctx._review_continuation_first_send_only = True
+        ctx._pending_review_attempt = SimpleNamespace(task_id=TASK, review_retry_key="rk", review_record_id="rec-42")
+        waiter = TaskModelWait(task={"id": TASK, "_attempt": 1}, drive_root=tmp_path, event_queue=None, worker_slot_held=False)
+        waiter.tool_context = ctx
+        waiter.reply_wait.emit_progress = agent.emit_progress
+        ctx.model_wait_context = waiter
+        agent.tools.set_context(ctx)
+
+        stamp_ctx = ReviewUsageProxy(ctx)
+        ctx._review_paid_stamp = ReviewPaidStamp(
+            lambda: stamped.append(str(stamp_ctx.task_id)),
+            fail_closed=True,
+            on_release=stamp_ctx.release_live_context,
+        )
+        view = ReviewCallView(ctx)
+        seat_proxy = ReviewUsageProxy(view)
+        collector_copy = copy.copy(ctx)
+        collector_proxy = ReviewUsageProxy(collector_copy)
+        collector_proxy.release_live_context()
+
+        def _held_seat():
+            started.set()
+            assert release_seat.wait(timeout=5.0)
+            seat_proxy._review_paid_stamp()
+            seat_proxy.emit_progress_fn("late line")
+            return {
+                "task_id": seat_proxy.task_id,
+                "messages": getattr(seat_proxy, "messages", None),
+                "agent": getattr(seat_proxy, "owner_message_admission_agent", None),
+                "fence": getattr(seat_proxy, "begin_acceptance_fence", None),
+                "registry": getattr(seat_proxy, "_schema_reference_registry", None),
+                "fit_plan": getattr(seat_proxy, "context_fit_plan", None),
+                "first_send_only": getattr(seat_proxy, "_review_continuation_first_send_only", False),
+                "record_id": getattr(getattr(seat_proxy, "_pending_review_attempt", None), "review_record_id", ""),
+            }
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        fut = pool.submit(_held_seat)
+        assert started.wait(timeout=5.0)
+        detach_review_call(view, TASK, "", fut)
+        waiter.close()
+        return (fut, pool, collector_proxy, weakref.ref(ctx), weakref.ref(collector_copy),
+                weakref.ref(transcript), weakref.ref(agent))
+
+    fut, pool, collector_proxy, ctx_ref, collector_ref, transcript_ref, agent_ref = _start_and_interrupt()
+    try:
+        assert not fut.done()
+        gc.collect()
+        assert ctx_ref() is None
+        assert collector_ref() is None
+        assert transcript_ref() is None
+        assert agent_ref() is None
+        assert collector_proxy._review_continuation_first_send_only is True
+        assert collector_proxy._pending_review_attempt.review_record_id == "rec-42"
+        assert getattr(collector_proxy, "_schema_reference_registry", None) is None
+        assert collector_proxy.emit_progress_fn("late line") is None
+    finally:
+        release_seat.set()
+        result = fut.result(timeout=5.0)
+        pool.shutdown(wait=True)
+    assert stamped == [TASK]
+    assert result == {
+        "task_id": TASK,
+        "messages": None,
+        "agent": None,
+        "fence": None,
+        "registry": None,
+        "fit_plan": None,
+        "first_send_only": True,
+        "record_id": "rec-42",
+    }
+
+
+def test_ordinary_review_call_return_preserves_same_turn_progress_and_settled_attempts_until_turn_ends(tmp_path):
+    """After an ordinary return with a late seat (ReviewCallView / collector copy freed while ctx stays alive),
+    same-turn progress and first-created _review_settled_attempts reach ctx; once the turn drops ctx, both
+    ctx and transcript are freed."""
+    import copy
+    import gc
+    import weakref
+    from ouroboros.review_dispatch import ReviewUsageProxy
+    from ouroboros.review_wave import ReviewCallView
+    from ouroboros.tools.tool_context import ToolContext
+
+    progress_lines: list[str] = []
+    transcript = _WeakrefableTranscript([{"role": "user", "content": "same turn " * 128}])
+    ctx = ToolContext(
+        repo_dir=tmp_path,
+        drive_root=tmp_path,
+        task_id=TASK,
+        messages=transcript,
+        emit_progress_fn=lambda text, **_kw: progress_lines.append(text),
+    )
+
+    def _ordinary_wave_return():
+        view = ReviewCallView(ctx)
+        proxy = ReviewUsageProxy(view)
+        proxy.release_live_context()
+        collector = copy.copy(view)
+        collector._live_progress_ctx_ref = weakref.ref(view._live_weak_target())
+        collector_proxy = ReviewUsageProxy(collector)
+        collector_proxy.release_live_context()
+        return proxy, collector_proxy, weakref.ref(view), weakref.ref(collector)
+
+    proxy, collector_proxy, view_ref, collector_ref = _ordinary_wave_return()
+    gc.collect()
+    # Both temporary wrappers are gone while the turn's ToolContext is still alive.
+    assert view_ref() is None
+    assert collector_ref() is None
+
+    # Same-turn late seat progress and newly created _review_settled_attempts still reach ctx.
+    proxy.emit_progress_fn("seat answered")
+    collector_proxy.emit_progress_fn("collector answered")
+    proxy._review_settled_attempts = {("multi_model_review", "slot-1", "rk"): {"status": "ok"}}
+    assert progress_lines == ["seat answered", "collector answered"]
+    assert ctx._review_settled_attempts == {("multi_model_review", "slot-1", "rk"): {"status": "ok"}}
+
+    # Once the turn ends and drops ctx, neither proxy pins ctx or its transcript.
+    ctx_ref = weakref.ref(ctx)
+    transcript_ref = weakref.ref(transcript)
+    del ctx, transcript
+    gc.collect()
+    assert ctx_ref() is None
+    assert transcript_ref() is None
+    assert proxy.emit_progress_fn("after turn") is None
+    assert collector_proxy.emit_progress_fn("after turn") is None
+    assert progress_lines == ["seat answered", "collector answered"]
+    assert proxy._review_settled_attempts == {("multi_model_review", "slot-1", "rk"): {"status": "ok"}}
+
+
+def test_tool_bound_outliving_review_releases_context_and_transcript_across_contextvars(env, tmp_path):
+    """An outliving review dispatched under tool_handoff + _TOOL_RESULT_STATE + run_review_coroutine
+    + run_in_executor must not pin ToolContext, transcript, or Agent via copied contextvars on
+    either the seat thread or an interrupted coroutine/executor thread."""
+    import asyncio
+    import contextvars
+    import gc
+    import weakref
+    from ouroboros.owner_pause import tool_handoff
+    from ouroboros.review_wave import ReviewCallView, copy_review_context, detach_review_call, run_review_coroutine
+    from ouroboros.tools.tool_context import ToolContext
+    from ouroboros.tools.tool_result import _install_tool_result_sidecar, _restore_tool_result_sidecar
+
+    f = env
+
+    class _DummyAgent:
+        pass
+
+    # 1. Ordinary return with a live seat thread started inside tool_handoff + _TOOL_RESULT_STATE.
+    def _run_tool_bound_turn():
+        agent = _DummyAgent()
+        transcript = _WeakrefableTranscript([{"role": "user", "content": "tool-bound " * 256}])
+        ctx = ToolContext(
+            repo_dir=tmp_path,
+            drive_root=f.root,
+            task_id=TASK,
+            event_queue=f.events,
+            messages=transcript,
+            emit_progress_fn=lambda text, _a=agent, **_kw: None,
+        )
+        ctx.task_attempt = 1
+        ctx.budget_drive_root = f.root
+        ctx.task_lifecycle_bound = False
+        req = ReviewRequest(
+            surface="multi_model_review",
+            task_id=TASK,
+            goal="check",
+            subject="diff body",
+            messages=["diff body"],
+            retry_key="tool-bound-outlive-free",
+            drain_deadline=time.monotonic(),
+        )
+        with _parent(f) as parent:
+            parent.tool_context = ctx
+            with tool_handoff(ctx, "review_change"):
+                tok = _install_tool_result_sidecar(ctx, object())
+                try:
+                    call = ReviewCallView(ctx)
+
+                    async def _dispatch():
+                        loop = asyncio.get_running_loop()
+                        return await loop.run_in_executor(
+                            None,
+                            contextvars.copy_context().run,
+                            lambda: run_review_request(
+                                req, slots=[_slot()], drive_root=f.root, usage_ctx=call, llm=f.model
+                            ),
+                        )
+
+                    run = run_review_coroutine(_dispatch(), context=copy_review_context())
+                    row = until(lambda: _rows(f.root))[0]
+                finally:
+                    _restore_tool_result_sidecar(tok)
+        return (
+            row["review_operation"]["owner_id"],
+            row["wait_id"],
+            run,
+            weakref.ref(ctx),
+            weakref.ref(transcript),
+            weakref.ref(agent),
+        )
+
+    owner_id, wait_id, run, ctx_ref, transcript_ref, agent_ref = _run_tool_bound_turn()
+    operation = review_operation._LIVE[owner_id]
+    assert not operation.closed
+
+    gc.collect()
+    assert ctx_ref() is None
+    assert transcript_ref() is None
+    assert agent_ref() is None
+
+    f.model.ready.set()
+    until(lambda: operation.closed)
+    resolved = [r for r in (load_task_result(f.root, TASK)["model_waits"] or {}).values() if r["wait_id"] == wait_id][0]
+    assert resolved["state"] == "resolved" and resolved["resolution"] == "resource_available"
+    assert _collect(run, f) == ("PASS", review_operation.COLLECTED)
+
+    # 2. Interrupted run_review_coroutine: asyncio.run + executor threads stay blocked after unwind.
+    entered_exec = threading.Event()
+    release_exec = threading.Event()
+    captured_run = []
+
+    def _run_interrupted_tool_call():
+        agent = _DummyAgent()
+        transcript = _WeakrefableTranscript([{"role": "user", "content": "interrupted tool " * 256}])
+        ctx = ToolContext(
+            repo_dir=tmp_path,
+            drive_root=f.root,
+            task_id=TASK,
+            messages=transcript,
+            emit_progress_fn=lambda text, _a=agent, **_kw: None,
+        )
+        ctx.task_lifecycle_bound = False
+        with tool_handoff(ctx, "review_change"):
+            tok = _install_tool_result_sidecar(ctx, object())
+            try:
+                call = ReviewCallView(ctx)
+
+                async def _blocked_coro():
+                    loop = asyncio.get_running_loop()
+
+                    def _in_exec():
+                        entered_exec.set()
+                        release_exec.wait(5.0)
+                        return call.task_id
+
+                    return await loop.run_in_executor(None, contextvars.copy_context().run, _in_exec)
+
+                from ouroboros.review_wave import start_observed
+                import concurrent.futures
+
+                fut = concurrent.futures.Future()
+                start_observed(asyncio.run, _blocked_coro(), done=fut, context=copy_review_context())
+                assert entered_exec.wait(5.0)
+                detach_review_call(call, TASK, "", fut)
+                captured_run.append(fut)
+            finally:
+                _restore_tool_result_sidecar(tok)
+        return weakref.ref(ctx), weakref.ref(transcript), weakref.ref(agent)
+
+    ctx_ref2, transcript_ref2, agent_ref2 = _run_interrupted_tool_call()
+    try:
+        assert not captured_run[0].done()
+        gc.collect()
+        assert ctx_ref2() is None
+        assert transcript_ref2() is None
+        assert agent_ref2() is None
+    finally:
+        release_exec.set()
+        assert captured_run[0].result(timeout=5.0) == TASK
+
+
+def test_nested_collect_wave_collector_preserves_same_turn_progress_and_releases_on_turn_end(tmp_path):
+    """collect_wave -> collect_recorded_commit_actor double-copies ctx; same-turn late progress
+    must still reach the live ToolContext after both temporary copies are freed, and an outliving
+    collect_seat thread (holding hold_invocation()) must not pin ctx/transcript once the turn ends."""
+    import copy
+    import gc
+    import weakref
+    from ouroboros.owner_pause import tool_handoff
+    from ouroboros.review_dispatch import ReviewUsageProxy, live_progress_ctx_ref
+    from ouroboros.review_wave import copy_review_context, start_observed
+    from ouroboros.tool_custody import hold_invocation
+    from ouroboros.tools.tool_context import ToolContext
+    from ouroboros.tools.tool_result import _install_tool_result_sidecar, _restore_tool_result_sidecar
+
+    class _DummyAgent:
+        pass
+
+    progress_lines: list[str] = []
+    entered = threading.Event()
+    release_seat = threading.Event()
+
+    def _start_collection():
+        agent = _DummyAgent()
+        transcript = _WeakrefableTranscript([{"role": "user", "content": "collect wave " * 128}])
+        ctx = ToolContext(
+            repo_dir=tmp_path,
+            drive_root=tmp_path,
+            task_id=TASK,
+            messages=transcript,
+            emit_progress_fn=lambda text, _a=agent, **_kw: progress_lines.append(text),
+        )
+        ctx.task_lifecycle_bound = False
+
+        def _collect_wave_copy(live_ctx):
+            outer_collector = copy.copy(live_ctx)
+            outer_collector._live_progress_ctx_ref = live_progress_ctx_ref(live_ctx)
+            inner_collector = copy.copy(outer_collector)
+            inner_collector._live_progress_ctx_ref = live_progress_ctx_ref(outer_collector)
+            proxy = ReviewUsageProxy(inner_collector)
+            proxy.release_live_context()
+            return proxy, weakref.ref(outer_collector), weakref.ref(inner_collector)
+
+        with tool_handoff(ctx, "review_change"):
+            tok = _install_tool_result_sidecar(ctx, object())
+            try:
+                proxy, outer_ref, inner_ref = _collect_wave_copy(ctx)
+                hold = hold_invocation()
+
+                def _collect_seat(release):
+                    try:
+                        entered.set()
+                        release_seat.wait(5.0)
+                        return proxy.emit_progress_fn("seat done")
+                    finally:
+                        release()
+
+                fut = start_observed(_collect_seat, hold, unstarted=hold, context=copy_review_context())
+                assert entered.wait(5.0)
+            finally:
+                _restore_tool_result_sidecar(tok)
+
+        gc.collect()
+        # Both temporary collect_wave / collect_recorded_commit_actor copies are gone, while ctx is alive.
+        assert outer_ref() is None
+        assert inner_ref() is None
+        proxy.emit_progress_fn("same-turn collected progress")
+        assert progress_lines == ["same-turn collected progress"]
+        return proxy, fut, weakref.ref(ctx), weakref.ref(transcript), weakref.ref(agent)
+
+    proxy, fut, ctx_ref, transcript_ref, agent_ref = _start_collection()
+    try:
+        assert not fut.done()
+        gc.collect()
+        # Even while collect_seat is still blocked holding hold_invocation(), ctx/transcript/agent are freed.
+        assert ctx_ref() is None
+        assert transcript_ref() is None
+        assert agent_ref() is None
+        assert proxy.emit_progress_fn("post-turn progress") is None
+        assert progress_lines == ["same-turn collected progress"]
+    finally:
+        release_seat.set()
+        assert fut.result(timeout=5.0) is None
+    assert progress_lines == ["same-turn collected progress"]
+
+
+def test_non_weakrefable_usage_ctx_keeps_late_custody_containers_without_pinning_transcript(tmp_path):
+    """A SimpleNamespace usage_ctx (cannot be weak-referenced) must still receive late custody
+    entries via pre-bound shared containers while its transcript is freed once the caller drops it."""
+    import gc
+    import weakref
+    from ouroboros.review_dispatch import ReviewUsageProxy
+
+    def _run_with_namespace():
+        transcript = _WeakrefableTranscript([{"role": "user", "content": "ns transcript " * 128}])
+        ctx = SimpleNamespace(task_id=TASK, drive_root=tmp_path, messages=transcript)
+        proxy = ReviewUsageProxy(ctx)
+        proxy.release_live_context()
+        # Late worker writes through the released proxy still reach ctx's shared containers.
+        proxy._review_settled_attempts["k1"] = "settled-actor"
+        proxy._review_pending_invocations["k2"] = {"pending_invocation_id": "inv-1"}
+        proxy._review_detached_operations.append({"owner_id": "op-1"})
+        assert ctx._review_settled_attempts == {"k1": "settled-actor"}
+        assert ctx._review_pending_invocations == {"k2": {"pending_invocation_id": "inv-1"}}
+        assert ctx._review_detached_operations == [{"owner_id": "op-1"}]
+        return proxy, weakref.ref(transcript)
+
+    proxy, transcript_ref = _run_with_namespace()
+    gc.collect()
+    assert transcript_ref() is None
+    assert proxy._review_settled_attempts == {"k1": "settled-actor"}
