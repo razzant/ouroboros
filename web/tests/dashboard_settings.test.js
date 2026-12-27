@@ -2677,8 +2677,8 @@ test('Costs gives back what it took when its owner destroys it: its socket, its 
 
 test('the app that mounts Costs destroys it with its other pages when the window goes', () => {
     const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
-    assert.ok(/const costs = initCosts\(\{ \.\.\.ctx, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls, onTabAnswer: tabAnswer\('costs'\) \}\);/.test(app),
-        'the owner keeps what initCosts answers, and hands it the band as it hands Logs');
+    assert.ok(/const costs = initCostsPage\(\{ \.\.\.ctx, layers, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls, onTabAnswer: tabAnswer\('costs'\) \}\);/.test(app),
+        'the owner keeps what initCostsPage answers, and hands it the band as it hands Logs');
     assert.ok(/costs\.destroy\(\);/.test(app.slice(app.indexOf("window.addEventListener('pagehide'"))), 'and gives it back where the other pages are');
 });
 

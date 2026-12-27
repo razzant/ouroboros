@@ -1520,6 +1520,8 @@ html[data-layout="stack"] .section-rail { padding-inline: 12px; }
     /* An automatic page yields to its list below this query, without waiting for JavaScript to hear the resize. */
     .section-shell[data-section-view="auto"] > .section-pane { display: grid; }
     .section-place[data-section-view="auto"] .section-lead-page { display: flex; }
+    /* A page's own level says its name beside its Back (live_pages.js): the chosen row names the page under it alone. */
+    .section-place[data-level-named] .section-lead-page > .app-page-lead-title { position: static; width: auto; height: auto; margin: 0; clip-path: none; }
     .section-shell:is([data-section-view="page"], [data-section-view="auto"]) { grid-template-columns: var(--section-rail-w) minmax(0, 1fr); }
     .section-shell:is([data-section-view="page"], [data-section-view="auto"]) > .section-rail {
         display: block;

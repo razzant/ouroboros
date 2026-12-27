@@ -31,7 +31,7 @@ import { createProjectPin } from './modules/project_pin.js';
 import { initLogs } from './modules/logs.js';
 import { initEvolution } from './modules/evolution.js';
 import { initSettings } from './modules/settings.js';
-import { initCosts } from './modules/costs.js';
+import { initCostsPage } from './modules/cost_levels.js';
 import { initSkills } from './modules/skills.js';
 import { initWidgets } from './modules/widgets.js';
 import { initUpdates } from './modules/updates.js';
@@ -287,7 +287,7 @@ async function openDashboardTab(tabName, options = {}) {
         enter: () => dashboardControls?.activateTab(tabName, options) });
 }
 // A line elsewhere that points at a Dashboard tab (a quiet place's sheet at Consciousness) asks for it by this event.
-window.addEventListener('ouro:open-dashboard', (event) => { void openDashboardTab(String(event.detail?.tab || 'activity')); });
+window.addEventListener('ouro:open-dashboard', (event) => { void openDashboardTab(String(event.detail?.tab || 'activity'), { row: event.detail?.row }); });
 window.addEventListener('ouro:update-mark', () => paintNavToggles());
 
 // Main's unread standalone messages, the count a Project's revision gives; unknown counts none.
@@ -1543,7 +1543,7 @@ const tabAnswer = (tab) => (answer) => dashboardControls.setTabAnswer(tab, answe
 initUpdates({ ...ctx, mount: document.getElementById('dashboard-panel-updates'), onTabAnswer: tabAnswer('updates') });
 initActivity({ ...ctx, mount: document.getElementById('dashboard-panel-activity') });
 initConsciousnessDashboard({ ...ctx, mount: document.getElementById('dashboard-panel-consciousness'), onTabAnswer: tabAnswer('consciousness') });
-const costs = initCosts({ ...ctx, mount: document.getElementById('dashboard-panel-costs'), setControls: dashboardControls.setControls, onTabAnswer: tabAnswer('costs') });
+const costs = initCostsPage({ ...ctx, layers, mount: document.getElementById('dashboard-panel-costs'), setControls: dashboardControls.setControls, onTabAnswer: tabAnswer('costs') });
 const disposeStorage = initStorage({ ...ctx, mount: document.getElementById('dashboard-panel-storage'), onTabAnswer: tabAnswer('storage') });
 skillsControls = initSkills({ ...ctx, layers });
 initWidgets(ctx);

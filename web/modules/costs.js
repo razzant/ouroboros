@@ -385,7 +385,7 @@ export const routePreferenceRowHtml = (item) => `<li class="costs-pref-row" data
         <button type="button" class="btn btn-default btn-sm costs-pref-clear" data-clear-route="${escapeHtmlAttr(item.route)}">${item.clear || 'Clear'}</button>
     </li>`;
 
-export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null, setControls = null, onTabAnswer = null, stateSnapshots = null }) {
+export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null, setControls = null, onTabAnswer = null, stateSnapshots = null, openBreakdown = null }) {
     // The tab's one root and scroller (style.css "The Dashboard tab body"): the known spend of the limit leads, the
     // budget it is set against follows as the tab's action row, then where the money went. Refresh reads the whole page
     // again, so the page's band holds it (setControls), as it holds Logs' Clear, and it goes with the page to the band of
@@ -395,6 +395,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     page.className = 'dashboard-body scroll-fade-y';  // the page binds every .scroll-fade-y scroller once (app.js)
     page.innerHTML = `
         <button type="button" class="btn btn-default costs-refresh" id="btn-refresh-costs">Refresh</button>
+        <div data-costs-view="breakdown" style="display: flex; flex-direction: column; gap: inherit">
         <div class="costs-meters">
         <section class="ui-card costs-meter" aria-labelledby="costs-meter-total">
             <div class="costs-meter-head">
@@ -462,6 +463,8 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         <div id="costs-rooms"></div>
         <div id="costs-period"></div>
         <div class="costs-tables">${TABLES.map(tableCardHtml).join('')}</div>
+        </div>
+        <section class="ui-card" data-costs-view="month" hidden><button type="button" class="btn btn-default" data-costs-full>Full breakdown</button></section>
     `;
     mount.appendChild(page);
     const periodCard = mountCostPeriod(page.querySelector('#costs-period'));  // its own read: the period governs that card alone
@@ -475,6 +478,19 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     const [totalRow, monthRow] = [TOTAL_KEY, MONTH_KEY].map((id) => ({ ...rowById(id) }));
     const limits = bindSettingRows(budgetCard, { rows: [totalRow, monthRow] });
     budgetCard.addEventListener('focusout', limits.paint);  // left, a field shows what stands: a limit may have moved elsewhere meanwhile
+    // The page's two levels while a monthly limit rules (cost_levels.js opens them); without one it is Full breakdown alone.
+    let level = 'month', drawnLevel = '';
+    const hasLevels = () => optionalFiniteNumber(month?.limit_usd) !== null;
+    function paintLevels() {
+        const now = hasLevels() ? level : '';
+        if (now === drawnLevel) return;
+        drawnLevel = now;
+        page.dataset.costsLevel = level;
+        page.querySelector('[data-costs-view="month"]').hidden = now !== 'month';
+        page.querySelector('[data-costs-view="breakdown"]').hidden = now === 'month';
+        window.dispatchEvent(new CustomEvent('ouro:costs-level', { detail: { level } }));
+    }
+    page.querySelector('[data-costs-full]').addEventListener('click', (event) => openBreakdown?.(event.currentTarget));
     // Which limit rules, and a month's money, is the word of the state alone (`accounting.month`): undefined while none has
     // said it, null from a server that knows no month. A failed or retired read brings no word, and the last one stands while
     // the settings say the same sum (`askAnew`).
@@ -762,6 +778,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     function paintMonth() {
         monthSaid = month ? monthPresentation(month, unresolved) : null;
         renderLead();
+        paintLevels();
         if (month === undefined) return;  // the rows keep what they last said
         const { lead = null, line = '', counting = false } = monthSaid || {};
         totalRow.meta = lead ? 'Used when no monthly limit is set.' : rowById(TOTAL_KEY).meta;
@@ -952,5 +969,5 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         if (row === TOTAL_KEY || row === ALLOWANCE_KEY) loadAllowance();
         if (row === MONTH_KEY && stateSnapshots) { askAnew(savedSum() ?? null); loadLimits(); }
     });
-    return { destroy() { offShown(); unmount(); offMonth?.(); offReconnect?.(); offFinished?.(); offPrefsChanged?.(); offNotes(); listeners.forEach(([type, handler]) => window.removeEventListener(type, handler)); clearTimeout(allowanceExpiry); leaveCosts(); placed.destroy(); } };
+    return { hasLevels, level: () => level, showLevel(name) { level = name; paintLevels(); }, destroy() { offShown(); unmount(); offMonth?.(); offReconnect?.(); offFinished?.(); offPrefsChanged?.(); offNotes(); listeners.forEach(([type, handler]) => window.removeEventListener(type, handler)); clearTimeout(allowanceExpiry); leaveCosts(); placed.destroy(); } };
 }

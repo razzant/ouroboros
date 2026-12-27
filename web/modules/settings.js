@@ -22,7 +22,7 @@
  * path; the row helper never rewrites a field that holds focus or typed text. */
 
 import { currentLayout, isShown as visible, sectionHoldsTwoPanes } from './layout.js';
-import { hostLivePage, isLivePage, landLivePages, settingsShows, watchLivePage } from './live_pages.js';
+import { doorLivePage, hostLivePage, isLivePage, landLivePages, livePart, settingsShows, watchLivePage } from './live_pages.js';
 import { renderPageHeader } from './page_header.js';
 import { placeMount } from './place_window.js';
 import { revealPastFade, bindScrollFade } from './scroll_fade.js';
@@ -120,7 +120,7 @@ export function initSettings(ctx = {}) {
                 if (on) { body.tabIndex = -1; body.setAttribute('role', 'group'); body.setAttribute('aria-labelledby', el.id); }
                 else ['tabindex', 'role', 'aria-labelledby'].forEach((each) => body.removeAttribute(each));
             };
-            liveLevels.set(path, { el, off: watchLivePage(path, null, { shown: () => nameBody(true), hidden: () => nameBody(false) }) });
+            liveLevels.set(path, { el, off: watchLivePage(path, null, { shown: () => nameBody(true), hidden: () => nameBody(false), turned: paintLead }) });
         }
         return liveLevels.get(path);
     }
@@ -139,6 +139,7 @@ export function initSettings(ctx = {}) {
         ownChosen = !path;
         const at = path && !options.row && beside() ? levels.findIndex((level) => level.path === path) : -1;
         if (at >= 0) {
+            doorLivePage(path);
             if (levels.length > at + 1) closeLevels(at + 1);
             else {
                 landLivePages(levels[at].el, null);  // this door names no row
@@ -260,7 +261,7 @@ export function initSettings(ctx = {}) {
         }
         const at = fresh ? -1 : levels.findIndex((level) => level.path === target);
         if (!target) closeLevels(0);
-        else if (at >= 0) closeLevels(at + 1, { row });
+        else if (at >= 0) { doorLivePage(target, row); closeLevels(at + 1, { row }); }
         else open(target, { row, under: fresh ? 0 : levels.length, opener, view });
         return true;
     }
@@ -277,6 +278,7 @@ export function initSettings(ctx = {}) {
             lastFirst = path;
             try { globalThis.localStorage?.setItem(LAST_PAGE_KEY, path); } catch { /* storage blocked: kept for this load */ }
         }
+        doorLivePage(path, row);
         const level = sectionLevels.open(path, { row, under, opener, view, jump: landedBy });
         paint({ row, opened: level, quiet });
     }
@@ -291,14 +293,15 @@ export function initSettings(ctx = {}) {
     function paintLead() {
         const level = top();
         const overview = !level && Boolean(overviewEl && !overviewEl.hidden);
+        const inner = level ? livePart(level.path)?.title() : '';  // a level the page itself has open (live_pages.js)
         page.dataset.sectionView = level || overview ? 'page' : 'home';
         // Ouroboros's own pane is named by its card: the band over it holds no title.
         if (leadName) {
             const literal = level?.literalTitle;
             leadName.toggleAttribute('data-i18n-authored', literal !== undefined);
-            leadName.textContent = literal ?? (level ? settingsTitle(level.path) : '');
+            leadName.textContent = literal ?? (inner || (level ? settingsTitle(level.path) : ''));
         }
-        page.dataset.settingsDepth = String(levels.length);
+        page.dataset.settingsDepth = String(levels.length + (inner ? 1 : 0));
     }
 
     function backFrom(level) {
@@ -394,6 +397,7 @@ export function initSettings(ctx = {}) {
                 const at = levels.findIndex((level) => level.path === target);
                 if (landedBy) levels.slice(0, at + 1).forEach((level) => { level.jump = landedBy; });
                 try {
+                    if (at >= 0) doorLivePage(target, row);
                     if (!target || at >= 0) closeLevels(target ? at + 1 : 0, { row });
                     else go(target, { row, fresh: true, view: options.view });
                 } finally { landedBy = null; }
@@ -502,13 +506,14 @@ export function initSettings(ctx = {}) {
             });
         },
         capture(opener) {
-            const snapshot = sectionLevels.capture(), own = ownChosen;
+            const snapshot = sectionLevels.capture(), own = ownChosen, inner = livePart(top()?.path)?.capture();
             const origin = homeEl.contains(opener) ? [] : levels;
             return { label: origin.length ? settingsTitle(origin.at(-1).path) : 'Settings',
                 title: ['Settings', ...origin.map((level) => settingsTitle(level.path))].join(' › '),
                 retains: snapshot.retains, release: snapshot.release,
                 restore() {
                     snapshot.restore();
+                    inner?.();
                     ownChosen = own;
                     paint({ quiet: true });
                     announce();
