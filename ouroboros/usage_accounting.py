@@ -38,7 +38,8 @@ from ouroboros.usage_origin import UsageScope
 from ouroboros.usage_store import hold as _locked  # noqa: F401 — the money acquisition primitive
 from ouroboros.zai_chat import interrupted_batch_end, private_batch_diagnostic
 from ouroboros._usage_rows import (  # noqa: F401  (re-exported substrate vocabulary)
-    BINDING_KEYS, REVIEW_ATTRIBUTION_KEYS, _summary, _with_integrity, _with_limit)
+    BINDING_KEYS, REVIEW_ATTRIBUTION_KEYS, _summary, _with_integrity, projection_view)
+from ouroboros.usage_days import month_of
 log = logging.getLogger(__name__)
 __all__ = (
     "AttemptRequest", "AttemptReservation", "BillingAuthorityUnavailable", "BudgetExceeded", "ControlAuthorityUnavailable", "PhysicalAttemptCapture",
@@ -536,16 +537,19 @@ def usage_breakdown(
 
 def usage_writer_snapshot(
     drive_root: pathlib.Path | str | None = None, *, allow_stale: bool = False,
+    limit_usd: Optional[float] = None, month: bool = False,
 ) -> Dict[str, Any]:
     """The compatibility writer's slim read: the global totals it persists, the
     publication marker, the OpenRouter provider bucket its drift check compares
-    and the totals-only projection of the money the limit in force counts, all
-    from ONE store read."""
+    and the totals-only projection of the money the limit in force counts (under
+    ``limit_usd``), all from ONE store read; for ``/api/state`` the ``month``'s
+    facts too (``usage_days.month_of``), so one body names one number."""
     root = _drive_root(drive_root)
     with usage_store.read(root, allow_stale=allow_stale) as txn:
         top, openrouter, marker = txn.bucket("global"), txn.bucket("provider", "openrouter"), txn.marker()
-        counted, period = txn.limit_money()
         degraded = usage_store.integrity_degraded(root)
+        projection = projection_view(txn, limit=limit_usd, degraded=degraded)
+        facts = {"_month": month_of(txn)} if month else {}
     provider = openrouter.render_breakdown() if openrouter.rows else None
     if provider is not None and degraded:
         _with_integrity(provider, True)
@@ -553,7 +557,7 @@ def usage_writer_snapshot(
         **_with_integrity(top.render_breakdown(), degraded),
         "_ledger_high_water_seq": marker,
         "by_provider": {"openrouter": provider} if provider is not None else {},
-        "_usage_projection": {**_with_integrity(_with_limit(counted.render_summary(), None), degraded), **period},
+        "_usage_projection": projection, **facts,
     }
 
 

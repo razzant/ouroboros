@@ -8,6 +8,7 @@ stands on 22 December, 00:20 in Moscow, when a server in UTC is still in the day
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import re
@@ -247,25 +248,31 @@ def test_the_state_says_the_months_facts_with_and_without_a_limit_and_beside_an_
     assert said["available"] is False and said["month"]["spent_usd"] is None and said["month"]["limit_usd"] == 20.0
 
 
-def test_one_state_names_one_number_of_the_month(install, monkeypatch):
-    """The header reads the accounting and Costs its month, out of one body made of two readings of the ledger."""
-    facts = usage_days.month_facts
+def test_one_state_is_one_reading_of_the_ledger(install, monkeypatch):
+    """The header reads the accounting and Costs its month out of one body: a call that lands beside it is in both or in none."""
+    read, landed = usage_store.read, []
 
-    def numbers():
+    @contextlib.contextmanager
+    def then_a_call_lands(root, **kwargs):
+        with read(root, **kwargs) as txn:
+            yield txn
+        landed.append(1)
+        write_call(root, f"beside-{len(landed)}", "2026-12-21", None)
+
+    def body():
         said = _state(install)
-        return (said["settled_usd"], said["remaining_known_usd"]), (said["month"]["spent_usd"], said["month"]["left_usd"])
-
-    def after_one_more_call(root):
-        write_call(root, "between", "2026-12-21", "1")
-        return facts(root)
+        month = said["month"]
+        assert (said["settled_usd"], said["remaining_known_usd"], said["unknown_unmetered"]) == (
+            month["spent_usd"], month["left_usd"], month["unpriced"])
+        return month["spent_usd"], month["left_usd"], month["unpriced"]
 
     save_limits(install, month=20)
     with monkeypatch.context() as busy:
-        busy.setattr(usage_days, "month_facts", after_one_more_call)
-        assert numbers() == ((2.0, 18.0), (2.0, 18.0))
-    with usage_store.hold(install) as txn:  # days nobody has counted yet: the limit is answered from the calls
+        busy.setattr(usage_store, "read", then_a_call_lands)
+        assert body() == (2.0, 18.0, 0) and len(landed) == 1
+    with usage_store.hold(install) as txn:  # days nobody has counted yet: the month is answered from the calls
         txn.set_meta(usage_days.DAYS_META, None)
-    assert facts(install)["left_usd"] is None and numbers() == ((3.0, 17.0), (3.0, 17.0))
+    assert body() == (2.0, 18.0, 1)
 
 
 def test_a_count_midnight_and_a_new_month_each_make_a_new_state_without_a_write_of_a_call(install, monkeypatch):
@@ -473,9 +480,12 @@ def test_status_says_when_the_month_starts_over_and_what_is_all_time(install):
     assert plain[0] == "budget_total: $100" and "all time:" not in plain
     save_limits(install, month=20)
     said = _status()
-    assert said[0].startswith("budget_month: $20 for 2026-12, starts over 2027-01-01 (Europe/Moscow)")
+    assert said[0].startswith("budget_month: $20.00 for 2026-12, starts over 2027-01-01 (Europe/Moscow)")
     after = said[said.index("all time:") + 1:]
     assert after == plain[plain.index(next(line for line in plain if line.startswith("spent_calls"))):]
+    save_limits(install, month=2.49)
+    said = _status()
+    assert said[0].startswith("budget_month: $2.49 ") and "budget_remaining: $0.49" in said, "the cents are what is left of it"
 
 
 # ---- the gates ------------------------------------------------------------------------------------------------------

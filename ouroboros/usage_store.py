@@ -38,7 +38,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 
 from ouroboros import _usage_open_sets as _open_sets
 from ouroboros._usage_money import (
-    LiteralFloat, billing_group_key, decimal_of, durable_literals, exact_money, exceeds_limit, monetary_scope_key,
+    CASH_COLUMNS, LiteralFloat, billing_group_key, decimal_of, durable_literals, exact_money, exceeds_limit, monetary_scope_key,
     render_cash, rounded_cash,
 )
 from ouroboros._usage_rows import (
@@ -333,7 +333,7 @@ def _bucket_of(record: Any) -> Bucket:
             processing[name] = {label: [int(count[0]), int(count[1])] for label, count in pair.items()}
     return Bucket(
         rows=record["rows"],
-        cash=tuple(Decimal(record[name]) for name in ("settled", "confirmed", "estimated", "reserved", "unresolved")),
+        cash=tuple(Decimal(record[name]) for name in CASH_COLUMNS),
         counts=json.loads(record["attempt_counts"]), unknown=record["unknown_unmetered"],
         priced=record["priced_rows"], tracked_nonfinal=record["tracked_nonfinal_rows"],
         accounting_open=record["accounting_open_rows"], non_final=record["non_final_rows"],
@@ -720,10 +720,9 @@ class Txn(PeriodReads, DayReads):
             if updated != 1:
                 raise UsageAccountingError(f"usage attempt changed under its writer: {attempt_id}")
         stored = self.attempt(attempt_id)
-        touched = self._apply(previous, -1) | self._apply(stored, 1)
-        touched |= self.move_day(stored, 1, columns["ts_reserved"], columns["ts_dispatched"])
-        if stamps:
-            touched |= self.move_day(previous, -1, stamps["_ts_reserved"], stamps["_ts_dispatched"])
+        days = self.days_meta()
+        touched = self._apply(previous, -1, days, stamps["_ts_reserved"], stamps["_ts_dispatched"]) if stamps else set()
+        touched |= self._apply(stored, 1, days, columns["ts_reserved"], columns["ts_dispatched"])
         self.save_buckets(touched)
         bind_root_attribution(self.conn, stored, materialize_root_cap=not root_caps_backfill_pending(self.meta("import")))
         for owner in dict.fromkeys((str(stored.get("task_id") or ""), str(stored.get("root_task_id") or ""))):
@@ -753,14 +752,18 @@ class Txn(PeriodReads, DayReads):
             else:
                 self.conn.execute("DELETE FROM summaries WHERE scope=? AND key=?", (scope, key))
 
-    def _apply(self, row: Optional[Dict[str, Any]], sign: int) -> set:
-        if row is None:
-            return set()
+    def _apply(self, row: Dict[str, Any], sign: int, days: Optional[Dict[str, Any]], reserved: Any, dispatched: Any) -> set:
+        """Add a row to every summary it counts in, or take it back (``sign``). Its day is one of them while this store
+        keeps days (``days``, ``days_meta``'s answer); the stamps are the ledger's own for this call."""
         delta = summary_delta(row)
         touched = set()
         for scope, key, cap in summary_keys(row):
             self.bucket(scope, key).add(delta, sign, cap=cap if scope in {"root", "group"} else None)
             touched.add((scope, key))
+        if days is not None:
+            address = (DAY_SCOPE, day_of(days, row.get("kind"), reserved, dispatched, row.get("ts")))
+            self.bucket(*address).add(day_delta(row, delta), sign)
+            touched.add(address)
         return touched
 
     def recorded_one_shot(self, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:

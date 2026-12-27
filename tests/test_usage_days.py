@@ -47,8 +47,11 @@ def clock(root, monkeypatch):
 @pytest.fixture
 def older(monkeypatch):
     """Writes as an older version makes them: every other summary moves, the days do not."""
+    apply = usage_store.Txn._apply
+
     def switch(on):
-        monkeypatch.setattr(usage_store.Txn, "move_day", (lambda *_: set()) if on else usage_days.DayReads.move_day)
+        monkeypatch.setattr(usage_store.Txn, "_apply", (lambda txn, row, sign, _days, *stamps: apply(txn, row, sign, None, *stamps))
+                            if on else apply)
     return switch
 
 
@@ -208,11 +211,54 @@ def busy(*_args, **_kwargs):
 
 
 def test_an_amount_nobody_can_know_yet_is_none_and_never_zero(root, monkeypatch):
-    set_month(root, 20)
     store_days(root, {}, counted=None)
-    assert {**facts(root), **UNKNOWN} == facts(root) and facts(root)["limit_usd"] == 20.0
+    assert {**facts(root), **UNKNOWN} == facts(root)
+    set_month(root, 20)
     monkeypatch.setattr(usage_store, "read", busy)
+    assert facts(root)["limit_usd"] == 20.0
     assert {**facts(root), **UNKNOWN, "counting": False} == facts(root)
+
+
+def test_days_cut_in_another_zone_are_not_the_month_that_rules(root):
+    """The count of a page in New York landed last, the sum of a page in Tokyo is the one saved: its month is read from the
+    calls, for the gates and the page alike, until a start cuts the days in its zone."""
+    write_call(root, "evening", "2026-11-30T16:00:00+00:00", 7)  # December in Tokyo, November in New York
+    usage_days.recount(root, "America/New_York")
+    set_month(root, 5, zone="Asia/Tokyo")
+    with usage_store.read(root) as txn:
+        assert txn.day_sums("2026-12") is None and txn.exceeds_limit(5)
+    said = usage_days.month_facts(root)
+    assert (said["zone"], said["spent_usd"], said["left_usd"], said["counting"]) == ("Asia/Tokyo", 7.0, 0.0, False)
+    assert usage_days.recount(root) and days_of(root)["zone"] == "Asia/Tokyo"
+    assert usage_days.month_facts(root)["left_usd"] == 0.0
+
+
+def test_the_months_facts_cost_the_same_on_the_second_and_on_the_last_day(root, monkeypatch):
+    """Every open page asks for the state over and over: one row comes out of the store, however many days it sums."""
+    set_month(root, 90_000)
+    loads = json.loads
+
+    def decoded(days):
+        store_days(root, {f"2026-12|{day:02d}": str(day) for day in range(1, days + 1)}, unpriced=1)
+        calls = []
+        with monkeypatch.context() as counting:
+            counting.setattr(json, "loads", lambda *args, **kwargs: calls.append(1) or loads(*args, **kwargs))
+            said = usage_days.month_facts(root)
+        assert (said["spent_usd"], said["unpriced"]) == (days * (days + 1) / 2, days)
+        return len(calls)
+
+    assert decoded(2) == decoded(21)
+
+
+def test_a_write_reads_the_days_once_and_prices_each_of_its_rows_once(root, monkeypatch):
+    from ouroboros import _usage_rows
+
+    asked, meta, cash = [], usage_store.Txn.meta, _usage_rows.cash_contribution
+    monkeypatch.setattr(usage_store.Txn, "meta", lambda txn, key: asked.append(key) or meta(txn, key))
+    monkeypatch.setattr(_usage_rows, "cash_contribution", lambda row: asked.append("cash") or cash(row))
+    write_call(root, "one", "2026-12-08T10:00:00+00:00", 2)  # reserved, dispatched, settled: one row in, then one for another
+    assert (asked.count(usage_days.DAYS_META), asked.count("cash")) == (3, 5)
+    assert spent(root) == {"2026-12|08": 2}
 
 
 def test_a_sum_is_frozen_in_the_zone_of_the_page_that_first_saved_it(root, monkeypatch):
@@ -636,7 +682,7 @@ def test_a_month_before_the_first_counted_one_is_read_from_the_calls(root, clock
     with usage_store.read(root) as txn:
         assert txn.limit_bucket().cash[0] == 11
     said = usage_days.month_facts(root)
-    assert said == {**said, **UNKNOWN, "counting": False}, "not nothing: unknown, and nothing is being counted"
+    assert (said["spent_usd"], said["left_usd"], said["counting"]) == (11.0, 9.0, False), "the page says what the gates count"
 
 
 def _asks_for_the_limits_money(node):

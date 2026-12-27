@@ -836,7 +836,8 @@ and pre-ledger history, rows without a readable time. All `day` rows together eq
 - **`meta.days`** is `{zone, since, counted}`: the IANA zone whose midnights cut the
   days (the one frozen with the monthly sum; before there is one, the computer's), the
   first month kept, and when a count last landed (null while the first one is owed).
-- **A month** is the sum of its at most 31 rows (`Txn.month_bucket`). The clock names it
+- **A month** is the sum of its at most 31 rows (`Txn.month_bucket`), which leave the store as
+  one: every open page asks for them again and again. The clock names it
   at each question, so on the first the sum is empty and nothing had to run or be
   written. While a monthly sum is set (`settings_setup_contract.monthly_budget`),
   whatever the store answers about the limit in force is that month's money:
@@ -861,7 +862,8 @@ and pre-ledger history, rows without a readable time. All `day` rows together eq
 - **Before it lands.** The save of a first monthly sum counts the days before it is
   written (`sum_zone`). After a return from an older version the gates go on with the
   days as they stand. A month nobody counted, as in another data root an older version
-  wrote, is answered from its calls: slower, never "nothing spent".
+  wrote, or whose days are cut in another zone than the sum's, is answered from its calls:
+  slower, never "nothing spent".
 - **What it costs.** 300,000 calls (a 700 MB ledger) take about three seconds of
   processor time, once, nearly all of it inside SQLite with the interpreter free, and
   8 MB of memory. In WAL writers go on meanwhile; with a rollback journal (§1) a COMMIT

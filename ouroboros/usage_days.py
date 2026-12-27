@@ -26,7 +26,7 @@ from dataclasses import replace
 from decimal import Decimal
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
-from ouroboros._usage_money import ZERO_CASH, change_cash, exact_money
+from ouroboros._usage_money import CASH_COLUMNS, ZERO_CASH, change_cash, exact_money
 from ouroboros._usage_rows import Bucket, _with_limit, row_ts_epoch, spend_delta
 from ouroboros.budget_period import day_key, lasts_until, month_bounds, month_key
 from ouroboros.store_capture import Captured, capture
@@ -55,6 +55,10 @@ _CALLS_SQL = """SELECT kind, state, provider, final, known, flags, COUNT(*) AS c
     GROUP BY kind, state, provider, final, known, flags, cost IS NULL, bound IS NULL, """ + ", ".join(
     f"substr({stamp}, 1, 14) || (substr({stamp}, 15, 2) / 15) || substr({stamp}, -6)"
     for stamp in ("ts_reserved", "ts_dispatched", "ts_last"))
+# What a ``day`` row holds beside its cash and its calls by state: the ``Bucket`` field and its column in ``summaries``.
+_DAY_COUNTS = {"rows": "rows", "unknown": "unknown_unmetered", "priced": "priced_rows",
+               "tracked_nonfinal": "tracked_nonfinal_rows", "accounting_open": "accounting_open_rows",
+               "non_final": "non_final_rows", "sessions": "subscription_sessions", "physical": "physical_calls"}
 _PAGE_ROWS = 5_000  # the rows of one capture (``store_capture``)
 _AT_WORK: List[None] = []  # one entry for each count this process is making now (``count_runs``)
 
@@ -90,15 +94,16 @@ def day_of(days: Mapping[str, Any], kind: Any, reserved: Any, dispatched: Any, r
     return key if key[:7] >= days["since"] else ""
 
 
-def day_delta(row: Dict[str, Any]) -> Bucket:
-    """What one row adds to its day: its money and counts, with no token, tariff or window work (``spend_delta``).
+def day_delta(row: Dict[str, Any], delta: Optional[Bucket] = None) -> Bucket:
+    """What one row adds to its day: the money and counts of its contribution (``delta``, a writer's ``summary_delta``),
+    without its tokens, tariffs and windows.
 
     ``unknown`` counts only a missing price somebody will be billed for. A subscription's or a local model's call settles
     without a price by its nature, and a line about unpriced calls must not count every one of them.
     """
     from ouroboros.usage_accounting import _SUBSCRIPTION_OR_LOCAL
 
-    delta = spend_delta(row)
+    delta = spend_delta(row) if delta is None else replace(delta, tokens={}, processing={}, ttls={}, windows={})
     provider = str(row.get("provider") or "").strip().lower()
     if row.get("kind") == "subscription_session" or provider in _SUBSCRIPTION_OR_LOCAL:
         delta.unknown = 0
@@ -115,33 +120,29 @@ class DayReads:
         None while the first count in this zone is still owed, and only then are the day rows not the whole truth."""
         return self.meta(DAYS_META)
 
-    def move_day(self, row: Dict[str, Any], sign: int, reserved: Any, dispatched: Any) -> set:
-        """Add a row's money to its day, or take it back (``sign``), in the writer's own transaction; the stamps are
-        the ledger's own for this call. Returns the address moved, none while this store keeps no days."""
-        days = self.days_meta()
-        if days is None:
-            return set()
-        address = (DAY_SCOPE, day_of(days, row.get("kind"), reserved, dispatched, row.get("ts")))
-        self.bucket(*address).add(day_delta(row), sign)
-        return {address}
-
     def day_sums(self, month: str) -> Optional[Dict[str, Bucket]]:
-        """The day rows of one month, ``{"08": Bucket}``; None where they are not the whole truth of it: the first count
-        in this zone is still owed, or the month lies before the first counted one (a clock set back)."""
+        """The day rows of one month, ``{"08": Bucket}``, out of the store as one row: every open page asks for them over
+        and over. None where they are not the whole truth of it: the first count in the zone in force is still owed, or
+        the month lies before the first counted one (a clock set back)."""
         days = self.days_meta()
-        return self.buckets(DAY_SCOPE, month) if days and days["counted"] and month >= days["since"] else None
+        if not days or not days["counted"] or month < days["since"] or days["zone"] != zone_in_force(days):
+            return None
+        packed, = self.conn.execute(f"""SELECT json_group_array(json_array(substr(key, 9), json(attempt_counts),
+                {', '.join((*CASH_COLUMNS, *_DAY_COUNTS.values()))})) FROM summaries WHERE scope=? AND key>=? AND key<?""",
+                                    (DAY_SCOPE, f"{month}|", f"{month}}}")).fetchone()
+        return {day: Bucket(cash=tuple(map(Decimal, row[:len(CASH_COLUMNS)])), counts=counts,
+                            **dict(zip(_DAY_COUNTS, row[len(CASH_COLUMNS):]))) for day, counts, *row in json.loads(packed)}
+
+    def month_days(self, month: str) -> Dict[str, Bucket]:
+        """``day_sums``, else the same summed from the calls themselves: slower, never "nothing was spent"."""
+        if (sums := self.day_sums(month)) is None:
+            calls = fold(self, zone_in_force(self.days_meta()), month)
+            sums = {key[8:]: bucket for key, bucket in calls.items() if key[:7] == month}
+        return sums
 
     def month_bucket(self, month: str) -> Bucket:
-        """One month's money and counts (``"2026-12"``). A month whose days were never counted is answered from the
-        calls themselves: slower, never "nothing was spent"."""
-        sums = self.day_sums(month)
-        if sums is None:
-            sums = {key: bucket for key, bucket in fold(self, zone_in_force(self.days_meta()), month).items()
-                    if key[:7] == month}
-        total = Bucket()
-        for bucket in sums.values():
-            total.add(bucket)
-        return total
+        """One month's money and counts (``"2026-12"``)."""
+        return _summed(self.month_days(month))
 
     def limit_money(self) -> Tuple[Bucket, Dict[str, str]]:
         """``limit_bucket`` and what a held projection of it says of its month: ``{"period": "2026-12"}``, so that
@@ -155,6 +156,13 @@ class DayReads:
         """The money the limit in force is measured against: this month's while a month rules, else all of it. The other
         half of ``settings_setup_contract.resolve_total_budget_usd``."""
         return self.limit_money()[0]
+
+
+def _summed(days: Mapping[str, Bucket]) -> Bucket:
+    total = Bucket()
+    for bucket in days.values():
+        total.add(bucket)
+    return total
 
 
 def _capture_calls(txn: Any, zone: str, since: str) -> List[Captured]:
@@ -197,9 +205,7 @@ def fold(txn: Any, zone: str, since: str) -> Dict[str, Bucket]:
 def agree(txn: Any) -> bool:
     """Whether the day rows, the empty key included, still equal ``global`` in rows and cash. They stop to when an older
     version, which knows no days, writes calls. The counts of unpriced calls differ by design (``day_delta``)."""
-    total, whole = Bucket(), txn.bucket("global")
-    for bucket in txn.buckets(DAY_SCOPE).values():
-        total.add(bucket)
+    total, whole = _summed(txn.buckets(DAY_SCOPE)), txn.bucket("global")
     return (total.rows, total.cash) == (whole.rows, whole.cash)
 
 
@@ -271,10 +277,8 @@ def recount(drive_root: Any, zone: str = "") -> bool:
         for key in keys:
             txn.bucket(DAY_SCOPE, key).add(calls.get(key, Bucket())).add(stored.get(key, Bucket()), -1)
         txn.save_buckets((DAY_SCOPE, key) for key in keys)
-        dated, whole = Bucket(), txn.bucket("global")
-        for key, bucket in txn.buckets(DAY_SCOPE).items():
-            if key:
-                dated.add(bucket)
+        whole = txn.bucket("global")
+        dated = _summed({key: bucket for key, bucket in txn.buckets(DAY_SCOPE).items() if key})
         rest = txn.bucket(DAY_SCOPE)
         rest.rows, rest.cash = whole.rows - dated.rows, change_cash(whole.cash, dated.cash)
         txn.save_buckets([(DAY_SCOPE, "")])
@@ -321,44 +325,46 @@ def sum_zone(drive_root: Any, named: Any) -> str:
 
 
 def month_facts(drive_root: Any) -> Dict[str, Any]:
-    """This month for every surface that shows it, from one short display read. It decides nothing and never raises for
-    a ledger that cannot be read: what is not known is None, never zero.
+    """``month_of`` in one short display read. It decides nothing and never raises for a ledger that cannot be read."""
+    from ouroboros import usage_store
+
+    try:
+        with usage_store.read(drive_root, allow_stale=True) as txn:
+            return month_of(txn)
+    except (UsageAccountingError, OSError):
+        return month_of(None)  # the readers of the limit beside this one log the same failure
+
+
+def month_of(txn: Optional[Any]) -> Dict[str, Any]:
+    """This month for every surface that shows it, as one transaction holds it; ``None`` is a ledger that cannot be
+    read. What is not known is None, never zero.
 
     - ``key`` str: the month now, ``"2026-12"``, in ``zone`` str, the IANA name every date here is shown in;
     - ``limit_usd`` float or None: the monthly sum; None while no month rules, and the rest is said all the same;
-    - ``counting`` bool: the first count runs now, so the four amounts below are None for a moment (``count_runs``);
+    - ``counting`` bool: no month rules yet and the first count runs now, so the amounts are None for a moment;
     - ``spent_usd`` float or None: the month's known spend, confirmed and estimated;
     - ``left_usd`` float or None: what the limit still admits, 0.0 once it is reached; None without a limit;
     - ``unpriced`` int or None: this month's paid calls without a known price, which are in no sum;
     - ``lasts_until`` ISO instant or None: when the rest runs out at this month's pace; equal to ``resets_at`` it is
-      enough for the month; None without a limit, on the first, or with nothing left;
+      enough for the month; None without a limit, with nothing left, or with nothing spent on a complete day yet;
     - ``starts_at``, ``resets_at`` ISO instants: the first midnight of this month and of the next;
     - ``since`` str: the first month with day sums, ``"2026-11"``, or ``""`` before there are any.
     """
-    from ouroboros import usage_store
     from ouroboros.settings_setup_contract import monthly_budget
 
     now, monthly = time.time(), monthly_budget()
-    days = sums = None
-    counting = False
-    try:
-        with usage_store.read(drive_root, allow_stale=True) as txn:
-            days = txn.days_meta()
-            sums = txn.day_sums(month_key(now, zone_in_force(days)))
-        counting = count_runs(days)
-    except (UsageAccountingError, OSError):
-        pass  # the readers of the limit beside this one log the same failure; here it is an unknown amount
+    days = None if txn is None else txn.days_meta()
     zone, limit = zone_in_force(days), monthly.limit_usd if monthly else None
     month = month_key(now, zone)
+    # A month that rules is known whatever its days are worth, as at the gates; a preview of one is not worth a fold.
+    sums = None if txn is None else txn.month_days(month) if monthly else txn.day_sums(month)
     starts, resets = month_bounds(month, zone)
-    facts = {"key": month, "zone": zone, "limit_usd": limit, "counting": counting, "spent_usd": None, "left_usd": None,
-             "unpriced": None, "lasts_until": None, "starts_at": _iso_utc(starts), "resets_at": _iso_utc(resets),
-             "since": (days or {}).get("since", "")}
+    facts = {"key": month, "zone": zone, "limit_usd": limit, "counting": txn is not None and sums is None and count_runs(days),
+             "spent_usd": None, "left_usd": None, "unpriced": None, "lasts_until": None, "starts_at": _iso_utc(starts),
+             "resets_at": _iso_utc(resets), "since": (days or {}).get("since", "")}
     if sums is None:
         return facts
-    total = Bucket()
-    for bucket in sums.values():
-        total.add(bucket)
+    total = _summed(sums)
     money = _with_limit(total.render_summary(), limit, total.cash)
     left = money.get("remaining_known_usd")
     ends = None if left is None else lasts_until({day: bucket.cash[0] for day, bucket in sums.items()}, left, now, zone)
