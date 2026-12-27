@@ -1040,7 +1040,7 @@ def _record_round_cache_facts(
         # The native load statement it was dispatched under, a pair (what it binds: context_anchor.record_input_anchor).
         **({"ollama_load_statement": list(pair)} if isinstance(pair := usage.get("ollama_load_statement"), (list, tuple)) and len(pair) == 2 else {}),
         "finished_at": time.time(), **served_account_fields(usage, earlier, provider, model),  # wall clock: survives a restart
-        "requested_cache_ttl": ((usage.get("claudexor") or {}).get("requested_options") or {}).get("promptCacheTtl"),  # asked by option
+        **({"requested_cache_ttl": asked} if (asked := ((usage.get("claudexor") or {}).get("requested_options") or {}).get("promptCacheTtl")) else {}),
         **asked_and_sent_effort(usage),  # this call's own wire record: the aggregate may still hold an earlier call's
         **own_change_fields(physical),  # its own attempt's receipt, whatever counts the answer reports
         REPORTED_TOKENS_KEY: reported}  # cache routing reads the billing-shaped counters above; route facts these
