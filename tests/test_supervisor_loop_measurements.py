@@ -345,7 +345,7 @@ def test_failed_init_is_not_ready_on_the_state_api_while_boot_waiters_still_sett
     monkeypatch.setattr(server, "_consciousness", None)
     monkeypatch.setattr(server, "_apply_settings_to_env", lambda _settings: None)
     monkeypatch.setattr(server, "_start_supervisor_liveness_watchdog", lambda *_a, **_k: None)
-    monkeypatch.setattr(server, "_startup_worker_pids", lambda _root: set())
+    monkeypatch.setattr(server, "_startup_worker_pids", lambda _root: {})
     monkeypatch.setattr(server, "_run_startup_task_recovery", lambda *_a, **_k: None)
     migrate = usage_store.migrate_from_journal
     monkeypatch.setattr("ouroboros.usage_store.migrate_from_journal",
@@ -539,7 +539,7 @@ def test_watchdog_start_failure_publishes_init_failure_without_running_recovery_
     monkeypatch.setattr(server, "_supervisor_error", None)
     monkeypatch.setattr(server, "_consciousness", None)
     monkeypatch.setattr(server, "_apply_settings_to_env", lambda _settings: None)
-    monkeypatch.setattr(server, "_startup_worker_pids", lambda _root: set())
+    monkeypatch.setattr(server, "_startup_worker_pids", lambda _root: {})
     monkeypatch.setattr(server, "_run_startup_task_recovery", lambda *_a, **_k: recovery.append(True))
     monkeypatch.setattr(server, "_start_supervisor_liveness_watchdog", lambda *_a: (_ for _ in ()).throw(RuntimeError("watchdog start refused")))
     server._run_supervisor({})

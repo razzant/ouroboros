@@ -666,6 +666,22 @@ def _commands_of(pids: list[int]) -> dict[int, str]:
     return {pid: commands[pid] if pid in commands else process_command(pid) for pid in pids}
 
 
+def _ledgered_pids(drive_root: pathlib.Path) -> set[int]:
+    """Every pid the custody ledger names, as far as it reads."""
+    pids: set[int] = set()
+    try:
+        for line in (drive_root / "state" / "process_ledger.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(row.get("pid"), int):
+                pids.add(int(row["pid"]))
+    except Exception:
+        pass
+    return pids
+
+
 def check_stray_server_processes(env: Any) -> Tuple[Dict[str, Any], int]:
     """Report ouroboros-server processes that belong to NO current install (v6.70.0).
 
@@ -713,16 +729,7 @@ def check_stray_server_processes(env: Any) -> Tuple[Dict[str, Any], int]:
                     known.add(int(record[key]))
         except Exception:
             pass
-        try:
-            for line in (drive_root / "state" / "process_ledger.jsonl").read_text(encoding="utf-8").splitlines():
-                try:
-                    row = _json.loads(line)
-                except Exception:
-                    continue
-                if isinstance(row.get("pid"), int):
-                    known.add(int(row["pid"]))
-        except Exception:
-            pass
+        known |= _ledgered_pids(drive_root)
         server_shape = _re.compile(
             r"(ouroboros(\.cli)?\s+server|ouroboros/(repo/)?server\.py|-m\s+ouroboros\.cli\s+server)",
             _re.IGNORECASE,
@@ -785,6 +792,9 @@ def check_stray_server_processes(env: Any) -> Tuple[Dict[str, Any], int]:
                          if _names_our_server(command or "", same_install_paths)
                          else "foreign")
             stray.append({"pid": pid, "command": command[:160], "scope": scope})
+        if stray:  # a worker of ours enters the ledger and then leaves this group: one that did both meanwhile is no stray
+            entered = _ledgered_pids(drive_root)
+            stray = [row for row in stray if row["pid"] not in entered]
         if stray:
             log.warning("Stray ouroboros server process(es) outside this install: %s", stray)
             return {"status": "stray_processes", "processes": stray}, 1

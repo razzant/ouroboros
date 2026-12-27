@@ -62,7 +62,7 @@ def test_start_crash_retains_intent_and_boot_never_admits_it(host, monkeypatch, 
     before = list(host.pending)
     for _ in range(2):
         report = server_maintenance._run_startup_task_recovery(
-            host.root, workers.REPO_DIR, skip_live_data=False, prior_worker_pids=set())
+            host.root, workers.REPO_DIR, skip_live_data=False, prior_worker_pids={})
         assert report["errors"] == [], report
         assert host.pending == before and not host.running
     stored = load_task_result(host.root, tid, strict=True)

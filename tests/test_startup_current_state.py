@@ -257,7 +257,7 @@ def test_unavailable_recovery_sets_do_not_escape_a_boot_door(tmp_path, monkeypat
     migrations.prepare_startup_state(tmp_path)
     unavailable_store(monkeypatch)
     monkeypatch.setattr(maintenance, "_startup_live_task_ids", lambda *a, **kw: set())
-    report = maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=set())
+    report = maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
     assert "*" in report["unresolved"] and report["errors"]
 
 
@@ -291,7 +291,7 @@ def test_startup_recovery_reconciles_nothing_against_a_saved_queue_no_restore_de
         if saved == "absence_unconfirmed":
             _unreadable(patch, path, FileNotFoundError(2, "a read that found nothing"))
         report = maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False,
-                                                        prior_worker_pids=set(), providerless_hold=lambda: True)
+                                                        prior_worker_pids={}, providerless_hold=lambda: True)
     if saved in {"readable", "missing"}:
         assert reconciled == [[]] and resumed == [tmp_path] and "startup_ownership_unconfirmed: RuntimeError" not in report["errors"]
         assert held == []
@@ -559,7 +559,7 @@ def test_a_result_the_import_set_aside_is_no_recovery_gap_and_keeps_only_its_own
     with pytest.raises(ValueError, match="unreadable or invalid"):
         results.load_task_result(tmp_path, "quarantined", strict=True)
     for boot in range(2):  # the first pass examines the member, the second finds it resting
-        report = maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=set())
+        report = maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
         assert (report["errors"], report["unresolved"]) == ([], []), boot
         assert "quarantined" in o.members(tmp_path, "pending_drives"), "a rest never retires the debt"
         assert o.members(tmp_path, "duty_rest")["drive_recovery:quarantined"]["waits_on"] == ["result_set_aside"]
@@ -573,11 +573,11 @@ def test_a_result_the_import_set_aside_is_no_recovery_gap_and_keeps_only_its_own
     assert "holds" not in job(tmp_path, "runtime_retirement")
     read, asked = results.load_task_result, []
     monkeypatch.setattr(results, "load_task_result", lambda root, task_id, **kw: asked.append(task_id) or read(root, task_id, **kw))
-    maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=set())
+    maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
     assert "quarantined" not in asked, "at rest while it stays set aside"
     with store.open_store(tmp_path, write=True) as txn:
         txn.set_meta(store_import.OCCUPIED, {})
-    maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=set())
+    maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
     assert "quarantined" in asked, "no longer set aside: examined again"
 
 

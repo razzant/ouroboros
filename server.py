@@ -633,7 +633,7 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         except Exception:
             log.debug("Failed to stop previous consciousness instance", exc_info=True)
         _consciousness = None
-    prior_worker_pids: set[int] | None = None
+    prior_worker_pids: dict[int, dict] | None = None
     _watchdog_stop = threading.Event()  # per-generation: set on EVERY exit of this generation
     def stop_requested(stop=_watchdog_stop, *, include_restart=True) -> bool:
         return (stop.is_set() or (body_stop is not None and body_stop.is_set())

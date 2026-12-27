@@ -539,7 +539,7 @@ def test_full_import_never_retires_a_closure_on_a_false_empty_horizon(runtime, m
     if fault.startswith("rollback-tail"):
         dialogue_import.cutover(root)  # the server opens dialogue between store import and addressed recovery
     monkeypatch.setattr(Memory, "read_chat_generations", lambda *_a, **_kw: pytest.fail("full history reread"))
-    recovery = server_maintenance._run_startup_task_recovery(root, root, skip_live_data=False, prior_worker_pids=set())
+    recovery = server_maintenance._run_startup_task_recovery(root, root, skip_live_data=False, prior_worker_pids={})
     assert not recovery["errors"]
     if conflict:
         assert obligations.members(root, "unknowns")[key]["reason"] == "publication_address_ambiguous"
@@ -699,7 +699,7 @@ def test_addressed_boot_cannot_retire_closure_over_a_non_indexed_history_gap(run
         with monkeypatch.context() as indexed:
             indexed.setattr(Memory, "read_chat_generations", lambda *_a, **_kw: pytest.fail("history scanned on boot"))
             return server_maintenance._run_startup_task_recovery(runtime.root, runtime.root,
-                                                                skip_live_data=False, prior_worker_pids=set())
+                                                                skip_live_data=False, prior_worker_pids={})
 
     if history == "indexed-meta-eio":
         with monkeypatch.context() as fault:

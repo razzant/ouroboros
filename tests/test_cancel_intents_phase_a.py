@@ -249,7 +249,7 @@ def test_ordinary_boot_keeps_unrecorded_latch_blocked_and_retries(tmp_path, monk
     with monkeypatch.context() as boot:
         boot.setattr(store_switch, "require_published", lambda _root: {"status": "published", "report": report})
         recovery = server_maintenance._run_startup_task_recovery(
-            tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=set())
+            tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
     assert "cancel_latch_recheck_deferred" in recovery["errors"]  # publication does not grant destructive pruning
 
     assert "cancel_latch_recheck_error" not in startup_migrations.prepare_startup_state(tmp_path)

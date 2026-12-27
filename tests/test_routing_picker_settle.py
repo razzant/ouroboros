@@ -163,7 +163,7 @@ def _boot(root):
     from ouroboros import server_maintenance
 
     return server_maintenance._run_startup_task_recovery(root, root / "repo", skip_live_data=False,
-                                                         prior_worker_pids=set())
+                                                         prior_worker_pids={})
 
 
 def _addressed_card(root, evt):

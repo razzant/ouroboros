@@ -94,7 +94,7 @@ class Worker:
     active_capacity: bool = True
     # Unlike temporary reaping, the readiness owner exhausted its bounded attempts.
     readiness_exhausted: bool = False
-    process_birth: str = ""  # captured while this exact Process is alive; never inferred after death
+    process_birth: str = ""  # measured between two answers that this Process lives; it admits rows, never a signal
     ready_identity: tuple[int, str] | None = None
     booting: bool = False  # positive readiness-owner reservation, not arbitrary reaping
     quiescence_token: str = ""
@@ -140,7 +140,7 @@ class EventBusLost(RuntimeError):
 
 
 def _ignore_stop_signals() -> None:
-    """The manager's initializer: a SIGINT/SIGTERM aimed at the server's group never ends the bus (the
+    """The manager's first step: a SIGINT/SIGTERM aimed at the server's group never ends the bus (the
     launcher's group stop reached it before the teardown's terminal emissions, #1142); the RPC
     ``shutdown()`` or SIGKILL does. Windows ``TerminateProcess`` cannot be ignored: no effect there."""
     import signal
@@ -150,6 +150,22 @@ def _ignore_stop_signals() -> None:
             signal.signal(getattr(signal, name), signal.SIG_IGN)
         except (AttributeError, OSError, ValueError):
             pass
+
+
+def _manager_entry(session_id: str, drive_root: str) -> None:
+    """The manager's initializer, run in its own process before it serves. Like a pool child it writes its own ledger
+    row, so the row can name nobody else (``worker_process._register_own_process``); a failure only warns."""
+    _ignore_stop_signals()
+    try:
+        from ouroboros.process_custody import adopt_session_id, record_process
+
+        if not session_id:
+            raise RuntimeError("missing event queue manager custody session")
+        adopt_session_id(session_id)  # else the server's reaper takes it for an earlier generation's
+        record_process(pathlib.Path(drive_root), pid=os.getpid(), cmd="multiprocessing SyncManager",
+                       purpose="supervisor_event_queue_manager", scope="session", reap_process_group=False)
+    except Exception:
+        log.warning("Failed to custody-track event queue manager", exc_info=True)
 
 
 def event_bus_exitcode() -> Optional[int]:
@@ -203,27 +219,11 @@ def get_event_q(*, create: bool = True, drive_root=None, stop_requested=None):
         root = pathlib.Path(drive_root) if drive_root is not None else DRIVE_ROOT
         _EVENT_Q_MANAGER._ouroboros_drive_root = root
         started, cpu = time.monotonic(), time.thread_time()
-        _EVENT_Q_MANAGER.start(initializer=_ignore_stop_signals)
+        _EVENT_Q_MANAGER.start(initializer=_manager_entry, initargs=(_current_custody_session_id(), str(root)))
         if stop_requested is not None and stop_requested():
             _EVENT_Q_MANAGER._process.kill()  # no extra wait on Panic; the normal owner joins it
             raise RuntimeError("supervisor event bus preparation stopped")
         manager_wall, manager_cpu = time.monotonic() - started, time.thread_time() - cpu
-        try:
-            from ouroboros.process_custody import record_process
-
-            manager_proc = getattr(_EVENT_Q_MANAGER, "_process", None)
-            manager_pid = int(getattr(manager_proc, "pid", 0) or 0)
-            if manager_pid:
-                record_process(
-                    root,
-                    pid=manager_pid,
-                    cmd="multiprocessing SyncManager",
-                    purpose="supervisor_event_queue_manager",
-                    scope="session",
-                    reap_process_group=False,
-                )
-        except Exception:
-            log.warning("Failed to custody-track event queue manager", exc_info=True)
         started, cpu = time.monotonic(), time.thread_time()
         _EVENT_Q = _EVENT_Q_MANAGER.Queue()
         queue_wall, queue_cpu = time.monotonic() - started, time.thread_time() - cpu
@@ -1393,7 +1393,6 @@ def spawn_workers(n: int = 0, *, preload_base: str = "") -> None:
     from supervisor import conversation_lane
 
     conversation_lane.arm(WORKERS)  # this generation keeps the lane's spare until a whole-table stop
-    _record_worker_processes()
     # Readiness + SHA verification run off-loop so spawn does not block the supervisor loop.
     threading.Thread(target=_verify_worker_sha_after_spawn, args=(dict(new_workers), events_cursor, 1, spawned_at), daemon=True).start()
 
@@ -2148,7 +2147,6 @@ from supervisor.worker_pool_lifecycle import (  # noqa: E402, F401 -- intentiona
     disable_exhausted_worker_pool,
     _first_worker_event_since,
     _kill_survivors,
-    _record_worker_processes,
     _serialized_worker_lifecycle,
     _verify_worker_sha_after_spawn,
     _write_failure_result,
