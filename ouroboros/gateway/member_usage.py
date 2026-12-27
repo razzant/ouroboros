@@ -77,4 +77,4 @@ def _whole_tokens(bucket: Any, spent: Mapping[str, Any]) -> Any:
 
     settled = bucket.counts.get("settled", 0)
     reported = min((bucket.tokens.get(name) or (0, 0))[1] for name in ("prompt_tokens", "completion_tokens"))
-    return spent["total_tokens"] if settled and reported >= settled and not cost_coverage_open(spent) else None
+    return spent["total_tokens"] if reported >= settled and not cost_coverage_open(spent) else None
