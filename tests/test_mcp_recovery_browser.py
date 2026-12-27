@@ -1,5 +1,6 @@
 """Main's saved MCP link opens the current connection without contacting it: a sign-in, a local program, a server
-whose saved key is its sign-in, and an ID that two saved entries claim."""
+whose saved key is its sign-in, and an ID that two saved entries claim. And, in the real application, a real loopback
+server that stops and comes back: what the card says of it, and what Reconnect does."""
 
 from __future__ import annotations
 
@@ -17,8 +18,9 @@ from tests._subscription_browser_shared import (
     capture_window_themes,
     subscription_ui as subscription_ui,
 )
-from tests.settings_browser_helpers import settings_page
-from tests.settings_section_helpers import header_back
+from tests.settings_browser_helpers import open_settings, settings_page
+from tests.settings_section_helpers import header_back, show_card, show_page
+from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
 
 pytestmark = pytest.mark.ui_browser
 
@@ -268,8 +270,11 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
     notes = editor.locator("[data-mcp-card]")
     expect(notes).to_be_visible()
     expect(page.locator(page_title)).to_have_text(REMOTE["name"])
-    expect(notes.locator("[data-mcp-sign-in]")).to_contain_text(re.compile(r"expired", re.I))
+    # The page leads with the cause and its one button; the sign-in row keeps the rest.
+    expect(notes.locator("[data-mcp-lead] [data-mcp-state]")).to_have_text("Stopped · the sign-in expired")
+    expect(notes.locator(begin)).to_have_text("Sign in again")
     expect(notes.locator(begin)).to_be_enabled()
+    expect(notes.locator(begin)).to_be_in_viewport(ratio=1)
     capture(page, f"mcp-recovery-{engine}-remote")
     assert not completions and not unexpected
     state = base64.urlsafe_b64encode(b'{"v":1,"mcp":"notes","nonce":"fixture"}').decode()
@@ -318,7 +323,10 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
     indexed = settings_page(page, "tools/new").locator('[data-mcp-card][data-entry-id="new"]')
     expect(indexed).to_be_visible()
     expect(page.locator(page_title)).to_have_text(LOCAL["name"])
-    expect(indexed.locator("[data-mcp-state]")).to_contain_text(re.compile(r"listing failed", re.I))
+    says, mend = indexed.locator("[data-mcp-state]"), indexed.locator("[data-mcp-mend]")
+    expect(says).to_have_text("Stopped · its tools could not be listed")
+    expect(mend).to_have_text("Reconnect")
+    expect(mend).to_be_in_viewport(ratio=1)
     expect(indexed.locator("[data-mcp-test]")).to_be_enabled()
     expect(indexed.locator(begin)).to_be_hidden()
     expect(indexed.locator('[data-mcp-fix]')).to_be_in_viewport(ratio=1)
@@ -327,6 +335,20 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
     with page.expect_response(lambda response: urlsplit(response.url).path == '/api/mcp/test'):
         press(indexed.locator('[data-mcp-test]'))
     assert probes == [{'server_id': 'new', 'if_unchanged': REVISION}]
+    # Reconnect asks once, says so where the cause stood and keeps the keyboard; no help is said there with its raw words.
+    mend.focus()
+    with page.expect_request(lambda request: urlsplit(request.url).path == '/api/mcp/refresh'):
+        page.keyboard.press('Enter')
+    expect(says).to_have_text('Stopped · asking again...')
+    page.keyboard.press('Enter')
+    assert mend.evaluate('(button) => document.activeElement === button')
+    assert len(deferred) == 1 and deferred[0].request.post_data_json == probes[0]
+    deferred.pop().fulfill(json={'ok': False, 'published': True, 'error': LOCAL_ERROR})
+    expect(says).to_have_text('Stopped · its tools still could not be listed')
+    press(indexed.locator('[data-mcp-lead] summary'))
+    expect(indexed.locator('[data-mcp-lead] .ui-result-details')).to_have_text(LOCAL_ERROR)
+    expect(mend).to_be_visible()
+    capture(page, f"mcp-recovery-{engine}-reconnect")
     # Leave in mid-request and return through the original message before the answer arrives.
     with page.expect_request(lambda request: urlsplit(request.url).path == '/api/mcp/refresh'):
         press(indexed.locator('[data-mcp-refresh]'))
@@ -415,6 +437,19 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
     expect(long_head.locator('[data-entry-sign-in]')).to_be_enabled()
     assert long_head.evaluate('(head) => head.scrollWidth <= head.clientWidth + 1')
     capture_window_themes(page, 'mcp-recovery-list')
+    # On the list the same words and the button stand on the server's own line; a line drawn again keeps the keyboard on it.
+    line = servers.locator('[data-entry-id="new"]')
+    expect(line.locator('[data-mcp-state]')).to_have_text('Stopped · its tools could not be listed')
+    line.locator('[data-entry-mend]').focus()
+    with page.expect_request(lambda request: urlsplit(request.url).path == '/api/mcp/refresh'):
+        page.keyboard.press('Enter')
+    expect(line.locator('[data-mcp-state]')).to_have_text('Stopped · asking again...')
+    assert line.locator('[data-entry-mend]').evaluate('(button) => document.activeElement === button')
+    expect(servers).to_be_visible()  # the press on the line opens no page
+    local.update(last_error='', tool_count=3, listed_at=AT, latest_attempt={'at': AT, 'ok': True, 'partial': False, 'error': ''})
+    deferred.pop().fulfill(json={'ok': True, 'complete': True, 'published': True, 'tool_count': 3})
+    expect(line.locator('[data-mcp-state]')).to_have_text('Answers again · 3 tools')
+    expect(line.locator('[data-entry-mend]')).to_have_count(0)
     press(servers.locator('[data-entry-id="paused"] [data-entry-open]'))
     blocked = settings_page(page, 'tools/paused')
     why_off = blocked.locator('[data-mcp-sign-in-blocked]')
@@ -439,3 +474,75 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
         capture(page, f"mcp-recovery-{engine}-return")
         assert completions == [{"action": "complete", "state": state, "code": "automatic"}]
     assert len(probes) == len(popups) == 1 and not unexpected, (probes, popups, unexpected)
+
+
+def test_a_real_server_that_stopped_and_came_back_is_mended_from_the_card_and_its_page(direct_server_with_data):  # noqa: F811
+    """Only the server's own list makes a place say that it answers: asked while it is down, it is said to be stopped
+    still; started again on the same address, one press brings the card's row, or the server's page, back to rest. The
+    page's button comes and goes without moving what stands under it."""
+    from playwright.sync_api import expect, sync_playwright
+
+    from tests._mcp_loopback import _Synthetic, start_asgi
+
+    running = []
+    port = start_asgi(_Synthetic("http", {}), running)
+    notes = {"id": "notes", "name": "Notes", "enabled": True, "transport": "streamable_http", "url": f"http://127.0.0.1:{port}/mcp"}
+    post = """async ([url, body]) => (await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})).json()"""
+
+    def stop():
+        server, thread = running[-1]
+        server.should_exit = True
+        thread.join(10)
+        assert not thread.is_alive()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1087, "height": 740})
+        try:
+            page.goto(direct_server_with_data["url"], wait_until="domcontentloaded", timeout=30_000)
+            page.evaluate(post, ["/api/settings", {"MCP_ENABLED": True, "MCP_SERVERS": [notes]}])
+            assert page.evaluate(post, ["/api/mcp/refresh", {"server_id": "notes"}])["tool_count"] == 1
+            stop()
+            assert page.evaluate(post, ["/api/mcp/refresh", {"server_id": "notes"}])["ok"] is False
+            card = show_card(page, timeout=30_000)
+            row = card.locator('[data-need-id="notes"]')
+            title, note, button = row.locator(".ui-row-title"), row.locator(".ui-row-meta"), row.locator("[data-need-action]")
+            expect(title).to_have_text("Notes stopped", timeout=20_000)
+            expect(note).to_have_text("Its tools could not be listed")
+            button.click()
+            expect(note).to_have_text("Its tools still could not be listed", timeout=30_000)
+            expect(button).to_have_text("Reconnect")
+            capture(page, "mcp-real-server-still-down")
+            start_asgi(_Synthetic("http", {}), running, port=port)
+            button.click()
+            expect(title).to_have_text("Notes answers again", timeout=30_000)
+            expect(note).to_have_text("1 tool")
+            expect(button).to_have_count(0)
+            capture(page, "mcp-real-server-again")
+            show_page(page, "skills")
+            show_page(page, "settings")
+            expect(row).to_have_count(0)
+
+            own = open_settings(page, "tools/notes")
+            state, mend = own.locator("[data-mcp-state]"), own.locator("[data-mcp-mend]")
+
+            def under():  # how far the first card stands below the lead's top, wherever the page is scrolled
+                return own.locator(".ui-card").first.bounding_box()["y"] - own.locator("[data-mcp-lead]").bounding_box()["y"]
+
+            expect(state).to_contain_text("1 tool · listed")
+            expect(mend).to_be_hidden()
+            rest = under()
+            stop()
+            own.locator("[data-mcp-refresh]").click()
+            expect(state).to_have_text("Stopped · its tools could not be listed", timeout=30_000)
+            expect(mend).to_be_visible()
+            assert under() == rest
+            capture(page, "mcp-real-server-page-down")
+            start_asgi(_Synthetic("http", {}), running, port=port)
+            mend.click()
+            expect(state).to_have_text("Answers again · 1 tool", timeout=30_000)
+            expect(mend).to_be_hidden()
+            assert under() == rest
+        finally:
+            browser.close()
+            stop()

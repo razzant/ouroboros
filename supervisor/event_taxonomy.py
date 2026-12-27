@@ -243,6 +243,9 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
     "mcp_signed_in": _handled(
         "supervisor.events_worker_reports", "ouroboros/tools/mcp_sign_in.py",
         note="the sign-in file is already written; the host lists that server again, as only it publishes catalogs"),
+    "mcp_call_answered": _handled(
+        "supervisor.events_worker_reports", "ouroboros/mcp_discovery.py",
+        note="a server whose latest listing failed has answered a call; the host lists it again, as only it publishes catalogs"),
     "update_progress_changed": _handled(
         "supervisor.events_worker_reports", "ouroboros/tools/control_update_description.py",
         note="the update description is already saved; the host broadcasts the same-named frame to its windows"),

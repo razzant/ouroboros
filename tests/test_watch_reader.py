@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from ouroboros import config, extension_loader, mcp_catalog, mcp_client
+from ouroboros import config, extension_loader, mcp_catalog, mcp_client, mcp_result_images
 from ouroboros.skill_loader import SkillReviewState, find_skill, save_enabled, save_review_state
 from ouroboros.tools.tool_context import ToolContext
 from ouroboros.watch_reader import bind_watch, read_watch
@@ -629,6 +629,32 @@ def test_mcp_watch_outcomes_share_the_call_record_without_raw_diagnostics(mcp_so
         read_watch(ctx.drive_root, bind_watch(ctx, tool, closed_args), tool, closed_args)
     assert refused.value.code == "reader_unavailable"
     assert mcp_catalog.latest_call(cfg)["ok"] is False  # no RPC response after actually invoking the tool
+
+
+def test_an_answered_watch_read_has_a_failed_listing_asked_again(mcp_source, monkeypatch):
+    from mcp.types import CallToolResult
+
+    ctx, tool, settings, items, publish, _ = mcp_source
+    args, asked = {"tracking": "demo"}, []
+    binding = bind_watch(ctx, tool, args)
+    publish(latest_ok=False, retain=True)
+    answer = CallToolResult(content=[], structuredContent={"arrived": True})
+
+    async def answered(*_args, **_options):  # the real read has its tests above; this one is about what follows it
+        return mcp_result_images.with_returned(mcp_client._tool_result_from_call_result(answer), answer, keep_raw=True)
+
+    async def listing(cfg, timeout):
+        asked.append(cfg.id)
+        return items
+
+    monkeypatch.setattr(mcp_client, "_call_tool_async", answered)
+    manager = mcp_client.MCPManager()
+    manager._async_list_tools = listing
+    manager.reconfigure(settings)
+    manager.become_lister()  # a watch is read in the server's own process
+    monkeypatch.setattr(mcp_client, "_manager", manager)
+    assert read_watch(ctx.drive_root, binding, tool, args)["arrived"] is True
+    assert manager.discovery.wait(10) and asked == ["parcels"]
 
 
 @pytest.mark.parametrize("change", ["disabled", "all_disabled", "allowlist", "launch", "schema", "hint",
