@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.25
+version: 1.6.26
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -552,9 +552,12 @@ The Mini App is Beta. Its best-effort Cloudflare Quick Tunnel has no SLA and
 lacks Server-Sent Events (SSE). Each new link costs a request to Cloudflare and gets two minutes
 to register. A response with the Mini App's marker can make it ready immediately. After that
 grace, or once a link has served, three confirmations that its hostname is absent from public DNS
-or its endpoint responds without the marker trigger a replacement. An unavailable observer adds
-no confirmation. A replacement must return the marker before installing the menu
-button and again after a menu retry delay, without extending the grace.
+or its endpoint responds without the marker trigger a replacement. Each check opens the link the
+ordinary way for 4 seconds; if that times out or this computer's DNS fails, one slower try follows,
+up to 20 seconds through Cloudflare's DNS and up to four of its addresses at once. A check without
+an answer adds no confirmation. A link the gateway withdrew during a brief Off, owner change or
+unreadable settings is replaced after the next check. A replacement must return the marker before
+installing the menu button and again after a menu retry delay, without extending the grace.
 When cloudflared reports Cloudflare's HTTP 429 for that request,
 the companion plans the next one for an hour later (90 minutes after each further
 refusal until a link is allocated), and the Mini App status shows that planned time.
