@@ -559,10 +559,10 @@ def _rewrite_ledger(
     waits stay outside this short transaction so new spawns can enter custody.
     A key whose rows it drops leaves the ownership set once the lock is released, only
     while the set still holds one of those exact rows: a row appended for the key in
-    between (a launch's late owed identities) keeps its record. ``settled``: the rows
-    this sweep's confirmed passes left (``settle_launch``); what such a pass appended
-    goes with its launch while the launch's last row is still that row, and so does a
-    launch only the set named, which has no line to drop.
+    between (a launch's late owed identities) keeps its record. ``settled``: the rows this
+    sweep closes; what a pass of its own appended (``settle_launch``) goes with its launch while the launch's last
+    row is still that row, and so does a launch only the set named, which has no line to drop. A pass appends under a
+    launch's key alone: a PID row that came since is a new registration and stays, however equal to the one judged.
     """
     path = ledger_path(drive_root)
     dropped: List[Dict[str, Any]] = []
@@ -597,7 +597,7 @@ def _rewrite_ledger(
                         named.add(key)
                 tail = [(line, *_ledger_line(line)) for line in current[len(previous):].splitlines(keepends=True)]
                 last = {key: row for _line, row, key in tail if key}
-                ended = {custody_key(row) for row in settled if last.get(custody_key(row)) == row}
+                ended = {key for row in settled if (key := custody_key(row))[0] == "launch" and last.get(key) == row}
                 for _line, row, key in tail:
                     if key in ended:
                         observed.setdefault(key, []).append(row)
