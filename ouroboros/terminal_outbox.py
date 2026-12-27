@@ -331,6 +331,54 @@ def recovered_answer_identity(row: dict, recovery: dict) -> tuple[str, str, str,
     return tid, did, hashlib.sha256(text.encode("utf-8")).hexdigest(), attempt
 
 
+def attachment_answer_record(event: dict) -> dict:
+    """The public file receipt bound to the selected answer, for recovery without an outbox row."""
+    return {"delivery_id": event["delivery_id"], "task_attempt": event.get("task_attempt"),
+            "attachment_access": event["progress_meta"]["attachment_access"]}
+
+
+def stored_answer_attachment_meta(row: dict, task_id: str) -> dict:
+    """Project only the current authored answer's exact receipt; retained results can outlive their attempt."""
+    from ouroboros.attachment_access_rows import stored
+    from ouroboros.terminal_time import source_task_attempt
+    from supervisor.terminal_delivery import delivery_id_for
+
+    receipt = row.get("answer_attachment_receipt")
+    if (row.get("terminal_origin") == "model_final" and isinstance(receipt, dict)
+            and receipt.get("task_attempt") == source_task_attempt(row, recovered=True)
+            and isinstance(text := row.get("result"), str) and receipt.get("delivery_id") == delivery_id_for(task_id, text)
+            and (access := stored(receipt.get("attachment_access")))):
+        return {"attachment_access": access}
+    return {}
+
+
+def mirrored_attachment_meta(row: dict, emitted_row: dict | None) -> dict:
+    """The emitted row owns its receipt; absent, the selected result can name the same answer's receipt."""
+    from ouroboros.attachment_access_rows import stored
+
+    if emitted_row is None:
+        return stored_answer_attachment_meta(row, row["task_id"])
+    access = stored(emitted_row.get("attachment_access"))
+    return {"attachment_access": access} if access else {}
+
+
+def delivered_answer_row(root, task_id: str, answer_id: str, *, kept_copy: bool) -> dict | None:
+    """One uniquely saved final by delivery id, never a custody companion or a row across an import gap."""
+    from ouroboros import dialogue_store as ds
+
+    key = f"final:{task_id}:" if kept_copy else answer_id
+    with ds.transaction(root, write=False) as conn:
+        found = conn.execute("SELECT seq, json_extract(body, '$.delivery_id') FROM dialogue INDEXED BY dialogue_task WHERE "
+                             "stream='chat' AND task_id=? AND substr(json_extract(body, '$.delivery_id'), 1, ?)=? "
+                             "AND instr(substr(json_extract(body, '$.delivery_id'), ?), ':')=0 LIMIT 2",
+                             (task_id, len(key), key, len(key) + 1)).fetchall()
+        # Pending imports can still contain another copy; evaluate in the same snapshot as the lookup.
+        missing = "" if len(found) > 1 else ds._unimported(conn, root, "chat", 0, ds._bound(None))
+    ds._raise_unimported(missing)
+    seq = found[0][0] if len(found) == 1 and found[0][1] == answer_id else None
+    return None if seq is None else ds.rows_at(root, "chat", [seq])[seq].row
+
+
 def matches_recovered_receipt(item: dict, identity: tuple[str, str, str, int], row: dict) -> bool:
     pending = row.get("_recovered_answer_source")
     return (model_answer_receipt_identity(item) == identity

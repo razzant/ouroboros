@@ -165,19 +165,23 @@ async def api_projects_list(request: Request) -> JSONResponse:
     try:
         from ouroboros.project_facts import explicit_project_id_ok
         from ouroboros.projects_registry import list_sidebar_projects, projects_summary
+        from ouroboros.tools.vision_media_recipient import own_recipient
 
         drive_root = request_drive_root(request)
         query = request.query_params
         scope = request_profile_scope(request)  # the data profile every answer read, as history names it (#3294)
         named = {"profile_scope": scope} if scope else {}
+
+        def addressed(**address):
+            rows = projects_summary(drive_root, by_message=True, **address)
+            return {"projects": rows, **(own_recipient(rows[0].get("model_choice")) if rows else {}), **named}
+
         if "chat_id" in query:
-            projects = await run_in_threadpool(projects_summary, drive_root, chat_id=query["chat_id"], by_message=True)
-            return JSONResponse({"projects": projects, **named})
+            return JSONResponse(await run_in_threadpool(addressed, chat_id=query["chat_id"]))
         if "id" in query:
             if not explicit_project_id_ok(query["id"]):
                 return JSONResponse({"projects": [], **named})
-            projects = await run_in_threadpool(projects_summary, drive_root, project_id=query["id"], by_message=True)
-            return JSONResponse({"projects": projects, **named})
+            return JSONResponse(await run_in_threadpool(addressed, project_id=query["id"]))
         # The plain list stays capped; `all=1` names the complete list (every active and deleting Project) and whether
         # the registry read behind its rows covered every row: a row it could not read is missing, never absent, and a
         # missing registry proves no Project absent unless the root never had one (a client erases saved words by it).

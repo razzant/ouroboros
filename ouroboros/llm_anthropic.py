@@ -165,7 +165,7 @@ def _canonical_exposure_row(row: Dict[str, Any]) -> Tuple[List[tuple], Optional[
                 ordinary.extend((_exposure_block(role, block), True) for block in blocks or [part])
                 continue
             ordinary.extend((_exposure_block(role, block), False) for block in blocks)
-            if isinstance(part, dict) and not text_part(part) and not (blocks and part.get("type") == "image_url"):
+            if isinstance(part, dict) and not text_part(part) and not (blocks and blocks[0]["type"] in ("image", "document")):
                 ordinary.append(lost)  # the retained blocks still constrain the order
         calls, arguments_lost = _AnthropicLaneMixin._anthropic_assistant_blocks({**row, "content": None})
         ordinary.extend((_exposure_block(role, block), False) for block in calls)
@@ -340,6 +340,18 @@ class _AnthropicLaneMixin:
             },
         }
 
+    @staticmethod
+    def _anthropic_document_block(part: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The ``document`` block of a canonical PDF original (``tools/vision_media.media_part``), its bytes unchanged
+        and its file name as the documented ``title`` (1 to 500 characters); None for any other file part."""
+        from ouroboros.media_wire import part_media
+
+        if part_media(part) != ("file", "application/pdf"):
+            return None
+        title = str(part["file"].get("filename") or "").strip()[:500]
+        return {"type": "document", **({"title": title} if title else {}), "source": {
+            "type": "base64", "media_type": "application/pdf", "data": part["file"]["file_data"].split(";base64,", 1)[-1]}}
+
     @classmethod
     def _anthropic_blocks_from_content(cls, content: Any) -> List[Dict[str, Any]]:
         if content is None:
@@ -381,6 +393,9 @@ class _AnthropicLaneMixin:
                 image_block = cls._anthropic_image_block(image_url)
                 if image_block:
                     blocks.append(image_block)
+                continue
+            if block_type == "file" and (document := cls._anthropic_document_block(block)):
+                blocks.append(document)
                 continue
             if block.get("text"):
                 normalized = {"type": "text", "text": str(block.get("text") or "")}
@@ -431,10 +446,17 @@ class _AnthropicLaneMixin:
 
     @classmethod
     def _anthropic_tool_result(cls, msg: Dict[str, Any], content: Any) -> Dict[str, Any]:
+        from ouroboros.media_wire import TOOL_WIRE_PART_KEY
+
         tool_use_id = str(msg.get("tool_call_id") or "")
         if not tool_use_id:
             raise ValueError("Anthropic direct tool result is missing tool_call_id.")
         if isinstance(content, list):
+            # Only the explicit current-model read adds canonical media to a tool result.
+            # Existing native result blocks and cache boundaries retain their spelling.
+            content = [part for block in content for part in (
+                cls._anthropic_blocks_from_content([block])
+                if isinstance(block, dict) and block.get(TOOL_WIRE_PART_KEY) else [block])]
             content = _MessageShapingMixin._copy_messages_with_cache_policy(
                 [{"role": "tool", "content": content}], allow_message_cache_control=True,
                 flatten_tool_content_blocks=False,
@@ -748,6 +770,8 @@ class _AnthropicLaneMixin:
                 from ouroboros.net_transport import answer_hook, reaches_directly, requests_verify_kwargs
                 from ouroboros.utils import transport_no_proxy
 
+                # A send holding an original follows no redirect either: requests could repeat its bytes
+                # and the key's own header at another address (``vision_media.bind_for_target``).
                 reject_redirects = single_physical_send_active() or target.get("follow_redirects") is False
                 t_dispatch = time.monotonic()
 

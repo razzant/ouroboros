@@ -3568,11 +3568,14 @@ test('the addressed work answers with a visible relay_reply under the owner repl
     await f.refresh();
     const [replyBubble] = userReplies(f);
     assert.equal(replyBubble.parentElement, f.messages);
-    f.emit({ ...workAnswer, content: workAnswer.text });
+    const delivered = { ...workAnswer, attachment_access: [{ n: 1, name: 'clip.mp4', kind: 'video', access: 'path' }] };
+    f.emit({ ...delivered, content: workAnswer.text });
     const answerOf = () => [...f.messages.querySelectorAll('.chat-bubble.assistant')]
         .find(node => node.dataset.rowAddress === workAnswer.row_address);
     const answer = answerOf();
     assert.ok(answer, 'the work answer is drawn');
+    const receipt = answer.querySelector('.msg-attachment-access');
+    assert.match(receipt?.firstElementChild?.dataset.access ?? '', /^clip\.mp4: not opened;/);
     assert.equal(answer.parentElement, f.messages, 'the answer is the feed\'s node, not tucked in the card');
     const quote = answer.querySelector('.chat-quote');
     assert.ok(quote, 'the answer carries the quote of the owner message');
@@ -3580,9 +3583,21 @@ test('the addressed work answers with a visible relay_reply under the owner repl
     const kids = [...f.messages.children];
     assert.ok(kids.indexOf(replyBubble) < kids.indexOf(answer), 'the answer stands after the owner reply');
     const count = f.messages.querySelectorAll('.chat-bubble.assistant').length;
-    await f.refresh(page([workCardHistory, localWorkReply, workAnswer]));
+    await f.refresh(page([workCardHistory, localWorkReply, delivered]));
     assert.equal(answerOf(), answer, 'replay keeps the one answer node');
+    assert.equal(answer.querySelector('.msg-attachment-access'), receipt);
     assert.equal(f.messages.querySelectorAll('.chat-bubble.assistant').length, count, 'no second answer');
+});
+
+test('history shows what a proactive answer received of the owner file', async t => {
+    const answer = row('chat:912', 'The PDF did not reach the model.', {
+        system_type: 'proactive_message', task_id: 'reply-work',
+        attachment_access: [{ n: 1, name: 'report.pdf', kind: 'pdf', access: 'omitted' }],
+    });
+    const f = fixture(t, page([answer]));
+    await f.refresh();
+    const receipt = f.bubbles()[0]?.querySelector('.msg-attachment-access');
+    assert.match(receipt?.firstElementChild?.dataset.access ?? '', /^report\.pdf: not shown to the model/);
 });
 
 test('authoritative history reconciles only derived_question quotes on mounted bubbles while preserving explicit Reply, focus and reading place', async t => {

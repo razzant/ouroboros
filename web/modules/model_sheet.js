@@ -16,7 +16,8 @@
  * holds the focus (bindDialogFocus): opened by a finger the sheet itself takes it, so no keyboard rises, and Tab and
  * Shift+Tab wrap inside it, never reaching what lies under the scrim. The page's notices wait behind it (toast.js), so
  * what a Pin or a tier answers while it stays open is said in it (`modalNotice(handle.el, page)`, named at the press) and
- * leaves with it; the desktop's floating sheet is not modal and its answers stay the page's.
+ * leaves with it; the desktop's floating sheet is not modal and its answers stay the page's. Only its room's media
+ * acknowledgement, which it would cover, waits for its close (room_notice.js).
  *
  * All of that is the sheet's own (`openSheet`), whatever it lists: what waits for the owner opens in one too
  * (main_waiting.js).
@@ -26,6 +27,7 @@ import { translateNow } from './i18n.js';
 import { MODEL_ID_HELP } from './model_chooser.js';
 import { createModelList, modelSearchField } from './model_list.js';
 import { createTierStrip, pinDecides } from './processing_choice.js';
+import { holdMediaSharingNotice } from './room_notice.js';
 import { disposeNotices } from './toast.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { bindDialogLayer } from './layers.js';
@@ -163,6 +165,7 @@ export function openSheet({ anchor, label, name = '', parts, paint = () => {}, s
     sheet.append(...parts);
     if (scrim) doc.body.append(scrim);
     doc.body.append(sheet);
+    const releaseSharing = bottom ? null : holdMediaSharingNotice(anchor);
     let closed = false;
     let position = null;
     let disposeFocus = null, disposeLayer = null;
@@ -199,6 +202,7 @@ export function openSheet({ anchor, label, name = '', parts, paint = () => {}, s
         disposeNotices(sheet);
         sheet.remove();
         scrim?.remove();
+        releaseSharing?.();
         if (current === handle) current = null;
         onClose();
         if (focus && returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });

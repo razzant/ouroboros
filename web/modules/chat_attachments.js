@@ -13,6 +13,7 @@ import { isPanicFrame } from './panic.js';
 // replay — the same dict everywhere. Nothing here builds a file URL.
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
 import { fmt, tr } from './i18n.js';
+import { DELIVERY_FAILURES } from './chat_attachment_receipts.js';
 import { apiClient, apiFetch } from './api_client.js';
 import { documentReaderKind } from './document_reader.js';
 import { SHELL_ICONS, fileIcon, fluentIcon } from './page_icons.js';
@@ -21,7 +22,6 @@ import { writeLeadingText, writeTextInPlace } from './selection_lifecycle.js';
 // At most this many `[Attached file: …]` lines ride the message text.
 export const ATTACHMENT_PREVIEW_COUNT = 25;
 const KINDS = new Set(['image', 'video', 'audio', 'file']);
-const DELIVERY_FAILURES = new Set(['too_large', 'download_failed']);
 const UPLOAD_URL_RE = /^\/api\/files\/download\?upload=[0-9a-f]{32}_[^&#\s]+$/;
 const FILE_GLYPH = `<span class="chat-file-glyph" aria-hidden="true">${fileIcon(24)}</span>`;
 const FILE_MORE = `<span class="chat-file-more" aria-hidden="true">${fluentIcon('more-horizontal', 16, 'regular')}</span>`;
@@ -88,38 +88,6 @@ export function attachmentViews(value) {
                 ? { limit_bytes: view.limit_bytes } : {}) } : {}),
         };
     });
-}
-
-/**
- * A file the host could not attach to the task, named directly under the owner's own words from the
- * routing receipt's manifest (DESIGN "Chat attachments"). Its own node, not the receipt line, so the
- * Main fold of a landed receipt never hides it; a clean delivery paints nothing. Upload availability
- * is a separate fact: the file's own tile keeps Open/Download. Returns whether it changed.
- */
-export function paintAttachmentOutcome(bubble, annotation) {
-    if (!bubble) return false;
-    const rows = Array.isArray(annotation?.attachment_manifest) ? annotation.attachment_manifest : [];
-    const names = rows.filter((row) => row && typeof row === 'object' && row.status === 'rejected'
-        && !DELIVERY_FAILURES.has(row.reason)) // these files already explain their absence in their own inert cards
-        .map((row) => String(row.label || `#${Number(row.ordinal || 0) + 1}`));
-    const text = names.length ? `${tr('chat.attachment_not_attached', 'Not attached to the task')}: ${names.join(', ')}` : '';
-    const child = (name) => [...bubble.children].find((node) => node.classList?.contains(name));
-    let note = child('msg-attachment-outcome');
-    if (!text) {
-        note?.remove();
-        return Boolean(note);
-    }
-    if (note?.textContent === text) return false;
-    if (!note) {
-        note = document.createElement('div');
-        note.className = 'msg-attachment-outcome';
-        // One place whatever lands later (saved mark, receipt line, time): right under the words.
-        const next = child('message')?.nextElementSibling;
-        if (next) next.before(note);
-        else bubble.append(note);
-    }
-    note.textContent = text;
-    return true;
 }
 
 const metaText = (view, atoms, note = '') => [atoms.fileExtension(view.name), atoms.humanSize(view.size), note]

@@ -918,6 +918,7 @@ def build_completed_result_event(
         return None
     from ouroboros.owner_stop_receipt import terminal_event_fields
     from ouroboros.terminal_time import source_task_attempt
+    from ouroboros.terminal_outbox import stored_answer_attachment_meta
 
     runs = [str(rid) for rid in (unreconciled_runs or []) if str(rid)]
     custody = terminal_custody_notice_text(stored)
@@ -926,6 +927,7 @@ def build_completed_result_event(
         custody = "\n\n".join(part for part in (note, custody) if part)
     if quiet and not (core_text := custody):  # a silent wake's or older schedule's row is custody alone
         return None
+    access = {} if quiet else stored_answer_attachment_meta(stored, tid)
     # A re-delivered copy that drops markdown renders as a different message.
     event = project_terminal_result_event(
         pathlib.Path(drive_root), task_row, tid, result_text=core_text,
@@ -935,6 +937,7 @@ def build_completed_result_event(
             **({"task_attempt": n} if (n := source_task_attempt(stored, recovered=True)) is not None else {}),
             **({"terminal_custody_notice": custody} if custody and not quiet else {}),
             **({} if quiet else terminal_event_fields(drive_root, tid)),  # Wrap up's receipt row (#1564)
+            **({"progress_meta": access} if access else {}),
         },
         provider_notice=str(stored.get("terminal_provider_notice") or ""),
         provider_cause=str(stored.get("terminal_provider_cause") or "") if not quiet else "",
@@ -977,29 +980,24 @@ def project_terminal_result_event(
     if origin in HOST_AUTHORED_TERMINAL_ORIGINS:
         salvage = origin == TERMINAL_ORIGIN_HOST_SALVAGE
         meta = dict(event["progress_meta"]) if isinstance(event.get("progress_meta"), dict) else {}
+        meta.pop("attachment_access", None)  # a host notice or salvage owns no answering model's file receipt
         line, notice_fields = terminal_incident_view(provider_cause, provider_notice)
         if not salvage and (provider_notice != core_text or "notice" in meta):
             line = ""  # a different host notice never acquires the incident's words
         if line:
             meta.update(notice_fields)
-            if not salvage:
-                event.update(text=line, log_text=line, terminal_record=core_text)
-        receipt = _HOST_SALVAGE_RECEIPT
-        if line:
-            receipt = line + SERVER_SALVAGE_SUFFIX
-        elif provider_notice:
-            receipt = provider_notice + "\n\nThe full intermediate output and technical details are preserved in the task details."
-        elif salvage and "notice" not in meta:
-            from ouroboros.host_notice import fields
-
-            meta.update(fields("host_salvage", template=_HOST_SALVAGE_RECEIPT))
-        event.update({
-            "text": receipt if salvage else (event.get("text") or core_text),
-            "role": "system",
-            "terminal_origin": origin,
-            **({"system_type": "terminal_incident"} if salvage else {}),
-        })
+        event.update(role="system", terminal_origin=origin)
         if salvage:
+            receipt = _HOST_SALVAGE_RECEIPT
+            if line:
+                receipt = line + SERVER_SALVAGE_SUFFIX
+            elif provider_notice:
+                receipt = provider_notice + "\n\nThe full intermediate output and technical details are preserved in the task details."
+            elif "notice" not in meta:
+                from ouroboros.host_notice import fields
+
+                meta.update(fields("host_salvage", template=receipt))
+            event.update(text=receipt, system_type="terminal_incident")
             event.pop("log_text", None)
             event.pop("format", None)
             # A child's receipt is a row of that child's card. The row id derives
@@ -1007,12 +1005,13 @@ def project_terminal_result_event(
             # its replay all name one row.
             from ouroboros.subagent_messages import subagent_message_meta
 
-            child = bool(subagent_message_meta(task) or subagent_message_meta(meta))
+            if subagent_message_meta(task) or subagent_message_meta(meta):
+                meta.update(card_row="timeline", card_row_id=event["delivery_id"] + ":terminal_incident")
+        elif line:
+            event.update(text=line, log_text=line, terminal_record=core_text)
         else:
-            child = False
-        if child:
-            meta.update(card_row="timeline", card_row_id=event["delivery_id"] + ":terminal_incident")
-        if meta:
+            event["text"] = event.get("text") or core_text
+        if meta or "progress_meta" in event:
             event["progress_meta"] = meta
         return event
     if origin == TERMINAL_ORIGIN_MODEL_FINAL:

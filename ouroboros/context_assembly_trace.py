@@ -35,6 +35,7 @@ class AttachmentSelection:
 
     def __init__(self, facts):
         self.facts = facts
+        self.decisions = {}  # attachment_access consumes all positions; only the diagnostic preview is bounded
 
     def omit_remaining(self, count):
         if self.facts is not None:
@@ -43,6 +44,7 @@ class AttachmentSelection:
     def record(self, ordinal, decision):
         if self.facts is None:
             return
+        self.decisions[ordinal + 1] = decision
         if ordinal >= self.limit:
             self.omit_remaining(1)
         else:
@@ -526,6 +528,9 @@ _CONTRIBUTION_PARTS = 32
 def bind_contribution_input(context, kwargs, canonical, slot=None):
     from dataclasses import replace
 
+    from ouroboros.media_wire import request_parts
+    from ouroboros.vision_routing import _is_image
+
     # References to this call's existing rows; no copy of the request body. Not a
     # dataclass field, and never in the logical rows or provider payload.
     rows = kwargs.get('messages') or ()
@@ -543,7 +548,19 @@ def bind_contribution_input(context, kwargs, canonical, slot=None):
     projected = getattr(slot, '_context_image_projections', {})
     image_forms = tuple(_image_forms(row, projected) for row in tail)
     from ouroboros.chronicle_lead import lead_fact_rows  # anywhere in the request, not the tail alone: the seal reads them back
-    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms, lead_fact_rows(rows)))
+    pictures = tuple(part for part in request_parts(rows) if _is_image(part))
+    # One accepted attempt can match its resized pixels to this projection only. Keep every occurrence, even
+    # outside the tail or without a staged path: equal pixels elsewhere can make the source ambiguous.
+    converted_input = pictures if any(part.get('_original_image_url') and part.get('_attachment_image')
+                                      for part in pictures) else ()
+    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms,
+                                                lead_fact_rows(rows), converted_input))
+
+
+def converted_image_input(physical_context):
+    """Private parts of the answering attempt's prepared copy; an unbound or original-only copy adds no evidence."""
+    captured = getattr(physical_context, 'contribution_input', None)
+    return captured[7] if captured and len(captured) > 7 else ()
 
 
 def _noted_rows(slot, bound, observations):

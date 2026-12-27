@@ -30,7 +30,7 @@ from ouroboros.config import get_context_mode
 from ouroboros.conversation_lease import follow_loop_admission
 from ouroboros.delivery_facts import FACTS_NOTED_CONTROL, note_delivery_facts as _note_delivery_facts, settle_repair
 from ouroboros.delivery_facts import accepted_completion, answer_quiet, noted, note_shown_review, private_control_body
-from ouroboros.delivery_facts import forced_selection, retained_author, show_replaced_answer
+from ouroboros.delivery_facts import forced_selection, note_held, retained_author, show_replaced_answer
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros.loop_nudges import accept_handover_selection
 from ouroboros.observability import timed_phase
@@ -81,6 +81,8 @@ class DeliveryCandidate:
     control_episode_seen: bool = False
     owner_source_sha256: str = ""
     quiet: bool = False  # bytes of a wake's silent selection: replaced, never published, by other prose
+    file_receipt: Optional[Dict[str, Any]] = None  # what the request that wrote it carried (``attachment_access``)
+
     # Newer words or files of my human's stand above it and no accepted answer has read them: set by the drain that showed
     # them (``loop_messages.void_unread_answers``), cleared by ``delivery_seal.acknowledge_shown_words``.
     overtaken: bool = False
@@ -550,9 +552,9 @@ def _delivery_control_prompt(candidate: DeliveryCandidate, *, pending_review_cho
                "send_user_message leaves the retained answer in place." if pending_review_choice else ""))
 
 
-def hold_completion_response(content: Any, tools: ToolRegistry, ctx: Any, trace: dict,
-                             *, response_start: int | None = None, selected: bool = False) -> None:
-    """Keep each complete model row followed by host input, even on unchanged facts."""
+def hold_completion_response(content: Any, tools: ToolRegistry, ctx: Any, trace: dict, *, kept: bool = False,
+                             response_start: int | None = None, selected: bool = False) -> None:
+    """Keep each complete model row (``kept``: the kept answer's) followed by host input, even on unchanged facts."""
     raw = _loop()._extract_plain_text_from_content(content)
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
     private = private_control_body(tools, raw)
@@ -562,7 +564,7 @@ def hold_completion_response(content: Any, tools: ToolRegistry, ctx: Any, trace:
     recorded = row in ctx.messages[response_start:] if response_start is not None else ctx.messages[-1:] == [row]
     if not recorded:
         ctx.messages.append(row)
-    tools._ctx._completion_held_sha256 = "" if private else hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    note_held(tools._ctx, raw, private=private, kept=candidate if kept else None)
     door = completion_schema(tools, getattr(ctx, "tool_schemas", None))
     notice = ("[SYSTEM NOTICE] " + ("Selected completion was held. Use " if selected else "No completion selection was made. Use ") + door +
               " to finish or stop, or continue work. Retained answer_sha256=" +
@@ -742,7 +744,7 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
         error = "unobserved_tool_results: read the completed results before finishing: " + ", ".join(str(c.get("tool")) for c in unseen)
     tool_ctx._completion_request, tool_ctx._completion_conflict = None, False
     if error:
-        reported = {k: v for k, v in request.items() if k not in {"_answer_route", "_drafted_by"}}
+        reported = {k: v for k, v in request.items() if k not in {"_answer_route", "_drafted_by", "_file_receipt"}}
         trace.setdefault("completion_refusals", []).append({"reason": error, "request": reported})
         ctx.messages.append({"role": "user", "content": "[SYSTEM NOTICE] Completion held: " + error})
         if candidate is not None:
@@ -1098,7 +1100,7 @@ def resume_delivery_candidate(tools: ToolRegistry, working: dict, schemas: list)
         rows = (working.get("usage") or {}).get("authoring_handovers") or []
         selected = (working.get("delivery") or {}).get("_completion_selected") or {}
         if selected.get("action") == "stop" or (rows and rows[-1].get("status") in {"pending", "incomplete"}):
-            hold_completion_response(candidate.full_text, tools, ctx, ctx._execution_trace)
+            hold_completion_response(candidate.full_text, tools, ctx, ctx._execution_trace, kept=True)
     if getattr(ctx, "_delivery_control_required", False):
         completion_schema(tools, schemas)
         if new_id and candidate and not candidate.quiet:

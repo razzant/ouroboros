@@ -294,16 +294,16 @@ Recheck full delegated trust without writing before claim create or permitted re
 Once a claim is issued, a new denial, expiry or stop can bar creation; only the engine
 can resolve a filled slot. Looking up accepted work needs no new grant or trust check.
 
-## 3a. Selected task documents
+## 3a. Selected task attachments
 
 Owner: `ouroboros/delegate_documents.py`, transport `ouroboros/gateways/claudexor_uploads.py`.
-A task's retained inputs reach a delegated run as engine documents only when a start names
+A task's retained inputs become native agent attachments only when a start names
 them: `attachment_paths` on `delegate_start`, or on an agent-session `schedule_subagent`
 for the first start of that child's work order. Each entry is an exact manifest relpath
-(`attachments/<name>`) of a staged, non-image row of the task's own inputs; images, rejected
-or unknown rows refuse typed. Omission keeps the work order's input paths and readonly
+(`attachments/<name>`) of a staged row of the task's own inputs. Rejected or unknown rows refuse.
+Omission keeps the work order's input paths and readonly
 copies and a byte-identical run body; `[]` adds none. API children refuse the selection. A
-`declared` child's scheduled attachment manifest contains only the selected documents from the
+`declared` child's scheduled attachment manifest contains only the selected attachments from the
 parent's retained inputs (manifest and `owner_text` mail). Its work order lists them
 (`subagent_work_order.py`). Without nonempty `input_files` (§3b), a folderless session start
 can still copy other eligible files from ancestor attachment directories. Read rights stay.
@@ -313,7 +313,7 @@ copies on either route. Omit it for the default, pass `[]` for none, or list up
 to 32 distinct staged `attachments/<name>` paths, including images. Eligible sources are the
 parent's initial inputs (including a late answer that starts a turn) and `owner_text` mail
 (including late answers routed to that thread). A live task's `quiz_answer` mail is excluded.
-Use `attachment_paths` to import documents within the selected set. Missing, ambiguous or
+Use `attachment_paths` to import attachments within the selected set. Missing, ambiguous or
 changed selections refuse before queueing. `[]` reads neither the parent manifest nor document custody.
 
 All inherited copies keep safe staged basenames, including with the selector omitted.
@@ -338,8 +338,8 @@ destination reserve. Explicit `input_files` follow §3b. A named
 workspace or separately delivered owner message keeps its own file behavior. This governs host copies. Existing read authority,
 native filesystem reach, and files already in a workspace or engine thread still apply.
 Each new `schedule_subagent` call makes its own choice. An image copied to the child
-can appear in its native input and as a file in a folderless session. Engine
-document import remains limited to non-images.
+can appear in its native input and as a file in a folderless session. Those carriers
+remain separate from the explicit engine attachment selection.
 
 A scheduled selection, its `attachment_import` and the new-import intent saved for `new`
 are scheduling intent (`SUBAGENT_INTENT_FIELDS`): they cross admission, the queue snapshot
@@ -355,13 +355,15 @@ not ask for `new` itself never mints a second key for an input.
 
 What crosses into the engine: the retained staged copy's bytes, read only for a fresh
 intent or while the engine reports the upload `open` and verified against the manifest's
-size and sha256, never the owner's original or any host path. The request names the file
-by its manifest leaf and an opaque `ouroboros-task-input:<task>/<relpath>` source. Byte
-acceptance is not parsing, OCR or understanding; the route's own `attachmentInputs`
-(MIME, size, count) decide admission, and a missing keyed-import catalog descriptor
-(`POST /v2/uploads/imports`), an unknown handshake `storeId` or a non-admitting route refuses
-the start typed before any import or run. The canonical body then carries `attachments:
-[{resourceId}]`; `retry_of` keeps the recorded selection (§3b).
+size and sha256, never the owner's original filesystem path. The request uses the
+manifest's kind (`image` or `file`), MIME and leaf name, with an opaque
+`ouroboros-task-input:<task>/<relpath>` source and no model-operation `purpose`.
+The route's advertised `attachmentInputs` (kind, MIME, size, count) decide host
+admission for the whole selection. The adapter can enforce stricter per-turn limits.
+A missing keyed-import catalog descriptor (`POST /v2/uploads/imports`), unknown handshake
+`storeId` or non-admitting route yields a typed refusal before any import or run. The host rechecks the import recipient
+before declaring or sending bytes. The canonical body carries `attachments:
+[{resourceId}]` in selection order; `retry_of` keeps it (§3b).
 
 Identity is one current host-minted random key per input, bound to the engine store it was
 minted in: written with that store id, the input's manifest identity and the exact request
@@ -381,14 +383,15 @@ is the explicit decision to begin another import in the serving store (another r
 result); one new key per invocation, kept across a restarted host first start; earlier
 records stay on the marks row and in the chain. Copied rows carry observed imports, gaps and
 finished keys included (`engine_imports`, bound to the row's bytes, kind, MIME and name): children
-keep the same identity and state, so only an explicit `new` can replace a finished import. Every schedule copying a non-image input reads the parent's
-custody marks once, whether or not it selects anything, and refuses typed
-(`document_import_custody_unavailable`) before the child exists when they cannot be read,
-rather than letting a copy mint a fresh import; copies of images alone read nothing.
+keep the same identity and state, so only an explicit `new` can replace a finished import.
+Copying staged inputs reads the parent's custody marks once. Missing marks due to a read
+failure refuse file copies and explicit imports (`document_import_custody_unavailable`). An
+ordinary image-only copy keeps its bytes and records the gap; later keyed reuse cannot mint
+another resource from it without proof. Existing file keys stay unchanged.
 Scheduling still copies each inherited input's retained staged copy, so a gone copy refuses
 the schedule (`SUBTASK_ATTACHMENT_ERROR`) even when its ready receipt could serve the child;
 only a direct `delegate_start` replays a ready receipt without that copy. A `continue_from`
-continuation inherits no documents and selects again; an owner Continue's successor copies
+continuation inherits no attachment refs and selects again; an owner Continue's successor copies
 the work's inputs with its predecessor's observed receipts (unreadable marks refuse
 `continuation_inputs_unavailable`), so its selection reuses them.
 New stagings get the same Markdown and DOCX labels on every interpreter; rows recorded
@@ -433,7 +436,7 @@ the engine's Exact Retry, or that body once the command was pruned) refuses type
 All `input_files` entries are mandatory, on `delegate_start` and read-only
 `schedule_subagent` (API or session). A nonempty selection replaces automatic folderless
 task/artifact inputs; omitted, null and `[]` keep them. Only `[]` records an empty
-receipt. Prompt paths select nothing. Engine documents: `attachment_paths` (§3a).
+receipt. Prompt paths select nothing. Native agent attachments: `attachment_paths` (§3a).
 
 - `{path, root?}` selects a regular file under `active_workspace`, `system_repo`,
   `runtime_data`, `task_drive`, `artifact_store`, `user_files`, `subagent_projects` or

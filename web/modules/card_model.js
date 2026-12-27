@@ -41,7 +41,8 @@ import { modalNotice, showToast } from './toast.js';
 import { routingFact, rulesUnapplied } from './model_routing.js';
 import { bindPopoverPosition } from './ui_interactions.js';
 import { cardFaceSourcePrefix, describeRoute, normalizeRoute, routeKey, routeSource, sameRoute, shortName, shortSourceLabel } from './chat_model_routes.js';
-import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
+import { CONFIRMATION_FIELD, confirmRecipients, mediaSharingWords, readMediaSharing, withRecipients } from './recipient_disclosure.js';
+import { showMediaSharingSaved } from './room_notice.js';
 import { clockTime } from './utils.js';
 
 // When a change of a work's model takes effect, in the answer's own code (`applied`).
@@ -118,10 +119,10 @@ export function causeWords(cause) {
  * and a declined one sends nothing more. Every other act is sent as it is.
  */
 export function sendAct(act, target, requestId, body, { ask = (preview) => confirmRecipients({ preview,
-    confirmLabel: body.action === 'keep' ? 'Confirm and keep' : 'Confirm and switch' }) } = {}) {
+    confirmLabel: body.action === 'keep' ? 'Confirm and keep' : 'Confirm and switch' }), mediaScope = '', replay = false } = {}) {
     if (body.action !== 'set' && body.action !== 'keep') return act(target, requestId, body);
     return withRecipients((confirmation) => act(target, requestId, confirmation
-        ? { ...body, [CONFIRMATION_FIELD]: confirmation } : body), { ask });
+        ? { ...body, [CONFIRMATION_FIELD]: confirmation } : body), { ask, mediaScope, replay });
 }
 
 /**
@@ -589,7 +590,8 @@ export function openCardModel(record) {
     const disposeServedFade = bindScrollFade(served, { region: 'Call receipt' });
     let busy = false;
     let closed = false;
-    let actsKey = null;
+    let actsKey = null, mediaKey = null, mediaRead = null;
+    let mediaAllowed;
     let headKey = null;
     let unwatchHead = () => {};
     let sheet = null;
@@ -626,9 +628,33 @@ export function openCardModel(record) {
         void store.readDetail?.(route);
     }
     const follows = () => next().follows;
+    function sayMedia() {
+        const label = acts.querySelector('[data-act="media"] .card-model-act-label');
+        if (label) write(label, mediaSharingWords(mediaAllowed));
+    }
+    // Keep the status on this work's own permission; a broader room's permission isn't changed here.
+    function observeMedia(route) {
+        const { target } = view();
+        const key = route ? JSON.stringify([target, route.model, route.use_local]) : null;
+        if (mediaKey === key) return;
+        mediaKey = key;
+        mediaAllowed = undefined;
+        if (!route) return;
+        sayMedia();
+        const asked = mediaRead = {};
+        const requestId = globalThis.crypto?.randomUUID?.() || `card-model-preview-${Date.now()}-${++serial}`;
+        void readMediaSharing((confirmation) => deps.act(target, requestId, { action: 'set', model: route.model,
+            use_local: route.use_local, [CONFIRMATION_FIELD]: confirmation }), 'work').then((allowed) => {
+            if (!closed && mediaKey === key && mediaRead === asked) {
+                mediaAllowed = allowed;
+                sayMedia();
+                sheet?.reposition();
+            }
+        });
+    }
 
     async function run(action, route = null, requestId = globalThis.crypto?.randomUUID?.() || `card-model-${Date.now()}-${++serial}`,
-        tier = undefined, retryOrigin = null) {
+        tier = undefined, retryOrigin = null, mediaScope = '') {
         if (busy || closed) return;
         busy = true;
         const mySeq = (state.actSeq = (state.actSeq || 0) + 1);
@@ -642,7 +668,7 @@ export function openCardModel(record) {
         try {
             const reply = await sendAct(deps.act, origin.target, requestId, { action,
                 ...(route ? { model: route.model, use_local: route.use_local } : {}),
-                ...(action === 'processing' ? { processing: tier } : {}) }, deps.confirm ? { ask: deps.confirm } : {});
+                ...(action === 'processing' ? { processing: tier } : {}) }, { ask: deps.confirm, mediaScope, replay: Boolean(retryOrigin) });
             if (state.actSeq !== mySeq) return;
             const kept = origin.said.said?.short;
             if (action === 'processing') {
@@ -652,18 +678,19 @@ export function openCardModel(record) {
                 adoptAnswer(record, state, origin, { processing: reply?.processing });
                 return;
             }
-            deps.toast(action === 'wait' ? fmt('Waits for {model}: no paid calls until it answers.', { model: origin.said.leftName || kept })
+            if (!mediaScope) deps.toast(action === 'wait' ? fmt('Waits for {model}: no paid calls until it answers.', { model: origin.said.leftName || kept })
                 : action === 'keep' ? fmt('Stays on {model}: your choice from now on.', { model: kept })
                     : APPLIED_WORDS[reply?.applied] || 'The model was changed.', 'ok');
             // The answer's own fact stands on the card until the next state body says it again.
             adoptAnswer(record, state, origin, { lead: reply?.lead });
             void store.readRecents();  // the server wrote this act into the recent models
             close({ focus: true });
+            if (mediaScope) showMediaSharingSaved(state.fact, deps.toast);
         } catch (error) {
             if (error?.declined || state.actSeq !== mySeq) return;  // declined or superseded: leave newer state untouched
             const said = refusalWords(error);
             state.pendingRetry = said.retry
-                ? { target: origin.target, action, route, requestId, tier, words: said.words, authored: said.authored, origin } : null;
+                ? { target: origin.target, action, route, requestId, tier, mediaScope, words: said.words, authored: said.authored, origin } : null;
             if (!closed) {
                 transientRefusal = said.retry ? null : said;
                 paintRefusal();
@@ -675,7 +702,11 @@ export function openCardModel(record) {
             }
         } finally {
             busy = false;
-            if (!closed) { sheet?.el.removeAttribute('aria-busy'); sheet?.paint(); }
+            if (!closed) {
+                if (mediaScope) { mediaKey = null; paintHead(); }
+                sheet?.el.removeAttribute('aria-busy');
+                sheet?.paint();
+            }
         }
     }
     // Main's row follows Main; any other row is that route, Main's model now included (a model row is always itself).
@@ -747,6 +778,10 @@ export function openCardModel(record) {
                 tr('model.act.wait.sub', 'no paid calls until it answers')]]),
             ['keep', fmt('Keep on {model}', { model: said.said.short }), tr('model.act.keep.sub', 'your choice from now on')],
         ] : [];
+        const { route, explicit, pending } = next();
+        const mediaRoute = explicit && !pending && routeSource(route).startsWith('remote:') ? route : null;
+        observeMedia(mediaRoute);
+        if (mediaRoute) offered.push(['media', '', tr('media.sharing.work', 'for this work only')]);
         const key = JSON.stringify(offered);
         if (key === actsKey) return;
         actsKey = key;
@@ -755,7 +790,8 @@ export function openCardModel(record) {
             made.setAttribute('type', 'button');
             made.dataset.act = action;
             made.dataset.i18nSkip = '';
-            made.append(nodeOf(doc, 'span', 'card-model-act-label', words), nodeOf(doc, 'span', 'card-model-act-sub', sub));
+            made.append(nodeOf(doc, 'span', 'card-model-act-label', action === 'media' ? mediaSharingWords(mediaAllowed) : words),
+                nodeOf(doc, 'span', 'card-model-act-sub', sub));
             return made;
         }));
         acts.hidden = !offered.length;
@@ -788,12 +824,15 @@ export function openCardModel(record) {
     const keepFocus = (event) => { if (event.target?.closest?.('button')) event.preventDefault(); };
     const onActs = (event) => {
         const made = event.target?.closest?.('.card-model-act');
-        if (made) run(made.dataset.act);
+        if (made?.dataset.act === 'media') {
+            const { route, explicit, pending } = next();
+            if (explicit && !pending && routeSource(route).startsWith('remote:')) run('set', route, undefined, undefined, null, 'work');
+        } else if (made) run(made.dataset.act);
     };
     const onRetry = () => {
         const pending = state.pendingRetry;
         if (pending && pending.target === state.view?.target) {
-            run(pending.action, pending.route, pending.requestId, pending.tier, pending.origin);
+            run(pending.action, pending.route, pending.requestId, pending.tier, pending.origin, pending.mediaScope);
         }
     };
     function close({ focus = false } = {}) {

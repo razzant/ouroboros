@@ -99,7 +99,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_ENGINE_CONNECTIONS | [] | Claudexor engines on other computers (§6.9) |
 | OUROBOROS_ENGINE_TRUST | "{}" | Store, host key and login my human confirmed; a change stops new work there |
 | OUROBOROS_ENGINE_SILENT_PERIODS | "{}" | How long a new session there runs on after I fall silent: 15 minutes, or 1, 2, 4 hours |
-| OUROBOROS_ENGINE_SCOPES | "[]" | Which roles may send content to which engine, checked before each upload; a room or work can have its own |
+| OUROBOROS_ENGINE_SCOPES | "[]" | Which roles may send content to which engine, checked before each upload; a room or work can have its own. Originals and recorded owner cuts require separate Media sharing (CLIENT_CONTRACT §13) |
 | OUROBOROS_SUBAGENT_COMPUTERS | "{}" | Computer of a catalog row that uses Claudexor |
 | OUROBOROS_NEW_SESSIONS_COMPUTER | "" | Where a helper's work through Claudexor runs if nothing else says it; never for reviewers |
 | OUROBOROS_NETWORK_PASSWORD | "" | Password for everyone not on this computer; without it the server only warns |

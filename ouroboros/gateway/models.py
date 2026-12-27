@@ -229,16 +229,21 @@ async def _fetch_anthropic_model_catalog(
     *,
     record_image_input: bool = False,
 ) -> list[dict[str, str]]:
+    """The whole list in one read of the largest page the API documents (``limit`` 1 to 1000, 20 unless asked:
+    https://platform.claude.com/docs/en/api/models/list). One that still names more fails, and nothing is recorded."""
     response = await client.get(
         "https://api.anthropic.com/v1/models",
         headers={
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
         },
+        params={"limit": 1000},
     )
     response.raise_for_status()
     data = response.json()
     raw_models = data.get("data", []) or []
+    if data.get("has_more"):
+        raise ValueError("the Anthropic /models catalog did not fit in one page of 1000 models")
 
     if record_image_input:
         from ouroboros.vision_routing import record_catalog_image_input

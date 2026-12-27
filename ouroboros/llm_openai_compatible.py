@@ -319,6 +319,9 @@ class _OpenAICompatibleLaneMixin:
         if responses_route(target):  # the connection's own API: the same options in a Responses body
             return self._responses_kwargs(target, messages, max_tokens, tool_choice, temperature, tools,
                                           response_format, cache_affinity, stream)
+        from ouroboros.media_wire import chat_tool_media_observations
+
+        messages = chat_tool_media_observations(messages)
         # Official direct OpenAI Chat uses the current completion-token carrier:
         # provider-wide; model names are not capability authority across routes.
         direct_openai = provider == "openai"
