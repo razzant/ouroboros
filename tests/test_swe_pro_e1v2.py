@@ -56,6 +56,39 @@ def test_e1v2_timeline_row_persists_infra_flags():
     assert row["libc_skip"] == "musl:vol"
 
 
+def test_e1v2_reads_utf8_solve_events_by_physical_line(tmp_path):
+    from devtools.benchmarks.swe_bench_pro.e1v2.run_pro import read_outputs
+
+    records = [
+        {"type": "llm_api_error", "data": {"error": "шлюз\u2028timeout"}},
+        {"type": "llm_api_error", "data": {"error": "入力\u2028maximum context"}},
+        {"type": "llm_api_error", "data": None},
+        {"type": "message", "data": {"text": "строка\u2028продолжение"}},
+    ]
+    events = [json.dumps(row, ensure_ascii=False).encode("utf-8") for row in records]
+    # Keep counting a nonempty corrupted line, but it cannot claim an API error.
+    events.insert(1, b'{"type":"llm_api_error","data":')
+    (tmp_path / "solve_events.jsonl").write_bytes(b"\r\n" + b"\r\n".join(events))
+
+    result = read_outputs("synthetic", tmp_path, SimpleNamespace(model_name="synthetic"))
+    assert (result["n_events"], result["api_errors"], result["api_ctx"]) == (5, 1, 1)
+
+
+def test_e1v2_timeline_reports_the_captured_patch_byte_count(tmp_path):
+    from devtools.benchmarks.swe_bench_pro.e1v2.run_pro import build_timeline_row, read_outputs
+
+    iid = "synthetic"
+    folder = run_records.RunFolder(tmp_path, {"model_label": "synthetic"})
+    folder.assign([iid], [iid])
+    patch = "--- a/example\r\n+++ b/example\r\n-foo\r\n+Пример例\r\n"
+    captured = record_capture(folder, iid, patch)
+    result = read_outputs(iid, captured, SimpleNamespace(model_name="synthetic"))
+    assert result["model_patch"] == patch
+
+    row = build_timeline_row(1, iid, result, None, [])
+    assert row["patch_bytes"] == (captured / "patch.diff").stat().st_size
+
+
 def test_e1v2_auto_run_one_stops_on_secret_and_skips_infra(tmp_path, monkeypatch):
     """Consumer side: a secret-opt-in refusal hard-stops; an infra skip is non-LEGIT
     (patch_bytes=None), never snapshotted as a completed last-good."""
@@ -147,7 +180,7 @@ def test_e1v2_build_predictions_emits_leaderboard_schema(tmp_path, monkeypatch):
     assert rows[0]["model_name_or_path"] == "ouroboros-e1-pro-test"
 
 
-def test_e1v2_resume_touches_no_docker_and_keeps_every_recorded_answer(tmp_path, monkeypatch):
+def test_e1v2_resume_touches_no_docker_and_keeps_every_recorded_answer(tmp_path, monkeypatch, capsys):
     """The RESUME path rebuilds the result from local files WITHOUT any Docker call (no image pull /
     no state read), else it reintroduces the image-pull stall this hardening removes. A recorded
     no-patch is an answer as well: a restart must not turn it into a second try."""
@@ -171,7 +204,8 @@ def test_e1v2_resume_touches_no_docker_and_keeps_every_recorded_answer(tmp_path,
     out.mkdir()
     folder = run_records.RunFolder(out, configuration)
     folder.assign(["patched", "empty"])
-    record_answer(folder, "patched", "diff --git a/x b/x\n")
+    patch = "diff --git a/x b/x\n+例\n"
+    record_answer(folder, "patched", patch)
     empty = record_capture(folder, "empty", "")
     (empty / "solve_events.jsonl").write_text('{}\n{}\n', encoding="utf-8")
     run_records.write_json(empty / "solve_result.json", {"outcome_axes": {"execution": {"status": "completed"}}})
@@ -179,6 +213,7 @@ def test_e1v2_resume_touches_no_docker_and_keeps_every_recorded_answer(tmp_path,
     before = (out / "predictions.jsonl").read_bytes()
 
     assert run_pro.main() == 0
+    assert f"recorded answer ({len(patch.encode('utf-8'))}B)" in capsys.readouterr().err
     assert (out / "predictions.jsonl").read_bytes() == before
     settled = run_records.read_ledger(out / "ledger.jsonl")["empty"]
     assert run_records.genuine_no_patch(settled) and settled["details"]["attempt_id"] == attempt_id
@@ -187,7 +222,7 @@ def test_e1v2_resume_touches_no_docker_and_keeps_every_recorded_answer(tmp_path,
     assert [(r["instance_id"], r["flags"], bool(r["patch_bytes"])) for r in timeline] == [
         ("patched", ["RESUME"], True), ("empty", ["RESUME"], False)]
     assert run_records.read_rows(out / "predictions.jsonl") == [
-        {"instance_id": "patched", "model_patch": "diff --git a/x b/x\n", "model_name_or_path": configuration["model_label"]}]
+        {"instance_id": "patched", "model_patch": patch, "model_name_or_path": configuration["model_label"]}]
 
 
 @pytest.mark.skipif(not _BASH_AVAILABLE, reason="bash required to exercise the entrypoint guards")
@@ -1127,7 +1162,8 @@ def test_e1v2_auto_run_keeps_shard_on_budget_stop(tmp_path, monkeypatch, exit_co
         pytest.fail("budget stop must not restore volumes or wait for a provider retry")
 
     monkeypatch.setattr(auto_run, "restore", no_retry)
-    monkeypatch.setattr(auto_run.time, "sleep", no_retry)
+    # Only a retry by the driver is a failure; subprocess may sleep while waiting for Git.
+    monkeypatch.setattr(auto_run, "time", SimpleNamespace(strftime=auto_run.time.strftime, sleep=no_retry))
     launches = []
 
     def child(cmd, **_):
@@ -1336,6 +1372,7 @@ def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, mon
     out = tmp_path / "campaign"
     is_auto = driver == "auto_run"
     corrected = False
+    reported_model = "synthetic/例\u2028model"
     launches, grades, stale_reads = [], [], []
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     monkeypatch.setenv("OUROBOROS_BENCH_ALLOW_CONTAINER_SECRETS", "1")
@@ -1361,7 +1398,10 @@ def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, mon
                                            if configuration.exists() else {"model_label": "m"})
             folder.rows = run_records.read_ledger(self.out / "ledger.jsonl") or {}
             record_answer(folder, "a", "new")
-            (self.out / "timeline.jsonl").write_text('{"patch_bytes": 3, "instance_id": "a", "spent_after_usd": 0.25}\n', encoding="utf-8")
+            run_records.write_rows(self.out / "timeline.jsonl", [{
+                "patch_bytes": 3, "instance_id": "a", "spent_after_usd": 0.25,
+                "served_settings": {"available": True, "settings": {"OUROBOROS_MODEL": reported_model}},
+            }])
             raise subprocess.TimeoutExpired(cmd="synthetic", timeout=timeout)
 
     monkeypatch.setattr(subprocess, "Popen", Runner)
@@ -1401,11 +1441,12 @@ def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, mon
         # The probe resets every task, so a folder with earlier results is refused as it lies.
         earlier = tmp_path / "earlier"
         earlier.mkdir()
-        (earlier / "predictions.jsonl").write_text("previous campaign\n", encoding="utf-8")
+        previous = b"previous campaign\r\n"
+        (earlier / "predictions.jsonl").write_bytes(previous)
         monkeypatch.setattr(sys, "argv", [*argv, "--out-dir", str(earlier)])
         with pytest.raises(SystemExit):
             main()
-        assert [(f.name, f.read_bytes()) for f in earlier.iterdir()] == [("predictions.jsonl", b"previous campaign\n")]
+        assert [(f.name, f.read_bytes()) for f in earlier.iterdir()] == [("predictions.jsonl", previous)]
     monkeypatch.setattr(sys, "argv", [*argv, "--out-dir", str(out)])
 
     assert main() == 78
@@ -1432,6 +1473,12 @@ def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, mon
     if is_auto:
         done = json.loads(marker.read_text(encoding="utf-8"))
         assert (done["instance_id"], done["attempt_id"]) == ("a", run_records.attempt_id(out / "a"))
+        summary = json.loads((out / "auto_summary.json").read_text(encoding="utf-8"))
+        assert summary["served_settings"]["distinct"][0]["settings"]["OUROBOROS_MODEL"] == reported_model
+        assert summary["total_retries"] == 0
     else:
         assert grades == ["new"]
         assert run_records.read_ledger(out / "ledger.jsonl")["a"]["status"] == "completed"
+        probe = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        assert probe["results"][0]["patch_bytes"] == 3
+        assert probe["cum_spent_usd"] == 0.25

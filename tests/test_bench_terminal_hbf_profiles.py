@@ -13,6 +13,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from devtools.benchmarks.common import run_profile as rp
 from devtools.benchmarks.common import server_runner
@@ -23,6 +24,7 @@ from devtools.benchmarks.terminal_bench import container_profile, run_harbor_smo
 from devtools.benchmarks.terminal_bench.harbor_installed_agent import OuroborosTerminalBenchAgent
 from ouroboros.gateway.owner_authorship import in_force
 from ouroboros.provider_models import ALL_PROVIDER_CREDENTIAL_KEYS
+from ouroboros.safety_config import supervisor_levels
 from ouroboros.server_process import record_service_binding
 from tests._benchmark_servers import MODEL, OwnServer, _serving, stub_server
 
@@ -34,7 +36,8 @@ argv = sys.argv[1:]
 value = lambda flag: argv[argv.index(flag) + 1]
 with open(os.environ["STAND_IN_CALLS"], "a") as fh:
     fh.write(json.dumps({{"url": value("--url"), "at": argv.index("run"), "prompt": pathlib.Path(value("--prompt-file")).read_text(),
-                         "env": {{k: v for k, v in os.environ.items() if k.startswith("OUROBOROS_") or "proxy" in k.lower()}}}}) + "\\n")
+                         "no_proxy": os.environ.get("no_proxy", "").split(","),
+                         "env": {{k: v for k, v in os.environ.items() if k.startswith("OUROBOROS_")}}}}) + "\\n")
 pathlib.Path(value("--result-json-out")).write_text(json.dumps({{
     "task_id": "{TASK_ID}", "status": "completed", "model_execution": {{"used_model": "{MODEL}"}}}}))
 '''
@@ -127,6 +130,7 @@ def bench(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 
 def test_hbf_tasks_share_one_server_of_the_runs_own_and_the_report_is_what_it_served(bench, decoy, own_server):
+    bench.monkeypatch.setenv("no_proxy", "127.0.0.10")
     profile = bench.settings(OUROBOROS_MAX_ROUNDS=100, OPENROUTER_API_KEY="synthetic-key", GITHUB_TOKEN="synthetic-token")
     ran = bench.run("--settings-path", profile, "--data-dir", "data", tasks=("one", "two"))
     [server] = own_server.started
@@ -137,7 +141,8 @@ def test_hbf_tasks_share_one_server_of_the_runs_own_and_the_report_is_what_it_se
         (server.base_url, "solve one"), (server.base_url, "solve two")]
     for call in ran["calls"]:
         assert call["at"] == 2, "the address is a global flag, before the command"
-        assert call["env"]["OUROBOROS_DATA_DIR"] == str(server.data_root) and "127.0.0.1" in call["env"]["no_proxy"]
+        assert call["env"]["OUROBOROS_DATA_DIR"] == str(server.data_root)
+        assert "127.0.0.1" in call["no_proxy"]
         assert not {"OUROBOROS_URL", "OUROBOROS_MAX_ROUNDS", "OUROBOROS_SETTINGS_PATH"} & call["env"].keys()
     extra = ran["extra"]
     assert extra["server_observation"]["settings"]["OUROBOROS_MAX_ROUNDS"] == 100
@@ -676,6 +681,19 @@ def test_tb_a_run_that_withholds_the_web_closes_every_door_and_an_open_one_keeps
     assert container_profile.observation_plan(env, url="", data_root="", wait_sec=1, no_web=None)["no_web"] is None
 
 
+def test_tb_submission_model_directories_are_portable_and_distinct():
+    component = run_tb.submission_model_component
+    assert component("example/model") == "ouroboros__example-model"
+    models = [MODEL, "openrouter/vendor-model-1", "openrouter-vendor/model-1", "openrouter::vendor/model:free",
+              "vendor/model-1", "vendor-model/1", "vendor-model-1", "Vendor/model-1",
+              r'C:\..\model<>:"|?* .', "vendor/" + "x" * 300, "vendor/" + "x" * 300 + "y"]
+    names = [component(model) for model in models]
+    assert len({name.casefold() for name in names}) == len(models)
+    for name in names:
+        assert name.startswith("ouroboros__") and len(name.encode()) <= 255
+        assert not set('<>:"/\\|?*').intersection(name) and not name.endswith((" ", "."))
+
+
 def test_tb_only_a_named_file_brings_its_choices_and_both_launchers_say_which_it_was(tb, monkeypatch, capsys):
     found, named = tb.build()._container_env(), tb.build(host_settings_named=True)._container_env()
     assert (named["OUROBOROS_CONTEXT_MODE"], named["OUROBOROS_EFFORT_TASK"], named["OUROBOROS_REVIEW_MAX_CYCLES"]) == ("max", "low", "7")
@@ -690,6 +708,11 @@ def test_tb_only_a_named_file_brings_its_choices_and_both_launchers_say_which_it
     for label, flags in (("found", []), ("named", ["--settings-path", str(tb.host)])):
         run = tb.root / label
         assert run_tb.main(["--model", MODEL, "--run-root", str(run), "--allow-dirty-seed", *flags]) == 0
+        extra = json.loads((run / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
+        metadata = pathlib.Path(extra["metadata_yaml"])
+        assert metadata.parent.name == run_tb.submission_model_component(MODEL)
+        rows = yaml.safe_load(metadata.read_text(encoding="utf-8"))["models"]
+        assert [row["model_name"] for row in rows if "agent" in row["role"].split("+")] == [extra["model"]] == [MODEL]
         kwargs = json.loads(next(run.glob("agent_job_config.*.json")).read_text(encoding="utf-8"))["agents"][0]["kwargs"]
         monkeypatch.setattr(sys, "argv", ["run_harbor_smoke.py", "--model", MODEL, "--allow-dirty-seed", "--task", "one",
                                           "--run-root", str(tb.root / f"smoke-{label}"), *flags])
@@ -714,6 +737,7 @@ def test_tb_the_reading_expects_what_a_server_on_that_environment_serves(tb, mon
     agent = tb.build(agent_env=agent_env, **kwargs)
     env = agent._container_env()
     view = in_force({}, present=False, environ=env)
+    view.update({key: result["next_task"] for key, result in supervisor_levels(None, environ=env).items()})
     plan = container_profile.observation_plan(env, url="", data_root="", wait_sec=1, no_web=())
     assert plan["expected"] == {key: view[key] for key in plan["expected"]} and set(plan["chosen"]) <= set(plan["expected"])
     record = container_profile.settings_source(env, agent._origins)

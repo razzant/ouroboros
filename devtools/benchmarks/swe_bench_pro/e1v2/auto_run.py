@@ -330,8 +330,7 @@ def run_one(i: int, out_dir: pathlib.Path, args, attempt: int) -> dict:
         log(f"FATAL: run_pro refused the shard at idx{i}: {refusal['reason']}")
         raise SystemExit(exit_code)
     try:
-        rows = [json.loads(l) for l in tl.read_text().splitlines() if l.strip()]
-        last = rows[-1]
+        last = run_records.read_rows(tl)[-1]
         _append_timeline_all(out_dir, last, i, attempt)
         if last.get("secret_opt_in_required"):
             # Hard configuration error, NOT a transient: run_pro refused to inject the
@@ -672,7 +671,7 @@ def _write_summary(out_dir: pathlib.Path, results: list, stopped_at) -> None:
          "n_permanent_skip": sum(1 for r in results if r.get("permanent_skip")),
          "n_exhausted_retries": sum(1 for r in results if r.get("exhausted_retries")),
          "total_retries": sum(r.get("retries", 0) for r in results)}
-    (out_dir / "auto_summary.json").write_text(json.dumps(s, ensure_ascii=False, indent=2))
+    (out_dir / "auto_summary.json").write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
