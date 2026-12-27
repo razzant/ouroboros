@@ -90,8 +90,8 @@ def test_sleeping_work_outlives_a_restart_after_its_id_became_a_project(host, tm
     from supervisor import queue, workers
     from supervisor.events_project_routing import _handle_promote_chat_to_task
     from supervisor.sleep_wake import wake_ready_sleepers
-    from tests.test_project_hold_recovery import worker
-    from tests.test_sleep_tree_lease import cold_park
+    from tests._budget_pause_exact_helpers import cold_park
+    from tests.worker_pool_support import worker
 
     registry.create_project(host.root, "unrelated")
 

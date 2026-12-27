@@ -351,7 +351,7 @@ def test_moved_cold_api_work_returns_on_its_retained_folder(tmp_path, monkeypatc
     launch()
     [packet] = inbox
     assert (packet["id"], packet["_attempt"], packet["project_id"], packet["chat_id"]) == (
-        "sleeper", first["_attempt"], scope, first["chat_id"])
+        "sleeper", first["_attempt"], scope, old_room["chat_id"] if registered else first["chat_id"])
     for key in ("workspace_root", "workspace_mode", "task_contract", "_project_admission"):
         assert packet[key] == first[key]
     assert packet["_phase_generation"] == workers.RUNNING["sleeper"]["phase_generation"]

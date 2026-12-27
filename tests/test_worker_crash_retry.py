@@ -1315,8 +1315,10 @@ def test_real_crash_retry_keeps_prepared_scope_across_registry_activity(tmp_path
         result = load_task_result(tmp_path, "crash")
         assert result["status"] == "failed" and result["reason_code"] == "worker_crash_retry_admission_blocked"
         # The Project's own refusal is told; the text of a failed read, which names a path, is not.
-        told = "admission fence." if since == "unreadable" or basis_kind.startswith("converted") else "it is being deleted."
-        assert result["result"].endswith(told)
+        unread = since == "unreadable" or basis_kind.startswith("converted")
+        assert result["result"] == ("Worker crashed and its retry was blocked by the active project_routing_fence" + (
+            "_lookup_failed admission fence." if unread else
+            " admission fence. The Project no longer accepts new work: it is being deleted."))
     else:
         [retry] = q.PENDING
         assert retry["id"] == "crash" and retry["_attempt"] == 2

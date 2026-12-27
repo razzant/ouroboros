@@ -105,7 +105,8 @@ def test_original_preparation_basis_rejects_semantic_changes(room, change):
     assert refused["_admission_blocked"] == ("project_routing_fence" if change == "delete" else "project_routing_fence_changed")
     said = {"rebind": "routing_generation, working_dir", "missing": "it is no longer registered",
             "reconstruct": "routing_incarnation, created_at"}[change]
-    assert refused["_admission_detail"].endswith(f": {said}.") and not room.pending  # what differs, never its value
+    assert refused["_admission_detail"] == f"The Project changed since this task was prepared: {said}."  # no values
+    assert not room.pending
     assert "attempt" not in room.queue.ADMISSION_RESERVATIONS
 
 
@@ -155,16 +156,16 @@ def test_unregistered_scope_cannot_be_claimed_by_a_new_room(room):
     registry.create_project(room.root, "scope-only")
     refused = room.queue.enqueue_task(task("second", project_id="scope-only"), project_admission=basis)
     assert refused["_admission_blocked"] == "project_routing_fence_changed"
-    assert refused["_admission_detail"].endswith(": it was not registered then.")
+    assert refused["_admission_detail"] == "The Project changed since this task was prepared: it was not registered then."
 
 
 @pytest.mark.parametrize(("door", "since", "refusal"), [
-    ("restore", "registered", ""),
-    ("crash_retry", "registered", ""),
-    ("restore", "root moved into it", ""),
-    ("restore", "deleting", "it is being deleted."),
-    ("restore", "tombstoned", "it was deleted."),
-    ("restore", "root's room lost", "The registered Project is missing."),
+    ("restore", "registered", None),
+    ("crash_retry", "registered", None),
+    ("restore", "root moved into it", None),
+    ("restore", "deleting", ("project_routing_fence", "The Project no longer accepts new work: it is being deleted.")),
+    ("restore", "tombstoned", ("project_routing_fence", "The Project no longer accepts new work: it was deleted.")),
+    ("restore", "root's room lost", ("project_routing_fence_changed", "The registered Project is missing.")),
 ])
 def test_work_admitted_before_its_project_was_registered_is_taken_back(room, door, since, refusal):
     """The other side of the test above: the host takes back work it accepted on that absence. The Project of today
@@ -190,8 +191,7 @@ def test_work_admitted_before_its_project_was_registered_is_taken_back(room, doo
     with room.queue.host_readmission("early", door) if door == "crash_retry" else nullcontext():
         back = room.queue.enqueue_task(accepted, restoring_snapshot=door == "restore")
     if refusal:
-        assert back["_admission_blocked"].startswith("project_routing_fence") and not room.pending
-        assert back["_admission_detail"].endswith(refusal)
+        assert (back["_admission_blocked"], back["_admission_detail"]) == refusal and not room.pending
         return
     assert not back.get("_admission_blocked"), back
     with registry.project_admission_guard(room.root, accepted["_project_admission"], admitted=True) as project:

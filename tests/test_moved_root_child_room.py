@@ -3,12 +3,12 @@
 A move binds the moved root alone (``project_placement``): the parent's running row, its worker's scope
 (``ctx.project_id``) and its current attempt keep the room they started in. A child scheduled now reads its
 lineage's nearest binding once, before its drive and inputs are prepared; admission refuses it as never admitted
-if that room changed since, and a parent's legacy basis (a room the queue recaptured) proves no admission for new
-work, nor an absence it recorded once its lineage is bound to a room of that id. A parent gone from RUNNING gives
-its lineage (its root included) and its room (a positive id, or an absence its host attested) from its own record
-alone, never from the request's root. With no binding in that lineage, the room the parent is in (its running
-scope, or a room its record names) is the only one its child is admitted to, none included. Real
-``schedule_subagent`` and supervisor admission on synthetic rooms; nothing launches.
+if that room changed since, and a parent's legacy basis (a room the queue recaptured) proves no admission for
+new work, nor does an absence it recorded. A parent gone from RUNNING gives its lineage (its root included) and
+its room (a positive id, or an absence its host attested) from its own record alone, never from the request's
+root. With no binding in that lineage, the room the parent is in (its running scope, or a room its record names)
+is the only one its child is admitted to, none included. Real ``schedule_subagent`` and supervisor admission on
+synthetic rooms; nothing launches.
 """
 
 from __future__ import annotations
