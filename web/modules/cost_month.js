@@ -80,7 +80,7 @@ export function monthLead(facts) {
     const short = Boolean(lasts) && Date.parse(lasts) < Date.parse(resets);
     const lasting = !lasts || !again ? '' : short ? fmt('Lasts until about {date}.', { date: { own: date(lasts, { month: 'short', day: 'numeric' }) } })
         : fmt('Enough for all of {month}.', { month: { own: date(starts, { month: 'long' }) } });
-    const waits = n <= 0 ? '' : out ? plural(n, '{n} paid task waits and goes on by itself then.', '{count} paid tasks wait and go on by themselves then.')
+    const waits = n <= 0 ? '' : out ? plural(n, '{n} paid task waits until then.', '{count} paid tasks wait until then.')
         : plural(n, '{n} stopped task goes on by itself.', '{count} stopped tasks go on by themselves.');
     const passed = out && spent > limit ? fmt('Over the limit by {amount}.', { amount: formatLimitUsd(spent - limit, limit) }) : '';
     const { amount, lessThan } = limitUsdParts(left, limit, 'left'), whole = limitUsdParts(spent, limit);
@@ -306,8 +306,8 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
         const unpriced = Math.trunc(optionalFiniteNumber(ahead ? 0 : (past ? view : month)?.unpriced) || 0), earlier = optionalFiniteNumber(view?.earlier_usd);
         const first = view?.days && key === since;
         const note = sentence(unpriced > 0 && plural(unpriced, '{n} call without a price.', '{count} calls without a price.'),
-            first && fmt('Counted by day from {date}.', { date: { own: dayName(`${since}-01`) } }),
-            first && earlier > 0 && fmt('{amount} was spent before that.', { amount: formatLimitUsd(earlier, 0) }));
+            first && (earlier > 0 ? fmt('Counted by day from {date}, {amount} before.', { date: { own: dayName(`${since}-01`) }, amount: formatLimitUsd(earlier, 0) })
+                : fmt('Counted by day from {date}.', { date: { own: dayName(`${since}-01`) } })));
         writeText(parts.note, note);
         const failed = view === null || view?.available === false;
         const status = ahead ? '' : view === undefined ? (out ? tx('Reading the days…') : '') : failed ? tx('The days could not be read.')
@@ -364,7 +364,7 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
             const notes = sentence(unpriced > 0 && plural(unpriced, '{n} call without a price.', '{count} calls without a price.'),
                 pending >= unit && fmt('Still being counted: up to {amount} more.', { amount: money(pending, unit) }));
             const listed = dayRows(view, unit);
-            body.innerHTML = (listed.length ? `<ul class="costs-day-rows">${listed.map(dayRowHtml).join('')}</ul>` : say(tx('Nothing was spent.'))) + (notes ? say(notes) : '');
+            body.innerHTML = (listed.length ? `<ul class="costs-day-rows">${listed.map(dayRowHtml).join('')}</ul>` : notes ? '' : say(tx('Nothing was spent.'))) + (notes ? say(notes) : '');
         };
         const mine = sheet = openSheet({ anchor, label: dayName(day), name: 'costs-day-sheet', parts: [head, body], returnFocus: anchor, paint: paintDay,
             start: () => head, stack: isStackLayout, coarse: isCoarsePointer, place: (el, by) => bindPopoverPosition(el, { anchor: by }),

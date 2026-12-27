@@ -28,8 +28,8 @@ test('the month leads with what is left, until when, and what lets the stopped w
     assert.deepEqual(said({ lasts_until: '2026-12-31T21:00:00+00:00' }).slice(1, 5), ['Enough for all of December. Starts over on January 1', 'Spent $27,800 so far', '', '']);
     assert.equal(said({ lasts_until: null })[1], 'Starts over on January 1', 'no pace yet, so no day is foreseen');
     assert.deepEqual(said({ spent_usd: 40000, left_usd: 0, lasts_until: null, waiting: 7 }),
-        ['$0', 'Starts over on January 1. 7 paid tasks wait and go on by themselves then.', 'Spent $40,000 so far', 'warn', '', true]);
-    assert.equal(said({ spent_usd: 40000.2, left_usd: 0, waiting: 1 })[1], 'Over the limit by less than $1. Starts over on January 1. 1 paid task waits and goes on by itself then.');
+        ['$0', 'Starts over on January 1. 7 paid tasks wait until then.', 'Spent $40,000 so far', 'warn', '', true]);
+    assert.equal(said({ spent_usd: 40000.2, left_usd: 0, waiting: 1 })[1], 'Over the limit by less than $1. Starts over on January 1. 1 paid task waits until then.');
     assert.equal(said({ spent_usd: 40001, left_usd: 0 })[1], 'Over the limit by $1. Starts over on January 1');
     assert.equal(said({ left_usd: 0.4 })[0], 'Less than $1');
     assert.deepEqual(said({ spent_usd: null, left_usd: null }).slice(0, 3), ['Unavailable', 'Starts over on January 1', ''], 'an amount nobody knows is never $0');
@@ -228,7 +228,7 @@ test('the arrows stop at the first counted month and one month ahead; a past mon
     page.routes.set('/api/cost-breakdown?view=month&month=2026-11', response(november));
     await page.press(back);
     assert.deepEqual([page.text('[data-costs-name]'), page.text('[data-costs-figure]'), page.text('[data-costs-of]'), page.node(MIND).hidden, back.disabled], ['November', '$5,480', 'spent in November', true, true]);
-    assert.equal(page.text('[data-costs-note]'), '1 call without a price. Counted by day from November 1. $66,133 was spent before that.');
+    assert.equal(page.text('[data-costs-note]'), '1 call without a price. Counted by day from November 1, $66,133 before.');
     await page.press(on);
     await page.press(on);
     assert.deepEqual([page.text('[data-costs-name]'), page.text('[data-costs-figure]'), page.text('[data-costs-of]'), on.disabled], ['January', '$40,000', 'for January', true]);
