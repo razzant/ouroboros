@@ -9,8 +9,9 @@ import {
     taskCostProjection,
 } from '../modules/chat_activity.js';
 import { costPresentationDetail, costPresentationMeta, renderLiveCardMeta } from '../modules/chat_activity.js';
-import { TABLES, allowancePresentation, breakdownRowName, costBucketPresentation, costDashboardPresentation, initCosts, monthPresentation, totalBudgetHoldLine,
+import { TABLES, allowancePresentation, breakdownRowName, costBucketPresentation, costDashboardPresentation, initCosts, totalBudgetHoldLine,
     roomTimeText } from '../modules/costs.js';
+import { monthPresentation } from '../modules/limit_words.js';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { monthRules } from '../modules/consciousness_words.js';
 import { summarizeLogEvent } from '../modules/log_events.js';

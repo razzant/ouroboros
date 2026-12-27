@@ -5,6 +5,7 @@ import { taskPresentation, toldNobody } from './log_events.js';
 import { taskCostMeta } from './chat_activity.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { formatLimitUsd, formatUsd, limitUsdParts, number } from './storage_format.js';
+import { incompletePriceCoverage } from './limit_words.js';
 
 /** The same account stamp on wake and delivery rows; account names remain authored. */
 export function sendsAsHtml(sender) {
@@ -191,9 +192,6 @@ export function placeScopeText(place) {
 
 /** A dollar amount as Costs writes it (grouped); an absent amount is the dash, never $0.00. */
 export const usdText = formatUsd;
-
-export const incompletePriceCoverage = count => count > 0
-    ? `For ${number(count)} usage ${count === 1 ? 'record' : 'records'} without a complete price, only known amounts count.` : '';
 
 export function allowanceCoverage({ unknownUnmetered, allowanceOpenRows }) {
     const open = allowanceOpenRows > 0 ? 'The total may change as accounting settles.' : '';

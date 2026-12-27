@@ -164,7 +164,7 @@ Consciousness, Evolution, Costs, Updates and Storage also open from Settings.
 
 **Evolution.** Stop campaign cancels the cycles and, once none is alive, closes the campaign for good. Start is disabled while Access is Light (§6.13).
 
-Code: `live_pages.js`; `consciousness_dashboard.js`, `consciousness_held_wake.js`; `logs.js`, `log_events.js`, `logs_raw.js`; `activity.js`, `activity_clock.js`, `activity_watch.js`; `costs.js`; `storage.js`, `storage_free.js`, `storage_removers.js`; `evolution_history.py`.
+Code: `live_pages.js`; `consciousness_dashboard.js`, `consciousness_held_wake.js`; `logs.js`, `log_events.js`, `logs_raw.js`; `activity.js`, `activity_clock.js`, `activity_watch.js`; `costs.js`, `limit_words.js`; `storage.js`, `storage_free.js`, `storage_removers.js`; `evolution_history.py`.
 
 #### Updates
 
