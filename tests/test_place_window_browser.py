@@ -13,7 +13,8 @@ import pytest
 from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_room_shared import history
 from tests.test_design_system_gate_browser import seed_page
-from tests.test_shell_interactions_browser import boot, evidence, shell_ui
+from tests.test_shell_interactions_browser import boot, evidence, open_project, shell_ui
+from tests.test_status_marks_nav_browser import PROJECTS, open_app, snapshot
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -244,3 +245,40 @@ def test_a_place_leads_on_in_its_window_and_a_conversation_closes_it_with_a_way_
     assert not any(layer.startswith('page-return') for layer in facts['settings']), facts
     assert 'Settings' in facts['back'], json.dumps(facts)
     assert 'place' in facts['returned'][0] and facts['returned'][1] is False, ('the place is back over the room it lay over', facts)
+
+
+@pytest.mark.parametrize('over', ROOMS)
+@pytest.mark.parametrize('size', [DESK, PHONE], ids=['computer', 'phone'])
+def test_new_words_under_an_open_place_are_read_once_when_it_has_gone(shell_ui, tmp_path, size, over):
+    """The read cursor both rooms share with the server: nothing moves it while a place lies over them."""
+    page, sync = open_app(shell_ui, *size, snapshot(main_revision=0))
+    project = PROJECTS[0]['id']
+    news = snapshot(unread=(project,), main_revision=0) if over == 'project' else snapshot(main_revision=1)
+    reads, facts = [], {}
+    held = {'main_seen_revision': 0, 'project_seen_revision': {}}
+
+    def cursors(route):  # kept as the server keeps them, or a read answered with an old cursor would be written again
+        asked = route.request.post_data_json if route.request.method == 'POST' else None
+        if asked:
+            reads.append(asked)
+            held['project_seen_revision'].update(asked.get('project_seen_revision') or {})
+            held['main_seen_revision'] = asked.get('main_seen_revision', held['main_seen_revision'])
+        route.fulfill(json=held)
+    page.route('**/api/ui/preferences', cursors)
+    try:
+        if over == 'project':
+            open_project(page)
+            page.wait_for_timeout(500)
+        press_icon(page, size, 'files', ROOMS[over])
+        sync(news)
+        page.wait_for_timeout(900)  # a read offered now would have been written by here
+        facts['under the place'] = list(reads)
+        page.locator('.place-close').click()
+        page.wait_for_function(CLOSED)
+        page.wait_for_timeout(1500)
+        facts['closed'] = list(reads)
+    finally:
+        evidence(tmp_path, f'place-window-reads-{over}-{size[0]}-{shell_ui["engine"]}', facts)
+        page.close()
+    assert facts['under the place'] == [], facts
+    assert facts['closed'] == [{'project_seen_revision': {project: 3}} if over == 'project' else {'main_seen_revision': 1}], facts
