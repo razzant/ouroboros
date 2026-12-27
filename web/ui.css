@@ -1053,8 +1053,8 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    - .ui-caret — that caret on any other fold (a button or a grid row saying aria-expanded, a summary with its own
      layout): the set's chevron from --ui-caret at --ui-caret-size, to the line's end while closed, down when open;
      one rule for its turn, reduced motion and forced colours. A page gives it its place, never its drawing.
-   - .ui-door-sign .ui-door-end — where a door leads, after its words: the shared chevron for a move inside its place,
-     ↗ (data-out) for a door out to another section; its producer draws it (page_icons.js doorSignHtml) and says the
+   - .ui-door-sign .ui-door-end — where a door leads, after its words: the shared chevron for a page, of this place or another,
+     ↗ (data-out) for a door into a conversation; its producer draws it (page_icons.js doorSignHtml) and says the
      kind. It takes its door's ink, quieter at a row's end; after an entity's own name (doorNameHtml) it joins the name's
      last character in one run that does not break (.ui-door-end). A label or a translation never carries the mark, and a
      screen reader never hears it.
@@ -1399,7 +1399,7 @@ details.ui-disclosure > :not(summary) { margin-top: var(--space-2); }
    lead read, so each column has its name in the band over it. The list is `.section-list` > `.section-group` (an
    optional `.section-group-title`) > `.section-rows` (a card of rows on a phone) > `.section-row`: a glyph, the page's
    name over its current answer (`-glyph`, `-words`, `-title`, `-answer`), and an end (`-end`: a status mark, a chevron
-   in one column, a ↗ where the row leaves for another place, `[data-section-out]`). The chosen row is
+   in one column, and beside the page too where the row leaves for another place, `[data-section-out]`). The chosen row is
    `[aria-current="page"]` (links) or `[aria-selected="true"]` (a tablist). */
 .section-place {
     container: sectionplace / inline-size;

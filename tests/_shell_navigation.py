@@ -29,9 +29,14 @@ def rest(page, timeout=5000):
 
 
 def close_place(page):
-    """Close the window of an open place by its own ×, as a person does before pressing anything it covers."""
+    """Close the window of an open place by its own ×, as a person does before pressing anything it covers; by Telegram's
+    Back where that draws none."""
     if page.locator('html').get_attribute('data-place-open'):
-        page.locator('.place-close').click()
+        cross = page.locator('.place-close')
+        if cross.is_visible():
+            cross.click()
+        else:
+            page.evaluate("window.__ouroLayers.back('control', 'place')")
         page.wait_for_function("() => !document.querySelector('.place-window:is(.open, [data-leaving])')")
 
 

@@ -250,7 +250,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
 
     function syncLayer() {
         if (!layers) return;
-        const wanted = level && !panes() && state.activePage === 'dashboard' && !layers.returnPage?.();
+        const wanted = level && state.activePage === 'dashboard' && !panes() && !layers.returnPage?.();
         if (wanted === layered) return;
         layered = wanted;
         if (wanted) layers.push({ id: LEVEL_LAYER, el: panelsEl, page: true, modal: false, focus: false, opener: null, back: { label: 'Dashboard' }, onClose: () => closeLevel() });
@@ -272,7 +272,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         const tab = DASHBOARD_TABS.find((each) => each.value === state.dashboardActiveSubtab);
         if (leadName) leadName.textContent = tab?.label || '';
         const wasShown = paneShown;
-        paneShown = panelsEl.getClientRects().length > 0;
+        paneShown = state.activePage === 'dashboard' && panelsEl.getClientRects().length > 0;  // measured for its own opening alone
         if (wasShown !== paneShown) paintAnswers();
         syncLayer();
         // The open page lost its box while the Dashboard stays (one column's Back): no tab or page event says it.
