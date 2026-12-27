@@ -8,7 +8,7 @@ skills/browser_speech/, skills/device_voice/, skills/templates/ — built-in spe
 skills/live_conversation/, skills/gemini_live/, skills/grok_realtime/, skills/openai_realtime/ — built-in live calls and the providers behind them (§13.1)
 ```
 
-In a row the first name carries the folder of the names after it (`ouroboros/` is left out; `server.py` and `launcher.py` stand above it), files that belong together share a row, and `query_code` with `module_map` gives the first words of each file (§1 "Code navigation").
+In a row a name without a folder takes the last one shown before it (`ouroboros/` is left out; `server.py` and `launcher.py` stand above it), files that belong together share a row, and `query_code` with `module_map` gives the first words of each file (§1 "Code navigation").
 
 The folders: `supervisor/` runs in a thread of the server (§5). In `ouroboros/`, `contracts/` holds the frozen contracts (§11.1), `gateway/` everything that comes in over HTTP and WebSocket (§1, §4), `gateways/` thin adapters for what I call outside, without rules of their own (§1), `tools/` my tools, where a file is found by itself (§6.1), and `marketplace/` the skill hub ClawHub (§13).
 

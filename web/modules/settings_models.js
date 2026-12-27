@@ -3,10 +3,11 @@ import { apiClient, fetchJson } from './api_client.js';
 import { saidMetaParts, sourcePresentation } from './harness_presentation.js';
 import { refreshModelCatalog, watchAccountModelCatalog } from './settings_catalog.js';
 import { CONFIRMS, SAVE_ROW, STALE_DISCARD, bindSettingRows, doorSign, holdActions, landed, onSettingsRead, paintWithRow,
-    saveWords, setButtonBusy, settingsRow, searchModelAfterSourceSwitch, searchModelForKey,
+    saveWords, setButtonBusy, settingsRow,
     forgetModelObserver, modelNeedsRead, modelWritePending, readModelSettingsForWrite,
     settingsReadMessage, settingsReadSnapshot, settingsSnapshot,
-    sinceWords, syncSearchKey, truthy, webSearchPreviewWords } from './settings_controls.js';
+    sinceWords, truthy } from './settings_controls.js';
+import { searchModelAfterSourceSwitch, searchModelForKey, syncSearchKey, webSearchPreviewWords } from './web_search_choice.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { bindMainMemoryMeter, mainMemoryDisclosure } from './settings_main_memory.js';
 import { HAND_WRITTEN, rowById, rowsOf } from './settings_rows.js';

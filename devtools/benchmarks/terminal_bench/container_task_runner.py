@@ -252,6 +252,8 @@ def run_task(cfg: dict[str, Any] | None = None) -> int:
         "metadata": {"source": "terminal-bench", "delegation_role": "root"},
         "disabled_tools": list(cfg.get("disabled_tools") or []),
     }
+    if cfg.get("disable_agent_web"):
+        task_body["allowed_resources"] = {"web": False}
     raw_timeout = int(cfg.get("task_timeout") or 0)
     harbor_left = float(cfg.get("harbor_left") or 0.0)
     phase_end = cfg.get("harbor_phase_end_epoch")

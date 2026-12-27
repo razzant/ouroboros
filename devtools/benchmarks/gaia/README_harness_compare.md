@@ -11,7 +11,7 @@ an inspect `@solver` over the official `inspect_evals/gaia` task; the official
 |---|---|---|---|
 | Claude Code | `claude -p` (headless, `--output-format stream-json`) | Claude-only (`--model claude-sonnet-5`) | `inspect_solver/claude_code_solver.py` |
 | OpenAI Codex CLI | `codex exec` | OpenAI-only (`--model gpt-5.5`, default) | `inspect_solver/codex_solver.py` |
-| Ouroboros | `ouroboros.cli run --start` (dedicated server) | any (`--solve-model openai/gpt-5.5`) | `inspect_solver/ouroboros_solver.py` via `run_gaia.py` |
+| Ouroboros | `ouroboros run` against the launch's own server | any (`--solve-model openai/gpt-5.5`) | `inspect_solver/ouroboros_solver.py` via `run_gaia.py` |
 | null (integrity probe) | none | n/a | `inspect_solver/null_solver.py` |
 
 **Model-lock bridge (for a fair fixed-model delta):** Claude Code is Claude-locked and Codex
@@ -26,9 +26,12 @@ OpenAI-lane scaffold delta; `Ouroboros@sonnet-5` vs `Claude Code(sonnet-5)` the 
 - Docker running + the `aisiuk/inspect-tool-support` image (inspect_evals/gaia provisions a sandbox per sample).
 - GAIA dataset (gated) cached: `~/.cache/huggingface/datasets/gaia` + `~/Library/Caches/inspect_evals/gaia_dataset`.
 - **Codex CLI**: `brew install codex` (the npm path may be unavailable; `node`/`npm` can be broken). Verify `codex --version`.
-- **Claude Code**: install the `claude` CLI. Headless `claude -p` needs auth — set `ANTHROPIC_API_KEY`
-  (env, or `data/settings.json`, or `~/file1.txt` `anthropic: <key>`); the solver injects it (else "Not logged in").
-- **Codex auth**: `OPENAI_API_KEY` (same resolution order). Keys are read at runtime, never committed.
+- **CLI authentication**. Keep keys out of the checkout. For direct API access the
+  solvers look in the environment, then saved settings, then the legacy key file.
+  They refuse to inject a saved key at a conflicting address. For a custom Codex
+  endpoint set `GAIA_CODEX_HTTP_PROVIDER=0` and configure the client itself.
+  For the Ouroboros bridge, supply the key and endpoint together as described
+  in the [adapter guide](README.md).
 
 ## Run
 
@@ -41,13 +44,14 @@ python3.11 run_harness.py --harness codex      --model gpt-5.5         --subset 
 python3.11 run_harness.py --harness claude_code --model claude-sonnet-4-6 --subset 2023_all --limit 165 --max-samples 3 --out-dir <dir>
 python3.11 run_harness.py --harness null                                 --subset 2023_all --limit 165 --out-dir <dir>   # must score ~0
 ```
-Ouroboros bridge (dedicated server; `--max-samples 1` — concurrent samples can exhaust the
-Docker subnet / contend on one server):
+Ouroboros bridge. The launch starts one server and all its samples share it; the default is one
+sample at a time, since concurrent ones can exhaust the Docker subnet and contend for that server:
 ```bash
 python3.11 run_gaia.py --profile quality_openrouter_web --solve-model openai/gpt-5.5              --subset 2023_all --limit 165 --max-samples 6 --out-dir <dir>
 python3.11 run_gaia.py --profile quality_openrouter_web --solve-model anthropic/claude-sonnet-5   --subset 2023_all --limit 165 --max-samples 6 --out-dir <dir>
 ```
-`quality_openrouter_web` is the **default profile for publishable rows**: the main
+`quality_openrouter_web` is the **profile for publishable rows** (name it: without `--profile` the
+launcher runs `strict_ddgs`): the main
 solve model searches natively via OpenRouter's `openrouter:web_search` server tool
 (single-model, no second LLM), which is the honest parity with the native-searching
 comparison targets below. `strict_ddgs` (pins `web_search` to the weak `ddgs`
@@ -71,8 +75,14 @@ python3.11 daemonize.py <dir> -- python3.11 run_harness.py --harness codex --mod
 
 ## Scoring
 
-The inspect json log under `<dir>/inspect_logs/*.json` carries per-sample `scores` (`C`/`I`)
-and `metadata.level`. Accuracy = correct / scored, reported per level (L1/L2/L3) + overall.
+The inspect json log under `<dir>/launches/<launch>/inspect_logs/` carries per-sample `scores` (`C`/`I`)
+and `metadata.level`. Keep one `<dir>` per harness, model and connection, with the manifests of
+all re-runs. `score_gaia.py` reports `raw_accuracy` over all assigned samples, including unscored
+ones. `official_accuracy` divides by scored answers only. A re-run can replace a CLI attempt
+marked `not_started`, including a definite failure to exec inside the wrapper. Timeouts and
+actual failures stand, with `harness_returncode` shown when recorded. Use the
+[audit protocol](METHODOLOGY.md#answer-leakage-audit-protocol-publishable-web-on-runs)
+before reporting an adjusted score. Rebuild old audits and check for gaps in the traces.
 
 ## Integrity caveats (must address before a *publishable* run)
 

@@ -224,11 +224,20 @@ def test_secret_fields_is_appended_so_positional_manifest_construction_keeps_eve
 
     from ouroboros.contracts.skill_manifest import SkillManifest
 
-    # Later additions append after it (mcp_servers), never before it.
-    assert [item.name for item in dataclasses.fields(SkillManifest)][-2:] == ["secret_fields", "mcp_servers"]
+    # New fields can follow the historical positional slots.
+    prefix = (
+        "name description version type when_to_use requires os runtime timeout_sec env_from_settings "
+        "scripts entry permissions conflicts subscribe_events companion_processes scheduled_tasks ui_tab "
+        "contributes plugin_api model_experience context_snapshot always_in_context body raw_extra "
+        "schema_version secret_fields mcp_servers window_preview_mcp_server"
+    ).split()
+    slots = dataclasses.fields(SkillManifest)[:len(prefix)]
+    assert [item.name for item in slots] == prefix
+    assert all(item.init and not item.kw_only for item in slots)
     positional = SkillManifest("n", "d", "1", "script", "", [], "any", "python3", 30, ["K"], [{"name": "run.py"}])
     assert positional.env_from_settings == ["K"] and positional.scripts == [{"name": "run.py"}]
     assert positional.secret_fields == {} and positional.mcp_servers == []
+    assert positional.window_preview_mcp_server == ""
 
 
 # ------------------------------------------------------------------ the tool

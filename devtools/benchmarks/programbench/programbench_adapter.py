@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
+import posixpath
 import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -17,12 +20,15 @@ from typing import Any
 
 from devtools.benchmarks.common.manifests import write_json
 from devtools.benchmarks.common.official_commands import programbench_eval_cmd, programbench_info_cmd
+from devtools.benchmarks.common.run_roots import safe_join_under, timestamp_run_id
 from devtools.benchmarks.programbench.schemas import task_body
 
 IMAGE_TAG = "task_cleanroom_v6"
 DOCKER_PLATFORM = "linux/amd64"
 REFERENCE_EXECUTABLE_BASENAME = "reference_executable"
 AGENT_EXECUTABLE_BASENAME = "executable"
+SUBMISSION_BASENAME = "submission.tar.gz"
+REDO_PENDING = "redo_pending.json"
 _INSTRUCTION_TEMPLATE_PATH = pathlib.Path(__file__).resolve().parent / "instruction_template.md"
 # Explicit SETTLED statuses (mirrors ouroboros.task_status.SETTLED_STATUSES and the
 # terminal-bench harbor adapter). cancel_requested is deliberately NOT terminal here:
@@ -118,16 +124,49 @@ def create_submission_tarball(
     root = pathlib.Path(workspace_root).resolve(strict=False)
     protected = _protected_submission_paths(root, protected_paths or [], workspace_backend_path=workspace_backend_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(out_path, "w:gz") as tar:
-        for path in sorted(root.rglob("*")):
-            rel = path.relative_to(root)
-            if _skip_submission_path(rel):
-                continue
-            resolved = path.resolve(strict=False)
-            if any(_path_matches(resolved, protected_path) for protected_path in protected):
-                continue
-            tar.add(path, arcname=rel.as_posix(), recursive=False)
+    # Whoever finds a submission takes it for a solved task, so it appears whole or not at all.
+    partial = out_path.with_name(f".{out_path.name}.partial")
+    try:
+        with tarfile.open(partial, "w:gz") as tar:
+            for path in sorted(root.rglob("*")):
+                rel = path.relative_to(root)
+                if _skip_submission_path(rel):
+                    continue
+                resolved = path.resolve(strict=False)
+                if any(_path_matches(resolved, protected_path) for protected_path in protected):
+                    continue
+                tar.add(path, arcname=rel.as_posix(), recursive=False)
+        os.replace(partial, out_path)
+    finally:
+        partial.unlink(missing_ok=True)
     return out_path
+
+
+def set_aside_submission(instance_dir: pathlib.Path) -> pathlib.Path | None:
+    """Keep an earlier answer under a name that neither the official eval, the export nor a resume looks for."""
+    submission = pathlib.Path(instance_dir) / SUBMISSION_BASENAME
+    if not os.path.lexists(submission):
+        return None
+    kept = submission.with_name(f"{timestamp_run_id('replaced_submission')}.tgz")
+    os.replace(submission, kept)
+    return kept
+
+
+def cleanroom_conditions(*, protected_paths: list[str], cpus: str, memory: str) -> dict[str, Any]:
+    """The cleanroom a task was solved in, written one way however the flags spelled it."""
+    inside = [posixpath.normpath(posixpath.join("/workspace", str(path).strip()))
+              for path in protected_paths if str(path or "").strip()]
+    size = re.fullmatch(r"(\d+(?:\.\d+)?) ?([bkmgtp]?)(?:i?b)?", str(memory).strip().lower())
+    try:
+        cores: float | str = float(cpus)
+    except ValueError:  # Docker refuses it later; two such texts still compare
+        cores = str(cpus).strip()
+    return {
+        "protected_paths": sorted(set(inside)),
+        "cleanroom_cpus": cores,
+        "cleanroom_memory_bytes": int(float(size[1]) * 1024 ** "bkmgtp".index(size[2] or "b")) if size
+        else str(memory).strip(),
+    }
 
 
 def _protected_submission_paths(root: pathlib.Path, protected_paths: list[str], *, workspace_backend_path: str) -> list[pathlib.Path]:
@@ -192,10 +231,12 @@ def cleanroom_image_ref(image_name: str, *, tag: str = IMAGE_TAG) -> str:
     return f"{base}:{tag}"
 
 
-def container_name_for_instance(instance_id: str) -> str:
+def container_name_for_instance(instance_id: str, run_root: pathlib.Path | None = None) -> str:
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(instance_id or "").strip()).strip("-._")
-    slug = slug[:48] or "instance"
-    return f"ouroboros-pb-{slug}"
+    if run_root is None:
+        return f"ouroboros-pb-{slug[:48] or 'instance'}"
+    identity = os.fsencode(run_root.resolve()) + b"\0" + instance_id.encode("utf-8")
+    return f"ouroboros-pb-{slug[:34] or 'instance'}-{hashlib.sha256(identity).hexdigest()[:16]}"
 
 
 def build_instruction(instance: dict[str, Any], *, template_path: pathlib.Path | None = None) -> str:
@@ -288,7 +329,7 @@ def prepare_seeded_workspace(
     mode = reference_path.stat().st_mode
     # task_cleanroom seeds ---x--x--x (execute-only). Native Linux FS can exec that,
     # but Mac→Colima virtiofs bind mounts return EACCES unless the owner has read too.
-    # Ouroboros resource_policy still blocks read_bytes/copy on this path via tools.
+    # The task declares execute-only use to its tool checks; chmod is not an isolation boundary.
     reference_path.chmod(mode | 0o511)
     _ensure_workspace_gitignore_entries(
         root,
@@ -435,6 +476,18 @@ def start_cleanroom_container(
     }
 
 
+class TaskNotFound(RuntimeError):
+    """The task detail endpoint explicitly reported an absent task."""
+
+
+class AdmissionUnconfirmed(RuntimeError):
+    """The gateway may already be running this task."""
+
+    def __init__(self, task_id: str):
+        super().__init__(f"Task admission unconfirmed for {task_id} (HTTP 503)")
+        self.task_id = task_id
+
+
 def ouroboros_api_request(
     base_url: str,
     method: str,
@@ -454,7 +507,18 @@ def ouroboros_api_request(
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Ouroboros API {method} {path} failed ({exc.code}): {detail}") from exc
+        if exc.code == 503 and method == "POST" and path == "/api/tasks":
+            from ouroboros.task_results import validate_task_id
+
+            try:
+                reply = json.loads(detail)
+                if (isinstance(reply, dict) and reply.get("status") == "unconfirmed"
+                        and isinstance(reply.get("task_id"), str)):
+                    raise AdmissionUnconfirmed(validate_task_id(reply["task_id"])) from exc
+            except ValueError:
+                pass  # Invalid JSON or task id: preserve the original HTTP failure.
+        error = TaskNotFound if exc.code == 404 and method == "GET" and path.startswith("/api/tasks/") else RuntimeError
+        raise error(f"Ouroboros API {method} {path} failed ({exc.code}): {detail}") from exc
     return json.loads(raw) if raw.strip() else {}
 
 
@@ -482,14 +546,20 @@ def classify_infra_failure(payload: dict[str, Any] | None) -> bool:
     )
 
 
-def _checkpoint_task_id(path: pathlib.Path | None) -> str:
+def _read_checkpoint(path: pathlib.Path | None) -> tuple[str, str]:
     if path is None or not path.is_file():
-        return ""
+        return "", ""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return ""
-    return str(data.get("task_id") or "") if isinstance(data, dict) else ""
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    return str(data.get("task_id") or ""), str(data.get("status") or "")
+
+
+def _checkpoint_task_id(path: pathlib.Path | None) -> str:
+    return _read_checkpoint(path)[0]
 
 
 def _write_checkpoint(path: pathlib.Path | None, task_id: str, payload: dict[str, Any]) -> None:
@@ -522,28 +592,22 @@ def submit_and_wait(
     With ``checkpoint_path`` set, every poll atomically persists the latest task
     result, and a restarted harness re-attaches to the recorded task_id instead
     of re-submitting — a crash/timeout no longer discards hours of in-flight
-    agent work (a prior 0/5 debug run lost a full 6h task exactly this way). A
-    checkpoint whose task_id the server no longer knows (e.g. data root reset)
-    falls back to a fresh submission.
+    agent work. Only the caller that owns the cleanroom may discard a checkpoint
+    and submit again after establishing that the old task is absent.
     """
     path = pathlib.Path(checkpoint_path) if checkpoint_path is not None else None
     task_id = _checkpoint_task_id(path)
     if task_id:
+        latest = ouroboros_api_request(base_url, "GET", f"/api/tasks/{urllib.parse.quote(task_id)}", timeout=60)
+        _write_checkpoint(path, task_id, latest)
+        if terminal_task_status(latest):
+            return _await_cost_finality(base_url, task_id, latest)
+    else:
         try:
-            latest = ouroboros_api_request(
-                base_url,
-                "GET",
-                f"/api/tasks/{urllib.parse.quote(task_id)}",
-                timeout=60,
-            )
-        except RuntimeError:
-            task_id = ""
-        else:
-            _write_checkpoint(path, task_id, latest)
-            if terminal_task_status(latest):
-                return _await_cost_finality(base_url, task_id, latest)
-    if not task_id:
-        created = ouroboros_api_request(base_url, "POST", "/api/tasks", body)
+            created = ouroboros_api_request(base_url, "POST", "/api/tasks", body)
+        except AdmissionUnconfirmed as exc:
+            _write_checkpoint(path, exc.task_id, {"status": "unconfirmed"})
+            raise
         task_id = str(created.get("task_id") or "")
         if not task_id:
             raise RuntimeError(f"task creation did not return task_id: {created!r}")
@@ -608,18 +672,72 @@ def _await_cost_finality(
     return latest
 
 
-def run_official_eval(run_root: pathlib.Path) -> dict[str, Any]:
-    eval_proc = subprocess.run(programbench_eval_cmd(run_root), capture_output=True, text=True)
-    info_proc = subprocess.run(programbench_info_cmd(run_root), capture_output=True, text=True)
+def set_aside_evaluation(run_root: pathlib.Path) -> None:
+    current = run_root / "programbench_eval_result.json"
+    if current.exists():
+        current.rename(run_root / f"{timestamp_run_id('replaced_eval')}.json")
+
+
+def _has_score(folder: pathlib.Path, instance_id: str) -> bool:
+    """Only an explicit task score in this invocation's output establishes coverage."""
+    for path in folder.glob("*.json"):
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(row, dict) and not row.get("error") and row.get("instance_id", instance_id) == instance_id:
+            score = row.get("score")
+            if type(score) in (int, float) and 0 <= score <= 1:
+                return True
+    return False
+
+
+def submission_path(root: pathlib.Path, instance_id: str) -> pathlib.Path:
+    """An answer belongs to its named task. A link to another task's answer cannot prove that."""
+    submission = safe_join_under(root, instance_id, SUBMISSION_BASENAME)
+    if submission != root.resolve() / instance_id / SUBMISSION_BASENAME:
+        raise ValueError("a linked submission cannot establish which run and task it belongs to")
+    return submission
+
+
+def copy_submissions(source: pathlib.Path, attempt: pathlib.Path, instance_ids: list[str]) -> tuple[list[str], list[str]]:
+    """Populate a fresh evaluation tree with exactly the answers present for this selection."""
+    submitted, missing = [], []
+    for iid in instance_ids:
+        submission = submission_path(source, iid)
+        if not submission.is_file() or not submission.stat().st_size:
+            missing.append(iid)
+            continue
+        dest = safe_join_under(attempt, iid)
+        dest.mkdir(parents=True)
+        shutil.copyfile(submission, dest / SUBMISSION_BASENAME)
+        submitted.append(iid)
+    return submitted, missing
+
+
+def run_official_eval(run_root: pathlib.Path, instance_ids: list[str]) -> dict[str, Any]:
+    if (run_root / REDO_PENDING).exists():
+        raise ValueError("finish preparing the interrupted redo before evaluating this folder")
+    set_aside_evaluation(run_root)
+    # The CLI reads and writes beside the submissions. Give it a fresh tree even on a resume.
+    attempt = pathlib.Path(tempfile.mkdtemp(prefix="eval_attempt-", dir=run_root))
+    submitted, missing = copy_submissions(run_root, attempt, instance_ids)
+    eval_cmd, info_cmd = programbench_eval_cmd(attempt), programbench_info_cmd(attempt)
+    eval_proc = subprocess.run(eval_cmd, capture_output=True, text=True)
+    info_proc = subprocess.run(info_cmd, capture_output=True, text=True)
+    evaluated = [iid for iid in submitted if _has_score(attempt / iid, iid)]
     result = {
+        "coverage": {"assigned": len(instance_ids), "submitted": len(submitted), "missing_ids": missing,
+                     "observed_evaluated": len(evaluated), "evaluated_ids": evaluated,
+                     "unknown_ids": sorted(set(submitted) - set(evaluated))},
         "eval": {
-            "cmd": programbench_eval_cmd(run_root),
+            "cmd": eval_cmd,
             "returncode": eval_proc.returncode,
             "stdout": eval_proc.stdout,
             "stderr": eval_proc.stderr,
         },
         "info": {
-            "cmd": programbench_info_cmd(run_root),
+            "cmd": info_cmd,
             "returncode": info_proc.returncode,
             "stdout": info_proc.stdout,
             "stderr": info_proc.stderr,

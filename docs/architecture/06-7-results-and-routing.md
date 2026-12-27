@@ -6,9 +6,9 @@ Results are reviewed and kept, and with `start_task` and `tell_task` I reach oth
 
 ### Owner routing verbs
 
-With these tools I start work and address it; the heading keeps their old name. `start_task` starts a separate work, `tell_task` sends a note to a live one, and `move_to_project` moves the work that calls it; its folder changes only when it next starts from the queue. A helper normally has only `forward_to_worker`, which writes to another task.
+With these tools I start work and address it. `start_task` starts a separate work, `tell_task` sends a note to a live one, and `move_to_project` moves the work that calls it; its folder changes only when it next starts from the queue. A helper normally has only `forward_to_worker`, which writes to another task.
 
-**`Queued` is not done.** `start_task` and `tell_task` save the start or the note and answer `Queued` without waiting. So `Queued` proves neither that the work has begun nor that anybody read the note. What became of it I learn once, in a row `[SENT_ACTS]`, if I get another round. If a queued start or note is refused, or nobody can tell what became of it, as a rule a letter comes to me, to the root of my tree or, when both have ended, to the room of my human's work. An unclear start is not repeated, because a second `start_task` would make a second task. My human sees a refusal of what they asked for under their message or in a System row.
+**`Queued` is not done.** `start_task` and `tell_task` save the start or the note and answer `Queued` without waiting. So `Queued` proves neither that the work has begun nor that anybody read the note. What became of it I learn once, in a row `[SENT_ACTS]`, if I get another round. If a queued start or note is refused, or nobody can tell what became of it, as a rule a letter comes to me, to the root of my tree or, when both have ended, to the room of my human's work. An unclear start is not repeated, because a second `start_task` would make a second task. My human sees the refusal of a start they asked for, or of a note that quotes them, under their message or in a System row.
 
 **Which message a new work answers.** As a rule it answers the message that the current work answers. A root that my human's message started may, unless it serves an outside chat, choose another original message of theirs that it holds (`owner_source`). Work declared with `mine=true` answers no message and draws on the allowance of my own time. `start_task` always makes a separate work, even from a message that has already started one; only Continue gives a work a successor (§6.8). The message goes along with its words and files, and a file that could not be copied is named.
 
@@ -36,7 +36,7 @@ A Reply is my human's answer written under one message or card. A work keeps the
 
 **My human's words reach the whole tree.** When a running work receives them, the host mails them, as a rule at once, word for word and dated, to every unfinished helper below it. They outrank the helper's assignment and ask it for no reply. The host offers them also to the open delegated runs that are not reviews; a run that takes no input while it works gets them with its next continuation.
 
-**A click on a card is my human's act, but its label is not their words.** I see the chosen option as text of whoever wrote the card, and only what my human typed as theirs. A tool that needs their consent can cite a click by the complete label or by its address, and the host checks that exactly this was chosen.
+**A click on a card is my human's act, but its label is not their words.** I see the chosen option as text of whoever wrote the card, and only what my human typed as theirs. A tool that needs their consent can cite a click without typed words by the complete label or by its address, and the host checks that exactly this was chosen.
 
 Code: `answer_facts.py`, `owner_words.py`.
 
@@ -44,17 +44,17 @@ Code: `answer_facts.py`, `owner_words.py`.
 
 With `update_focus` an independent work publishes one line of at most 280 characters about what it is doing. Other roots and my human see it, marked as written by a model; it is never an order. Unless I am a helper, my context lists the other live works with their room, state, open questions and focus, and a note `[INDEPENDENT_ROOTS]` says later only what has changed. What could not be read is named and counts as unknown, never as absent.
 
-My human's turn and a wake also get hints for choosing a target: in Main the Projects, live roots, recent messages and ended works, in a Project only its own roots. Code picks no target from these lists.
+My human's turn and a wake also get hints for choosing a target: in Main the Projects, live roots, recent messages and works, in a Project only its own roots. Code picks no target from these lists.
 
 Code: `live_works.py`, `peer_roster.py`.
 
 ### Reasoning effort, and what a room's choice reaches
 
-**Who decides my level.** A level written in the name of a model wins in every mode. Next comes the level my human pinned on a row of the roster or on a task, then the request of the caller, moved into the bounds `OUROBOROS_EFFORT_MIN` and `OUROBOROS_EFFORT_MAX`. In Cyber Pro a request beats the pin and the bounds.
+**Who decides my level.** A level written in the name of a Cursor or Antigravity model wins in every mode. Next comes the level my human pinned on a row of the roster or on a task, then the request of the caller, moved into the bounds `OUROBOROS_EFFORT_MIN` and `OUROBOROS_EFFORT_MAX`. In Cyber Pro a request beats the pin and the bounds.
 
 **Where work starts.** Main and ordinary roots start at `OUROBOROS_EFFORT_TASK` or the Project's own choice, which the bounds do not move. A helper without a level of its own starts at the level of the work that delegates it, inside the bounds. Reviewers, Evolution, wakes and my answers in outside chats start at the upper bound, unless a level is set for them. Outside Cyber Pro a level that I pass to `start_task` or a schedule is ignored, and the answer says so, because this level is my human's choice. For the same reason `switch_model` outside Cyber Pro does not change the level of Main or an ordinary root at work, only that of a helper, Evolution or a wake, inside the bounds and if my human has not pinned it.
 
-**What a room's choice reaches.** Work reads the Context and the Effort of its room when it starts, work from an outside chat those of Main, and keeps both until it ends, also through a Pause or a restart. A review or delegated run that it starts reads the room's effort bounds of that moment. The choice of Subagents is read live, so a change reaches ordinary running work at once (exceptions: §6.3).
+**What a room's choice reaches.** Work reads the Context and the Effort of its room when it starts, work for an outside chat those of Main, and keeps both until it ends, also through a Pause or a restart. A review or delegated run that it starts reads the room's effort bounds of that moment. The choice of Subagents is read live, so a change reaches ordinary running work at once (exceptions: §6.3).
 
 Code: `settings_scales.py`, `supervisor_route.py`, `agent_dispatch.py`.
 
@@ -78,15 +78,15 @@ Code: `tools/verify.py`; the receipts are in `task_results/artifacts/<task_id>/v
 - **Off** refuses the call for everybody, in Cyber Pro too. Reviews of changes stay available.
 - **Required:** the host checks a root's answer before it goes out and, as a rule, wants a review if something was produced. It collects a running review or asks the whole pool once; a settled review of an earlier version counts, so nothing is bought twice. My own stop and an ending forced by a limit buy no review.
 
-**What the reviewers see.** The host freezes the subject at the call: the request, the claims, my human's words, my reply, what the task produced and the checks that the host recorded, with the marks of my memory in force. What cannot be read is named as unread. Objections still open on the plan and the trace of my calls are not shown. Files that I was given, drafts and mere promises do not count as produced. An engine on another computer gets the subject, the saved copies it names and, if the task changed a project folder, a copy of the project.
+**What the reviewers see.** The host freezes the subject at the call: the request, the claims, my human's words, my reply, what the task produced and the checks that the host recorded, with the marks of my memory in force. What cannot be read is named as unread. Objections still open on the plan and the trace of my calls are not shown. Files that I was given and mere promises do not count as produced. An engine on another computer gets the subject, the saved copies it names and, if the task changed a project in Git, a copy of the project.
 
-**How a round is decided.** It has a verdict once enough reviewers have answered: the only one, both of two, or any two of more. The verdict is FAIL if one of them says FAIL, otherwise PASS. A reviewer whose call failed, or whose answer holds no readable verdict, has not answered, and advisers from outside the pool are heard but not counted. A helper's review of its own result never counts for the task that started it.
+**How a round is decided.** It has a verdict once no reviewer is still at work and enough have answered: the only one, both of two, or any two of more. The verdict is FAIL if one of them says FAIL, otherwise PASS. A reviewer whose call failed, or whose answer holds no readable verdict, has not answered, and advisers from outside the pool are heard but not counted. A helper's review of its own result never counts for the task that started it.
 
-**What I am shown.** In Auto and Required the host shows me once every outcome that has not reached me whole, a PASS too, and holds the answer until my next finish. If I then finish with the same result, the review holds nothing more. If I revise it, the new version goes out with the earlier review beside it; after anything but a PASS I see the findings again, a limited number of times. The host also asks me once whether words that the reviewers did not see change what was asked.
+**What I am shown.** In Auto and Required the host shows me once the outcome of the review it uses, a PASS too, unless I have it whole, and holds the answer until my next finish. If I then finish with the same result, the review holds nothing more. If I revise it, the new version goes out with the earlier review beside it; after anything but a PASS I see the findings again, a limited number of times. The host also asks me once whether words that the reviewers did not see change what was asked.
 
 **A running review** is awaited. New mail or a wake time ends only my wait, not the review; a Pause also refuses the calls not yet sent. If I do not want to wait, I finish with a rationale, and as a root I also pass `pending_review=finish`.
 
-**No review holds an answer for ever.** The answer goes out without the owed review when the time kept back before the deadline has begun, when the request is refused before a round exists, or, after I was told once, when the allowance or the money is spent. My human then sees Done with warnings. What I say in a turn of an outside chat is never held for a review, although under Required the host still buys one.
+**No review holds an answer for ever.** The answer goes out without an owed review that has not begun when the time kept back before the deadline has begun, when the request is refused before a round exists, or, after I was told once, when the allowance or the money is spent. My human then sees Done with warnings. What I say in a turn of an outside chat is never held for a review, although under Required the host still buys one that is owed.
 
 Code: `tools/review_result.py`, `result_material.py` (what counts as produced), `review_pause.py`, `tools/owner_delivery.py`.
 
@@ -94,7 +94,7 @@ Code: `tools/review_result.py`, `result_material.py` (what counts as produced), 
 
 A repeated request gets its answer at $0 if a verdict exists and nothing it rested on has changed. The paid result reviews of a root and all its helpers share `OUROBOROS_REVIEW_MAX_CYCLES`, two by default, counted apart from code reviews. The count reserves no place, so several requests at once can go over it. Outside Cyber Pro only my human raises it. If the count cannot be read, the review is not refused.
 
-The price of a reviewer is the median cost of its last fully billed reviews. Reviews of results are not in these prices, so nothing shows what such a review costs. "cost unknown" never means free.
+The price of a reviewer is the median cost of its last fully billed reviews. Reviews of results are not in these prices; what one has cost is in its answer (`wave_cost`). "cost unknown" never means free.
 
 Code: `review_price.py`.
 
@@ -102,7 +102,7 @@ Code: `review_price.py`.
 
 **The review that counts** is recorded with the hash of the result I deliver. When the answer or what it rests on changes, the earlier reviews are marked as superseded. A superseded PASS approves nothing, because its reviewers did not see this answer; a superseded FAIL still counts until a newer review replaces it. A PASS on a result never lets a commit through (§6.4).
 
-**My acceptance is no verdict.** If there is a review and I finish without a PASS on this answer, the host records my own acceptance, with what I had read. It holds for this answer only:
+**My acceptance is no verdict.** If there is a review and I finish without a PASS on this answer, the host as a rule records my own acceptance, with what I had read. It holds for this answer only:
 
 | Reason | What I knew when I finished | The card, if nothing else changes it |
 |---|---|---|
@@ -116,22 +116,22 @@ Code: `late_review_marks.py`, `project_completion_facts.py`.
 
 ### Words that arrive while I finish
 
-**The host itself knows which of my human's words I have read,** because it notes which ones each request carried. Later words of theirs, or of a task above mine, hold the answer, and I get a round to read them before I answer again. If a limit has ended the work and no round is left, the host says beside the answer that they were not read. A held answer is not lost: the host keeps the latest one, and I can choose it again by its `answer_sha256`.
+**The host itself knows which of my human's words I have read,** because it notes which ones each request carried. Later words of theirs to this work, or of a task above mine, hold the answer, and I get a round to read them before I answer again. If a limit has ended the work and no round is left, the host says beside the answer that they were not read. A held answer is not lost: the host keeps the latest one, and I can choose it again by its `answer_sha256`.
 
-**A stop that I choose closes the tree.** When I stop a root whose work is unfinished, the host first makes the queue refuse new helpers under it and counts my human's words that arrive. If none came, the root is sealed and takes no further words, notes or Hurry (§5.1). If some came, my stop is dropped and I decide anew. If the supervisor does not answer, unread words of my human still hold my answer; without them it goes out after about twenty seconds, forty at most, marked `admission_released=False`; the root may then stay sealed until its end. An ordinary finish, a helper's stop and an ending forced by a limit request no seal.
+**A stop that I choose closes the tree.** When I stop a root whose work is unfinished, the host first makes the queue refuse new helpers under it and counts my human's words that arrive; helpers already at work go on. If none came, the root is sealed and takes no further words, notes or Hurry (§5.1). If some came, my stop is dropped and I decide anew. If the supervisor does not answer, unread words of my human still hold my answer; without them it goes out after about twenty seconds, forty at most, marked `admission_released=False`; the root may then stay sealed until its end. An ordinary finish, a helper's stop and an ending forced by a limit request no seal.
 
 Code: `delivery_seal.py`, `loop.py`, `supervisor/queue_transitions.py`.
 
 ### What a task changed: the capture
 
-When a task that may write in a Git workspace ends, also by a Stop, the host compares the folder with the commit recorded at its admission and saves the difference as a patch with a manifest. A turn of a conversation gets none. If that commit is gone, or a file that belongs to the patch cannot be read, the capture fails and the folder stays in place. A capture does not prove who made a change. A folder without Git gives only its registered outputs and a list of them, so nothing can undo what a task changed there.
+When a task that may write in a Git workspace ends, as a rule also by a Stop, the host compares the folder with the commit recorded at its admission and saves the difference as a patch with a manifest. A turn of a conversation gets none. If that commit is gone, or a file that belongs to the patch cannot be read, the capture fails and the folder stays in place. A capture does not prove who made a change. A folder without Git gives only its registered outputs and a list of them, so what a task changed there cannot be undone as a whole.
 
-**What is left out.** Large and binary files lie whole beside the patch. Left out with a reason are, among others, folders that tools keep for themselves such as `node_modules`, temporary files, a new folder with its own Git repository and, outside Cyber Pro, new environment files and new files that begin with a private key. New files that Git ignores are as a rule missing even from the manifest, so if a result lacks a file, I check the ignore rules first. The answer of an apply names what was left out, and my human's card names most of it. The commit of a delegated run in its own private copy judges no file by its name, so it also holds an environment file or a key that Git does not ignore.
+**What is left out.** New binary files and large files lie whole beside the patch. Of the files not yet added to Git, the host leaves out with a reason, among others, tools' own folders such as `node_modules`, temporary files, a folder with its own Git repository and, outside Cyber Pro, environment files and files that begin with a private key. New files that Git ignores are as a rule missing even from the manifest, so if a result lacks a file, I check the ignore rules first. The answer of an apply names what was left out, and my human's card at most 50 entries of it. The commit of a delegated run in its own private copy also holds an environment file or a key that Git does not ignore.
 
 **Applying.** While the outcome of an apply or the end of a run that works in a helper's copy is unknown, a new capture is owed: the result cannot be applied and the copy is not removed. One gap remains: if several tasks share a folder, the capture of one that ended earlier can hold changes that later work made.
 
 **My decision on a helper's result** counts for exactly that result. If its answer, status or files change, it is undecided again. After Continue the successor may decide the finished results of its predecessor's helpers.
 
-**Local checkpoints.** When a tree has come to rest, the host tries to commit what its helpers left uncommitted in Projects under `OUROBOROS_SUBAGENT_PROJECTS_ROOT`, never in a folder that my human attached. Outside Cyber Pro it leaves out environment files and files that begin with a private key; in Cyber Pro environment files are committed and a key is only reported.
+**Local checkpoints.** When a tree has come to rest, the host tries to commit all that is uncommitted, my human's edits too, only in the Projects under `OUROBOROS_SUBAGENT_PROJECTS_ROOT` where its helpers could write. Outside Cyber Pro it leaves out environment files and files that begin with a private key; in Cyber Pro environment files are committed and a key is only reported.
 
 Code: `workspace_patch_capture.py`, `workspace_patch_rules.py` (what stays out), `headless.py` (which capture is current), `history_retention.py`, `supervisor/events_coop_checkpoint.py`.

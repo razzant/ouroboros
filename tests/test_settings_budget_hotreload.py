@@ -451,7 +451,9 @@ def test_auto_low_source_inventory_has_no_true_writer_or_ghost_reader():
         "ouroboros/settings_integrity.py",
         "ouroboros/gateway/owner_settings.py",
         "ouroboros/gateway/settings.py",
+        "devtools/benchmarks/common/run_profile.py",  # a fresh profile's explicit Low, marked "false"
         "devtools/benchmarks/common/server_runner.py",
+        "devtools/benchmarks/terminal_bench/container_profile.py",  # names the key a launch may forward
         "devtools/benchmarks/terminal_bench/harbor_installed_agent.py",
         "devtools/benchmarks/continual_learning/run_clb.py",
     }

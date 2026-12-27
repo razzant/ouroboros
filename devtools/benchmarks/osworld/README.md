@@ -29,10 +29,27 @@ Files:
 
 - `normalize_logs.py` indexes logs-only bundles for analysis.
 - `schemas.py` validates the known logs-only JSON layout.
-- `settings_base.json` — bench settings template (single-model, secrets
-  blank, `OUROBOROS_MAX_WORKERS=4`, `OUROBOROS_SAFETY_MODE=light`,
-  `OUROBOROS_RUNTIME_MODE=pro`; see the benchmarks index "Bench-Template
-  Scaffold Defaults").
+- `settings_base.json` — the bench server's deviations from a fresh install,
+  each with its reason under `_why` (single-model, packet review seats,
+  `OUROBOROS_MAX_WORKERS=4`, `OUROBOROS_MAX_ROUNDS=200`,
+  `OUROBOROS_SAFETY_MODE=light`, `OUROBOROS_RUNTIME_MODE=pro`, no starter
+  skill; see the benchmarks index "Run profiles and observations"). It holds
+  no key. Render it into the bench server's new data
+  root before starting that server, then add the provider key to the rendered
+  file:
+  `python -m devtools.benchmarks.common.run_profile render devtools/benchmarks/osworld/settings_base.json --output <bench_data>/settings.json`.
+  For a new **step-agent** series add `--review-delivery native` to that command. The
+  computer-use bridge requires the packet panel, as explained in METHODOLOGY §6.
+- `served_profile.py` — reads the server at `--ouroboros-url` back (a direct
+  request: no proxy, no redirect) and compares every value the rendered
+  settings file names. Both launchers record the result as
+  `server_observation` (typed public values, mismatches; no response body,
+  path or key) and refuse a server that serves a different chosen value before
+  a VM is claimed or booted. Both launchers require the address to serve their
+  `--data-dir`; the bridge leaves `OUROBOROS_MAX_ROUNDS` out of the comparison
+  (`not_compared`) because it rewrites that cap per phase. The step launcher's
+  `--allow-scaffold-mismatch` records and waives observed value differences only.
+  A missing observation, an unreadable settings file or a different server still refuses.
 - `METHODOLOGY.md` — official 2.0 protocol, scaffold disclosures, honest
   runnable-vs-skeleton status, the cu_bridge final_answer lesson, and (§7.9) the
   pre-registered multi-lane/dedup rules.
@@ -169,7 +186,10 @@ Important cu_bridge details (`run_cu_bridge_agent.py`):
   owner's real skill).
 - `task_outcome.json` records disclosure counters (`budget_counters`:
   `llm_rounds`, `screenshots`, `gui_action_calls`, `remote_exec_calls`) and
-  `max_rounds_effective`; the manifest records the OSWorld checkout variant/pin
+  `max_rounds_effective`, and a `task_receipt`: the model the task's own record
+  names and whether its contract withheld the host tools the runner asked to
+  withhold. The step-loop lane makes one stateless call per step and keeps no
+  task-level receipt. The manifest records the OSWorld checkout variant/pin
   (`osworld_checkout`) and `a11y_enabled`. The budget is the Ouroboros server's
   `OUROBOROS_MAX_ROUNDS` (200 in `settings_base.json`; the runtime itself ships
   `unlimited`) plus `--task_timeout_sec`; this is NOT a 100-step leaderboard cap —
@@ -199,15 +219,16 @@ python devtools/benchmarks/osworld/run_cu_bridge_agent.py \
 Example step-loop smoke:
 
 ```bash
-# Point at an ISOLATED Ouroboros server (fresh OUROBOROS_DATA_DIR, non-default
-# port) — the runner refuses the live desktop URL http://127.0.0.1:8765 unless
-# you explicitly pass --allow-live-server for a local debug run.
+# Use an isolated server, its own --data-dir, and a fresh --result_dir for each retry.
+# --allow-live-server permits the default port 8765, not the desktop data folder.
 python devtools/benchmarks/osworld/run_step_agent.py \
   --osworld-root /path/to/OSWorld \
   --task evaluation_examples/examples/multi_apps/48d05431-6cd5-4e76-82eb-12b60d823f7d.json \
   --result_dir results/osworld_step_agent \
   --ouroboros-url http://127.0.0.1:8770 \
-  --model anthropic/claude-opus-4-7 \
+  --data-dir /path/to/bench_data \
+  --settings-path /path/to/bench_data/settings.json \
+  --model anthropic/claude-sonnet-4.6 \
   --max_steps 5
 ```
 

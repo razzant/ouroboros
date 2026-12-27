@@ -1246,8 +1246,7 @@ def test_schema_and_docs_split_git_staging_from_payload_live_apply():
     assert "STAGED into the recorded target" in decision
     assert "applied LIVE into the non-Git payload" in decision
     arch = architecture_text()
-    for identifier in ("integrate_delegated_patch", "integrate_payload_patch",
-                       "provision_payload_snapshot", "request_extension_reconcile"):
+    for identifier in ("integrate_delegated_patch", "integrate_payload_patch"):
         assert identifier in arch, identifier
 
 

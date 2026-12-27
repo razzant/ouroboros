@@ -1034,7 +1034,7 @@ def hold_selection(owner, addresses, *, owner_note: bool) -> None:
 
     taken_in = capsule_rows(getattr(owner, "context_fit_plan", None), addresses,
                             getattr(owner, "active_context_mode", "") or "max") if owner_note else {}
-    selected = [*(f"F7:{ident}" for ident in taken_in), *addresses]
+    selected = [*(f"F7:{ident}" for ident in taken_in if f"F7:bare:{ident}" not in addresses), *addresses]
     history = [*(getattr(owner, "_view_forms", None) or ()), *selected]
     owner._view_forms = list(reversed(dict.fromkeys(reversed(history))))
     held = getattr(owner, "_primary_view", None)

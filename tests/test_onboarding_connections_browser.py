@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
+import re
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 
 import pytest
 from tests._wizard_walk import untick_starter_skills, walk
@@ -60,6 +61,54 @@ def _server():
         server.server_close()
         thread.join(timeout=5)
         assert not thread.is_alive()
+
+
+# What a stand-in provider answers each key with; any key not here is refused, as a mistyped one is, and `_SLOW` only once
+# the test lets it.
+_ANSWERS = {"fixture-paid": 200, "fixture-unpaid": 402, "fixture-busy": 429, "fixture-down": 500}
+_SLOW = "fixture-mistyped-slow"
+
+
+@contextmanager
+def _provider():
+    """A provider of an OpenAI-shaped chat that knows its keys: its address, the keys it was asked with, the event its
+    answer about `_SLOW` waits for, and the call that takes it off the network."""
+    asked, answer = [], Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            key = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            asked.append(key)
+            if key == _SLOW:
+                answer.wait(timeout=60)
+            status = _ANSWERS.get(key, 401)
+            body = json.dumps({"id": "fixture", "object": "chat.completion", "choices": [
+                {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}} if status == 200
+                else {"error": {"message": "fixture"}}).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def leave():
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1", asked, answer, leave
+    finally:
+        leave()
 
 
 def _frame(page, evidence, name):
@@ -342,4 +391,138 @@ def test_undo_named_server_edits_restores_the_current_wizard_draft(direct_server
         report.update(discovery_payload=sent, upstream_calls=calls, console_errors=errors,
                       failed_loads=failed, models=_frame(page, evidence, 'undone-models'))
         (evidence / 'undo-proof.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+        browser.close()
+
+
+# As an engine reports a paste, without touching the clipboard this computer shares with its owner.
+_PASTE = """([id, value]) => { const field = document.getElementById(id); field.focus(); field.value = value;
+    field.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertFromPaste'})); }"""
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_setup_asks_the_provider_about_a_typed_key_and_stops_only_at_a_refused_one(direct_server_with_data, tmp_path, engine):
+    """The real page, route and probe before anything is saved: only the provider is a stand-in, at the address the launch
+    gives Cloud.ru. A key for an address of the install's own is not sent there unasked, so the page is then told that
+    this one is the vendor's. Typing asks nothing; a finished key is asked about once; a refused one holds Continue; a provider
+    that is out of credits, limits, is down or cannot be reached says so and lets go; and the install is as new after it
+    all as before."""
+    from playwright.sync_api import expect, sync_playwright
+
+    ui = direct_server_with_data
+    evidence = diagnostic_directory(tmp_path / "frames", f"key-check-{engine}", publish=True)
+    with _provider() as (address, asked, answer, leave), sync_playwright() as pw:
+        ui["env"]["CLOUDRU_FOUNDATION_MODELS_BASE_URL"] = address
+        ui["restart_server"]()
+        (ui["data_dir"] / "settings.json").unlink()  # its absence is the first-install proof
+        browser = getattr(pw, engine).launch(headless=True)
+        def open_keys(told=None):
+            page = browser.new_page(viewport={"width": 980, "height": 752})  # the desktop setup window's inside
+            errors, failed = record_console_errors(page), record_failed_loads(page)
+            if told:
+                page.route("**/onboarding", told)
+            page.goto(ui["url"] + "/onboarding", wait_until="networkidle")
+            page.locator("[data-collapse='api-access'] > summary").click()
+            page.locator("[data-collapse='more-providers'] > summary").click()
+            return page, errors, failed
+
+        page, *_ = open_keys()
+        page.evaluate(_PASTE, ["cloudru-key", "fixture-mistyped"])
+        expect(page.locator("#wizard-more-providers-badge")).to_have_text("Configured")
+        page.click("#next-btn")
+        page.wait_for_selector('[data-model-role="main"]')
+        assert asked == [], "nobody was shown where this key would go"
+        page.close()
+
+        def vendors_own(route):
+            told, body = '"ownAddressKinds": ["cloudru"]', (reply := route.fetch()).text()
+            assert told in body
+            route.fulfill(response=reply, body=body.replace(told, '"ownAddressKinds": []'))
+
+        page, errors, failed = open_keys(vendors_own)
+        key, line = page.locator("#cloudru-key"), page.locator('[data-key-check="cloudru-key"]')
+        said, again = line.locator('[role="status"]'), line.get_by_role("button", name="Try again")
+        next_step, reason = page.locator("#next-btn"), page.locator(".wizard-error")
+        badge = page.locator("[data-collapse='api-access'] > summary .selection-badge")
+        expect(line).to_be_hidden()
+
+        key.press_sequentially("fixture-mistyped")
+        assert asked == [], "no letter is sent"
+        height = line.bounding_box()["height"]  # the line is there from the first one, so nothing moves under a press
+        assert height > 0
+        key.blur()
+        refused = "Cloud.ru Foundation Models rejected this key. Copy it again or clear it."
+        expect(said).to_have_text(refused, timeout=30_000)  # the server's first probe loads the provider's client
+        expect(reason).to_have_text(refused)
+        expect(next_step).to_be_disabled()
+        expect(key).to_have_attribute("aria-invalid", "true")
+        expect(key).to_have_css("box-shadow", re.compile("0px 0px 0px 2px$"))  # the red frame, drawn without the focus
+        expect(key).to_have_accessible_description(refused)
+        expect(badge).to_have_text("Optional")
+        _frame(page, evidence, "refused")
+
+        for typed, words in (("fixture-unpaid", "This key has no credits"), ("fixture-busy", "Cloud.ru Foundation Models is limiting requests"),
+                             ("fixture-down", "Cloud.ru Foundation Models is down right now")):
+            page.evaluate(_PASTE, ["cloudru-key", typed])
+            expect(said).to_have_text(words)
+            expect(again).to_be_visible()
+            expect(next_step).to_be_enabled()
+            expect(reason).to_have_text("")
+            expect(badge).to_have_text("Optional")
+            assert line.bounding_box()["height"] == height, "the answer takes the room that was there"
+        assert key.get_attribute("aria-invalid") is None
+        _frame(page, evidence, "down")
+        assert asked == ["fixture-mistyped", "fixture-unpaid", "fixture-busy", "fixture-down"], "each key once"
+        with page.expect_response("**/api/providers/test") as tried:
+            again.click()
+        assert tried.value.request.post_data_json == {"provider_id": "cloudru", "overrides": {"CLOUDRU_FOUNDATION_MODELS_API_KEY": "fixture-down"}}
+        expect(said).to_have_text("Cloud.ru Foundation Models is down right now")
+        assert asked[4:] == ["fixture-down"], "Try again is one more question"
+
+        # Typed and continued with at once: Continue asks and waits. Refused, it leaves the person on the key, although
+        # the held button let the keyboard's focus go; taken, it goes on by itself.
+        key.fill(_SLOW)
+        next_step.press("Enter")
+        expect(reason).to_have_text("Checking the key…")
+        expect(next_step).to_be_disabled()
+        answer.set()
+        expect(reason).to_have_text(refused)
+        expect(key).to_be_focused()
+        key.fill("fixture-paid")
+        next_step.click()
+        page.wait_for_selector('[data-model-role="main"]')
+        assert asked[5:] == [_SLOW, "fixture-paid"]
+        page.click("#back-btn")
+        expect(said).to_have_text("Works")
+        expect(badge).to_have_text("Configured")
+        expect(page.locator("#wizard-more-providers-badge")).to_have_text("Configured")
+        expect(again).to_be_hidden()
+        _frame(page, evidence, "works")
+        page.click("#next-btn")
+        page.wait_for_selector('[data-model-role="main"]')
+        assert asked[5:] == [_SLOW, "fixture-paid"], "an answered key is not asked about again"
+
+        # Clear forgets the answer with the key: the same one typed again is asked about anew.
+        page.click("#back-btn")
+        page.click('[data-clear="cloudru-key"]')
+        expect(line).to_be_hidden()
+        page.evaluate(_PASTE, ["cloudru-key", "fixture-paid"])
+        expect(said).to_have_text("Works")
+        assert asked[7:] == ["fixture-paid"]
+
+        # Without a way to the provider nobody has judged the key: the line says so and Continue goes on.
+        leave()
+        page.evaluate(_PASTE, ["cloudru-key", "fixture-offline"])
+        expect(said).to_have_text("Could not reach Cloud.ru Foundation Models")
+        expect(badge).to_have_text("Optional")
+        expect(reason).to_have_text("")
+        _frame(page, evidence, "unreachable")
+        page.click("#next-btn")
+        page.wait_for_selector('[data-model-role="main"]')
+
+        # Nothing was saved, and the install that asked is still a first one.
+        assert not (ui["data_dir"] / "settings.json").exists()
+        boot = page.request.get(ui["url"] + "/api/onboarding/bootstrap").json()["bootstrap"]
+        assert boot["freshInstall"] is True and boot["initialState"]["cloudruKey"] == ""
+        # An empty draft's preview is refused, as before; nothing else complains.
+        assert not unexpected_console_errors([entry for entry in errors if entry[1] != "/api/onboarding/subagents/preview"], failed), errors
         browser.close()

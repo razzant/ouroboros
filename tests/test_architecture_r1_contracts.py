@@ -16,8 +16,8 @@ def _book(chapter):
      "removes its files, its state, its own sign-ins and the OAuth clients that it had handed over to the host. It "
      "calls no provider and leaves no deferred cleanup.",
      "Local delete removes payload and records the uninstall tombstone"),
-    ("I first read github.com over HTTPS without the GitHub token from my settings; a login saved on the computer may "
-     "still apply.", "HTTPS unauthenticated"),
+    ("I first read github.com over HTTPS without the GitHub token from my settings or environment; a login saved on "
+     "the computer may still apply.", "HTTPS unauthenticated"),
     ("I retry once with that token alone and without the credential helper",
      "retrying only auth refusals once with the configured token"),
     ("`pending_update` names the release, and the old files and their state are kept separately",

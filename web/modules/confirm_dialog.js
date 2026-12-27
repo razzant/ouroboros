@@ -1,7 +1,8 @@
-import { fmtInto, tr, withPassiveLookups } from './i18n.js';
+import { catalogLabel, fmt, fmtInto, withPassiveLookups } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { bindDialogLayer, shellLayers } from './layers.js';
 import { openModalDialogs } from './ui_helpers.js';
 
@@ -142,9 +143,9 @@ export function openConfirmDialog({
     // put together from several `fmt` templates with counts and sizes in them, so the overlay leaves them as given and
     // never asks the translation memory for them. The title, the summary, an authored value and Cancel keep their rule.
     composed = false,
-    // With `composed`, `recompose()` returns the same `{body, details, confirmLabel}` said again from the caller's own
-    // facts: another interface language rewrites those words in place, rows by position, so the open disclosure and the
-    // focus stay. Without it composed words keep the language they were said in.
+    // With `composed`, `recompose(nodes)` supplies `{body, details, confirmLabel}` on a language change. The rows
+    // keep their position, disclosure and focus. Omit `body` to supply the words on mount too, including an omitted
+    // title. `nodes` holds the actual title, body and confirming button for scoped lookups.
     recompose = null,
     details = null,
     // Caller-rendered rich content above the body: `mount(container, dialog)` fills the
@@ -210,25 +211,44 @@ export function openConfirmDialog({
         `;
         // Words filled from a template (`bodyParams`, a content's label with `params`) are the dialog's own: the overlay
         // never reads them, since they hold what someone named. Another interface language or dictionary says them
-        // again in place from the template and its values: only their text is written, so a field's words, its
-        // selection and the keyboard stay, and the translation memory is asked for the template, never the name.
+        // again in place from the template and its values: only their text is written, inside the Text that stands
+        // (`writeTextInPlace`), so a selected name, a field's words, its selection and the keyboard stay, and the
+        // translation memory is asked for the template, never the name.
         // The template is asked for once, when the dialog opens (`fill`); saying it again reports nothing to the
         // generator, as every mounted surface says its words again (`withPassiveLookups`).
         const filled = new Map();  // element → [template, params]
         const fill = (element, key, params) => { filled.set(element, [key, params]); fmtInto(element, key, params); };
-        const sayAgain = (copy) => {
-            if (!bodyParams && typeof copy?.body === 'string') backdrop.querySelector('[data-confirm-body]').textContent = copy.body;
+        const labels = composed && typeof recompose === 'function' && {
+            title: backdrop.querySelector('h3'), body: backdrop.querySelector('[data-confirm-body]'),
+            confirmLabel: backdrop.querySelector('[data-confirm-ok]') };
+        const sayAgain = () => {
+            const copy = recompose(labels);
+            if (title === undefined && !titleParams && typeof copy?.title === 'string') {
+                labels.title.setAttribute('data-i18n-skip', '');
+                writeTextInPlace(labels.title, copy.title);
+            }
+            if (!bodyParams && typeof copy?.body === 'string') writeTextInPlace(labels.body, copy.body);
             const rows = detailRows(copy?.details);
             backdrop.querySelectorAll('.confirm-dialog-detail-row').forEach((node, index) => {
                 if (!rows[index]) return;
-                node.querySelector('dt').textContent = String(rows[index].label ?? 'Detail');
-                node.querySelector('dd').textContent = String(rows[index].value ?? '');
+                writeTextInPlace(node.querySelector('dt'), String(rows[index].label ?? 'Detail'));
+                writeTextInPlace(node.querySelector('dd'), String(rows[index].value ?? ''));
             });
-            if (typeof copy?.confirmLabel === 'string') backdrop.querySelector('[data-confirm-ok]').textContent = copy.confirmLabel;
+            if (typeof copy?.confirmLabel === 'string') writeTextInPlace(labels.confirmLabel, copy.confirmLabel);
         };
+        // The name the body is lent while it scrolls (`bindScrollFade`), asked for once, as the dialog opens. A new
+        // language renames a body that carries it; one that starts to scroll later takes the name as it is then.
+        const region = !input && !details && !content?.mount ? backdrop.querySelector('.ui-modal-body') : null;
+        region?.setAttribute('data-i18n-skip-attrs', '');  // its translated name never becomes an overlay source
+        const sayRegion = () => region ? catalogLabel(region, 'confirm.body_region', 'Confirmation text') : '';
+        let regionName;
         const resay = () => withPassiveLookups(() => {
-            for (const [element, [key, params]] of filled) fmtInto(element, key, params);
-            if (composed && typeof recompose === 'function') sayAgain(recompose());
+            for (const [element, [key, params]] of filled) writeTextInPlace(element, fmt(key, params));
+            if (labels) sayAgain();
+            const name = sayRegion();
+            if (name === regionName) return;
+            regionName = name;
+            if (region?.hasAttribute('aria-label')) region.setAttribute('aria-label', name);
         });
         if (bodyParams) fill(backdrop.querySelector('[data-confirm-body]'), body, bodyParams);
         if (titleParams) fill(backdrop.querySelector(`#${titleId}`), title, titleParams);
@@ -278,6 +298,8 @@ export function openConfirmDialog({
             }
         };
         const mounted = mountQuestion(backdrop, cancel, { host, layers, form });
+        if (labels && body === undefined) sayAgain();
+        regionName = sayRegion();
         document.addEventListener('keydown', onKey);
         globalThis.window?.addEventListener?.('ouro:language-changed', resay);
         if (content?.mount) {
@@ -306,7 +328,7 @@ export function openConfirmDialog({
             : backdrop.querySelector(onCancel ? '[data-confirm-cancel]' : input ? '[data-confirm-input]' : '[data-confirm-ok]');
         disposeFocus = bindDialogFocus(question, {
             initialFocus: first,
-            bodyRegion: !input && !details && !content?.mount ? tr('confirm.body_region', 'Confirmation text') : '',
+            bodyRegion: region && (() => regionName),
             onEscape: cancel,
             returnFocus: mounted.interrupts || returnFocus === undefined ? mounted.returnFocus : returnFocus,
         });

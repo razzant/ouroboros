@@ -202,6 +202,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
     const mount = async (path) => {
         mountedPath = path;
         const handle = await settingsPageFor(path).mount(container, { path, row: '', ctx });
+        t.after(() => handle?.unmount?.());  // a test that failed leaves no page to the next
         show(path);
         await settle();
         return handle;
@@ -1627,6 +1628,36 @@ test('Discard drops what was typed, refused before or not: nothing more is writt
     await readElsewhere();
     assert.deepEqual([row.field.value, row.says(), world.posts().length], ['', '', 2]);
     list.unmount();
+});
+
+// While nothing is saved, the document holds the token as a blank and leaves out a key that a skill asks for.
+for (const [id, given] of [['GITHUB_TOKEN', { values: { GITHUB_TOKEN: '' } }],
+    ['SLACK_KEY', { skills: [{ name: 'slack', title: 'Slack', grants: { requested_keys: ['SLACK_KEY'] } }] }]]) test(`Escape in the field of ${id} drops what was typed there, asked about or refused; the next one is the page’s`, async (t) => {
+    const world = server(t, given), list = await world.mount('accounts'), row = keyRow(world, id);
+    let spent = 0;
+    const escape = () => row.send('keydown', '[data-setting-control]', { key: 'Escape', preventDefault: () => { spent += 1; } });
+    const stands = () => [spent, row.field.value, row.asks(), row.opener.hidden, focused() === row.field, list.unsaved()];
+    await row.press('[data-secret-open]');
+    await row.type('wrong');
+    await escape();
+    assert.deepEqual(stands(), [1, '', '', false, true, false], 'nothing is saved yet');
+    await row.type('ghp_mine');
+    world.state.values[id] = 'ghp_elsewhere';
+    await readElsewhere();
+    assert.equal(row.asks(), SAVED_SINCE);
+    await escape();
+    assert.deepEqual(stands(), [2, '', '', false, true, false]);
+    world.state.refuse = LOCKED;
+    await row.type('ghp_other');
+    await row.press('[data-secret-keep]');
+    assert.deepEqual([row.says(), world.posts().length], ['Not saved. The file is locked.', 1]);
+    row.field.focus();
+    await escape();
+    assert.deepEqual([spent, row.field.value, row.asks(), row.says()], [3, '', '', '']);
+    await escape();
+    await row.leave();
+    await readElsewhere();
+    assert.deepEqual([spent, row.field.value, world.posts().length], [3, '', 1], 'nothing more is written, and no later paint brings it back');
 });
 
 for (const answer of ['Save', 'Discard']) test(`a key no skill asks for any more keeps its row while something is typed there, until ${answer}`, async (t) => {

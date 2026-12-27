@@ -67,8 +67,8 @@ from ouroboros.tools.review_change_custody import (
 from ouroboros.tools.review_helpers import checklist_fingerprint
 from ouroboros.tools.git_plumbing import COMMIT_REVIEW_CALL_FIELDS
 from ouroboros.tools.review_subject import (
-    ReviewSubjectSpec, checkout_token, freeze_subject, is_gate_subject, isolated_checkout, legacy_index_reuse, reuse_or_none,
-    review_retry_key, review_reuse_key, review_round_sha,
+    ReviewSubjectSpec, checkout_token, freeze_subject, is_gate_subject, isolated_checkout, legacy_index_reuse,
+    preparation_ended, reuse_or_none, review_retry_key, review_reuse_key, review_round_sha,
 )
 from ouroboros.utils import run_cmd, utc_now_iso
 
@@ -1341,6 +1341,8 @@ def _read_subject(ctx, spec, retention, unfrozen, identity, round_key, rejoin):
         with contextlib.ExitStack() as stack:
             try:
                 frozen = stack.enter_context(isolated())
+            except preparation_ended():
+                raise
             except Exception as exc:
                 unfrozen.append(f"receptive_wait_unavailable: the reviewed subject could not be frozen "
                                 f"({type(exc).__name__}: {exc}); this wave kept the synchronous wait on the live index")

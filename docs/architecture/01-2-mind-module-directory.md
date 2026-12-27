@@ -2,7 +2,7 @@
 
 Files of my loop, models, context, memory, safety and outside chats.
 
-In a row the first name carries the folder of the names after it (`ouroboros/` is left out); related files share a row, and `query_code` with `module_map` gives the first words of each file.
+In a row a name without a folder takes the last one shown before it (`ouroboros/` is left out); related files share a row, and `query_code` with `module_map` gives the first words of each file.
 
 **Agent core and main loop.** A task enters through `ouroboros/agent.py`; `ouroboros/loop.py` repeats the rounds, and `ouroboros/loop_delivery.py` takes the reply without tool calls. A change of a round usually starts in `loop.py`.
 
@@ -55,7 +55,7 @@ realtime_session.py, realtime_item_echo.py — the websocket of a live voice pro
 **Context: assembly, fit and compaction.** A first request starts in `ouroboros/context.py`, and `ouroboros/context_fit.py` draws it to the window. A change starts in `ouroboros/context_sections.py` for a text, `ouroboros/memory_forms.py` for what yields first, `ouroboros/context_budget.py` for a number.
 
 ```
-context.py, context_fit.py, context_input_selection.py — a task's first request, drawn to fit (§6.6)
+context.py, context_fit.py, start_frames.py, context_input_selection.py — a task's first request, drawn to fit (§6.6)
 context_sections.py, context_layout.py, section_floor.py, context_runtime_facts.py, context_health.py, context_first_hour.py — the sections of a request (§6.6)
 context_window.py, window_learning.py, server_window.py, capability_evidence.py, response_limits.py, size_refusal.py, density_identity.py, density_probe.py — a route's known window and token counts (§6.6)
 context_measurement.py, context_anchor.py, context_start_bound.py, context_start_advice.py — the size of a request, and a start too large (§6.6)

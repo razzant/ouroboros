@@ -1,7 +1,7 @@
 """The correlation outbox: what was sent where, who carries its answer, and where that answer goes.
 
-``correlations.sqlite`` (WAL) is shared by the server's watcher and by tool calls in worker processes. Every change
-is one ``BEGIN IMMEDIATE`` compare-and-set (``transition``), so a record has one carrier at a time: ``inline``
+``correlations.sqlite`` is shared by the server's watcher and by tool calls in worker processes. Every change
+is one transactional compare-and-set (``transition``), so a record has one carrier at a time: ``inline``
 while the send that made it still waits (until its ``lease``), then ``watcher``; a step whose expected state or
 carrier no longer holds writes nothing. A record is saved as ``pending_send`` before any transport runs; one still
 ``pending_send`` ``RECOVER_SEC`` later (its sender died mid-send) is never resent; an unarmed Codex offer is a
@@ -32,6 +32,8 @@ import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Optional
+
+from ouroboros.store_access import bounded_wait
 
 from . import common as c
 
@@ -207,14 +209,18 @@ class Outbox:
         if not self.db.exists():
             self.root.mkdir(parents=True, exist_ok=True)
             os.close(os.open(self.db, os.O_WRONLY | os.O_CREAT, 0o600))  # other programs' words: owner-only
-        conn = sqlite3.connect(self.db, timeout=15.0, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute(_SCHEMA)
-        conn.execute(_INDEX)
-        conn.execute(_HOLDER_INDEX)
-        conn.execute(_STEER_INDEX)
-        conn.execute(_NOTICE)
-        return conn
+        conn = sqlite3.connect(self.db, timeout=bounded_wait(15.0), isolation_level=None)
+        try:
+            # Ask the opened file, even after replacement. A ready database needs no DDL or journal switch.
+            if conn.execute("SELECT count(*) FROM sqlite_master WHERE name IN "
+                            "('corr','corr_state','corr_holders','corr_steers','notice')").fetchone()[0] != 5:
+                # Keep the existing journal. A new file uses SQLite's default even on an unknown volume.
+                for statement in (_SCHEMA, _INDEX, _HOLDER_INDEX, _STEER_INDEX, _NOTICE):
+                    conn.execute(statement)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def _rows(self, sql: str, args: Iterable = ()) -> list[dict]:
         conn = self._connect()
@@ -274,13 +280,19 @@ class Outbox:
 
     def transition(self, corr_id: str, *, states: Optional[Iterable[str]] = None, by: Optional[str] = None,
                    where: Optional[Callable[[dict], bool]] = None, watcher_notice: str = "",
-                   **changes: Any) -> Optional[dict]:
+                   before_commit: Optional[Callable[[dict], None]] = None, **changes: Any) -> Optional[dict]:
         """Apply ``changes`` only while the record is in one of ``states``, carried ``by`` that carrier and ``where``
         holds for it (each when given); the new record, or None if someone else moved it. Placement facts and
-        their notices commit together. During an inline lease the notice waits for the worker to take custody."""
+        their notices commit together. A grant's final check can still roll the write back before COMMIT."""
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            if before_commit:
+                conn.execute(f"PRAGMA busy_timeout = {int(1000 * bounded_wait(15.0))}")
+            # In a rollback journal a reader can block COMMIT. Wait for it before admission, within
+            # the request's remaining budget. In WAL, EXCLUSIVE takes the same lock as IMMEDIATE.
+            conn.execute("BEGIN EXCLUSIVE" if before_commit else "BEGIN IMMEDIATE")
+            if before_commit:
+                conn.execute("PRAGMA busy_timeout = 0")  # never wait on a reader after checking authority
             row = conn.execute("SELECT data FROM corr WHERE corr_id = ?", (corr_id,)).fetchone()
             record = json.loads(row[0]) if row else None
             if record is None or (states is not None and record.get("state") not in set(states)) \
@@ -300,6 +312,8 @@ class Outbox:
                     "call_ref": record.get("call_ref")})
             if record["state"] in OWED:
                 self.flag.touch()  # before the commit, as in ``begin``
+            if before_commit:
+                before_commit(record)
             conn.execute("COMMIT")
         except BaseException:
             if conn.in_transaction:
@@ -424,14 +438,18 @@ class Outbox:
         nothing owed runs this after its commit, so the last one to run saw the newest state)."""
         conn = self._connect()
         try:
+            def owed():
+                return conn.execute(f"SELECT 1 FROM corr WHERE state IN ({','.join('?' * len(OWED))}) "
+                                    "UNION ALL SELECT 1 FROM notice LIMIT 1", tuple(OWED)).fetchone()
+
+            if self.flag_mtime() and owed():
+                return  # a writer that ends the last obligation runs its own sync after commit
             conn.execute("BEGIN IMMEDIATE")
             try:
-                owed = conn.execute(f"SELECT 1 FROM corr WHERE state IN ({','.join('?' * len(OWED))}) LIMIT 1",
-                                    tuple(sorted(OWED))).fetchone()
-                if owed or conn.execute("SELECT 1 FROM notice LIMIT 1").fetchone():
-                    self.flag.touch()
-                else:
+                if not owed():
                     self.flag.unlink(missing_ok=True)
+                elif not self.flag_mtime():
+                    self.flag.touch()
             finally:
                 conn.execute("ROLLBACK")
         finally:

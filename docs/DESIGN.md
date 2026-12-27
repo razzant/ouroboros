@@ -1126,7 +1126,7 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
   shared mark's green dot (the amber dot while the room waits for the owner's move, defined next). Both speak only at rest.
 - **Amber is the owner's attention and nothing else:** (1) the owner's move — a
   question still unanswered (the ones Main's pill counts, whether its task stands on it, goes on under its
-  assumption or has ended, and a Project's answer whose delivery a restart left unknown), or what only the owner can do: sign in, a spending limit, Resume after a
+  assumption or has ended, and a Project's answer whose delivery a restart left unknown), or what only the owner can do: sign in, Reconnect a stopped MCP server, a spending limit, Resume after a
   restart, crash or Panic, grant access, a skill review that must run first, local
   changes before an update, an Evolution chip, the consciousness chip or a Consciousness sentence that needs the owner
   or was stopped by a spending limit (new starts refused by its allowance, or its own wake proven held by a limit: its
@@ -2534,7 +2534,8 @@ where a sign-in that returns to the computer cannot finish, says instead where t
 
 The same kind of button can open an MCP server. Read the current connection before offering a sign-in. When a
 program or a skill manages access, show where to repair it. Report sign-in and tool discovery separately on the
-server card and on the provider return page. Telegram gives the path and the Server ID.
+server card and on the provider return page. Telegram gives the path and the Server ID. How a server that does not
+work says so: §7 “Settings”.
 
 ### Dashboard › Consciousness
 
@@ -3348,6 +3349,19 @@ instead, and let the status text carry the claim.
 ## 7. Onboarding density
 
 Accounts is the common connection surface for subscriptions and API keys. An API key is a §6 row of its provider (the built-in Default, then keys added with Add key): name and status, a meta line naming its roles, Test, its on/off and Remove (on Default it clears the key); an OpenAI key's API strip (Chat Completions · Responses; new keys start on Responses) is what Test uses. A compatible key's consent is one `.ui-checkbox`, “Continue via the compatible API without confirmation that history is preserved”, on its page and in setup's rows alike, unticked until given (the unidentified-gateway fork the owner delegated to a multi-model council consensus, 18–19.11.2026). It is offered by the key's saved facts (a private server that named no program), by a Test refused for want of it, and while one stands — a withdrawal pending Save stays visible and reversible — to be withdrawn. Only Settings notes the dated address and key observations, risk and admission. A named program needs no consent; a public address shows neither note nor box. A fresh check withholds its request for old Ollama (give the minimum version) or no identity where Ollama was seen; consent lifts neither. Typing another address clears the box and says saved facts do not apply. Test checks the draft, saves no draft or readiness and reports its own result with any server reason (a withheld request or a pass on an unnamed server warns). A consent the launch environment holds shows as given and withdraws from here. In setup, Back keeps the box as last shown and Start saves exactly that choice (untouched, what is stored), changing no other setting. A key whose last check found Ollama, or named no program at an address where Ollama was seen, asks on its page how long the model stays loaded after a reply: a select that starts at the server's own setting, its line saying what Ollama does by default and that a longer time keeps the model's memory in use. A role names its key; keys never rotate. Open sign-in link hands off to the current desktop, browser or Telegram host, keeping the wizard; Copy is separate. An unavailable host opener reports a retryable failure; a copy fallback says it copied, never an open.
+ChatGPT alone signs in by either of two ways, each one press from the other: its ordinary page, which comes back to the computer where Ouroboros runs, or a one-time code. The desktop app starts with the page. A browser, Docker and a phone start with the code, since nothing there proves the page could come back; there the press to the page says where the page works, and so does its link. The other way is offered once the engine has said which way the sign-in goes. The press withdraws the steps of the sign-in it cancels before the other starts; they come back only if that one is known to go on. The engine cannot tell a refused code from an unused one, so a shown code that signed nobody in says only that, or that it ran out, and where ChatGPT turns codes on; its page left unfinished says so too. Try again and the other way stand beside either, the engine's words behind Details; a sign-in that ended before its link or code came keeps the engine's reason in view.
+
+**In setup a key is tried as soon as it is typed in** (owner 25.12): once its value is finished (pasted, its field
+left, its API, region or plan changed, Continue pressed), never letter by letter and never for a key the install
+already holds, its provider gets the one short request a Test sends. The line under the field says `Checking…`, then
+`Works` or one sentence that names the cause, with Try again; it stands from the key's first letter, so nothing moves
+under the press that leaves the field. Only a key the provider itself calls wrong frames its field in red and holds
+Continue, whose reason is the same sentence; a press of Continue waits for an answer still out and then goes on by
+itself, or returns the focus to the refused key. No network, no answer, a limit, no credits or a provider that is down
+is said and lets go on, and Summary says it again in place of “configured”. “Configured” stands for access that answered
+or was saved. Where the install sends a provider's key to an address of its own, or keeps that key switched off, setup asks
+nothing by itself: a Test in Settings does.
+
 Models and Agents edit assignments; connections widen choices. Wizard proposals replace only untouched roles in place; edits keep their input, focus and selection. Apply confirms Max output tokens for the displayed route. A route change keeps typed values for their original route until edited again. For an unconfirmed source, setup disables the maximum and Apply and points to Settings › Models after Start. Context window stays editable. Each role shows its choice and opens a compact Source / Model / Account row (§7 "Settings"). Setup names the role's job below it (contract note, Fallback order), never on hover. Only Settings shows `model_roles.MAIN_FOLLOW_NOTE` under Main before Save. A model suggestion and the line under a role show the catalog's
 published price per 1M tokens where it states a whole one the role pays (not on Fast or Flex), never sorting or
 filtering the list; an entry priced only for text off-peak says `Estimated for text, off-peak · USD only`, no
@@ -3487,7 +3501,8 @@ The seven wizard steps are Accounts, Models, Choose access, Consciousness, Skill
 Consciousness and Skills only where setup offers them. Codex is the
 recommended start without an API key; other connections name their capability.
 Signed in reports authentication, not execution, independently of model-source and suggestion reads. Accounts names pending, failed or partial reads and offers a
-contextual Retry that keeps the fields. Connected accounts the engine names as agents only read
+contextual Retry that keeps the fields. Accounts that could not be read are said once, above the rows, with Try again beside it;
+an engine nobody has started, or one still starting, failed no read and offers none. Connected accounts the engine names as agents only read
 what they can run and what Ouroboros itself still needs beside Continue, and a healthy read then has
 no Retry. A known model source allows
 Continue and manual model entry even when its inventory or automatic suggestions
@@ -3621,19 +3636,31 @@ is heads: a press opens the entry's page, Add an unsaved one. The card speaks in
 read that waits for the owner here, each with its one action; a fact it has not read is said by the row it concerns,
 never on the card.
 
+**An MCP server that does not work says so with its cause and one button**, alike on the card, first on its own page
+and on its line of the list; the rows that lead there name it before their counts (`Slack stopped`, in the narrow rail
+`Stopped: Slack`) and wear the owner's mark. The cause, in plain words, chooses the button: `Reconnect` when it did not
+answer or its list failed (it is asked for its tools again), `Sign in again` when its sign-in ended (`Sign in` for the
+first one), `Open` when something has to be corrected, which its own page does not repeat. `Reconnect` is answered in the
+same line: that the server is asked, why it did not help, with the button kept, or `Slack answers again` with the count
+that list returned, and that only when the server itself gave its list; the first status that says something newer ends
+these words. Beside unsaved changes the page offers no `Reconnect` and says to save them first: a Save has it asked. A
+sign-in step is answered in the page's sign-in row. A failed list keeps the last tools, so none is said to be lost; their
+count, times and codes stay among the page's facts, raw errors behind Details. A server that answers with something
+missing from its list is a fact without the mark (`1 failing`), since no press mends it.
+
 **A current choice is its role and its value.** A role that holds one choice (Main model) is a card whose head
 names the role and what it does, then one door row: the value in the primary ink at the title size, under it the
 mark of its source and `Source · how it pays`, and a chevron; one line under the row says what a change does to
 running work. The source's mark is its one picture: no tile, globe or glyph of its own stands beside the value. A
 role of a list (Other work) is a row: its name over what it does, its value at the end.
 
-**No page-wide Save, no page draft.** Switches (even in lists), strips and choices write on press; text on blur.
-Show `Saved`, and for non-secrets the prior value and `Undo`. Repeat Remove's warning of a copy elsewhere even
-if a read replaces a lost reply. Name delays as the server does: next model call or wake, new tasks (and next
+**No page-wide Save, no page draft.** Switches (even in lists), strips and choices write on press; text on blur;
+Escape drops it. Show `Saved`, and for non-secrets the prior value and `Undo`. Repeat Remove's warning of a copy
+elsewhere even after a lost reply. Name delays as the server does: next model call or wake, new tasks (and next
 owned Claudexor start), app or local model restart. Pending restart shows both values. Refusal keeps text and
 says why. Ask before raising Access, lowering Safety, opening to the network, enabling automatic grants,
 updating the local runtime past the verified version or removing. Multi-field editors, whole lists (§5 “List
-editors”) and the owner's rules keep their own Save.
+editors”) and Your rules keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
 Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this
@@ -4061,7 +4088,7 @@ page controls. The chosen row names its page; the heading stays for readers, dee
 jump from another place shows its name after the named Back.
 A page is always open: initially Models in Settings, Skills in Extensions; later the device's last choice.
 Dashboard lists Activity first, open until another page is chosen, and Logs second; both say under their names what they hold.
-Extensions holds Skills, MCP servers, Browse and Sources. Editors open over their lists; Sources’ Publish one jumps to Skills with Back.
+Extensions holds Skills, MCP servers, Browse and Sources; its rows carry the owner's mark for what waits on their page. Editors open over their lists; Sources’ Publish one jumps to Skills with Back.
 Narrower, the list stands under the section name and Ouroboros's picture, or the page under Back and its name.
 Choosing a row keeps the list's position; the page arrives on `--motion-fade`. Section pages are never tabs (§3).
 

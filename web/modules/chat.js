@@ -32,7 +32,7 @@ import { createRoomWork } from './room_work.js';
 import { SERVER_ANSWERS_EVENT } from './ws.js';
 import { disposeCardModel, followCardCatalogue, paintCardModel, resayCardModel } from './card_model.js';
 import { applyCardWorkViews, cardControls, changedOffers, emptyWorkState, memberActivityEvidenced, memberState, noteControlQueue, promoteChildCard, reconcileWorkState, resayCardWorkView, resayWorkControls, syncCardControls } from './work_status.js';
-import { closeWindowPreviews, disposeWindowPreview, followWindowPreviews } from './window_preview.js';
+import { closeWindowPreviews, disposeWindowPreview, followWindowPreviews, resayWindowPreview } from './window_preview.js';
 import { createMainWaiting } from './main_waiting.js';
 import { createHostStart } from './host_starting_status.js';
 import { createModelWaitController, isModelWaitReference } from './model_wait.js';
@@ -2779,6 +2779,7 @@ export function createChatInstance({
             resayLiveCardPhase(record);
             resayOrigin(record, retained);
             resayCardModel(record, retained);
+            resayWindowPreview(record, retained);
             renderLiveCardMeta(record);
             resayReviewAnchor(record);
             if (record.reviewController?.groups.size || record.reviewSummaryEl?.hidden === false) record.reviewController?.render();

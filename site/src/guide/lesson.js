@@ -15,10 +15,11 @@ function kindOf(view) {
   return view.dialog ? "dialog" : view.phone ? "phone" : "desk";
 }
 
-export function openLesson(id, guide, close) {
+export function openLesson(id, guide, close, { instant = false } = {}) {
   const { lang, say, ui } = guide, views = VISUALS[id].v;
   document.body.insertAdjacentHTML("beforeend", renderLesson(guide, id, VISUALS));
   const element = document.body.lastElementChild, $ = (selector) => element.querySelector(selector);
+  if (instant) element.classList.remove("pre"); // before the first layout: nothing fades in
   const steps = [...element.querySelectorAll(".ls-steps > li")], plate = $(".plate2"), again = $(".ls-re");
   const holds = Object.fromEntries([...element.querySelectorAll(".hold")].map((hold) => [hold.dataset.k, hold]));
   let current = -1, turn = 0, gone = false;

@@ -21,6 +21,8 @@ from ouroboros.review_ledger import ledger_root, load_record
 from ouroboros.review_state import load_state
 from tests._review_session_route_shared import FakeGateway, _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._review_session_route_shared import _terminal_detail, fake_route as _fake_route
+from tests._slow_git import posix_git, slow_git  # noqa: F401
+from tests._task_controls import ask_to_stop, forget, running
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
 from tests.test_receptive_commit_review import _git, _join, _parent, _produce
 from tests.test_receptive_commit_review import author as _author
@@ -1266,6 +1268,45 @@ def test_a_recorded_choice_whose_checkout_cannot_be_rebuilt_stays_decided_unsent
     assert again.get("status") not in {"refused", "decided_unsent"}, again
     assert len(a.engine.posts) == posts + 1 and _seat(a, first["record_id"])["continuations"] == decided
     assert SESSION_ANSWER in json.dumps(_seat(a, first["record_id"]))
+
+
+@posix_git
+@pytest.mark.parametrize("ending", ["stop", "window"])
+def test_a_recorded_choice_ends_with_its_stop_or_its_window_while_its_checkout_is_written_back(
+        stopped_wave, monkeypatch, slow_git, ending):  # noqa: F811
+    """Its author is an ordinary pooled worker. The copy is written no longer than the stopped run's own window, and a
+    Stop is called a Stop: the choice stands, nothing was started, and its repeat sends that very successor."""
+    from datetime import timedelta
+
+    from ouroboros import deadline_utils
+    from ouroboros.tools.review_change import _handle_review_change
+
+    a, now = stopped_wave, deadline_utils.utc_now
+    monkeypatch.setenv("OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC", "600")  # the stopped run had a window to keep
+    first, _original = _released_range_wave(a, monkeypatch)
+
+    def choose():
+        with running(a.ctx, a.data, a.ctx.task_id):
+            return _review_json(_handle_review_change(a.ctx, review_reference=first["review_reference"],
+                                                      continue_seats=_selected(first["continuable_seats"][0])))
+    slow_git.mode("waiting")
+    if ending == "stop":
+        slow_git.once_writing(lambda: ask_to_stop(a.data, a.ctx.task_id))
+    else:
+        monkeypatch.setattr(deadline_utils, "utc_now", lambda: now() + timedelta(seconds=700 if slow_git.writing else 0))
+    out = choose()
+    seat = _seat(a, first["record_id"])
+    [decision] = seat["continuations"]
+    assert not delegate_custody.invocation_record(a.data, decision["invocation_id"]) and len(a.engine.posts) == 1, out
+    if ending == "window":
+        assert (seat["operation_id"], seat["failure_code"]) == (decision["operation_id"], review_continuation.WINDOW_SPENT), seat
+        return
+    assert (out["status"], out["reason"]) == ("decided_unsent", "stopped_or_paused"), out
+    forget(a.data, a.ctx)
+    slow_git.mode("plain")
+    choose()
+    assert _seat(a, first["record_id"])["continuations"] == [decision]
+    assert [key for _body, key in a.engine.posts[1:]] == [decision["invocation_id"]]
 
 
 def _root_at_post(a, named):

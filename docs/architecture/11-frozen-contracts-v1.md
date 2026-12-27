@@ -22,7 +22,7 @@ What `ToolContext` holds beyond `ToolContextProtocol`, the text of a `SKILL.md` 
 
 **To see what a change touches,** call `query_code` with `op=architecture` and the query `protected_contracts_affected` plus the changed paths. A file in no row of §11.1 still affects a contract if it fills a promised field.
 
-**To add,** put an optional field or a new shape into the file that declares the contract and extend the tests of its row (CHECKLISTS 23, `tests/test_gateway_parity.py`). No request may require the new field, because older clients do not send it. A new contract also gets a row in §11.1 and its name in the list above.
+**To add,** put an optional field or a new shape into the file that declares the contract and extend the tests of its row (CHECKLISTS 23, `tests/test_gateway_parity.py`). No request that older clients send may require the new field. A new contract also gets a row in §11.1 and its name in the list above.
 
 **To remove a promised field, change its meaning or make an optional one required,** raise the version: `GATEWAY_ABI_VERSION` (`gateway/schema.py`) for clients, `RECORD_CONTRACT_VERSION` (`record_contract.py`) for readers of my logs, the major number of `PLUGIN_API_VERSION` for extensions, `SKILL_MANIFEST_SCHEMA_VERSION` for manifests that state it. The release explains the migration and §11.4 names what was retired. A green run proves little: not every field has a test, and the host does not check its own answers.
 
@@ -49,4 +49,4 @@ Old data and skills still carry these names; I revive none.
 | `catalog`, `preview/{slug:path}`, `install`, `update/{name}`, `uninstall/{name}`, `publication/{name}/clear` under `/api/marketplace/ouroboroshub/` | `/api/skill-catalog*` for the first three, `/api/skills/{skill}/…` for the others; `GET installed` still answers |
 | `HubCatalogResponse`, `HubPreviewResponse`, `adopt`, `expected_content_hash` of `MarketplaceInstallRequest`, and `adopted`, `pre_adopt_retained`, `retention_error`, `live_content_hash`, `reason`, `rolled_back`, `rollback_errors` of `MarketplaceInstallResponse` | nothing |
 | `official_hub_verified` in `GET /api/extensions` | `install.official`, for unmodified files only |
-| `marketplace ouroboroshub` in the terminal, still accepted | `marketplace sources` |
+| `marketplace ouroboroshub` in the terminal, still accepted | `marketplace sources`; its `installed` lists all skills |

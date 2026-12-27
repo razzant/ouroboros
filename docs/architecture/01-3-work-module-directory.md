@@ -2,7 +2,7 @@
 
 Files of my tools, review, delegation, skills and Projects.
 
-Related files share one row, whose first name carries the folder of the names after it (`ouroboros/` is left out), and `query_code` with `module_map` gives the first words of each file.
+Related files share one row, where a name without a folder takes the last one shown before it (`ouroboros/` is left out), and `query_code` with `module_map` gives the first words of each file.
 
 **Tools: files, code, commands, media and outside services.** Each tool file offers its tools through `get_tools()`, collected by `ouroboros/tools/registry_core.py`. Start in `ouroboros/tools/core.py` for files, `query_code.py` for questions about code, `shell.py` for commands, `ouroboros/mcp_client.py` for outside tools.
 
@@ -37,7 +37,7 @@ tools/vision.py, vision_process.py, vision_media.py, media.py, ouroboros/archive
 tools/review_change.py, review_change_binding.py, review_change_custody.py, review_collection.py — review without a commit, read again later (§6.4)
 tools/parallel_review.py, review.py, review_multi_model.py, review_admission.py, review_response.py, review_helpers.py — one round: money, reviewers, findings (§6.10)
 ouroboros/tools/review_subject.py — freeze the exact change that reviewers are shown (§6.4 "Subject operation")
-tools/review_checkout.py, ouroboros/review_checking.py, review_checking_prune.py — reviewers' separate copies and their removal (§6.10)
+tools/review_checkout.py, ouroboros/review_copy_write.py, review_checking.py, review_checking_prune.py — reviewers' separate copies and their removal (§6.10)
 tools/review_checklist.py, governance_context.py, book_matches.py, ouroboros/review_body_fact.py — which checklist and rule books a review gets (§6.10)
 tools/review_prompt_text.py, review_brief_coupling.py, scope_required_sources.py, scope_review_contract.py, scope_window.py, review_synthesis.py — the two-part brief of a reviewer that reads files (§6.10)
 tools/review_context_atlas.py, review_file_pack.py, review_binary_context.py, ouroboros/review_words.py, review_source_closure.py, review_frames.py — the map, files and pictures given to reviewers (§6.10)
