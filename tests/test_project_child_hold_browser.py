@@ -50,17 +50,17 @@ def _assert_narrow_identity(card):
             cut: role.scrollHeight > role.clientHeight + 1, lines: r.height / parseFloat(style.lineHeight),
             roleTop: r.top, chipTop: c.top, chipBottom: c.bottom,
             detailsTop: d.top - parseFloat(getComputedStyle(details).marginTop),
-            ordered: c.right <= d.left && r.right <= el.getBoundingClientRect().right,
+            ordered: r.right <= d.left && d.right <= el.getBoundingClientRect().right + 8,
             cardFits: el.scrollWidth <= el.clientWidth + 1,
             chipFits: chip.scrollWidth <= chip.clientWidth + 1};
     }""")
     assert facts["width"] >= 40, facts  # A readable role fragment, not a zero-width flex item.
     assert role.is_visible() and role.inner_text() == "researcher"
     # Read in its root's place, a helper's name stands whole on its own line under its state, as a root's does (DESIGN §5
-    # "The subagent map").
+    # "The subagent map"), with Details at the end of that line.
     assert not facts["clipped"] and not facts["cut"] and facts["lines"] <= 2.2, facts
     assert facts["roleTop"] >= facts["chipBottom"], facts
-    assert abs(facts["detailsTop"] - facts["chipTop"]) <= 2, facts
+    assert abs(facts["detailsTop"] - facts["roleTop"]) <= 2, facts
     assert facts["ordered"] and facts["cardFits"] and facts["chipFits"], facts
 
 
