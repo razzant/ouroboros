@@ -397,7 +397,9 @@ def _shelf_addresses(address: KnowledgeAddress, *, after: str = "", limit: int |
             topic = "/".join(parts)[:-3]
             try:
                 item = replace(address, topic=sanitize_topic(topic))
-                resolved = item.path.resolve()
+                # The walk enters no link, so what is not one stands in the shelf; Windows' junctions are not told from folders.
+                resolved = (item.path.resolve() if os.name == "nt" or os.path.islink(item.path)
+                            else resolved_shelf / f"{item.topic}.md")
                 resolved.relative_to(resolved_shelf)
             except ValueError:
                 continue

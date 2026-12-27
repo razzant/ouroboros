@@ -10,13 +10,17 @@ from __future__ import annotations
 import ast
 import json
 import os
+import pathlib
 import re
+import threading
+from contextlib import contextmanager
 
 import pytest
 
 from ouroboros import dialogue_store, dialogue_words, knowledge, own_records
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.gateway import recall
+from ouroboros.markdown_source import parse_markdown_source
 from ouroboros.tools import chronicle
 from ouroboros.tools.chronicle import _memory_mark, _memory_read, page_covers
 from ouroboros.tools.control_runtime import _chat_history
@@ -482,3 +486,88 @@ def test_dates_and_damage_in_the_files(files):
     assert "none in the part that was read; 1 of my" in listed(ctx, ["zebra"], room_id=room)[0]
     (root / "state" / "projects.json").write_text("{broken", encoding="utf-8")  # no Project's room is known: said, not guessed
     assert "my journals, workpads and scratchpad were not read (" in said(root, ctx, ["juniper"])[0]
+
+
+# --- a thousand Projects ------------------------------------------------------------------------------
+
+def many_projects(root, count: int) -> None:
+    """Projects as a busy install keeps them: a journal, a workpad and a note of each."""
+    row = {"ts": "2026-10-02T00:00:00+00:00", "kind": "note", "text": "The juniper of this one."}
+    for number in range(count):
+        home = root / "projects" / f"many-{number:03d}"
+        (home / "knowledge").mkdir(parents=True)
+        (home / "journal.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        (home / "workpad.md").write_text("# Pad\n\nThe juniper waits.\n", encoding="utf-8")
+        (home / "knowledge" / "wood.md").write_text("# Wood\n\nThe juniper smells.\n", encoding="utf-8")
+
+
+def test_a_search_opens_each_file_once_and_resolves_no_path_anew_for_each(files, monkeypatch):
+    """The cost at a number of Projects, not at two: with 1 300 of them the paths alone were 82 000 calls."""
+    root, _room = files
+    many_projects(root, 60)
+    opened, looked, real_open, real_lstat = [], [], pathlib.Path.open, os.lstat
+    monkeypatch.setattr(pathlib.Path, "open", lambda path, *args, **kwargs: (
+        opened.append(str(path)), real_open(path, *args, **kwargs))[1])
+    monkeypatch.setattr(os, "lstat", lambda path, **kwargs: (looked.append(str(path)), real_lstat(path, **kwargs))[1])
+    found = own_records.find(root, dialogue_words.parse(["juniper"]), ctx=actor(root))
+    assert sum(hit.kind == "journal row" for hit in found.records) == 64 and len(found.notes) == 60 and found.gaps == []
+    mine = [path for path in opened if "many-" in path]
+    assert len(mine) == len(set(mine)) == 180, mine
+    # one walk down to the shelf and a look at the note: twice the depth is already a second resolving of each
+    assert len(looked) < 62 * 1.5 * len((root / "projects" / "many-000" / "knowledge").resolve().parts), len(looked)
+
+
+def test_small_files_are_read_side_by_side_and_told_in_their_order(files, monkeypatch):
+    root, _room = files
+    many_projects(root, 20)
+    both, real = threading.Barrier(2, timeout=30), own_records._workpad_hits  # one after another, the first waits here for ever
+    monkeypatch.setattr(own_records, "_workpad_hits", lambda *args: (both.wait(), real(*args))[1])
+    pads = [hit.ident for hit in own_records._file_hits(actor(root), root, dialogue_words.parse(["juniper"]), "", None, [])[0]
+            if hit.kind == "workpad"]
+    assert pads == sorted(pads) and len(pads) == 22
+
+
+def test_a_page_of_records_is_handed_over_as_one_row(tmp_path, monkeypatch):
+    ctx, _ids = install(tmp_path)
+    handed, real = [], own_records._open
+
+    @contextmanager
+    def counting(*args, **kwargs):
+        with real(*args, **kwargs) as db:
+            db.row_factory = lambda _cursor, row: (handed.append(row), row)[1]
+            yield db
+
+    monkeypatch.setattr(own_records, "_open", counting)
+    hits, _outside, _gaps = own_records._record_hits(tmp_path, dialogue_words.parse(["lantern"]), "", None, False)
+    assert len(hits) == 5 and len([row for row in handed if str(row[0]).startswith("[[")]) == 2  # the page, and what a correction found
+    assert len(handed) <= 8, handed
+
+
+def test_a_note_is_cut_where_the_grammar_sees_its_headings():
+    """One expression, not the parser of a whole note, so what it must not take for a heading is written out here."""
+    note = "\n".join((
+        "---", "title: Wood", "summary: '# not one'", "---", "Before any.", "", "# First", "text", "## Second ##", "a # b", "",
+        "```sh", "# a comment", "```", "", "~~~~", "## in a fence", "~~~", "still in it", "~~~~", "", "```inline``` is no fence", "### Third",
+        "#tag", "    # indented code", "", "Underlined", "==========", "body", "", "Under dashes", "---", "", "- item", "", "---", "", "> quoted",
+        "", "#", "last", "", "````", "# never closed", ""))
+    for text in (note, note.replace("\n", "\r\n"), "", "no heading", "# only", "---\nnot: closed\n# One\n"):
+        starts = [heading.span.start_byte for heading in parse_markdown_source(text.encode(), "note").headings]
+        want = sorted({0, len(text), *(len(text.encode()[:at].decode()) for at in starts)})
+        assert [(start, end) for start, end, _text in own_records._sections(text)] == list(zip(want, want[1:])), text
+
+
+def test_a_link_leads_out_of_no_shelf(files, monkeypatch):
+    root, _room = files
+    many_projects(root, 1)
+    shelf, outside = root / "projects" / "many-000" / "knowledge", root / "outside"
+    (outside / "deep").mkdir(parents=True)
+    for path in (outside / "secret.md", outside / "deep" / "secret.md"):
+        path.write_text("The juniper is secret.\n", encoding="utf-8")
+    try:
+        (shelf / "leak.md").symlink_to(outside / "secret.md")
+        (shelf / "folder").symlink_to(outside / "deep", target_is_directory=True)
+        (shelf / "alias.md").symlink_to(shelf / "wood.md")
+    except OSError:
+        pytest.skip("no links here")
+    found = own_records.find(root, dialogue_words.parse(["juniper"]), records=False)
+    assert sorted(note.topic for note in found.notes) == ["alias", "wood"] and found.gaps == []
