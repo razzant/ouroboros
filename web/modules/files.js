@@ -1,5 +1,6 @@
 import { bindPageHeader, renderPageHeader, revealStripChoice } from './page_header.js';
 import { PAGE_ICONS, SHELL_ICONS, fileIcon } from './page_icons.js';
+import { isShown } from './layout.js';
 import { placeMount } from './place_window.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml, keepLineBreaks } from './utils.js';
@@ -182,7 +183,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null, 
     const FILE_LAYER = 'files-file';
     let listScroll = 0;
     let unsavedMark = '';
-    const panesShown = () => [sidebarEl, previewEl].filter((pane) => pane.getClientRects().length > 0).length;
+    const panesShown = () => [sidebarEl, previewEl].filter(isShown).length;
     const singlePane = () => panesShown() === 1;
     const unsavedPath = () => (state.editorDirty && !state.editorIsNew ? state.selectedPath : '');
 
@@ -212,7 +213,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null, 
         // Focus never stays on what just left the screen (the pane put away, or Back once both panes fit): it goes
         // to Back on a file shown alone, otherwise to the file's row. A control the caller names (a new file's name)
         // keeps it.
-        const lost = inFiles && !active.getClientRects().length;
+        const lost = inFiles && panesShown() > 0 && !active.getClientRects().length;
         if (!(single && focusTarget) && !lost) return;
         const row = [...listEl.querySelectorAll('.files-entry.selected')].find((node) => node.getClientRects().length);
         const back = page.querySelector('[data-shell-back]');

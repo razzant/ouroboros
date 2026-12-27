@@ -61,6 +61,11 @@ export function placeIsSheet(options = {}) {
     return isStackLayout(options) || Boolean((options.root ?? rootOf())?.dataset?.telegramFullscreen);
 }
 
+/** A place's page keeps its boxes while its window folds away (place_window.js), after the shell has said that it is left:
+ * who asks whether something stands on the page a person has in front of them asks for the box and for this. */
+export const isLeaving = (el) => Boolean(el?.closest?.('[data-leaving]'));
+export const isShown = (el) => Boolean(el?.isConnected && el.getClientRects?.().length && !isLeaving(el));
+
 /** A pinch is magnifying the page: the visual viewport is narrower than the layout one, the root's client width
  * (`innerWidth` runs a pixel past the screen at an Interface size below 100 % and counts a classic scrollbar). A
  * keyboard only takes height, and a page zoom moves both together, so neither counts. While it holds, the room keeps its

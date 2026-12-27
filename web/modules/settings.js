@@ -21,7 +21,7 @@
  * Settings is shown, after a reconnect and when the window is seen again. A page reads and repaints on it for its own
  * path; the row helper never rewrites a field that holds focus or typed text. */
 
-import { currentLayout, sectionHoldsTwoPanes } from './layout.js';
+import { currentLayout, isShown as visible, sectionHoldsTwoPanes } from './layout.js';
 import { hostLivePage, isLivePage, landLivePages, settingsShows, watchLivePage } from './live_pages.js';
 import { renderPageHeader } from './page_header.js';
 import { placeMount } from './place_window.js';
@@ -31,7 +31,7 @@ import { readSettings } from './settings_controls.js';
 import { isDoorId, mountSettingsHome, settingsTitle } from './settings_home.js';
 import { retireMcpStatusRead } from './mcp_settings.js';
 import { extensionsPageOf, settingsPageFor } from './settings_pages.js';
-import { createSectionLevels, isVisible as visible } from './section_levels.js';
+import { createSectionLevels } from './section_levels.js';
 import { HAND_WRITTEN, HOME_ROWS } from './settings_rows.js';
 import { resetSecretReveals } from './settings_secrets.js';
 import { noticesBelow } from './toast.js';

@@ -60,12 +60,16 @@ doc.body.append(Object.assign(doc.createElement('div'), { id: 'content' }));
 
 const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((next) => setTimeout(next, 1)); };
 const { initFiles } = await import('../modules/files.js');
+const { createLayerStack } = await import('../modules/layers.js');
 const { createStateSnapshotSequencer, readStateSnapshot } = await import('../modules/state_snapshots.js');
 const snapshots = createStateSnapshotSequencer(() => {});
 let atWork = [];
 /** The page's own read of the state lands and names these works (null: it fails); nothing of Files is pressed, focused or shown for it. */
 const works = async (...ids) => { atWork = ids; await readStateSnapshot(snapshots, snapshots.begin()); await settle(); };
-initFiles({ state: { activePage: 'files' }, stateSnapshots: snapshots });
+let watching = () => {};  // what the page's own observer of its box does; a box observed anew says itself once
+globalThis.ResizeObserver = class { constructor(run) { this.run = run; } observe(box) { if (box.matches('.files-layout')) queueMicrotask(watching = this.run); } disconnect() {} };
+const layers = createLayerStack({ win: null, doc: null });
+initFiles({ state: { activePage: 'files' }, stateSnapshots: snapshots, layers });
 await settle();
 const page = doc.getElementById('page-files');
 page.classList.add('active');
@@ -443,6 +447,34 @@ test('the list learns what a long copy brought, and what the person opened meanw
     await press(page.querySelector('.files-entry'));
     folders.length = 0;
     delete disk['copy of big.txt'];
+});
+
+test('on a phone a file that comes while the window folds away waits for the next opening: no Back, no focus, no read', async (t) => {
+    putBack(t);
+    const shell = (name) => { win.emit('ouro:page-shown', { detail: { page: name } }); };
+    const view = () => at('.files-layout').dataset.filesView, panes = [at('.files-sidebar'), at('.files-preview')];
+    panes.forEach((pane, i) => { pane.getClientRects = () => ((view() === 'file') === (i === 1) ? [pane.rect] : []); });
+    t.after(() => { panes.forEach((pane) => { delete pane.getClientRects; }); page.removeAttribute('data-leaving'); shell('files'); });
+    watching();
+    const field = doc.body.appendChild(doc.createElement('textarea'));
+    let answer, reads = 0;
+    reading = () => { reads += 1; return new Promise((go) => { answer = go; }); };
+    row('january.csv').click();
+    await settle();
+    page.setAttribute('data-leaving', '');  // place_window.js: the window folds away, its page still drawn
+    shell('chat');
+    field.focus();
+    answer();
+    await settle();
+    assert.deepEqual([layers.ids(), doc.activeElement === field], [[], true], 'Back in the chat meets no unseen file');
+    await works('report');
+    assert.equal(reads, 1, 'the open file is not read again for a page that is left');
+    page.removeAttribute('data-leaving');
+    reading = null;
+    shell('files');
+    await settle();
+    assert.deepEqual([view(), at('.files-editor').value, layers.ids()], ['file', disk['january.csv'], ['files-file']], 'and the file asked for stands there');
+    field.remove();
 });
 
 test('a browser has no program to open a file in: Download stands alone', async () => {

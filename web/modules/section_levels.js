@@ -18,7 +18,6 @@ import { resetSecretReveals } from './settings_secrets.js';
 import { setResult } from './ui_primitives.js';
 
 const quoted = (value) => String(value).replace(/["\\]/g, '\\$&');
-export const isVisible = (el) => Boolean(el?.isConnected && el.getClientRects?.().length);
 
 /**
  * `place` names the section (`settings`, `skills`) in level ids and in the shown signal; `pane` is the column levels

@@ -15,13 +15,13 @@
  * starts a server: the rows' answers come from what skills.js has read and from the passive MCP status read. */
 
 import { fmt } from './i18n.js';
-import { sectionHoldsTwoPanes } from './layout.js';
+import { isShown as visible, sectionHoldsTwoPanes } from './layout.js';
 import { renderPageHeader } from './page_header.js';
 import { fluentIcon } from './page_icons.js';
 import { pageLabel } from './pages.js';
 import { placeMount } from './place_window.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
-import { createSectionLevels, isVisible as visible } from './section_levels.js';
+import { createSectionLevels } from './section_levels.js';
 import { readSettings } from './settings_controls.js';
 import { resetSecretReveals } from './settings_secrets.js';
 import { extensionsPageOf, isDoorId, settingsPageFor } from './settings_pages.js';
