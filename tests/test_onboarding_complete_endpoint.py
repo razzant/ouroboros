@@ -1967,8 +1967,9 @@ def _first_restart(onboarding, *, mode="pro", consumer=True):
     own answer, the read of its attempt and the readiness probe offer; ``door(method)`` is the door's answer."""
     from types import SimpleNamespace
 
-    from ouroboros.gateway.onboarding_host import FIRST_ACCESS_HEADER, api_onboarding_attempt, api_onboarding_restart
-    from ouroboros.gateway.settings import api_onboarding, api_owner_runtime_mode
+    from ouroboros.gateway.onboarding_host import (FIRST_ACCESS_HEADER, api_onboarding, api_onboarding_attempt,
+                                                   api_onboarding_restart)
+    from ouroboros.gateway.settings import api_owner_runtime_mode
 
     client, restarts, attempt = onboarding.client, [], "a" * 32
     client.app.router.routes += [
@@ -2359,7 +2360,7 @@ def test_generic_settings_save_cannot_author_or_clear_preset_facts():
 def test_get_onboarding_read_writes_nothing(monkeypatch, tmp_path):
     """A READ must never be the first author of settings.json (D-8)."""
     import ouroboros.config as config
-    import ouroboros.gateway.settings as gw_settings
+    from ouroboros.gateway.onboarding_host import api_onboarding
 
     for key in _PROVIDER_ENV:
         monkeypatch.delenv(key, raising=False)
@@ -2367,7 +2368,7 @@ def test_get_onboarding_read_writes_nothing(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "SETTINGS_PATH", settings_path)
 
-    app = Starlette(routes=[Route("/api/onboarding", endpoint=gw_settings.api_onboarding)])
+    app = Starlette(routes=[Route("/api/onboarding", endpoint=api_onboarding)])
     with TestClient(app) as client:
         first = client.get("/api/onboarding")
 
