@@ -393,7 +393,7 @@ def test_commit_schema_states_the_preflight_as_a_fact_not_a_bypass():
     assert commit.schema["parameters"] == alias.schema["parameters"]
     assert alias.schema["description"].endswith(commit.schema["description"].split("workflow: ", 1)[1])
     props = commit.schema["parameters"]["properties"]
-    assert "not_performed" in commit.schema["description"] and "not_performed" in alias.schema["description"]
+    assert "Omitted: no look, recorded as not_performed" in props["preflight_reviewer"]["description"]  # the field that names the look
     assert "preflight: skipped" in props["skip_advisory_review"]["description"]
     assert "TOOL_ARG_ERROR" in props["preflight_reviewer"]["description"]
     surfaces = " ".join((commit.schema["description"], props["skip_advisory_review"]["description"],

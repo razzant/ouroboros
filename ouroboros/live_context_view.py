@@ -1,4 +1,7 @@
-"""Live boundaries around the ordinary observed/authored context-view owners."""
+"""Applies the context view the mind chose and its changed notes to a live call at a quiet moment, and judges when a
+new connection is due.
+
+Live boundaries around the ordinary observed/authored context-view owners."""
 from __future__ import annotations
 
 import copy

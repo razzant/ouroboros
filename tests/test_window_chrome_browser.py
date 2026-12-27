@@ -20,6 +20,7 @@ import pytest
 from ouroboros import dialogue_store
 from ouroboros.launcher_window_chrome import DOCUMENT_SCRIPT, HANDLER, INTEGRATED
 from tests._dialogue import confirm_first_use
+from tests._phone_room_shared import history
 from tests._room_browser_shared import serve_chat_history
 from tests._shared import answer_projects
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture
@@ -297,6 +298,39 @@ def test_the_header_line_stands_on_the_lights_centre_and_an_older_shell_keeps_th
     line = page.evaluate(LINE)
     assert line["restart"] == pytest.approx(TOP / 2, abs=0.6) and line["find"] == pytest.approx(TOP / 2, abs=0.6), line
     assert line["header"] == pytest.approx(TOP, abs=0.6) and line["card"] >= TOP, line
+
+
+def test_a_page_notice_follows_the_bar_the_lights_shrink_and_leaves_the_drawers_row_free(subscription_ui):
+    """A kept notice stands --space-2 under the bar as the Mac window's lights size it, goes with its end when they
+    leave, and in a narrow window's drawer stands under the first row, whose + takes a plain click."""
+    page = shell_page(subscription_ui, 1100, history=history(["A saved reply in a room."]))
+    apply(page, mid=MID)
+    page.evaluate("""async () => { const { showToast } = await import('/static/modules/toast.js');
+        showToast('A kept notice over the window, long enough to reach the end of the row under it', 'info', { ttl: 0 }); }""")
+    page.locator("#toast-stack .toast").wait_for()
+    seen = {}
+
+    def under(name, bar):
+        page.evaluate("""() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => {
+            Promise.all(document.getAnimations().filter((a) => a.effect.getTiming().iterations !== Infinity)
+                .map((a) => a.finished.catch(() => {}))).then(() => requestAnimationFrame(() => requestAnimationFrame(done))); })))""")
+        rect = box(page, bar)
+        seen[name] = {"end": rect["y"] + rect["height"], "notice": box(page, "#toast-stack .toast")["y"]}
+        capture(page, f"window-chrome-notice-{name}")
+        assert abs(seen[name]["notice"] - seen[name]["end"] - 8) <= 1, (name, seen)
+
+    under("wide", ".chat-page-header")
+    apply(page, top=0, start=0)
+    under("no-lights", ".chat-page-header")
+    assert seen["no-lights"]["end"] > seen["wide"]["end"] + 5, ("the case: the bar grew", seen)
+    page.set_viewport_size({"width": 700, "height": 722})
+    apply(page, mid=MID + 6)
+    page.locator("#page-chat [data-mobile-nav-toggle]").click()
+    under("drawer", "#primary-sidebar .nav-projects-header")
+    page.locator("#nav-projects-add").click()
+    page.locator("[data-np-name]").wait_for()
+    assert page.locator("#toast-stack .toast").count() == 1
+    record("window-chrome-notice", seen)
 
 
 def test_a_narrow_window_stands_its_header_on_the_lights_line(subscription_ui):

@@ -358,6 +358,30 @@ textarea::placeholder {
   color: var(--text);
 }
 
+/* What the provider said of the key typed above: a status sentence and, where asking once more can change it, Try again
+   in the same run of words. Its line stands from the key's first letter: nothing moves under the press that leaves the field. */
+.key-check {
+  min-height: calc(var(--type-meta) * var(--line-meta));
+}
+
+.key-check > .ui-status {
+  margin-inline-end: var(--space-2);
+}
+
+@media (pointer: coarse) {
+  .key-check { margin-block-start: 6px; }  /* a finger's reach of Try again (.ui-hit-area) ends below the field */
+}
+
+/* A refused key's field wears a red frame, thicker than the crimson hairline of a field that is only in focus; focus keeps
+   its halo around it. */
+.field > .ui-control[aria-invalid="true"] {
+  box-shadow: 0 0 0 2px var(--status-error-word, var(--red));
+}
+
+.field > .ui-control[aria-invalid="true"]:focus {
+  box-shadow: 0 0 0 2px var(--status-error-word, var(--red)), 0 0 0 5px var(--focus-accent-ring);
+}
+
 
 .compatible-model-actions,
 .compatible-model-list {
@@ -791,10 +815,6 @@ textarea::placeholder {
   color: var(--text-meta);
 }
 
-.agent-service-note {
-  margin-bottom: 10px;
-}
-
 .agent-service-note[data-tone="warn"] { color: var(--status-warn-fg); }
 .agent-service-note[data-tone="error"] { color: var(--status-error-fg); }
 
@@ -1200,6 +1220,7 @@ textarea:not(.ui-control):not(.ui-checkbox):not(.ui-radio):focus {
 .consciousness-step .wizard-choice-grid { margin-bottom: var(--space-1); }
 .consciousness-step-limits { display: grid; gap: 2px; }
 .consciousness-step-label { font-weight: 600; }  /* a label: the meta size and ink its card gives it (DESIGN §2) */
+.key-check-again,
 .skills-starter-change,
 .skills-starter-bulk button {
   padding: 0;
@@ -1212,6 +1233,7 @@ textarea:not(.ui-control):not(.ui-checkbox):not(.ui-radio):focus {
   line-height: inherit;
   font-weight: 600;
 }
+.key-check-again:focus-visible,
 .skills-starter-change:focus-visible,
 .skills-starter-bulk button:focus-visible {
   outline: 2px solid var(--focus-accent-border);

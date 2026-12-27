@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { collectCustomSecretDraft, deepseekSearchKey, searchModelAfterSourceSwitch, searchModelForKey, settingsWriteFailure,
-    syncSearchKey, webSearchPreviewWords } from '../modules/settings_controls.js';
+import { collectCustomSecretDraft, settingsWriteFailure } from '../modules/settings_controls.js';
+import { deepseekSearchKey, searchModelAfterSourceSwitch, searchModelForKey, syncSearchKey, webSearchPreviewWords } from '../modules/web_search_choice.js';
 
 const draft = (overrides = {}) => ({
     key: '', value: '', appliedValue: '', originalKey: '', clear: false, removed: false,

@@ -191,6 +191,25 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
     return snapshots;
 }
 
+const LISTS_COMPLETE = ['supervisor_ready', 'works_complete', 'active_chat_activities_complete'];
+/** Whether a body may leave out a work that goes on, by the host's own word (an older host says nothing of it). */
+export const mayOmitWorks = (data) => LISTS_COMPLETE.some((said) => data[said] === false);
+
+const namesWork = (data) => Boolean(data?.works?.length || data?.active_chat_activities?.length || data?.running_count > 0 || data?.pending_count > 0);
+
+/** For a page left open: `look` at every state the page reads while something works, and once more after it stopped. A failed
+ *  read does not say that it stopped, nor does a body that may leave works out. `stands` answers whether the page itself
+ *  still shows a work. Answers the disposer. */
+export function whileWorking(snapshots, look, stands = () => false) {
+    let working = namesWork(snapshots.latest());
+    return snapshots.watch(() => {
+        const data = snapshots.latest(), before = working || stands();
+        if (!data) return;
+        working = namesWork(data) || (working && mayOmitWorks(data));
+        if (working || before) look();
+    });
+}
+
 /**
  * The complete Project room set a state body leaves the page holding (`page.projectChatIds`). A body's
  * `project_chat_ids` replaces it; one whose field is null (the registry could not be read) or absent keeps a

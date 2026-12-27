@@ -375,17 +375,24 @@ def test_replaced_words_are_told_once_in_their_own_block_at_every_level(remote_t
                 assert f"[{address}]" in text
 
 
-def test_room_range_is_physical_and_returns_surviving_task_tellings():
+def test_a_room_range_takes_a_finished_work_by_its_address_only_and_its_gist_stands_once():
+    """The range line took in every finished work at once: a room lost all its results the moment one line was too many. A work
+    stands by its gist beside the range until it steps down to its own address; its gist then stands on its task's line."""
     snap, gist = completed_room()
     assert forms.stage_of(snap, "F7a", snap.room["room_id"]) == "room_ranges"
     assert forms.STAGES.index("physical_rows") < forms.STAGES.index("room_ranges") < forms.STAGES.index("owner")
     final = mf.level_with(snap, mv.FULL_VIEW, ["F2:work:done:final"])
-    aggregate = mf.level_with(snap, final, ["F7a:" + snap.room["room_id"]])
+    beside = mf.level_with(snap, final, ["F7a:" + snap.room["room_id"]])
+    address = mf.level_with(snap, final, ["F2:bare:work:done:final"])
+    aggregate = mf.level_with(snap, address, ["F7a:" + snap.room["room_id"]])
     task_count = mf.level_with(snap, mv.FULL_VIEW, ["F1:" + snap.room["lane2"][0]["first"]])
-    for level in (task_count, final, aggregate, final, task_count, mv.FULL_VIEW):
+    for level in (task_count, final, beside, address, aggregate, final, task_count, mv.FULL_VIEW):
         text = mv._room_text(snap.room, dict(level.addressed))
         assert text.count(gist["summary"]) == 1
-        assert ("work done]" in text) is (level == final)
+        assert ("work done]" in text) is (level in (final, beside, address)) and ("read by address" in text) is (level == address), level
+        assert ("earlier rows, oldest first" in text) is (level == aggregate)
+    assert forms.form_counts(snap, beside)["retold"]["works"] == {"lines": 1, "sources": 3}
+    assert forms.form_counts(snap, address)["emergency"]["room addresses"] == {"lines": 1, "sources": 3}
     counts = forms.form_counts(snap, aggregate)
     assert counts["retold"]["task gists"] == {"lines": 1, "sources": 1}
     assert "works" not in counts["retold"]
@@ -561,8 +568,8 @@ def test_unread_summary_is_not_taken_without_a_saving():
     global_line = mv.FloorLevel((("F6a", (group["key"], "unread")),))
     assert size(snap, global_line) >= size(snap, counted)
     level = mf.fit_memory_view(snap, frame(0))
-    assert group["key"] in dict(level.addressed)["F6a"]
-    assert "unread" not in dict(level.addressed)["F6a"]
+    assert "F6a" not in dict(level.addressed)  # nor is the count of a single conversation, heavier than its own line
+    assert size(snap, level) < size(snap, counted)
 
 
 def test_two_protected_replies_yield_after_room_emergencies_before_counts():
@@ -604,6 +611,29 @@ def test_my_last_reply_uses_the_works_room_while_the_window_holds_it():
     assert shown(whole - 1)[1:] == (False, True)  # the window: my reply before my human's words
     assert shown(10**9, budget=100)[1:] == (False, True)
     assert shown(10**9, saving=10**9)[1:] == (False, True)
+
+
+def test_a_row_no_longer_than_its_address_keeps_its_words_unless_a_range_holds_it():
+    """A short row has no opening form (that line would be longer), and its bare address is longer than the row too: such
+    an address told less in more characters, and after a refusal my short last reply went back to it, so the request grew
+    and was counted again. It goes back where no range came, for my rows and other people's alike. A range costs a row
+    nothing and still holds the short ones; a longer row goes by its address as before."""
+    def rows(lane, saving=0, kept=mv.FULL_VIEW):
+        snap = syn.snapshot(room_facts=syn.room(lane1=lane))
+        level = mf.fit_memory_view(snap, {"margin": 0, "physical": 0, "budget": None}, saving=saving, kept=kept)
+        text = mv.render_room(snap, level)
+        assert size(snap, level) <= size(snap, kept)  # no walk makes the view longer
+        return level, dict(level.addressed), [row["line"] in text for row in lane]
+
+    short = [syn.said(i, ("ouroboros", "program")[i % 2], "Done.", owner_side=False) for i in range(40)]
+    long = syn.said(40, "ouroboros", syn.prose(900), owner_side=False)
+    level, taken, whole = rows([short[1], long])
+    assert whole == [True, False] and taken == {"F2": ("bare:" + long["address"],)}
+    assert rows([short[1], long], saving=10**6, kept=level)[0] == level  # a refusal finds nothing more to take
+    for few in (1, 2, 3):  # one range line is longer than these rows, though not than their addresses
+        assert rows(short[:few])[1:] == ({}, [True] * few)
+    _level, taken, whole = rows(short)
+    assert not any(whole) and taken["F7a"] == ("1",) and len(taken["F2"]) == len(taken["F7p"]) == 20
 
 
 def test_ladder_override_rebuilds_table_with_only_requested_steps(monkeypatch):

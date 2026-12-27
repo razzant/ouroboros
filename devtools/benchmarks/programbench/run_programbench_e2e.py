@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import os
 import pathlib
@@ -20,6 +21,7 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 
+from devtools.benchmarks.common import run_profile
 from devtools.benchmarks.common.manifests import (
     ACTIVE_MODEL_SLOT_KEYS,
     MODEL_ROUTE_OPTION_KEYS,
@@ -40,13 +42,20 @@ from devtools.benchmarks.common.run_roots import (
     assert_outside_repo,
     run_root,
     safe_join_under,
+    timestamp_run_id,
 )
 from devtools.benchmarks.common.secrets import declared_settings_view
 from devtools.benchmarks.programbench.programbench_adapter import (
+    AdmissionUnconfirmed,
+    REDO_PENDING,
+    SUBMISSION_BASENAME,
+    TaskNotFound,
     _checkpoint_task_id,
+    _read_checkpoint,
     build_instruction,
     build_ouroboros_task_body,
     classify_infra_failure,
+    cleanroom_conditions,
     container_name_for_instance,
     create_submission_tarball,
     default_protected_backend_paths,
@@ -54,14 +63,19 @@ from devtools.benchmarks.programbench.programbench_adapter import (
     pull_cleanroom_image,
     run_official_eval,
     seed_workspace_from_image,
+    set_aside_evaluation,
+    set_aside_submission,
     start_cleanroom_container,
     stop_cleanroom_container,
+    submission_path,
     submit_and_wait,
     terminal_task_status,
 )
-from devtools.benchmarks.programbench.schemas import PROGRAMBENCH_TIMEOUT_SEC
+from devtools.benchmarks.programbench.schemas import PROGRAMBENCH_TIMEOUT_SEC, task_body
+from devtools.benchmarks.swe_bench_pro import run_records
 from ouroboros.configured_subagents import normalize_configured_subagents
 from ouroboros.provider_models import migrate_model_value
+from ouroboros.utils import write_owner_only_bytes
 
 # Text-model slots only. Image generation uses the engine's separate image-operation
 # route, not the chat provider-ID migration that this preflight checks.
@@ -112,13 +126,10 @@ def preflight_model_slots(settings_path: pathlib.Path, *, solve_model: str = "")
     a legacy-form id (or a --solve-model that disagrees with settings) is a
     launch blocker, not a warning. Returns the normalized slot snapshot.
     """
-    settings: dict[str, Any] = {}
     try:
-        loaded = json.loads(pathlib.Path(settings_path).read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            settings = loaded
-    except (OSError, json.JSONDecodeError):
-        settings = {}
+        settings = _read_declared_settings(settings_path)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"model slot preflight failed: unable to read --settings-path ({type(exc).__name__})") from exc
     settings = declared_settings_view(settings, os.environ)
     provider = _active_direct_provider(settings)
     problems: list[str] = []
@@ -175,6 +186,107 @@ def preflight_model_slots(settings_path: pathlib.Path, *, solve_model: str = "")
     return slots
 
 
+def _read_declared_settings(path: pathlib.Path) -> dict[str, Any]:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError("ProgramBench settings must be a JSON object")
+    document.pop("_why", None)
+    return document
+
+
+def served_profile(url: str, settings_path: pathlib.Path, data_root: pathlib.Path | None = None, *,
+                   raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What the operator's server at ``url`` serves, held to the settings file it was started on.
+
+    The runner checks the observed profile against the file from ``run_profile render``.
+    Any remaining web route refuses the cleanroom run. ``data_root`` (the
+    server's own) also proves the address serves that installation and that no skill with network
+    access is installed there. Only typed public values come back: no response body, path or key."""
+    try:
+        document = _read_declared_settings(settings_path)
+    except (OSError, ValueError):
+        return {"available": False, "refuse": ["declared_settings_unreadable"], "mismatches": []}
+    expected = run_profile.expected_values(document)
+    withheld = task_body(description="", workspace_root="", executor_ref={}, protected_paths=[])["disabled_tools"]
+    if raw is not None and data_root is not None:
+        raw["_server_data_root"] = str(data_root.resolve())
+    return run_profile.observe_server(
+        url, expected=expected, chosen=[key for key in expected if key in document],
+        data_root=data_root, attached=True, no_web=withheld, raw=raw, raw_routing=True)
+
+
+def _run_configuration(manifest: dict[str, Any], *, solve_model: str, timeout_sec: float,
+                       cleanroom: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+    """What shapes this run's answers. The money cap stays out: raising it continues the same run.
+
+    Kept in the run folder for comparison; a refusal names the fields that differ, never their values."""
+    source = manifest.get("source") or {}
+    observation = manifest["extra"]["server_observation"]
+    attested = manifest["extra"].get("runtime_attestation") or {}
+    version = observation.get("runtime_version")
+    if version and version != "unknown" and attested.get("runtime_version", version) != version:
+        raise run_records.ResultsFromAnotherRun("runtime_changed_during_preflight")
+    served = observation.get("settings") or {}
+    known = {key: value for key, value in raw.items() if key != "TOTAL_BUDGET" and key not in observation.get("unknown", ())}
+    private_digest = hashlib.sha256(json.dumps(known, sort_keys=True).encode("utf-8")).hexdigest()
+    return {
+        "schema": "ouroboros.programbench.run_configuration.v4",
+        "server": str(manifest.get("harness", {}).get("ouroboros_url") or "").rstrip("/"),
+        "runtime_version": attested.get("runtime_version") or version,
+        "solve_model": solve_model,
+        "settings": {key: value for key, value in sorted(served.items()) if key != "TOTAL_BUDGET"},
+        "served_settings_sha256": private_digest,
+        "solve_timeout_sec": timeout_sec,
+        **cleanroom,
+        "source_commit": str(source.get("head") or "unknown"),
+        "source_edits_sha256": str(source.get("tracked_diff_sha256") or ""),
+    }
+
+
+def _has_run_results(out_root: pathlib.Path) -> bool:
+    """Only a folder without a ledger may need a search for work left before its first row."""
+    if any((out_root / name).exists() for name in ("result_index.jsonl", REDO_PENDING, "export_manifest.json")):
+        return True
+    try:
+        return _has_task_files(out_root, TASK_CHECKPOINT_BASENAME, SUBMISSION_BASENAME)
+    except OSError as exc:
+        raise run_records.ResultsFromAnotherRun("unreadable_run_folder") from exc
+
+
+def _has_task_files(out_root: pathlib.Path, *names: str) -> bool:
+    """Task ids may have several components, including tasks outside today's selection."""
+    def unreadable(exc: OSError) -> None:
+        raise exc
+
+    for _, directories, files in os.walk(out_root, onerror=unreadable):
+        if any(name in files for name in names):
+            return True
+        # A prepared task's cleanroom (including a dry run's) contains input files.
+        if "ouroboros_task_body.json" in files and "workspace" in directories:
+            directories.remove("workspace")
+    return False
+
+
+def _claim_run_folder(out_root: pathlib.Path, configuration: dict[str, Any],
+                      selected_ids: list[str]) -> dict[str, pathlib.Path]:
+    """Record how this folder's answers are made, or raise before anything in it changes.
+
+    A resume skips finished submissions and re-attaches running tasks, so the results already
+    here must come from this same configuration.
+    A folder without results takes the configuration of whichever launch starts it."""
+    recorded = out_root / run_records.CONFIGURATION
+    try:
+        submissions = {iid: submission_path(out_root, iid) for iid in selected_ids}
+    except ValueError as exc:
+        raise run_records.ResultsFromAnotherRun("unverified_submission_path") from exc
+    if _has_run_results(out_root):
+        if not run_records.check_configuration(out_root, configuration):
+            raise run_records.ResultsFromAnotherRun("results_without_configuration")
+    else:
+        write_owner_only_bytes(recorded, (json.dumps(configuration, indent=2) + "\n").encode("utf-8"))
+    return submissions
+
+
 def _load_instances(
     *,
     difficulty: str,
@@ -208,6 +320,51 @@ class InstanceRunConfig:
     dry_run: bool
     skip_pull: bool
     redo_existing: bool
+    measured_model: str = ""
+
+
+def _start_over(instance_dir: pathlib.Path, cfg: InstanceRunConfig) -> None:
+    """Set the earlier attempt aside once its task can no longer write a new answer."""
+    checkpoint_path = instance_dir / TASK_CHECKPOINT_BASENAME
+    stale_task_id, status = _read_checkpoint(checkpoint_path)
+    if not stale_task_id and checkpoint_path.exists():
+        raise RuntimeError("the previous task checkpoint is unreadable")
+    if stale_task_id:
+        path = f"/api/tasks/{urllib.parse.quote(stale_task_id)}"
+        try:
+            old = ouroboros_api_request(cfg.ouroboros_url, "GET", path, timeout=60)
+            if not terminal_task_status(old):
+                ouroboros_api_request(cfg.ouroboros_url, "POST", path + "/cancel", timeout=30)
+                if not terminal_task_status(ouroboros_api_request(cfg.ouroboros_url, "GET", path, timeout=60)):
+                    raise RuntimeError(f"previous task {stale_task_id} has not settled; resume after cancellation")
+        except TaskNotFound:
+            if status == "unconfirmed":
+                raise
+    set_aside_submission(instance_dir)
+    checkpoint_path.unlink(missing_ok=True)
+
+
+def _prepare_redo(instance_ids: list[str], cfg: InstanceRunConfig) -> None:
+    marker = cfg.out_root / REDO_PENDING
+    if marker.exists():
+        if cfg.dry_run or json.loads(marker.read_text(encoding="utf-8")) != instance_ids:
+            raise RuntimeError("resume the interrupted redo with its original selection and without --dry-run")
+    elif cfg.redo_existing:
+        write_json(marker, instance_ids)
+    else:
+        return
+    set_aside_evaluation(cfg.out_root)
+    for instance_id in instance_ids:
+        _start_over(safe_join_under(cfg.out_root, instance_id), cfg)
+    marker.unlink()
+
+
+def _reattachable(instance_id: str, checkpoint_path: pathlib.Path, reason: str) -> dict[str, Any]:
+    return task_result_row(
+        benchmark="programbench", instance_id=instance_id, status="failed", reason_code=reason,
+        official_eval_status="not_run", output_paths={"task_checkpoint": str(checkpoint_path)},
+        details={"container_left_running": True, "reattach_checkpoint": str(checkpoint_path)},
+    )
 
 
 def _process_instance(instance: dict[str, Any], cfg: InstanceRunConfig) -> dict[str, Any]:
@@ -215,66 +372,37 @@ def _process_instance(instance: dict[str, Any], cfg: InstanceRunConfig) -> dict[
     image_name = str(instance["image_name"])
     instance_dir = safe_join_under(cfg.out_root, instance_id)
     workspace = instance_dir / "workspace"
-    container_name = container_name_for_instance(instance_id)
+    container_name = container_name_for_instance(instance_id, cfg.out_root)
     instruction = build_instruction(instance)
     instruction_path = instance_dir / "instruction.txt"
-    instance_dir.mkdir(parents=True, exist_ok=True)
-    instruction_path.write_text(instruction, encoding="utf-8")
     checkpoint_path = instance_dir / TASK_CHECKPOINT_BASENAME
-    if cfg.redo_existing:
-        # An explicit redo means a fresh solve; a surviving checkpoint would
-        # re-attach to the previous task instead. Cancel a still-live server-side
-        # task FIRST — otherwise it keeps running and its docker-exec calls land
-        # in the NEW same-named container, contaminating the fresh solve
-        # (adversarial review r1).
-        stale_task_id = _checkpoint_task_id(checkpoint_path)
-        if stale_task_id:
-            try:
-                ouroboros_api_request(
-                    cfg.ouroboros_url, "POST",
-                    f"/api/tasks/{urllib.parse.quote(stale_task_id)}/cancel", timeout=30,
-                )
-            except Exception:
-                pass  # best-effort: server may not know it / be unreachable
-        checkpoint_path.unlink(missing_ok=True)
 
     harness: dict[str, Any] = {"container_name": container_name, "image_name": image_name}
     output_paths: dict[str, str] = {"instruction": str(instruction_path)}
-    keep_container_for_reattach = False
-    # Reattach honor-check BEFORE any cleanroom work: a fresh seed/start would
-    # reset the workspace and (start_cleanroom_container stops any namesake
-    # first) kill the very container a prior client_poll_timeout_reattachable
-    # row deliberately left running. If the checkpoint names a task this server
-    # still knows, we preserve the container/workspace and let submit_and_wait
-    # reattach (a settled task returns immediately and is packaged as-is); only
-    # a missing/stale checkpoint (or --redo-existing, which unlinked it above)
-    # gets a fresh cleanroom.
-    reattach_task_id = _checkpoint_task_id(checkpoint_path)
+    # Only an absent or settled unsuccessful task allows a new cleanroom; a failed read does not.
+    reattach_task_id, checkpoint_status = _read_checkpoint(checkpoint_path)
+    if not reattach_task_id and checkpoint_path.exists():
+        return _reattachable(instance_id, checkpoint_path, "checkpoint_unreadable_reattachable")
     if reattach_task_id:
         try:
             _reattach_payload = ouroboros_api_request(
                 cfg.ouroboros_url, "GET",
                 f"/api/tasks/{urllib.parse.quote(reattach_task_id)}", timeout=60,
             )
-        except Exception:
-            # ANY failure (RuntimeError from an HTTPError, or a connection-level
-            # URLError/OSError the adapter does not map) means we cannot confirm
-            # the task is live — fall to a fresh cleanroom rather than aborting
-            # the whole run before the top-level ledger is written (r1 #14).
+            settled = terminal_task_status(_reattach_payload)
+        except TaskNotFound:
+            # The gateway may have queued the task without persisting its record.
+            if checkpoint_status == "unconfirmed":
+                return _reattachable(instance_id, checkpoint_path, "admission_unconfirmed_reattachable")
+            settled = "absent"
+        except (OSError, ValueError, RuntimeError):
+            return _reattachable(instance_id, checkpoint_path, "client_poll_error_reattachable")
+        if settled and settled != "completed":
             reattach_task_id = ""
-        else:
-            # Reattach ONLY to an in-flight or COMPLETED task. A task that already
-            # SETTLED as a failure/cancellation must NOT be reattached — replaying
-            # it is zero work and defeats the resume-RETRY contract (r1 #12: a
-            # failed instance gets NO tarball precisely so a resume run re-solves
-            # it). Drop the stale checkpoint and fall to a fresh cleanroom solve
-            # (adversarial review r2 #5). An in-flight task (status not settled)
-            # returns "" from terminal_task_status and is reattached as a genuine
-            # crash-resume; a settled "completed" is reattached and packaged as-is.
-            _settled = terminal_task_status(_reattach_payload)
-            if _settled and _settled != "completed":
-                reattach_task_id = ""
-                checkpoint_path.unlink(missing_ok=True)
+            checkpoint_path.unlink(missing_ok=True)
+    instance_dir.mkdir(parents=True, exist_ok=True)
+    if not reattach_task_id:
+        instruction_path.write_text(instruction, encoding="utf-8")
     harness["reattached_task_id"] = reattach_task_id
     # While a reattachable task is live, NOTHING may stop its container — not a
     # dry-run early return, not a mid-poll transport error. Only a settled
@@ -324,6 +452,12 @@ def _process_instance(instance: dict[str, Any], cfg: InstanceRunConfig) -> dict[
                 timeout_sec=cfg.timeout_sec,
                 checkpoint_path=checkpoint_path,
             )
+        except AdmissionUnconfirmed:
+            keep_container_for_reattach = True
+            return _reattachable(instance_id, checkpoint_path, "admission_unconfirmed_reattachable")
+        except KeyboardInterrupt:
+            keep_container_for_reattach = keep_container_for_reattach or bool(_checkpoint_task_id(checkpoint_path))
+            raise
         except Exception as exc:
             # A client-side poll failure (timeout OR a transient mid-poll transport
             # error) after a task was submitted leaves it RUNNING server-side with
@@ -356,6 +490,9 @@ def _process_instance(instance: dict[str, Any], cfg: InstanceRunConfig) -> dict[
         # stale provider reason_code on a completed task must never demote it.
         status = terminal_task_status(task_result)
         infra_failed = classify_infra_failure(task_result)
+        # The task's own record: which model answered, and that the web tools were withheld from it.
+        receipt = run_profile.task_receipt(
+            task_result, model=cfg.measured_model, withheld_tools=body.get("disabled_tools") or (), no_web=True)
         if status != "completed":
             # A non-completed settled task produces NO submission tarball — else the
             # resume gate would see submission.tar.gz and skip a FAILED instance as a
@@ -371,13 +508,14 @@ def _process_instance(instance: dict[str, Any], cfg: InstanceRunConfig) -> dict[
                 official_eval_status="not_run",
                 output_paths=output_paths,
                 error=str(task_result.get("result") or task_result.get("error") or status),
-                details={"harness": harness, "task_status": status, "infra_failed": infra_failed},
+                details={"harness": harness, "task_status": status, "infra_failed": infra_failed,
+                         "task_receipt": receipt},
             )
         # Only a COMPLETED task produces the source submission — its presence is
         # what the resume gate keys on, so it must mean "solved", not "attempted".
         submission = create_submission_tarball(
             workspace,
-            instance_dir / "submission.tar.gz",
+            instance_dir / SUBMISSION_BASENAME,
             protected_paths=cfg.protected_paths,
         )
         output_paths["submission"] = str(submission)
@@ -394,7 +532,8 @@ def _process_instance(instance: dict[str, Any], cfg: InstanceRunConfig) -> dict[
             prediction_written=True,
             official_eval_status="not_run",
             output_paths=output_paths,
-            details={"harness": harness, "task_status": status, "infra_failed": infra_failed},
+            details={"harness": harness, "task_status": status, "infra_failed": infra_failed,
+                     "task_receipt": receipt},
         )
     except Exception as exc:
         return task_result_row(
@@ -431,8 +570,14 @@ def main() -> int:
     parser.add_argument("--cpus", default="4")
     parser.add_argument("--memory", default="16g")
     parser.add_argument("--protected-path", action="append", default=[])
-    parser.add_argument("--settings-path", default="")
-    parser.add_argument("--redo-existing", action="store_true")
+    parser.add_argument("--settings-path", default="",
+                        help="the settings file the server at --ouroboros-url was started on "
+                             "(rendered from settings_base.json); the served settings are held to it")
+    parser.add_argument("--server-data-root", default="",
+                        help="that server's data root: also proves the address serves it and that no "
+                             "skill with network access is installed there")
+    parser.add_argument("--redo-existing", action="store_true",
+                        help="Solve the selected tasks again; their earlier submissions are renamed first and kept.")
     parser.add_argument("--skip-pull", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="docker setup + task body only")
     parser.add_argument("--eval", action="store_true", help="run official programbench eval/info after all instances")
@@ -443,6 +588,8 @@ def main() -> int:
         help="record and proceed with an unclean/unidentifiable seed checkout instead of refusing",
     )
     args = parser.parse_args()
+    if args.dry_run and args.redo_existing:
+        parser.error("--dry-run and --redo-existing cannot be combined")
     if args.no_eval:
         args.eval = False
 
@@ -450,6 +597,10 @@ def main() -> int:
     repo_dir = pathlib.Path(args.repo_dir).expanduser().resolve(strict=False)
     settings_path = pathlib.Path(args.settings_path).expanduser() if args.settings_path else default_settings_path()
     out_root = assert_outside_repo(run_root("programbench", args.run_id), repo_dir)
+    if args.dry_run:
+        # A preview owns its workspace and ledger. It cannot claim a real run's configuration
+        # or reattach to its checkpoints when the operator reuses the same --run-id.
+        out_root = out_root / timestamp_run_id("dry_run")
     protected_paths = args.protected_path or default_protected_backend_paths()
 
     # The DECLARED selector, which is pure argv, is what admission can honestly record: the
@@ -467,6 +618,13 @@ def main() -> int:
     }
     declared_ids = [str(args.instance_id)] if args.instance_id else []
     manifest_path = out_root / "run_manifest.json"
+    latest_manifest = manifest_path
+    if latest_manifest.is_symlink():
+        parser.error("run_manifest.json cannot be a symbolic link")
+    if latest_manifest.exists():
+        # The folder was used before. run_manifest.json stays the record of the last launch that was
+        # let in; this one keeps its own file until it has shown that it continues the same run.
+        manifest_path = out_root / f"{timestamp_run_id('run_manifest')}.json"
     ledger_path = out_root / "result_index.jsonl"
     # ADMISSION, before the first instance burns anything: the seed-provenance gate (built into
     # the manifest) plus the runtime identity of the server we are about to submit to. Until
@@ -499,6 +657,7 @@ def main() -> int:
         isolated_data_root="",
         settings_path=settings_path,
         extra={
+            "launch_id": timestamp_run_id("launch"),
             "eval_requested": bool(args.eval),
             "official_eval_status": "not_run",
             "protected_paths": protected_paths,
@@ -515,6 +674,12 @@ def main() -> int:
     # can be published while that seam owns the manifest path.
     try:
         model_slots = preflight_model_slots(settings_path, solve_model=str(args.solve_model or ""))
+    except SystemExit as exc:
+        with finalize_run_manifest(manifest_path, manifest, outcome="refused", exit_code=2) as final:
+            final["refusal"] = {"stage": "model_slot_preflight", "reason": "declared_profile_unusable",
+                                "exit_code": 2}
+        print(f"[pb-e2e] FATAL: {exc}", file=sys.stderr)
+        return 2
     except BaseException:
         with finalize_run_manifest(manifest_path, manifest, outcome="completed"):
             raise
@@ -569,77 +734,120 @@ def main() -> int:
         )
         return 2
 
-    # Atomic target-binding checkpoint: after successful comparison, before dataset discovery,
-    # runtime attestation or paid tasks. A failed/partial bind never reaches this write.
-    write_json(manifest_path, manifest)
+    # Check the observed settings, running mode and remaining web routes before discovery.
+    # The public observation and the private values used for resume come from this same read.
+    raw: dict[str, Any] = {}
+    seen = manifest["extra"]["server_observation"] = served_profile(
+        str(args.ouroboros_url), settings_path,
+        pathlib.Path(args.server_data_root).expanduser() if args.server_data_root else None, raw=raw)
+    if seen["refuse"]:
+        with finalize_run_manifest(manifest_path, manifest, outcome="refused", exit_code=2) as final:
+            final["refusal"] = {"stage": "server_observation", "reason": "served_settings_mismatch",
+                                "exit_code": 2, "refuse": list(seen["refuse"])}
+        print("[pb-e2e] FATAL: the server does not serve the declared profile: " + ", ".join(seen["refuse"]),
+              file=sys.stderr)
+        return 2
 
-    with finalize_run_manifest(manifest_path, manifest, outcome="completed") as final:
+    # Keep the binding durable before discovery, still in this launch's own file. Selection
+    # and attestation may both refuse a resume, leaving the last accepted launch intact.
+    write_json(manifest_path, manifest)
+    try:
         instances = _load_instances(**selector)
-        if not instances:
-            final.update({"outcome": "refused", "exit_code": 1,
-                          "refusal": {"stage": "instance_selection", "exit_code": 1,
-                                      "reason": "no_instances_matched"}})
-            raise SystemExit("no ProgramBench instances matched the selection")
         selected_ids = [str(item["instance_id"]) for item in instances]
-        # AMEND the retained manifest with the ids the selector actually resolved to. The
-        # declared selector stays in `harness`, so the record says both what was asked for and
-        # what it meant.
-        manifest["requested_task_ids"] = selected_ids
-        manifest["requested_count"] = len(selected_ids)
-        # Written AFTER persisted admission: a refused run must not leave run artefacts behind, and
-        # nothing before the admission call may touch the filesystem.
-        write_json(
-            out_root / "instance_order.json",
-            {
-                "count": len(instances),
-                "shuffle": bool(args.shuffle),
-                "shuffle_seed": 42 if args.shuffle else None,
-                "instance_ids": [str(item["instance_id"]) for item in instances],
-            },
-        )
-        # Attestation runs INSIDE the finalization block, never in the admission call's argument
-        # list: Python evaluates arguments BEFORE entering the callee, so an attestation refusal
-        # there meant `admit_benchmark_run` never ran and no manifest ever reached disk — the
-        # durable-refusal contract defeated by evaluation order. The refusal still propagates
-        # (unchanged behaviour); it is now recorded as a typed refusal first.
-        if args.dry_run:
-            manifest["extra"]["runtime_attestation"] = {"skipped": "dry_run"}
-        else:
-            try:
-                attested = runtime_attestation(str(args.ouroboros_url), repo_dir)
-            except Exception as exc:
-                # A refusal CARRIES the record it built (`RuntimeAttestationRefused.attestation`),
-                # so the durable manifest keeps the exact typed reason plus the runtime_version /
-                # repo_head / repo_version facts instead of a generic message. The fallback reason
-                # covers a failure that carries no record at all.
+    except BaseException:
+        with finalize_run_manifest(manifest_path, manifest, outcome="completed"):
+            raise
+    if not selected_ids:
+        with finalize_run_manifest(manifest_path, manifest, outcome="refused", exit_code=1) as final:
+            final["refusal"] = {"stage": "instance_selection", "exit_code": 1, "reason": "no_instances_matched"}
+            raise SystemExit("no ProgramBench instances matched the selection")
+    manifest["requested_task_ids"] = selected_ids
+    manifest["requested_count"] = len(selected_ids)
+    if args.dry_run:
+        manifest["extra"]["runtime_attestation"] = {"skipped": "dry_run"}
+    else:
+        try:
+            manifest["extra"]["runtime_attestation"] = runtime_attestation(str(args.ouroboros_url), repo_dir)
+        except Exception as exc:
+            with finalize_run_manifest(manifest_path, manifest, outcome="refused", exit_code=3) as final:
                 refused = getattr(exc, "attestation", None)
                 if isinstance(refused, dict):
                     manifest["extra"]["runtime_attestation"] = refused
-                final.update({
-                    "outcome": "refused",
-                    "exit_code": 3,
-                    "refusal": {
-                        "stage": "runtime_attestation",
-                        "exit_code": 3,
-                        "reason": str((refused or {}).get("reason") or "")
-                                  or "runtime_attestation_failed",
-                    },
-                })
-                # RETURN the recorded code, never re-raise it. An escaping RuntimeError exits the
-                # process with status 1 (`raise SystemExit(main())` is never reached), so a bare
-                # re-raise made the durable record say 3 while the process said 1 — the record and
-                # reality disagreeing is the one thing this manifest exists to prevent. The message
-                # the exception used to surface is logged here instead.
-                print(f"[pb-e2e] FATAL: {exc}", file=sys.stderr)
-                return 3
-            manifest["extra"]["runtime_attestation"] = attested
+                final["refusal"] = {
+                    "stage": "runtime_attestation", "exit_code": 3,
+                    "reason": str((refused or {}).get("reason") or "") or "runtime_attestation_failed",
+                }
+            print(f"[pb-e2e] FATAL: {exc}", file=sys.stderr)
+            return 3
+        except BaseException:
+            with finalize_run_manifest(manifest_path, manifest, outcome="completed"):
+                raise
+
+    # Whose results lie in this folder is settled before anything is added to them.
+    try:
+        configuration = _run_configuration(
+            manifest, solve_model=measured_model, timeout_sec=float(args.timeout_sec), raw=raw,
+            cleanroom=cleanroom_conditions(protected_paths=protected_paths, cpus=args.cpus, memory=args.memory))
+        submissions = _claim_run_folder(out_root, configuration, selected_ids)
+    except run_records.ResultsFromAnotherRun as another:
+        with finalize_run_manifest(manifest_path, manifest, outcome="refused", exit_code=2) as final:
+            final["refusal"] = {**another.refusal, "exit_code": 2}
+        print(f"[pb-e2e] FATAL: the results in this folder were made another way: {another}. "
+              "They were not changed; choose a new --run-id.", file=sys.stderr)
+        return 2
+    cfg = InstanceRunConfig(
+        out_root=out_root, ouroboros_url=str(args.ouroboros_url), timeout_sec=float(args.timeout_sec),
+        cpus=str(args.cpus), memory=str(args.memory), protected_paths=protected_paths,
+        dry_run=bool(args.dry_run), skip_pull=bool(args.skip_pull), redo_existing=bool(args.redo_existing),
+        measured_model=measured_model,
+    )
+    try:
+        if cfg.redo_existing or (out_root / REDO_PENDING).exists():
+            # Record which selection is about to displace earlier answers before any move.
+            write_json(manifest_path, manifest)
+        _prepare_redo(selected_ids, cfg)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"[pb-e2e] STOP: redo preparation incomplete: {exc}", file=sys.stderr)
+        with finalize_run_manifest(manifest_path, manifest, outcome="refused", exit_code=2) as final:
+            final["refusal"] = {"stage": "redo_preparation", "reason": "redo_incomplete", "exit_code": 2}
+        return 2
+    except BaseException:
+        with finalize_run_manifest(manifest_path, manifest, outcome="completed"):
+            raise
+    if manifest_path != latest_manifest:
+        # Stage the full selection, then keep the previous bytes under a separate
+        # name before atomically promoting the admission to run_manifest.json.
+        archive = out_root / f"{timestamp_run_id('run_manifest')}.json"
+        if latest_manifest.is_symlink() or not latest_manifest.is_file():
+            raise OSError("expected a regular run_manifest.json")
+        with open(latest_manifest, "rb", opener=lambda path, flags: os.open(
+                path, flags | getattr(os, "O_NOFOLLOW", 0))) as previous:
+            write_owner_only_bytes(archive, previous.read())
+        try:
+            manifest["output_paths"]["manifest"] = str(latest_manifest)
+            write_json(manifest_path, manifest)
+            os.replace(manifest_path, latest_manifest)
+        except OSError:
+            if manifest_path.exists():
+                archive.unlink()
+                manifest["output_paths"]["manifest"] = str(manifest_path)
+                write_json(manifest_path, manifest)
+            raise
+        manifest_path = latest_manifest
+
+    with finalize_run_manifest(manifest_path, manifest, outcome="completed") as final:
+        final.checkpoint("selection")
+        write_json(out_root / "instance_order.json", {
+            "count": len(selected_ids), "shuffle": bool(args.shuffle),
+            "shuffle_seed": 42 if args.shuffle else None, "instance_ids": selected_ids,
+        })
         skipped_rows: list[dict[str, Any]] = []
         if not args.redo_existing:
             # Resume narrows the WORK, never the ledger denominator: instances with a
             # prior submission are recorded as explicit skipped rows, not dropped.
             pending = []
             for instance in instances:
-                submission = safe_join_under(out_root, str(instance["instance_id"])) / "submission.tar.gz"
+                submission = submissions[str(instance["instance_id"])]
                 if submission.is_file() and submission.stat().st_size > 0:
                     skipped_rows.append(task_result_row(
                         benchmark="programbench",
@@ -654,39 +862,27 @@ def main() -> int:
                 pending.append(instance)
             instances = pending
 
-        rows: list[dict[str, Any]] = list(skipped_rows)
-        cfg = InstanceRunConfig(
-            out_root=out_root,
-            ouroboros_url=str(args.ouroboros_url),
-            timeout_sec=float(args.timeout_sec),
-            cpus=str(args.cpus),
-            memory=str(args.memory),
-            protected_paths=protected_paths,
-            dry_run=bool(args.dry_run),
-            skip_pull=bool(args.skip_pull),
-            redo_existing=bool(args.redo_existing),
-        )
-        # APPEND-ONLY run ledger: one line per row, written the moment the row exists. The old
-        # whole-file rewrite at the end of the run discarded every completed instance if the
-        # process died mid-run, and a resumed run silently replaced the previous run's history.
-        # Readers dedup by instance_id, LAST row wins (documented in programbench/README.md).
-        # BOTH locations for EVERY row, skips included: a resumed instance whose skip event only
-        # reached the run root has an instance-level history that silently omits the resume, and the
-        # README states the two-location contract without qualification.
-        for row in skipped_rows:
+        rows: list[dict[str, Any]] = []
+
+        def record(row: dict[str, Any]) -> None:
+            # A redo may stop before emitting a row for every previously completed task.
+            row["details"]["launch_id"] = manifest["extra"]["launch_id"]
+            rows.append(row)
             append_result_index(safe_join_under(out_root, str(row["instance_id"])), row)
             append_result_index(out_root, row)
+
+        for row in skipped_rows:
+            record(row)
         for instance in instances:
-            row = _process_instance(instance, cfg)
-            rows.append(row)
-            append_result_index(safe_join_under(out_root, str(instance["instance_id"])), row)
-            append_result_index(out_root, row)
+            record(_process_instance(instance, cfg))
 
         eval_result = None
         official_eval_status = "not_run"
         if args.eval and not args.dry_run:
             try:
-                eval_result = run_official_eval(out_root)
+                eval_result = run_official_eval(out_root, selected_ids)
+                manifest["official_command"] = eval_result["eval"]["cmd"]
+                manifest["extra"]["evaluation_coverage"] = eval_result["coverage"]
                 # returncode != 0 = the eval RAN and reported test failures (a valid
                 # partial-pass benchmark result, not a run error).
                 official_eval_status = "completed" if eval_result.get("eval", {}).get("returncode") == 0 else "failed"

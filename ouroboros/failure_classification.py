@@ -214,7 +214,9 @@ def classify_claudexor_failure_fact(
         from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED, codex_content_policy_denial
         if codex_content_policy_denial(exc):
             return (CODEX_CONTENT_POLICY_DENIED, False, status_code, wcode or "provider_content_refused", None, "")
-        return ("content_filter", False, status_code, wcode or pcode, None, "")
+        if fact.get("scope") in (None, "request") and not getattr(exc, "retryable", False):
+            return ("content_filter", False, status_code, wcode or pcode, None, "")
+        return None
     if cause in ("overload", "server_error", "rate_limit"):
         return ("provider_transient", True, status_code, pcode, retry_after, "")
     if cause == "quota":
@@ -1162,15 +1164,19 @@ def acting_vendor_delay(ctx: Any, kind: str, usage: dict, round_idx: int | None,
     return vendor
 
 
-def _settled_refusal(row: dict) -> bool:
+def _settled_refusal(row: dict, *, include_access: bool = True) -> bool:
     """A received verdict on this very request or its key, raised or in a reply's body: asking again cannot change it
-    before another loss. Quota, a rate limit, a server error, Auto with another clean account and an unsent row can."""
+    before another loss. Quota, a rate limit, a server error, Auto with another clean account and an unsent row can.
+    With ``include_access=False`` (passive route move in a denial round), access/key refusals stay retryable so a direct
+    API's key/billing card remains reachable."""
     from ouroboros.transport_custody import _unsent_call, ended_provider_failure
 
     if _unsent_call(row) or not ended_provider_failure(row) or (
             row.get("other_clean_accounts_available") is True and not row.get("requested_profile")):
         return False
     kind, status = row.get("failure_code"), row.get("status_code") or row.get("provider_body_status_code")
+    if not include_access and (kind == "auth_error" or status == 401 or row.get("resource_refusal")):
+        return False
     return kind in {"bad_request", "auth_error", "content_filter"} or (
         kind in {"provider_error", "resource_unavailable", "provider_body_error"}
         and status in {400, 401, 403, 404, 405, 410, 415, 422})
@@ -1183,10 +1189,10 @@ class RecoveryRoutes:
     and clock are read at each decision, not frozen with the projection.
     """
 
-    def __init__(self, usage: dict, round_idx: int | None):
+    def __init__(self, usage: dict, round_idx: int | None, *, passive_move: bool = False):
         from ouroboros.loop_routes import round_scan
 
-        self.usage, self.round_idx = usage, round_idx
+        self.usage, self.round_idx, self.passive_move = usage, round_idx, passive_move
         self.scope = f"{usage.get('execution_id')}:round:{round_idx}"
         self.cursor = None
         self.loss = ""
@@ -1195,7 +1201,7 @@ class RecoveryRoutes:
         self.denials = round_scan(usage, round_idx)[1]
 
     def _refresh(self) -> None:
-        from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+        from ouroboros.llm_claudexor import is_content_refusal_kind
         from ouroboros.loop_routes import model_identity
         from ouroboros.transport_custody import lost_answer_id, round_call_tail
 
@@ -1214,12 +1220,13 @@ class RecoveryRoutes:
                     self.loss = attempt
                     self.refusals.clear()
             binding = attempt_retry_binding(row)
-            if row.get("failure_code") == CODEX_CONTENT_POLICY_DENIED:
+            if is_content_refusal_kind(row.get("failure_code")):
                 self.denials[model_identity(*binding[:2])] = row
             if until := _retry_after_deadline(row):
                 deadlines = self.deadlines.setdefault(binding[:3], {})
                 deadlines[binding[3]] = max(until, deadlines.get(binding[3], 0.0))
-            if self.loss and _settled_refusal(row):
+            if (self.loss and _settled_refusal(row)) or (
+                    self.passive_move and self.denials and _settled_refusal(row, include_access=False)):
                 self.refusals.setdefault(binding[:3], {})[binding[3]] = row
 
     def holds(self, binding: tuple) -> tuple[float, dict]:
@@ -1247,17 +1254,21 @@ class RecoveryRoutes:
         self.usage["_fallback_holds_said"] = said
 
 
-def held_acting_refusal(episode: Any, ctx: Any, usage: dict, model: str, round_idx: int) -> dict:
+def held_acting_refusal(episode: Any, ctx: Any, usage: dict, model: str, round_idx: int, *, passive_move: bool = False) -> dict:
     """The recorded refusal that keeps the acting route out of the next request while configured alternatives are asked:
-    an unchanged one after a wait's latest loss, or in a denial round, which opens no wait, one whose Retry-After runs."""
+    an unchanged one after a wait's latest loss, or in a denial round, which opens no wait, one whose Retry-After runs
+    (and after a passive route move in the same live round, an unchanged settled non-access refusal on this binding)."""
     from ouroboros.loop_routes import declined_in_round
     from ouroboros.loop_transport import _acting_binding
 
+    binding = _acting_binding(ctx, model)
     if episode is not None:
-        return RecoveryRoutes(usage, round_idx).holds(_acting_binding(ctx, model))[1]
+        return RecoveryRoutes(usage, round_idx, passive_move=passive_move).holds(binding)[1]
     if not declined_in_round(usage, round_idx):
         return {}
-    return next((row for _, row in _delayed_refusals(usage, round_idx, live_retry_binding(_acting_binding(ctx, model)))), {})
+    if delayed := next((row for _, row in _delayed_refusals(usage, round_idx, live_retry_binding(binding))), None):
+        return delayed
+    return RecoveryRoutes(usage, round_idx, passive_move=True).holds(binding)[1] if passive_move and binding else {}
 
 
 def vendor_retry_after_wait(

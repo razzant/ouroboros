@@ -129,7 +129,7 @@ test('the list\'s keyboard home is Find a project, or New project without the fi
         projectsNav: { row: () => menuRow, keyboardHome: () => input },
         projectActivityIndex: { byChat: new Map() }, IDLE_SUMMARY: { mark: '', owner: '' },
         openProjectRowMenu: (_project, options) => { fallback = options.fallbackFocus; when = options.when; return true; },
-        apiClient: {}, markView: () => ({}), markWords: () => '', whenWords, pendingProjectPins: new Set(),
+        apiClient: {}, markView: () => ({}), markWords: () => '', whenWords, projectPin: { saving: () => false },
     });
     vm.runInContext(liftApp('openProjectMenu'), menuContext);
     const item = new NodeStub('li');

@@ -11,9 +11,11 @@ Beside each envelope a small call record (``state/mcp/calls/server-<id>.json``) 
 lock; the envelope stays the server's alone (only listings publish it), so a call never
 rewrites the listing every process adopts. A failed listing keeps the start of its open
 failing series (``listing_failing_since``) and a failed call its own (``latest_call.since``)
-on repeats; a record without one has an unknown start. Whether the server answered is seen
-where its message arrives (``answering_session``), before the SDK parses or checks it, or where
-it refused the call's own POST over HTTP (``http_transport``).
+on repeats; a record without one has an unknown start. A complete listing removes a record that
+says the calls stay unanswered (``end_unanswered``): kept, it would hide the server's next stop,
+which looks the same. Whether the server answered is seen where its message arrives
+(``answering_session``), before the SDK parses or checks it, or where it refused the call's own
+POST over HTTP (``http_transport``).
 """
 from __future__ import annotations
 
@@ -46,7 +48,7 @@ def catalog_path(server_id: str) -> Path:
 def identity(cfg: Any) -> str:
     """Digest credentials too, but never persist their plaintext configuration.
 
-    Call-lifetime choices (``task_session``, ``browser_policy``) never change a listing:
+    Call-lifetime choices (``task_session``, ``browser_policy``, ``window_preview``) never change a listing:
     discovery starts its own process either way, so toggling them keeps the catalog. A
     skill-bound server is identified by its installation, payload revision and the digest of the
     settings its start receives (``skill_mcp.bind_config``). A new installation or grant value
@@ -55,7 +57,7 @@ def identity(cfg: Any) -> str:
     derived = (("command", "args", "cwd") if fields.get("skill")
                else ("skill", "skill_revision", "skill_settings", "skill_installation"))
     for key in ("enabled", "allowed_tools", "name", "configuration_warnings", "secret_values", "schemas_at_start",
-                "task_session", "browser_policy", "skill_error", *derived):
+                "task_session", "browser_policy", "window_preview", "skill_error", *derived):
         fields.pop(key, None)
     return hashlib.sha256(json.dumps(fields, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
@@ -584,30 +586,30 @@ def record_call(cfg: Any, *, ok: bool, code: str, method: str, at: str) -> bool:
         return False
 
 
-def clear_sign_in_refusal(cfg: Any) -> bool:
-    """After the owner signed in: forget a call record whose open series is the sign-in requirement (a transport
-    failure stays, its server may still be down). True when it was removed. Never raises, so the record's own
-    trouble never undoes the sign-in: a busy lock is a writer's newer mark, and a record that cannot be removed
-    now (a file another process holds open) is kept with a diagnostic; the next changed call replaces it, and a
-    later sign-in removes it while it still holds this refusal."""
+def end_unanswered(cfg: Any, *, code: str = "", at: str = "") -> None:
+    """Forget a call record whose series of unanswered calls is over without an answered call, so that the next
+    unanswered call opens a series of its own. A complete listing dated ``at`` ends one that is no newer (its server
+    answers); a completed sign-in ends only the sign-in requirement (``code``: after a transport failure its server may
+    still be down). Never raises, so the record's own trouble never undoes the listing or the sign-in: a busy lock is a
+    writer's newer mark, and a record that cannot be removed now (a file another process holds open) is kept with a
+    diagnostic until a changed call, a later listing or a later sign-in."""
     from ouroboros import store
 
+    def over(mark: Any) -> bool:
+        mark = mark if isinstance(mark, dict) else {}
+        return mark.get("ok") is False and code in ("", mark.get("code")) and not _later(mark.get("at"), at)
+
     try:
-        if (latest_call(cfg) or {}).get("code") != "MCP_AUTH_REQUIRED":
-            return False
+        if not over(latest_call(cfg)):
+            return
         with store.name_lock(config.DATA_DIR, f"mcp/calls/server-{cfg.id}.lock", timeout_sec=0):
             data = read_json_dict(calls_path(cfg.id)) or {}
-            if (data.get("server_id"), data.get("identity")) != (cfg.id, identity(cfg)) or (
-                    data.get("latest_call") or {}).get("code") != "MCP_AUTH_REQUIRED":
-                return False
-            calls_path(cfg.id).unlink(missing_ok=True)
-            return True
+            if (data.get("server_id"), data.get("identity")) == (cfg.id, identity(cfg)) and over(data.get("latest_call")):
+                calls_path(cfg.id).unlink(missing_ok=True)
     except store.StoreBusy:
-        return False
-    except Exception:  # noqa: BLE001 - kept until a changed call or a later sign-in
-        log.warning("MCP call record of %s kept after sign-in: it could not be removed now", getattr(cfg, "id", "?"),
-                    exc_info=True)
-        return False
+        pass
+    except Exception:  # noqa: BLE001 - kept until a changed call, a later listing or a later sign-in
+        log.warning("MCP call record of %s kept: it could not be removed now", getattr(cfg, "id", "?"), exc_info=True)
 
 
 class CatalogReader:
@@ -645,8 +647,12 @@ class CatalogReader:
 
 
 def publish(cfg: Any, envelope: dict) -> None:
-    """Atomic replacement, including the shared Windows replace retry."""
+    """Atomic replacement, including the shared Windows replace retry. A complete listing also ends an older series of
+    unanswered calls (``end_unanswered``)."""
     atomic_write_json(catalog_path(cfg.id), envelope)
+    attempt = envelope["latest_attempt"]
+    if attempt["ok"] and not attempt["partial"]:
+        end_unanswered(cfg, at=attempt["at"])
 
 
 def prune_catalogs(configs: list) -> None:

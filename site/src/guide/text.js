@@ -40,6 +40,7 @@ const STRINGS = {
   download: ["Скачать", "Download"],
   version: ["руководство к версии", "guide for version"],
   discussions: ["Вопросы", "Discussions"],
+  guideName: ["Руководство Ouroboros", "Ouroboros guide"],
 };
 
 export const strings = (lang) => Object.fromEntries(Object.entries(STRINGS).map(([key, pair]) => [key, pick(pair, lang)]));
@@ -61,11 +62,11 @@ const typography = (html) =>
 
 const LINK = /\[\[([\w-]+)\|([^\]]+)\]\]/g;
 
-/** Lesson text to HTML. `known` says whether a lesson with this id exists. */
-export const rich = (text, known = () => true) =>
+/** Lesson text to HTML. `known` says whether a lesson with this id exists, `href` gives its address. */
+export const rich = (text, known, href) =>
   typography(escapeHtml(text || ""))
     .replace(/`([^`]+)`/g, '<b class="ui">$1</b>')
-    .replace(LINK, (mark, id, words) => (known(id) ? `<a class="to" href="#/${id}" data-open="${id}">${words}</a>` : words));
+    .replace(LINK, (mark, id, words) => (known(id) ? `<a class="to" href="${href(id)}" data-open="${id}">${words}</a>` : words));
 
 /** The same text without marks, for labels and search. */
 export const plain = (text) => (text || "").replace(/`/g, "").replace(LINK, "$2");

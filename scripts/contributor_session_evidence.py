@@ -1,4 +1,4 @@
-"""Bind a contributor's session seat to its observed run and durable start/capture."""
+"""Finish one-shot review registrations and bind session evidence to the observed run and durable start/capture."""
 
 from __future__ import annotations
 
@@ -12,6 +12,99 @@ _WINDOW_REQUEST = re.compile(r"(?P<base>[^\s\[\]]+)\[1m\]")
 
 def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _created_by_panel(drive, row, seats) -> bool:
+    """Whether this panel created ``row``'s registration: every creator custody names, by its run or by the start an
+    owed duty keeps (all a refused creator leaves), is one of these seats. None named, or no recorded start: kept."""
+    from ouroboros.delegate_custody_current import registration_snapshot
+    from ouroboros.delegate_invocation import invocation_state
+    from ouroboros.execution_domain import registration_engine
+
+    named, _, duty = registration_snapshot(drive, row.project_id, row)
+    creators = [run.invocation_id for run in named.values()
+                if run.project_owned and registration_engine(run) == registration_engine(row)]
+    if duty:
+        creators.append(str(duty.get("invocation_id") or ""))
+    own = {(row.task_id, seat["operation_id"], seat["seat_id"]) for seat in seats
+           if seat.get("operation_id") and seat.get("seat_id")}
+    starts = [invocation_state(drive, token) or {} for token in creators]
+    return bool(starts) and all(
+        (start.get("task_id"), start.get("operation_id"), start.get("slot_id")) in own for start in starts)
+
+
+def retire_review_registrations(drive, record):
+    """The wrapper has no periodic duty: before taking receipts, ask once more for each registration this panel created
+    and an ended seat used, also while another seat keeps the wave open. The shared policy decides
+    (``delegate_registration_policy.review_use``): a saved answer or a run its own store confirmed absent lets go, while
+    an unsaved answer, an unknown start and every other reader still hold. No live-task census is known here, even on a
+    reused drive."""
+    from contextlib import closing
+    import logging
+
+    from ouroboros import delegate_custody as custody
+    from ouroboros.claudexor_daemon import read_owned_gateway
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_invocation import operation_record, invocation_state
+    from ouroboros.execution_domain import registration_engine, run_gateway
+    from ouroboros.observability import read_call_manifest
+    from ouroboros.review_seat_outcome import recover_review_source
+    from ouroboros.tools.review_multi_model import review_request_task_id
+
+    log = logging.getLogger(__name__)
+    if not record or record.get("task_id"):
+        return
+    seats, ended = record.get("rows") or [], {}
+    for seat in seats:
+        try:
+            operation, seat_id = str(seat.get("operation_id") or ""), str(seat.get("seat_id") or "")
+            start = operation_record(drive, operation, seat_id) if operation and seat_id else None
+            if start and start.get("state") == "failed_definite" and not start.get("run_id"):
+                run_id = ((seat.get("outcome") or {}).get("usage_ref") or {}).get("delegated_run_id")
+                bound = run(drive, run_id) if run_id else None
+                token = bound.invocation_id if bound else ""
+                if not run_id:
+                    # The first refusal stays in the operation index. Before the ledger names the next run,
+                    # only this seat's own producer can identify the retry. Its token is a lookup, not a release.
+                    owner = review_request_task_id(None)
+                    try:
+                        manifest, _ = read_call_manifest(drive, task_id=owner, call_id=f"{operation}_error")
+                    except FileNotFoundError:
+                        continue
+                    binding = _object(manifest.get("review_operation_binding"))
+                    if (binding.get("task_id"), binding.get("slot_id"), binding.get("operation_id")) != (owner, seat_id, operation):
+                        continue
+                    token = str(binding.get("pending_invocation_id") or "")
+                state = invocation_state(drive, token) if token else None
+                start = {**state, "invocation_id": token} if state else None
+            row = run(drive, start["run_id"]) if start and start.get("state") == "started" and start.get("run_id") else None
+            if not (row and row.review_owned and row.settled
+                    and row.task_id == review_request_task_id(None) and row.invocation_id
+                    and row.invocation_id == start.get("invocation_id") and start.get("task_id") == row.task_id
+                    and (start.get("operation_id"), start.get("slot_id")) == (operation, seat_id)
+                    and (row.request_event.get("operation_id"), row.request_event.get("slot_id")) == (operation, seat_id)):
+                continue
+            absent = bool(row.closed_absent_store_id and row.closed_absent_store_id == row.daemon_store_id)
+            if not absent and (record.get("state") != "settled"
+                               or seat.get("operation_state") not in ("settled", "late_settled")):
+                continue
+            if not absent:
+                try:
+                    recover_review_source(drive, row)
+                except OSError:
+                    pass  # the locked release decision reports the still-owed read
+            if row.project_id and not row.project_persistent and row.registration_outcome in ("", "kept"):
+                ended[registration_engine(row), row.project_id] = row
+        except Exception:
+            log.warning("Review registration cleanup deferred", exc_info=True)
+    for row in ended.values():  # one decision per registration, after every seat's own evidence is saved
+        try:
+            if _created_by_panel(drive, row, seats):
+                with closing(run_gateway(row, read_owned_gateway)) as gateway:
+                    if not custody.retire_project(drive, gateway, row):
+                        log.warning("Review %s: its registration is still in use and was kept", row.run_id)
+        except Exception:
+            log.warning("Review registration cleanup deferred", exc_info=True)
 
 
 def read_session_runs(drive_root: pathlib.Path) -> dict | None:

@@ -362,7 +362,7 @@ def test_a_live_process_under_an_unproven_identity_is_never_signalled(tmp_path, 
             del record["fingerprint"]
             record["host_command_sha256"] = "0" * 64
         path.write_text(json.dumps(record), encoding="utf-8")
-        monkeypatch.setattr(executor, "_kill_host_pid", lambda _pid: pytest.fail("unproven identity signalled"))
+        monkeypatch.setattr(executor, "_kill_host_pid", lambda *_a, **_kw: pytest.fail("unproven identity signalled"))
         outcome = owned_shutdown.stop_owned_work(data)
         assert proc.poll() is None
         if measurable:

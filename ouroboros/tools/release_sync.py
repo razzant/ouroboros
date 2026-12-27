@@ -295,7 +295,8 @@ def release_asset_download_url(
     *,
     repository: str = _PUBLIC_REPOSITORY,
 ) -> str:
-    """Return an immutable direct URL for one release-bound installer."""
+    """Return an immutable direct URL for one release-bound installer. Never ``/releases/latest/download/``: GitHub's
+    ``latest`` passes over prereleases, so such a link would lead to another version than the text beside it."""
     normalized_version = str(version).strip()
     return (
         f"https://github.com/{repository}/releases/download/v{normalized_version}/"

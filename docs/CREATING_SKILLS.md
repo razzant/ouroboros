@@ -827,6 +827,11 @@ mcp_servers: [{"id": "chrome_browser", "title": "Chrome (shared tab)", "entry": 
 
 Both lists use the same fields. Unknown keys or an ID repeated anywhere reject the manifest.
 
+What a server sends as `instructions` stands in a request only up to the first blank line after
+a finished sentence, unless the person has the server's schemas ready from the start. The rest
+reaches the mind with the schemas or the first answer, if the request has room for it, so begin with
+the rule that changes a call.
+
 - `id` (required) names every tool as `mcp_<id>__<tool>`. Use up to 24 lowercase
   letters and digits joined by single underscores.
 - `entry` (required) is a relative file path within the reviewed, hashed payload.
@@ -840,6 +845,8 @@ Both lists use the same fields. Unknown keys or an ID repeated anywhere reject t
 - `title` names the server in Extensions (default `id`).
 - `task_session` and `browser_policy` control call lifetime (DEVELOPMENT §12).
   `browser_policy` requires `task_session: true`.
+- `window_preview_mcp_server` names the declared `task_session` server whose
+  window pictures the Window panel may show; others omit it.
 - On the service host, a skill-declared `task_session` can check immediate
   Stop before each independent effect. The host supplies the loopback
   `OUROBOROS_MCP_STEP_STOP` address and `OUROBOROS_MCP_STEP_STOP_TOKEN`.
@@ -2417,7 +2424,8 @@ Companion framing and call doors: `CLIENT_CONTRACT.md`, “Live Conversation”.
 ```python
 def register(api):
     # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. Unpinned extension tools
-    # appear in Block B `## Connections` with full descriptions and are callable from round one via
+    # appear in Block B `## Connections` with full descriptions (a small window that needs the room for memory
+    # shows their names) and are callable from round one via
     # call_tool(name, arguments); enable_tools("<skill name>") returns their full schemas in text
     # without changing the request's tools array (owners may pin a skill via OUROBOROS_STANDING_TOOLS).
     api.register_tool(

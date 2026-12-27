@@ -282,8 +282,11 @@ function installNativeQuote(win) {
 
 // Select text lets touch devices use their own word handles on this row. Keeping the mode while the
 // reader adjusts (or makes a fresh long press) matters on engines that don't show handles for a scripted range.
-export function bindExcerptAction({ feed, present, choose }) {
+export function bindExcerptAction({ feed, present: drawn, choose }) {
     const doc = feed.ownerDocument, win = doc.defaultView;
+    const roomRoot = feed.closest('.page, .chat-instance-panel');  // what covers the room says so there (room_retire.js `cover`)
+    // A covered room can live on, a passage in it still selected. Its command floats over the whole page, so it waits.
+    const present = () => drawn() && !roomRoot?.hasAttribute('data-covered');
     let button = null, candidate = null, touchHost = null, touchBody = null, pressing = false, secondary = false;
     installNativeQuote(win);
     const clearClaim = () => { if (nativeClaims.get(win)?.feed === feed) nativeClaims.delete(win); };
@@ -368,6 +371,7 @@ export function bindExcerptAction({ feed, present, choose }) {
         if (event.key === 'Escape') { hide(); leaveTouch(); }
     }
     const pageChanged = () => { hide(); leaveTouch(); clearClaim(); };
+    roomRoot?.addEventListener('ouro:room-covered', pageChanged);
     win?.addEventListener?.('ouro:page-shown', pageChanged);
     win?.addEventListener?.('pagehide', pageChanged);
     doc.addEventListener('selectionchange', refresh);
@@ -437,6 +441,7 @@ export function bindExcerptAction({ feed, present, choose }) {
         },
         destroy() {
             pageChanged();
+            roomRoot?.removeEventListener('ouro:room-covered', pageChanged);
             win?.removeEventListener?.('ouro:page-shown', pageChanged);
             win?.removeEventListener?.('pagehide', pageChanged);
             doc.removeEventListener('selectionchange', refresh);

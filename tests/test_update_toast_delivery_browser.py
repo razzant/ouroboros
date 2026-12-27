@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
+from tests._notice_churn import CHURN_WATCH
 
 subscription_ui = setup_browser.subscription_ui  # the shared static-server + engine fixture (imports register it here)
 
@@ -424,16 +425,6 @@ OPEN_DIALOG = """() => {
     return dialog.open;
 }"""
 CLOSE_DIALOG = "() => { const dialog = document.getElementById('probe-sheet'); dialog.close(); dialog.remove(); }"
-# Counts what a waiting arrival costs the page: notices added to the column and the opportunities it is given.
-CHURN_WATCH = """() => {
-    window.__churn = { added: 0, opportunities: 0 };
-    const stack = document.getElementById('toast-stack');
-    new MutationObserver((records) => {
-        for (const r of records) window.__churn.added += r.addedNodes.length;
-    }).observe(stack, { childList: true });
-    window.addEventListener('ouro:toast-held', (e) => { if (e.detail?.held === false) window.__churn.opportunities += 1; });
-    return true;
-}"""
 # Whether the live arrival's words and Update lie whole inside the column's visible window, measured on screen.
 READABLE = """() => {
     const stack = document.getElementById('toast-stack');
@@ -766,7 +757,7 @@ def test_update_toast_in_a_window_with_no_room_is_not_seen_until_room_returns(to
     base, sha = _sha("0"), _sha("e")
     state = {"status": _idle(base)}
     posts: list = []
-    context = _context(toast_ui, viewport={"width": 375, "height": 85})
+    context = _context(toast_ui, viewport={"width": 375, "height": 60})  # the room's own bar takes it whole
     try:
         tab = _open_page(toast_ui, context, state, posts)
         page = tab["page"]

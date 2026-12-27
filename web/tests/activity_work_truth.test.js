@@ -120,18 +120,29 @@ test('an incomplete work projection never proves the Activity list empty (#3428)
     activity.destroy();
 });
 
-test('Activity rechecks each work control against accepted state before queue repaint', async (t) => {
-    const { setup } = await import('./dashboard_dom_fixture.js');
-    const { closeTaskControlMenu } = await import('../modules/task_control_menu.js');
-    const previousObserver = globalThis.IntersectionObserver;
-    let activity;
-    t.after(() => { closeTaskControlMenu(); activity?.destroy(); globalThis.IntersectionObserver = previousObserver; });
-    const { mount, routes, calls, ws, document, window } = setup(t);
-    const create = document.createElement;
+/** Gives the page what a task's real menu needs of it (boxes, a viewport, its watcher). `press(button)` opens and answers it. */
+function menusOf(t, { mount, document, window }) {
+    const previousObserver = globalThis.IntersectionObserver, create = document.createElement;
+    t.after(() => { globalThis.IntersectionObserver = previousObserver; });
     const rect = () => ({ top: 40, left: 40, right: 160, bottom: 70, width: 120, height: 30 });
     document.createElement = (tag) => Object.assign(create(tag), { getBoundingClientRect: rect, style: { setProperty() {} } });
     Object.assign(window, { innerWidth: 1024, innerHeight: 768, clearTimeout: globalThis.clearTimeout });
     globalThis.IntersectionObserver = class { observe() {} takeRecords() { return []; } disconnect() {} };
+    const menu = () => document.body.querySelector('.task-control-menu');
+    return { menu, press: async (button) => {
+        button.getBoundingClientRect = rect;
+        await mount.fire('click', { target: button });
+        return menu();
+    } };
+}
+
+test('Activity rechecks each work control against accepted state before queue repaint', async (t) => {
+    const { setup } = await import('./dashboard_dom_fixture.js');
+    const { closeTaskControlMenu } = await import('../modules/task_control_menu.js');
+    let activity;
+    t.after(() => { closeTaskControlMenu(); activity?.destroy(); });
+    const { mount, routes, calls, ws, document, window } = setup(t);
+    const { menu, press } = menusOf(t, { mount, document, window });
 
     const response = (data) => ({ ok: true, status: 200, json: async () => data });
     const queueUrl = '/api/tasks?queue_only=1';
@@ -151,16 +162,12 @@ test('Activity rechecks each work control against accepted state before queue re
     for (const { target } of stops) routes.set(`/api/tasks/${target}/cancel`, response({ ok: true }));
     activity = initActivity({ mount, ws });
     const anchor = () => mount.querySelector('[data-tail-work="report-work"]');
-    const menu = () => document.body.querySelector('.task-control-menu');
     const settle = () => new Promise((resolve) => setImmediate(resolve));
 
     const pressDuringRefresh = async (action, expected) => {
         routes.set('/api/state', state('prior-one', 'Initial state'));
         await activity.refresh();
-        const button = anchor();
-        button.getBoundingClientRect = rect;
-        await mount.fire('click', { target: button });
-        const portal = menu();
+        const button = anchor(), portal = await press(button);
         const item = portal?.querySelectorAll('[role="menuitem"]').find((row) => row.dataset.taskControl === action);
         assert.ok(item, `${action} is offered in the original menu`);
 
@@ -318,4 +325,180 @@ test('Background shows a wake reason as a value, never in the text the page over
         assert.ok(sub().textContent.includes(value), `${bg.status}: the reason is shown`);
         assert.ok(!offered(sub()).includes(value), `${bg.status}: the overlay is never offered it`);
     }
+});
+
+// Left open, Activity follows the state the page reads anyway (state_snapshots.js): the page's own reader and sequencer
+// bring every body here, with no refresh, focus or page event of Activity's own.
+const QUEUE = '/api/tasks?queue_only=1';
+const busy = (id, name, extra = {}) => ({ ...work('working', 'none', running, STOP), work_id: id, name, because: [], tails: [],
+    episode: { task_id: id, live: true }, members: { ids: [id], states: { [id]: { activity: 'working', transition: 'none' } } }, ...extra });
+const REPORT = busy('report', 'Quarterly report'), LETTER = busy('letter', 'Letter'), NOTES = busy('notes', 'Release notes');
+
+async function openActivity(t, first) {
+    const { setup } = await import('./dashboard_dom_fixture.js');
+    const { createStateSnapshotSequencer, readStateSnapshot } = await import('../modules/state_snapshots.js');
+    const { closeTaskControlMenu: closeMenu } = await import('../modules/task_control_menu.js');
+    let activity;
+    t.after(() => { closeMenu(); activity.destroy(); });
+    const { mount, routes, calls, ws, document, window } = setup(t);
+    const snapshots = createStateSnapshotSequencer(() => {});
+    const reply = (data) => ({ ok: true, status: 200, json: async () => structuredClone(data) });
+    const settle = async () => { for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    let state, queue, held = null;
+    // What the server knows now: its works and the rows of its published queue.
+    const say = ({ works, rows = works, ...extra }) => {
+        state = { supervisor_ready: true, works_complete: true, active_chat_activities: [], active_chat_activities_complete: true,
+            bg_consciousness_enabled: false, running_count: rows.length, pending_count: 0, works, ...extra };
+        queue = { queue: { pending: [], running: rows.map((row) => ({ id: row.work_id, attempt: 1, type: 'task', 
+            task: { id: row.work_id, suggested_name: row.name } })) } };
+    };
+    const sent = (data) => { if (!data) throw new TypeError('offline'); return reply(data); };
+    say(first);
+    routes.set('/api/state', async () => sent(state));
+    routes.set(QUEUE, () => { const now = queue; return held ? new Promise((go) => { held.push(() => go(reply(now))); }) : Promise.resolve(now).then(sent); });
+    routes.set('/api/schedules', reply({ tasks: [] }));
+    routes.set('/api/services/kept', reply({ services: [], complete: true }));
+    routes.set('/api/tasks/report', reply({ status: 'running' }));
+    activity = initActivity({ mount, ws, stateSnapshots: snapshots });
+    await activity.refresh();
+    calls.length = 0;
+    const section = mount.querySelector('[data-activity-section="queue"]');
+    return { activity, mount, ws, document, window, calls, section, settle, say, closeMenu,
+        rows: () => section.querySelectorAll('.activity-row').map((row) => ['.activity-name', '.activity-sub'].map((part) => row.querySelector(part).textContent).join(': ')),
+        status: () => section.querySelector('.activity-read-status').textContent,
+        asked: () => calls.filter((url) => url === QUEUE).length,
+        /** One state read of the page lands with `next` (null: it fails); `unread` leaves the queue unreadable. */
+        hear: async (next, { unread = false } = {}) => {
+            if (next) say(next); else state = null;
+            if (unread) queue = null;
+            await readStateSnapshot(snapshots, snapshots.begin());
+            await settle();
+        },
+        /** The page asks for its state now and hears this answer only when the returned call lets it land. */
+        slowState: (next) => {
+            say(next);
+            let land;
+            const now = state, gate = new Promise((go) => { land = go; }), route = routes.get('/api/state');
+            routes.set('/api/state', () => gate.then(() => reply(now)));
+            const read = readStateSnapshot(snapshots, snapshots.begin());
+            routes.set('/api/state', route);
+            return async () => { land(); await read; await settle(); };
+        },
+        /** Queue reads wait from here on; `answer(n)` lets the oldest n go, each with the rows of the moment it was asked. */
+        hold: () => { held = []; },
+        answer: async (n = 1) => { held.splice(0, n).forEach((go) => go()); await settle(); } };
+}
+
+test('left open, Activity looks again at every state while something works, once more after it stopped, and then no more', async (t) => {
+    const page = await openActivity(t, { works: [] });
+    await page.hear({ works: [] });
+    assert.equal(page.asked(), 0, 'nothing works: nothing is asked');
+    await page.hear({ works: [REPORT] });
+    assert.deepEqual([page.rows(), page.asked()], [['Quarterly report: Working'], 1]);
+    await page.hear({ works: [{ ...REPORT, because: [{ code: 'no_progress', text: 'No recorded progress' }] }] });
+    assert.deepEqual([page.rows(), page.asked()], [['Quarterly report: Working · No recorded progress'], 2]);
+    await page.hear({ works: [] });
+    assert.match(page.section.textContent, /Nothing running or queued\./);
+    await page.hear({ works: [] });
+    assert.equal(page.asked(), 3);
+    assert.deepEqual(page.calls.filter((url) => url !== QUEUE), Array(5).fill('/api/state'),
+        'schedules and kept services keep their own reads, and no state is read but the page’s own');
+});
+
+test('one queue read at a time: the states that come meanwhile make one more, and an answer is drawn with the newest of them', async (t) => {
+    const page = await openActivity(t, { works: [REPORT] });
+    page.hold();
+    await page.hear({ works: [REPORT, LETTER] });
+    await page.hear({ works: [REPORT, LETTER, NOTES] });
+    await page.hear({ works: [{ ...LETTER, activity: 'waiting' }], rows: [LETTER] });
+    assert.deepEqual([page.asked(), page.section.getAttribute('aria-busy')], [1, 'true']);
+    await page.answer();
+    assert.deepEqual([page.rows().at(-1), page.asked()], ['Letter: Waiting', 2], 'the row its rows still name says what is true by now');
+    await page.answer();
+    assert.deepEqual([page.rows(), page.asked(), page.section.hasAttribute('aria-busy')], [['Letter: Waiting'], 2, false]);
+});
+
+test('a read that fails ends no work: the rows stay, and the next good state looks', async (t) => {
+    const page = await openActivity(t, { works: [REPORT] });
+    await page.hear(null);
+    assert.deepEqual([page.rows(), page.asked(), page.status()], [['Quarterly report: Working'], 0, '']);
+    await page.hear({ works: [] }, { unread: true });
+    assert.deepEqual([page.rows(), page.asked()], [['Quarterly report: Working'], 1]);
+    assert.match(page.status(), /^Could not refresh\. Previously loaded values shown/);
+    await page.hear({ works: [] });
+    assert.deepEqual([page.rows(), page.asked(), page.status()], [[], 2, '']);
+});
+
+test('a closed socket, a host still starting or a list cut short never says that nothing runs over rows that stood', async (t) => {
+    const page = await openActivity(t, { works: [REPORT] });
+    const online = page.ws.isConnected;
+    for (const [what, gap] of [['the socket is down', {}], ['still starting', { supervisor_ready: false }], ['works left out', { works_complete: false }]]) {
+        if (what === 'the socket is down') page.ws.isConnected = () => false;
+        await page.hear({ works: [], ...gap });
+        assert.deepEqual(page.rows(), ['Quarterly report: Working'], what);
+        assert.match(page.status(), /^Could not refresh\./, what);
+        await page.activity.refresh();
+        assert.deepEqual(page.rows(), ['Quarterly report: Working'], `${what}: nor does a full refresh`);
+        page.ws.isConnected = online;
+    }
+    await page.hear({ works: [] });
+    assert.deepEqual([page.rows(), page.status()], [[], '']);
+    assert.match(page.section.textContent, /Nothing running or queued\./);
+});
+
+test('a full refresh takes the place of the read on its way, and a state it is newer than never draws over it', async (t) => {
+    const page = await openActivity(t, { works: [REPORT] });
+    page.hold();
+    await page.hear({ works: [REPORT, LETTER] });
+    page.say({ works: [LETTER] });
+    const refreshed = page.activity.refresh();
+    await page.settle();
+    await page.answer();
+    assert.deepEqual(page.rows(), ['Quarterly report: Working'], 'the older answer draws nothing');
+    await page.answer();
+    await refreshed;
+    assert.deepEqual([page.rows(), page.asked()], [['Letter: Working'], 2]);
+    // The page asked for a state before this refresh and hears it after: the refresh knew more.
+    const late = page.slowState({ works: [REPORT] });
+    page.say({ works: [NOTES] });
+    const again = page.activity.refresh();
+    await page.settle();
+    await page.answer();
+    await again;
+    await late();
+    await page.answer();
+    assert.deepEqual(page.rows(), ['Release notes: Working']);
+    // A work that only a refresh saw is no row for good.
+    await page.hear({ works: [] });
+    await page.answer();
+    assert.deepEqual(page.rows(), []);
+});
+
+test('an open menu and its row stay under the pointer: what comes meanwhile is drawn by the first state after it closes', async (t) => {
+    const offered = busy('report', 'Quarterly report', { controls: ['pause', 'stop'].map((action) => ({ action, target: 'report', scope: 'cascade' })) });
+    const page = await openActivity(t, { works: [LETTER, offered] }), { press } = menusOf(t, page);
+    const openMenu = async () => assert.ok(await press(page.section.querySelector('[data-act][data-id="report"]')), 'its menu is open');
+    await openMenu();
+    await page.hear({ works: [offered] });  // the work above it ends
+    assert.deepEqual([page.rows(), page.asked()], [['Letter: Working', 'Quarterly report: Working'], 0]);
+    page.closeMenu();
+    await page.hear({ works: [offered] });
+    assert.deepEqual([page.rows(), page.asked()], [['Quarterly report: Working'], 1]);
+    // Opened while the queue is being read again, it holds its row as well.
+    page.hold();
+    await page.hear({ works: [NOTES, offered] });
+    await openMenu();
+    await page.answer();
+    assert.deepEqual([page.rows(), page.section.hasAttribute('aria-busy')], [['Quarterly report: Working'], false]);
+    page.closeMenu();
+    await page.hear({ works: [NOTES, offered] });
+    await page.answer();
+    assert.deepEqual([page.rows(), page.asked()], [['Release notes: Working', 'Quarterly report: Working'], 3]);
+});
+
+test('out of sight Activity asks for nothing', async (t) => {
+    const page = await openActivity(t, { works: [REPORT] });
+    page.mount.getClientRects = () => [];
+    await page.hear({ works: [] });
+    assert.deepEqual([page.rows(), page.asked()], [['Quarterly report: Working'], 0]);
 });

@@ -10,7 +10,9 @@ from math import ceil
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
+from tests._notice_churn import CHURN_WATCH
 from tests._phone_room_shared import VIEWPORT, history
+from tests._shell_navigation import CROWD, NEED, open_drawer, open_nav, open_project
 from tests.settings_browser_helpers import open_settings
 from tests.test_design_system_gate_browser import PROJECTS, rest, save_evidence, seed_page, settle
 from tests.test_update_toast_delivery_browser import RECORD, WRITE_RECORD
@@ -298,6 +300,7 @@ def test_two_kept_warnings_are_reached_whole_by_wheel_and_keyboard(toast_ui, tmp
     facts = {}
     try:
         _two_kept_warnings(page)
+        facts['corner'] = _bar_corner(page)
         wide = (width, height) == WIDE
         for theme in ('dark', 'light'):
             page.emulate_media(color_scheme=theme)
@@ -307,7 +310,7 @@ def test_two_kept_warnings_are_reached_whole_by_wheel_and_keyboard(toast_ui, tmp
             _assert_edges(start, CLEAR if wide else BELOW, CLEAR)
             setup_browser.capture(page, f'{name}-{theme}')
         first = start['toasts'][0]
-        assert abs(first['top'] - 76) < 0.5, start
+        assert abs(first['top'] - facts['corner']) < 1, facts
         if wide:
             assert start['scroll_end'] == 0 and start['role'] is None, start
             assert all(abs(width - 18 - t['right']) < 0.5 and _shown(t, start) and _shown(t['close'], start)
@@ -2295,8 +2298,11 @@ def test_the_pages_hold_and_the_rooms_withdrawal_do_not_fight(toast_ui, tmp_path
         page.close()
 
 
-# The ordinary browser fixture has no host top inset: the unshifted CSS corner is 76px (style.css .toast-stack).
-BROWSER_CORNER = 76
+def _bar_corner(page):
+    """The page notices' own corner in Main, read from its bar alone: one step (--space-2) under where the bar ends."""
+    return page.evaluate("""() => document.querySelector('#page-chat > .app-page-header').getBoundingClientRect().bottom
+        + parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--space-2'))""")
+
 
 # The search sheet, the composer's field (the column's edges), the page's stack and the separate in-feed gap.
 SEARCH_AND_STACK = """() => { const box = (el) => (el && !el.hidden && el.getClientRects().length ? el.getBoundingClientRect().toJSON() : null);
@@ -2340,6 +2346,7 @@ def test_page_notices_stand_below_an_open_search_and_the_rooms_news_waits_under_
         rest(page)
         # Compare one notice on both sides. With Search closed, the in-feed failure and gap still reserve room.
         facts['own'] = page.evaluate(SEARCH_AND_STACK)
+        facts['corner'] = _bar_corner(page)
         page.locator('#chat-messages').get_by_role('button', name='Retry loading messages').wait_for()
         setup_browser.capture(page, f'{name}-docked-retry')
         _search(page)
@@ -2357,7 +2364,7 @@ def test_page_notices_stand_below_an_open_search_and_the_rooms_news_waits_under_
     own, sheet, field = facts['own']['stack'], facts['open']['sheet'], facts['open']['field']
     trailing = (sheet['right'] - field['right']) if direction == 'ltr' else (sheet['left'] - field['left'])
     assert abs(trailing) <= 1, ('the sheet at the trailing end of the column', direction, facts)
-    natural = {**own, 'top': BROWSER_CORNER, 'bottom': BROWSER_CORNER + own['height']}
+    natural = {**own, 'top': facts['corner'], 'bottom': facts['corner'] + own['height']}
     assert _crosses(natural, sheet), ('the unshifted column would cross Search', facts)
     assert 'Some saved history could not be loaded.' in facts['with_news']['notices'], facts
     for shown in (facts['without_news'], facts['open']):
@@ -2755,7 +2762,7 @@ def test_a_sparse_history_note_reserves_only_a_real_gap(toast_ui, tmp_path, miss
     note = page.locator('#chat-messages .chat-load-older-note')
     note.wait_for()
     assert note.inner_text() == (HISTORY_GAP if missing else 'Beginning of saved history')
-    corner = BROWSER_CORNER  # no stack yet; the beginning control measures this corner after show
+    corner = _bar_corner(page)  # no stack yet; the beginning control measures this corner after show
     _notice(page, NEWS['short'][0])
     rest(page)
     layout = {**page.evaluate(PLACED), 'edge': page.evaluate(HISTORY_EDGE), 'corner': corner}
@@ -2791,6 +2798,7 @@ def test_dismissing_the_widest_notice_gives_back_the_corner_in_one_move(toast_ui
         _notice(page, ' '.join([wide] * 8))
         _notice(page, 'Done')
         rest(page)
+        facts['corner'] = _bar_corner(page)
         facts['edge'] = page.evaluate(HISTORY_EDGE)
         facts['before'] = _read(page)
         facts['during'] = page.locator(STACK).evaluate("""async stack => {
@@ -2813,13 +2821,13 @@ def test_dismissing_the_widest_notice_gives_back_the_corner_in_one_move(toast_ui
     finally:
         save_evidence(tmp_path, name, facts)
         page.close()
-    edge, before, after = facts['edge'], facts['before'], facts['after']
-    natural = {**before, 'top': BROWSER_CORNER, 'bottom': BROWSER_CORNER + before['height']}
+    edge, before, after, corner = facts['edge'], facts['before'], facts['after'], facts['corner']
+    natural = {**before, 'top': corner, 'bottom': corner + before['height']}
     assert edge['reached'] and _crosses(natural, edge['note']), ('the wide column needs the gap', facts)
-    assert before['top'] >= edge['note']['bottom'] - 0.5 and before['top'] > BROWSER_CORNER + 1, facts
+    assert before['top'] >= edge['note']['bottom'] - 0.5 and before['top'] > corner + 1, facts
     assert len(after['toasts']) == 1 and after['left'] >= edge['note']['right'], ('the narrower column clears it', facts)
     final = after['toasts'][0]['top']
-    assert final == pytest.approx(BROWSER_CORNER, abs=1), facts
+    assert final == pytest.approx(corner, abs=1), facts
     tops, starts = facts['during']['tops'], facts['during']['starts']
     if reduce:
         assert not starts and tops == pytest.approx([final] * len(tops), abs=0.5), ('NOTICE_GAP_DISMISS_AT_ONCE', facts)
@@ -2844,7 +2852,7 @@ def test_a_scrolled_history_gap_does_not_claim_the_column_below_search(toast_ui,
     _notice(page, 'The November conversation is ready to read.', action=True)
     rest(page)
     name = f'toast-search-history-scroll-{direction}-{toast_ui["engine"]}'
-    corner = BROWSER_CORNER  # before either Search or the in-feed gap lowers it
+    corner = _bar_corner(page)  # before either Search or the in-feed gap lowers it
     measured = {'corner': corner}
     _search(page, 'reeds')
 
@@ -3857,7 +3865,7 @@ def test_page_notices_follow_an_open_search_that_moves_with_its_room(toast_ui, t
     facts = {}
     try:
         page.evaluate(SIDEBAR, '260px')
-        _notice(page, 'A page notice.')
+        _notice(page, 'The document is ready.')  # it reaches the search itself; a shorter one stands beside it
         page.evaluate(FRAMES)
         facts['own'] = page.evaluate(PLACED)
         _search(page)
@@ -3872,10 +3880,10 @@ def test_page_notices_follow_an_open_search_that_moves_with_its_room(toast_ui, t
     finally:
         save_evidence(tmp_path, name, facts)
         page.close()
-    own = facts['own']['stack']
-    assert not _crossing(facts['narrow']['sheet'], own), ('the case: with a narrow sidebar they stand apart', facts)
+    own, alone = facts['own']['stack'], facts['own']['notices'][0]['box']
+    assert not _crossing(facts['narrow']['sheet'], alone), ('the case: with a narrow sidebar they stand apart', facts)
     assert facts['narrow']['stack']['top'] == pytest.approx(own['top'], abs=0.5), facts
-    assert _crossing(facts['wide']['sheet'], own), ('the case: a wider sidebar slides the sheet under the corner', facts)
+    assert _crossing(facts['wide']['sheet'], alone), ('the case: a wider sidebar slides the sheet under the notice itself', facts)
     assert facts['wide']['sheet']['width'] == pytest.approx(facts['narrow']['sheet']['width'], abs=0.5), facts
     assert facts['wide']['stack']['top'] >= facts['wide']['sheet']['bottom'], ('the notice stands below the moved sheet', facts)
     assert facts['narrow_again']['stack']['top'] == pytest.approx(own['top'], abs=0.5), ('back at its corner', facts)
@@ -4098,7 +4106,7 @@ def test_a_search_covered_by_a_project_holds_no_notice(toast_ui, tmp_path):
     facts = {}
     try:
         page.evaluate(SIDEBAR, '520px')
-        _notice(page, 'A page notice.')
+        _notice(page, 'The document is ready.')  # it reaches the search itself; a shorter one stands beside it
         page.evaluate(FRAMES)
         facts['own'] = page.evaluate(PLACED)
         _search(page)
@@ -4142,9 +4150,9 @@ STILL_LAYER = {'push': "() => window.__ouroLayers.push({ id: 'still', el: docume
 
 @pytest.mark.parametrize('layer', ['drawer', 'still'])
 def test_a_notice_that_came_behind_the_drawer_stands_below_the_search_after_back(toast_ui, tmp_path, layer):
-    """A notice that arrives while the phone's drawer (or any modal layer) makes the room inert stands at its corner;
-    once Back returns the room, it stands below the room's open search, whose close it never covers (toast.js re-reads
-    a layer's inert, the one sign of the room's return where nothing slides)."""
+    """A notice that arrives while a modal layer makes the room inert stands at its corner, over the phone's drawer
+    under the drawer's first row; once Back returns the room, it stands below the room's open search, whose close it
+    never covers (toast.js re-reads a layer's inert, the one sign of the room's return where nothing slides)."""
     page = _room(toast_ui, 390, 844, saved=history([]))
     name = f'toast-after-drawer-{layer}-{toast_ui["engine"]}'
     facts = {}
@@ -4161,6 +4169,7 @@ def test_a_notice_that_came_behind_the_drawer_stands_below_the_search_after_back
         _notice(page, 'A page notice.')
         page.evaluate(FRAMES)
         facts['drawer'] = page.evaluate(PLACED)
+        facts['head'] = page.locator('#primary-sidebar .nav-projects-header').bounding_box()
         if layer == 'drawer':
             page.keyboard.press('Escape')
         else:
@@ -4175,8 +4184,538 @@ def test_a_notice_that_came_behind_the_drawer_stands_below_the_search_after_back
         save_evidence(tmp_path, name, facts)
         page.close()
     back = facts['back']
-    assert facts['drawer']['stack']['top'] == pytest.approx(facts['own']['stack']['top'], abs=0.5), (
-        'the room inert behind the layer: the notice at its own corner', facts)
+    corner = facts['head']['y'] + facts['head']['height'] + 8 if layer == 'drawer' else facts['own']['stack']['top']
+    assert facts['drawer']['stack']['top'] == pytest.approx(corner, abs=1), (
+        'the room inert behind the layer: the notice under the bar in front', facts)
     assert back['sheet'], ('the search stays open behind the drawer', facts)
     assert back['stack']['top'] >= back['sheet']['bottom'], ('below the search once the room is back', facts)
     assert back['close']['hit'], ("the search's close takes its press", facts)
+
+
+# The rows of controls in front (`bars`; `end` is None where none is drawn), the column under them, and every control
+# seen in those rows that a press at its centre does not reach because a notice lies there.
+UNDER_BARS = """(bars) => {
+    const rows = bars.flatMap((bar) => [...document.querySelectorAll(bar)]).filter((el) => el.offsetHeight > 1 && el.getClientRects().length);
+    const stack = document.getElementById('toast-stack').getBoundingClientRect();
+    const toast = document.querySelector('#toast-stack .toast').getBoundingClientRect();
+    const controls = rows.flatMap((row) => [...row.querySelectorAll('button, a[href], input, [role="tab"]')]).filter((el) => {
+        const r = el.getBoundingClientRect(); return r.width > 1 && r.height > 1 && !el.closest('[inert]'); });
+    return { end: rows.length ? Math.max(...rows.map((row) => row.getBoundingClientRect().bottom)) : null, controls: controls.length,
+        step: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--space-2')),
+        stack: { top: stack.top, bottom: stack.bottom }, toast: { top: toast.top, left: toast.left, right: toast.right, bottom: toast.bottom },
+        covered: controls.filter((el) => { const r = el.getBoundingClientRect();
+            return Boolean(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('.toast')); })
+            .map((el) => el.getAttribute('aria-label') || el.textContent.trim() || el.id) }; }"""
+# Where the page's column stands while no bar is measured (style.css .toast-stack; no host inset here).
+UNMEASURED = 76
+DESK, HAND = (1440, 900), (390, 844)
+
+
+def _serve_notes(page, writes=None):
+    """The home folder as the server lists it, its own path the first crumb, with one file; `writes` takes what Save sends."""
+    def saved(route):
+        writes.append(route.request.post_data_json)
+        route.fulfill(json={'path': 'notes.md', 'name': 'notes.md', 'display_path': '/home/notes.md', 'size': 14})
+
+    page.route('**/api/files/list*', lambda route: route.fulfill(json={
+        'root_path': '/home', 'path': '.', 'display_path': '/home', 'parent_path': '.', 'breadcrumb': [{'name': '/home', 'path': '.'}],
+        'entries': [{'name': 'notes.md', 'path': 'notes.md', 'type': 'file', 'size': 14}]}))
+    page.route('**/api/files/read?*', lambda route: route.fulfill(json={
+        'path': 'notes.md', 'name': 'notes.md', 'display_path': '/home/notes.md', 'root_path': '/home', 'is_text': True,
+        'content': 'Reading notes.', 'size': 14, 'truncated': False}))
+    if writes is not None:
+        page.route('**/api/files/write', saved)
+    # Files read its list as the page loaded, before these answers: it reads it again.
+    page.locator('#files-refresh').evaluate('(button) => button.click()')
+    page.locator('.files-entry').filter(has_text='notes.md').wait_for(state='attached')
+    page.locator('#page-files .files-crumb').wait_for(state='attached')
+
+
+def _open_notes(page):
+    """The served file open for editing in Files, under its folder's crumbs."""
+    # By keyboard: on a phone a notice may lie over the first row of the list, which scrolls.
+    page.locator('.files-entry').filter(has_text='notes.md').press('Enter')
+    page.locator('#files-download').wait_for()
+    assert page.locator('#page-files .files-crumb').is_visible()
+
+
+@pytest.mark.parametrize('reduce', [False, True], ids=['motion', 'reduced'])
+@pytest.mark.parametrize('width,height', [DESK, HAND], ids=['desktop', 'phone'])
+def test_one_standing_notice_follows_the_bar_in_front_and_covers_none_of_its_controls(toast_ui, tmp_path, width, height, reduce):
+    """The owner's correction (25.12): a page notice stood at one height whatever bar was in front. One standing notice
+    goes with the owner from Main through the neighbouring places, an open file, a Project and the phone's drawer, and
+    stands one step under each one's bar, or under the row of controls below it that it would cover; all of them keep
+    their press. With reduced motion too, where no transition's end says that a place came."""
+    page = _room(toast_ui, width, height, saved=history([]))
+    _serve_notes(page)
+    if reduce:
+        page.emulate_media(reduced_motion='reduce')
+    phone = width < 720
+    name = f'toast-under-bars-{toast_ui["engine"]}-{"phone" if phone else "desktop"}{"-reduced" if reduce else ""}'
+    facts = {}
+
+    def stands(place, *bars):
+        rest(page)
+        page.evaluate(FRAMES)
+        facts[place] = page.evaluate(UNDER_BARS, list(bars))
+        setup_browser.capture(page, f'{name}-{place}')
+
+    def bar(place):
+        return f'#page-{place} > .app-page-header'
+
+    try:
+        _notice(page, 'The November conversation is ready to read.', action=True)
+        stands('main', bar('chat'))
+        if phone:
+            open_drawer(page)
+            stands('drawer', '#primary-sidebar .nav-projects-header')
+            page.keyboard.press('Escape')
+            stands('after-drawer', bar('chat'))
+        open_project(page)
+        stands('project', '#project-panel > .app-page-header')
+        page.keyboard.press('Escape')
+        page.wait_for_function("() => window.__ouroLayers.top() !== 'project'")
+        stands('after-project', bar('chat'))
+        # The bar itself grows in place (a host's late inset, a second line): the notice goes with its end.
+        main_bar = page.locator('#page-chat > .app-page-header')
+        main_bar.evaluate("(bar) => { bar.style.paddingTop = '40px'; }")
+        stands('taller', bar('chat'))
+        main_bar.evaluate("(bar) => { bar.style.paddingTop = ''; }")
+        # A wide window keeps Skills' search over its list. On a phone Settings' search heads its own list right under the
+        # bar, and Files' filter lies beside its folder's path.
+        under = {'skills': ['#page-skills .skills-search-chrome .ui-search'], 'settings': ['#page-settings .settings-search'],
+                 'files': ['.files-band .ui-search'] if phone else []}
+        for place in ('dashboard', 'widgets', 'skills', 'settings', 'files'):
+            open_nav(page, place)
+            stands(place, bar(place), *under.get(place, []))
+        _open_notes(page)
+        # On a phone this notice ends above Save and Download: it stands under the bar, over the folder's path.
+        actions = '#page-files .files-preview-actions'
+        stands('file', bar('files'), *([] if phone else [actions]))
+        facts['file']['actions'] = page.evaluate(UNDER_BARS, [actions])
+        if phone:  # over the drawer the notice lies across the middle of Main's card, clear of its picture
+            open_nav(page, 'widgets')
+            open_drawer(page)
+            page.locator('#primary-sidebar .nav-row-main .nav-ouro-ava').click()
+            page.locator('#page-chat.active').wait_for()
+        else:
+            open_nav(page, 'chat')
+        stands('back-in-main', bar('chat'))
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    for place, seen in facts.items():
+        assert seen['end'] is not None, ('the case: every place draws its bar', place, facts)
+        # On the desktop the bars of Dashboard and Widgets hold the place's name alone.
+        assert seen['controls'] or (place in ('dashboard', 'widgets') and not phone), ('the case: a bar with its controls', place, facts)
+        assert seen['toast']['top'] == pytest.approx(seen['end'] + seen['step'], abs=1.5), ('NOTICE_UNDER_THE_BAR', place, facts)
+        assert not seen['covered'], ('NOTICE_LEAVES_THE_BAR_ITS_PRESSES', place, facts)
+    assert facts['main']['toast']['top'] < UNMEASURED - 5, ('nearer than the one old height', facts)
+    if not phone:
+        assert facts['skills']['end'] > facts['settings']['end'] + 1, ("the case: Skills' search stands under its bar", facts)
+        assert facts['file']['end'] > facts['files']['end'] + 1, ('the case: an open file adds its own row', facts)
+    assert facts['file']['actions']['controls'] and not facts['file']['actions']['covered'], ('NOTICE_LEAVES_A_FILE_ITS_ACTIONS', facts)
+    assert facts['taller']['end'] > facts['main']['end'] + 5, ('the case: the bar grew', facts)
+    assert facts['back-in-main']['toast']['top'] == pytest.approx(facts['main']['toast']['top'], abs=1), facts
+
+
+def test_the_answer_to_a_skills_switch_leaves_the_first_card_its_controls(toast_ui, tmp_path):
+    """A skill's switch is answered by a short notice, which stands under the search field. Every read of the page is answered
+    here, so no warning lowers its cards and the first one stands as high as it can: its switch and menu keep their presses."""
+    page = _room(toast_ui, *DESK, saved=history([]))
+    page.route('**/api/state', lambda route: route.fulfill(json={
+        'sha': '', 'supervisor_ready': True, 'active_chat_activities': [], 'projects': [], 'project_chat_ids': [],
+        'github_token_configured': False}))
+    page.route('**/api/skills/lifecycle-queue*', lambda route: route.fulfill(json={'events': []}))
+    name, facts, card = f'toast-over-skills-{toast_ui["engine"]}', {}, '#page-skills .skills-installed-card'
+    try:
+        open_nav(page, 'skills')
+        with page.expect_response('**/api/skills/lifecycle-queue*'):
+            page.locator('#page-skills > .app-page-header button:visible', has_text='Refresh').first.click()
+        page.locator(card).first.wait_for()
+        _notice(page, 'gate_skill is off')
+        rest(page)
+        page.evaluate(FRAMES)
+        facts['search'] = page.evaluate(UNDER_BARS, ['#page-skills .skills-search-chrome .ui-search'])
+        facts['card'] = page.evaluate(UNDER_BARS, [card])
+        facts['warning'] = (page.locator('#skills-status').text_content() or '').strip()
+        setup_browser.capture(page, name)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    search = facts['search']
+    assert not facts['warning'], ('the case: every read was answered', facts)
+    assert facts['card']['controls'] and not facts['card']['covered'], ('NOTICE_LEAVES_THE_FIRST_SKILL_ITS_CONTROLS', facts)
+    assert search['toast']['top'] == pytest.approx(search['end'] + search['step'], abs=1.5), ('NOTICE_UNDER_THE_SEARCH', facts)
+
+
+def test_a_surface_ending_just_under_the_bar_lowers_the_notice_and_gives_its_place_back(toast_ui, tmp_path):
+    """What ends between the notice's own place and the one it used to stand at counts: the column is measured where the
+    bar ends, steps below such a surface, and stands under the bar again once the surface has gone."""
+    page = _room(toast_ui, *DESK, saved=history([]))
+    name, facts = f'toast-low-surface-{toast_ui["engine"]}', {}
+    try:
+        _notice(page, 'The November conversation is ready to read.', action=True)
+        rest(page)
+        facts['corner'] = _bar_corner(page)
+        facts['own'] = page.locator(STACK).bounding_box()
+        facts['surface'] = page.evaluate("""async (corner) => {
+            const { noticesBelow } = await import('/static/modules/toast.js');
+            const strip = document.createElement('div');
+            Object.assign(strip.style, { position: 'absolute', zIndex: 5, top: `${corner - 6}px`, height: '14px', right: 0, width: '420px' });
+            document.getElementById('page-chat').append(strip);
+            window.__strip = strip;
+            noticesBelow(strip, { flow: true });
+            return strip.getBoundingClientRect().toJSON();
+        }""", facts['corner'])
+        rest(page)
+        page.evaluate(FRAMES)
+        facts['below'] = page.locator(STACK).bounding_box()
+        page.evaluate("() => { window.__strip.style.display = 'none'; }")
+        page.evaluate(FRAMES)
+        facts['back'] = page.locator(STACK).bounding_box()
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    assert facts['corner'] < facts['surface']['bottom'] < UNMEASURED, ('the case: it ends short of the old place', facts)
+    assert facts['own']['y'] == pytest.approx(facts['corner'], abs=1), ('NOTICE_UNDER_THE_BAR', facts)
+    assert facts['below']['y'] == pytest.approx(facts['surface']['bottom'] + 8, abs=1.5), ('NOTICE_BELOW_A_LOW_SURFACE', facts)
+    assert facts['back']['y'] == pytest.approx(facts['corner'], abs=1), ('NOTICE_RETURNS_UNDER_THE_BAR', facts)
+
+
+@pytest.mark.parametrize('tall', [False, True], ids=['words', 'tall'])
+@pytest.mark.parametrize('width,height', [DESK, HAND], ids=['desktop', 'phone'])
+def test_an_open_files_save_takes_its_press_under_a_standing_notice(toast_ui, tmp_path, width, height, tall):
+    """Save and Download head an open file under the page's bar and its folder's path. A kept notice that would reach them
+    stands below them and goes with them when the file's name takes another line; on a phone a short one ends above them
+    and stands under the bar, over the path."""
+    page = _room(toast_ui, width, height, saved=history([]))
+    phone, writes, facts = width < 720, [], {}
+    name = f'toast-file-save-{toast_ui["engine"]}-{"phone" if phone else "desktop"}-{"tall" if tall else "words"}'
+    _serve_notes(page, writes)
+
+    def read(case):
+        page.evaluate(FRAMES)
+        facts[case] = {'actions': page.evaluate(UNDER_BARS, ['#page-files .files-preview-actions']),
+                       'bars': page.evaluate(UNDER_BARS, ['#page-files > .app-page-header'])}
+        setup_browser.capture(page, f'{name}-{case}')
+
+    try:
+        _notice(page, 'The November conversation is ready to read.' + (
+            ' It holds the notes about the harbour, the tide tables and the photographs from the autumn walk along the shore.'
+            ' The pictures of the lighthouse lie in a folder of their own.' if tall else ''),
+            action=tall)
+        open_nav(page, 'files')
+        _open_notes(page)
+        rest(page)
+        read('file')
+        # A name that takes more lines moves the actions on a phone without resizing them.
+        page.locator('.files-preview-path').evaluate("(el) => { el.textContent = '/home/a long folder name/'.repeat(8); }")
+        read('longer-name')
+        page.locator('.files-editor').press_sequentially('x')
+        assert page.locator(f'{STACK} .toast').is_visible()
+        page.locator('#files-save').click()
+        page.locator('#files-preview-status').filter(has_text='Saved.').wait_for()
+        assert len(writes) == 1 and 'x' in writes[0]['content'], writes
+        assert page.locator(f'{STACK} .toast').is_visible()
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    for case, seen in facts.items():
+        row = seen['bars' if phone and not tall else 'actions']
+        assert row['toast']['top'] == pytest.approx(row['end'] + row['step'], abs=1.5), ('NOTICE_CLEAR_OF_THE_ACTIONS', case, facts)
+        assert not seen['bars']['covered'] and not seen['actions']['covered'], (case, facts)
+    moved = facts['longer-name']['actions']['end'] - facts['file']['actions']['end']
+    assert moved > 5 if phone else abs(moved) <= 1, ('the case: the name moved the actions on a phone', facts)
+
+
+# The column's last notice closed: where it stood, then frame by frame until it has gone, with the column's top and, of the
+# notices that stay, the first one's place in the window's layout (its glide's own transform left out).
+CLOSE_LAST = """async () => { const stack = document.getElementById('toast-stack'), all = [...stack.querySelectorAll('.toast')];
+    const leaving = all.at(-1), stays = all.length > 1 ? all[0] : null;
+    const look = () => { const r = leaving.getBoundingClientRect(), s = stack.getBoundingClientRect();
+        return { left: r.left, top: r.top, width: r.width, shown: r.left >= s.left && r.right <= s.right, column: s.top,
+            stays: stays && s.top + stays.offsetTop }; };
+    const frames = [look()];
+    leaving.querySelector('.toast-dismiss').click();
+    while (leaving.isConnected && frames.length < 60) { frames.push(look()); await new Promise((r) => requestAnimationFrame(r)); }
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return { frames, after: stays && stays.getBoundingClientRect().top, gone: !leaving.isConnected }; }"""
+
+
+def test_of_two_notices_the_one_left_takes_its_place_at_once_and_the_last_fades_where_it_stood(toast_ui, tmp_path):
+    """Two notices reach an open file's Save, so they stand below its row. One closed, the other fits above that row: its
+    place is under the bar from the press on, not after the closed one has faded. Closed last, it fades where it stood."""
+    page = _room(toast_ui, 1120, 800, saved=history([]))
+    _serve_notes(page)
+    name, facts = f'toast-one-of-two-{toast_ui["engine"]}', {}
+    try:
+        open_nav(page, 'files')
+        page.locator('.files-entry').filter(has_text='notes.md').press('Enter')
+        page.locator('#files-download').wait_for()
+        # The row stands low enough for one notice above it and not for two, as under a long folder's path, and within
+        # the room the column keeps for that one's shadow, where a closed notice still counted holds the other down.
+        page.locator('#page-files .files-preview-actions').evaluate("(row) => { row.style.marginTop = '50px'; }")
+        _notice(page, 'The document is ready.', action=True)
+        rest(page)
+        page.evaluate(FRAMES)
+        facts['alone'] = page.evaluate(UNDER_BARS, ['#page-files > .app-page-header'])
+        _notice(page, 'The November conversation is ready to read, and so are its pictures.', action=True)
+        rest(page)
+        page.evaluate(FRAMES)
+        facts['two'] = page.evaluate(UNDER_BARS, ['#page-files .files-preview-actions'])
+        setup_browser.capture(page, f'{name}-two')
+        facts['first'] = page.evaluate(CLOSE_LAST)
+        rest(page)
+        setup_browser.capture(page, f'{name}-one')
+        facts['last'] = page.evaluate(CLOSE_LAST)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    own = facts['alone']['end'] + facts['alone']['step']
+    assert facts['alone']['toast']['top'] == pytest.approx(own, abs=1.5), ('the case: one fits above the row', facts)
+    assert facts['two']['toast']['top'] == pytest.approx(facts['two']['end'] + facts['two']['step'], abs=1.5), ('the case: two do not', facts)
+    first, last = facts['first'], facts['last']
+    assert first['gone'] and last['gone'] and len(first['frames']) > 3 and len(last['frames']) > 3, facts
+    for frame in first['frames'][1:]:
+        assert frame['stays'] == pytest.approx(own, abs=1.5), ('NOTICE_LEFT_TAKES_ITS_PLACE_AT_ONCE', frame, facts)
+    for kind, seen in (('one of two', first), ('last', last)):
+        for frame in seen['frames'][1:]:
+            # The fade itself sinks 8 px (style.css toast-out).
+            assert frame['left'] == pytest.approx(seen['frames'][0]['left'], abs=1) \
+                and -1 <= frame['top'] - seen['frames'][0]['top'] <= 9, ('NOTICE_FADES_WHERE_IT_STOOD', kind, frame, facts)
+    assert all(frame['shown'] for frame in last['frames']), ('NOTICE_FADES_WHERE_IT_STOOD', facts)
+
+
+# The filter over a folder's files and what a press takes at its end by the notices, with the column as it stands there.
+FILTER = """() => { const field = document.querySelector('#page-files .ui-search'), row = field.getBoundingClientRect();
+    const stack = document.getElementById('toast-stack'), s = stack.getBoundingClientRect(), t = stack.querySelector('.toast').getBoundingClientRect();
+    const hit = document.elementFromPoint(row.right - 6, row.top + row.height / 2);
+    return { row: { left: row.left, right: row.right, top: row.top, bottom: row.bottom }, cut: stack.hasAttribute('tabindex'),
+        column: { left: s.left, top: s.top, bottom: s.bottom }, toast: { left: t.left, top: t.top, bottom: t.bottom },
+        held: stack.hasAttribute('data-held'), takes: field.contains(hit) }; }"""
+
+
+def test_a_notice_goes_round_only_what_it_would_cover_itself(toast_ui, tmp_path):
+    """Beside Files' filter the notice ends clear of it and stands under the bar: the empty room of its shadow takes no
+    press and covers nothing. Its words cut, the column scrolls and takes every press over it: all of it clears the filter."""
+    page = _room(toast_ui, 1120, 800, saved=history([]))
+    _serve_notes(page)
+    name, facts = f'toast-beside-filter-{toast_ui["engine"]}', {}
+    try:
+        open_nav(page, 'files')
+        _notice(page, LONG_NEWS)
+        rest(page)
+        page.evaluate(FRAMES)
+        facts['corner'] = page.evaluate(UNDER_BARS, ['#page-files > .app-page-header'])
+        facts['whole'] = page.evaluate(FILTER)
+        setup_browser.capture(page, name)
+        page.set_viewport_size({'width': 1120, 'height': int(facts['whole']['toast']['bottom']) + 10})
+        rest(page)
+        page.evaluate(FRAMES)
+        facts['cut'] = page.evaluate(FILTER)
+        setup_browser.capture(page, f'{name}-cut')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    whole, cut = facts['whole'], facts['cut']
+    assert whole['column']['left'] < whole['row']['right'] < whole['toast']['left'], ('the case: only the shadow reaches it', facts)
+    assert whole['toast']['top'] == pytest.approx(facts['corner']['end'] + facts['corner']['step'], abs=1.5), ('NOTICE_STAYS_BESIDE_THE_FILTER', facts)
+    assert whole['toast']['top'] < whole['row']['bottom'] and whole['toast']['bottom'] > whole['row']['top'], ('the case: side by side', facts)
+    assert not whole['cut'] and whole['takes'], facts
+    assert cut['cut'] and not cut['held'] and cut['column']['left'] < cut['row']['right'], ('the case: a scrolling column in sight reaches it', facts)
+    assert cut['takes'] and cut['column']['top'] >= cut['row']['bottom'], ('SCROLLING_COLUMN_CLEARS_THE_FILTER', facts)
+
+
+# A timed notice whose own time is told by its length, so each start of it is counted.
+OWN_TIME = """() => { const set = window.setTimeout.bind(window); window.__started = 0;
+    window.setTimeout = (fn, ms, ...rest) => { if (ms === 77777) window.__started += 1; return set(fn, ms, ...rest); }; }"""
+STANDS = """() => { const stack = document.getElementById('toast-stack'), kept = stack.querySelector('.toast:not(:has(.toast-action))');
+    return { ...window.__churn, held: stack.hasAttribute('data-held'), started: window.__started,
+        top: kept && stack.getBoundingClientRect().top + kept.offsetTop, notices: stack.querySelectorAll('.toast:not(.is-hiding)').length }; }"""
+
+
+@pytest.mark.parametrize('height', [380, 280], ids=['cut', 'no-room'])
+def test_an_update_with_no_room_beside_a_standing_notice_is_tried_once(toast_ui, tmp_path, height):
+    """A low phone with a file open: a short notice fits above Save and Download, an update's beside it does not, nor do
+    both below that row. The update is tried once and waits: the first notice keeps its place and its time, and the next
+    try comes with a change of the window or of the notices."""
+    page = _room(toast_ui, HAND[0], height, f'({OWN_TIME})()', saved=history([]))
+    _serve_notes(page)
+    name, facts = f'toast-update-tried-once-{toast_ui["engine"]}-{height}', {}
+    arrival = page.locator(f'{STACK} .toast:not(.is-hiding)', has_text='An update to Ouroboros is available')
+
+    def offer(sha):
+        page.evaluate("([sha]) => window.__testAnnounce.sync(sha, { channel: 'development' })", [sha * 40])
+
+    try:
+        page.evaluate("""async () => { const { createUpdateAnnouncement } = await import('/static/modules/update_announcement.js');
+            window.__testAnnounce = createUpdateAnnouncement({ openUpdates() {} }); }""")
+        open_nav(page, 'files')
+        _open_notes(page)
+        page.evaluate("""async () => { const { showToast } = await import('/static/modules/toast.js');
+            showToast('The document is ready.', 'info', { ttl: 77777, haptic: false }); }""")
+        rest(page)
+        page.evaluate(FRAMES)
+        page.evaluate(CHURN_WATCH)
+        facts['before'] = page.evaluate(STANDS)
+        offer('a')
+        page.wait_for_function('() => window.__churn.added > 0')
+        page.wait_for_timeout(500)
+        facts['waiting'] = page.evaluate(STANDS)
+        setup_browser.capture(page, name)
+        # A window as short, a little narrower: one try, no more.
+        page.set_viewport_size({'width': HAND[0] - 10, 'height': height})
+        page.wait_for_timeout(400)
+        facts['narrower'] = page.evaluate(STANDS)
+        page.set_viewport_size({'width': HAND[0], 'height': HAND[1]})
+        arrival.wait_for()
+        rest(page)
+        facts['tall'] = page.evaluate(STANDS)
+        # The neighbour gone, its place is the update's.
+        arrival.locator('.toast-dismiss').click()
+        arrival.wait_for(state='detached')
+        page.set_viewport_size({'width': HAND[0], 'height': height})
+        rest(page)
+        offer('b')
+        page.wait_for_timeout(300)
+        facts['again'] = page.evaluate(STANDS)
+        page.locator(f'{STACK} .toast-dismiss').click()
+        page.wait_for_timeout(500)
+        facts['neighbour-gone'] = {**page.evaluate(STANDS), 'shown': arrival.count()}
+        page.evaluate('() => window.__testAnnounce.dispose()')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    before, waiting, narrower = facts['before'], facts['waiting'], facts['narrower']
+    assert waiting['added'] == 1 and waiting['opportunities'] == 0, ('UPDATE_TRIED_ONCE', facts)
+    assert narrower['added'] <= 2 and narrower['opportunities'] <= 1, ('UPDATE_TRIED_ONCE_PER_CHANGE', facts)
+    for seen in (waiting, narrower):
+        assert seen['top'] == pytest.approx(before['top'], abs=1) and not seen['held'], ('NOTICE_KEEPS_ITS_PLACE', facts)
+        assert seen['started'] == before['started'] == 1, ('NOTICE_KEEPS_ITS_TIME', facts)
+    assert facts['tall']['notices'] == 2, ('UPDATE_SHOWN_IN_A_TALLER_WINDOW', facts)
+    assert facts['again']['notices'] == 1 and facts['neighbour-gone']['shown'] == 1, ('UPDATE_SHOWN_IN_THE_FREED_PLACE', facts)
+
+
+def test_an_update_takes_the_place_a_long_notice_left(toast_ui, tmp_path):
+    """A low phone with a file open: a long notice goes under Save and Download, and the update beside it has to wait. That
+    notice closed, the update fits over the row by itself and comes at once, with no change of the window."""
+    page = _room(toast_ui, HAND[0], 350, saved=history([]))
+    _serve_notes(page)
+    name, facts, actions = f'toast-update-after-long-{toast_ui["engine"]}', {}, '#page-files .files-preview-actions'
+    arrival = page.locator(f'{STACK} .toast:not(.is-hiding)', has_text='An update to Ouroboros is available')
+    try:
+        page.evaluate("""async () => { const { createUpdateAnnouncement } = await import('/static/modules/update_announcement.js');
+            window.__testAnnounce = createUpdateAnnouncement({ openUpdates() {} }); }""")
+        open_nav(page, 'files')
+        _open_notes(page)
+        _notice(page, 'The November conversation came over with every file it had. ' * 5)
+        rest(page)
+        facts['long'] = page.evaluate(UNDER_BARS, [actions])
+        # The offer is tried once its saved record has been read. That try has to come, and find no room, before the × is pressed.
+        page.evaluate("""() => { new MutationObserver((rows) => { window.__offerTried ||= rows.some((row) => [...row.addedNodes]
+            .some((node) => /an update to ouroboros/i.test(node.textContent))); })
+            .observe(document.getElementById('toast-stack'), { childList: true }); }""")
+        page.evaluate("() => window.__testAnnounce.sync('c'.repeat(40), { channel: 'development' })")
+        page.wait_for_function('() => window.__offerTried')
+        rest(page)
+        facts['waiting'] = arrival.count()
+        page.locator(f'{STACK} .toast-dismiss').click()
+        arrival.wait_for()
+        rest(page)
+        facts['by-itself'] = page.evaluate(UNDER_BARS, [actions])
+        setup_browser.capture(page, name)
+        page.evaluate('() => window.__testAnnounce.dispose()')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    long, alone = facts['long'], facts['by-itself']
+    assert long['toast']['top'] >= long['end'] and facts['waiting'] == 0, ('the case: under the row, with no room beside it', facts)
+    assert alone['toast']['bottom'] <= alone['end'] and not alone['covered'], ('UPDATE_OVER_THE_ROW_BY_ITSELF', facts)
+
+
+def test_a_refused_pin_is_said_in_the_drawer_beside_the_controls_it_leaves_free(toast_ui, tmp_path):
+    """A Pin of the first Project the host refused is said at once over the open drawer. While it shows, a mouse still
+    reaches Find a project, +, the same row's Pin (a second request goes out) and the notice's own ×."""
+    page = _room(toast_ui, *HAND, saved=history([]), touch=False)
+    writes = []
+
+    def refuse(route):
+        writes.append(route.request.post_data_json)
+        route.fulfill(status=503, json={'error': 'Synthetic write outage'})
+
+    page.route('**/api/projects/gate-0/update', refuse)
+    failures = page.locator(f'{STACK} .toast:not(.is-hiding)').filter(has_text='Could not save project pin')
+    first = page.locator('.nav-project-item[data-nav-project-id="gate-0"]')
+    name = f'toast-pin-refused-{toast_ui["engine"]}'
+    try:
+        open_drawer(page)
+        rest(page)
+        first.locator('.nav-project-row').hover()
+        first.locator('.nav-project-pin').click()
+        failures.first.wait_for()
+        rest(page)
+        setup_browser.capture(page, name)
+        page.locator('.nav-find-input').click()
+        assert page.evaluate("document.activeElement.matches('.nav-find-input')") and failures.count() == 1
+        first.locator('.nav-project-row').hover()
+        first.locator('.nav-project-pin').click()
+        page.wait_for_function("() => document.querySelectorAll('#toast-stack .toast:not(.is-hiding)').length === 2")
+        assert writes == [{'pinned': True}] * 2, writes
+        page.locator('#nav-projects-add').click()
+        page.locator('[data-np-name]').wait_for()
+        page.keyboard.press('Escape')
+        page.locator('[data-np-name]').wait_for(state='detached')
+        for left in (1, 0):
+            failures.first.locator('.toast-dismiss').click()
+            page.wait_for_function("(n) => document.querySelectorAll('#toast-stack .toast:not(.is-hiding)').length === n", arg=left)
+    finally:
+        page.close()
+
+
+# The drawer's column and its first row, with the column's one notice where it shows.
+READ_ON = """() => {
+    const side = document.getElementById('primary-sidebar'), row = side.querySelector('.nav-projects-header').getBoundingClientRect();
+    const toast = document.querySelector('#toast-stack .toast:not(.is-hiding)')?.getBoundingClientRect();
+    return { scrolled: side.scrollTop, head: getComputedStyle(side.querySelector('.sidebar-head')).position, row: row.bottom,
+        screen: { width: visualViewport.width, height: visualViewport.height },
+        toast: toast ? { top: toast.top, left: toast.left, right: toast.right, bottom: toast.bottom } : null }; }"""
+
+
+def test_a_refused_pin_far_down_a_low_drawer_stands_whole_on_the_screen(toast_ui, tmp_path):
+    """In a window too low for the drawer's head and one Project the head goes with the list. A Pin refused far down that
+    list is still said whole on the screen, a step under where the drawer's first row stands before any scroll, and its
+    × takes the press."""
+    page = _room(toast_ui, *HAND, saved=history([]), touch=False)
+    page.route('**/api/projects/gate-12/update',
+               lambda route: route.fulfill(status=503, json={'error': 'Synthetic write outage'}))
+    failure = page.locator(f'{STACK} .toast:not(.is-hiding)').filter(has_text='Could not save project pin')
+    project = page.locator('.nav-project-item[data-nav-project-id="gate-12"]')
+    name, facts = f'toast-low-drawer-{toast_ui["engine"]}', {}
+    try:
+        open_drawer(page)
+        rest(page)
+        page.set_viewport_size({'width': HAND[0], 'height': int(page.evaluate(NEED)) - 8})
+        page.wait_for_function(CROWD)
+        rest(page)
+        page.evaluate("() => { document.getElementById('primary-sidebar').scrollTop = 0; }")
+        facts['start'] = page.evaluate(READ_ON)
+        project.locator('.nav-project-row').hover()
+        project.locator('.nav-project-pin').click()
+        failure.wait_for()
+        rest(page)
+        page.evaluate(FRAMES)
+        facts['crowd'] = page.evaluate(CROWD)
+        facts['said'] = page.evaluate(READ_ON)
+        setup_browser.capture(page, name)
+        failure.locator('.toast-dismiss').click()
+        failure.wait_for(state='detached')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    start, said = facts['start'], facts['said']
+    assert facts['crowd'] and said['head'] == 'static', ('the case: the head goes with the list', facts)
+    assert start['scrolled'] == 0 and said['scrolled'] > 0 and said['row'] < 0, ('the case: the first row is read past', facts)
+    assert said['toast']['top'] == pytest.approx(start['row'] + 8, abs=1.5), ('NOTICE_KEEPS_ITS_PLACE', facts)
+    assert said['toast']['top'] >= 0 and said['toast']['bottom'] <= said['screen']['height'], ('NOTICE_WHOLE_ON_SCREEN', facts)
+    assert said['toast']['left'] >= 0 and said['toast']['right'] <= said['screen']['width'], ('NOTICE_WHOLE_ON_SCREEN', facts)

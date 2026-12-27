@@ -25,8 +25,8 @@ from tests._delegated_transport_shared import (  # noqa: F401 -- autouse transpo
     _owned_gateway_uses_each_test_transport,
 )
 from tests._review_session_route_shared import fake_route  # noqa: F401 -- thread_gateway's fixture
+from tests._writable_review_shared import author  # noqa: F401
 from tests.test_delegate_body_collection import money, started, terminal  # noqa: F401
-from tests.test_review_checking import author  # noqa: F401
 from tests.test_review_thread_checking import _run, thread_gateway  # noqa: F401
 
 JOB, RUN = "job-74ac4b509812", "run-c6cd4df3fc3a"

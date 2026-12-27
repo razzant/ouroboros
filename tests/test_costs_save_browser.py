@@ -4,7 +4,8 @@ The real SPA and the shared HTTP client in Chromium and WebKit, the Dashboard's 
 answered per scenario: typing a limit sends nothing, leaving its field (Tab or Enter) posts exactly that key, and the
 row's result line, on a line of its own under the row's words and field, says what happened. No timer ends it (the browser clock moves
 past any acknowledgement time). A refusal keeps the typed text and says the server's sentence; a value below the setup
-contract's floor is refused in the row and never sent. Undo re-posts the old value with its token. A refresh of the tab
+contract's floor is refused in the row and never sent. Undo re-posts the old value with its token. Escape puts the saved
+value back into a field typed in or refused and posts nothing. A refresh of the tab
 writes a fresh value only into a field the owner is not in. Light and dark, phone and window, and the 320 x 640 floor
 without sideways scrolling.
 
@@ -161,6 +162,12 @@ def test_leaving_a_limit_saves_it_and_its_row_says_what_happened(costs_ui, theme
     page.fill(f"#setting-{TOTAL}", "20")
     assert _line(page, TOTAL) == ["", ""]
     assert _fits(page) == {"page": True, "card": True, "inside": True}
+    # Escape gives the typed field and the refused one their saved values back, and leaving them then sends nothing.
+    for key, saved in ((TOTAL, "200"), (ROUNDS, "")):
+        page.press(f"#setting-{key}", "Escape")
+        assert page.input_value(f"#setting-{key}") == saved, key
+        page.press(f"#setting-{key}", "Tab")
+        assert _line(page, key) == ["", ""], key
     assert len(saves) == 4 and not answers
 
 

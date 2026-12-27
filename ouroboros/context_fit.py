@@ -41,6 +41,7 @@ from ouroboros import context_budget, density_identity
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 from ouroboros.context_window import WindowRecord, resolve_window, route_observation_scope
 from ouroboros.response_limits import preparation_limit
+from ouroboros.start_frames import TOOL_FRAMES, _prefer_first_contact, framed, lighter_start
 from ouroboros.window_learning import asked_low, fresh_route_tool_frames, holds_low_start, started_in_nano
 from ouroboros.context_timing import adopt, another_pass, apart, counted, timed, timed_section
 
@@ -169,6 +170,7 @@ class ContextFitPlan:
     requested_load_window: Optional[int] = None  # the selected physical load, including Auto (0)
     route_api_surface: str = ""
     start_standing_pins: Optional[Tuple[str, ...]] = None  # install pins captured at start time
+    tool_frame: str = ""  # what of the tools' texts stepped aside for my memory in a small window (``start_frames.TOOL_FRAMES``)
     # A local Nano start's own priced forms (``local_index_form.StartPrice``), carried to the
     # send that accepts this view; None where no such start priced them.
     start_index_forms: Optional[Any] = field(default=None, compare=False)
@@ -1218,85 +1220,6 @@ def restored_start(plan: Any, carried: Any) -> Any:
     return replace(plan, start=carried_start(carried), cold_sample=None) if isinstance(plan, ContextFitPlan) else plan
 
 
-def _prefer_first_contact(core, preferred, normal, forms, target, tool_schemas, limits, tool_frames=None):
-    """Choose among legal first-send frames, never put a soft hint into WindowRecord or a floor allowance.
-
-    The start keeps its own mode (Max, or the Low a known window or the owner chose): ordinary memory folding
-    pays what the ordinary view exceeds below the refused size of that wire (``first_contact_limits``); a directly
-    required handbook and its note are no memory's debt, though every physical comparison counts them. Where my
-    human's Max at its folded tellings still stands above a refused Max size that a Body-Map-at-its-parts send
-    followed, the start is Low, temporarily, for the window: the same tellings, the Map at its parts and addresses,
-    every tool kept (BIBLE P1: the Map steps down before my memory goes below a telling). That frame is walked as
-    Low, so its facts, its floor note and a later selection in it are Low's and name the refusal, never a window that
-    did not fit. It is taken only below every size this wire refused. A fold must also save the ordinary view's
-    reclaim margin. The note names the planned connection, even if a later route keeps the shown view. Unchanged
-    returns ``normal``."""
-    from ouroboros.context_measurement import BOOK_NOTE_KEY
-    from ouroboros.context_window import text_chat_rows
-    from ouroboros.llm_openai_compatible import _OpenAICompatibleLaneMixin, project_route_system
-    from ouroboros.memory_floor import TEMPORARY_LOW
-    from ouroboros.tool_policy import select_tool_schemas
-
-    def raw(contents, mode):
-        system, _facts, data = contents[mode]
-        rows = _request_rows(system, core.user_content_json, core.supplementary_messages_json, room_data=data)
-        if not text_chat_rows(rows):
-            return 0
-        schemas, notice = (tool_frames(mode) if tool_frames else
-                           (list(select_tool_schemas(tool_schemas or [], context_mode=mode).schemas), []))
-        return bounded_prompt_tokens_for_payload({"messages": project_route_system(dict(target), [*rows, *notice]),
-                                                  "tools": schemas}, 0) if schemas else 0
-
-    def noted(contents, mode, maps=False):
-        system, facts, data = contents[mode]
-        tail = {**system[-1], "text": system[-1]["text"] + (
-            "\n\n### First-send composition\nAn earlier request was refused on the connection this first send was "
-            "composed for, so this view is smaller than its ordinary form" + (
-                f": {TEMPORARY_LOW}, the body map at its parts and addresses" if maps else "")
-            + ". The refusal stated no window.")}
-        facts = {**facts, "first_contact_preference": "maps" if maps else True}
-        if room := normal[0][mode][1].get("max_room"):
-            facts["max_room"] = {**room, "cause": "first_contact", "cuts": []} if maps else room
-        return {**contents, mode: ([*system[:-1], tail], facts, data)}
-
-    def safe(size):
-        return size - max(1, reclaim_low_water_margin(None, size))
-
-    def ordinary(size, contents, mode):
-        return size - core.required_book_tokens() - int(contents[mode][1].get(BOOK_NOTE_KEY) or 0)
-
-    contents, initial = normal
-    max_wire, before_maps, any_form = limits
-    refused = max_wire if initial == "max" else any_form
-    if (initial not in {"max", "low"} or not refused
-            or target["provider"] == "openrouter" and _OpenAICompatibleLaneMixin._openrouter_main_web_search_tool()):
-        return normal
-    goal = safe(min(refused, before_maps or refused)) if initial == "max" else safe(refused)
-    if (whole := raw(contents, initial)) <= goal:
-        return normal
-    ordinary_whole = ordinary(whole, contents, initial)
-    reclaim = safe(ordinary_whole)  # the ordinary request pays its own margin, not the required book's
-    selected, size, folds = contents, whole, False
-    lowers = initial == preferred == "max" and bool(before_maps) and not core.delegated_focus  # the Map's rung is proven
-    if (saving := ordinary_whole - goal) > 0:
-        try:
-            folded, mode = forms(start_saving=saving)
-        except MinimumViewUnfit:  # the optional fold and its own receipt must not refuse an otherwise legal start
-            folded, mode = normal
-        if mode == initial and folded[mode][1].get("floor", {}).get("runs") != contents[mode][1].get("floor", {}).get("runs"):
-            candidate = noted(folded, mode)
-            if 0 < (smaller := raw(candidate, mode)) and ordinary(smaller, candidate, mode) <= reclaim:
-                selected, size, folds = candidate, smaller, True
-    if lowers and ordinary(size, selected, initial) > safe(before_maps):
-        try:  # the Low frame's own walk: the same fold, the Map at its parts
-            lowered = noted(forms(select="low", books_rung=True, **({"start_saving": saving} if folds else {}))[0], "low", maps=True)
-        except MinimumViewUnfit:
-            lowered = None
-        if lowered and 0 < raw(lowered, "low") < min(size, any_form):
-            return lowered, "low"
-    return (selected, initial) if folds else normal
-
-
 @timed_section("fit")
 def build_context_fit_plan(
     env: Any,
@@ -1310,9 +1233,37 @@ def build_context_fit_plan(
     nano_base: Optional[Tuple[str, ...]] = None,
     tool_registry: Any = None,
 ) -> ContextFitPlan:
+    """The start a task sends: the ordinary one, or in a small window the lighter one my tellings need
+    (``start_frames.lighter_start``), built on the route answer the first one read. A restored work takes the frame of
+    tools it was saved with. ``nano_base``: a live call's own Nano tools (``_view_projections``)."""
+    def built(tool_frame: str, settled: Any = None) -> Tuple[ContextFitPlan, SimpleNamespace]:
+        view, schemas = framed(core, tool_schemas, tool_frame, tool_registry, task) if tool_frame else (core, tool_schemas)
+        plan, state = _fitted_start(env, view, task, preferred_mode=preferred_mode, route_resolver=route_resolver,
+                                    tool_schemas=schemas, reasoning_effort=reasoning_effort, nano_base=nano_base,
+                                    tool_registry=tool_registry, settled=settled)
+        return replace(plan, tool_frame=tool_frame), state
+
+    saved = (core.held_note_resume or {}).get("tool_frame") if tool_registry is not None else None
+    plan, state = built(saved if saved in TOOL_FRAMES else "")  # another version may have saved a frame I do not know
+    return lighter_start(plan, tool_schemas, tool_registry, lambda frame: built(frame, state)[0])
+
+
+def _fitted_start(
+    env: Any,
+    core: ContextCore,
+    task: Dict[str, Any],
+    *,
+    preferred_mode: str,
+    route_resolver: Callable[..., Tuple[Dict[str, Any], Any]],
+    tool_schemas: Optional[List[Dict[str, Any]]],
+    reasoning_effort: str,
+    nano_base: Optional[Tuple[str, ...]],
+    tool_registry: Any,
+    settled: Optional[SimpleNamespace],
+) -> Tuple[ContextFitPlan, SimpleNamespace]:
     """Capture route facts, choose the frame and fit one start view, measured in the shape the route's provider and the
-    first send's ``reasoning_effort`` give the request (``context_measurement._request_shapes``); ``nano_base``: a live call's own Nano
-    tools (``_view_projections``)."""
+    first send's ``reasoning_effort`` give the request (``context_measurement._request_shapes``). Returned with what it
+    read of the route; ``settled``, that state of an earlier build, gives the answer and the window without asking again."""
     requested = str(preferred_mode or "").strip().lower()
     preferred = requested if requested in {"low", "max", "nano"} else "max"
 
@@ -1361,7 +1312,8 @@ def build_context_fit_plan(
 
     def frame(route: Dict[str, Any], evidence: Any) -> SimpleNamespace:
         """What the start walk reads of one route answer: reserves, the window record, the density and the request's shape."""
-        output_reserve, working_reserve, window_basis, bound, window_record = route_window(route, evidence, preferred)
+        window = settled.window if settled else route_window(route, evidence, preferred)  # every trial fits the same one
+        output_reserve, working_reserve, window_basis, bound, window_record = window
         if (tokenizer := density_identity.route_scope(route, evidence)) != getattr(forms, "density_scope", tokenizer):
             forms.cold_sample = forms.cold_parts = None
         forms.density_scope, forms.count_model = tokenizer, route["model"]
@@ -1385,7 +1337,7 @@ def build_context_fit_plan(
         return SimpleNamespace(route=route, evidence=evidence, output_reserve=output_reserve, working_reserve=working_reserve,
                                window_basis=window_basis, bound=bound, window_record=window_record, ratio=ratio, density_scope=tokenizer,
                                known_window=window_record.usable is not None, start_limit=start_limit, cold_sample=getattr(forms, "cold_sample", None),
-                               cold_parts=getattr(forms, "cold_parts", None),
+                               cold_parts=getattr(forms, "cold_parts", None), window=window,
                                sized=(composed, offered, sized[key]), tool_frames=frames, api_surface=api, priced=priced,
                                walked=(limits, window_record.admitted_floor, output_reserve, working_reserve, ratio, tokenizer,
                                        _custom_ladder(provider, reasoning_effort, api), key[3:],
@@ -1448,8 +1400,8 @@ def build_context_fit_plan(
                            main_output_reserve_tokens, use_local=True, evidence=state.evidence))
             raise
 
-    early = isinstance(route_resolver, RouteQuestion)  # it times its own wait (``fit.route_wait``) and read
-    state = frame(*answer(lambda: route_resolver(task, allow_fetch=True) if early else timed(
+    early = settled is None and isinstance(route_resolver, RouteQuestion)  # it times its own wait (``fit.route_wait``) and read
+    state = frame(*(settled.route, settled.evidence) if settled else answer(lambda: route_resolver(task, allow_fetch=True) if early else timed(
         "fit.route", route_resolver, task, allow_fetch=True)))
     refused = None
     try:
@@ -1595,4 +1547,4 @@ def build_context_fit_plan(
         **(started_in_nano(window_record, output_reserve, state.ratio) if initial_mode == "nano" != preferred else {}),
         first_contact_normal=normal_start,
         start_index_forms=index_priced[0] if index_priced else None,
-    )
+    ), state

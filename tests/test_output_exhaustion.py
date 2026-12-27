@@ -112,8 +112,8 @@ def _events(drive_logs, kind):
     return [row for row in rows if row.get("type") == kind]
 
 
-def _call(llm, drive_logs, usage, model="openai/gpt-5.5"):
-    return call_llm_with_retry(llm, MESSAGES, model, None, "high", 3, drive_logs, "t-exhaust", 1, None, usage, "task")
+def _call(llm, drive_logs, usage, model="openai/gpt-5.5", round_idx=1):
+    return call_llm_with_retry(llm, MESSAGES, model, None, "high", 3, drive_logs, "t-exhaust", round_idx, None, usage, "task")
 
 
 # ------------------------------------------------------------------ the shared reader (B1)
@@ -300,7 +300,10 @@ def test_a_content_refusal_speaks_in_its_own_words_and_its_round_keeps_them(tmp_
     assert loop_transport.fallback_reason_text(totals, "openai/gpt-5.5") == (
         f' after {REFUSAL_WORDS} on openai/gpt-5.5. The provider said: "{sentence}"')
     bare = ({"role": "assistant", "content": ""}, {"prompt_tokens": 5, "response_finish_reason": "content_filter"})
-    assert _call(_ScriptedLLM(bare), tmp_path, totals)[0] is None
+    same_round = _ScriptedLLM(bare)
+    assert _call(same_round, tmp_path, totals, round_idx=1)[0] is None
+    assert same_round.calls == 0  # same-round refusal blocks redialing the same declined binding
+    assert _call(_ScriptedLLM(bare), tmp_path, totals, round_idx=2)[0] is None
     assert "_last_llm_provider_message" not in totals and "provider_message" not in totals[ROUND_REFUSALS_KEY][-1]
     assert loop_transport.fallback_reason_text(totals, "openai/gpt-5.5") == f" after {REFUSAL_WORDS} on openai/gpt-5.5."
 
@@ -340,17 +343,18 @@ def test_a_round_ending_on_a_content_refusal_names_it_and_never_an_outage(tmp_pa
     _result, usage, _trace = run_llm_loop(**_loop_kwargs(tmp_path, llm, notes))
 
     model = llm.requests[0]["model"]
-    [prompt] = [row["content"] for row in llm.requests[-1]["messages"] if "[PROVIDER_UNAVAILABLE]" in str(row.get("content"))]
     rows = [note for note in notes if "No usable reply" in note]
     met = f" This round's failed asks: {REFUSAL_WORDS} on {model} once."
-    assert llm.calls == 2 and ROUND_REFUSALS_KEY not in usage
+    assert ROUND_REFUSALS_KEY not in usage
     assert not any("Fallback" in note or "trying" in note for note in notes)
     if refused:
-        assert f"[PROVIDER_UNAVAILABLE] No route returned a usable response.{met} The task is being INTERRUPTED" in prompt
-        assert "outage" not in prompt and "outage" not in usage["terminal_provider_notice"]
+        assert llm.calls == 1  # content refusal skips the paid forced-final call on the refused route
+        assert "outage" not in usage["terminal_provider_notice"]
         assert usage["terminal_provider_notice"].endswith(met)
         assert rows == [f'⚠️ No usable reply after {REFUSAL_WORDS} on {model}. The provider said: "Blocked here."']
     else:
+        assert llm.calls == 2
+        [prompt] = [row["content"] for row in llm.requests[-1]["messages"] if "[PROVIDER_UNAVAILABLE]" in str(row.get("content"))]
         assert ('No route returned a usable response. The provider said: "Rejected." The task is being INTERRUPTED, not'
                 in prompt and "outage" not in prompt and "failed asks" not in prompt and rows == [])
 
@@ -635,12 +639,13 @@ def test_a_refusal_with_no_configured_route_gets_its_own_row_once(tmp_path, no_s
         tmp_path, monkeypatch, *((refusal, done) if no_fallback else (refusal, tools, done)),
         notes=notes, fallbacks=("" if no_fallback else "other/model"))
     primary, rows = llm.requests[0]["model"], [note for note in notes if note.startswith("⚠️ No usable reply")]
-    assert result == "done"
     if no_fallback:
-        assert [request["model"] for request in llm.requests] == [primary, primary]  # the forced final, nobody else
+        assert [request["model"] for request in llm.requests] == [primary]  # no paid forced-final call after refusal
+        assert REFUSAL_WORDS in result and primary in result
         assert rows == [f'⚠️ No usable reply after {REFUSAL_WORDS} on {primary}. The provider said: "Blocked here."']
         assert not any("Fallback" in note or "trying" in note for note in notes)
     else:
+        assert result == "done"
         assert rows == [] and llm.requests[1]["model"] == "other/model"
         assert any(note.startswith("⚡ Fallback: trying other/model") and "Blocked here." in note for note in notes)
 

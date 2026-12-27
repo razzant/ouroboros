@@ -22,9 +22,8 @@ from tests._review_session_route_shared import (  # noqa: F401 - autouse owned-g
     FakeGateway,
     _owned_gateway_uses_each_test_transport,
 )
-from tests.test_review_checking import author  # noqa: F401
+from tests._writable_review_shared import author, writable_engine  # noqa: F401
 from tests.test_review_checkout_lifecycle import directory_source
-from tests.test_review_session_rights import writable_engine  # noqa: F401
 from tests.test_review_thread_checking import (  # noqa: F401
     ThreadGateway,
     _run,

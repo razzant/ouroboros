@@ -20,7 +20,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
@@ -1308,6 +1307,7 @@ def test_the_monitors_health_fallback_reads_once_after_its_degraded_lead(core_se
     """Review 23.11: while the Mini App was up, a failed health check read «Retrying: Retrying health checks…». The two
     reasons the monitor words with its fallback sentence render as the degraded lead, then that sentence, once."""
     import ast
+
     from ouroboros.utils import atomic_write_json
 
     source = (Path(__file__).resolve().parents[1] / "skills/telegram/scripts/companion.py").read_text(encoding="utf-8")
@@ -1355,17 +1355,20 @@ def test_a_companion_wait_reads_as_its_cause_and_next_automatic_attempt(core_set
             monkeypatch.setattr(companion, "_VERIFY_GRACE_SEC", 0.0)
         monkeypatch.setattr(companion, "probe_public_gateway_once", AsyncMock(side_effect=[outcome] * 3))
         interruption = contextlib.nullcontext() if wait == "host_absent" else pytest.raises(companion.ShutdownRequested)
+        sidecar = companion.TelegramProxySidecar("fixture", 42, 8765)
+        context = companion._GenerationContext(
+            menu=object(), settings_observer=observer, owner=42, button_text="Ouroboros",
+            core_port=8765, status=status, stop_event=stop, server_task=server, sidecar=sidecar, pacing=pacing)
         try:
             with interruption:
                 if wait in {"registering", "host_absent"}:
+                    url = sidecar.set_public_url("https://calm-lake-1.trycloudflare.com/")
                     result = await companion._wait_for_public_verification(
-                        "https://calm-lake-1.trycloudflare.com/", object(), observer, 42, status, stop, server)
+                        url, SimpleNamespace(returncode=None), context)
                     assert result is companion._GenerationResult.RECONNECT
                 else:
                     pacing.limit_confirmed()
-                    await companion._wait_out_creation_limit(companion._GenerationContext(
-                        menu=object(), settings_observer=observer, owner=42, button_text="Ouroboros",
-                        core_port=8765, status=status, stop_event=stop, server_task=server, pacing=pacing))
+                    await companion._wait_out_creation_limit(context)
         finally:
             server.cancel()
             await asyncio.gather(server, return_exceptions=True)

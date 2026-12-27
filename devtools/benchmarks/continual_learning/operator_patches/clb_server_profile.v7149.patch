@@ -1,0 +1,243 @@
+diff --git a/src/systems/ouroboros/_docker_launcher.py b/src/systems/ouroboros/_docker_launcher.py
+index 797af959bb9..23ba4a1b5a8 100644
+--- a/src/systems/ouroboros/_docker_launcher.py
++++ b/src/systems/ouroboros/_docker_launcher.py
+@@ -26,6 +26,8 @@ import time
+ import urllib.request
+ import urllib.parse
+
++from . import _run_profile
++
+ LIVE_SETTINGS = pathlib.Path.home() / "Ouroboros" / "data" / "settings.json"
+ # Stable skill source OUTSIDE the churning Ouroboros clone (its branch can switch under us and orphan a
+ # committed skill). The bootstrap seeds skills from the FILESYSTEM, so injecting an uncommitted copy into
+@@ -118,10 +120,10 @@ class _DockerServer:
+         body = {
+             "description": description,
+             "memory_mode": memory_mode,
+-            # Explicit full-toolset pin (CC tool parity): an absent key resolves to [] on the
+-            # server today, but pinning it here guards the per-action path against any future
+-            # default drift (the live path already passes DISABLED_TOOLS explicitly).
+-            "disabled_tools": [],
++            # The launching benchmark's list; without one an explicit [] keeps the full toolset
++            # (CC tool parity), whatever the server's own default becomes.
++            "disabled_tools": _run_profile.withheld_tools(),
++            **({"allowed_resources": {"web": False}} if _run_profile.profile_requested() else {}),
+             "actor_id": "remote-driver",
+             "source": "remote-driver",
+             "timeout_sec": timeout_sec,
+@@ -445,7 +447,8 @@ class DockerOuroborosEngine:
+                 live_cfg = json.loads(LIVE_SETTINGS.read_text(encoding="utf-8"))
+             except (OSError, ValueError):
+                 live_cfg = {}
+-        cfg = self._build_isolated_settings(live_cfg, **self._overrides())
++        overrides = self._overrides()
++        cfg = _run_profile.run_settings(self, overrides) or self._build_isolated_settings(live_cfg, **overrides)
+         # stateful conditions hold ONE server across the whole sequence -> the 25 default would halt
+         # mid-run (evo ~$4/q x 40 = $160). Env-driven; raise for stateful runs.
+         if os.environ.get("CLBENCH_SCOPE_CREDENTIALS") in ("1", "true", "yes"):
+@@ -466,7 +469,8 @@ class DockerOuroborosEngine:
+                 for _n in _names:
+                     if cfg.get(_n):
+                         cfg[_n] = ""
+-        cfg["TOTAL_BUDGET"] = float(os.environ.get("OUROBOROS_TOTAL_BUDGET") or 25.0)
++        if not _run_profile.profile_requested():  # the run's own file already names its budget
++            cfg["TOTAL_BUDGET"] = float(os.environ.get("OUROBOROS_TOTAL_BUDGET") or 25.0)
+         (self._data_root / "settings.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                                        encoding="utf-8")
+         self._seed_owner_state(self._data_root)
+@@ -494,7 +498,8 @@ class DockerOuroborosEngine:
+                 env_pairs.append((_rk, _rv))
+         env_flags = []
+         for k, v in env_pairs:
+-            env_flags += ["-e", f"{k}={v}"]
++            if v or k != "OPENROUTER_API_KEY":  # a missing key stays missing, never a blank one
++                env_flags += ["-e", f"{k}={v}"]
+         # optional OpenRouter provider routing (429 mitigation) — inert unless set AND the llm.py patch is applied
+         _or_pr = os.environ.get("OUROBOROS_OR_PROVIDER")
+         if _or_pr:
+@@ -541,6 +546,10 @@ class DockerOuroborosEngine:
+                         break
+             if ok:
+                 self._attest_runtime(clone)
++                # Only these assignments reached docker run, not the runner's ambient env.
++                launch_env = _run_profile.launch_environment(env_flags)
++                launch_env.pop("PYTHONPATH", None)  # the observer imports from its host checkout
++                _run_profile.confirm_server(self, launch_env=launch_env)
+                 self._started = True
+                 return
+             logs = subprocess.run(["docker", "logs", "--tail", "30", self._cname],
+diff --git a/src/systems/ouroboros/_launcher.py b/src/systems/ouroboros/_launcher.py
+index 4bab63963e4..a8b328b9595 100644
+--- a/src/systems/ouroboros/_launcher.py
++++ b/src/systems/ouroboros/_launcher.py
+@@ -22,6 +22,8 @@ import subprocess
+ import sys
+ import tempfile
+
++from . import _docker_launcher, _run_profile
++
+ LIVE_SETTINGS = pathlib.Path.home() / "Ouroboros" / "data" / "settings.json"
+
+
+@@ -190,8 +192,10 @@ class OuroborosEngine:
+             if self.steer:
+                 overrides["OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE"] = self.steer
+         overrides.update(self._extra_overrides)  # e.g. HarnessAudit MCP_ENABLED / MCP_SERVERS
+-        cfg = self._build_isolated_settings(live_cfg, **overrides)
+-        cfg.setdefault("TOTAL_BUDGET", 25.0)
++        cfg = _run_profile.run_settings(self, overrides)
++        if not cfg:
++            cfg = self._build_isolated_settings(live_cfg, **overrides)
++            cfg.setdefault("TOTAL_BUDGET", 25.0)
+         settings = self._data_root / "settings.json"
+         settings.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+         self._seed_owner_state(self._data_root)
+@@ -203,20 +207,29 @@ class OuroborosEngine:
+         (self._data_root / self._SENTINEL).write_text("isolated cl_bench data root\n", encoding="utf-8")
+         self._server = self._IsolatedServer(clone, self._data_root, settings)
+         self._server.start(ready_timeout=300)
++        if _run_profile.profile_requested():
++            _run_profile.confirm_server(self, launch_env=self._server._env(), same_host=True)
+         self._started = True
+         # One-time orientation: let the agent read its run context / BIBLE ONCE and commit the
+         # per-turn protocol to shared memory, so subsequent turns don't re-explore.
+         if self.primer:
+             try:
+                 pt = min(self.task_timeout, 300)
+-                pid = self._server.submit(self.primer, memory_mode=self.mm, timeout_sec=pt)
++                pid = self._submit(self.primer, pt)
+                 self._server.wait_task(pid, timeout=pt + 120)
+             except Exception:
+                 pass
+
++    def _submit(self, text: str, timeout_sec: int) -> str:
++        if not _run_profile.profile_requested():
++            return self._server.submit(text, memory_mode=self.mm, timeout_sec=timeout_sec)
++        # IsolatedServer.submit has no way to withhold tools; the docker engine's client of the same API does.
++        return _docker_launcher._DockerServer(self._server.base_url).submit(
++            text, memory_mode=self.mm, timeout_sec=timeout_sec)
++
+     def run_turn(self, prompt: str) -> str:
+         self._start()
+-        tid = self._server.submit(prompt, memory_mode=self.mm, timeout_sec=self.task_timeout)
++        tid = self._submit(prompt, self.task_timeout)
+         res = self._server.wait_task(tid, timeout=self.task_timeout + 300)
+         if str(res.get("status") or "") == "timeout":
+             self._server.cancel_task(tid)
+diff --git a/src/systems/ouroboros/_run_profile.py b/src/systems/ouroboros/_run_profile.py
+new file mode 100644
+index 00000000000..dee1152b317
+--- /dev/null
++++ b/src/systems/ouroboros/_run_profile.py
+@@ -0,0 +1,99 @@
++"""The launching benchmark's profile: one settings file, one tool list, one check before any task.
++
++Ouroboros' ``devtools/benchmarks/continual_learning/run_clb.py`` names the file in
++``CLBENCH_RUN_SETTINGS``. With it both engines start their server on that file instead of a copy of
++this machine's own settings, and send no task until the clone's ``run_profile`` has read the server
++back. Without it (a direct ``run-all``) the engines choose their settings as before.
++"""
++from __future__ import annotations
++
++import json
++import os
++import pathlib
++import subprocess
++import sys
++
++# What an engine adds where the launcher's file says nothing: its address and its own extras. Only
++# the evolution switch is always the engine's, because one run can hold conditions with and without it.
++_EVOLUTION = "OUROBOROS_POST_TASK_EVOLUTION"
++_ENGINE_KEYS = (
++    "OUROBOROS_SERVER_HOST", "OUROBOROS_SERVER_PORT", "OUROBOROS_HOST_SERVICE_PORT",
++    "OUROBOROS_POST_TASK_EVOLUTION_CADENCE", "OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE",
++    "OUROBOROS_PER_TASK_COST_USD",
++)
++_PLANNED = "planned_settings.json"  # compared with the server, which may rewrite its own file
++
++
++def profile_requested() -> bool:
++    return bool(os.environ.get("CLBENCH_RUN_SETTINGS"))
++
++
++def withheld_tools() -> list[str]:
++    """The tools every task of this run goes without."""
++    return [name.strip() for name in os.environ.get("CLBENCH_SOLVE_DISABLED_TOOLS", "").split(",") if name.strip()]
++
++
++def run_settings(engine, overrides: dict) -> dict:
++    """The document this engine's server starts on; empty when no launcher named a file."""
++    source = os.environ.get("CLBENCH_RUN_SETTINGS", "")
++    if not source:
++        return {}
++    # Both engines have put the execution clone on sys.path by now.
++    from devtools.benchmarks.common.run_profile import bind_connection_inputs, file_connection_inputs
++    from ouroboros.openrouter_attribution import openrouter_base_url
++    from ouroboros.provider_models import CONNECTIONS_KEY, MODEL_PROVIDER_CREDENTIAL_KEYS
++
++    settings = json.loads(pathlib.Path(source).read_text(encoding="utf-8"))
++    settings.pop("CLBENCH_SOLVE_DISABLED_TOOLS", None)  # travels with each task, no server setting
++    for key in MODEL_PROVIDER_CREDENTIAL_KEYS:
++        settings.pop(key, None)  # keys travel only in the environment, never in the plan
++    settings = file_connection_inputs(settings)
++    # A hand-supplied profile can still name a different endpoint for an inherited key.
++    bound = bind_connection_inputs(settings, os.environ)
++    if any(os.environ.get(key, "").strip() and key not in bound
++           for key in MODEL_PROVIDER_CREDENTIAL_KEYS if key != CONNECTIONS_KEY):
++        raise ValueError("CLBENCH_RUN_SETTINGS conflicts with a provider credential in the environment")
++    if os.environ.get("OPENROUTER_API_KEY"):
++        for origin in (settings, os.environ):
++            base = str(origin.get("OPENROUTER_BASE_URL") or "").strip().rstrip("/")
++            if base and base != openrouter_base_url().rstrip("/"):
++                raise ValueError("The server uses its built-in OpenRouter endpoint")
++    settings = {**{key: overrides[key] for key in _ENGINE_KEYS if key in overrides}, **settings,
++                _EVOLUTION: overrides[_EVOLUTION]}
++    (engine._run_root / _PLANNED).write_text(json.dumps(settings, indent=2), encoding="utf-8")
++    return settings
++
++
++def launch_environment(flags: list[str]) -> dict[str, str]:
++    """What ``docker run`` gives the container for its ``-e`` pairs: ``KEY=value``, or the host's own ``KEY``."""
++    env: dict[str, str] = {}
++    for item in flags[1::2]:
++        key, assigned, value = item.partition("=")
++        if assigned:
++            env[key] = value
++        elif key in os.environ:
++            env[key] = os.environ[key]
++        else:
++            env.pop(key, None)
++    return env
++
++
++def confirm_server(engine, *, launch_env: dict[str, str], same_host: bool = False) -> None:
++    """Close the engine before its first task unless the server serves the plan with every web route shut."""
++    if not profile_requested():
++        return
++    root, data_root = engine._run_root, str(engine._data_root)
++    command = [sys.executable, "-m", "devtools.benchmarks.common.run_profile", "observe",
++               "--url", engine._server.base_url, "--settings", str(root / _PLANNED),
++               "--no-web", ",".join(withheld_tools()), "--skills-root", data_root,
++               "--output", str(root / "server_observation.json")]
++    if same_host:  # a container's server names its data root by the container's own path
++        command += ["--data-root", data_root]
++    try:
++        done = subprocess.run(command, cwd=str(engine.repo), env=launch_env, capture_output=True, text=True, timeout=180)
++        failed = done.returncode and f"exit {done.returncode}: {(done.stderr.strip().splitlines() or [''])[-1]}"
++    except (OSError, subprocess.SubprocessError) as exc:
++        failed = type(exc).__name__
++    if failed:
++        engine.close()
++        raise RuntimeError(f"no task was sent, the server is not confirmed to serve this run's settings ({failed[:400]})")
+diff --git a/src/systems/ouroboros/docker/Dockerfile b/src/systems/ouroboros/docker/Dockerfile
+index 9c077b6ec5d..9c9a417b451 100644
+--- a/src/systems/ouroboros/docker/Dockerfile
++++ b/src/systems/ouroboros/docker/Dockerfile
+@@ -12,5 +12,5 @@ ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+ RUN apt-get update && apt-get install -y --no-install-recommends \
+       git curl ca-certificates build-essential \
+     && rm -rf /var/lib/apt/lists/*
+-COPY requirements.txt /tmp/requirements.txt
++COPY requirements.txt requirements-runtime.lock /tmp/
+ RUN pip install -r /tmp/requirements.txt

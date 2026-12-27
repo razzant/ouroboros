@@ -12,14 +12,12 @@ import signal
 import socket
 import threading
 import time
-from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import httpx
 import uvicorn
-
 from cloudflare_tunnel import (
     CLOUDFLARED_VERSION,
     CloudflaredError,
@@ -28,7 +26,6 @@ from cloudflare_tunnel import (
     QuickTunnel,
     ensure_cloudflared,
 )
-from sidecar import SidecarSeams, TelegramProxySidecar
 from platform_support import (
     IS_WINDOWS,
     PlatformSupportError,
@@ -36,22 +33,25 @@ from platform_support import (
     path_is_link_or_reparse,
     process_alive,
     release_file_lock,
-    require_isolated_process_group as _require_isolated_process_group,
     start_parent_lifeline,
     write_lock_owner,
 )
-from runtime_status import RuntimeStatus, RuntimeStatusError
+from platform_support import (
+    require_isolated_process_group as _require_isolated_process_group,
+)
 from public_gateway import (
-    PublicProbeOutcome,
     PublicGatewayError,
+    PublicProbeOutcome,
+    ShutdownRequested,
+    cancel_and_drain,
     probe_public_gateway_once,
+    require_running,
 )
-from telegram_settings import (
-    TelegramSettingsError,
-    TelegramSettingsObserver,
-    miniapp_enabled,
-    telegram_proxy,
+from public_gateway import (
+    run_startup_operation as _run_startup_operation,
 )
+from runtime_status import RuntimeStatus, RuntimeStatusError
+from sidecar import SidecarSeams, TelegramProxySidecar
 from telegram_menu import (
     TelegramMenuConflictError,
     TelegramMenuError,
@@ -61,7 +61,12 @@ from telegram_menu import (
     chat_only_owner_chat_id,
     snapshot_owner_chat_id,
 )
-
+from telegram_settings import (
+    TelegramSettingsError,
+    TelegramSettingsObserver,
+    miniapp_enabled,
+    telegram_proxy,
+)
 
 _CONFIG_NAME = "runtime_config.json"
 _STATUS_NAME = "status.json"
@@ -94,13 +99,8 @@ _MONITOR_TICK_SEC = 2.0
 _SIDECAR_STOP_GRACE_SEC = 0.75
 _SHUTDOWN_TELEGRAM_REQUEST_TIMEOUT_SEC = 0.7
 _STUCK_CLEANUP_EXIT_CODE = 78
-_T = TypeVar("_T")
 
 class CompanionError(RuntimeError):
-    pass
-
-
-class ShutdownRequested(CompanionError):
     pass
 
 
@@ -146,52 +146,11 @@ def _server_parent_pid() -> int:
     return parent if parent > 1 else 0
 
 
-def require_running(stop_event: asyncio.Event) -> None:
-    if stop_event.is_set():
-        raise ShutdownRequested("Companion shutdown was requested.")
-
-
 def require_isolated_process_group() -> None:
     try:
         _require_isolated_process_group()
     except PlatformSupportError as exc:
         raise CompanionError(str(exc)) from exc
-
-
-async def _run_startup_operation(
-    operation: Awaitable[_T],
-    *,
-    stop_event: asyncio.Event | None,
-    timeout_sec: float,
-) -> _T:
-    """Bound one startup operation and make graceful shutdown win every race."""
-    operation_task = asyncio.create_task(operation)
-    stop_task = asyncio.create_task(stop_event.wait()) if stop_event is not None else None
-    waiters: set[asyncio.Task[Any]] = {operation_task}
-    if stop_task is not None:
-        waiters.add(stop_task)
-    try:
-        done, _pending = await asyncio.wait(
-            waiters,
-            timeout=max(0.01, float(timeout_sec)),
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if stop_task is not None and stop_task in done:
-            operation_task.cancel()
-            await asyncio.gather(operation_task, return_exceptions=True)
-            require_running(stop_event)
-        if operation_task in done:
-            result = await operation_task
-            if stop_event is not None:
-                require_running(stop_event)
-            return result
-        operation_task.cancel()
-        await asyncio.gather(operation_task, return_exceptions=True)
-        raise asyncio.TimeoutError
-    finally:
-        if stop_task is not None:
-            stop_task.cancel()
-            await asyncio.gather(stop_task, return_exceptions=True)
 
 
 def _safe_state_dir(value: str | Path) -> Path:
@@ -449,6 +408,13 @@ class _GenerationResult(enum.Enum):
     DISABLED = "disabled"
 
 
+class _GenerationChanged(Exception):
+    """End a menu install before it starts a transaction for a retired link."""
+
+    def __init__(self, result: _GenerationResult) -> None:
+        self.result = result
+
+
 @dataclass(frozen=True)
 class _GenerationContext:
     menu: TelegramMenuManager
@@ -459,6 +425,7 @@ class _GenerationContext:
     status: RuntimeStatus
     stop_event: asyncio.Event
     server_task: asyncio.Task[None]
+    sidecar: TelegramProxySidecar
     pacing: CreationPacing = field(default_factory=CreationPacing)
 
 
@@ -482,6 +449,30 @@ def _exposure_drift(settings_observer: TelegramSettingsObserver, owner: int) -> 
     return None
 
 
+def _require_sidecar(server_task: asyncio.Task[None] | None) -> None:
+    """A sidecar that ended ends the generation. The signal that requests a stop ends it too: ask for the stop first."""
+    if server_task is None or not server_task.done():
+        return
+    if server_task.cancelled():
+        raise SidecarStoppedError("Authentication sidecar was cancelled unexpectedly.")
+    if (error := server_task.exception()) is not None:
+        raise SidecarStoppedError("Authentication sidecar failed unexpectedly.") from error
+    raise SidecarStoppedError("Authentication sidecar stopped unexpectedly.")
+
+
+def _generation_drift(context: _GenerationContext, tunnel: QuickTunnel) -> _GenerationResult | None:
+    """What changed while a probe or a menu call was awaited, asked before its outcome counts or is published.
+
+    A request refused meanwhile took the sidecar's address back for good, even if the settings are as before again:
+    the link then answers 503, so the generation is over."""
+    require_running(context.stop_event)
+    _require_sidecar(context.server_task)
+    drift = _exposure_drift(context.settings_observer, context.owner)
+    if drift is None and (context.sidecar.public_url is None or tunnel.returncode is not None):
+        return _GenerationResult.RECONNECT
+    return drift
+
+
 async def _wait_or_stop(
     delay: float,
     stop_event: asyncio.Event,
@@ -493,21 +484,9 @@ async def _wait_or_stop(
     if server_task is not None:
         waiters.add(server_task)
     try:
-        done, _pending = await asyncio.wait(
-            waiters,
-            timeout=max(0.0, float(delay)),
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if server_task is not None and server_task in done:
-            try:
-                await server_task
-            except asyncio.CancelledError as exc:
-                raise SidecarStoppedError("Authentication sidecar was cancelled unexpectedly.") from exc
-            except Exception as exc:
-                raise SidecarStoppedError("Authentication sidecar failed unexpectedly.") from exc
-            raise SidecarStoppedError("Authentication sidecar stopped unexpectedly.")
-        if stop_task in done and stop_event.is_set():
-            raise ShutdownRequested("Companion shutdown was requested.")
+        await asyncio.wait(waiters, timeout=max(0.0, float(delay)), return_when=asyncio.FIRST_COMPLETED)
+        require_running(stop_event)
+        _require_sidecar(server_task)
     finally:
         stop_task.cancel()
         await asyncio.gather(stop_task, return_exceptions=True)
@@ -704,32 +683,26 @@ def _begin_public_reconnect(status: RuntimeStatus, reason: str, confirmed_bad: i
 async def _wait_for_public_verification(
     public_url: str,
     tunnel: QuickTunnel,
-    settings_observer: TelegramSettingsObserver,
-    owner: int,
-    status: RuntimeStatus,
-    stop_event: asyncio.Event,
-    server_task: asyncio.Task[None],
+    context: _GenerationContext,
     *, grace_until: float | None = None,
 ) -> _GenerationResult | None:
+    status = context.status
     if grace_until is None:
         grace_until = time.monotonic() + _VERIFY_GRACE_SEC
     confirmed_bad = 0
     while True:
-        if (drift := _exposure_drift(settings_observer, owner)) is not None:
+        if (drift := _generation_drift(context, tunnel)) is not None:
             return drift
-        outcome = await probe_public_gateway_once(
-            public_url,
-            tunnel,
-            stop_event=stop_event,
-        )
-        if not miniapp_enabled(settings_observer.state_dir):
-            return _GenerationResult.DISABLED
+        in_grace = time.monotonic() < grace_until  # by the check's start: a slow one can end after the grace
+        outcome = await probe_public_gateway_once(public_url, tunnel, stop_event=context.stop_event)
+        if (drift := _generation_drift(context, tunnel)) is not None:
+            return drift
         if outcome is PublicProbeOutcome.READY:
-            return _exposure_drift(settings_observer, owner)  # a probe can span an owner change
+            return None
         if outcome is PublicProbeOutcome.TUNNEL_EXITED:
             return _GenerationResult.RECONNECT
         reason = _CONFIRMED_BAD_REASONS.get(outcome)
-        if reason and time.monotonic() < grace_until:
+        if reason and in_grace:
             if status.reason_code != "public_marker_pending":
                 status.transition(
                     "verifying",
@@ -747,7 +720,7 @@ async def _wait_for_public_verification(
                 _PUBLIC_PROBE_MESSAGES["public_observer_unavailable"],
                 reason_code="public_observer_unavailable",
             )
-        await _wait_or_stop(_VERIFY_PROBE_INTERVAL_SEC, stop_event, server_task=server_task)
+        await _wait_or_stop(_VERIFY_PROBE_INTERVAL_SEC, context.stop_event, server_task=context.server_task)
 
 
 async def _sync_menu_until_confirmed(
@@ -763,14 +736,20 @@ async def _sync_menu_until_confirmed(
     status = context.status
     stop_event = context.stop_event
     server_task = context.server_task
+
+    def before_mutation() -> None:
+        if (drift := _generation_drift(context, tunnel)) is not None:
+            raise _GenerationChanged(drift)
+
     failures = 0
     while True:
         require_running(stop_event)
-        if not miniapp_enabled(settings_observer.state_dir):
-            return _GenerationResult.DISABLED
-        if tunnel.returncode is not None:
-            return _GenerationResult.RECONNECT
+        _require_sidecar(server_task)
         try:
+            if not miniapp_enabled(settings_observer.state_dir):
+                return _GenerationResult.DISABLED
+            if tunnel.returncode is not None or context.sidecar.public_url is None:
+                return _GenerationResult.RECONNECT
             if settings_observer.owner_chat_id() != owner:
                 return _GenerationResult.OWNER_CHANGED
             if not settings_observer.safe_for_exposure(owner):
@@ -790,49 +769,43 @@ async def _sync_menu_until_confirmed(
             await _wait_or_stop(delay, stop_event, server_task=server_task)
             continue
         if failures:  # Telegram or settings backoff can outlive the replacement's verified link.
-            result = await _wait_for_public_verification(public_url, tunnel, settings_observer, owner,
-                status, stop_event, server_task, grace_until=grace_until)
+            result = await _wait_for_public_verification(public_url, tunnel, context, grace_until=grace_until)
             if result is not None:
                 return result
             if status.state != "syncing_menu":
                 status.transition("syncing_menu", "Synchronizing the private Telegram Mini App button.",
                                   reason_code="syncing_menu")
+        failure: Exception | None = None
         try:
             await _run_startup_operation(
-                menu.install(public_url, button_text),
+                menu.install(public_url, button_text, before_mutation=before_mutation),
                 stop_event=stop_event,
                 timeout_sec=15.0,
             )
-            if not miniapp_enabled(settings_observer.state_dir):
-                return _GenerationResult.DISABLED
-            if tunnel.returncode is not None:
-                return _GenerationResult.RECONNECT
-            if settings_observer.owner_chat_id() != owner:
-                return _GenerationResult.OWNER_CHANGED
-            if not settings_observer.safe_for_exposure(owner):
-                return _GenerationResult.SETTINGS_BLOCKED
-            return None
-        except TelegramSettingsError:
-            return _GenerationResult.SETTINGS_BLOCKED
+        except _GenerationChanged as exc:
+            return exc.result
         except TelegramMenuConflictError:
             return _GenerationResult.MENU_BLOCKED
         except TelegramMenuRejectedError:
             return _GenerationResult.TELEGRAM_BLOCKED
         except (TelegramMenuTransportError, asyncio.TimeoutError) as exc:
-            if not miniapp_enabled(settings_observer.state_dir):
-                return _GenerationResult.DISABLED
-            failures += 1
-            delay = _retry_delay(failures)
-            status.transition(
-                "syncing_menu",
-                "Telegram menu operation timed out." if isinstance(exc, asyncio.TimeoutError) else _safe_error(exc),
-                reason_code="menu_transport_unavailable",
-                attempt=failures,
-                next_retry_at_epoch=int(time.time() + delay),
-            )
-            await _wait_or_stop(delay, stop_event, server_task=server_task)
+            failure = exc
         except TelegramMenuError:
             return _GenerationResult.MENU_BLOCKED
+        if (drift := _generation_drift(context, tunnel)) is not None:
+            return drift
+        if failure is None:
+            return None
+        failures += 1
+        delay = _retry_delay(failures)
+        status.transition(
+            "syncing_menu",
+            "Telegram menu operation timed out." if isinstance(failure, asyncio.TimeoutError) else _safe_error(failure),
+            reason_code="menu_transport_unavailable",
+            attempt=failures,
+            next_retry_at_epoch=int(time.time() + delay),
+        )
+        await _wait_or_stop(delay, stop_event, server_task=server_task)
 
 
 async def _monitor_generation(
@@ -857,30 +830,25 @@ async def _monitor_generation(
     confirmed_bad = 0
     degraded_reasons: set[str] = set()
     tunnel_wait = asyncio.create_task(tunnel.wait())
-    stop_wait = asyncio.create_task(stop_event.wait())
+    owned: set[asyncio.Task[Any]] = {tunnel_wait, asyncio.create_task(stop_event.wait())}
+
+    def ended(result: _GenerationResult) -> tuple[_GenerationResult, bool]:
+        return result, loop.time() - ready_since >= _STABLE_READY_RESET_SEC
+
     try:
         while True:
-            if not miniapp_enabled(settings_observer.state_dir):
-                return _GenerationResult.DISABLED, False
+            try:
+                if not miniapp_enabled(settings_observer.state_dir):
+                    return _GenerationResult.DISABLED, False
+            except TelegramSettingsError:
+                return _GenerationResult.SETTINGS_BLOCKED, False
             done, _pending = await asyncio.wait(
-                {tunnel_wait, stop_wait, server_task},
+                owned | {server_task},
                 timeout=_MONITOR_TICK_SEC,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if stop_wait in done and stop_event.is_set():
-                raise ShutdownRequested("Companion shutdown was requested.")
-            if server_task in done:
-                try:
-                    await server_task
-                except asyncio.CancelledError as exc:
-                    raise SidecarStoppedError(
-                        "Authentication sidecar was cancelled unexpectedly."
-                    ) from exc
-                except Exception as exc:
-                    raise SidecarStoppedError(
-                        "Authentication sidecar failed unexpectedly."
-                    ) from exc
-                raise SidecarStoppedError("Authentication sidecar stopped unexpectedly.")
+            require_running(stop_event)
+            _require_sidecar(server_task)
             if tunnel_wait in done:
                 break
             now = loop.time()
@@ -896,11 +864,16 @@ async def _monitor_generation(
                     degraded_reasons.add("core_unavailable")
             if now >= next_public:
                 next_public = now + _PUBLIC_HEALTH_INTERVAL_SEC
-                outcome = await probe_public_gateway_once(
-                    public_url,
-                    tunnel,
-                    stop_event=stop_event,
-                )
+                # Keep watching the same tunnel while the observer waits for DNS or HTTPS.
+                probe = asyncio.create_task(probe_public_gateway_once(public_url, tunnel, stop_event=stop_event))
+                owned.add(probe)
+                await asyncio.wait(owned | {server_task}, return_when=asyncio.FIRST_COMPLETED)
+                if (drift := _generation_drift(context, tunnel)) is not None:
+                    return ended(drift)
+                if tunnel_wait.done():
+                    break
+                owned.remove(probe)
+                outcome = probe.result()
                 if outcome is PublicProbeOutcome.TUNNEL_EXITED:
                     break
                 degraded_reasons.difference_update(_PUBLIC_PROBE_MESSAGES)
@@ -930,6 +903,8 @@ async def _monitor_generation(
                     degraded_reasons.add("menu_transport_unavailable")
                 except TelegramMenuError:
                     return _GenerationResult.MENU_BLOCKED, False
+                if (drift := _generation_drift(context, tunnel)) is not None:
+                    return ended(drift)
             if degraded_reasons:
                 reason = sorted(degraded_reasons)[0]
                 if status.state != "degraded" or status.reason_code != reason:
@@ -945,12 +920,9 @@ async def _monitor_generation(
                     reason_code="healthy",
                     public_url=public_url,
                 )
-        return _GenerationResult.RECONNECT, loop.time() - ready_since >= _STABLE_READY_RESET_SEC
+        return ended(_GenerationResult.RECONNECT)
     finally:
-        stop_wait.cancel()
-        if not tunnel_wait.done():
-            tunnel_wait.cancel()
-        await asyncio.gather(stop_wait, tunnel_wait, return_exceptions=True)
+        await cancel_and_drain(owned)
 
 
 async def _wait_blocked_state(
@@ -983,14 +955,15 @@ async def _wait_blocked_state(
     refused_by = getattr(menu, "last_rejected_api_root", None)
     if refused_by is None and reason is _GenerationResult.TELEGRAM_BLOCKED:
         refused_by = settings_observer.api_base()
-    while True:
+    with contextlib.suppress(TelegramSettingsError):
         if not miniapp_enabled(settings_observer.state_dir):
             return _GenerationResult.DISABLED
+    while True:
         status.transition("blocked", message, reason_code=reason_code)
         await _wait_or_stop(30.0, stop_event, server_task=server_task)
-        if not miniapp_enabled(settings_observer.state_dir):
-            return _GenerationResult.DISABLED
         try:
+            if not miniapp_enabled(settings_observer.state_dir):
+                return _GenerationResult.DISABLED
             if settings_observer.owner_chat_id() != owner:
                 return _GenerationResult.OWNER_CHANGED
             if reason is _GenerationResult.MENU_BLOCKED:
@@ -1043,9 +1016,9 @@ async def _run_tunnel_generations(
     binary: Path,
     state_dir: Path,
     sidecar_port: int,
-    sidecar: TelegramProxySidecar,
     context: _GenerationContext,
 ) -> _GenerationResult:
+    sidecar = context.sidecar
     menu = context.menu
     settings_observer = context.settings_observer
     owner = context.owner
@@ -1122,14 +1095,7 @@ async def _run_tunnel_generations(
                 reason_code="verifying_public_gateway",
             )
             verification_result = await _wait_for_public_verification(
-                public_url,
-                tunnel,
-                settings_observer,
-                owner,
-                status,
-                stop_event,
-                server_task,
-                grace_until=grace_until,
+                public_url, tunnel, context, grace_until=grace_until,
             )
             if verification_result is not None:
                 result = verification_result
@@ -1420,8 +1386,6 @@ async def run() -> int:
                     timeout_sec=6.0,
                 )
             except (CompanionError, OSError, asyncio.TimeoutError) as exc:
-                if isinstance(exc, ShutdownRequested):
-                    raise
                 sidecar_failures += 1
                 delay = _retry_delay(sidecar_failures)
                 status.transition(
@@ -1452,12 +1416,12 @@ async def run() -> int:
                         stop_event=stop_event,
                         server_task=server_task,
                         pacing=pacing,
+                        sidecar=sidecar,
                     )
                     result = await _run_tunnel_generations(
                         binary,
                         state_dir,
                         sidecar_port,
-                        sidecar,
                         generation_context,
                     )
                 except SidecarStoppedError as exc:

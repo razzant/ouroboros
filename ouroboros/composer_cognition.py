@@ -1,7 +1,7 @@
 """Saved Context, Effort, Subagents and model choice of Main and each registered Project room.
 
 A new Project copies Main's saved Context, Effort and Subagents once (``new_room_cognition``; owner 29.11.2026:
-the selected Context, never a work's temporary Low or a retired auto-Low); a legacy row frozen
+the selected Context, never the Low a window gave one work or a retired auto-Low); a legacy row frozen
 at migration keeps Main's Context and Effort, its Subagents Auto, and a recovered row its saved cognition or
 Main's. Reads stay read-only; every settings writer freezes legacy rooms before changing Main.
 Registry writers take their Main snapshot before the registry lock, never acquiring settings under it.

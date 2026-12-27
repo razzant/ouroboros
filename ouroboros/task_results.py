@@ -1,4 +1,4 @@
-"""Helpers for durable task result/status files."""
+"""Writes a task's record: merges a status or result into it, keeps an ended task ended and finds its root and parent."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ouroboros.cost_projection import COST_ALIAS_PAIRS, COST_OPENNESS_FIELDS, normalize_task_result_cost_planes
 from ouroboros.task_carrier import admitted_opening
-from ouroboros.task_store import list_documents, patch_document, read_document
+from ouroboros.task_store import list_documents, patch_document, read_document, signed_body
 from ouroboros.utils import utc_now_iso
 # Projection owner retains read custody; this historical import remains compatible.
 from ouroboros.review_projection import merge_review_projection as merge_review_projection
@@ -358,24 +358,24 @@ def _normalize_swarm_efficiency(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def load_task_result(
-    drive_root: Any, task_id: str, *, strict: bool = False, signed: bool = False,
+    drive_root: Any, task_id: str, *, strict: bool = False, signed: bool = False, body_only: bool = False,
 ) -> Any:
-    """Read one exact result through schema admission, tolerating old fan-out names.
-
-    Fail-soft refusal quarantines with a batched event and returns None; strict
-    refusal raises without moving, so unreadable identities cannot be readmitted.
+    """Read an admitted result, tolerating old fan-out names. Strict refusal raises without moving the row.
     Neither mode materializes deliverables or independent state axes. ``signed``
     returns ``(result, signature)`` from ONE read transaction: an ownership check
     (``supervisor.task_ownership``) re-checks the stamp of the very body it holds,
     so a writer landing between two reads is a change and a busy store is unknown,
-    never a false change."""
+    never a false change. A control read (body_only) omits operation history and the display card."""
     try:
         tid = validate_task_id(task_id)
     except ValueError:
         if strict:
             raise
         return (None, None) if signed else None
-    data, stamp = read_document(drive_root, tid, signed=True) if signed else (read_document(drive_root, tid), None)
+    if body_only:
+        data, stamp = signed_body(drive_root, tid)
+    else:
+        data, stamp = read_document(drive_root, tid, signed=True) if signed else (read_document(drive_root, tid), None)
     if data is None:
         if strict:
             _refuse_occupied(drive_root, tid, write=False)

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
 import { fixture as baseFixture, turn, WS_MSG } from './chat_decision_fixture.js';
 import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
+import { coverRoom, roomWithFeed } from './helpers/room_cover.js';
 
 const fixture = options => baseFixture({ isMain: true, ...options });
 const store = () => {
@@ -264,10 +265,11 @@ const ATTEMPT = `ouro_quiz_reply_v1:${JSON.stringify(['t-1', 'qz-1'])}:attempt`;
 async function unconfirmed({ answer = { option_index: 1, comment: 'Keep these\nwords.' }, state = 'open', ...options } = {}) {
     mock.timers.enable({ apis: ['setTimeout'] });
     const storage = store(), events = new EventTarget(), profile = { foreign: false }, reads = [], question = detail({ ...WS_MSG, state });
+    const { feed, room } = roomWithFeed();
     const frozen = { request_id: 'original', decision_id: 'quiz:t-1:qz-1', ...answer };
     const record = (attempt = frozen, dispatch) => JSON.stringify({ v: 1, draft: attempt.comment || '', reason: '', attempt, dispatch });
     storage.setItem(ATTEMPT, record());
-    const fx = fixture({ storage, events, foreignProfile: () => profile.foreign, ...options, fetchDetail: (taskId, { quizId, signal }) => new Promise((resolve, reject) => {
+    const fx = fixture({ storage, events, feed, foreignProfile: () => profile.foreign, ...options, fetchDetail: (taskId, { quizId, signal }) => new Promise((resolve, reject) => {
         reads.push({ taskId, quizId, signal, land: async body => { resolve(body); await turn(); },
             fail: async () => { reject(new Error('busy')); await turn(); } });
     }) });
@@ -275,7 +277,7 @@ async function unconfirmed({ answer = { option_index: 1, comment: 'Keep these\nw
     const control = name => card.querySelector(`.chat-quiz-${name}`);
     const landAll = async () => { for (const read of reads) await read.land(question); };
     await turn(); await landAll();
-    return { fx, card, storage, events, profile, reads, frozen, record, question, landAll,
+    return { fx, card, room, storage, events, profile, reads, frozen, record, question, landAll,
         retry: control('retry'), note: () => control('submission-note').textContent,
         press: async name => { control(name).click(); await turn(); },
         slow: async () => { mock.timers.tick(15001); await turn(); },
@@ -330,6 +332,7 @@ const newer = w => w.record({ ...w.frozen, request_id: 'newer', option_index: 0 
 for (const past of [false, true]) for (const [what, happens, note] of [
     ['Cancel', w => w.press('cancel'), /^Retry cancelled\. Your original answer is kept\.$/],
     ['a look away and back', w => { w.fx.decision.look(); w.fx.decision.look(); }, /^Not sent again: you switched away /],
+    ['something coming over its room', w => coverRoom(w.room), /^Not sent again: you switched away /],
     ['a broken socket', w => w.fx.decision.look(true), /^Not sent again: question status could not be confirmed\. /],
     ['another profile', w => { w.profile.foreign = true; }],
     ['another window sending it', elsewhere(theirs, true), /still unanswered/],
@@ -353,6 +356,26 @@ for (const past of [false, true]) for (const [what, happens, note] of [
         await w.press('retry'); await w.landAll();
         assert.deepEqual(w.posts(), w.once, 'a new Retry sends the same answer');
     } finally { w.end(); }
+});
+
+// What comes over a room says so on the room's own root (room_retire.js `cover`): Main's page or a Project's panel.
+for (const root of ['page active', 'chat-instance-panel']) test(`a cover of .${root.split(' ')[0]} ends a waiting Retry alone: a first press goes on, uncovering sends nothing`, async () => {
+    const { feed, room } = roomWithFeed(root), answers = [], reads = [];
+    const fx = fixture({ feed, fetchImpl: () => new Promise(resolve => answers.push(resolve)),
+        fetchDetail: async taskId => { reads.push(taskId); return detail(); } });
+    try {
+        const card = fx.decision.buildQuizCard(WS_MSG), waits = () => !card.querySelector('.chat-quiz-cancel').hidden;
+        choose(card); coverRoom(room); coverRoom(room, false);
+        assert.deepEqual([card.dataset.submission, fx.calls[0].init.signal.aborted], ['sending', false], 'the first press goes on');
+        answers[0]({ ok: false, status: 500, json: async () => ({}) }); await turn();
+        card.querySelector('.chat-quiz-retry').click();
+        assert.equal(waits(), true);
+        coverRoom(room);
+        assert.equal(waits(), false, 'the Retry ends at the cover, before its read lands');
+        await turn(); coverRoom(room, false); await turn();
+        assert.deepEqual([fx.calls.length, reads.length], [1, 2], 'neither the late read nor the uncovered room sends the answer or asks again');
+    } finally { fx.restore(); }
+    assert.equal(room.listenerCount(), 0, 'a room taken down leaves nothing listening on its root');
 });
 
 test('a Retry whose slow check cannot confirm the question in this room says so and keeps the answer', async () => {

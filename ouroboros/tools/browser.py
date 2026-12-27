@@ -13,6 +13,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -924,8 +925,8 @@ _MARKDOWN_JS = """() => {
 def _inject_native_screenshot(ctx: ToolContext, b64: str) -> str:
     """Add a fresh screenshot to the conversation as a native image block.
 
-    The screenshot is saved to ``data/uploads/screenshots/<ts>.png`` (the
-    re-view path used by eviction placeholders) and merged into the canonical
+    The screenshot is saved to ``data/uploads/screenshots/<ts>-<digest>.png`` (the
+    re-view path used by eviction placeholders; two of one second keep a file each) and merged into the canonical
     user turn via the existing multipart-preserving merge, whatever the route:
     the send-time image policy (``vision_routing``) decides whether this route
     receives its pixels, a caption or a marker. The TOOL result stays a plain
@@ -937,14 +938,14 @@ def _inject_native_screenshot(ctx: ToolContext, b64: str) -> str:
             return ""
         from ouroboros.utils import utc_now_iso
 
-        ts = utc_now_iso().replace(":", "").replace("-", "")[:15]
+        pixels = base64.b64decode(b64)
+        name = f"{utc_now_iso().replace(':', '').replace('-', '')[:15]}-{hashlib.sha256(pixels).hexdigest()[:8]}"
         shot_dir = pathlib.Path(ctx.drive_root) / "uploads" / "screenshots"
         shot_dir.mkdir(parents=True, exist_ok=True)
-        shot_path = shot_dir / f"{ts}.png"
-        shot_path.write_bytes(base64.b64decode(b64))
+        (shot_path := shot_dir / f"{name}.png").write_bytes(pixels)
         from ouroboros.maintenance_retirement import artifact_changed
         artifact_changed(ctx.drive_root)
-        caption = f"[browser screenshot {ts}]"
+        caption = f"[browser screenshot {name}]"
         from ouroboros.loop import _append_or_merge_user_content
 
         _append_or_merge_user_content(messages, [

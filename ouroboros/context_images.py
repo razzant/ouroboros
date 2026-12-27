@@ -1,4 +1,6 @@
-"""Physical image floors and exact-source placeholders; no content judgment."""
+"""Replaces a request's oldest images by notes above 4 in Nano, 10 in Low or 25 in Max.
+
+Physical image floors and exact-source placeholders; no content judgment."""
 from __future__ import annotations
 
 import copy
@@ -26,6 +28,13 @@ def render_image_placeholders(rows, *, reader_available=True):
     return [{**row, 'content': [image_placeholder(block, reader_available=reader_available)
              if isinstance(block, dict) and block.get('_evicted_image') else block for block in row['content']]}
             if isinstance(row.get('content'), list) else row for row in rows]
+
+
+def attached_captions(row):
+    """The caption of each picture a tool attached in ``row``; none for any other row."""
+    from ouroboros.context_renewal import _image_attachment
+
+    return [block['_caption'] for block in row['content'] if block.get('_caption')] if _image_attachment(row) else []
 
 
 def image_positions(messages):

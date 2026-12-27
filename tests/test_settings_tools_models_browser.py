@@ -198,7 +198,7 @@ def test_both_lists_and_their_editors_fit_the_window_without_sideways_scroll(sub
         level = _settled(page, path)
         level.locator(ready).first.wait_for(state="visible")
         if path == "tools":
-            page.wait_for_function("() => /tools · listed/.test(document.querySelector('.page.active [data-entry-id=journalbox]')?.textContent || '')")
+            page.wait_for_function("() => /the sign-in expired/.test(document.querySelector('.page.active [data-entry-id=journalbox]')?.textContent || '')")
         if path == "models":
             page.wait_for_function("() => document.querySelector('#page-settings [data-setting-row=\"models:light\"] [data-row-value]')?.textContent")
         fits = level.evaluate(FITS)
@@ -264,10 +264,10 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
     level = _settled(page, "tools")
     journalbox = level.locator('[data-entry-id="journalbox"]')
     journalbox.wait_for(state="visible")
-    page.wait_for_function("() => /38 tools · listed/.test(document.querySelector('.page.active [data-entry-id=journalbox]')?.textContent || '')")
-    # The head: the name, the status's words, Sign in because the status asks, the switch. No refresh was started.
+    page.wait_for_function("() => /Stopped · the sign-in expired/.test(document.querySelector('.page.active [data-entry-id=journalbox]')?.textContent || '')")
+    # The head: the name, why it stopped, Sign in again because its sign-in ended, the switch. No refresh was started.
     assert "Journalbox" in journalbox.inner_text() and "HTTP" in journalbox.inner_text()
-    assert journalbox.locator("[data-entry-sign-in]").inner_text() == "Sign in"
+    assert journalbox.locator("[data-entry-sign-in]").inner_text() == "Sign in again"
     assert level.locator('[data-entry-id="github"] [data-entry-sign-in]').count() == 0
     assert "Listing failed" in level.locator('[data-entry-id="browser"]').inner_text()
     assert "Main Low/Max estimate (tokens): map ≈730; schemas ≈0 at start, others on demand." in level.locator("[data-mcp-global]").inner_text()

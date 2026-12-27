@@ -1,4 +1,4 @@
-"""Small process-local custody seam for review workers.
+"""Runs the threads that ask reviewers; a repeated review call joins the same thread instead of asking again.
 
 The review substrate owns parsing and quorum semantics.  This module owns only
 the physical-worker lifecycle: a logical slot deadline may return a typed
@@ -711,8 +711,10 @@ def retryable_review_exception(
     from ouroboros.loop_llm_call import classify_llm_exception
     from ouroboros.owner_pause import OwnerPauseRefused
 
-    # A claimed send is lookup-only; owner controls and a scope refusal also end this send attempt.
-    if (getattr(exc, "engine_claim", "") or isinstance(exc, OwnerPauseRefused) or isinstance(exc.__cause__, OwnerPauseRefused)
+    # A claimed send is lookup-only. A start closed unsent has nothing left to send, and a stop or deadline met before a
+    # second attempt would replace its failure. Owner controls and a scope refusal also end this send attempt.
+    if (getattr(exc, "engine_claim", "") or getattr(exc, "delegated_start_unsent", False)
+            or isinstance(exc, OwnerPauseRefused) or isinstance(exc.__cause__, OwnerPauseRefused)
             or captured_create_refusal(exc) or getattr(exc, "code", "") in (REVIEW_START_LOOKUP_ONLY, *SCOPE_REFUSALS) or review_retry_cancelled(usage_ctx)):
         return False
 

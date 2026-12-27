@@ -212,11 +212,10 @@ rides separately as the private snapshot (for `in_place`, the target itself) in
 `execution.workspaceRoot`. That registration
 is the USER'S identity, not a disposable snapshot: it is marked `project_persistent`
 (`delegate_registration_policy.persistent_registration` — stable execution workspace
-plus `workspace_write`), and retirement honours the marker at settlement and for a start proven
-unsent: its POST was not entered, or a first one never connected. Otherwise an entered POST
-preserves the registration: accepted-work lookup may bind its run or job for ordinary
-observation and settlement; a failed or missing lookup proves no non-admission.
-The ownership duty is discharged durably
+plus `workspace_write`), and retirement honours the marker at settlement and for an unsent
+start, which never entered its POST or has the proof in ARCHITECTURE §6.9. Otherwise
+the registration stays: accepted-work lookup may bind its run or job for settlement;
+a failed or missing lookup proves nothing. The ownership duty is discharged durably
 (`PROJECT_RETIRED` with `project_kept: true`) without
 deleting the project, and any persistent sharer makes the shared project undeletable for
 its non-persistent siblings. Durable records written before the marker existed fall back
@@ -241,7 +240,10 @@ A lost send closes on a matching `absent` read or on a repeated bound release re
 addressed answer, and never authorize a second START.
 Missing proof or routes opens no release intent. A later engine upgrade does not give the host ownership of an old entry: registrations left without creation evidence stay for manual resolution.
 
-Starts and reviews hold the registration per invocation until the run binds or is refused, not across imports.
+Each start holds its registration until its run binds or is refused, without keeping it from other starts while it imports.
+A reviewer's bound run, whether it created the registration or adopted it, goes on holding it until its terminal answer
+is saved, because a release can archive every run under that registration. A live review may release right after its
+save; an answer still to be read keeps the registration for whoever collects it later (ARCHITECTURE §6.9).
 Another project's `execution.workspaceRoot` can hold it without owning it (`delegate_workspace_hold`). Only a bound
 `candidateMatch` of `different` for the path as sent, or `absent`, frees that use. Missing or inconclusive evidence
 holds. No comparison rides a START. Older requests use the execution folder or fall back to the scope or thread root.
@@ -773,13 +775,14 @@ and pending work. Saved cognition defers replay. `delegate_accepted.py` looks up
 accepted work even for live/paused owners; lookup and replay are separate admissions,
 both subject to process Stop. Publish STARTED once under the actor lock; a run held
 only by its process accounts on that row. A fresh local credit START refused before
-worker handoff gets one more attempt to close local custody. If the lock or store is still
-busy, or the decision changed, the invocation and its resources can remain held indefinitely:
-a lookup cannot find a command that never left the host. A fresh unclaimed local run or thread
-turn create, credit-bearing too, closes itself if it never connected, unless its replay is on
-record first; a replay's or a review Continue's own failure proves nothing. A run START without
-that proof closes in the periodic pass only by the answer its ended sender saw
-(`delegate_unsent_start.py`): a miss only opens that reading; any gap stays unknown.
+worker handoff tries once more to close local custody. If the lock or store is still busy,
+or the decision changed, the START and its resources can stay held for good: no lookup
+finds a command that never left. A fresh unclaimed local run or thread turn create,
+credit-bearing too, closes itself if our client could not connect or gave up still writing,
+unless its replay is on record first; any other failure, and any of a replay or review
+Continue, proves nothing. A run START still open closes in the periodic pass only by its
+ended sender's answer that it never connected (`delegate_unsent_start.py`): a miss only
+opens that reading; any gap stays unknown.
 A fresh credit start checks money outside the launch lock, then controls and the
 frozen cap inside. Contention retries these checks, never the start or the POST.
 Preparation leaves a second of headroom on a narrowing clock when possible;

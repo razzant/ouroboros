@@ -1,4 +1,6 @@
-"""Terminal delivery and sealed final ground truth for root task finalization.
+"""Marks a final text as the model's, its saved words or the host's and sends it before the late work.
+
+Terminal delivery and sealed final ground truth for root task finalization.
 
 Extracted seams used by ``agent_task_pipeline`` (kept at its module ceiling).
 Incident e9108a09: the owner's answer was ready 34 minutes before delivery
