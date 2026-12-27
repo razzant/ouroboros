@@ -3,6 +3,7 @@
 from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import math
+import random
 
 import pytest
 
@@ -397,6 +398,34 @@ def test_a_message_of_my_humans_that_the_whole_room_would_hold_never_stands_by_a
         assert tokens(snapshot, level) <= least + room
         replies = max(replies, sum(row["line"] in mv.render_room(snapshot, level) for row in snapshot.room["lane1"]))
     assert replies > 3
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_whatever_else_a_start_holds_no_message_of_my_humans_it_could_hold_whole_sinks_to_a_bare_address(seed):
+    """The promise itself, on installs drawn at random: the length of my human's messages, of my last reply and of my story,
+    the room and the room for the work. Before the room was shared, their words from other conversations had all of it, from
+    the newest; what stood whole then may go to its first words, never to a bare address."""
+    rng = random.Random(seed)
+    groups = [syn.conversation(20 + i, notes=1, words=rng.choice((1, 3, 6)), word_chars=rng.choice((90, 200, 700, 3_000)), owner=True)
+              for i in range(rng.choice((6, 18)))]
+    lane = [syn.spoken(100 + n, "ouroboros", rng.choice((300, 2_000, 6_000))) for n in range(12)]
+    lane[-1] = {**syn.spoken(111, "ouroboros", rng.choice((500, 12_000, 40_000))), "protected_reply": True}
+    base = ordinary_install(gist_chars=rng.choice((0, 700)))
+    snapshot = syn.snapshot(room_facts={**base.room, "lane1": [*base.room["lane1"], *lane]}, conversations=groups, story=(
+        *[account(n, rng.choice((2_000, 9_000))) for n in range(rng.choice((0, 3)))], *base.story))
+    words = sorted((word for group in groups for word in group["rooms"][0]["words"]), key=lambda word: -word["pos"])
+    least = mf.fit_memory_view(snapshot, frame(0, 0))
+    low, short = tokens(snapshot, least), dict(least.addressed)
+    for _n in range(5):
+        margin = low + rng.randrange(200, 9_000)
+        level = mf.fit_memory_view(snapshot, frame(margin, margin + rng.choice((0, 3_000, 20_000))))
+        bare, held = {ident for ident in dict(level.addressed).get("F7", ()) if ident.startswith("bare:")}, set()
+        for word in words:  # what all of the room holds whole beside the shortest form of everything else
+            held.add(word["id"])
+            left = tuple(ident for ident in short["F7"] if ident.removeprefix("bare:") not in held)
+            if tokens(snapshot, mv.FloorLevel(tuple((step, left if step == "F7" else ids) for step, ids in least.addressed if step != "F7" or left))) > margin:
+                break
+            assert "bare:" + word["id"] not in bare, (margin - low, len(held), len(words))
 
 
 def test_a_long_last_reply_takes_nothing_from_my_humans_words_elsewhere_nor_from_the_other_sides():
