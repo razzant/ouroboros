@@ -53,6 +53,11 @@ def _said(value, number=None):
     return []
 
 
+def _letters(text):
+    """The letters and digits of a text, of a source or of a page: its marks, punctuation and typography aside."""
+    return re.sub(r"\W+", "", re.sub(r"\[\[[\w-]+\|", "", text))
+
+
 def test_both_languages_name_the_same_controls_and_link_to_the_same_lessons():
     files, lessons = _guide()
     order = [lesson for section in files["page"]["sections"] for lesson in section["ids"]]
@@ -177,7 +182,9 @@ def test_what_a_step_points_at_by_its_words_is_on_a_picture():
 def test_docs_hold_the_built_guide():
     sources = {path.relative_to(PUBLIC) for path in PUBLIC.rglob("*") if path.is_file()}
     built = {path.relative_to(DOCS / "guide") for path in (DOCS / "guide").rglob("*") if path.is_file()}
-    assert built == sources | {Path("index.html"), Path("ru/index.html")}
+    pages = {Path("index.html"), Path("ru/index.html")}
+    pages |= {Path(lang, name, "index.html") for lang in ("", "ru") for name in _guide()[1]}
+    assert built == sources | pages
     for path in sources:
         assert (PUBLIC / path).read_bytes() == (DOCS / "guide" / path).read_bytes(), path
     files, lessons = _guide()
@@ -194,14 +201,16 @@ def test_docs_hold_the_built_guide():
         for name, lesson in lessons.items():
             for text in lesson.keys() - NOT_TEXT - {"keys"}:  # built from the sources as they are now
                 assert _said(lesson[text], number) == _said(published[name][text]), (page, name, text)
-            assert f'<a class="hit" href="#/{name}" data-open="{name}"' in html, (page, name, "no card opens it")
-            # and readable without JavaScript, by a search engine too
+            assert f'<a class="hit" href="{address}{name}/" data-open="{name}"' in html, (page, name, "no card opens it")
+            # and readable without JavaScript, by a search engine too; "#/name" still finds it there
             article = html.split(f'<article id="/{name}">', 1)[1].split("</article>", 1)[0]
             plain = re.sub(r"\W+", "", unescape(re.sub(r"<[^>]+>", "", article)))
             for step in lesson["steps"]:
                 for text in (step["t"][number], step["p"][number]):
                     assert re.sub(r"\W+", "", re.sub(r"\[\[[\w-]+\|", "", text)) in plain, (page, name, text)
         assert "<!-- " not in html, page
+        # only the English main page sends a reader of Russian on, and it keeps the old "#/name" address with them
+        assert ('location.replace("/guide/ru/" + location.search + location.hash)' in html) == (lang == "en"), page
         assert set(re.findall(r'hreflang="([\w-]+)" href="([^"]+)"', html)) >= {
             ("en", "https://ouroboros-agent.ai/guide/"), ("ru", "https://ouroboros-agent.ai/guide/ru/"), ("x-default", "https://ouroboros-agent.ai/guide/")}
         for asset in re.findall(r'(?:src|href)="(/(?:assets|fonts|guide)/[^"#?]+\.\w+)"', html):
@@ -209,3 +218,105 @@ def test_docs_hold_the_built_guide():
         stamp = hashlib.sha256((PUBLIC / f"og-{lang}.png").read_bytes()).hexdigest()[:10]
         assert re.findall(r'content="https://ouroboros-agent\.ai/guide/(og-[^"]+)"', html) == [f"og-{lang}.png?v={stamp}"] * 2, page
     assert {path.name for path in (DOCS / "assets").glob("guide-*")} == bundles
+
+
+def test_every_lesson_is_a_page_of_its_own():
+    """/guide/<lesson>/ and /guide/ru/<lesson>/: a title, a description and a canonical address of its own, the two
+    languages naming each other, and the lesson readable without JavaScript, with links to the lessons around it."""
+    files, lessons = _guide()
+    origin, titles, descriptions = "https://ouroboros-agent.ai", [], []
+    for number, lang in ((1, ""), (0, "ru/")):
+        guide = (DOCS / "guide" / lang / "index.html").read_text(encoding="utf-8")
+        loaded = re.findall(r'"/assets/(guide-[^"]+)"', guide)
+        for name, lesson in lessons.items():
+            html = (DOCS / "guide" / lang / name / "index.html").read_text(encoding="utf-8")
+            address = f"/guide/{lang}{name}/"
+            assert f'<link rel="canonical" href="{origin}{address}">' in html, address
+            assert dict(re.findall(r'hreflang="([\w-]+)" href="([^"]+)"', html)) == {
+                "en": f"{origin}/guide/{name}/", "ru": f"{origin}/guide/ru/{name}/", "x-default": f"{origin}/guide/{name}/"}, address
+            titles.append(re.search(r"<title>([^<]+)</title>", html)[1])
+            descriptions.append(re.search(r'name="description" content="([^"]+)"', html)[1])
+            # it loads what the guide's page loads, and reads the words there
+            assert re.findall(r'"/assets/(guide-[^"]+)"', html) == loaded and 'id="guide-data"' not in html, address
+            # a lesson's address opens the language it names, whoever reads it; the other language is one link away
+            assert not re.search(r'location\.(replace|assign)\b|location(\.href)?\s*=(?!=)|http-equiv="refresh"', html), address
+            for tongue, other in (("en", ""), ("ru", "ru/")):
+                assert f'<a href="/guide/{other}{name}/" lang="{tongue}"' in html, address
+            article = html.split("<article ", 1)[1].split("</article>", 1)[0]
+            assert article.startswith('class="lesson still"'), address
+            assert f'<a href="/guide/{lang}{"" if lang else "?en"}">' in article, address  # the way up holds the language
+            shown = _letters(unescape(re.sub(r"<[^>]+>", "", article.split(">", 1)[1])))  # not the tag's own label
+            # every text of the lesson's file: definition, requirements, table, steps, notes and fixes among them
+            for key in lesson.keys() - NOT_TEXT - {"keys", "sub"}:  # neither stands on the lesson's own page
+                for text in _said(lesson[key], number):
+                    assert _letters(text) in shown, (address, key, text)
+            # and, in the same order, all that the guide's main page says of it in plain text: what a step types and draws
+            # included, even where a paragraph above names the same words
+            entry, at = guide.split(f'<article id="/{name}">', 1)[1].split("</article>", 1)[0], 0
+            for piece in re.split(r"<[^>]+>", re.sub(r" \((?:optional|дополнительно)\)", "", entry)):
+                words = _letters(unescape(piece))
+                at = shown.find(words, at)
+                assert at >= 0, (address, "missing or out of place", piece)
+                at += len(words)
+            if "table" in lesson:  # on a phone a cell names its column from an attribute
+                assert {unescape(column) for column in re.findall(r'data-h="([^"]+)"', article)} == {
+                    re.sub(r"`|\]\]|\[\[[\w-]+\|", "", head[number]) for head in lesson["table"]["head"][1:]}, address
+            for related in lesson["rel"]:
+                assert f'href="/guide/{lang}{related}/"' in article, (address, related)
+                assert _letters(lessons[related]["name"][number] + lessons[related]["sub"][number]) in shown, (address, related)
+            every = "".join(part["name"][number] + "".join(lessons[other]["name"][number] for other in part["ids"])
+                            for part in files["page"]["sections"])
+            assert _letters(every) in shown, (address, "the list of all lessons")
+            assert "#/" not in html.split("<body>", 1)[1], address
+            for asset in re.findall(r'(?:src|href)="(/(?:assets|fonts|guide)/[^"#?]+\.\w+)"', html):
+                assert (DOCS / asset[1:]).is_file(), (address, asset)
+    assert len(set(titles)) == len(titles) == len(set(descriptions)) == 2 * len(lessons)
+
+
+def test_the_build_removes_only_the_pages_it_wrote_for_lessons_that_left(tmp_path):
+    """prune-output.mjs after `vite build`, on a small docs/ of its own: a lesson that left takes its page and, in the
+    same run, what only that page loaded; every other file in docs/guide stays where it is."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("needs Node")
+    site, docs = tmp_path / "site", tmp_path / "docs"
+    shutil.copytree(SITE / "src" / "guide", site / "src" / "guide")
+    (site / "scripts").mkdir()
+    shutil.copy(SITE / "scripts" / "prune-output.mjs", site / "scripts")
+
+    def write(path, words):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(words, encoding="utf-8")
+
+    write(site / "package.json", '{"type": "module"}')
+    write(site / "guide" / "text" / "page.json", '{"sections": [{"ids": ["stays"]}]}')  # "consciousness" has left
+    left = {lang: (DOCS / "guide" / lang / "consciousness" / "index.html").read_text(encoding="utf-8") for lang in ("", "ru/")}
+    loaded = sorted({name for page in left.values() for name in re.findall(r'"/assets/(guide-[^"]+)"', page)})
+    assert loaded
+    for name in (*loaded, "guide-newbuild.js"):
+        write(docs / "assets" / name, "")
+    write(docs / "guide" / "index.html", '<script src="/assets/guide-newbuild.js"></script>')
+    for lang, page in left.items():
+        write(docs / "guide" / lang / "consciousness" / "index.html", page)
+    unrelated = re.sub(r'"/assets/guide-[^"]+"', '""', left[""])
+    kept = {
+        "guide/consciousness/notes.txt": "beside the page that leaves",
+        "guide/copy/index.html": unrelated,  # the page of one lesson under the name of another
+        "guide/by-hand/index.html": "<title>not written by the build</title>",
+        "guide/ru/drafts/words.txt": "a folder without a page",
+        "guide/stays/index.html": "a lesson that is still in the guide",
+    }
+    for path, words in kept.items():
+        write(docs / path, words)
+
+    def prune():
+        run = subprocess.run([node, str(site / "scripts" / "prune-output.mjs")], capture_output=True, text=True, encoding="utf-8")
+        assert run.returncode == 0, run.stderr
+        return run.stdout
+
+    prune()
+    after = {path.relative_to(docs).as_posix(): path.read_text(encoding="utf-8") for path in docs.rglob("*") if path.is_file()}
+    assert {path: after.get(path) for path in kept} == kept
+    assert set(after) == {*kept, "guide/index.html", "assets/guide-newbuild.js"}
+    assert not (docs / "guide" / "ru" / "consciousness").exists()  # the page was all it held
+    assert prune() == ""
