@@ -453,6 +453,9 @@ def test_the_flag_is_never_cleared_by_an_older_check_after_a_newer_change(skill,
         def __init__(self, path):
             self.path = path
 
+        def stat(self):
+            return self.path.stat()
+
         def touch(self):
             self.path.touch()
 

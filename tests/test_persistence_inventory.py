@@ -5,7 +5,8 @@ The scanner AST-walks every runtime module (``ouroboros/``, ``supervisor/``,
 constructs: ``/``-join chains rooted at a data-root expression, chains whose
 leading literal is a known top-level data entity, ``pathlib.Path("literal")``
 chain bases, ``drive_path("literal")`` calls, and source-handle stores with
-literal or constant category, source id and extension arguments.
+literal or constant category, source id and extension arguments. The bundled
+Desktop agents outbox supplies its own path outside those modules.
 
 A segment is resolved to the name the SOURCE STATES — a module or imported
 string constant, a literal ``Path`` chain, the literal text of an f-string, a
@@ -704,9 +705,19 @@ class _PathResolver:
         return found
 
 
+def _desktop_outbox(data_root):
+    from ouroboros.contracts.skill_payload_policy import skill_state_dir_path
+    from skills.desktop_agents.lib.store import Outbox
+
+    return Outbox(skill_state_dir_path(data_root, "desktop_agents"))
+
+
 @functools.lru_cache(maxsize=4)
 def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
     paths = set(_PathResolver(root).paths())
+    # The imported writer belongs to this checkout, never to a synthetic tree.
+    if root.resolve() == REPO:
+        paths.add(_desktop_outbox(pathlib.Path()).db.as_posix())
     # The linked-knowledge owner derives the project shelf from a validated
     # project id, then appends its history beside that shelf.  Keep these
     # canonical dynamic siblings visible to the inventory audit even though
@@ -948,6 +959,35 @@ def test_skill_cache_paths_keep_their_actual_state_owner():
     assert "go" not in paths and "go-cache" not in paths
 
 
+def test_desktop_outbox_has_its_own_inventory_row(tmp_path):
+    """The generic skill directory would also cover the file if its own row vanished."""
+    from ouroboros.code_intelligence_architecture import persistence_entities_written_by
+    from skills.desktop_agents.lib import store
+
+    outbox = _desktop_outbox(tmp_path)
+    assert outbox.get("missing") is None  # opens an empty database without sending anything
+    assert outbox.db.is_file() and outbox.db.stat().st_size > 0
+    db = outbox.db.relative_to(tmp_path).as_posix()
+    paths = scan_data_paths()
+    assert db in paths
+    writer = pathlib.Path(store.__file__).resolve().relative_to(REPO).as_posix()
+    cells = [row.entity for row in persistence_entities_written_by(REPO, writer)]
+    assert any(db in _BACKTICK_RE.findall(cell) for cell in cells), db
+
+    # One real file keeps a grouped row alive. Check its SQLite siblings individually.
+    def stale_databases(cells):
+        named = set()
+        for cell in cells:
+            tokens = _pattern_tokens(cell)
+            if tokens:
+                named.update(path for path in _scoped_tokens(tokens) if path.endswith(".sqlite"))
+        return named - paths
+
+    assert not stale_databases(cells)
+    sibling = pathlib.PurePosixPath(db).with_name("old.sqlite")
+    assert stale_databases([f"`{db}`, `{sibling.name}`"]) == {sibling.as_posix()}
+
+
 def test_every_scanned_path_has_an_inventory_row():
     """Every path the scan can NAME has a row; the rest is audited, not assumed."""
     uncovered = _undocumented(scan_data_paths(), DOC.read_text(encoding="utf-8"))
@@ -1076,11 +1116,13 @@ def test_a_fabricated_inventory_row_is_caught_as_stale():
     """
     text = DOC.read_text(encoding="utf-8")
     fabricated = "state/does_not_exist.json"
+    sibling = "state/skills/desktop_agents/does_not_exist.sqlite"
     mutant = text + (
         f"\n| `{fabricated}` | fabricated writer | none | none | none |\n"
+        f"| `{sibling}` | `skills/desktop_agents/lib/store.py` | none | [record] | none |\n"
     )
     paths, scan = scan_data_paths(), _actor_sources()
-    assert _inventory_stale_rows(mutant, paths, scan) - STALE_ROW_EXEMPTIONS == {fabricated}
+    assert _inventory_stale_rows(mutant, paths, scan) - STALE_ROW_EXEMPTIONS == {fabricated, sibling}
     # ... and the honest document adds nothing beyond its audited exemption.
     assert not _inventory_stale_rows(text, paths, scan) - STALE_ROW_EXEMPTIONS
 
