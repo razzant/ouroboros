@@ -43,7 +43,7 @@ function makeDoc() {
             setAttribute(name, value) { this.attrs[name] = value; },
             contains(other) { for (let x = other; x; x = x.parentElement) if (x === this) return true; return false; },
             closest(selector) {
-                if (selector !== '[inert]') return null;
+                if (!selector.includes('[inert]')) return null;
                 for (let x = this; x; x = x.parentElement) if (x.inert) return x;
                 return null;
             },
@@ -334,6 +334,45 @@ test('a page layer opened while the drawer is open lies under it: Escape closes 
     w.layers.push({ id: 'menu', el: w.panel, modal: false, onClose() {} });
     assert.deepEqual(w.layers.ids(), ['files-file', 'drawer', 'menu']);
     w.layers.destroy();
+});
+
+test('page parts opened over a container lie in it, and it alone is asked for them; without one they lie in the page', () => {
+    // A room opened by a jump and a box over it; then two levels, a jump with its landing level, a sheet, a file whose
+    // slow read ends under the sheet, and a level that names the jump under the box.
+    const facts = { 'jump-a': { returnTo: {} }, room: { page: false }, box: { page: false }, 'jump-b': { returnTo: {} },
+        landing: { before: 'jump-b' }, sheet: { page: false }, stray: { before: 'jump-a' } };
+    for (const [container, first, stack, last] of [
+        [true, [undefined, undefined, []], ['jump-a', 'room', 'box', 'level-1', 'level-2', 'landing', 'jump-b', 'file', 'stray', 'sheet'],
+            ['stray', 'jump-b', ['jump-b']]],
+        [undefined, ['jump-a', 'jump-a', ['jump-a']], ['stray', 'jump-a', 'level-1', 'level-2', 'landing', 'jump-b', 'file', 'room', 'box', 'sheet'],
+            ['file', 'jump-b', ['jump-a', 'jump-b']]],
+    ]) {
+        const { layers } = world(), closed = [];
+        const asked = () => [layers.page()?.id, layers.returnPage()?.id, layers.returns().map((layer) => layer.id)];
+        const open = (...ids) => ids.forEach((id) => layers.push({ id, page: true, modal: false, focus: false, ...facts[id],
+            ...(id === 'box' && { container }), onClose: () => { closed.push(id); } }));
+        open('jump-a', 'room', 'box');
+        assert.deepEqual(asked(), first, 'the way back of the room under a container is not the container\'s');
+        open('level-1', 'level-2', 'jump-b', 'landing', 'sheet', 'file', 'stray');
+        assert.deepEqual([layers.ids(), asked()], [stack, last]);
+        while (layers.has('box')) layers.back('escape');
+        assert.deepEqual(closed, stack.slice(stack.indexOf('box')).reverse(), 'each press closes one, what a container holds before it');
+        assert.equal(layers.returnPage().id, container ? 'jump-a' : 'jump-b', 'the container gone, the page is asked again');
+        layers.destroy();
+    }
+});
+
+test('a popup drawn over the stack is told from the layers\' own dialogs and from what is put away', () => {
+    const { layers, node, app, doc } = world();
+    const box = node('section', app), menu = node('div', box), left = node('div', app);
+    layers.push({ id: 'box', el: box, focus: false });
+    for (const [dialogs, answer, what] of [[[], false, 'nothing'], [[box], false, 'the layer itself'], [[box, menu], true, 'a menu inside it'], [[left], false, 'one under an inert part']]) {
+        doc.dialogs = dialogs;
+        assert.equal(layers.hasPopup(), answer, what);
+    }
+    menu.shown = false; doc.dialogs = [menu];
+    assert.equal(layers.hasPopup(), false, 'a closed one that stays in the page');
+    layers.destroy();
 });
 
 // Every write of `inert` restyles the node's whole subtree (the room: ≈130 ms on a long feed in WebKit, owner 20.10 3A).

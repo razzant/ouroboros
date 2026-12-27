@@ -5,6 +5,9 @@
  * Back to folder does. It is pushed with `page: true` and lies in the page, under every overlay: opened while the
  * drawer is open (a slow read finishing), it takes its place beneath the drawer, which Escape and Back close first. It
  * is not modal and its focus is the owner's (`focus: false`, no opener): the stack neither moves focus in nor back.
+ * A layer may be a `container`, a box such parts open in: a part opened while it is in the stack goes above it (and
+ * under every overlay over it), and `page()`, `returns()` and `returnPage()` look above the topmost one alone. What lies
+ * under it waits there untouched. Without a container the parts lie in the page itself.
  * A window over the page (a document, Share, an archive, a file, a skill's or a place's sheet, a question) is a layer
  * too for as long as it is open, whichever door opened it (`bindDialogLayer`): Telegram shows its Back, and one press
  * takes one window, a question before the sheet it was asked over. It holds the page and the focus itself (its native
@@ -94,8 +97,11 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
     const top = () => stack[stack.length - 1] || null;
     const has = (id) => stack.some((layer) => layer.id === id);
     const get = (id) => stack.find((layer) => layer.id === id) || null;
-    const page = () => [...stack].reverse().find((layer) => layer.page) || null;
-    const returnPage = () => [...stack].reverse().find((layer) => layer.returnTo) || null;
+    // Page parts take their places from here up: above the topmost container, else from the stack's foot.
+    const floor = () => stack.map((layer) => layer.container).lastIndexOf(true) + 1;
+    const page = () => stack.slice(floor()).reverse().find((layer) => layer.page) || null;
+    const returns = () => stack.slice(floor()).filter((layer) => layer.returnTo);
+    const returnPage = () => returns().pop() || null;
 
     function emit() {
         const snapshot = { size: stack.length, top: top()?.id || null, ids: stack.map((layer) => layer.id) };
@@ -262,11 +268,12 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
         }
     }
 
-    /** Open: `{ id, el, modal = true, onClose(reason), opener = activeElement, focus, live, page, dialog }` (`live`:
-     * elements beside the layer that stay usable under a modal one, its scrim; `page`: a part of the page, placed under
-     * every overlay already open; `before` keeps a destination's parent level under its jump; `dialog`: a window,
-     * bindDialogLayer). A known id keeps its place in the stack and takes the new facts (an owner that syncs its state
-     * calls push on every sync). */
+    /** Open: `{ id, el, modal = true, onClose(reason), opener = activeElement, focus, live, page, container, dialog }`
+     * (`live`: elements beside the layer that stay usable under a modal one, its scrim; `page`: a part of the page,
+     * placed under every overlay already open and above the topmost `container`; `before`: the layer it goes right under,
+     * a destination's parent level under its jump, a room under the open place that comes back over it; `dialog`: a
+     * window, bindDialogLayer). A known id keeps its place in the stack and takes the new facts (an owner that syncs its
+     * state calls push on every sync). */
     function push(layer) {
         if (disposed || !layer || !layer.id) return false;
         return batch(() => {
@@ -285,7 +292,9 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
                 opener = gone.opener;
             }
             const entry = { modal: true, opener, ...layer };
-            const under = entry.page ? stack.findIndex((open) => open.id === entry.before || !open.page) : -1;
+            const from = floor();
+            const under = entry.page ? stack.findIndex((open, at) => at >= from && (open.id === entry.before || !open.page))
+                : stack.findIndex((open) => open.id === entry.before);
             if (under < 0) stack.push(entry);
             else stack.splice(under, 0, entry);
             change.pushed.add(entry.id);
@@ -328,15 +337,18 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
         return true;
     }
 
+    // What is drawn over the stack without a layer of its own (a menu, a chooser), and each window's own element.
+    const popups = () => [...(doc?.querySelectorAll?.('dialog[open], [aria-modal="true"], [role="dialog"], [role="menu"], .ui-popup') || [])]
+        .filter((el) => el.getClientRects?.().length && !el.closest?.('[inert], [hidden], [aria-hidden="true"]')
+            && !stack.some((layer) => layer.el === el && !layer.dialog));
+
     /** Back (system, browser, Telegram): what the page shows last is on top, and a native modal is painted over whatever
      * lies outside it, however late that came (a menu whose read ended under it). A popup that is no layer (a menu,
      * inside a window or over any layer) takes the press as its Escape (a bare native dialog that nothing answered closes
      * as its own Escape would close it) and the layer stays; a window closes as its own layer, so a menu left under it is
      * passed by (each window is mounted as it opens); with neither, the top layer closes. */
     function back(reason = 'history', id) {
-        const dialogs = [...(doc?.querySelectorAll?.('dialog[open], [aria-modal="true"], [role="dialog"], [role="menu"], .ui-popup') || [])]
-            .filter((el) => el.getClientRects?.().length && !el.closest?.('[inert], [hidden], [aria-hidden="true"]')
-                && !stack.some((layer) => layer.el === el && !layer.dialog));
+        const dialogs = popups();
         const modal = dialogs.filter((el) => el.tagName === 'DIALOG' && isModalDialog(el)).at(-1);
         const dialog = dialogs.filter((el) => !modal || modal.contains(el)).at(-1);
         const own = dialog && stack.find((layer) => layer.el === dialog);
@@ -388,7 +400,9 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
     const api = {
         push, remove, batch, pop, back, onChange, destroy,
         top: () => top()?.id || null,
-        has, get, page, returnPage,
+        has, get, page, returns, returnPage,
+        /** Whether a popup is drawn over the stack: a press outside is then the popup's to close on. */
+        hasPopup: () => popups().length > 0,
         size: () => stack.length,
         ids: () => stack.map((layer) => layer.id),
         /** The history sentinel state, for tests and the host adapter. */
