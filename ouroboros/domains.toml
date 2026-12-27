@@ -482,6 +482,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/context_review_menu.py" = "D03"
 "ouroboros/context_source_view.py" = "D03"
 "ouroboros/context_fit.py" = "D03"
+"ouroboros/start_frames.py" = "D03"  # the lighter start of a small window and the first send below a refused size
 "ouroboros/context_start_bound.py" = "D03"  # the lower bound of a start, refused before the memory capture
 "ouroboros/context_start_advice.py" = "D03"  # checked larger-limit advice after a measured start refusal
 "ouroboros/context_anchor.py" = "D03"  # this conversation's own size anchor and accepted-input floor
