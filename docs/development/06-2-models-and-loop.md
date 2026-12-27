@@ -103,7 +103,7 @@ The mechanism is in ARCHITECTURE §5.1 (waits, limits, the return after a crash)
 
 **A delegated run always has somebody who answers for it.** Before a task gives up its worker for a cold sleep, the server must have accepted exactly its open runs; until then the worker stays. That acceptance never permits the task to resume.
 
-**A wait for reviewers may end before they do.** The reviewers go on, the host keeps track of their requests, and nobody else is asked. Give each review a `retry_key` that names the material and the round, so that after a crash the paid review is found and not bought again. Without one, a changed prompt buys a new review.
+**A wait may end before reviewers start.** Track their requests, ask nobody else and check local reviews before closing sends for sleep (§6.8). Give each review a `retry_key` naming material and round to rejoin it after a crash. Without one, a changed prompt buys a new review.
 
 **Unsent and unanswered.** A reviewer's `not_dispatched` request is proven unsent (§6.9) and costs nothing. At `pending_dispatch` that is not proven: work and charges may continue. Neither counts as a verdict or an answer. For result review only `_unsent` in `ouroboros/tools/review_result.py` proves non-dispatch, never `NOT_DISPATCHED` alone.
 
