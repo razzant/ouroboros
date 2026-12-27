@@ -164,7 +164,8 @@ def test_a_continuing_close_takes_its_page_and_rows_out_of_the_view_and_the_top_
     read_rows(ctx, 1, rows[3], rows[4])
     told = tell(ctx, text="The matter as it stands now.", over=[earlier, {"to": _addr(rows[5])}], quotes=[quote],
                 told=tag(rows[4]))
-    assert told["ok"] and told["records"] == 1 and told["rows"] == 2
+    facts = told["through_gist"]["host_facts"]["count"]  # the host's facts of the room's ended works go beside the words
+    assert told["ok"] and told["records"] == 1 and told["rows"] == 2 + facts
     snapshot, text, room = story_of(tmp_path)
     ident = told["node_id"]
     # The story: the telling stands where the page stood at the top, the page is one read below, the other page stays.
@@ -172,8 +173,8 @@ def test_a_continuing_close_takes_its_page_and_rows_out_of_the_view_and_the_top_
     assert entry_of(snapshot, earlier)["told_by"] == ident and "told_by" not in entry_of(snapshot, kept)
     assert f" {earlier}\n" not in text and "An earlier telling of the matter." not in text  # not drawn at the top
     assert block(text, kept) == block(story_before, kept)  # what nothing retells keeps its bytes
-    assert (f"- stands in place of 2 rows of 1 room and 1 record; each with its reader, one read below: "
-            f"memory_read(members=true, node_id='{ident}')") in block(text, ident)
+    assert (f"- stands in place of {2 + facts} rows of 1 room and 1 record; {facts} of the rows the host's facts of finished "
+            f"work; each with its reader, one read below: memory_read(members=true, node_id='{ident}')") in block(text, ident)
     assert "told through this account" not in text  # no account stands here: the telling's own line counts
     # The room: the rows it took are no longer open; the one it was not shown is; the page left the room's page to
     # the story, and one line says how many of the room's records my telling tells.

@@ -504,6 +504,14 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
             actions: smallButton(`Open ${page}`, name, engine ? 'open_engines' : 'open_secrets') + smallButton('Try again', name, 'review')
                 + (ownerMayAttest(skill) ? skipButton(name) : '') }));
         lockReason = connection ? 'The reviewer’s connection is unavailable.' : 'The reviewer needs an API key or sign-in.';
+    } else if (!reviewReady(skill) && accessRefusal === 'payload_too_large') {
+        if (!pending) chip = chipHtml('Too large for the reviewer', 'warn');
+        needs = true;
+        trays.push(trayHtml({ sentence: 'Its files don’t fit in one request, and a reviewer set to “Packet” can’t open them itself.',
+            note: 'Use only reviewers that read the work themselves, then try again, or skip the review.',
+            actions: smallButton('Open Agents', name, 'open_reviewers') + smallButton('Try again', name, 'review')
+                + (ownerMayAttest(skill) ? skipButton(name) : '') }));
+        lockReason = 'Too few reviewers could read its files.';
     } else if (didNotFinish) {
         if (!pending) chip = chipHtml('Review didn’t finish', 'warn');
         needs = true;

@@ -255,6 +255,21 @@ def test_a_root_that_cannot_be_listed_is_unknown_never_zero(tmp_path, walk):
     assert (row["present"], row["bytes"], row["unreadable"]) == (True, None, 1)
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder this user cannot list")
+def test_opened_files_behind_a_closed_door_have_no_row_and_the_page_still_opens(tmp_path):
+    """The place may be a link to where this program may not go: that costs its row, never the Storage answer."""
+    data, elsewhere = tmp_path / "data", tmp_path / "elsewhere"
+    _write(elsewhere / "copies" / "r.docx-0123456789ab" / "r.docx", 29)
+    data.mkdir()
+    (data / "opened_files").symlink_to(elsewhere / "copies", target_is_directory=True)
+    assert StorageCounter().projection(data)["opened_files"] is True
+    elsewhere.chmod(0)
+    try:
+        assert StorageCounter().projection(data)["opened_files"] is False
+    finally:
+        elsewhere.chmod(stat.S_IRWXU)
+
+
 def test_a_folder_vanishing_mid_walk_counts_as_empty(tmp_path, monkeypatch, walk):
     """The folder goes between the count's own ``stat`` of it and its listing: the first look, which walks the same
     code earlier, ends before its first entry, so the count's walk meets the removal."""

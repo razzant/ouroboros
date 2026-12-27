@@ -190,6 +190,6 @@ def test_docker_completion_gc_keeps_recoverable_fact(tmp_path, monkeypatch, fail
         assert executor._retire_docker_completion(path)
     else:
         assert not marker.exists() and executor._load_process_record(path)["backend_completed"]
-        monkeypatch.setattr(executor, "_kill_host_pid", lambda *_a: pytest.fail("completed CLI PID must not be signaled"))
+        monkeypatch.setattr(executor, "_kill_host_pid", lambda *_a, **_kw: pytest.fail("completed CLI PID must not be signaled"))
         assert executor.kill_all_foreground(tmp_path)[0]["cleanup_dispatched"]
     assert not marker.exists() and not path.exists()

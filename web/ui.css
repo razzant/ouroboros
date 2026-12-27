@@ -1004,7 +1004,8 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    - .app-tab .app-tab-pill .active .is-active — a view of one page, in the page's own strip: the chosen tab is the
      soft crimson, its count a neutral pill. A section's pages are never tabs.
    - .scroll-fade-y .scroll-fade-x [data-fold-clipped] .scroll-fade-focus-frame .is-quiet-focus — transparent edges,
-     each end --edge-curve over its depth (the one edge: a room's edge and a painted fade read that curve too).
+     each end --edge-curve over its depth (the one edge: a room's edge and a painted fade read that curve too). Put the
+     class on the scrolling body, never on the box around it, or that box's corners and shadow fade too.
      scroll_fade.js marks live edges; a preview or a folded answer marks its clipped body, not its door. The focus
      frame puts the ring outside the mask; quiet focus omits the fade's ring.
    - .filter-chip .filter-chip-label .filter-count — a quiet filter with no body; chosen (.active), the soft crimson.

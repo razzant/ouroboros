@@ -55,7 +55,7 @@ from ouroboros.llm_claudexor import (
 )
 from ouroboros.llm_stream import STREAM_403_WORDS, ProviderStreamError
 from ouroboros.primary_route_observation import recorded_stream_403
-from ouroboros import loop_routes  # its round's route rules: ``denial_terminal``, ``refusal_intro``
+from ouroboros import loop_routes  # its round's route rules: ``refusal_intro``
 from ouroboros.llm_probe import upstream_transport_reachable
 from ouroboros.model_concurrency import capacity_refusal
 from ouroboros.physical_attempt_context import LinkedRowsWithheld
@@ -390,8 +390,6 @@ def fallback_chain_allowed(
     if isinstance(usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
         # The restored round still holds unresolved work: no paid candidate may dial over it.
         return False
-    if last_error_kind == CODEX_CONTENT_POLICY_DENIED and loop_routes.denial_terminal(ctx):
-        return False  # a place's work keeps its denial terminal; the owner's work walks on (owner, 15.12)
     if primary_refusal_wait(ctx, last_error_kind) or capacity_refusal(usage) or engine_unanswered(usage):
         return False  # a chosen wait on the primary; the install's own full queue or silent daemon is no model failure
     if last_error_kind == HOST_DISPATCH_WITHHELD or str(usage.get("_last_llm_provider_code") or "") == LinkedRowsWithheld.code:
@@ -918,7 +916,7 @@ def provider_terminal_fallback_text(accumulated_usage: Dict[str, Any], *, round_
     if unknown:
         if frame == "unattributed_403" and not facts.get("control_reason"):
             text += " " + reported_failure_words(frame)
-        elif count and failure.get("failure_code") == CODEX_CONTENT_POLICY_DENIED and not facts.get("control_reason"):
+        elif count and failure.get("failure_code") in (CODEX_CONTENT_POLICY_DENIED, "content_filter") and not facts.get("control_reason"):
             text += " " + loop_routes.refusal_intro(failure).removeprefix("⚠️ ")
         return text + tail if facts.get("control_reason") or not lost else f"⚠️ {lost}\n{text.removeprefix('⚠️ ')}"
     return text + round_failure_words(accumulated_usage, round_idx) + tail

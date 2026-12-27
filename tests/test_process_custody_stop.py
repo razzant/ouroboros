@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from ouroboros import process_custody as custody
-from ouroboros import claudexor_daemon as daemon
+from ouroboros import claudexor_daemon as daemon, platform_layer
 
 
 def test_reaper_prunes_superseded_pid_rows_in_one_sweep(tmp_path):
@@ -71,6 +71,50 @@ def test_reaper_preserves_same_pid_append_and_opaque_bytes(tmp_path, monkeypatch
     assert len(before) == observed_end
     assert path.read_bytes() == opaque + expected_tail
     assert custody._read_ledger(tmp_path) == [appended]
+
+
+@pytest.mark.parametrize("identical", [False, True])
+def test_an_update_preserves_a_registration_that_came_while_it_judged_a_dead_row(tmp_path, monkeypatch, identical):
+    """The Update door closes a dead older service's row untouched. A registration of the same PID that lands meanwhile
+    stays in the ledger and in the ownership set, also when it reads exactly like the row being closed."""
+    dead = {"pid": 2**31 - 1, "pgid": 0, "scope": "session", "purpose": "service:old"}
+    appended = dead if identical else {**dead, "purpose": "service:new"}
+    path = custody.ledger_path(tmp_path)
+    assert custody.append_jsonl(path, dead)
+    before = path.read_bytes()
+    forgotten = []
+
+    def judge_and_append(entry, **_kw):
+        assert entry == dead
+        assert path.read_bytes() == before, "the row is judged once"
+        assert custody.append_jsonl(path, appended)
+        return False
+
+    monkeypatch.setattr(custody, "_fingerprint_matches", judge_and_append)
+    monkeypatch.setattr(custody, "measured_identity_mismatch", lambda _entry: {})
+    monkeypatch.setattr("ouroboros.owned_shutdown.forget_ledgered_rows", lambda _root, rows: forgotten.extend(rows))
+    assert custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (True, [])
+    assert custody._read_ledger_strict(tmp_path) == (True, [appended])
+    assert len(path.read_bytes().splitlines()) == 1, "the judged row itself is compacted"
+    assert forgotten == [], "the set still holds the PID for its new registration"
+
+
+def test_a_sweeps_own_launch_rows_go_while_an_equal_pid_registration_stays(tmp_path, monkeypatch):
+    """What a pass published hangs on the launch's own id: it is closed in both stores, and so is a launch that only
+    the ownership set names. The same PID registered again beside it, in the very words of the old row, is not."""
+    old = {"pid": 123, "scope": "session", "purpose": "service:old"}
+    published = {**old, "instance": "met", "exit_unmeasured": True}
+    set_only = {"pid": 456, "scope": "session", "purpose": "maintenance", "instance": "set-only"}
+    path = custody.ledger_path(tmp_path)
+    assert custody.append_jsonl(path, old)
+    previous = path.read_bytes()
+    for row in (published, old):
+        assert custody.append_jsonl(path, row)
+    forgotten = []
+    monkeypatch.setattr("ouroboros.owned_shutdown.forget_ledgered_rows", lambda _root, rows: forgotten.extend(rows))
+    custody._rewrite_ledger(tmp_path, [], previous=previous, settled=[published, old, set_only])
+    assert [json.loads(line) for line in path.read_bytes().splitlines()] == [old]
+    assert {custody.custody_record_id(row) for row in forgotten} == {"launch-met", "launch-set-only"}
 
 
 @pytest.mark.parametrize("before", [b"", b'{"unfinished":'])
@@ -171,8 +215,7 @@ def test_failed_stop_retains_live_identity_and_does_not_publish_stopped(tmp_path
     )
     try:
         before = custody.ledger_path(tmp_path).read_bytes()
-        monkeypatch.setattr(custody, "kill_process_group_id", lambda _: None)
-        monkeypatch.setattr("ouroboros.platform_layer.kill_pid_tree", lambda _: None)
+        monkeypatch.setattr("ouroboros.platform_layer.kill_pid_tree", lambda *_a, **_kw: None)
         assert custody.stop_ledgered_processes(tmp_path, {daemon.CUSTODY_PURPOSE}, timeout_sec=0) == []
         assert proc.poll() is None
         assert custody.ledger_path(tmp_path).read_bytes() == before
@@ -192,12 +235,12 @@ def test_successful_stop_only_prunes_the_observed_identity(tmp_path, monkeypatch
     opaque = b'{"unfinished":\xff\n'
     with path.open("ab") as stream:
         stream.write(opaque)
-    original_kill = custody.kill_process_group_id
+    original_kill = platform_layer.kill_pid_tree
     appended = {"pid": 99999999, "scope": "session", "purpose": "concurrent"}
-    def kill_and_append(pgid):
+    def kill_and_append(pid, **kwargs):
         assert custody.append_jsonl(path, appended)
-        original_kill(pgid)
-    monkeypatch.setattr(custody, "kill_process_group_id", kill_and_append)
+        original_kill(pid, **kwargs)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", kill_and_append)
     try:
         assert custody.stop_ledgered_processes(tmp_path, {daemon.CUSTODY_PURPOSE}) == [proc.pid]
         proc.wait(timeout=5)

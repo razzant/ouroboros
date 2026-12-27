@@ -1,4 +1,6 @@
-"""Confirm an exact park from the queue publication that carried its locator."""
+"""Confirms a pause of a task only once the saved queue names it.
+
+Confirm an exact park from the queue publication that carried its locator."""
 from __future__ import annotations
 
 import datetime as dt

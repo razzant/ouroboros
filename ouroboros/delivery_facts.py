@@ -205,16 +205,36 @@ def author_of(tool_ctx: Any, text: Any, *, answer_sha256: str = "") -> int | Non
     return attempt if type(attempt) is int and attempt >= 0 else None
 
 
+SETTLED = "settled_messages"  # usage key: my human's messages that an accepted finish named (``settled``)
+
+
+def settled(ctx: Any, names: Any) -> List[str]:
+    """Of my human's messages this run holds (``owner_quote_handles``), those a finish names as settled
+    (``finish_task(told=…)``, by the ``#…`` that ends an address or the whole address), each by that code. Anything else
+    in ``names`` closes nothing, and never holds the finish."""
+    from ouroboros.owner_citation import opening_address
+
+    if not (said := {str(name).strip() for name in (names if isinstance(names, (list, tuple)) else ())}):
+        return []
+    held = getattr(ctx, "_held_owner_messages", None)
+    codes = {address: "#" + address.rpartition("#")[2] for address in (*(held if isinstance(held, dict) else ()), *opening_address(ctx))}
+    return sorted({code for address, code in codes.items() if said & {address, code}})
+
+
 def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
     """What an accepted selection, ordinary or forced, leaves on the run's usage: its gist, with the attempt that
     staged or forced that sentence (``wake_summary_own``, proven own only beside the terminal's owner:
     ``task_finalization``; none for a bound one), the work it answers, its fold and the sends that already spoke."""
-    from ouroboros.loop_completion_schema import written_by
+    from ouroboros.loop_completion_schema import fixed_arguments, written_by
 
     selected = getattr(tool_ctx, "_completion_selected", None) or {}
     for key, value in selected.items():
         if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
             usage[key] = value
+    usage.pop(SETTLED, None)
+    if selected.get("told") and not fixed_arguments(
+            tool_ctx, str(selected.get("source") or "finish_task"), {"action", "summary", "told"}):
+        usage[SETTLED] = selected["told"]  # the mind's own names, never the ceiling's
     if selected.get("wake_summary"):
         usage.pop("wake_summary_own", None)
         if (by := written_by(tool_ctx, selected, "summary")) is not None:

@@ -11,6 +11,7 @@ No tool-name or path exemption; no invented cap when the frame is unknown.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib
 import inspect
@@ -1093,20 +1094,22 @@ def test_a_cut_page_can_only_grow_at_the_price_of_its_actual_reader(tmp_path, sa
 
 
 @pytest.mark.parametrize(
-    "view,room,density,anchored",
+    "view,room,density,anchored,prior",
     [
-        (True, 0, 1, False), (True, 1_000, 1, False),
-        (False, 0, 1, False), (True, 0, 1.5, False),
-        (True, 0, 2, True),
+        (True, 0, 1, False, 0), (True, 1_000, 1, False, 0),
+        (False, 0, 1, False, 0), (True, 0, 1.5, False, 0),
+        (True, 0, 2, True, 0),
+        (False, 0, 1, False, 240_000), (False, -500, 1, False, 240_000),
     ],
-    ids=["edge", "room", "untyped", "dense-edge", "anchored-edge"],
+    ids=["edge", "room", "untyped", "dense-edge", "anchored-edge", "output-edge", "output-cut"],
 )
-def test_mains_next_send_fits_beside_a_page_grown_to_the_window(
-        tmp_path, monkeypatch, view, room, density, anchored):
-    """Main's own wiring (``loop._dispatch_tool_batch``): a page grown to the window's edge leaves room for the rows
-    Main's next send adds (its seal, facts row and clock line), priced by their one producer and only for a page past
-    its share. At the edge the page keeps most of itself with its address; with room it stays whole; other output
-    never asks for that price. In each case the next send is admitted as it goes."""
+def test_mains_next_send_fits_beside_what_a_batch_shows(
+        tmp_path, monkeypatch, view, room, density, anchored, prior):
+    """Main's own wiring (``loop._dispatch_tool_batch``): a page grown to the window's edge, and any other unasked
+    output the window itself bounds (``prior``: earlier words leave it less than its share), leaves room for the rows
+    Main's next send adds (its seal, facts row and clock line), priced by their one producer. At the edge the body
+    keeps most of itself with its address; with room a page stays whole; output its share bounds far from the window
+    asks for no price. In each case the next send is admitted as it goes."""
     from dataclasses import replace
 
     from ouroboros import loop, loop_round_limits, task_pacing
@@ -1155,7 +1158,8 @@ def test_mains_next_send_fits_beside_a_page_grown_to_the_window(
         return replace(_plan(preferred="nano", window=window), nano_projection=_projection("nano"),
                        output_reserve_tokens=1_000)
 
-    messages = [*plan(80_000).messages_for("nano"), {"role": "user", "content": "Which supplier code is raised?"},
+    messages = [*plan(80_000).messages_for("nano"),
+                {"role": "user", "content": "x" * prior + "Which supplier code is raised?"},
                 {"role": "assistant", "content": None, "tool_calls": [call]}]
     shown = {"role": "tool", "tool_call_id": "page", "content": text}
     wide = plan(80_000)
@@ -1211,7 +1215,7 @@ def test_mains_next_send_fits_beside_a_page_grown_to_the_window(
     loop._dispatch_tool_batch(limit, tools, [call], StatefulToolExecutor(), None)
     assert markers == [1] * len(probes)
     assert usage["_round_money_observation"] is previous
-    assert reads == {key: count + int(view) for key, count in before_batch.items()}
+    assert reads == {key: count + int(view or bool(prior)) for key, count in before_batch.items()}
     after_batch, headroom = dict(reads), 38.0
     priced, delivered = len(probes), next(m["content"] for m in messages if m.get("tool_call_id") == "page")
     nxt = loop._RoundModelCallContext(  # the next round's own send, measured and admitted as it goes
@@ -1253,16 +1257,112 @@ def test_mains_next_send_fits_beside_a_page_grown_to_the_window(
         # The very same candidate must be refused when its admitted room falls below its count.
         ceiling = replace(physical, capacity_total_tokens=2 * size + 999, window_record=None)
         assert main_context_fit_refusal(replace(request, physical_context=ceiling)) is not None
-    if not view:  # other output keeps its unasked share and never asks for that price
+    if not view and not prior:  # the share leaves the window room to spare: no price is asked
         assert priced == 0 and delivered != text and not delivered.startswith("[Partial view")
         assert "unsolicited_share" in trace["tool_calls"][0]["result_source_view"]["delivery"]["limiters"]
-    elif room:  # the page and the next send's rows both fit: whole, without a copy, at one price
+    elif room > 0:  # the page and the next send's rows both fit: whole, without a copy, at one price
         assert priced == 1 and delivered == text and "B-214" in delivered and "tool_result_delivery" not in trace
-    else:  # the page gives back the room those rows need and keeps most of itself, with its address
+    else:  # the body gives back the room those rows need and keeps most of itself, with its address
         receipt = trace["tool_result_delivery"][0]
         assert priced >= 2 and receipt["status"] == "projected" and receipt["recovery_required"] is False
-        assert delivered.startswith(PAGE_CUT_NOTICE) and _shown_chars(_view_json(delivered)) > len(text) * 3 // 4
+        assert delivered.startswith(PAGE_CUT_NOTICE) is view
+        assert _shown_chars(_view_json(delivered)) > len(text) * 3 // 4
         assert trace["tool_calls"][0]["result_source_view"]["delivery"]["limiters"] == ["physical_pressure"]
+
+
+@pytest.mark.parametrize("case", ["log", "several", "escaped", "beside-chosen", "host-store-page", "inline-answer",
+                                  "low", "nano"])
+def test_an_unasked_body_leaves_the_next_sends_rows_their_room(tmp_path, case):
+    """Output longer than the window's room was cut to leave about four tokens of it, so the very request that carried
+    it was refused over its own facts and clock rows and memory paid for them. Every unasked body gives that room back
+    and no more, also in a batch that keeps its original share and envelopes (a host-store read, an inline delegated
+    answer). A chosen form and a result nothing can shorten stay as they are without the price."""
+    window, reserve, tail = 80_000, 2_000, 320
+    answer = {"status": "terminal", "output_delivery": {"complete": True}, "primary_output": "word " * 40_000}
+
+    def rows():
+        log = [_row("log", "run_command", "a line of the log\n" * 12_000, args={"cmd": ["x"]})]
+        return {"several": [*log, _row("more", "run_command", "more\n" * 30_000, args={"cmd": ["y"]}),
+                            _row("tiny", "run_command", "ok", args={"cmd": ["z"]})],
+                "escaped": [_row("log", "run_command", '\t"\\' * 40_000, args={"cmd": ["x"]})],
+                "beside-chosen": [_row("chosen", "read_file", "chosen line\n" * 1_000, args={"path": "m.py", "max_lines": 1_000}),
+                                  *log],
+                "host-store-page": [_page("log", _scene(lines=4_000), where=tmp_path, opened="task_drive")[1]],
+                "inline-answer": [_row("log", "delegate_wait", json.dumps(answer), args={"run_id": "r"})],
+                }.get(case, log)
+
+    def run(name, price):
+        fit = measured_fit(window=window, reserve=reserve, tail=price, target=85_000 if case == "nano" else None)
+        frame = fit if case != "low" else lambda messages, schemas: {**fit(messages, schemas), "target_input_tokens": 60_000}
+        messages, trace = _deliver(_page_ctx(tmp_path, f"{case}-{name}"), rows(), frame,
+                                   [{"role": "user", "content": "x" * 280_000}])
+        left = window - reserve - fit(messages, [])["estimated_input_tokens"]
+        return left, {m["tool_call_id"]: m["content"] for m in messages[1:]}, trace["tool_result_delivery"][0]
+
+    left, filled, _receipt = run("unpriced", None)
+    assert 0 <= left < tail  # what a caller that prices no next send still gets
+    left, shown, receipt = run("priced", tail)
+    assert tail <= left < 2 * tail
+    assert receipt["status"] == "projected" and receipt["recovery_required"] is False
+    for cid, content in shown.items():
+        if cid in {"chosen", "tiny"}:
+            assert content == filled[cid]
+        else:
+            assert 0 < _shown_chars(_view_json(content)) < _shown_chars(_view_json(filled[cid]))
+
+
+@pytest.mark.parametrize("case", ["log", "page", "beside-chosen"])
+def test_a_result_gives_up_nothing_for_rows_no_cut_can_make_room_for(tmp_path, case):
+    """More is needed for the next send's rows than every body this batch may cut would leave. That send is refused
+    either way and older words pay for it, so the fresh, unread result stays as a caller that prices nothing shows it."""
+    reserve, content = 2_000, _scene(lines=60)
+
+    def rows():
+        fresh = _page("fresh", content)[1] if case == "page" else _row("fresh", "run_command", content, args={"cmd": ["x"]})
+        chosen = _row("chosen", "read_file", "chosen line\n" * 900, args={"path": "m.py", "max_lines": 900})
+        return [chosen, fresh] if case == "beside-chosen" else [fresh]
+
+    earlier, probe = [{"role": "user", "content": "x" * 200_000}], []
+    _deliver(_page_ctx(tmp_path, "probe"), rows(), measured_fit(reserve=reserve, calls=probe), list(earlier))
+    whole = probe[0]["estimated_input_tokens"]
+    size = whole - measured_fit()([*earlier], [])["estimated_input_tokens"]
+
+    def shown(name, tail):
+        messages, trace = _deliver(_page_ctx(tmp_path, name), rows(),
+                                   measured_fit(window=whole + reserve + 100, reserve=reserve, tail=tail), list(earlier))
+        return messages[-1]["content"], trace
+
+    plain, _trace = shown("unpriced", None)
+    kept, trace = shown("priced", 2 * size)
+    assert "RESULT_VIEW_JSON=" not in plain and kept == plain
+    assert trace["tool_result_delivery"][0]["status"] == "minimum_view_unfit", "the refusal ahead is on the receipt"
+    cut, _trace = shown("cut", size // 8)  # where a cut does make the room, it is made
+    assert "RESULT_VIEW_JSON=" in cut
+
+
+@pytest.mark.parametrize("case", ["small", "within-share", "chosen", "chosen-and-tiny", "unknown-window"])
+def test_a_batch_that_cannot_fill_the_window_asks_for_no_price(tmp_path, case):
+    """That price measures the whole request again and reads the task, wallet, settings and room stores. A small result
+    with room to spare, output its share holds far from the window, a chosen form, even at the window's last token,
+    and any output on an unknown window are delivered exactly as they were, and none of them asks for it."""
+    reserve, log = 2_000, _row("log", "run_command", "log line\n" * 100_000, args={"cmd": ["x"]})
+    chosen = _row("chosen", "read_file", "x" * 120_000, args={"path": "m.py", "max_lines": 600})
+    rows = {"small": [_row("s", "run_command", "small\n" * 600, args={"cmd": ["x"]})], "within-share": [log],
+            "unknown-window": [log], "chosen": [chosen],
+            "chosen-and-tiny": [chosen, _row("tiny", "run_command", "ok", args={"cmd": ["y"]})]}[case]
+    probe = []
+    _deliver(_ctx(tmp_path), copy.deepcopy(rows), measured_fit(reserve=reserve, calls=probe))
+    whole = probe[0]["estimated_input_tokens"] + reserve
+    window = {"small": whole + 5_000, "within-share": whole, "unknown-window": None}.get(case, whole)
+    plain = measured_fit(window=window, reserve=reserve, target=30_000 if window is None else None)
+
+    def unasked(pending=0):
+        raise AssertionError("this batch asked for the next send's price")
+
+    (before, old), (after, new) = (_deliver(_ctx(tmp_path), copy.deepcopy(rows), fit) for fit in (
+        plain, lambda messages, schemas: {**plain(messages, schemas), "send_tail": unasked}))
+    assert [m["content"] for m in before] == [m["content"] for m in after]
+    assert ("tool_result_delivery" in new) is ("tool_result_delivery" in old) is (case in {"within-share", "unknown-window"})
 
 
 def test_the_page_line_is_counted_in_its_view_and_changes_no_range_or_reader():
@@ -1710,8 +1810,8 @@ def test_a_page_the_window_cuts_beside_dense_output_takes_the_room_it_leaves(tmp
 
 @pytest.mark.parametrize("price", [None, lambda pending: None], ids=["no-price", "unpriced-send"])
 def test_a_page_whose_next_send_is_not_priced_keeps_the_unasked_share(tmp_path, price):
-    """Where the caller prices none of the rows its next send adds (Live, waits, a GigaChat route) or cannot price
-    them this time, an unasked page keeps the eighth as before, though the window would hold it whole."""
+    """Where the caller prices none of the rows its next send adds (Live, a GigaChat route) or cannot price them this
+    time, an unasked page keeps the eighth as before, though the window would hold it whole."""
     content = _scene()
 
     def rows():
@@ -2026,10 +2126,10 @@ def test_page_growth_keeps_only_a_measured_fit_priced_on_the_candidate_kept():
 
 @pytest.mark.parametrize("provider,own_send,priced", [
     ("openai", True, True), ("gigachat", True, False), ("openai", False, False)], ids=["main", "gigachat", "no-send"])
-def test_only_mains_own_batch_on_a_counted_route_prices_its_next_send(monkeypatch, provider, own_send, priced):
-    """Only Main's own batch prices the rows its next send adds, and not on GigaChat, whose adapter re-encodes each
-    function result past this count. A send that cannot be measured is unpriced (None), never free: no page grows
-    past its share then, and the batch is delivered all the same."""
+def test_only_a_named_next_send_on_a_counted_route_is_priced(monkeypatch, provider, own_send, priced):
+    """Only a caller that names its next send (Main's own batch, a woken wait's result) prices the rows it adds, and
+    not on GigaChat, whose adapter re-encodes each function result past this count. A send that cannot be measured is
+    unpriced (None), never free: no page grows past its share then, and the batch is delivered all the same."""
     from ouroboros import loop
 
     monkeypatch.setattr(loop, "_measure_main_context_view", lambda *_a, **_k: {"estimated_input_tokens": 10})

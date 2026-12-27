@@ -1,4 +1,6 @@
-"""Process-control helpers for the self-editable server entrypoint."""
+"""Restarts the server and carries out Panic, also when /restart or /panic comes from a chat.
+
+Process-control helpers for the self-editable server entrypoint."""
 
 from __future__ import annotations
 
