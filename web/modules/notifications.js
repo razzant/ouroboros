@@ -470,30 +470,33 @@ const hasDestination = (target) => {
 /** Resolve a clicked notice by its publication address, never a sidebar slice.
  * Lookup is activation-only; live classification/hydration keep their policy.
  * A later activation supersedes an outstanding lookup from an earlier click.
- * `capture()` holds what the click leaves, as it stands then, before the lookup: the opening's `origin`.
+ * `capture()` holds what the click leaves, as it stands then, before the lookup: the opening's `origin`, and `current()`,
+ * whether the shell still stands at that navigation: once the person has gone on, a late answer changes nothing.
  */
 export function createNotificationActivation({ resolveProject, openProject, openMain, unavailable, capture = () => null }) {
     let generation = 0;
     return async (target) => {
         const revision = ++generation;
         const chatId = Number(target?.chatId);
+        let left = null;
+        const current = () => revision === generation && left?.current?.() !== false;
         try {
             if (target?.isMain === true || (target?.isMain !== false && chatId === MAIN_CHAT_ID)) {
                 await openMain();
                 return;
             }
             if (!hasDestination(target)) throw new Error('Missing destination');
-            const origin = capture();
+            left = capture();
             const project = await resolveProject(chatId);
-            if (revision !== generation) return;
+            if (!current()) return;
             if (!project?.id || Number(project.chat_id) !== chatId || project.lifecycle !== 'active') {
                 throw new Error('Project destination unavailable');
             }
             await openProject(project, {
-                openOnly: true, taskId: String(target?.taskId || ''), quizId: String(target?.quizId || ''), origin,
+                openOnly: true, taskId: String(target?.taskId || ''), quizId: String(target?.quizId || ''), origin: left?.origin || null,
             });
         } catch {
-            if (revision === generation) unavailable();
+            if (current()) unavailable();
         }
     };
 }

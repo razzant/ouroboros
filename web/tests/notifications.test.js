@@ -29,7 +29,7 @@ test('activation resolves an addressed Project independently of the sidebar and 
         openProject: (...args) => calls.push(['project', ...args]),
         openMain: () => calls.push(['main']),
         unavailable: () => calls.push(['unavailable']),
-        capture: () => { calls.push(['left']); return 'Settings, with its open level'; },
+        capture: () => { calls.push(['left']); return { origin: 'Settings, with its open level', current: () => true }; },
     });
     await activate({ chatId: -77, taskId: 'author', quizId: 'question' });
     assert.deepEqual(calls, [['left'], ['resolve', -77], ['project', project,
@@ -66,6 +66,22 @@ test('a later Main activation supersedes an older unresolved Project notificatio
     complete({ id: 'p', chat_id: -77, lifecycle: 'active' });
     await earlier;
     assert.deepEqual(calls, ['main']);
+});
+
+test('an answer that comes after the person has gone on elsewhere changes nothing, a refusal says nothing', async () => {
+    for (const answer of [{ id: 'p', chat_id: -77, lifecycle: 'active' }, null]) {
+        let complete, stands = true;
+        const calls = [];
+        const activate = createNotificationActivation({
+            resolveProject: () => new Promise((resolve) => { complete = resolve; }), capture: () => ({ origin: 'Settings', current: () => stands }),
+            openProject: () => calls.push('project'), openMain: () => calls.push('main'), unavailable: () => calls.push('unavailable'),
+        });
+        const pressed = activate({ chatId: -77 });
+        stands = false;  // Settings closed and another Project chosen, on a poor connection
+        complete(answer);
+        await pressed;
+        assert.deepEqual(calls, []);
+    }
 });
 
 function fakeStorage(initial = {}) {

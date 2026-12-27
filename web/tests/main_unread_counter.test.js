@@ -730,13 +730,17 @@ test('a notification opens Main on what came and a Project at its latest, outran
         showPage: async (...args) => { shown.push(args); return true; },
         enterMain: (how) => entered.push(how),
         openProjectPanel: (project, options) => opened.push([project.id, options]),
-        closeNotificationReaders() {},
+        closeNotificationReaders() {}, pageNavigation: { capture: () => 'the place left' },
     });
-    vm.runInContext(liftBlock('getNotifier().configure('), context);
+    vm.runInContext('let projectNavigationGeneration = 4; globalThis.goOn = () => { projectNavigationGeneration += 1; };\n' + liftBlock('getNotifier().configure('), context);
     await activation.openMain();
     assert.deepEqual([shown, entered], [[['chat']], ['notification']]);
     await activation.openProject({ id: 'p1' }, { taskId: 't1' });
     assert.deepEqual(JSON.parse(JSON.stringify(opened)), [['p1', { taskId: 't1', latest: true }]]);
+    const left = activation.capture();
+    assert.deepEqual([left.origin, left.current()], ['the place left', true]);
+    context.goOn();
+    assert.equal(left.current(), false, 'any navigation since the press outranks its answer');
 });
 
 test("a task opened in Main (ouro:open-task) shows Main as a reveal, never as an opening", async () => {

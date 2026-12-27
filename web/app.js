@@ -711,7 +711,7 @@ getNotifier().configure({
             closeNotificationReaders();
             return openProjectPanel(project, { ...options, latest: true });
         },
-        capture: () => pageNavigation.capture(),
+        capture: (at = projectNavigationGeneration) => ({ origin: pageNavigation.capture(), current: () => at === projectNavigationGeneration }),
         unavailable: () => showToast('This notification’s destination is unavailable.'),
         openMain: async () => {
             closeNotificationReaders();
