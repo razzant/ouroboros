@@ -25,7 +25,8 @@ const LEVEL_WORDS = () => ({
 });
 const DAY_STEP = 5, LIMIT_STEP = 50;  // dollars a press of − or + moves to; any other sum is typed
 const trim = (value) => String(value ?? '').trim();
-const dollars = (value) => (Number.isInteger(value) ? String(value) : value.toFixed(2));
+// Two places after the dot, as money is written; a saved sum finer than a cent is shown as it is.
+const dollars = (value) => (Number.isInteger(value) || Number(value.toFixed(2)) !== value ? String(value) : value.toFixed(2));
 /** A typed sum in dollars: a dot or a comma before cents; null for an empty field, NaN for what is no sum. */
 export function parseSum(text) {
     const value = trim(text);
@@ -47,7 +48,8 @@ export function createLimitsStep(env) {
     let unfolded = false;  // the sums of a paid key that may come, as the person left them
     let root = null, shape = '';
 
-    // The two sums. `opened` is what the server showed, null where nothing rules; `text` what the field holds now.
+    // The two sums. `opened` is what the server showed, null where nothing rules; `text` what the field holds now. A sum
+    // nobody touched is `opened` itself, whatever a person could type there.
     const sum = (value, more) => {
         const opened = value === null || value === undefined || value === '' || !Number.isFinite(Number(value)) ? null : Number(value);
         const text = opened === null ? '' : dollars(opened);
@@ -58,10 +60,10 @@ export function createLimitsStep(env) {
         all: sum(limit.value, { step: LIMIT_STEP, lowest: LIMIT_STEP, least: Number(limit.min) || 0.01,
             words: monthly ? '${sum} a month' : '${sum} in total', label: monthly ? 'Dollars a month' : 'Dollars in total' }),
     };
-    const value = (name) => parseSum(sums[name].text);
+    const value = (name) => { const { text, shown, opened } = sums[name]; return trim(text) === shown ? opened : parseSum(text); };
     // An empty field is a sum only where none was set: there it goes on meaning «no limit».
-    const stands = (name) => { const now = value(name), own = sums[name]; return now === null ? own.opened === null : now >= own.least; };
-    const moved = (name) => value(name) !== parseSum(sums[name].shown);
+    const stands = (name) => { const now = value(name), own = sums[name]; return now === own.opened || (now !== null && now >= own.least); };
+    const moved = (name) => value(name) !== sums[name].opened;
     const words = (name) => (value(name) === null ? tx('No limit') : fmt(sums[name].words, { sum: trim(sums[name].text) }));
 
     // How it thinks when nobody writes to it: as Main does, unless its own role names another source (on Main's own
@@ -74,6 +76,7 @@ export function createLimitsStep(env) {
         return { paid, name: way.name || '', kind: own ? 'own' : way.kind === 'key' && facts.quota ? 'membership' : way.kind || '',
             claude: way.kind === 'subscription' && way.source === 'claude' };
     }
+    const spare = () => Boolean(trim(state.fallbackModel)) || env.localSlot('fallback');
     const lives = () => (offered ? on : offer.enabled !== false);
 
     function lifeWords() {
@@ -84,13 +87,17 @@ export function createLimitsStep(env) {
         const { kind, name, claude } = thinks();
         if (kind === 'local') return fmt(here() ? '{doing}, right on this computer. It costs nothing.' : '{doing}, right on this server. It costs nothing.', { doing });
         if (claude) return fmt('{doing}, on your Claude plan. Its limit stops me, unless usage credits are on.', { doing });
-        if (kind === 'subscription') return fmt('{doing}, on your {name} plan. When its limit is reached, I wait for the reset.', { doing, name });
-        if (kind === 'membership') return fmt('{doing}, on your {name} quota. When it ends, I wait until you tell me to go on.', { doing, name });
+        // The Fallback models are asked before any wait, and they can cost money (loop_model_call.py).
+        if (kind === 'subscription') return fmt(spare() ? '{doing}, on your {name} plan. When its limit is reached, I try the Fallback models, then wait for the reset.'
+            : '{doing}, on your {name} plan. When its limit is reached, I wait for the reset.', { doing, name });
+        if (kind === 'membership') return fmt(spare() ? '{doing}, on your {name} quota. When it ends, I try the Fallback models, then wait until you tell me to go on.'
+            : '{doing}, on your {name} quota. When it ends, I wait until you tell me to go on.', { doing, name });
         return fmt('{doing}.', { doing });
     }
     function stopWords() {
         if (value('all') === null) return tx('Paid calls never stop by themselves.');
-        return stands('all') ? fmt('At ${sum} paid calls stop and I tell you.', { sum: trim(sums.all.text) }) : tx('Write a sum in dollars, above zero.');
+        // What has no known price is not in the sum; the line under the sums names it (`gaps`).
+        return stands('all') ? fmt(gaps() ? 'At ${sum} the paid calls I can price stop and I tell you.' : 'At ${sum} paid calls stop and I tell you.', { sum: trim(sums.all.text) }) : tx('Write a sum in dollars, above zero.');
     }
     function foldedWords() {
         const day = lives() ? fmt('Consciousness up to ${sum} a day', { sum: trim(sums.day.text) }) : '';
@@ -177,6 +184,7 @@ export function createLimitsStep(env) {
     function change({ target }) {
         if (!target.closest?.('[data-limits-life]')) return;
         on = target.checked;
+        if (!on && !stands('day')) sums.day.text = sums.day.shown;  // half a sum in a field that is off now holds nobody
         target.setAttribute('aria-checked', String(on));
         changed();
     }
@@ -193,10 +201,10 @@ export function createLimitsStep(env) {
         const mode = modes.find((entry) => entry.value === level());
         const life = !offered ? null : !on ? { value: tx('Off') } : value('day') === 0 ? { value: tx('On'), note: tx('At $0 a day I don’t wake on my own.') }
             : paid ? { value: words('day') } : { value: tx('On'), note: kind === 'local' ? tx(here() ? 'Runs on this computer, free' : 'Runs on this server, free')
-                : kind === 'subscription' ? fmt('Your {name} plan is the limit', { name: claude ? 'Claude' : name }) : '' };
+                : kind === 'subscription' ? fmt(spare() ? 'Your {name} plan, then the Fallback models' : 'Your {name} plan is the limit', { name: claude ? 'Claude' : name }) : '' };
         return [{ icon: 'shield-checkmark', title: 'Access', value: tx(mode?.label || 'Advanced'), note: levelWords(mode) && tx(levelWords(mode)), step: 'budget' },
             ...(life || moved('day') ? [{ icon: 'pulse', title: 'Consciousness', step: 'budget', ...(life || { value: words('day') }) }] : []),
-            { icon: 'wallet', title: 'Spending limit', value: words('all'), note: paid ? '' : tx('Only for paid keys, if you add one'), step: 'budget' }];
+            { icon: 'wallet', title: 'Spending limit', value: words('all'), note: [paid ? '' : tx('Only for paid keys, if you add one'), gaps()].filter(Boolean).join(' · '), step: 'budget' }];
     }
 
     return {
