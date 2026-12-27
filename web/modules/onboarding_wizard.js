@@ -77,6 +77,8 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         // writing anything hands it back. `saveAttemptDraft` is the values that attempt carried.
         saveAttempt: '',
         saveAttemptDraft: '',
+        saveAttemptEdited: false,  // the person changed something since: a list that only came late is no edit
+        receipt: null,  // the save is known to have landed and only its language still waits for the settings' writer
         // Set once completion SUCCEEDED but the receipt says the saved Access needs a restart, in the one shell that
         // cannot restart anything.
         completedRestartMode: '',
@@ -320,7 +322,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             onSetupPreview: adoptPreview,
             onPreviewStatus() {
                 sync();
-                if (owed && !agents()?.previewPending) { owed = false; void saveWizard(); }
+                if (owed && !agents()?.previewPending) { owed = false; void saveWizard({ answered: true }); }
             },
         },
     };
@@ -377,19 +379,22 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const busy = state.saving || state.preparingRecovery, unknown = last && Boolean(state.saveAttempt);
         const awaited = signin.waiting?.() || (owed ? fmt('Getting ready to start…') : ''), waits = Boolean(awaited);
         const text = state.error || (unknown ? 'The last save did not return a confirmed result.' : awaited);
-        const foot = state.completedRestartMode ? {} : {
+        const foot = state.completedRestartMode ? {} : state.receipt ? {
+            next: { disabled: busy, primary: true, label: 'Try again' },
+            check: { disabled: busy, label: 'Open without it' },
+        } : {
             back: (index > 0 || face.back) && { disabled: busy },
             skip: forward && index < ORDER.length - 2 && { disabled: busy || waits },
-            skipDefaults: last && offersPresetSkip() && { disabled: busy, label: state.preparingRecovery ? 'Preparing reviewer assignments…' : 'Skip agent defaults' },
+            skipDefaults: last && offersPresetSkip() && { disabled: busy, label: state.preparingRecovery ? 'Choosing who checks my work…' : 'Go on without helpers' },
             reloadAgents: last && assignmentsMoved() && { disabled: busy },
             next: forward && { disabled: busy || waits, primary: !unknown,
                 label: !last ? 'Continue' : state.saving ? 'Saving...' : unknown ? 'Retry save' : 'Start Ouroboros' },
-            check: unknown && { disabled: state.saving },
+            check: unknown && { disabled: state.saving, label: 'Check status' },
         };
         sheet.paint({ current: currentStep, foot,
             mood: state.completedRestartMode ? 'awake' : index > 0 ? currentStep : face.mood || (reached ? 'in' : 'home'),
             facts: Object.fromEntries(ORDER.map((id) => [id, id === 'accounts' && !STEPS[id].rail ? thinking()?.name : STEPS[id].rail?.()])),
-            open: busy || state.completedRestartMode ? [] : reached ? ORDER : ORDER.slice(0, index),
+            open: busy || state.receipt || state.completedRestartMode ? [] : reached ? ORDER : ORDER.slice(0, index),
             done: reached ? ORDER.slice(0, index) : [],
             said: { text: text.raw ?? text, server: Boolean(text.raw), waits } });
     }
@@ -447,6 +452,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
 
     function press(name, id) {
         if (state.saving || state.preparingRecovery) return undefined;
+        if (state.receipt) return { next: () => land(state.receipt), check: () => land(state.receipt, { language: false }) }[name]?.();
         const index = ORDER.indexOf(state.currentStep);
         if (name === 'step') return ORDER.indexOf(id) > index ? forward(id) : navigate(id);
         if (name === 'skip') return forward('summary');
@@ -460,7 +466,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     let asking = '';  // the draft the last preview was asked for
     function edited() {
         if (!sheet) return;
-        Object.assign(state, { error: '', failure: null });
+        Object.assign(state, { error: '', failure: null, saveAttemptEdited: true });
         owed = false;
         each('edited');
         // A key's own choice (which OpenAI API) moves the models it proposes; Main typed or picked stays.
@@ -541,7 +547,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         // Retry save (a new attempt), a newer check or leaving the page retired this answer: it touches nothing of theirs.
         if (disposed || owner !== checkOwner || attempt !== state.saveAttempt) return;
         if (!['completed', 'failed'].includes(outcome.state)) return say(outcome.text);
-        if (outcome.state === 'completed' && state.saveAttemptDraft !== JSON.stringify(completionPayload())) {
+        if (outcome.state === 'completed' && state.saveAttemptEdited && state.saveAttemptDraft !== JSON.stringify(completionPayload())) {
             // That save is confirmed, but the values shown changed after it was sent: its receipt does not complete them.
             Object.assign(state, { saveAttempt: '', saveAttemptDraft: '' });
             return say(EARLIER_SAVE_OTHER_VALUES_TEXT);
@@ -550,15 +556,21 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         state.saving = true;
         sync();
         if (outcome.state === 'failed') return showCompletionFailure(outcome.failure);
-        // Its staged language needs the settings lock the finishing save may still hold: while that writer answers busy, stay with the draft so the next check applies it.
-        if (!(await applyStagedLanguage())) {
-            state.saving = false;
-            return say('Setup is saved. The interface language is still being applied — check again in a moment. If this repeats, choose English or a code such as pt-BR in the control above and check again.');
-        }
-        state.saveAttempt = '';
-        await finish(outcome.receipt);
+        await land(outcome.receipt);
     }
     const say = (text) => { state.error = text; sync(); };
+
+    /** The save is known to have landed. A staged language goes with it; its writer can be busy with another save for a
+     *  moment, and then that one write is tried again, never the save. */
+    async function land(receipt, { language = true } = {}) {
+        Object.assign(state, { receipt, saving: true, saveAttempt: '', saveAttemptDraft: '' });
+        say('');
+        if (language && !(await applyStagedLanguage())) {
+            state.saving = false;
+            return say('Setup is saved. My settings are busy, so I could not switch the language yet.');
+        }
+        await finish(receipt);
+    }
 
     async function finish(receipt) {
         await agents()?.disposeForCompletion();
@@ -586,35 +598,42 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         if (disposed) return;
         Object.assign(state, { preparingRecovery: false, recoveryPrepared: Boolean(ready) });
         if (ready) state.recoveryMain = setupMainBinding(state);
-        else { // a failed recovery must not latch the wizard (no reload in the desktop window): keep Start and the Skip agent defaults retry
+        else { // a failed recovery must not latch the wizard (no reload in the desktop window): keep Start and its own retry
             state.skipSubscriptionPresets = false;
             void agents()?.setSkipPresets(false);
         }
         // Show the recovered assignments; only the next explicit Start saves.
-        say(ready ? '' : agents()?.previewSaid || 'Reviewer assignments could not be prepared. Retry before saving.');
+        say(ready ? '' : agents()?.previewSaid || 'I could not choose who checks my work. Try again.');
     }
 
     let owed = false;  // Start was pressed while the helpers were still being asked for: it goes on once they answered
     function previewHold() {
         const step = agents();
-        if (state.skipSubscriptionPresets && !state.recoveryPrepared) return 'Press Skip agent defaults to prepare the reviewer assignments before saving.';
+        if (state.skipSubscriptionPresets && !state.recoveryPrepared) return 'Press Go on without helpers again, so I can choose who checks my work.';
         // The list itself is the server's to judge: its refusal names the way out Review then offers.
         if (!step || !proposing() || step.generatedPreviewReady) return '';
-        return step.previewSaid || 'Available subagents could not be refreshed from your latest setup choices.';
+        return step.previewSaid || 'I could not get my helpers ready for what you chose. Try again.';
     }
 
-    async function saveWizard() {
+    /** `answered`: the helpers were asked for by this very press. */
+    async function saveWizard({ answered = false } = {}) {
         if (state.saving || state.preparingRecovery) return;
         const stop = blocked('summary');
         if (stop) { navigate(stop.id); return say(stop.why); }
-        if (signin.waits?.(saveWizard)) return sync();
+        if (signin.waits?.(() => saveWizard())) return sync();
         if ((FIRST || proposing()) && agents()?.previewPending) { owed = true; return sync(); }
         const hold = previewHold();
+        // Helpers that did not come are asked for anew by the press itself; a second failure is said, not asked again.
+        if (hold && !answered && !state.skipSubscriptionPresets) {
+            owed = true;
+            say('');
+            return void agents().refreshSubagentsPreview({ force: true });
+        }
         if (hold) return say(hold);
         // This save supersedes an earlier unknown one, so a late answer to that never confirms this one,
         // and it retires a check still reading that one.
-        const earlier = { attempt: state.saveAttempt, draft: state.saveAttemptDraft };
-        Object.assign(state, { saving: true, saveAttempt: '', failure: null });
+        const earlier = { attempt: state.saveAttempt, draft: state.saveAttemptDraft, edited: state.saveAttemptEdited };
+        Object.assign(state, { saving: true, saveAttempt: '', saveAttemptEdited: false, failure: null });
         checkOwner += 1;
         say('');
         const attempt = completionAttemptId();
@@ -623,9 +642,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const guard = 'OUROBOROS_SUBAGENTS' in sent ? agents()?.assignmentGuard : {};  // the read a sent list goes with
         const payload = { ...sent, ...guard, attempt_id: attempt, client_surface: startSurface(state.languageChoice) };  // not in `sent`: a re-read is no owner edit
         try {
-            const receipt = await complete(payload);
-            await applyStagedLanguage();
-            await finish(receipt);
+            await land(await complete(payload));
         } catch (error) {
             await showCompletionFailure(error, { attempt, draft: JSON.stringify(sent) }, earlier);
         }
@@ -660,7 +677,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const notice = completionFailureNotice(error);
         if (notice.saved) await applyStagedLanguage();   // the settings landed (a later step failed): the staged language goes with them
         const kept = notice.saveUnknown ? sent : (notice.saved === false && earlier.attempt ? earlier : {});
-        Object.assign(state, { saving: false, saveAttempt: kept.attempt || '', saveAttemptDraft: kept.draft || '',
+        Object.assign(state, { saving: false, receipt: null, saveAttempt: kept.attempt || '', saveAttemptDraft: kept.draft || '', saveAttemptEdited: Boolean(kept.edited),
             presetFailure: notice.canSkip ? { code: notice.code } : null, failure: { code: notice.code || '', text: notice.text } });
         if (notice.code === 'settings_changed_elsewhere') state.assignmentsMoved = true;
         if (notice.code === 'starter_source_changed') void skills.reconfirm(error?.items);
