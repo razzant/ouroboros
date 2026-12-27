@@ -1,6 +1,6 @@
 # 6.2 Agent Core — Model Calls, Usage & Budget
 
-My calls go by API, local server or subscription. I choose my model with `switch_model`, a helper's with `schedule_subagent`; OpenRouter also takes `route_options` (standing ones: `state/serving_preferences.json`). `inspect_route` reads a route's settings and use, and a helper's last known quota; only a real call shows whether it answers. An unknown price alone refuses nothing; a spent total refuses paid calls, a work's cap all (`set_task_cost_cap` raises it on my human's word).
+My calls go by API, local server or subscription. I choose my model with `switch_model`, a helper's with `schedule_subagent`; OpenRouter also takes `route_options` (standing ones: `state/serving_preferences.json`). `inspect_route` reads a route's settings, use and a helper's last quota; only a real call shows if it answers. An unknown price alone refuses nothing; a spent total refuses paid calls, a work's cap all (`set_task_cost_cap` raises it on my human's word).
 
 Words: §10. A **route** is a provider with its address, key and model, for a subscription also the account. The **primary** is the route a work was given, a **fallback** a configured route to try when it fails. On **Auto** the engine (Claudexor) chooses the account. Waits: §6.8. My human's own servers and other providers: §6.16.
 
