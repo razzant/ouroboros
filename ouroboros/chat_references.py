@@ -296,6 +296,8 @@ def projection_fields(row: dict, root=None, *, progress: bool = False) -> dict:
     """Live and history fields from the same row. ``client_message_id`` names the submission answered;
     ``row_client_message_id`` names the outgoing row itself (e.g. ``relay:<id>:<task>``).
     Progress merges its frame's meta, including owner correlation, and has no such name."""
+    from ouroboros.presence_message_facts import feed_facts
+
     fields = {key: row[key] for key in ("reply_to", "relay", "room_revisions") if isinstance(row.get(key), dict)}
     if root is not None and (reply := fields.get("reply_to")) and reply.get("project_notice") is True:
         fields["reply_to"] = _project_notice_preview(root, reply)
@@ -311,7 +313,7 @@ def projection_fields(row: dict, root=None, *, progress: bool = False) -> dict:
         fields["reply_author_default"] = True
     if _card_display_only(row, _card_display(root, row)):
         fields["reply_excerpt_disabled"] = True
-    return fields
+    return fields | feed_facts(row)
 
 
 def _snippet(text) -> str:

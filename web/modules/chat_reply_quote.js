@@ -42,6 +42,9 @@ export const resayReplyLabel = (node) => REPLY_LABELS.get(node)?.() || false;
 /** The default author word of `role` (user, assistant, system), or '' for any other role. `options` is `tx`'s. */
 export const authorOf = (role, options = {}) => Object.hasOwn(DEFAULT_AUTHOR, role)
     ? tx(DEFAULT_AUTHOR[role], DEFAULT_AUTHOR_CODE[role], options) : '';
+/** After the owner's name over a message they forwarded: whose words stand under it (`''`: its chat named nobody). */
+export const forwardedWords = (from, options) => `· ${from ? fmt('forwarded from {name}', { name: from }, undefined, options)
+    : tr('chat.forwarded', 'forwarded', 'forwarded', options)}`;
 /** The host ref a derived question quote was built from, or null for any other quote. */
 export const derivedQuoteRaw = (node) => QUOTE_REFS.get(node) || null;
 const roomLabelOf = (ref) => (ref?.room_label_kind ? DEFAULT_ROOM_LABEL[ref.room_label_kind]() : ref?.room || '');
@@ -153,7 +156,8 @@ function normalizeRelayQuote(raw) {
         ...(values ? { submitted_values: values } : {}),
         ...(Array.isArray(raw.entered_fields) ? { entered_fields: raw.entered_fields.filter((name) => typeof name === 'string' && name) } : {}),
         ...(typeof raw.form === 'boolean' ? { form: raw.form } : {}),
-        ...(inputSource ? { input_source: inputSource } : {}) };
+        ...(inputSource ? { input_source: inputSource } : {}),
+        ...(typeof raw.forwarded_from === 'string' ? { forwarded_from: raw.forwarded_from } : {}) };
 }
 
 /** The host's typed `relay` (the owner's words passed into a work): every quote it carries, or null. */
@@ -391,7 +395,8 @@ function createRelayPanel(quote, relayId, { onDomWrite, formatTime, card }) {
     const entered = new Set(source === 'owner_card_input' ? [] : (quote.entered_fields || []).filter((name) =>
         Object.hasOwn(values || {}, name) && typeof values[name] === 'string' && values[name].trim()));
     const words = !act || (source === 'owner_mailbox' && entered.size > 0 && Boolean(quote.text.trim()));
-    const author = act && words ? tr('chat.quote.your_words', 'Your words') : authorOf(words ? 'user' : 'system');
+    const theirs = typeof quote.forwarded_from === 'string' ? ` ${forwardedWords(quote.forwarded_from)}` : '';
+    const author = (act && words ? tr('chat.quote.your_words', 'Your words') : authorOf(words ? 'user' : 'system')) + theirs;
     const label = !act ? tr('chat.quote.label', 'Quoted message') : form
         ? tr('chat.quote.form_submitted', 'Form submitted by you') : tr('chat.quote.card_action', 'Card action by you');
     const place = [quote.where, formatTime(quote.ts)?.short || ''].filter(Boolean);

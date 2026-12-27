@@ -18,7 +18,7 @@ import { evidenceLinkHtml, senderLabel, stampNodeTimestamp } from './chat_activi
 import { adoptsRetainedCopy, captionRevisionKey, rowAddressStem, stampHistoryNode, stampVersion } from './chat_history_replay.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
 import { decorateContactSource, messageTimeHtml, resayMediaChrome, resayMessageTimes } from './chat_media.js';
-import { DEFAULT_AUTHOR, DEFAULT_AUTHOR_CODE } from './chat_reply_quote.js';
+import { DEFAULT_AUTHOR, DEFAULT_AUTHOR_CODE, forwardedWords } from './chat_reply_quote.js';
 import { recordAnswerWords } from './message_actions.js';
 import { PROJECT_ROW_TYPES, decorateProjectRow, openAnswerAt, resayTerminalTime, syncSavedProjectContext } from './project_answer.js';
 import { markSwarmLabel } from './swarm_presentation.js';
@@ -37,6 +37,14 @@ const setWords = (node, words) => { if (node && node.textContent !== words) node
 // A default author word reads the lookup every default author shares (chat_reply_quote.js): its code only when the
 // label is that role's own word, so a pin of `System` never rewrites `Thought`.
 const senderCode = (role, label) => (DEFAULT_AUTHOR[role] === label ? DEFAULT_AUTHOR_CODE[role] : '');
+// A message the owner forwarded keeps their sender line and names the words' writer after it.
+function markForwarded(bubble, from) {
+    const mark = document.createElement('span');
+    mark.className = 'sender-forwarded';
+    mark.dataset.forwardedFrom = from;
+    mark.textContent = forwardedWords(from);
+    bubble.querySelector('.sender').append(' ', mark);
+}
 
 /**
  * What a text row's `.message` shows, the one path its bubble (below) and the room's search (chat_search_words.js)
@@ -200,6 +208,7 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
             ${footer}
         `;
         stampNodeTimestamp(bubble, ts);
+        if (role === 'user' && typeof opts.reply?.forwarded_from === 'string') markForwarded(bubble, opts.reply.forwarded_from);
         if (hostRow) keepNotice(bubble, hostRow, noticePhrase, options, bubble.querySelector('.message'), richMarkdown ? rendered : null, shown);
         else if (richMarkdown && bubble.dataset.pendingRow) pendingMarkup.set(bubble, rendered);
         decorateContactSource(bubble, opts.presenceContact);
@@ -272,6 +281,8 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
             resayTerminalTime(bubble);
             const own = senders.get(bubble);
             if (own) writeLeadingText(bubble.querySelector('.sender'), tx(own[0], own[1], { passive: true }), retainedRanges());
+            const mark = bubble.querySelector('.sender-forwarded');
+            if (mark) setWords(mark, forwardedWords(mark.dataset.forwardedFrom, { passive: true }));
             const kept = hostText.get(bubble);
             if (!kept) continue;
             const { row, options, details } = kept;

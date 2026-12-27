@@ -412,3 +412,23 @@ def test_a_forwarded_command_is_dialogue_except_panic_and_a_typed_one_runs():
         dispatch_accepted_restart(bridge, "/restart", callback=lambda text, **_kw: asked.append(text), transport=transport,
                                   source="skill:telegram", user_id=ME, chat_id=1)
         assert (asked, queued) == (([], ["/restart"]) if transport is forwarded else (["/restart"], ["/restart"] * 2))
+
+
+@both
+def test_a_reply_and_the_feed_name_the_writer_live_and_after_a_reload(tmp_path, healthy_main, origin):
+    import asyncio
+
+    from ouroboros.chat_references import projection_fields, reference_from_row
+    from ouroboros.gateway.history import make_chat_history_endpoint
+
+    row, address = _stored(tmp_path, origin)
+    live, reference = projection_fields(row), reference_from_row(row)
+    page = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1", "limit": "20"})))
+    [reloaded] = [item for item in json.loads(page.body)["messages"] if item.get("row_address") == address]
+    label = "Vera Example, forwarded by Telegram (owner)" if origin else "Telegram (owner)"
+    for shown in (live, reloaded):
+        assert (shown.get("forwarded_from"), shown["reply_author_label"]) == ("Vera Example" if origin else None, label)
+    assert (reference["author_label"], reference["snippet"], reloaded["text"]) == (label, WORDS, WORDS)
+    unnamed = _row({"type": "user", "date": AT})  # an origin that names nobody
+    assert projection_fields(unnamed)["forwarded_from"] == ""
+    assert reference_from_row(unnamed)["author_label"] == "an unnamed author, forwarded by Telegram (owner)"

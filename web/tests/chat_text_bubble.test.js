@@ -62,3 +62,31 @@ test('a user quote can be filled only by the first exact history row of a named 
         assert.deepEqual(recovered, [[bubble, row, { savedPending: true }]]);
     } finally { env.restore(); }
 });
+
+test('a forward keeps the owner as its sender and names the writer after them; its words and Copy stay the words alone', () => {
+    const env = installDomDouble();
+    const { doc, el } = env;
+    doc.parseHtml = true;
+    // A browser serializes text a node was given (utils.js escapeHtmlText reads it back); the double keeps written markup alone.
+    const proto = Object.getPrototypeOf(doc.body), markup = Object.getOwnPropertyDescriptor(proto, 'innerHTML');
+    Object.defineProperty(proto, 'innerHTML', { ...markup,
+        get() { return this.html ?? this._text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); } });
+    const feed = el('div', { className: 'chat-messages' }), copied = new Map();
+    doc.body.append(feed);
+    const draw = createTextBubbles({ feed, replies: { decorate() {} },
+        chatMedia: { attachCopyControl(node, words) { copied.set(node, words); }, own() {} } });
+    const said = (reply, role = 'user') => {
+        const { bubble } = draw('Yes, publish it', role, { meta: { senderLabel: 'Telegram (owner)' }, opts: { reply } });
+        return { sender: bubble.querySelector('.sender'), mark: bubble.querySelector('.sender-forwarded'),
+            words: [bubble.querySelector('.message').textContent, copied.get(bubble)()] };
+    };
+    try {
+        const typed = said({}), forward = said({ forwarded_from: 'Vera' }), unnamed = said({ forwarded_from: '' });
+        const odd = said({ forwarded_from: '<b onclick=x>Vera</b> {name}' });
+        assert.deepEqual([typed, forward, unnamed, odd].map(({ sender }) => sender.textContent), ['Telegram (owner)',
+            'Telegram (owner) · forwarded from Vera', 'Telegram (owner) · forwarded', 'Telegram (owner) · forwarded from <b onclick=x>Vera</b> {name}']);
+        for (const { words } of [typed, forward, unnamed, odd]) assert.deepEqual(words, ['Yes, publish it', 'Yes, publish it']);
+        assert.deepEqual([typed.mark, odd.mark.children.length, odd.sender.querySelector('b')], [null, 0, null], 'a name is text, never markup');
+        assert.equal(said({ forwarded_from: 'Vera' }, 'assistant').mark, null, 'only a message of the owner is a forward of theirs');
+    } finally { Object.defineProperty(proto, 'innerHTML', markup); env.restore(); }
+});
