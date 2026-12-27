@@ -33,7 +33,9 @@ from tests._review_session_route_shared import (  # noqa: F401
     _terminal_detail,
     fake_route,
 )
-from tests.test_review_checking import _author_state, _git, author  # noqa: F401
+from tests._slow_git import posix_git, slow_git  # noqa: F401
+from tests._writable_review_shared import author  # noqa: F401
+from tests.test_review_checking import _author_state, _git  # noqa: F401
 from tests.test_review_checkout_lifecycle import ABSENT, NO_CENSUS, SETTLED, UNSETTLED, directory_source
 
 
@@ -540,6 +542,27 @@ def test_a_captured_thread_turn_keeps_its_copy_until_the_next_turn(author, tmp_p
     assert not declared.exists()
     saved = Path(evidence["evidence_dir"]) / "files" / rc.EVIDENCE_DIRNAME / "coverage.xml"
     assert saved.read_bytes() == ThreadGateway.coverage(1)
+
+
+@posix_git
+def test_a_failed_refresh_keeps_the_seats_previous_copy_and_waits_for_no_removal(
+        author, tmp_path, slow_git, monkeypatch):  # noqa: F811
+    drive = tmp_path / "drive"
+    source = rc.freeze_checking_source(author, data_root=drive, subject=rc.SUBJECT_INDEX)
+    area = Path(rc.thread_seat_area(drive, "task-1", "plan_review:t1", source, operation_id="op-1"))
+    (author / "f.txt").write_bytes(b"B staged\n")
+    _git(author, "add", "f.txt")
+    newer = rc.freeze_checking_source(author, data_root=drive, subject=rc.SUBJECT_INDEX)
+    slow_git.mode("failing")
+    with monkeypatch.context() as removals:
+        removals.setattr(rc, "_remove_checking_area", lambda *_a, **_k: pytest.fail("the refusal waits for no removal"))
+        with pytest.raises(rc.CheckingAreaUnavailable, match="the disk said no"):
+            rc.thread_seat_area(drive, "task-1", "plan_review:t1", newer, operation_id="op-2")
+    assert _git(area, "write-tree") == source["tree"] and (area / "f.txt").read_bytes() == b"A staged\n"
+    [unfinished] = area.parent.parent.glob(".next-*")
+    slow_git.mode("plain")
+    assert rc.thread_seat_area(drive, "task-1", "plan_review:t1", newer, operation_id="op-2") == str(area)
+    assert _git(area, "write-tree") == newer["tree"] and unfinished.is_dir()
 
 
 def test_saved_host_thread_id_resumes_when_caller_supplies_none(author, tmp_path, thread_gateway):  # noqa: F811

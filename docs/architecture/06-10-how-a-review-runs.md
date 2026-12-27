@@ -10,17 +10,19 @@ I pay for a review in rounds, at most `OUROBOROS_REVIEW_MAX_CYCLES`, and read it
 - A **native** seat is a model API that reads the subject itself, with read-only tools of the host.
 - A **hosted** seat is one run of an outside agent in the engine, Claudexor, with tools of its own. It is recorded, cancelled and settled like any other delegated run (§6.9).
 
-**No other reviewer steps in.** If the chosen way cannot serve, this one seat is refused. The host puts no other model, agent or paid API in its place, because my human chose who receives this material and who is paid. Only my human may put another model or account on a seat, and only on a seat at a model API. The host asks the engine to run no other model than the row names; an engine that does not know this wish makes no promise, and the record says so.
+**No other reviewer steps in.** A failed route costs that seat its answer. The host never substitutes another model, agent or paid API: my human chooses who reads and who is paid. Only my human can replace a model or account, and only at a model API. The host asks the engine for the named model alone; the record says if an older engine cannot promise that.
 
 A packet is sent at most twice in one round: again only after a failure that may pass, an empty answer or a refused form of the request. A question about a plan is sent once. An answer in the wrong form buys no second review. From a packet it counts as no answer. A native seat is asked once more, in the same conversation, for the same in the form. If none comes that counts, and always for an outside agent, my Light model, the small one for side work, as a rule tries once to put the words into the form.
 
-**What a hosted reviewer may do.** By default it has full access, so that it can try things out, and works as a rule in a copy of its own, apart from me and the other reviewers. Full access needs the engine's trust in that folder and does not confine the agent to it (DELEGATED_ADMISSION §3). If the copy cannot be made, the seat is refused before anything is paid and is not given my folder or fewer rights instead. Its changes and what it leaves in `.review-evidence/` are evidence and applied nowhere. Once a receipt says what was saved and what was not, the copy is removed, unless the reviewer may still go on in it, my human set a Keep or nobody knows what became of its start.
+**What a hosted reviewer may do.** Full access, the default, lets it try changes in a private copy. The engine must trust that folder; the folder does not confine the agent (DELEGATED_ADMISSION §3). If preparation fails, the seat gets no start or charge, never my folder or lesser rights. Edits and `.review-evidence/` are evidence only. A receipt of saves and gaps lets the copy go unless it may still be used, my human chose Keep or the start's fate is unknown.
+
+**Git writes shared and private copies**, plans included, without a `read-tree` timeout: busy disks slow healthy writes. Stop, Wrap up or spent task or seat time stops the writer and its children. After a minute the host reports once. `review_copy_write_ended` in `logs/events.jsonl`: total `seconds`, Git's `write_seconds` (empty if unstarted), `workers` (empty for Git's choice). Registration waits up to 300 s from the first lock attempt after copying, 20 s for a timed seat.
 
 Code: `review_execution.py`, `review_checking.py` (the copies), `review_thread_continuity.py` (questions about a plan).
 
 ### Governance delivery
 
-**The rules that judge a change** come from the running checkout, so that a change prepared in a copy cannot rewrite its own rules. Only what a hosted reviewer opens by itself in its copy can already carry the wording of the change. For a change of my body a reviewer gets:
+**The rules that judge a change** come from the running checkout: a candidate cannot set its own rules. Files a hosted reviewer opens in its copy can already show the change. For my body each reviewer gets:
 
 1. **Always whole:** BIBLE, the key invariants (§10), the removals my human has accepted (`docs/CHECKLISTS_ARCHIVE.md`) and the parts of CHECKLISTS for this review.
 2. **Chosen by the change:** the review protocol, the smallest sections of DEVELOPMENT that name a touched file and, for `web/` or other texts that people read, DESIGN or its principles.

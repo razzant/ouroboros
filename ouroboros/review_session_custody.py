@@ -10,7 +10,8 @@ from ouroboros.review_seat_outcome import (
     SESSION_ANSWER_CHECKPOINT, complete_session_primary_text, delivered_answer, owe_session_read, owed_session_read,
     checkpoint_verdict_input, read_session_answer_checkpoint, session_earlier_evidence, terminal_primary,
 )
-from ouroboros.review_session_preparation import require_review_start_current, require_replay_author
+from ouroboros.review_session_preparation import (
+    continuation_window_ended, require_review_start_current, require_replay_author, review_copy_watch)
 from ouroboros.review_state_custody import (  # noqa: F401 — session collection API
     close_observer, lookup_recorded_continuation_start, observe_recorded_review_start, open_review_checkout_gap,
     pending_claim_observation, review_run_store,
@@ -833,16 +834,18 @@ def paused_review_launch(exc, root, invocation, end, *, recovering):
 
 
 def prepare_continuation_send(invocation: Any, data_root: Any, record: Optional[Dict[str, Any]], run_id: str,
-                              *, handoff: Any = None, hold: Optional[ExitStack] = None) -> None:
+                              *, handoff: Any = None, hold: Optional[ExitStack] = None, end: Optional[float] = None) -> None:
     """Restore the exact isolated reader before a new handoff, including legacy replay; an accepted run skips it.
 
-    Keep the checkout under the deciding task (or the recorded decider). An isolated START without a restore
-    mapping refuses. Restore locks may follow local admission, never transport; preparation does not bar Pause."""
+    Keep the checkout under the deciding task (or the recorded decider), written no later than ``end``. An isolated
+    START without a restore mapping refuses. Restore locks may follow local admission, never transport; preparation
+    does not bar Pause."""
     if run_id or not continuation_send(invocation):
         return
     from ouroboros.review_continuation import RESTORE_KEY
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.tools.review_subject import is_wave_checkout, readonly_scope_root, restore_released_subject
+    from ouroboros.tools.shell_process import CommandStopped
 
     saved = record or {}
     mapping, read = saved.get(RESTORE_KEY), readonly_scope_root(saved.get("request") or {})
@@ -856,10 +859,13 @@ def prepare_continuation_send(invocation: Any, data_root: Any, record: Optional[
         if read and mapping["root"] != read:
             raise ValueError("the restore mapping does not name the recorded start's checkout")
         author = continuation_send_source(invocation)
+        watch = review_copy_watch(invocation, author, data_root, end=end)
         restore_released_subject(data_root, {**mapping, "owner_task": getattr(author, "task_id", "") or mapping.get("owner_task")},
-                                 record_task=str(saved.get("task_id") or ""), handoff=handoff, hold=hold)
+                                 record_task=str(saved.get("task_id") or ""), handoff=handoff, hold=hold, watch=watch)
     except ReviewRouteUnavailable:
         raise
+    except CommandStopped as exc:
+        raise watch.refusal() from exc
     except (OSError, ValueError, RuntimeError) as exc:
         unsent = never_handed_off(data_root, invocation)
         raise ReviewRouteUnavailable(f"the reviewed checkout this continuation reads is unavailable: {exc}; its "
@@ -1106,7 +1112,7 @@ def _continuation_submission(invocation, end, root, token, request, launch_sourc
     if launch_source is not None:
         remember_review_launch_fence(launch_source)
     with defer_outbox(), ExitStack() as hold:
-        prepare_continuation_send(invocation, root, record, "", hold=hold)
+        prepare_continuation_send(invocation, root, record, "", hold=hold, end=end)
         if launch_source is not None:
             prepare_live_review_reader(invocation, root, record, launch_source)
         credit_refusal = None
@@ -1173,13 +1179,10 @@ def _continuation_ended(invocation: Any, end: Optional[float]) -> None:
 
 
 def _refuse_past(end: Optional[float]) -> None:
-    """Refuse the POST of a continuation start at or after ``end``: UNKNOWN, its key and bytes kept."""
     import time
 
     if end is not None and end <= time.monotonic():
-        raise _route_unavailable("this continuation's original review window ended before its recorded start was "
-                                 "sent; a POST now could begin new work, so its outcome stays unknown and it is "
-                                 "never re-posted", code="continuation_window_ended")
+        raise continuation_window_ended()
 
 
 def collect_session_output(root, gateway, entry, detail, *, binding, timeout_sec, halt=lambda: None):

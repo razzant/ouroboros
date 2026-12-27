@@ -1013,6 +1013,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/review_seat_outcome.py" = "D06"
 "ouroboros/review_wave.py" = "D06"
 "ouroboros/review_body_fact.py" = "D06"
+"ouroboros/review_copy_write.py" = "D06"
 "ouroboros/review_custody.py" = "D06"
 "ouroboros/review_operation.py" = "D06"
 "ouroboros/review_pause.py" = "D06"
