@@ -419,18 +419,32 @@ def test_whatever_else_a_start_holds_no_message_of_my_humans_it_could_hold_whole
     for _n in range(5):
         margin = low + rng.randrange(200, 9_000)
         level = mf.fit_memory_view(snapshot, frame(margin, margin + rng.choice((0, 3_000, 20_000))))
-        bare, held = {ident for ident in dict(level.addressed).get("F7", ()) if ident.startswith("bare:")}, set()
-        for word in words:  # what all of the room holds whole beside the shortest form of everything else
-            held.add(word["id"])
+
+        def holds(count):  # all of the room, the newest of them whole beside the shortest form of everything else
+            held = {word["id"] for word in words[:count]}
             left = tuple(ident for ident in short["F7"] if ident.removeprefix("bare:") not in held)
-            if tokens(snapshot, mv.FloorLevel(tuple((step, left if step == "F7" else ids) for step, ids in least.addressed if step != "F7" or left))) > margin:
-                break
-            assert "bare:" + word["id"] not in bare, (margin - low, len(held), len(words))
+            return tokens(snapshot, mv.FloorLevel(tuple(
+                (step, left if step == "F7" else ids) for step, ids in least.addressed if step != "F7" or left))) <= margin
+        count = len(words) if holds(len(words)) else next(n for n in range(len(words)) if not holds(n + 1))
+        assert not {"bare:" + word["id"] for word in words[:count]} & set(dict(level.addressed).get("F7", ())), (margin - low, count, len(words))
+
+
+def test_a_few_short_messages_that_fit_whole_together_never_stand_by_addresses_for_what_explains_one():
+    """The first address brings the line that says how to read one, which weighs as much as three short messages save. Lifted
+    one by one, the last three of six did not fit beside that line, at every start again, though all six whole did."""
+    groups = [syn.conversation(20 + i, words=1, notes=0, word_chars=131, owner=True) for i in range(6)]
+    snapshot = syn.snapshot(conversations=groups)
+    least = mf.fit_memory_view(snapshot, frame(0, 0)).addressed
+    assert len(dict(least)["F7"]) == 6
+    whole = tokens(snapshot, mv.FloorLevel(tuple((step, ids) for step, ids in least if step != "F7")))
+    for spare in (0, 20, 40, 60, 80, 100):
+        assert "F7" not in dict(mf.fit_memory_view(snapshot, frame(whole + spare)).addressed), spare
 
 
 def test_a_long_last_reply_takes_nothing_from_my_humans_words_elsewhere_nor_from_the_other_sides():
-    """The reply my human answers may spend the room kept for the work. Counted into the shared room instead, a long one left
-    nothing for all the rest: every message of theirs from other conversations stood by a bare address, whole ones too."""
+    """The reply my human answers takes its turn among my replies here, and where a long one gets none, the room kept for the
+    work pays for it. Counted before all others into the room they share, it left them nothing: every message of theirs from
+    other conversations stood by a bare address, whole ones too."""
     groups = [syn.conversation(20 + i, notes=1, words=4, word_chars=(200, 900)[i % 2], owner=True) for i in range(20)]
     lane, seen = [syn.spoken(n, "ouroboros", 1_200) for n in range(20)], set()
     for chars in (1_000, 8_000, 24_000, 60_000):
@@ -438,8 +452,11 @@ def test_a_long_last_reply_takes_nothing_from_my_humans_words_elsewhere_nor_from
         snapshot = syn.snapshot(room_facts=syn.room(lane1=[*lane, last]), conversations=groups, story=syn.placed_pages(20, 1_500))
         level = mf.fit_memory_view(snapshot, frame(8_000, 38_000))
         room, gone = mv.render_room(snapshot, level), dict(level.addressed)
-        assert last["line"] in room and tokens(snapshot, level) <= 8_000 + mf.tokens_of(mv.json_chars(last["line"])) + 1
-        seen.add((frozenset(gone["F7"]), len(gone.get("F6a", ())), len(gone["F2"])))
+        paid = 0 if chars == 1_000 else mf.tokens_of(mv.json_chars(last["line"])) + 1  # a short one needs nothing of that room
+        assert last["line"] in room and tokens(snapshot, level) <= 8_000 + paid
+        if paid:
+            seen.add((frozenset(gone["F7"]), len(gone.get("F6a", ())), len(gone["F2"])))
+        assert sum(ident.startswith("bare:") for ident in gone["F7"]) < 10  # of eighty: the older order left 44 so
     assert len(seen) == 1, [(len(words), chats, replies) for words, chats, replies in seen]
     held = {word["id"] for group in groups for word in group["rooms"][0]["words"]} - {ident.removeprefix("bare:") for ident in gone["F7"]}
     assert len(held) > 36  # what the older order, which gave them the whole room, kept
