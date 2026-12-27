@@ -322,7 +322,7 @@ def store_continuation_source(ctx: Any, state: dict, source_id: str) -> dict:
     """Persist one continuation state through the existing actor source store."""
     root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
     return store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints", source_id=source_id,
-                                    data=json.dumps(state, ensure_ascii=False).encode(), extension="json")
+                                    data=json.dumps(state, ensure_ascii=False).encode("utf-8", "backslashreplace"), extension="json")
 
 
 REASON_OWNER_PAUSE_WARM = "owner_pause"

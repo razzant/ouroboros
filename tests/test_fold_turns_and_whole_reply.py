@@ -302,6 +302,22 @@ def test_inline_receipt_counts_turns_calls_other_rows_bounds_sample_and_drops_sa
     assert abs(sizes[100] - sizes[5]) <= 40 and sizes[100] <= 1_050
 
 
+def test_a_fold_keeps_half_a_surrogate_pair_as_the_escape_it_came_with(tmp_path, monkeypatch):
+    """A model may escape half a surrogate pair in a gateway call that a fold takes, and in the note of the fold itself.
+    The fold applies like any other: a receipt or a note that could not be encoded ended the work."""
+    from ouroboros.context_compaction import _capsule_metadata, context_reclaim_transcript_sha256
+
+    turn = _turn("odd", "call_tool:search_code")
+    turn[0]["tool_calls"][0]["function"]["arguments"] = r'{"name": "search_code", "arguments": {"query": "half \ud83d a pair"}}'
+    ctx = SimpleNamespace(active_context_mode="low")
+    folded = _fold(tmp_path, monkeypatch, ctx, [*_source()[:2], *turn], "fold", keep_unit_ids=[], working_note="Half \ud83d a pair.")
+    assert [body["source"] for body in ctx._context_view_receipt["bodies_removed"]] == [
+        r'tool search_code {"query": "half \ud83d a pair"}']
+    assert [row["content"][0]["text"].partition("\n")[2] for row in folded if _capsule_metadata(row)[1]] == [
+        r"Half \ud83d a pair."]
+    assert context_reclaim_transcript_sha256(folded)
+
+
 def test_the_residue_counts_no_lone_fold_call_as_a_kept_turn():
     """The view's own newest call, when it is a lone compact_context call, is no turn a fold kept; an earlier lone call
     is one, also where a native lane holds the applying call out of its units (``native_tool_unit_active``)."""

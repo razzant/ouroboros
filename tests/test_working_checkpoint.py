@@ -56,6 +56,23 @@ def test_each_boundary_replaces_one_attempt_file_with_the_one_serializer(tmp_pat
     assert not list(_file(tmp_path).parent.glob("working_checkpoint-a*"))
 
 
+def test_half_a_surrogate_pair_in_the_state_never_stops_a_save(tmp_path):
+    """A model may escape half a surrogate pair in any text it sends, and the state holds what was parsed: a call's
+    argument or its name, a refused finish's words. A state that could not be encoded held the work before its next tool
+    until Stop. It reads back equal, and a pause or an owner's wait stores it whole."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.owner_wait import store_continuation_source
+
+    ctx, limit_ctx = _loop_ctx(tmp_path)
+    limit_ctx.llm_trace = {"tool_calls": [{"tool": "write_file", "args": {"half \ud83d a name": "half \ud83d a pair"}}],
+                           "completion_refusals": [{"rationale": "half \ud83d a pair"}]}
+    assert wc.save_round(limit_ctx, "pre_effect") is True
+    saved = wc.read_working(tmp_path, "pause-task", 1)[1]
+    assert {key: saved["trace"][key] for key in limit_ctx.llm_trace} == limit_ctx.llm_trace
+    paused = store_continuation_source(ctx, saved, "pause")
+    assert json.loads(read_actor_source_bytes(tmp_path, ctx.task_id, paused))["trace"] == saved["trace"]
+
+
 @pytest.mark.parametrize('failure,cause', [
     ({'failure_code': 'quota_exhausted'}, 'quota_exhausted'),
     ({'failure_code': 'transport_unavailable', 'provider_code': 'remote_scope_unconfirmed'}, 'remote_scope_unconfirmed')])
@@ -301,6 +318,7 @@ def test_a_sourceless_pausing_seed_is_completed_from_the_same_attempts_working_s
 
     _ctx, limit_ctx = _loop_ctx(tmp_path)
     limit_ctx.accumulated_usage["_rewrite_sends"] = 0
+    limit_ctx.llm_trace = {"completion_refusals": [{"rationale": "half \ud83d a pair"}]}  # stored here too
     write_task_result(tmp_path, "pause-task", "running")
     wc.save_round(limit_ctx, "pre_effect")
     seed = {"pause_id": "p1", "state": budget_pause.STATE_PAUSING, "reason": "budget", "rail": "global_exhausted",
