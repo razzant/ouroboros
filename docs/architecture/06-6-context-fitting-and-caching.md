@@ -91,7 +91,7 @@ The host reads its sources once, draws the view of the mode from them and counts
 
 **Whose word about a window counts.** A Context window that my human set for a role goes before a cloud provider's catalogue, larger or smaller, and no success raises it. A smaller limit can still cap it, when a provider stated it in a refusal or when a local or custom server reports it. Against other claims experience wins: a larger request that was accepted disproves a smaller number, but only for the input, not for input and reply together. A live call has a window of its own, which no setting and as a rule no accepted request changes.
 
-An unknown window never stops a request. Claude Code usually states none before its first reply. Until it does, or my human sets one, the host plans within 1,000,000 tokens. This can shorten my view and even cost Max, but it refuses nothing.
+An unknown window stops no request before a refusal. Claude Code usually states none before its first reply. Until it does, or my human sets one, the host plans within 1,000,000 tokens. This can shorten my view and even cost Max, but by itself it refuses nothing.
 
 Code: `context.py` (the sources), `context_fit.py`, `context_measurement.py`, `capability_evidence.py` and `context_window.py` (what is known about a window), `response_limits.py` (my human's number).
 
@@ -105,7 +105,7 @@ Code: `context_start_bound.py` (the early refusal), `context_start_advice.py` (t
 
 ### When a request does not fit
 
-The host makes space in one order, whether it foresaw the problem or the provider refused the request. It calls no model for this, because only a telling of mine may stand in place of what I saw. First it tries what costs me neither results nor memory, such as a line in place of a picture. Then come two passes, each at most once for a view in a round. The first takes, as far as needed:
+The host makes space in one order, whether it foresaw the problem or the provider refused the request. It calls no model for this, because only a telling of mine may stand in place of what I saw. First it tries what costs me neither results nor memory, such as a line in place of a picture. Then come two passes, each as a rule at most once for a view in a round. The first takes, as far as needed:
 
 1. host rows that a newer copy has replaced;
 2. results I have already been shown, the oldest first;
@@ -116,6 +116,8 @@ After a further refusal, or at once if the first pass saved nothing, the second 
 **A result whose form I chose goes last, and as a rule not on a forecast**, because an estimate can be too high, and I would pay to read the same page again. If only such results are left, the request is normally sent once as it is. The host does not do this on an OpenAI-compatible server other than Ollama that was never seen to refuse a size, because such a server might cut my history without saying so.
 
 **What a refusal teaches.** A limit that the provider states in tokens becomes, as a rule, the window of this route for up to 24 hours. A refusal without a number proves no window. It can confirm that a stated window counts the reply too; otherwise it leaves at most a guess at the limit, which ends after 24 hours or when a larger request is accepted.
+
+**Claude Code never names a number.** After its refusal the window that it stated, or else the one the host plans within, stands in for the number until the round ends. A request that counts clearly above it is then not sent. If a reply had already begun, the retry tries to leave space for one of that length. A pass sized in this way may take too little, so after a further refusal both start over on what is left.
 
 Code: `loop_model_call.py` (the passes), `context_budget.py` and `size_refusal.py` (reading a refusal), `window_learning.py` and `context_window.py` (what it teaches).
 

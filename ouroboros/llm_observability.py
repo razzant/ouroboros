@@ -508,6 +508,7 @@ class SendRefusals:
     def close(self, error: Any, usage: Dict[str, Any], *, refused_body_ids=()) -> Optional[Dict[str, Any]]:
         """Close the receiver; yield only the comparison its existing event can own, and tell every observed one."""
         from ouroboros.context_view_facts import REFUSED_SENDS_KEY
+        from ouroboros.claudexor_model_source import REPLY_LOST
         from ouroboros.transport_custody import _capture_on_chain
 
         with self._lock:
@@ -517,6 +518,8 @@ class SendRefusals:
                 own = None
             refused, self._refused, self._closed = self._refused, {}, True
         final = refused.pop(own, None) if own else None
+        # A lost whole reply that was asked for again says nothing of its request's size; only one that ends the call does.
+        refused = {at: row for at, row in refused.items() if row.get("notes") != [REPLY_LOST]}
         for counts in refused.values():
             self._log(counts)
         if told := [*refused.values(), *([final] if final else [])]:

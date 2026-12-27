@@ -198,7 +198,7 @@ def main_rounds(main_call, connected, monkeypatch):
         assert len(engine.sent) == len(replies), text
         return text
 
-    run.root = ctx.drive_root
+    run.root, run.ctx, run.tools, run.owner, run.events, run.plan = ctx.drive_root, ctx, tools, owner, events, plan
     return run
 
 
@@ -221,6 +221,233 @@ def test_main_names_the_history_its_next_round_repeats_byte_for_byte(main_rounds
         assert clock["content"].startswith(CLOCK_NOTE_PREFIX)
         assert request["options"][LIFETIME] == "1h"
     assert not any(b"cache_control" in raw for raw in engine.sent)
+
+
+def test_a_retry_after_a_size_refusal_keeps_the_boundary_its_next_round_repeats(main_rounds):
+    """Claude Code writes the retry into the cache whatever it is told, so the retry says up to where it is repeated,
+    although the refusal named no limit and thus proves no room; the next round carries exactly those bytes again. The
+    refusal costs the older read its body, and the newer one stays."""
+    engine, names = _Engine(), ("one", "two", "three")
+    for name in names:
+        (main_rounds.root / f"{name}.md").write_text(f"{name}\n" * 4_000, encoding="utf-8")
+    first, second, third = (_answered(f"Reading {name}.", [("read_file", {"path": f"{name}.md"})]) for name in names)
+    refused = _answered(message=None, outcome="incomplete", problem={
+        "code": "context_overflow", "message": "It did not fit.", "retryable": False, "context": {
+            "failure": {"cause": "context_overflow", "scope": "request", "generation": "started"}}})
+    assert main_rounds(engine, first, second, refused, third, _answered("Done.")) == "Done."
+    too_long, retry, after = engine.requests[2:]
+    count = retry["options"][PREFIX]
+    assert len(engine.sent[3]) < len(engine.sent[2]) and too_long["options"][LIFETIME] == retry["options"][LIFETIME] == "1h"
+    assert any(row["role"] == "tool" and "two\n" in row["content"] for row in retry["messages"][:count])
+    facts, _clock = retry["messages"][count:]
+    assert facts["content"].startswith(CONTEXT_FACTS_HEADER)
+    assert _prefix(engine.sent[3], count) == _prefix(engine.sent[4], count)
+    assert count < after["options"][PREFIX] <= count + 19
+
+
+def _lost(counted, wrote, code="context_overflow", total=0, told=None, **limits):
+    """The two sizes of a reply Claude Code threw away. ``total``: the input of a launch that showed more than that one
+    reply; ``told``: what the engine writes beside the problem of such a launch or of a retried one, and of no other."""
+    return _answered(message=None, outcome="incomplete",
+                     usage={**_answered()["usage"], "input_tokens": total or counted, "output_tokens": wrote},
+                     modelLimits={**LIMITS, "firstInputTokens": counted, **limits}, problem={
+        "code": code, "message": "The conversation exceeds the model's context window.", "retryable": False, "context": {
+            "terminalReason": "blocking_limit", **(told or {}),
+            "failure": {"cause": code, "scope": "request", "generation": "started"}}})
+
+
+def test_a_round_whose_whole_reply_was_lost_sends_the_same_request_again_once(main_rounds):
+    """990,000 read and 3,000 written fit a million, so the request was no longer than the model takes. It goes again as it
+    was, with its boundary and its account, and no old result leaves for it. A second loss in the round is answered with
+    less; the next round has its own."""
+    engine, names = _Engine(), ("one", "two", "three")
+    for name in names:
+        (main_rounds.root / f"{name}.md").write_text(f"{name}\n" * 4_000, encoding="utf-8")
+    first, second, third = (_answered(f"Reading {name}.", [("read_file", {"path": f"{name}.md"})]) for name in names)
+    lost = _lost(990_000, 3_000)
+    assert main_rounds(engine, first, second, lost, lost, third, lost, _answered("Done.")) == "Done."
+    sent, rows = engine.requests, [[row for row in request["messages"] if CLOCK_NOTE_PREFIX not in str(row["content"])]
+                                   for request in engine.requests]
+    for first_try, again in ((2, 3), (5, 6)):
+        assert rows[first_try] == rows[again] and sent[again]["options"][PREFIX]
+        assert {**sent[first_try], "messages": []} == {**sent[again], "messages": []}
+    assert len(engine.sent[4]) < len(engine.sent[3]) - 10_000  # the ordinary way: an old result went
+    events = [json.loads(line) for line in (main_rounds.root / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [row["cause"] for row in events if row["type"] == "model_operation_reissued"] == ["reply_lost"] * 2
+    (failed,) = [row for row in events if row["type"] == "llm_api_error"]
+    words = "its input of 990,000 tokens and the 3,000 it wrote fit the stated window of 1,000,000 together"
+    assert words in failed["error"] and "exceeds" not in str(failed)
+    told = failed["refused_send"]  # the sizes beside what became of the reply, once: the two that were asked again leave no row
+    assert told["notes"] == [source.REPLY_LOST] and (told["provider_counts"]["input"], told["provider_counts"]["reply"]) == (990_000, 3_000)
+    assert sum(source.REPLY_LOST in str(row.get("refused_send")) for row in events) == 1 and [row["type"] for row in events].count("remote_context_overflow") == 1
+
+
+@pytest.mark.parametrize("lost, again", [
+    pytest.param(_lost(990_000, 3_000), True, id="a whole reply"),
+    pytest.param(_lost(990_000, 54_000), False, id="a reply that ran out of room"),
+    pytest.param(_lost(900_000, 64_000), False, id="a reply as long as the model writes at most"),
+    pytest.param(_lost(990_000, 3_000, firstInputTokens=None), False, id="an input nobody counted"),
+    pytest.param(_lost(490_000, 3_000, total=990_000), False, id="two replies in one launch"),
+    pytest.param(_lost(990_000, 3_000, told={"providerResponses": 1, "apiRetries": 6, "continuationRequests": 0,
+                                             "lastInputTokens": 990_000}), False, id="one reply after repeated requests"),
+    pytest.param(_lost(990_000, 3_000, contextWindow=None), False, id="no window beside the counts"),
+    pytest.param(_lost(990_000, 3_000, model="claude-haiku-5-5"), False, id="counts of another model"),
+    pytest.param(_lost(990_000, 3_000, responses=1), False, id="limits of a shape not known here"),
+    pytest.param(_lost(990_000, 0), False, id="no reply at all"),
+    pytest.param(_lost(990_000, 3_000, code="provider_failed"), False, id="another failure"),
+])
+def test_only_a_reply_that_fitted_is_asked_for_again(setup, connected, lost, again):
+    engine = _Engine()
+    engine.steps = [lost, lost, _answered()]
+    connected(engine)
+    with pytest.raises(transport.ClaudexorModelError):  # a caller without rounds is answered by the second one too
+        setup[2].chat(_rounds(2)[-1], CLAUDE, tools=TOOLS)
+    assert engine.sent == engine.sent[:1] * (1 + again)  # the same bytes: an answer admitted by its digest is still that one
+
+
+def _causes(root, kind="model_operation_reissued"):
+    lines = (root / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    return [row for row in map(json.loads, lines) if row["type"] == kind]
+
+
+def test_a_cancelled_operation_keeps_that_outcome_whatever_reply_the_engine_still_holds(setup, main_rounds, connected):
+    """Its body has the shape of a whole reply that was lost. Nothing says so, nothing is sent again for it, and no record
+    calls it a refusal for size. Main asks once more as after any cancelled operation, with nothing taken out."""
+    class _Cancelled(_Engine):
+        def _answer(self, kind, name, step, request):
+            said = super()._answer(kind, name, step, request)
+            ended = kind == "model-operations" and step != "result" and said.json()["id"] == "op-0"
+            return httpx.Response(200, json={**said.json(), "state": "cancelled"}) if ended else said
+
+    direct, engine = _Cancelled(), _Cancelled()
+    direct.steps = [_lost(990_000, 3_000), _answered()]
+    connected(direct)
+    with pytest.raises(transport.ClaudexorModelError) as raised:
+        setup[2].chat(_rounds(2)[-1], CLAUDE, tools=TOOLS)
+    assert (raised.value.code, raised.value.begun_reply, len(direct.sent)) == ("model_operation_cancelled", None, 1)
+    assert main_rounds(engine, _lost(990_000, 3_000), _answered("Done.")) == "Done."
+    (failed,) = _causes(main_rounds.root, "llm_api_error")
+    assert failed["provider_code"] == "model_operation_cancelled" and "refused_send" not in failed
+    assert not _causes(main_rounds.root) and not _causes(main_rounds.root, "remote_context_overflow")
+    assert engine.requests[0]["messages"][:-1] == engine.requests[1]["messages"][:-1]  # but for the clock
+
+
+def test_the_one_repeat_of_a_round_stays_used_across_a_pause_and_its_resume(main_rounds, connected, monkeypatch):
+    """The reply is lost twice, then my human pauses. Resume enters the same round with a slot of its own, and its next loss is
+    answered with less. The next round has its own repeat."""
+    from ouroboros import budget_pause, loop_model_call
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    ctx, first, engine, held, lost = main_rounds.ctx, main_rounds.tools._ctx, _Engine(), {}, _lost(990_000, 3_000)
+    (main_rounds.root / "one.md").write_text("one\n" * 4_000, encoding="utf-8")
+    read = _answered("Reading one.", [("read_file", {"path": "one.md"})])
+    engine.steps = [read, lost, lost, lost, read, lost, _answered("Done.")]
+    connected(engine)
+    enter, first.task_id, first.budget_drive_root = budget_pause.enter_owner_pause, "task-one", first.drive_root
+    monkeypatch.setattr(budget_pause, "observe_task_runs", lambda *_a, **_k: {
+        "runs": [], "observed_at": 0.0, "custody_read": "ok", "coverage_basis": "test"})  # no external work to stop
+    monkeypatch.setattr(budget_pause, "_hold_control_reason", lambda _ctx: "")
+
+    class Parked(BaseException):
+        """The loop's own boundary of that Pause, with the state it saves."""
+
+    def pauses(*_args, **_kwargs):
+        budget_pause.begin_dispatch_fence("task-one")
+        held["fenced"] = True
+        raise ModelWaitInterrupted("owner_pause", role="main")
+
+    def entering(limit, *args, **kwargs):
+        if not held.get("fenced"):
+            return enter(limit, *args, **kwargs)
+        held["row"] = budget_pause._exact_continuation_row(
+            limit, first, pause_id="pause-1", rail=budget_pause.RAIL_OWNER_PAUSE, scope="root", reason_text="Paused.",
+            root_task_id="task-one", fault={}, local=budget_pause.local_producer_observation(first, timeout_sec=0.0))
+        raise Parked
+
+    with monkeypatch.context() as pausing:
+        pausing.setattr(loop_model_call, "_recover_context_overflow", pauses)
+        pausing.setattr(budget_pause, "enter_owner_pause", entering)
+        with pytest.raises(Parked):
+            run_simulated_model_loop(ctx, main_rounds.tools, main_rounds.events, main_rounds.plan)
+    budget_pause.end_dispatch_fence("task-one")
+    assert len(engine.sent) == 3 and len(_causes(main_rounds.root)) == 1
+
+    fresh = _loop_tools(ctx, main_rounds.owner)
+    for name in ("task_metadata", "task_model_override", "task_id", "budget_drive_root", "is_direct_chat", "current_task_type"):
+        setattr(fresh._ctx, name, getattr(first, name))
+    fresh._ctx.model_wait_context = main_rounds.owner
+    grant = {"grant_id": "resume-1", "generation": 1, "paused_duration_sec": 1.0}
+    budget_pause.set_budget_pause(main_rounds.root, "task-one", {
+        **held["row"], "state": budget_pause.STATE_RESUME_GRANTED, "grant": grant})
+    fresh._ctx.budget_pause_resume = {"pause_id": "pause-1", "pause_generation": held["row"]["pause_generation"],
+                                      "grant_id": "resume-1", "grant_generation": 1, "authority": "explicit_resume"}
+    text, usage, _trace = run_simulated_model_loop(ctx, fresh, main_rounds.events, main_rounds.plan)
+    assert usage["budget_pause_resume"]["grant_id"] == "resume-1" and fresh._ctx.model_turn_state is not first.model_turn_state
+    assert text == "Done." and len(engine.sent) == 7, text
+    assert [row["cause"] for row in _causes(main_rounds.root)] == ["reply_lost"] * 2
+
+
+def test_the_smaller_calls_of_a_round_do_not_ask_again_for_a_lost_reply(setup, connected):
+    """The round is asked again once in all: its later calls, sent with less, share the slot that remembers it."""
+    from ouroboros.usage_accounting import PhysicalAttemptContext, bind_physical_attempt_context
+
+    engine, slot, sent = _Engine(), transport.ModelTurnState(), []
+    engine.steps = [_lost(990_000, 3_000)] * 5
+    connected(engine)
+    for round_id in ("one", "one", "two"):
+        fit = PhysicalAttemptContext("owner_max", "max", "cold_estimate", "claude", round_id, None, 1_000_000, False, False)
+        with bind_physical_attempt_context(fit), pytest.raises(transport.ClaudexorModelError):
+            setup[2].chat(_rounds(2)[-1], CLAUDE, tools=TOOLS, model_turn_state=slot)
+        sent.append(len(engine.sent))
+    assert sent == [2, 3, 5]
+
+
+@pytest.mark.parametrize("model, marked, bare", [(CLAUDE, True, None), ("anthropic::claude-opus-5-6", False, True),
+                                                 ("openrouter::anthropic/claude-opus-5.6", False, True)])
+def test_only_a_retry_whose_program_writes_an_entry_anyway_is_marked_without_room(model, marked, bare):
+    """An API route buys only what a mark asks for, so its retry at the ceiling still marks no row."""
+    from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY
+    from ouroboros.context_view_facts import FRESH_FACTS_KEY
+    from ouroboros.loop_messages import seal_refused_retry
+    from ouroboros.transcript_prefix import ATTEMPT_PREFIX_KEY
+
+    rows = _rounds(2)[-1][:-1]  # its clock is added at the send
+    facts = rows[-1]
+    usage = {"_context_facts_round": 2, "_context_facts_line": facts["content"], FRESH_FACTS_KEY: facts[HOST_TEXT_SHA_KEY],
+             CONTEXT_REFUSAL_ROUND_KEY: 2, ATTEMPT_PREFIX_KEY: {"departs": "append"}}
+    ctx = SimpleNamespace(accumulated_usage=usage, messages=rows, round_idx=2, task_type="task", active_model=model,
+                          active_use_local=False, fallback_source=None, tools=SimpleNamespace(_ctx=SimpleNamespace()))
+    seal_refused_retry(ctx, SimpleNamespace(measurement=SimpleNamespace(
+        estimated_input_tokens=1_000, window_record=None, route_fp="route")))
+    assert [at for at, row in enumerate(rows) if "cache_control" in row] == ([len(rows) - 2] if marked else [])
+    assert usage[ATTEMPT_PREFIX_KEY].get("bare_retry") is bare
+    assert (PREFIX in _wire(rows)["options"]) is marked
+
+
+def _call_round(name, results, *extra):
+    """One round's rows: the turn that calls ``results`` functions, their results, and ``extra`` rows behind them."""
+    calls = [{"id": f"{name}_{at}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+             for at in range(results)]
+    return [{"role": "assistant", "content": name, "tool_calls": calls},
+            *({"role": "tool", "tool_call_id": call["id"], "content": f"result {call['id']}"} for call in calls), *extra]
+
+
+def test_a_long_round_moves_the_boundary_no_further_than_the_provider_looks_back(setup, connected):
+    """Twenty-five results in one round, then two short ones: each request's boundary stands within reach of the last
+    answered one's, whose rows it repeats byte for byte, and comes back to the newest row."""
+    engine, slot, history, ends = _Engine(), transport.ModelTurnState(), _rounds(1)[0], []
+    connected(engine)
+    for at, results in enumerate((1, 25, 2, 2)):
+        history = [*history, *_call_round(f"round{at}", results)]
+        seal_task_transcript(history)
+        ends.append(len(history) + 1)  # the system prefix goes out as two rows
+        history.append(bound_host_row(CONTEXT_FACTS_NAME, f"{CONTEXT_FACTS_HEADER} {at}"))
+        setup[2].chat(copy.deepcopy(history), CLAUDE, tools=TOOLS, model_turn_state=slot)
+    counts = [request["options"][PREFIX] for request in engine.requests]
+    assert counts == [ends[0], ends[0] + 19, ends[2], ends[3]]
+    for before, after, count in zip(engine.sent, engine.sent[1:], counts):
+        assert _prefix(before, count) == _prefix(after, count)
 
 
 def test_an_older_engine_gets_the_same_bytes_without_the_options(setup, connected):
@@ -312,6 +539,126 @@ def test_a_request_asked_again_repeats_its_boundary(setup, connected):
     stripped = _wire([SYSTEM, {**TASK, **MARK}, FACTS], target=target)["messages"]
     assert _wire([*stripped, FACTS], target=target)["options"][PREFIX] == 2
     assert PREFIX not in _wire([SYSTEM, {**TASK, "content": "Shorter."}, FACTS], target=target)["options"]  # another history
+
+
+PICTURED = {"role": "user", "content": [{"type": "text", "text": "Seen."}, IMAGE]}
+
+
+@pytest.mark.parametrize("added, reach", [
+    pytest.param(_call_round("next", 18), 19, id="nineteen rows"),
+    pytest.param(_call_round("next", 19), 19, id="the twentieth stays behind"),
+    pytest.param([PICTURED] * 6, 6, id="a picture counts three"),
+    pytest.param([PICTURED] * 7, 6, id="the seventh picture stays behind"),
+    pytest.param([{"role": "user", "content": [IMAGE] * 10}, TASK], 2, id="one row past the reach: the newest row"),
+])
+def test_what_the_provider_looks_back_over(added, reach):
+    slot, start = transport.ModelTurnState(), [SYSTEM, {**TASK, **MARK}]
+    source.remember_boundary(slot, _wire([*start, FACTS]), _answered())
+    grown = [SYSTEM, TASK, *added[:-1], {**added[-1], **MARK}, FACTS]
+    assert _wire(grown, model_turn_state=slot)["options"][PREFIX] == 2 + reach
+    assert _wire(grown)["options"][PREFIX] == 2 + len(added)  # a caller without a slot
+
+
+def test_only_an_answered_request_with_the_same_history_holds_the_boundary():
+    slot, grown = transport.ModelTurnState(), [SYSTEM, TASK, *_call_round("next", 24), {**TASK, **MARK}, FACTS]
+    kept = _wire([SYSTEM, {**TASK, **MARK}, FACTS])
+    source.remember_boundary(slot, kept, {**_answered(), "outcome": "incomplete"})
+    assert slot.boundary is None and _wire(grown, model_turn_state=slot)["options"][PREFIX] == 28
+    source.remember_boundary(slot, kept, _answered())
+    source.remember_boundary(slot, {"options": {}, "messages": grown}, _answered())  # a round on another model
+    assert _wire(grown, model_turn_state=slot)["options"][PREFIX] == 21
+    folded = [SYSTEM, {**TASK, "content": "The task, told shorter."}, *grown[2:]]
+    assert _wire(folded, model_turn_state=slot)["options"][PREFIX] == 28
+    assert PREFIX not in _wire(grown, offered=[LIFETIME], model_turn_state=slot)["options"]
+
+
+@pytest.mark.parametrize("stated, bindings", [
+    ([None] * 3, 1), ([LIMITS] * 3, 1), ([None, LIMITS, LIMITS], 2),
+    ([LIMITS, {**LIMITS, "firstInputTokens": 41_250}, {**LIMITS, "contextWindow": 500_000}], 2)])
+def test_a_plan_is_bound_again_only_to_an_answer_with_something_new(main_rounds, monkeypatch, stated, bindings):
+    """Claude Code answers by the model's full name and no account, the plan by the name it asked for: the same route.
+    Its answer may be the one that states the window."""
+    from ouroboros import loop
+
+    bound, bind = [], loop._rebind_context_fit_plan
+
+    def binding(*args, **kwargs):
+        bound.append(kwargs.get("model_route"))
+        return bind(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", binding)
+    (main_rounds.root / "one.md").write_text("one\n", encoding="utf-8")
+    reads = [_answered(f"Reading {at}.", [("read_file", {"path": "one.md"})], **({"modelLimits": limits} if limits else {}))
+             for at, limits in enumerate(stated)]
+    assert main_rounds(_Engine(), *reads, _answered("Done.")) == "Done."
+    assert len([route for route in bound if route]) == bindings, bound
+
+
+def test_a_binding_is_remembered_only_once_the_catalogue_was_read_for_it():
+    """The answer that stated a window is asked of the catalogue again while that read fails. A refusal states the limits of its
+    own attempt, or none; the same names on another engine are another route."""
+    from ouroboros.window_learning import note_bound_route, take_failed_route, unbound_route
+
+    def plan(**facts):
+        return SimpleNamespace(**{"status": "confirmed", "stale": False, "window_tokens": 1_000_000, "route_fp": "one engine",
+                                  "model_route": {"provider": "claudexor"}, **facts})
+
+    def refused(**limits):
+        return SimpleNamespace(route={"source": "claude", "model": None}, usage={"claudexor": {"model_limits": limits}} if limits else {})
+
+    slot, usage = SimpleNamespace(), {"_model_route": {"source": "claude", "model": "opus"}, "_model_limits": dict(LIMITS)}
+    for unread in (plan(status="failed", window_tokens=0), plan(stale=True)):
+        note_bound_route(slot, usage, unread)
+        assert unbound_route(slot, usage, plan()) == usage["_model_route"]
+    note_bound_route(slot, usage, plan())
+    assert unbound_route(slot, usage, plan()) is None
+    assert unbound_route(slot, usage, plan(route_fp="another engine")) == usage["_model_route"]
+    take_failed_route(refused(**{**LIMITS, "contextWindow": 500_000}), usage, CLAUDE.split("=")[0] + "=opus")
+    assert usage["_model_route"]["model"] == "opus" and unbound_route(slot, usage, plan()) == usage["_model_route"]
+    take_failed_route(refused(), usage, "claudexor::claude=opus")
+    assert usage["_model_limits"] is None
+
+
+def test_the_limits_in_the_usage_are_those_of_the_last_attempt_and_the_known_route_outlives_a_failure_without_one():
+    """A return to the primary compares the last route anybody named. The limits belong to the attempt that stated them, and a
+    turn begins with no binding of the one before."""
+    from ouroboros import loop, loop_llm_call
+    from ouroboros.window_learning import note_bound_route, take_failed_route, unbound_route
+
+    named = {"source": "claude", "model": "claude-opus-5-6"}
+    slot, usage, plan = SimpleNamespace(), {}, SimpleNamespace(
+        status="confirmed", stale=False, window_tokens=1_000_000, route_fp="one engine", model_route={"provider": "claudexor"})
+
+    def answer(**facts):
+        loop_llm_call._take_response_facts({"claudexor": {"route": named, **facts}}, {}, usage)
+
+    answer(model_limits=dict(LIMITS))
+    note_bound_route(slot, usage, plan)
+    answer()
+    assert usage["_model_limits"] is None and unbound_route(slot, usage, plan) is None  # it says nothing new of them
+    for told in (dict(LIMITS), {**LIMITS, "contextWindow": 500_000}):
+        answer(model_limits=told)
+        assert (unbound_route(slot, usage, plan) is None) is (told == LIMITS)
+    take_failed_route(SimpleNamespace(route=None, usage={}), usage, CLAUDE)
+    assert (usage["_model_route"], usage["_model_limits"]) == (named, None)
+    slot._answer_binding = "of the turn before"
+    loop._reset_turn_state(slot)
+    assert slot._answer_binding is None
+
+
+@pytest.mark.parametrize("reported, stated", [
+    ({}, "1h requested, not confirmed"), ({LIFETIME: "5m"}, "5m"), ({LIFETIME: "mixed"}, "1h requested, not confirmed")])
+def test_a_round_states_how_long_claude_code_keeps_its_cache(main_rounds, reported, stated):
+    """No mark says it there: the request asked by option, and only the engine's report of what the usage showed confirms it.
+    An operation recovered later is read by the same function."""
+    told = recovery.model_operation_usage(_answered(appliedOptions=reported))[0]
+    assert told.get("prompt_cache_ttl") == (stated if stated == "5m" else None)
+    (main_rounds.root / "one.md").write_text("one\n", encoding="utf-8")
+    engine = _Engine()
+    assert main_rounds(engine, _answered("Reading.", [("read_file", {"path": "one.md"})], appliedOptions=reported),
+                       _answered("Done.")) == "Done."
+    facts = [row["content"] for row in engine.requests[1]["messages"] if CONTEXT_FACTS_HEADER in str(row["content"])][-1]
+    assert f"served by account claude-login, cache TTL {stated}]" in facts, facts
 
 
 def test_every_way_to_send_a_round_names_the_same_boundary(setup, connected, monkeypatch):
