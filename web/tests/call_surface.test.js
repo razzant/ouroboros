@@ -213,10 +213,25 @@ test('thinking runs from the owner\'s final words to the first heard answer, on 
     silent.caption({ speaker: 'owner', text: 'Hi', final: true });
     silent.caption({ speaker: 'ouroboros', text: 'Hi.', final: true });
     assert.equal(silent.facts.thinking, false);
+    silent.turn('idle');  // and its question ends with the turn: the next answer has its own
+    const { owner, state } = answerBeforeOwnerFinal('next', silent);
+    silent.turn('idle', 'answering', 'reconnecting');
+    silent.heard(false);
+    owner('next', 'Again?', true);
+    assert.deepEqual(state(), [false, false]);
+    // Words that end after an answer's sound outlasted its turn were its question: the rest of that sound leaves none.
+    const outlasted = createTalkFacts();
+    outlasted.turn('answering');
+    outlasted.caption({ speaker: 'ouroboros', item_id: 'a', text: '', final: false });
+    outlasted.turn('idle');
+    outlasted.heard(true);
+    outlasted.heard(false);
+    outlasted.caption({ speaker: 'owner', item_id: 'q', text: 'Again?', final: true });
+    outlasted.heard(true);
+    assert.equal(outlasted.facts.thinking, false);
 });
 
-function answerBeforeOwnerFinal(item = 'q') {
-    const talk = createTalkFacts();
+function answerBeforeOwnerFinal(item = 'q', talk = createTalkFacts()) {
     const owner = (item_id, text, final) => talk.caption({ speaker: 'owner', item_id, text, final });
     owner(item, 'Again', false);
     talk.turn('answering');
@@ -247,6 +262,7 @@ test('Gemini first captions the question over its answer and finishes it after r
         talk.heard(true);
         talk.caption({ speaker: 'ouroboros', item_id: 'a', text: 'Yes.', final: true }, true);
         talk.caption({ speaker: 'owner', item_id: 'q', text: 'Again', final: false }, true);
+        talk.caption({ speaker: 'ouroboros', item_id: 'b', text: '', final: false }, true);  // the next output runs on
         talk.turn('idle', 'answering', 'reconnecting');
         talk.heard(false);
         if (tail) talk.caption({ speaker: 'owner', item_id: 'q', text: '?', final: false });
@@ -258,14 +274,57 @@ test('Gemini first captions the question over its answer and finishes it after r
     }
 });
 
+test('an answer resumed after a gap or a loss leaves a newer question waiting, whenever its words finish', () => {
+    for (const lost of [false, true]) for (const finished of ['before', 'over', 'after']) {  // the resumed sound
+        const { talk, owner } = answerBeforeOwnerFinal();
+        const over = (item_id, text) => talk.caption({ speaker: 'owner', item_id, text, final: true }, true);
+        const title = () => callPresentation(live({ turn: 'idle' }), talk.facts).title;
+        if (lost) {
+            talk.turn('idle', 'answering', 'reconnecting');
+            talk.heard(false);
+            owner('q', '?', false);  // the answered question goes on, here and over the resumed sound: it asks nothing
+        } else {
+            over('q', 'Again?');
+            talk.voice();  // interruptions off, the microphone took over in a long gap
+        }
+        owner('q2', 'What', false);
+        if (finished === 'before') owner('q2', 'What next?', true);
+        if (lost) talk.turn('answering', 'idle', 'live');  // the same output goes on, and nothing names it again
+        talk.heard(true);
+        if (lost) over('q', 'Again?');
+        if (finished === 'over') over('q2', 'What next?');
+        over('echo', 'mm');  // asks nothing either, and a question that waits still does
+        talk.turn('idle', 'answering', 'live');
+        talk.heard(false);
+        if (finished === 'after') owner('q2', 'What next?', true);
+        talk.caption({ speaker: 'ouroboros', item_id: 'a', text: 'Yes.', final: true });
+        assert.equal(title(), 'Thinking', `${lost ? 'loss' : 'gap'}, finished ${finished} the resumed sound`);
+        // The next output answers it, and leaves in turn the words that began before its own first sound.
+        talk.turn('answering', 'idle', 'live');
+        talk.caption({ speaker: 'ouroboros', item_id: 'b', text: '', final: false });
+        owner('q3', 'And', false);
+        talk.heard(true);
+        talk.turn('idle', 'answering', 'reconnecting');
+        talk.heard(false);
+        assert.equal(title(), 'Listening');
+        owner('q3', 'And then?', true);
+        assert.equal(title(), 'Thinking');
+    }
+});
+
 test('a second question during playback still awaits its own answer after a loss', () => {
-    const { talk, owner, state } = answerBeforeOwnerFinal();
-    talk.caption({ speaker: 'owner', item_id: 'q', text: 'Again?', final: true }, true);
-    talk.caption({ speaker: 'owner', item_id: 'q2', text: 'Again', final: false }, true);
-    talk.turn('idle', 'answering', 'reconnecting');
-    talk.heard(false);
-    owner('q2', 'Again?', true);
-    assert.deepEqual(state(), [false, true]);
+    for (const late of [false, true]) {
+        const { talk, owner, state } = answerBeforeOwnerFinal();
+        talk.caption({ speaker: 'owner', item_id: 'q', text: 'Again?', final: true }, true);
+        talk.caption({ speaker: 'owner', item_id: 'q2', text: 'Again', final: false }, true);
+        talk.turn('idle', 'answering', 'reconnecting');
+        talk.heard(false);
+        if (late) talk.caption({ speaker: 'ouroboros', item_id: 'a', text: 'Yes.', final: true });
+        owner('q2', 'Again?', true);
+        assert.deepEqual(state(), [false, true]);
+        talk.caption({ speaker: 'ouroboros', item_id: 'b', text: 'Of course.', final: true });
+        assert.deepEqual(state(), [false, false]);
+    }
 });
 
 test('a question finalized before playback leaves the next question unanswered across a loss', () => {
@@ -280,21 +339,24 @@ test('a question finalized before playback leaves the next question unanswered a
     assert.equal(callPresentation(live({ turn: 'idle' }), talk.facts).title, 'Thinking');
 });
 
-for (const order of ['no answer caption', 'late answer caption', 'mic onset and late answer caption']) {
+for (const order of ['no answer caption', 'late answer caption', 'mic onset and late answer caption',
+    'answer bound before the first question ends, mic onset']) {
     test(`a question started before the first sound still awaits an answer after a loss (${order})`, () => {
         const talk = createTalkFacts();
         const { cards, lines } = feedFixture();
-        const late = order !== 'no answer caption';
+        const late = order !== 'no answer caption', early = order.startsWith('answer bound');
         const caption = (speaker, item_id, text, final) => {
             const msg = { call_id: 'c1', speaker, item_id, text, final };
             cards.update(msg);
             talk.caption(msg);
         };
         const title = () => callPresentation(live({ turn: 'idle' }), talk.facts).title;
-        caption('owner', 'q1', 'Six times seven?', true);
+        caption('owner', 'q1', early ? 'Six times' : 'Six times seven?', !early);
         talk.turn('answering');
         caption('ouroboros', 'a', '', false);  // audio bound but still on its way to the speaker
-        if (order === 'mic onset and late answer caption') talk.voice();
+        if (early) caption('owner', 'q1', 'Six times seven?', true);
+        if (early) caption('ouroboros', 'a', '', false);  // the server may bind the same output again
+        if (order.includes('mic onset')) talk.voice();
         caption('owner', 'q2', 'And eight', false);  // interruptions off
         talk.heard(true);
         talk.turn('idle', 'answering', 'reconnecting');
@@ -655,7 +717,7 @@ test('an empty non-final bind to an earlier phrase neither revives it nor moves 
     assert.equal(lines().length, 1);
 });
 
-function lightFixture({ reduce = false, shown = true } = {}) {
+function lightFixture({ reduce = false, shown = true, talk = null } = {}) {
     let time = 0;
     const frames = [];
     const props = {};
@@ -673,8 +735,8 @@ function lightFixture({ reduce = false, shown = true } = {}) {
         matchMedia: () => ({ matches: reduce }),
         document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
     };
-    const light = createCallLight({ env, visible: () => visible, heard: now => heard.push(now), voice: () => { voices += 1; },
-        draw: state => { drawn = state; } });
+    const light = createCallLight({ env, visible: () => visible, heard: now => { heard.push(now); talk?.heard(now); },
+        voice: () => { voices += 1; talk?.voice(); }, draw: state => { drawn = state; } });
     light.attach({ style: { setProperty: (name, value) => { props[name] = Number(value); } } });
     light.setActive(true);
     const pass = (ms) => {
@@ -817,6 +879,74 @@ test('an answer that begins under the last one\'s sound is held from its own fir
     report(slow, 200, true, 0, 0.1);
     report(slow, 400, false, 0, 0.1);
     assert.deepEqual(slow.heard, [true, false]);
+});
+
+// The talk facts behind the real light, as the page wires them; each output is named before its sound.
+function talkUnderLight() {
+    const talk = createTalkFacts();
+    const f = lightFixture({ talk });
+    let last = 'idle';
+    const turn = (next, state = 'live') => { f.light.turn(next); talk.turn(next, last, state); last = next; };
+    const caption = (speaker, item_id, text, final = false) =>
+        talk.caption({ speaker, item_id, text, final }, f.light.heard());
+    const sounds = (ms = 200) => { f.light.arrived(); report(f, ms, true); };
+    return { f, talk, turn, caption, sounds, title: () => callPresentation(live({ turn: last }), talk.facts).title };
+}
+
+test('an output running on under one held light answers what was open before it, and nothing after a gap or a loss', () => {
+    for (const pause of ['gap', 'loss']) {
+        const { f, turn, caption, sounds, title } = talkUnderLight();
+        turn('answering');
+        caption('ouroboros', 'a', '');
+        sounds();
+        report(f, 1300, false, 0.8);  // interruptions off: the microphone takes over in a long gap
+        caption('owner', 'q', 'What');
+        sounds();
+        turn('awaiting');
+        turn('answering');
+        caption('ouroboros', 'b', '');
+        sounds();
+        assert.deepEqual(f.heard, [true, true]);  // the first output, twice; of the second the light says nothing
+        if (pause === 'gap') report(f, 1300, false, 0.8);
+        else { turn('idle', 'reconnecting'); report(f, 400, false); }
+        caption('owner', 'q2', 'And');
+        if (pause === 'loss') turn('answering');
+        sounds();
+        turn('idle');
+        report(f, 400, false);
+        caption('owner', 'q', 'What next?', true);
+        assert.equal(title(), 'Listening', pause);
+        caption('owner', 'q2', 'And then?', true);
+        assert.equal(title(), 'Thinking', pause);
+    }
+});
+
+test('the next output claims a question by its own first sound, however the last one let the light go', () => {
+    for (const end of ['ran out', 'ran out after a loss', 'taken over', 'cut']) {
+        const { f, talk, turn, caption, sounds, title } = talkUnderLight();
+        const lost = end === 'ran out after a loss';
+        turn('answering');
+        caption('ouroboros', 'a', '');
+        sounds();
+        if (end === 'taken over') { report(f, 1300, false, 0.8); report(f, 1200, false); }
+        if (end === 'cut') { f.light.cut(); talk.cutShort(); }
+        turn('awaiting');
+        turn('answering');
+        caption('ouroboros', 'b', 'So');  // its words come first
+        if (lost) turn('idle', 'reconnecting');
+        if (end.startsWith('ran out')) report(f, 400, true);  // and the last one still sounds
+        report(f, 40, false);
+        assert.equal(f.light.heard(), false);
+        if (!lost) caption('ouroboros', 'b', '');  // bound, but still on its way to the speaker
+        report(f, 400, false, 0.8);
+        caption('owner', 'q', 'What');
+        if (lost) { turn('answering'); caption('ouroboros', 'b', ''); }
+        sounds();
+        turn('idle', 'reconnecting');
+        report(f, 400, false);
+        caption('owner', 'q', 'What next?', true);
+        assert.equal(title(), 'Listening', end);
+    }
 });
 
 test('a cut frees the words at once: the owner\'s only when this microphone just heard a voice, closing in silence', () => {

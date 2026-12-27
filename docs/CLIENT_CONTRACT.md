@@ -419,10 +419,10 @@ Send `{"type": "chat", "content": "...", "client_message_id": "<unique id>", "ch
 `POST /api/call/open` takes `CallOpenRequest`:
 `{chat_id, client_message_id, feature?}`. The feature names a loaded
 `register_live_conversation` entry. Its settings select the provider, native
-model, voice, duration and per-connection exposure reserve. The beta defaults
-to off; credentials alone never enable it. Admission uses ordinary owner
-ingress and current common context. A joinable call in this room is returned
-even for another request ID. A new call gets its own opening row ID.
+model and voice. The beta defaults to off; credentials alone never enable it.
+Admission uses ordinary owner ingress and current common context. A joinable
+call in this room is returned even for another request ID. A new call gets
+its own opening row ID.
 `CallOpenResponse` returns `{call_id, ws_path, vision, joined?}`.
 Talk failures carry `{ok:false, code, error}` with their HTTP status. A missing
 saved model adds `notice: {code:"model_unavailable", template, values:{model}}`
@@ -474,9 +474,9 @@ owner input; a meeting transcription keeps its recorded participant.
 New typed owner messages reach the same actor. Ordinary Stop,
 End, device loss or owner disable end the call. Automatic skill replacement
 waits while a call is live; unload cancels without joining teardown. Interrupted generated speech is not labelled heard.
-Each renewed connection requires current ordinary context fit and an ordinary
-attempt reservation. Unknown modality cost retains exposure. Connection loss
-does not authorize an automatic paid retry.
+Renewal checks context fit and budget. Each response reserves an attempt.
+Unknown modality cost retains exposure. Connection loss does not authorize
+an automatic paid retry.
 
 Companions retain `POST /call/open` and `/call/{call_id}/peer` on the Host Service.
 `X-Skill-Token` and `call_peer` grant bind the reviewed payload and media directions.
