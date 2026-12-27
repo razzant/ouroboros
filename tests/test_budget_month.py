@@ -406,7 +406,7 @@ def test_every_sentence_names_the_limit_that_can_be_raised(install):
     # A wake the limit stopped after it was set goes on by itself; without a month the same fact changes nothing.
     assert consciousness_hold.held_sentence({"cause": "total_budget", "returns_on": "2026-12-31T21:00:00+00:00"}) == (
         "Its own wake-up stopped when the monthly limit was reached.", "It goes on by itself when the month starts over or you "
-        "raise that limit. Stop now ends it and frees the clock for its next check.")
+        "raise that limit above what is spent. Stop now ends it and frees the clock for its next check.")
     # The chat keeps this row while the card moves on, and a task's own cap leaves the same one: it sends to the card.
     assert month["stopped"] == "The task paused at a spending limit. Its work is saved, and its card says how it goes on."
     assert month["review"] == ("global budget OUROBOROS_MONTHLY_BUDGET_USD $20.000000, known spend $20.000000 across every task",
@@ -437,7 +437,7 @@ def test_the_note_under_the_limits_explains_the_one_in_force(install):
     assert "The limit for each month covers all work: once the known spend of the month reaches it, new paid calls are" in note
     assert "Total Budget" not in note
     assert note.endswith(contract._BUDGET_NOTE[-300:] + " A task the monthly limit stopped goes on by itself when the month "
-                         "starts over or you raise that limit.")
+                         "starts over or you raise that limit above what is spent.")
 
 
 def test_new_sentences_are_known_words_and_the_old_ones_keep_their_place():

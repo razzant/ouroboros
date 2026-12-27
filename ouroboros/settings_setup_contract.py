@@ -555,7 +555,7 @@ def _budget_note() -> str:
         return _BUDGET_NOTE
     return _BUDGET_NOTE.replace("The Total Budget covers all work: once known spend reaches it,",
                                 "The limit for each month covers all work: once the known spend of the month reaches it,") + (
-        " A task the monthly limit stopped goes on by itself when the month starts over or you raise that limit.")
+        " A task the monthly limit stopped goes on by itself when the month starts over or you raise that limit above what is spent.")
 
 
 def build_setup_contract(host_mode: str = "desktop") -> dict:

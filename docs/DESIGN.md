@@ -3288,7 +3288,7 @@ without a known price with their upper bound, calls still open); `Details` and a
 follow. While a monthly limit is set the first card is `This month`: under its bar one line says how long the rest
 lasts and when the count starts over (`Lasts until about Dec 26. Starts over on January 1 (Europe/Moscow).`), and what
 was spent in all stays in its fold, named `All time`; work its limit stopped is counted there, with what lets it go on
-(`7 stopped tasks go on by themselves then, or as soon as you raise the limit.`). Every date of the month is said in the zone the month turns in,
+(`7 stopped tasks go on by themselves then, or as soon as you raise the limit above what is spent.`). Every date of the month is said in the zone the month turns in,
 which is named, wherever the reader is. Until the state has said which limit rules, the card is `Spent` and names no
 amount; while the days are counted for the first time the row of the monthly limit says so and takes none. Money beside a limit is written at the limit's own precision: a limit set in whole dollars reads in whole
 dollars, the spend rounded up and what is left rounded down, so the two add up to the limit and the room is never

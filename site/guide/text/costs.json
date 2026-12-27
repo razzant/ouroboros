@@ -76,8 +76,8 @@
     {
       "t": ["Продолжите остановленную задачу", "Continue a paused task"],
       "p": [
-        "Повысьте в `Costs` лимит на месяц, и задачи, которые он остановил, продолжатся сами. 1-го числа это произойдёт и без вас. После общего лимита повысьте его там же, а лимит начатой задачи попросите поднять в чате, назвав сумму. Затем нажмите `Resume` на карточке задачи.",
-        "Raise the monthly limit in `Costs`, and the tasks it stopped go on by themselves. On the 1st they do so without you. After the total limit, raise it there; for a task already started, ask in chat to raise its limit and name the amount. Then click `Resume` on the task card."
+        "Повысьте в `Costs` лимит на месяц выше уже потраченного, и задачи, которые он остановил, продолжатся сами. 1-го числа это произойдёт и без вас. После общего лимита повысьте его там же, а лимит начатой задачи попросите поднять в чате, назвав сумму. Затем нажмите `Resume` на карточке задачи.",
+        "Raise the monthly limit in `Costs` above what is already spent, and the tasks it stopped go on by themselves. On the 1st they do so without you. After the total limit, raise it there; for a task already started, ask in chat to raise its limit and name the amount. Then click `Resume` on the task card."
       ]
     }
   ],
@@ -118,8 +118,8 @@
         "New paid work is refused at the total or monthly limit"
       ],
       "a": [
-        "Расход достиг лимита `Total budget` или `Limit for each month`. Увеличьте его в `Dashboard` → `Costs`. После лимита на месяц задачи продолжатся сами, после общего нажмите `Resume` на их карточках.",
-        "Recorded spending reached `Total budget` or `Limit for each month`. Raise it under `Dashboard` → `Costs`. After the monthly limit tasks go on by themselves; after the total one, click `Resume` on their cards."
+        "Расход достиг лимита `Total budget` или `Limit for each month`. Увеличьте его в `Dashboard` → `Costs` выше уже потраченного. После лимита на месяц задачи продолжатся сами, после общего нажмите `Resume` на их карточках.",
+        "Recorded spending reached `Total budget` or `Limit for each month`. Raise it under `Dashboard` → `Costs` above what is already spent. After the monthly limit tasks go on by themselves; after the total one, click `Resume` on their cards."
       ]
     },
     {

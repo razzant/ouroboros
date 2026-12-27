@@ -23,7 +23,9 @@ const text = (value) => (value === null || value === undefined ? '' : String(val
 const MODEL_LAYERS = ['place', 'circle', 'consciousness'];
 const list = (value) => (Array.isArray(value) ? value : []);
 const object = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
-const phraseNotice = (value) => typeof value?.template === 'string' && value.template && object(value.values) ? value : null;
+// A day in the host's sentence is a word of the page, as the date on the card beside it is; its other values are shown as they are.
+const phraseNotice = (value) => typeof value?.template === 'string' && value.template && object(value.values)
+    ? { ...value, values: { ...value.values, ...(value.values.day ? { day: { own: value.values.day } } : {}) } } : null;
 const count = (value) => (Number.isInteger(Number(value)) && value !== null && value !== '' ? Number(value) : null);
 const amount = (value) => {
     if (value === null || value === undefined || value === '') return null;

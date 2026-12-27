@@ -134,10 +134,13 @@ const rowDescriptor = (row) => row.codec === 'modelKeys' ? { id: row.id, keys: r
 
 function rowState(row) {
     if (!ROW_STATES.has(row.id)) {
-        ROW_STATES.set(row.id, { row: rowDescriptor(row), busy: false, job: null, turn: null, waiting: null, outcome: null, seen: false, typed: null, back: null, unit: null, reread: false, sent: undefined, left: null });
+        ROW_STATES.set(row.id, { row: rowDescriptor(row), busy: false, job: null, turn: null, waiting: null, outcome: null, seen: false, typed: null, back: null, over: '', unit: null, reread: false, sent: undefined, left: null });
     }
     return ROW_STATES.get(row.id);
 }
+/** The token of the value a typed row's field shows, or was typed over: painting a value brings its token with it, so a sum
+ *  typed over one that has changed since is never sent as if it went over the newer one. */
+export const shownToken = (row) => rowState(row).over;
 const repaintRow = (id) => BOUND.get(id)?.forEach((paint) => paint());
 const isSecret = (row) => row?.control?.kind === 'secret';
 /** What a write settled: its row's typed text is no draft any more. A secret's stays one until that very text is saved. */
@@ -837,6 +840,7 @@ async function drain(state, first) {
         }
         if (outcome.state === 'saved' && isSecret(row) && job.value === '' && outcome.message) outcome.removed = true;
         if (saved || outcome.state === 'unchanged') settlePair(state, job.pair);
+        if (saved && typeof outcome.token === 'string') state.over = outcome.token;  // what is typed on goes over this
         if (saved && state.typed === job.value) state.typed = null;  // a saved text is no draft, whatever waits behind it
         // The answer stands as the row's result unless a newer value is already on its way.
         if (!state.waiting) {
@@ -1274,6 +1278,7 @@ function paintRow(node, row, ctx) {
             : state.typed !== null ? [].concat(state.typed) : [].concat(Array.isArray(shown) ? shown.map(text) : text(shown));
         controls.forEach((input, i) => {
             if (!held(input) && texts[i] !== undefined && input.value !== texts[i]) input.value = texts[i];
+            if (input.value === text(stored)) state.over = lastSettings?._meta?.tokens?.[row.keys[0]] || '';
         });
         // The fields' names and the unit word are written when the unit changes (the word keeps its English key), never
         // compared as text: another language's overlay translates them in place, and a write would undo it every paint.

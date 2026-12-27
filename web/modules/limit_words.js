@@ -67,8 +67,8 @@ export function monthPresentation(facts, unresolved = 0) {
         : fmt('Lasts until about {date}.', { date: { own: date(lasts, { month: 'short', day: 'numeric' }) } });
     const n = Math.trunc(optionalFiniteNumber(facts.waiting) || 0), count = number(n);
     const waiting = n <= 0 ? '' : spent !== null && spent >= limit
-        ? fmt(n === 1 ? '{count} stopped task goes on by itself then, or as soon as you raise the limit.'
-            : '{count} stopped tasks go on by themselves then, or as soon as you raise the limit.', { count, n })
+        ? fmt(n === 1 ? '{count} stopped task goes on by itself then, or as soon as you raise the limit above what is spent.'
+            : '{count} stopped tasks go on by themselves then, or as soon as you raise the limit above what is spent.', { count, n })
         : fmt(n === 1 ? '{count} stopped task goes on by itself.' : '{count} stopped tasks go on by themselves.', { count, n });
     const when = since && [lasting, fmt('Starts over on {date} ({zone}).', { date: { own: date(resets) }, zone }), waiting].filter(Boolean).join(' ')
         .replace(DATE_SPACE, '$1$2\u00a0');

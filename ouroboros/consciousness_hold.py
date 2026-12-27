@@ -39,7 +39,7 @@ HELD_WORDS = {
                       f"Raising the monthly limit alone resumes nothing. {_FREES}"),
     # A wake that limit stopped after it was set (the hold's ``returns_on``) needs nobody's press.
     "monthly_limit_returns": ("Its own wake-up stopped when the monthly limit was reached.",
-                              f"It goes on by itself when the month starts over or you raise that limit. {_FREES}"),
+                              f"It goes on by itself when the month starts over or you raise that limit above what is spent. {_FREES}"),
     "per_task_fence": ("Its own wake-up is paused at a spending limit of its own work; its card shows which.",
                        f"Resume once that limit has room. {_FREES}"),
     "sleep": ("Its own wake-up sleeps until what it waits for happens, then goes on by itself; its card shows what.",

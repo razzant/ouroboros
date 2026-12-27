@@ -428,8 +428,8 @@ test('the work the month stopped is counted under its dates: what starts it agai
     inMoscow(t);
     const out = { spent_usd: 40000, left_usd: 0, lasts_until: null };
     const resets = 'Starts over on January 1 (Europe/Moscow).';
-    assert.equal(underBar(december({ ...out, waiting: 7 })), `${resets} 7 stopped tasks go on by themselves then, or as soon as you raise the limit.`);
-    assert.equal(underBar(december({ ...out, waiting: 1 })), `${resets} 1 stopped task goes on by itself then, or as soon as you raise the limit.`);
+    assert.equal(underBar(december({ ...out, waiting: 7 })), `${resets} 7 stopped tasks go on by themselves then, or as soon as you raise the limit above what is spent.`);
+    assert.equal(underBar(december({ ...out, waiting: 1 })), `${resets} 1 stopped task goes on by itself then, or as soon as you raise the limit above what is spent.`);
     // Room is back (the first of the month, a raise): the queue takes them one by one, so no date and no step is said.
     assert.equal(underBar(december({ lasts_until: null, waiting: 3 })), `${resets} 3 stopped tasks go on by themselves.`);
     assert.equal(underBar(december({ lasts_until: null, waiting: 1 })), `${resets} 1 stopped task goes on by itself.`);
@@ -1007,7 +1007,7 @@ test('a wake held by the total budget is said under that card: raising it alone 
     // The month's own money stopped it: it needs nobody's press, and the line says what it waits for.
     const returning = totalBudgetHoldLine(state({ ...HELD, live_wake_hold: { cause: 'total_budget', returns_on: '2026-12-31T21:00:00+00:00' } }), { monthly: true });
     assert.deepEqual([returning.tone, returning.text], ['muted', 'The consciousness wake-up stopped when the monthly limit was reached.'], 'no move of a person, so no amber');
-    assert.equal(returning.note, 'It goes on by itself when the month starts over, or as soon as you raise the limit.');
+    assert.equal(returning.note, 'It goes on by itself when the month starts over, or as soon as you raise the limit above what is spent.');
 });
 
 test('a wake the month refused is said in the host\'s sentence under the 24 hours, whatever those have left', () => {
@@ -1015,6 +1015,20 @@ test('a wake the month refused is said in the host\'s sentence under the 24 hour
     const lines = (status) => allowancePresentation(state({ enabled: true, status, detail, spent_24h_usd: 2, daily_usd: 300 })).lines;
     assert.deepEqual(lines('month_exhausted'), [{ text: detail, tone: 'muted' }]);
     assert.deepEqual(lines('sleeping'), [], 'the ordinary state is the Consciousness page\'s to say');
+});
+
+test('the day a refused wake rests until is said in the page\'s words, as the date on a card beside it is', async () => {
+    const { applyPayload, setMissTransport } = await import('../modules/i18n.js');
+    setMissTransport(() => Promise.resolve(null));
+    const language = (payload) => { const kept = globalThis.document; globalThis.document = undefined; try { applyPayload(payload); } finally { globalThis.document = kept; } };
+    const snapshot = state({ enabled: true, status: 'month_exhausted', detail: 'Rests with the month, until January 1.',
+        detail_notice: { code: 'month_exhausted', template: 'Rests with the month, until {day}.', values: { day: 'January 1' } }, spent_24h_usd: 2, daily_usd: 300 });
+    language({ language: 'ru', english: false, revision: 81, entries: {
+        'Rests with the month, until {day}.': { text: 'Отдыхает до {day}.' }, 'January 1': { text: '1 января' } } });
+    try {
+        assert.equal(allowancePresentation(snapshot).lines[0].text, 'Отдыхает до 1 января.');
+    } finally { language({ language: '', english: true, revision: 82, entries: {} }); }
+    assert.equal(allowancePresentation(snapshot).lines[0].text, 'Rests with the month, until January 1.');
 });
 
 test('a held wake says what Resume on its card may add only as the host says it', () => {
