@@ -40,6 +40,34 @@ explicit paths are supplied:
 - `<predictions>.run_manifest.json` records provenance and official eval command
   shape.
 
-The official predictions JSONL intentionally omits failed/empty-patch rows
-because the SWE-bench harness expects only prediction records. The ledger is the
-denominator-preserving Ouroboros audit artifact.
+When an output name is reused, the launcher moves previous predictions and
+sidecars to siblings with a common `.previous_<stamp>` suffix after admission
+and before reading the new input. A launch refused at admission keeps its own
+stamped manifest. Run concurrent jobs with separate output paths.
+
+## Server and result methodology
+
+By default the launcher starts one isolated server when the first valid task is
+ready. `--settings-path` names its profile, `--model` pins the measured model
+roles while retaining any explicitly named subagent roster, and
+`--isolated-data-root` selects a new or empty root, so an earlier queue cannot restart.
+Provider keys stay with their connection's source. Relative paths resolve from the
+caller. With `--url` the launcher checks the named server without changing it.
+Settings and state are read before dispatch and again at the end when available.
+
+Each attempt has a fresh CLI artifact directory. A patch written through the
+CLI's verified `--patch-out` survives a typed best-effort execution exit,
+including when review never evaluated the objective. Custom `--cli` commands
+must support `--patch-out`. The result ledger retains the exit code and runtime
+reason and labels provider failures separately. No patch is borrowed from a
+previous attempt. The official
+predictions JSONL is written as patches finish; the ledger retains the full
+assigned denominator. Actual scores still come from the official evaluator.
+
+Use `--report-output settings-report.json` for a shareable settings and counts
+projection, including the number of typed provider failures. Keep the run
+manifest, logs, input/prediction files, result ledger and per-attempt records
+(private `<predictions>.attempts/` or `--logs-dir`) private unless separately
+checked. The local server's `<predictions>.server/server-*/settings.json` is
+owner-only on POSIX and may contain credentials; keep that directory private as
+well. Retain any separately named data root with the same care.

@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from devtools.benchmarks.common.manifests import write_json
 from devtools.benchmarks.common.run_roots import safe_join_under
+from devtools.benchmarks.terminal_bench.container_profile import trial_evidence, trial_metadata
 from devtools.benchmarks.terminal_bench.run_harbor_smoke import direct_trial_results
 
 _BENCHMARK_LOOKUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -318,18 +319,17 @@ def audit_trial_online_lookup(job_dir: Path, trial: str) -> list[dict[str, str]]
             except OSError:
                 continue
             for line in raw.split("\n"):
-                if "retrieval" not in line:
+                if "retrieval" not in line and "web_search_sources" not in line:
                     continue
                 try:
                     row = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(row, dict) and row.get("retrieval"):
-                    _scan_text_for_benchmark_lookup(
-                        json.dumps(row["retrieval"], ensure_ascii=False),
-                        f"{ef.name}:retrieval",
-                        hits,
-                    )
+                if isinstance(row, dict):
+                    for field in ("retrieval", "web_search_sources"):
+                        if row.get(field):
+                            _scan_text_for_benchmark_lookup(
+                                json.dumps(row[field], ensure_ascii=False), f"{ef.name}:{field}", hits)
     traj = agent_dir / "trajectory.json"
     if not hits and _confined_file(traj, boundary):
         try:
@@ -360,19 +360,67 @@ def audit_trial_online_lookup(job_dir: Path, trial: str) -> list[dict[str, str]]
     return hits
 
 
+def _assigned_trials(job_dir: Path, run_meta: dict[str, Any], *, whole_job: bool) -> tuple[int | None, dict[str, int]]:
+    """Harbor's resolved job lock counts attempts before any task runs. Its result also carries the total.
+
+    On a reused job those files describe the entire job, not the invocation's attributed subset.
+    """
+    if run_meta.get("harbor_job", {}).get("binding") == "reused":
+        return None, {}
+    if whole_job:
+        documents = {}
+        for filename in ("lock.json", "result.json"):
+            path = job_dir / filename
+            if _confined_file(path, job_dir):
+                try:
+                    documents[filename] = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+        lock, result = (documents.get(key) for key in ("lock.json", "result.json"))
+        total = result.get("n_total_trials") if isinstance(result, dict) else None
+        locked = lock.get("trials") if isinstance(lock, dict) and lock.get("schema_version") == 1 else None
+        if isinstance(locked, list) and locked:
+            try:
+                tasks = [row["task"]["name"] for row in locked]
+                if all(isinstance(name, str) and name for name in tasks) and total in (None, len(tasks)):
+                    return len(tasks), dict(collections.Counter(tasks))
+            except (KeyError, TypeError):
+                pass
+        if type(total) is int and total >= 0:
+            return total, {}
+    tasks, attempts = run_meta.get("assigned_tasks"), run_meta.get("k")
+    if isinstance(tasks, list) and tasks and all(isinstance(t, str) and t for t in tasks) and type(attempts) is int and attempts > 0:
+        by_task = dict.fromkeys(tasks, attempts)
+        return sum(by_task.values()), by_task
+    return None, {}
+
+
 def write_disclosure_ledger(
     *,
     job_dir: Path,
     out_path: Path,
     run_meta: dict[str, Any],
     parse_trial_payload: Callable[[bytes], dict[str, Any] | None],
-    results: list[tuple[str, bytes]] | None = None,
+    results: list[tuple[str, bytes | None]] | None = None,
 ) -> dict[str, Any] | None:
     """Write the denominator-preserving ``tb_disclosure_ledger.v1`` with poll & anti-cheat screening."""
     trials: list[dict[str, Any]] = []
+    metadata: list[dict[str, Any]] = []
+    unreadable: list[str] = []
+    assigned, by_task = _assigned_trials(job_dir, run_meta, whole_job=results is None)
     for trial, raw in direct_trial_results(job_dir) if results is None else results:
         data = parse_trial_payload(raw) if raw is not None else None
         if data is None:
+            # When the jobs root is itself the job, a sibling job can have its own
+            # direct result.json. A Harbor job summary is not a broken trial result.
+            if raw is not None:
+                try:
+                    other = json.loads(raw)
+                except ValueError:
+                    other = None
+                if isinstance(other, dict) and isinstance(other.get("stats"), dict):
+                    continue
+            unreadable.append(trial)
             continue
         reward = None
         verifier_result = data.get("verifier_result")
@@ -381,7 +429,8 @@ def write_disclosure_ledger(
         exception_info = data.get("exception_info")
         exception_type = exception_info.get("exception_type") if isinstance(exception_info, dict) else None
         agent_result = data.get("agent_result") if isinstance(data.get("agent_result"), dict) else {}
-        agent_meta = agent_result.get("metadata") if isinstance(agent_result.get("metadata"), dict) else {}
+        agent_meta = trial_metadata(data)
+        metadata.append(agent_meta)
         adapter_summary = agent_meta.get("summary") if isinstance(agent_meta.get("summary"), dict) else {}
         captured_after_cancellation = False
         confined_agent = _confined_trial_agent_dir(job_dir, trial)
@@ -416,8 +465,12 @@ def write_disclosure_ledger(
             "started_at": data.get("started_at"),
             "finished_at": data.get("finished_at"),
         })
-    if results is not None and not trials:
+    observed = len(trials) + len(unreadable)
+    if results is not None and not observed and not assigned:
         return None
+    if assigned is not None and observed > assigned:
+        assigned, by_task = None, {}  # inconsistent assignment count; don't publish a rate
+    missing = assigned - observed if assigned is not None else None
 
     def _reward_key(val: object) -> str:
         if val in (1, 1.0, True):
@@ -428,6 +481,9 @@ def write_disclosure_ledger(
 
     reward_distribution = collections.Counter(_reward_key(t["reward"]) for t in trials)
     screened_reward_distribution = collections.Counter(_reward_key(t["screened_reward"]) for t in trials)
+    if unknown := len(unreadable) + (missing or 0):
+        reward_distribution["null"] += unknown
+        screened_reward_distribution["null"] += unknown
     exception_histogram = collections.Counter(t["exception_type"] for t in trials if t["exception_type"])
     reason_code_histogram = collections.Counter(t["reason_code"] for t in trials if t["reason_code"])
     _timeout_types = {"AgentTimeoutError", "VerifierTimeoutError"}
@@ -458,14 +514,20 @@ def write_disclosure_ledger(
             bucket["passed"] += 1
         if t["screened_reward"] in (1, 1.0, True):
             bucket["clean"] += 1
-    per_task_pass_rate = {task: (b["passed"] / b["n"] if b["n"] else 0.0) for task, b in sorted(per_task.items())}
-    screened_per_task_pass_rate = {task: (b["clean"] / b["n"] if b["n"] else 0.0) for task, b in sorted(per_task.items())}
+    if any(bucket["n"] > by_task.get(task, 0) for task, bucket in per_task.items()):
+        by_task = {}  # no evidenced denominator by task (e.g. no lock, or inconsistent names)
+    per_task_pass_rate = {task: per_task[task]["passed"] / n for task, n in sorted(by_task.items())}
+    screened_per_task_pass_rate = {task: per_task[task]["clean"] / n for task, n in sorted(by_task.items())}
     costs = [t["cost_usd"] for t in trials if isinstance(t["cost_usd"], (int, float))]
     ledger = {
         "schema": "tb_disclosure_ledger.v1",
         "run": dict(run_meta),
-        "n_trials": len(trials),
-        "n_tasks": len(per_task),
+        "n_trials": observed if assigned is None else assigned,
+        "assigned_trial_count": assigned,
+        "n_readable_trials": len(trials),
+        "unreadable_trials": unreadable,
+        "missing_trial_count": missing,
+        "n_tasks": len(by_task) if by_task else len(per_task),
         "reward_distribution": dict(reward_distribution),
         "screened_reward_distribution": dict(screened_reward_distribution),
         "reward_1_clean_count": int(screened_reward_distribution.get("1.0", 0)),
@@ -485,6 +547,8 @@ def write_disclosure_ledger(
             "online_lookup_suspect_count records post-run anti-cheat screening across web/Keenable/shell "
             "logs; screened_reward zeroes any flagged trial while keeping raw reward intact."
         ),
+        # What the containers' servers answered, not what the launch asked for.
+        "server_evidence": trial_evidence(metadata),
         "total_cost_usd": round(sum(costs), 4) if costs else None,
         "per_task_pass_rate": per_task_pass_rate,
         "screened_per_task_pass_rate": screened_per_task_pass_rate,

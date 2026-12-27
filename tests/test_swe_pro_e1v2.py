@@ -11,8 +11,12 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+from devtools.benchmarks.swe_bench_pro import run_records
+from tests._swe_pro_fixtures import record_answer, record_capture
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _BASH_AVAILABLE = sys.platform != "win32" and shutil.which("bash") is not None
@@ -119,10 +123,9 @@ def test_e1v2_build_predictions_emits_leaderboard_schema(tmp_path, monkeypatch):
     import importlib
     bp = importlib.import_module("devtools.benchmarks.swe_bench_pro.e1v2.build_predictions")
 
-    # Point the consolidated run root at a temp tree with one patched instance.
+    # Point the consolidated run root at a temp tree with one recorded answer.
     full = tmp_path / "pro_e1_full"
-    (full / "inst__a").mkdir(parents=True)
-    (full / "inst__a" / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    full.mkdir()
     csv_path = tmp_path / "order.csv"
     csv_path.write_text("idx,instance_id\n1,inst__a\n", encoding="utf-8")
     out_path = tmp_path / "preds.jsonl"
@@ -133,33 +136,170 @@ def test_e1v2_build_predictions_emits_leaderboard_schema(tmp_path, monkeypatch):
         ["build_predictions.py", "--start", "1", "--end", "1",
          "--out", str(out_path), "--model-name", "ouroboros-e1-pro-test"],
     )
+    # A loose patch says nothing about the model that made it: no label is taken from the flag.
+    (full / "inst__a").mkdir()
+    (full / "inst__a" / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    assert bp.main() == 2 and not out_path.exists()
+    record_answer(run_records.RunFolder(full, {"model_label": "ouroboros-e1-pro-test"}), "inst__a", "diff --git a/x b/x\n")
     assert bp.main() == 0
     rows = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert rows and set(rows[0]) == {"instance_id", "model_name_or_path", "model_patch"}
     assert rows[0]["model_name_or_path"] == "ouroboros-e1-pro-test"
 
 
-def test_e1v2_resume_result_no_docker(tmp_path, monkeypatch):
-    """The RESUME path rebuilds the result from an existing patch.diff WITHOUT any
-    Docker call (no image pull / no state read), else it reintroduces the image-pull
-    stall this hardening removes."""
+def test_e1v2_resume_touches_no_docker_and_keeps_every_recorded_answer(tmp_path, monkeypatch):
+    """The RESUME path rebuilds the result from local files WITHOUT any Docker call (no image pull /
+    no state read), else it reintroduces the image-pull stall this hardening removes. A recorded
+    no-patch is an answer as well: a restart must not turn it into a second try."""
     from devtools.benchmarks.swe_bench_pro.e1v2 import run_pro
 
     def _boom(*a, **k):
-        raise AssertionError("resume_result must not touch Docker")
+        raise AssertionError("a resumed task must not touch Docker")
 
-    monkeypatch.setattr(run_pro, "read_spent_usd", _boom)
-    monkeypatch.setattr(run_pro, "docker_pull_if_missing", _boom)
+    out = tmp_path / "out"
+    argv = ["run_pro.py", "--full-set", "--out-dir", str(out), "--allow-dirty-seed"]
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(run_pro, "assert_seed_is_git_directory", lambda path: None)
+    monkeypatch.setattr(run_pro, "read_full_order", lambda: ["patched", "empty"])
+    monkeypatch.setattr(run_pro, "load_pro_rows", lambda ids: {
+        i: {"dockerhub_tag": "t", "base_commit": "synthetic-base"} for i in ids})
+    for name in ("read_spent_usd", "docker_pull_if_missing", "ensure_util_image", "run_instance", "dump_state"):
+        monkeypatch.setattr(run_pro, name, _boom)
+    configuration = {"model_label": "ouroboros-e1-pro-gpt-5.5", "settings": {"OUROBOROS_MODEL": "openai/gpt-5.5"}}
+    monkeypatch.setattr(run_pro.run_records, "run_configuration", lambda *a: configuration)
+    out.mkdir()
+    folder = run_records.RunFolder(out, configuration)
+    folder.assign(["patched", "empty"])
+    record_answer(folder, "patched", "diff --git a/x b/x\n")
+    empty = record_capture(folder, "empty", "")
+    (empty / "solve_events.jsonl").write_text('{}\n{}\n', encoding="utf-8")
+    run_records.write_json(empty / "solve_result.json", {"outcome_axes": {"execution": {"status": "completed"}}})
+    attempt_id = run_records.attempt_id(empty)
+    before = (out / "predictions.jsonl").read_bytes()
 
-    cid_dir = tmp_path / "inst__a"
-    cid_dir.mkdir()
-    assert run_pro.resume_result("inst__a", cid_dir, "m") is None          # no patch
-    (cid_dir / "patch.diff").write_text("", encoding="utf-8")
-    assert run_pro.resume_result("inst__a", cid_dir, "m") is None          # empty patch
-    (cid_dir / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
-    res = run_pro.resume_result("inst__a", cid_dir, "ouroboros-x")
-    assert res and res["model_patch"].startswith("diff --git")
-    assert res["model_name_or_path"] == "ouroboros-x"
+    assert run_pro.main() == 0
+    assert (out / "predictions.jsonl").read_bytes() == before
+    settled = run_records.read_ledger(out / "ledger.jsonl")["empty"]
+    assert run_records.genuine_no_patch(settled) and settled["details"]["attempt_id"] == attempt_id
+    assert settled["details"]["earlier_attempts"] == 0
+    timeline = run_records.read_rows(out / "timeline.jsonl")
+    assert [(r["instance_id"], r["flags"], bool(r["patch_bytes"])) for r in timeline] == [
+        ("patched", ["RESUME"], True), ("empty", ["RESUME"], False)]
+    assert run_records.read_rows(out / "predictions.jsonl") == [
+        {"instance_id": "patched", "model_patch": "diff --git a/x b/x\n", "model_name_or_path": configuration["model_label"]}]
+
+
+@pytest.mark.skipif(not _BASH_AVAILABLE, reason="bash required to exercise the entrypoint guards")
+def test_e1v2_entrypoint_installs_the_profile_and_stops_only_baseline_evolution(tmp_path):
+    profile = tmp_path / "authored.json"
+    served = tmp_path / "served.json"
+    profile.write_text('{"synthetic-profile":true}', encoding="utf-8")
+    stage_profile = _entrypoint_shell_block('if ! (umask 077; cp /opt/oboros-settings-ro.json').replace(
+        '/opt/oboros-settings-ro.json', '"$TEST_PROFILE"').replace('/obo-data/.settings.pro.tmp', '"$TEST_STAGING"')
+    stop = _entrypoint_shell_block('if [ "${OBO_SELFIMPROVE:-0}" != "1" ]; then')
+    for flag, stopped in (("0", True), ("1", False)):
+        calls = tmp_path / "calls"
+        calls.unlink(missing_ok=True)
+        script = 'stub_python() { printf "%s\\n" "$*" >> "$TEST_CALLS"; }\n' + stage_profile + stop
+        run = _run_shell(script, {"OBO_PY": "stub_python", "OBO_SELFIMPROVE": flag,
+                                  "TEST_CALLS": str(calls), "TEST_PROFILE": str(profile),
+                                  "TEST_STAGING": str(tmp_path / "staging"), "OUROBOROS_SETTINGS_PATH": str(served)})
+        assert run.returncode == 0 and served.read_bytes() == profile.read_bytes()
+        assert calls.exists() == stopped
+        if stopped:
+            assert calls.read_text(encoding="utf-8").strip().endswith("evolve stop")
+
+
+def test_e1v2_empty_reset_still_resets_volumes_and_refuses_an_interrupted_resume(tmp_path, monkeypatch):
+    from devtools.benchmarks.swe_bench_pro.e1v2 import run_pro
+
+    out = tmp_path / "out"
+    argv = ["run_pro.py", "--out-dir", str(out), "--limit", "0"]
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic")
+    monkeypatch.setattr(run_pro, "assert_seed_is_git_directory", lambda _: None)
+    monkeypatch.setattr(run_pro, "read_csv_order", lambda _: ["a"])
+    monkeypatch.setattr(run_pro, "load_pro_rows", lambda _: pytest.fail("discovered rows for an empty selection"))
+    monkeypatch.setattr(run_pro, "ensure_util_image", lambda: pytest.fail("pulled an image for an empty selection"))
+    _real_admit_without_clean_seed(run_pro, monkeypatch)
+    original = subprocess.run
+    calls = []
+    fail = True
+
+    def volume(cmd, **kwargs):
+        if cmd[:2] != ["docker", "volume"]:
+            return original(cmd, **kwargs)
+        calls.append(cmd[2:])
+        assert kwargs["check"] is True
+        if fail:
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", volume)
+    monkeypatch.setattr(sys, "argv", [*argv, "--reset-state"])
+    assert run_pro.main() == 2 and (out / run_records.RESET_PENDING).exists()
+    assert not (out / run_records.LEDGER).exists()
+    monkeypatch.setattr(sys, "argv", argv)
+    assert run_pro.main() == run_pro.SETTINGS_REFUSED_EXIT and len(calls) == 1
+    fail = False
+    calls.clear()
+    monkeypatch.setattr(sys, "argv", [*argv, "--reset-state"])
+    assert run_pro.main() == 0 and not (out / run_records.RESET_PENDING).exists()
+    vsuf = run_pro.run_volume_suffix(out)
+    assert calls == [["rm", "-f", "obo-repo" + vsuf], ["create", "obo-repo" + vsuf],
+                     ["rm", "-f", "obo-data" + vsuf], ["create", "obo-data" + vsuf]]
+    assert run_records.read_ledger(out / run_records.LEDGER) == {}
+
+
+def test_e1v2_pretask_options_only_bind_enabled_runs_and_labels_track_the_model(tmp_path):
+    from devtools.benchmarks.swe_bench_pro.e1v2 import run_pro
+
+    argv = ["--out-dir", str(tmp_path), "--solve-model", "openai/synthetic"]
+
+    def config(*more):
+        return run_records.run_configuration(run_pro.parse_args([*argv, *more]), {}, {"head": "a"})
+
+    options = ["--solve-step-budget", "20", "--pretask-evolution-wait-max", "60"]
+    assert config() == config(*options)
+    assert config()["model_label"] == "ouroboros-e1-pro-openai/synthetic"
+    assert config("--model-name", "historical-label")["model_label"] == "historical-label"
+    folder = run_records.RunFolder(tmp_path, config("--pretask-evolution", *options))
+    folder.assign(["a"])
+    for override in (["--solve-step-budget", "200"], ["--pretask-evolution-wait-max", "120"]):
+        with pytest.raises(run_records.ResultsFromAnotherRun, match="another_configuration"):
+            run_records.RunFolder(tmp_path, config("--pretask-evolution", *options, *override)).open({})
+
+
+@pytest.mark.parametrize("reason", ["settings_mismatch", "data_root_unproven"])
+def test_e1v2_probe_propagates_child_campaign_refusal(tmp_path, monkeypatch, reason):
+    from types import SimpleNamespace
+
+    from devtools.benchmarks.swe_bench_pro.e1v2 import orchestrate_probe
+
+    out = tmp_path / "out"
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic")
+    monkeypatch.setenv("OUROBOROS_BENCH_ALLOW_CONTAINER_SECRETS", "1")
+    monkeypatch.setattr(sys, "argv", ["probe", "--out-dir", str(out), "--run-csv", "unused.csv",
+                                      "--workers", "1", "--solve-model", "openai/synthetic"])
+    monkeypatch.setattr(orchestrate_probe, "read_run_csv", lambda _: [
+        {"idx": 1, "instance_id": "a"}, {"idx": 2, "instance_id": "b"}])
+    monkeypatch.setattr(orchestrate_probe, "resolve_tags", lambda *_: {})
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: SimpleNamespace(stdout="synthetic"))
+    calls = []
+
+    def refuse(cmd, **kwargs):
+        calls.append(cmd[cmd.index("--model-name") + 1])
+        dest = Path(cmd[cmd.index("--out-dir") + 1])
+        run_records.write_json(dest / "run_manifest.json", {"extra": {"outcome": "refused", "exit_code": 2,
+                               "refusal": {"stage": "served_settings", "reason": reason, "exit_code": 2}}})
+        return SimpleNamespace(wait=lambda **_kw: 2)
+
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    assert orchestrate_probe.main() == 2
+    assert calls == ["ouroboros-e1-pro-openai/synthetic"]
+    assert run_records.read_rows(out / "predictions.jsonl") == run_records.read_rows(out / "timeline.jsonl") == []
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["refusal"]["reason"] == reason and manifest["exit_code"] == 2
 
 
 def test_e1v2_auto_run_one_timeout_cleans_up_and_continues(tmp_path, monkeypatch):
@@ -310,7 +450,9 @@ def test_all_live_swe_producers_share_the_methodology_tool_default():
 
     assert f'default="{default}"' in run_pro
     assert f'default="{default}"' in probe
-    assert f'OBO_DISABLE_TOOLS="${{OBO_DISABLE_TOOLS:-{default}}}"' in entrypoint
+    assert 'print(with_no_web_tools(sys.argv[1]))' in entrypoint
+    assert '--no-web "$OBO_DISABLE_TOOLS"' in entrypoint
+    assert '--disable-tools "$OBO_DISABLE_TOOLS"' in entrypoint
     names = set(default.split(","))
     assert {"youtube_transcript", "switch_model", "claude_code_edit"} <= names
     assert "schedule_subagent" not in names  # same-model decomposition is part of the method
@@ -591,16 +733,25 @@ def test_e1v2_probe_reads_the_typed_grade_artefact_round_trip(tmp_path, monkeypa
         encoding="utf-8",
     )
     ev = tmp_path / "pro_eval"
-    for iid, tests in (
-        ("won", [{"name": "t1", "status": "PASSED"}, {"name": "t2", "status": "PASSED"}]),
-        ("lost", [{"name": "t1", "status": "FAILED"}, {"name": "t2", "status": "PASSED"}]),
-    ):
-        (ev / iid).mkdir(parents=True)
-        (ev / iid / "ours_output.json").write_text(json.dumps({"tests": tests}), encoding="utf-8")
 
-    monkeypatch.setattr(sys, "argv",
-                        ["grade_pro.py", "--predictions", str(predictions), "--out-dir", str(ev),
-                         "--eval-repo", str(eval_repo), "--skip-run"])
+    def _official_evaluator(cmd, **kwargs):
+        attempt = Path(cmd[cmd.index("--output_dir") + 1])
+        assert attempt.parent == ev
+        for iid, tests in (
+            ("won", [{"name": "t1", "status": "PASSED"}, {"name": "t2", "status": "PASSED"}]),
+            ("lost", [{"name": "t1", "status": "FAILED"}, {"name": "t2", "status": "PASSED"}]),
+        ):
+            (attempt / iid).mkdir(parents=True)
+            (attempt / iid / "ours_output.json").write_text(json.dumps({"tests": tests}), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(grade_pro.subprocess, "run", _official_evaluator)
+    argv = ["grade_pro.py", "--predictions", str(predictions), "--out-dir", str(ev), "--eval-repo", str(eval_repo)]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert grade_pro.main() == 0
+    # Reading the same outputs again needs no evaluator and says the same.
+    monkeypatch.setattr(grade_pro.subprocess, "run", lambda *a, **k: pytest.fail("--skip-run ran the evaluator"))
+    monkeypatch.setattr(sys, "argv", [*argv, "--skip-run"])
     assert grade_pro.main() == 0
 
     assert read_graded_verdict(ev, "won") == ("PASS", "2/0/2")
@@ -814,7 +965,7 @@ def test_e1v2_probe_never_publishes_a_stale_grade(tmp_path, monkeypatch):
     """`grade_one` neither removed a previous `pro_eval/grade_summary.json` nor checked the
     grader's return code, so a rerun whose grader timed out or crashed silently attributed the
     PREVIOUS attempt's PASS/FAIL to the new one — a wrong headline with no error anywhere. It now
-    unlinks the artefact first and demands BOTH a zero exit and a freshly written summary."""
+    sets the artefact aside first and demands BOTH a zero exit and a freshly written summary."""
     from devtools.benchmarks.swe_bench_pro.e1v2 import orchestrate_probe
 
     tdir = tmp_path / "w0" / "t01"
@@ -836,7 +987,8 @@ def test_e1v2_probe_never_publishes_a_stale_grade(tmp_path, monkeypatch):
 
     monkeypatch.setattr(orchestrate_probe.subprocess, "run", _timeout)
     assert _grade() == ("ERR", "")
-    assert not summary.exists()          # removed, not merely ignored
+    assert not summary.exists()          # moved away, not merely ignored
+    assert json.loads((summary.parent / "grade_summary.unrecorded.json").read_text(encoding="utf-8")) == stale
     assert "GRADE_TIMEOUT" in (tdir / "grade.log").read_text(encoding="utf-8")
 
     # (b) the grader FAILS but leaves a summary behind (partial write) -> still ERR.
@@ -871,7 +1023,8 @@ def test_e1v2_run_pro_records_a_crash_instead_of_leaving_started(tmp_path, monke
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     monkeypatch.setattr(run_pro, "assert_seed_is_git_directory", lambda path: None)
     monkeypatch.setattr(run_pro, "read_full_order", lambda: ["inst__a"])
-    monkeypatch.setattr(run_pro, "load_pro_rows", lambda ids: {})
+    # One task to solve: a run with nothing left to solve never reaches docker at all.
+    monkeypatch.setattr(run_pro, "load_pro_rows", lambda ids: {i: {"dockerhub_tag": "t", "base_commit": "b"} for i in ids})
     monkeypatch.setattr(run_pro.subprocess, "run",
                         lambda *a, **k: _types.SimpleNamespace(returncode=0, stdout="", stderr=""))
 
@@ -955,6 +1108,43 @@ def test_e1v2_auto_run_records_a_campaign_fatal_refusal_with_its_real_exit_statu
     assert extra["refusal"]["stage"] == "campaign_fatal_infra"
     assert extra["stopped_at"] == 1
     assert extra["error"]["type"] == "SystemExit"
+
+
+@pytest.mark.parametrize("exit_code, reason", [(75, "budget_exhausted"), (2, "budget_unobserved")])
+def test_e1v2_auto_run_keeps_shard_on_budget_stop(tmp_path, monkeypatch, exit_code, reason):
+    from devtools.benchmarks.swe_bench_pro.e1v2 import auto_run, run_pro
+
+    out = tmp_path / "auto"
+    monkeypatch.setattr(auto_run, "provider_environment", lambda: {"stub": "fixture"})
+    monkeypatch.setattr(auto_run, "knowledge_revisions", lambda _: 0)
+    monkeypatch.setattr(auto_run, "seed_stamp", lambda _: "synthetic-seed")
+    monkeypatch.setattr(auto_run, "snapshot", lambda *_: True)
+    monkeypatch.setattr(run_pro, "assert_seed_is_git_directory", lambda _: None)
+    monkeypatch.setattr(run_pro, "ensure_util_image", lambda: None)
+    monkeypatch.setattr(auto_run, "claim_range", lambda *_: ({}, [1, 2]))
+
+    def no_retry(*_):
+        pytest.fail("budget stop must not restore volumes or wait for a provider retry")
+
+    monkeypatch.setattr(auto_run, "restore", no_retry)
+    monkeypatch.setattr(auto_run.time, "sleep", no_retry)
+    launches = []
+
+    def child(cmd, **_):
+        launches.append(cmd)
+        if exit_code == 2:
+            run_records.write_json(out / "run_manifest.json", {"extra": {"stop_reason": reason}})
+        return SimpleNamespace(wait=lambda **_: exit_code)
+
+    monkeypatch.setattr(auto_run, "subprocess", SimpleNamespace(Popen=child, TimeoutExpired=subprocess.TimeoutExpired))
+    monkeypatch.setattr(sys, "argv", ["auto_run.py", "--start", "1", "--end", "2",
+                                     "--out-dir", str(out), "--allow-dirty-seed"])
+    assert auto_run.main() == exit_code and len(launches) == 1
+    extra = json.loads((out / "auto_run_manifest.json").read_text(encoding="utf-8"))["extra"]
+    assert (extra["outcome"], extra["exit_code"], extra["stop_reason"], extra["stopped_at"]) == (
+        "stopped_early", exit_code, reason, 1)
+    assert not list((out / "done_idx").iterdir())
+    assert json.loads((out / "auto_summary.json").read_text(encoding="utf-8"))["total_retries"] == 0
 
 
 def test_e1v2_run_pro_stops_the_schedule_on_a_volume_wide_provenance_refusal(tmp_path, monkeypatch):
@@ -1133,7 +1323,7 @@ def test_e1v2_run_pro_freezes_the_admitted_roster_and_recalculates_each_budget(t
     for _, _, settings in launches:
         assert settings["OUROBOROS_SUBAGENTS"] == roster
         assert settings["OUROBOROS_PER_TASK_COST_USD"] == 5.0
-        assert settings["OPENROUTER_API_KEY"] == ""
+        assert "OPENROUTER_API_KEY" not in settings and "synthetic" not in json.dumps(settings)
     assert json.loads(manifest_path.read_text(encoding="utf-8"))["extra"]["outcome"] == "completed"
 
 
@@ -1145,11 +1335,6 @@ def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, mon
 
     out = tmp_path / "campaign"
     is_auto = driver == "auto_run"
-    task_dir = out if is_auto else out / "w0" / "t01"
-    task_dir.mkdir(parents=True)
-    timeline, predictions = task_dir / "timeline.jsonl", task_dir / "predictions.jsonl"
-    timeline.write_text('{"patch_bytes": 9, "instance_id": "old"}\n', encoding="utf-8")
-    predictions.write_text('{"model_patch": "stale"}\n', encoding="utf-8")
     corrected = False
     launches, grades, stale_reads = [], [], []
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
@@ -1159,7 +1344,11 @@ def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, mon
     class Runner:
         def __init__(self, cmd, **kwargs):
             launches.append(cmd[cmd.index("--start") + 1])
+            self.out = Path(cmd[cmd.index("--out-dir") + 1])
             self.written = False
+            if not corrected:  # what a refused child finds beside it is not its answer
+                (self.out / "timeline.jsonl").write_text('{"patch_bytes": 9, "instance_id": "old"}\n', encoding="utf-8")
+                (self.out / "predictions.jsonl").write_text('{"model_patch": "stale"}\n', encoding="utf-8")
 
         def wait(self, timeout=None):
             if not corrected:
@@ -1167,15 +1356,19 @@ def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, mon
             if self.written:
                 return -9  # Reaped after teardown stalled; task's fresh results are already durable.
             self.written = True
-            timeline.write_text('{"patch_bytes": 3, "instance_id": "a"}\n', encoding="utf-8")
-            predictions.write_text('{"model_patch": "new"}\n', encoding="utf-8")
+            configuration = self.out / run_records.CONFIGURATION
+            folder = run_records.RunFolder(self.out, json.loads(configuration.read_text(encoding="utf-8"))
+                                           if configuration.exists() else {"model_label": "m"})
+            folder.rows = run_records.read_ledger(self.out / "ledger.jsonl") or {}
+            record_answer(folder, "a", "new")
+            (self.out / "timeline.jsonl").write_text('{"patch_bytes": 3, "instance_id": "a", "spent_after_usd": 0.25}\n', encoding="utf-8")
             raise subprocess.TimeoutExpired(cmd="synthetic", timeout=timeout)
 
     monkeypatch.setattr(subprocess, "Popen", Runner)
     read_text = Path.read_text
 
     def track_read(path, *a, **kw):
-        if not corrected and path in (timeline, predictions):
+        if not corrected and path.name in ("timeline.jsonl", "predictions.jsonl"):
             stale_reads.append(path)
         return read_text(path, *a, **kw)
 
@@ -1183,6 +1376,7 @@ def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, mon
     if is_auto:
         monkeypatch.setattr(run_pro, "assert_seed_is_git_directory", lambda _: None)
         monkeypatch.setattr(run_pro, "ensure_util_image", lambda: None)
+        monkeypatch.setattr(auto_run, "read_csv_order", lambda _: ["a", "b"])
         monkeypatch.setattr(auto_run, "knowledge_revisions", lambda _: 0)
         monkeypatch.setattr(auto_run, "seed_stamp", lambda _: "")
         monkeypatch.setattr(auto_run, "snapshot", lambda *_: True)
@@ -1204,7 +1398,14 @@ def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, mon
         main = orchestrate_probe.main
         manifest_path = out / "manifest.json"
         argv = [driver, "--run-csv", "unused.csv", "--workers", "1"]
-        (out / "predictions.jsonl").write_text("previous campaign\n", encoding="utf-8")
+        # The probe resets every task, so a folder with earlier results is refused as it lies.
+        earlier = tmp_path / "earlier"
+        earlier.mkdir()
+        (earlier / "predictions.jsonl").write_text("previous campaign\n", encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", [*argv, "--out-dir", str(earlier)])
+        with pytest.raises(SystemExit):
+            main()
+        assert [(f.name, f.read_bytes()) for f in earlier.iterdir()] == [("predictions.jsonl", b"previous campaign\n")]
     monkeypatch.setattr(sys, "argv", [*argv, "--out-dir", str(out)])
 
     assert main() == 78
@@ -1218,7 +1419,9 @@ def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, mon
         assert not (out / "timeline_all.jsonl").exists()
     else:
         assert refused["n_tasks"] == 0 and not refused["stopped_on_budget"]
-        assert (out / "predictions.jsonl").read_text(encoding="utf-8") == "previous campaign\n"
+        assert not (out / "predictions.jsonl").read_text(encoding="utf-8").strip()
+        assert {r["status"] for r in run_records.read_ledger(out / "ledger.jsonl").values()} == {"not_attempted"}
+        out = tmp_path / "campaign-2"
     assert refused["outcome"] == "refused" and refused["refusal"]["reason"] == "invalid_settings"
 
     corrected = True
@@ -1227,6 +1430,8 @@ def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, mon
     assert main() == 0
     assert launches == ["1", "1"]
     if is_auto:
-        assert json.loads(marker.read_text(encoding="utf-8"))["instance_id"] == "a"
+        done = json.loads(marker.read_text(encoding="utf-8"))
+        assert (done["instance_id"], done["attempt_id"]) == ("a", run_records.attempt_id(out / "a"))
     else:
         assert grades == ["new"]
+        assert run_records.read_ledger(out / "ledger.jsonl")["a"]["status"] == "completed"

@@ -19,6 +19,8 @@ runtime core and are not packaged as app runtime code.
   repos use `pro_predictions.py`; persistent evolutionary runs use
   `e1v2/run_pro.py` / `e1v2/auto_run.py`.
 - `swe_bench/` — standard SWE-bench prediction helpers.
+- `editbench/` — isolated measurement of file-editing tools on a toy repository.
+- `gaia/` — Inspect solver, isolated attempts and scoring against the selected sample ids.
 - `programbench/` — ProgramBench cleanroom runner (`run_programbench_e2e.py`
   for end-to-end Ouroboros harness runs; `run_programbench.py`
   prepare/package-only).
@@ -82,9 +84,54 @@ CALL) — NEVER STAY SILENT.**
 These sidecars are audit artifacts, not replacement scoring. Official benchmark
 harnesses and official result files remain the scoring authority.
 
-## Bench-Template Scaffold Defaults (v6.55.0)
+## Run profiles and observations
 
-All committed bench settings templates share these disclosed defaults:
+Ordinary adapters migrated to `common/run_profile.py` start from the product's
+fresh-install settings. Their profiles declare benchmark-specific differences and
+why they exist. First-save values that would switch to legacy behavior if left
+out (e.g. `low` and the unlimited task ceilings) are carried independently of
+those choices. A declared environment override must survive the saved file.
+
+Treat the profile, the selected server's observation and the completed task's
+receipt as separate evidence. The observation reads that server's own Settings
+and current runtime mode; the task receipt is where a reported model or
+withheld-tools contract comes from. Reviewer delivery is configuration, not
+evidence that a reviewer ran. Where the methodology forbids web access, submit
+with the task policy `allowed_resources.web=false` (including remote image URLs)
+and the shared tool exclusions (network built-ins, skill lifecycle and new
+independent roots that do not inherit the task policy). Read back server search,
+agent routes, starter selection and the live skills catalog. Task-declared MCP
+may be retained only as an explicit adapter exception. These checks do not
+restrict shell egress or server-side evolution; use container/host network policy
+for direct access and scope evolution separately. Use a loopback IP literal when
+verifying a server's data root.
+
+Ordinary API review seats use the product's file-reading default. For a
+historical packet series, set `delivery: packet` on the active API reviewers
+in `OUROBOROS_SUBAGENTS`. The template renderer can do this with one switch:
+`python -m devtools.benchmarks.common.run_profile render <template> --review-delivery packet --output <new-file>`.
+Use the resulting file as the profile and supply credentials separately.
+If `OPENAI_BASE_URL` is set, `OPENAI_API_KEY` belongs to that gateway. Do not
+combine it with a direct `openai::` role. To use both services, put the gateway
+pair in `OPENAI_COMPATIBLE_BASE_URL` and `OPENAI_COMPATIBLE_API_KEY`.
+ProgramBench, PLE and the OSWorld computer-use bridge keep packet review to
+preserve their file boundaries. See each adapter for its admission checks.
+
+Raw manifests, paths, arguments, settings files, logs and task records are
+private run inventory. For ordinary SWE-bench, use `--report-output` for a
+separate, explicitly requested settings-and-counts projection. See the
+[SWE-bench methodology](swe_bench/README.md#server-and-result-methodology).
+
+To check the settings on fresh servers without a provider key, run
+`python scripts/run_tests.py tests/test_benchmark_live_profiles.py` on Linux
+as a separate session. It reads twelve profiles across eleven adapters and
+runs one toy SWE-bench edit through the CLI against a scripted loopback model.
+It neither downloads task sets nor runs external evaluators.
+
+## Historical scaffold choices (v6.55.0)
+
+Older templates and published runs used these settings. Read the individual
+adapter's profile and observation for the current run:
 
 - Cost pacing (v6.56.0): tasks with a finite budget receive latched in-task
   COST facts (50/25/10% remaining + ~80%-spent crossing) from the
@@ -155,3 +202,17 @@ runner is unavailable (only traces from a prior external run exist), and
 the observed 100% run was a metric artifact — the runner lacked a gold oracle,
 so e.g. a NULL-primary-key task graded as pass. Do not cite that number.
 Status: blocked until a real runner with gold labels is obtained.
+
+## Memory between tasks
+
+`memory_mode=empty` gives a task a folder of its own that is empty at the start.
+Tasks on one server still share its memory. A task's scratchpad and knowledge
+notes are saved in the server's data root, and the first request of every later
+task there carries the scratchpad and the index of the notes, also when the tasks
+work in external folders. The order of such tasks can therefore affect their
+answers. A task starts from nothing only on a server with a data root of its own.
+
+A start has read the server's memory since 21 August 2026 (`3459dd12e4`); until
+then it read the task's own folder. The SWE-bench Pro, GAIA, OSWorld and
+Terminal-Bench results of 1 and 2 August 2026 in the main README are older than
+that change.
