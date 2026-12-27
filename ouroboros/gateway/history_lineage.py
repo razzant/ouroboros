@@ -3,7 +3,7 @@
 A page keeps the newest rows about helpers. One that works in silence, or that ended before the others went on
 talking, can have all its rows below the page while its task's card stands on it: after a reload that card did not
 know the helper at all. The stored lineage does, so the page gives each one evidence row (``task_evidence``,
-CLIENT_CONTRACT "Rows that are not messages") with who it is, its last words and its ending, and ``window.teams``, the
+CLIENT_CONTRACT "Rows that are not messages") with who it is, its last words until it is done and its ending, and ``window.teams``, the
 exact members of every team in the order they were created.
 
 This costs two reads of the main store however many helpers there are: typed lineage facts, then one batch of display
@@ -117,11 +117,13 @@ def _row(task_id: str, facts: Dict[str, Any], view: Dict[str, Any]) -> Dict[str,
     row: Dict[str, Any] = {"task_id": task_id, "ts": "", "role": "system", "system_type": "task_evidence", "text": "",
                            "is_progress": False, "narration": False, "delegation_role": "subagent",
                            "parent_task_id": facts["parent_task_id"], "root_task_id": facts["root_task_id"],
-                           **{key: who[key] for key in _WHO if who.get(key)}, **last_words(view, view.get("started_at"))}
+                           **{key: who[key] for key in _WHO if who.get(key)}}
     if (attempt := recorded_attempt({**view, "task_id": task_id})) is not None:
         row["task_attempt"] = attempt
     status = str(view.get("status") or "")
     phase = outcome_phase(view, {}) if status in FINAL_STATUSES else "working"
+    if phase not in ("done", "warn"):  # one that is done has a report, which its last progress can contradict
+        row.update(last_words(view, view.get("started_at")))
     if phase == "working":  # not ended, or its answer is not in the main store yet
         return {**row, "task_phase": "unfinished"}
     row.update(task_terminal_status=status, outcome_phase=phase, outcome_final=True)

@@ -423,7 +423,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     elapsed_sec: Any
     tool_evidence: Dict[str, Any]  # system_type task_evidence: the task's recorded tool calls
     # On the evidence row of a helper that has no other row on the newest page (``history_lineage``): its newest words
-    # in this attempt, at most 240 characters, and when they were said. Absent: nothing said yet.
+    # in this attempt, at most 240 characters, and when they were said. Absent: nothing said yet, or it is done.
     last_line: str
     last_line_at: str
     cancel_origin: Dict[str, Any]

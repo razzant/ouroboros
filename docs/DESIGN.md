@@ -1549,7 +1549,7 @@ preference when it opens and on every reconnect; there is no file watcher.
   leads first) and leaves its last row to the rest: `More subagents`, its token `+N`, their states and the mark of one who awaits the owner or failed;
   the names and `N` make `Team N`, and that row opens the same list. A row shows executor logo, state mark and name; a lead adds its team's buds and
   count. Under the name, one line: the member's last words, then its model. The words stand alone while the mark says the rest (work, a plain Done and
-  its report); any other state, a wrap-up too, says itself first, then why, then the words; with no words yet the state's word stands. The model is its name alone: that it was
+  its report: until that is read, Done alone); any other state, a wrap-up too, says itself first, then why, then the words; with no words yet the state's word stands. The model is its name alone: that it was
   only requested is in the token's dashed ring, the accessible name, the list and the card. Words change where they stand: the line is one line high
   whatever it says, cut with `…`, so no row moves and words alone redraw nothing else. The model leaves that line first, whole: the words have 12.5em
   of it before the model has any, and a card up to 560px has none. Namesakes keep the end that tells them apart (a short id, a number) however their name is cut. `Team N`,

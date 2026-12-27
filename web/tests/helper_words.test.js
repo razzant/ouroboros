@@ -155,11 +155,11 @@ test('a finished helper keeps its report, or why it stopped, whatever is told af
     assert.deepEqual([reported.collapsedActivity, reported.collapsedActivityLead], ['The report.', 'Report to parent']);
     const stopped = helper({ cardAttempt: 1, finished: true, childFailure: { attempt: 1, priority: 2 } });
     assert.deepEqual(later(stopped), [false, false]);
-    // One that ended with no word of its own still shows the last words it said.
+    // One that stopped with no word of its own still shows the last words it said: they tell where.
     const silent = helper({ cardAttempt: 1 });
     offerWords(silent, { text: 'The last words.', at: at(5), attempt: 1 });
     silent.finished = true;
-    endWords(silent, { activityPreview: '', attempt: 1 }, at(20));
+    endWords(silent, { activityPreview: '', attempt: 1, phase: 'cancelled' }, at(20));
     assert.equal(silent.collapsedActivity, 'The last words.');
     // Its next run is another attempt: the report of the one before leaves the line.
     selectCardAttempt(reported, 2);
@@ -177,10 +177,10 @@ test('a closed card keeps the words that closed it; a wordless ending takes away
     const room = helperRoom(t, () => ({ messages }));
     await room.refresh();
     assert.deepEqual([room.chip('kid'), room.line('kid')], ['Stopped', 'No disk.'], 'the word and why it stands belong together');
-    messages = [rootRow(), carrier('kid', { task_attempt: 2, last_line: 'The second try.', last_line_at: at(10), ...ended('completed', 'done') })];
+    messages = [rootRow(), carrier('kid', { task_attempt: 2, last_line: 'The second try.', last_line_at: at(10), ...ended('failed', 'cancelled') })];
     for (const when of ['the page', 'the same page again']) {
         await room.refresh();
-        assert.deepEqual([room.chip('kid'), room.line('kid')], ['Done', 'The second try.'], when);
+        assert.deepEqual([room.chip('kid'), room.line('kid')], ['Stopped', 'The second try.'], when);
     }
     // An ending that named no attempt gives its line up to a later attempt's, which has nothing to say.
     room.chat({ ...refused, ...said('old', 'Subagent failed.', 6), task_attempt: undefined, role: 'system', narration: false, subagent_event: 'failed' });
@@ -212,7 +212,28 @@ test('an ending the host words itself says why on the helper\'s line, whichever 
     // A clean ending has no why: that nothing examined its result is said in Details alone.
     room.chat({ role: 'system', system_type: 'task_summary', task_id: 'clean', ts: at(50), content: 'Done.', task_terminal_status: 'completed', task_attempt: 1,
         outcome_axes: { lifecycle: { status: 'completed' }, objective: { status: 'not_evaluated', warnings: ['receipt_absent'] } } });
-    assert.deepEqual([room.chip('clean'), room.line('clean')], ['Done', 'I read the store.']);
+    assert.deepEqual([room.chip('clean'), room.line('clean')], ['Done', '']);
+});
+
+test('a helper that is done says no more than that until its report is read: its last words at work can be the opposite of it', async (t) => {
+    let messages = [rootRow()];
+    const room = helperRoom(t, () => ({ messages }), { kid: { task_id: 'kid', status: 'completed', task_attempt: 1, updated_at: at(50),
+        result: 'I could not send it.', outcome_axes: { lifecycle: { status: 'completed' } } } });
+    await room.refresh();
+    room.chat(said('kid', 'I already sent it.', 5));
+    // Its notice was missed: a page tells only that it is done, and rows of its work come late or again.
+    const done = carrier('kid', ended('completed', 'done')), told = row(said('kid', 'I already sent it.', 5), 5);
+    for (const rows of [[done], [{ ...told, ...ended('completed', 'done') }], [done]]) {
+        messages = [rootRow(), ...rows];
+        await room.refresh();
+        assert.deepEqual([room.chip('kid'), room.line('kid')], ['Done', '']);
+    }
+    room.chat(said('kid', 'Sending it.', 6));
+    assert.equal(room.line('kid'), '');
+    assert.equal(room.reads.includes('/api/tasks/kid'), false, 'nothing is read for it');
+    room.open('kid');
+    for (let n = 0; n < 40 && !room.line('kid'); n += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual([room.lead('kid'), room.line('kid')], ['Report to parent', 'I could not send it.']);
 });
 
 test('a root\'s line is none of this module\'s', () => {
@@ -382,8 +403,8 @@ test('after a reload each helper says its last words, who carries it out and how
     const quiet = [
         carrier('kid-working', { last_line: 'Reading the store.', last_line_at: at(40), ...UNENDED }, 'one'),
         carrier('kid-mute', UNENDED, 'two'),
-        carrier('kid-done', { last_line: 'I have the numbers.', last_line_at: at(41), ...ended('completed', 'done') }, 'three'),
-        carrier('kid-warn', { last_line: 'Half of it stands.', last_line_at: at(42), ...ended('completed', 'warn', { execution: { status: 'best_effort' } }) }, 'four'),
+        carrier('kid-done', { ...ended('completed', 'done') }, 'three'),
+        carrier('kid-warn', { ...ended('completed', 'warn', { execution: { status: 'best_effort' } }) }, 'four'),
         carrier('kid-error', { last_line: 'Trying again.', last_line_at: at(43), ...ended('completed', 'error', { objective: { status: 'fail' } }) }, 'five'),
         carrier('kid-cause', { last_line: 'Trying once more.', last_line_at: at(44), reason_code: 'provider_unavailable',
             ...ended('failed', 'cancelled', { execution: { status: 'failed', reason_code: 'provider_unavailable' } }) }, 'six'),
@@ -400,8 +421,8 @@ test('after a reload each helper says its last words, who carries it out and how
     assert.deepEqual(first, {
         'kid-working': ['one', 'Activity unconfirmed', 'Reading the store.', '0'],
         'kid-mute': ['two', 'Activity unconfirmed', '', '0'],
-        'kid-done': ['three', 'Done', 'I have the numbers.', '1'],
-        'kid-warn': ['four', 'Done with warnings', 'Half of it stands.', '1'],
+        'kid-done': ['three', 'Done', '', '1'],
+        'kid-warn': ['four', 'Done with warnings', '', '1'],
         'kid-error': ['five', 'Failed', 'Trying again.', '1'],
         'kid-cause': ['six', 'Stopped', 'The task could not get a usable model answer, so it could not finish', '1'],
         'kid-stop': ['seven', 'Stopped', 'Stopped from the app (Stop now)', '1'],
@@ -447,12 +468,12 @@ test('a carrier\'s ending says the cause its facts name, as a full row does, and
 test('opening a helper that a carrier ended reads its result: its report, or why it failed, takes the line and stays', async (t) => {
     const endings = { done: ended('completed', 'done'), cut: ended('failed', 'cancelled', { execution: { status: 'failed' } }), refused: ended('completed', 'error', REFUSED) };
     const words = { done: { result: 'All 42 of them.' }, cut: { error: 'The disk was full.' }, refused: { result: 'About 40 of them.' } }, ids = Object.keys(endings);
-    const room = helperRoom(t, () => ({ messages: [rootRow(), ...ids.map((id, i) => carrier(id, { last_line: `The last words of ${id}.`, last_line_at: at(41 + i), ...endings[id] }, id))] }),
+    const room = helperRoom(t, () => ({ messages: [rootRow(), ...ids.map((id, i) => carrier(id, { ...(id !== 'done' && { last_line: `The last words of ${id}.`, last_line_at: at(41 + i) }), ...endings[id] }, id))] }),
         Object.fromEntries(ids.map((id) => [id, { task_id: id, status: endings[id].task_terminal_status, task_attempt: 1, ts: at(50), parent_task_id: ROOT, delegation_role: 'subagent',
             outcome_axes: endings[id].outcome_axes || { lifecycle: { status: 'completed' } }, ...words[id] }])));
     const shown = () => ids.map((id) => [room.chip(id), room.lead(id), room.line(id)]);
     await room.refresh();
-    assert.deepEqual(shown(), [['Done', '', 'The last words of done.'], ['Stopped', '', 'The last words of cut.'],
+    assert.deepEqual(shown(), [['Done', '', ''], ['Stopped', '', 'The last words of cut.'],
         ['Failed', '', 'The reviewers did not reach a verdict on this answer.']]);
     for (const id of ids) {
         room.open(id);

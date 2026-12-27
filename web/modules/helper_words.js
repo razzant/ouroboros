@@ -15,6 +15,9 @@ import { placedAttempt } from './chat_row_placement.js';
 import { newestMessage } from './delegated_activity.js';
 import { isoMicros } from './utils.js';
 
+// A helper that is done has a report, and the last thing it said at work may be the opposite of it.
+const isDone = (phase) => phase === 'done' || phase === 'warn';
+
 // The newest attempt the card knows, by its own facts or by the queue's word on it (task_phase_chip.js); null: none yet.
 function attemptNow({ cardAttempt, childAttempt }) {
     const newest = Math.max(cardAttempt ?? -1, childAttempt ?? -1);
@@ -33,13 +36,13 @@ function put(record, words, lead, held, at = '') {
 
 /** Offers a helper's line the words `text` said at `at` (an ISO instant) in `attempt`; `saved`, they are a stored last line,
  *  which names no attempt of its own and is the very line a frame of the same time already told. Refused: no words, words
- *  older than those that stand, an earlier attempt's, and any on a finished card that has its report or its cause. `message`,
+ *  older than those that stand, an earlier attempt's, and any on a finished card that is done or has its cause. `message`,
  *  they are a part of that draft (`newestMessage`). Returns whether the line changed. */
 export function offerWords(record, { text = '', at = '', attempt, saved = false, message } = {}) {
     if (!record?.isSubagent || !text) return false;
     const now = attemptNow(record), stamp = isoMicros(at), time = Number.isFinite(stamp) ? stamp : -Infinity;
     const held = record.collapsedActivity ? record.helperWords : null, dated = saved || attempt === undefined;
-    if (record.finished && (held?.ending || record.childFailure?.attempt >= (now ?? -1))) return false;
+    if (record.finished && (held?.ending || isDone(record.phaseEl?.dataset.phase) || record.childFailure?.attempt >= (now ?? -1))) return false;
     if (now !== null && attempt < now || dated && time < record.wordsSince) return false;
     if (held && (time < held.at || saved && time === held.at)) return false;
     const words = boundActivityPreview(text), before = held?.message === message ? held?.before : [record.collapsedActivity || '', held];
@@ -96,12 +99,15 @@ export function memberWords(record, member) {
 }
 
 /** What a helper's ending says has the line from then on: its report to its parent, or why it stopped, in the host's words
- *  too. An ending that says neither leaves its last words there, unless another attempt's ending had the line
+ *  too. An ending that says neither leaves its last words there, unless it is done or another attempt's ending had the line
  *  (`clearsChildPreview`, chat_row_placement.js). */
 export function endWords(record, summary, at) {
     const words = boundActivityPreview(summary.activityPreview ?? (summary.human === false ? '' : summary.body));
     record.standingCause = '';
-    if (!words) return summary.clearsChildPreview && record.helperWords?.ending ? put(record, '', '', null) : settleWords(record);
+    if (!words) {
+        const leaves = record.helperWords?.ending ? summary.clearsChildPreview : isDone(summary.phase);
+        return leaves ? put(record, '', '', null) : settleWords(record);
+    }
     Object.assign(record, { causeHeld: false, terminalActivity: null });
     const answer = summary.dedupeKey === `subagent-result:${record.groupId}`, { attempt } = summary;
     return put(record, words, summary.activityLead || '', { ending: true, answer, at: isoMicros(at), dated: attempt == null,

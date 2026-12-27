@@ -5021,7 +5021,7 @@ def test_a_reload_names_the_same_helpers_in_the_same_order_and_the_rest_is_as_ma
     def page_again(route):
         ended = {"task_terminal_status": "completed", "outcome_phase": "done", "outcome_final": True}
         rows = [{**row, "history_id": f"progress:{i}"} for i, row in enumerate(_history([frames[0], frames[7], frames[2]]))]
-        rows += [_carrier(kid, role, words[i], **(ended if kid in done else {"task_phase": "unfinished"}))
+        rows += [_carrier(kid, role, "" if kid in done else words[i], **(ended if kid in done else {"task_phase": "unfinished"}))
                  for i, (kid, role) in reversed(list(enumerate(crew))) if kid not in (ids[6], ids[1])]
         route.fulfill(content_type="application/json", body=json.dumps({
             "messages": rows, "progress": [], "has_more": False, "page_cursor": "again", "next_cursor": None,
@@ -5169,7 +5169,8 @@ def test_after_a_reload_the_map_says_what_the_real_server_knows_of_every_helper(
             "more": "2 working · 1 done · 1 stopped"}, facts["nodes"]
         cards = page.evaluate("""() => Object.fromEntries([...document.querySelectorAll('.chat-live-card.subagent')].map((card) => [card.dataset.taskId,
             ['title', 'phase', 'activity'].map((part) => card.querySelector(`:scope > .chat-live-summary-button [data-live-${part}]`).textContent.trim())]))""")
-        assert {kid: [title, words] for kid, (title, _, words) in cards.items()} == {kid: [role, said[kid]] for kid, role in crew}, cards
+        assert {kid: [title, words] for kid, (title, _, words) in cards.items()} == {
+            kid: [role, "" if kid == "k-memory" else said[kid]] for kid, role in crew}, "one that is done has a report to say, read on its card alone"
         assert {kid: chip.split(" · ")[0] for kid, (_, chip, _) in cards.items() if kid in ("k-memory", "k-topics", "k-books")} == {
             "k-memory": "Done", "k-topics": "Paused", "k-books": "Stopped"}, cards
         _door(page, "k-root").click()

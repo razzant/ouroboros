@@ -163,12 +163,13 @@ def _endings():
 
 def test_a_quiet_ending_wears_the_word_a_full_row_gives(tmp_path):
     """The page reads the word of a card from the row's facts, so for anything but a plain Done the short row carries the
-    ones that decide it: without them a result its reviewers refused read Done after a reload."""
+    ones that decide it: without them a result its reviewers refused read Done after a reload. The last words of one that
+    stopped or failed tell where; of one that is done they are not the report, which can say the opposite."""
     cases, spoken = list(_endings()), []
     seed_result(tmp_path, "work", {"task_id": "work", "status": "running", "chat_id": 1, "root_task_id": "work"})
     for index, _name, record in cases:
         for voice in ("quiet", "heard"):
-            _helper(tmp_path, f"{voice}-{index}", **record)
+            _helper(tmp_path, f"{voice}-{index}", **{"last_line": "I already sent it.", "last_line_at": _at(30, 5), **record})
         spoken.append(_said(f"heard-{index}", "Working", index, delegation_role="subagent", parent_task_id="work",
                             root_task_id="work", subagent_event="progress"))
     write(tmp_path / "logs" / "progress.jsonl", [*spoken, _said("work", "Waiting", len(cases))])
@@ -182,6 +183,7 @@ def test_a_quiet_ending_wears_the_word_a_full_row_gives(tmp_path):
                  *(() if plain else ("outcome_axes", "terminal_origin", "finalization_recovery", "delegated_runs_unreconciled")))
         assert {key: quiet.get(key) or None for key in facts} == {key: heard.get(key) or None for key in facts}, name
         assert not plain or "outcome_axes" not in quiet, "a plain Done needs no more than its status"
+        assert ("last_line" in quiet) == (quiet["outcome_phase"] in ("error", "cancelled")), name
         assert quiet.keys() <= ChatHistoryMessage.__annotations__.keys() | ChatOutbound.__annotations__.keys(), "a client was told of each"
 
 
