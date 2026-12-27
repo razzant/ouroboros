@@ -177,6 +177,7 @@ def _install_child_fixture(mode, events_path):
 
 @pytest.fixture
 def child_fixture(tmp_path, monkeypatch):
+    from ouroboros.task_results import write_task_result
     from ouroboros.tools import shell
 
     events = tmp_path / "events.jsonl"
@@ -211,6 +212,7 @@ def child_fixture(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(tmp_path / "data" / "settings.json"))
     monkeypatch.setattr(vision_process.config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.01)
+    write_task_result(tmp_path / "data", "image-task", "running", root_task_id="image-task")
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path / "data", task_id="image-task", root_task_id="image-task")):
         yield state, events, tmp_path / "data"
     assert all(not path.exists() for path in state["paths"])
@@ -797,10 +799,8 @@ def test_subscription_tool_envelope_uses_existing_task_ceiling(monkeypatch):
 
 def test_real_parent_quota_controller_polls_metadata_then_rejoins_image_call(child_fixture, monkeypatch):
     from ouroboros.model_wait import task_model_wait_scope
-    from ouroboros.task_results import write_task_result
 
     state, events, root = child_fixture
-    write_task_result(root, "image-task", "running", root_task_id="image-task")
     state["mode"] = "quota"
     catalog_calls = []
 

@@ -46,7 +46,7 @@ class _RouteLLM:
 
 @pytest.fixture
 def data_root(tmp_path, monkeypatch):
-    root = tmp_path / "data"
+    root = tmp_path  # The usage scope reads Pause on the same drive as the running task.
     (root / "state").mkdir(parents=True)
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
     monkeypatch.setenv("TOTAL_BUDGET", "100")
@@ -63,8 +63,7 @@ def _run(tmp_path, llm, *, task_type="", notes):
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     task = {"id": "t-1a", "_attempt": 1, "drive_root": str(tmp_path), **({"_presence_turn": True} if task_type == "presence" else {})}
     with ua.usage_scope(ua.UsageScope(drive_root=llm.root, task_id="t-1a", root_task_id="t-1a", global_limit_usd=100)), \
-            model_wait.task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=None, worker_slot_held=False,
-                                             owner_control=lambda: "") as owner:
+            model_wait.task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=None, worker_slot_held=False) as owner:
         registry._ctx.model_wait_context = owner
         owner.tool_context = registry._ctx
         text, usage, trace = run_llm_loop(

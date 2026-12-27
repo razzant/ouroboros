@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Mapping
 
 from ouroboros.platform_layer import posix_signal_name
+from ouroboros.tool_capabilities import TOOL_MEDIA_REFS_KEY as TOOL_MEDIA_REFS_KEY
 
 ToolStatus = Literal["ok", "error", "blocked", "timeout", "unavailable"]
 _TOOL_STATUSES = frozenset({"ok", "error", "blocked", "timeout", "unavailable"})
@@ -41,8 +42,6 @@ _MCP_RESULT_ENVELOPE_PREFIX = "External MCP tool result from "
 _UNKNOWN_TOOL_PREFIX = "⚠️ Unknown tool:"
 _MAX_META_ITEMS = 32
 _MAX_META_BYTES = 8192
-# ``view_media``'s references, kept on its working tool row until the next send projects them.
-TOOL_MEDIA_REFS_KEY = "_tool_media_refs"
 _HOST_META_KEYS = frozenset(
     {
         "route_note",

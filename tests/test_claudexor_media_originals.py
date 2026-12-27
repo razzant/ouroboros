@@ -448,7 +448,7 @@ def test_preparing_originals_stops_before_the_next_read_or_publishing_the_projec
 @pytest.mark.parametrize("phase", ["between-catalog-reads", "at-cutoff-after-catalog-timeout", "busy-catalog-control"])
 def test_inline_catalog_reads_hear_pause_without_the_main_loop(live_wait, monkeypatch, phase):
     from datetime import datetime, timezone
-    from ouroboros import deadline_utils, model_wait
+    from ouroboros import deadline_utils
     from ouroboros.store import StoreBusy
 
     root, gateway, *_ = live_wait

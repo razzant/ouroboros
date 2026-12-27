@@ -5,6 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any, Optional
 
+# ``view_media``'s references, kept on its working tool row until the next send projects them.
+TOOL_MEDIA_REFS_KEY = "_tool_media_refs"
+
 OWNER_DELIVERY_TOOL_NAMES: frozenset[str] = frozenset({
     "send_user_message", "send_photo", "send_video", "send_file", "send_links", "show_card",
 })

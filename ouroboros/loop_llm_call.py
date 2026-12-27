@@ -998,10 +998,10 @@ def _record_round_cache_facts(
     model: str = "",
     provider: str = "",
     physical: Any = None,
-) -> Dict[str, Any]:
+) -> tuple[Dict[str, Any], int | None]:
     """Cache facts of this round only (no dollar counterfactuals).
 
-    Returns named fields for the round event. The observed cached share and gap since the previous
+    Returns cache fields and the round's duration. The observed cached share and gap since the previous
     successful round give no prognosis or proof of expiry. Round facts and supervision wakes read the accepted
     response's finish time and the TTL stamped on its request. ``duration_ms`` spans the round
     from its first frame (retries, fallbacks and waits included) and settles it: a later call on
@@ -1032,7 +1032,7 @@ def _record_round_cache_facts(
         **own_change_fields(physical),  # its own attempt's receipt, whatever counts the answer reports
         REPORTED_TOKENS_KEY: reported}  # cache routing reads the billing-shaped counters above; route facts these
     return {"prompt_cache_ttl": prompt_cache_ttl, "cache_hit_rate": cache_hit_rate,
-            "gap_since_prev_round_sec": gap_since_prev_round_sec, "duration_ms": duration_ms}
+            "gap_since_prev_round_sec": gap_since_prev_round_sec}, duration_ms
 
 
 def _prepare_main_messages(
@@ -1527,12 +1527,12 @@ def call_llm_with_retry(
                           RESTORED_UNKNOWN_ROUND_KEY, LEGACY_RESUME_SEND_KEY, TIMEOUT_REPEAT_KEY, "_pending_transport_outcome"):
                 accumulated_usage.pop(stale, None)  # a USABLE response closes the round's repeat records and Resume claim
             accumulated_usage["rounds"] = accumulated_usage.get("rounds", 0) + 1
-            cache_facts = _record_round_cache_facts(accumulated_usage, usage, round_idx=round_idx, round_id=round_id,
-                                                    model=display_model, provider=provider, physical=physical)
+            cache_facts, duration_ms = _record_round_cache_facts(accumulated_usage, usage, round_idx=round_idx,
+                round_id=round_id, model=display_model, provider=provider, physical=physical)
             emit_main_round_finished(event_queue, drive_logs, {
                 **{key: accumulated_usage[key] for key in ("first_request_at", "first_answer_at")},
                 **_scope_lineage(), "reasoning_effort": effort, "provider": provider,
-                **cache_facts, "cost_usd": cost,
+                **cache_facts, "duration_ms": duration_ms, "cost_usd": cost,
                 "request_ref": request_ref.get("manifest_ref") if request_ref else None,
                 "response_ref": response_ref.get("manifest_ref") if response_ref else None,
             }, {"task_id": task_id, "task_type": task_type, **call_ids, "task_attempt": task_attempt, "model": display_model},

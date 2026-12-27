@@ -986,31 +986,31 @@ def project_terminal_result_event(
             line = ""  # a different host notice never acquires the incident's words
         if line:
             meta.update(notice_fields)
-        event.update(role="system", terminal_origin=origin)
         if salvage:
-            receipt = _HOST_SALVAGE_RECEIPT
+            text = _HOST_SALVAGE_RECEIPT
             if line:
-                receipt = line + SERVER_SALVAGE_SUFFIX
+                text = line + SERVER_SALVAGE_SUFFIX
             elif provider_notice:
-                receipt = provider_notice + "\n\nThe full intermediate output and technical details are preserved in the task details."
+                text = provider_notice + "\n\nThe full intermediate output and technical details are preserved in the task details."
             elif "notice" not in meta:
                 from ouroboros.host_notice import fields
 
-                meta.update(fields("host_salvage", template=receipt))
-            event.update(text=receipt, system_type="terminal_incident")
+                meta.update(fields("host_salvage", template=_HOST_SALVAGE_RECEIPT))
             event.pop("log_text", None)
             event.pop("format", None)
-            # A child's receipt is a row of that child's card. The row id derives
-            # from the delivery id, so the live send, the owed outbox row and
-            # its replay all name one row.
+            # The delivery id ties a child's live receipt, owed outbox entry and replay to one row of its card.
             from ouroboros.subagent_messages import subagent_message_meta
 
             if subagent_message_meta(task) or subagent_message_meta(meta):
                 meta.update(card_row="timeline", card_row_id=event["delivery_id"] + ":terminal_incident")
-        elif line:
-            event.update(text=line, log_text=line, terminal_record=core_text)
         else:
-            event["text"] = event.get("text") or core_text
+            text = line or event.get("text") or core_text
+            if line:
+                event.update(log_text=line, terminal_record=core_text)
+        event.update({
+            "text": text, "role": "system", "terminal_origin": origin,
+            **({"system_type": "terminal_incident"} if salvage else {}),
+        })
         if meta or "progress_meta" in event:
             event["progress_meta"] = meta
         return event
