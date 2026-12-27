@@ -185,9 +185,9 @@ html[data-layout="docked"] .shell-back[data-named] > .shell-back-label {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
-/* Only on a desk outside Telegram's fullscreen (whose row positions its titles itself): no capsule draws anywhere else,
-   and a container also holds its positioned children. */
-html[data-layout="docked"]:not([data-telegram-fullscreen="active"]) :is(:not(.section-place) > .app-page-header:not(.chat-page-header, .project-panel-bar) > .app-page-title-block, .section-lead-page) {
+/* Only on a desk: no capsule draws anywhere else, and a container also holds its positioned children (in Telegram's
+   fullscreen a room's bar). */
+html[data-layout="docked"] :is(:not(.section-place) > .app-page-header:not(.chat-page-header, .project-panel-bar) > .app-page-title-block, .section-lead-page) {
     container: pagereturn / inline-size;
 }
 html[data-layout="docked"]:not([data-telegram-fullscreen="active"]) :is(.chat-page-header, .project-panel-bar) {
@@ -219,7 +219,7 @@ html[data-layout="docked"]:not([data-telegram-fullscreen="active"]) :is(.chat-pa
     }
 }
 
-/* A desk has a docked sidebar: no ☰ in the headers (the stack layout shows it) and no drawer × (.nav-rail). */
+/* A desk has a docked sidebar: no ☰ (the stack layout shows it) and no drawer × (.nav-rail). */
 .mobile-nav-toggle {
     display: none;
 }
@@ -599,12 +599,12 @@ html[data-layout="docked"] #primary-sidebar {
     min-height: max(var(--shell-icon-size), calc(2 * var(--window-chrome-mid, 28px)));
     padding-block: max(0px, calc(var(--window-chrome-mid, 28px) - var(--shell-icon-size) / 2));
 }
-/* The lights stay on the window's physical left in an RTL page too, over the room's or a page's header there, so that
+/* The lights stay on the window's physical left in an RTL page too, over the room's header there, so that
    header starts past them; the sidebar's row is clear on the right. A Project panel beside Main pays only what of the
    clearance its own left edge does not already keep (its width against the content column's: nothing at a wide
    window, all of it where it reaches the window's edge); a finger's docked Project fills the column. --drag-width
    does not inherit, so the panel mirrors its width for its bar. */
-:root[data-window-chrome="integrated"][data-layout="docked"][dir="rtl"] :is(.chat-page-header, #content > .page > .app-page-header),
+:root[data-window-chrome="integrated"][data-layout="docked"][dir="rtl"] .chat-page-header,
 :root[data-window-chrome="integrated"][data-layout="docked"][data-pointer="coarse"][dir="rtl"] .project-panel-bar {
     padding-left: max(var(--room-side-inset, var(--page-header-padding-x)), var(--window-chrome-clearance));
 }
@@ -1316,13 +1316,29 @@ html[data-layout="stack"] .resize-handle { display: none; }
 
 /* An open place is one window over everything (place_window.js; DESIGN "Shell"): the veil takes every press outside it, and
    the box holds the six pages, one of them shown. Closed, the box keeps its layout, unseen, and the page last shown is drawn
-   until the window has gone (`data-leaving`). */
+   until the window has gone (`data-leaving`). Its width is a share of the app's box, never of 100vw, which an Interface
+   size makes wider; the page's notices, which stand in it, and a sheet opened from it read the same lengths. */
+:root {
+    --place-air: max(min(48px, var(--vvh) * 0.08), (var(--vvh) - 900px) / 2);  /* above the window and below it, less in a short app */
+}
+.place-window, #toast-stack {
+    --place-max: 1104px;
+    --place-width: min(var(--place-max), 100% - 152px);
+}
+/* The board holds as many widgets beside one another as the whole page did. */
+.place-window:has(> #page-widgets:is(.active, [data-leaving])), :root[data-place-open="widgets"] #toast-stack { --place-max: 1408px; }
+/* The room, the list and the icons stay recognisable, and clearly behind: more blur than under a dialog, whose window is
+   small, and in light less ink. */
 .place-scrim {
+    --scrim-filter: blur(5px);
     position: fixed;
     inset: 0;
     z-index: var(--z-place-scrim);
     background: var(--scrim);
+    backdrop-filter: var(--scrim-filter);
+    -webkit-backdrop-filter: var(--scrim-filter);
 }
+:root[data-theme="light"] .place-scrim { background: color-mix(in srgb, var(--scrim) 58%, transparent); }
 .place-scrim:not(.open, [data-leaving]) { display: none; }
 .place-window {
     position: absolute;
@@ -1330,25 +1346,29 @@ html[data-layout="stack"] .resize-handle { display: none; }
     margin: auto;
     z-index: var(--z-place);
     box-sizing: border-box;
-    width: min(1104px, 100% - 152px);
-    height: min(900px, 100% - 96px);
+    width: var(--place-width);
+    height: calc(100% - 2 * var(--place-air));
     overflow: hidden;
     border-radius: var(--radius-sheet);
-    background: var(--bg-primary);
+    background: var(--bg-secondary);
     box-shadow: var(--elev-float);
+    outline: 1px solid transparent;  /* the edge forced colours paint */
 }
+:root[data-theme="light"] .place-window { background: var(--bg-primary); }
 .place-window:not(.open, [data-leaving]) { visibility: hidden; }
 .place-window[data-leaving] { pointer-events: none; }
 .place-window > .page[data-leaving] { display: flex; }
 .place-close {
     position: absolute;
     z-index: calc(var(--z-page-header) + 1);
-    top: 14px;
+    top: calc((58px - var(--control-h-float)) / 2);
     inset-inline-end: 26px;
 }
+/* Telegram's Back closes the window, where it works at all (host_telegram.js), and the head's row is the place's alone. */
+html[data-host-back] .place-close { display: none; }
 /* A place's head clears the window's own × and nothing of the app's: the lights stand outside it. */
 .place-window > .page { --page-header-row-h: 58px; --window-chrome-row: 58px; --window-chrome-mid: 29px; --window-chrome-clearance: 0px; }
-.place-window > .page > .app-page-header { padding-inline-end: 64px; }
+html:not([data-host-back]) .place-window > .page > .app-page-header { padding-inline-end: calc(26px + var(--control-h-float) + var(--space-2)); }
 /* On a phone, and in Telegram under its own row, it is a sheet from below, under a strip of the room. */
 html:is([data-layout="stack"], [data-telegram-fullscreen]) .place-window {
     inset: calc(var(--inset-top) + 52px) 0 0;
@@ -1359,7 +1379,11 @@ html:is([data-layout="stack"], [data-telegram-fullscreen]) .place-window {
 }
 html:is([data-layout="stack"], [data-telegram-fullscreen]) .place-window > .page { --inset-top: 0px; padding-bottom: var(--inset-bottom); }
 html[data-layout="stack"] .place-close { top: 7px; inset-inline-end: 12px; }
-html[data-layout="stack"] .place-window > .page > .app-page-header { padding-inline-end: 68px; }
+html[data-layout="stack"] .place-window > .page > .app-page-header { padding-top: 7px; }  /* its row on the line of the × */
+html[data-layout="stack"]:not([data-host-back]) .place-window > .page > .app-page-header { padding-inline-end: 68px; }
+/* Files keeps its whole switch beside the × at 390 px, as it stood there without one; a narrower row scrolls. */
+html[data-layout="stack"]:not([data-host-back]) .place-window > #page-files > .app-page-header { padding-inline-end: 62px; }
+html[data-layout="stack"]:not([data-host-back]) .place-window > #page-files > .app-page-header > .app-page-toolbar { gap: 5px; }
 /* What lies under an open place rests its own motion until the window has gone: nobody sees it, and a blur is drawn anew
    over every frame of it. */
 [data-still] { --mark-wave: none; }
@@ -1384,7 +1408,6 @@ html[data-layout="stack"] .place-window > .page > .app-page-header { padding-inl
 
 /* Containment for narrow screens and unbroken runtime text. */
 #content,
-#content .page,
 #chat-messages,
 .chat-messages,
 #log-entries,
@@ -1767,9 +1790,9 @@ html[data-layout="stack"] .place-window > .page > .app-page-header { padding-inl
     .files-entry[data-unsaved] .files-entry-size { display: none; }
 }
 
-/* The one header (page_header.js; DESIGN "Shell"): one row, `☰ · title · status … actions · ×`. The leading
-   slot holds ☰ (shown by the stack layout), the title row the place's name and the room's status, the toolbar the
-   actions, the trailing slot a Project's ×. On a desk a page's tabs or location take the hidden title's place in
+/* The one header (page_header.js; DESIGN "Shell"): one row, `title · status … actions · ×`. The title row holds the
+   place's name and the room's status, the toolbar the actions, the trailing slot a Project's ×; an open place's × is
+   its window's. On a desk a page's tabs or location take the hidden title's place in
    the row (`.app-page-lead`); in the stack layout they are their own strip under it. A page has no caption line. */
 .page-header,
 .app-page-header {
@@ -1950,7 +1973,6 @@ html[data-telegram-back="back"] .app-page-return { display: none; }
 .app-page-header[data-return="column"] > .app-page-title-block { display: block; }
 .app-page-header[data-return] .app-page-lead { flex: 1; }
 html[data-layout="stack"] .app-page-header[data-return] { grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; grid-template-areas: "back title toolbar"; }
-html[data-layout="stack"] .app-page-header[data-return] > .app-page-leading { display: none; }
 html[data-layout="stack"] .app-page-header[data-return] > .app-page-title-block { display: contents; }
 html[data-layout="stack"] .app-page-header[data-return] .app-page-title-row { grid-area: title; }
 html[data-layout="stack"] .app-page-header[data-return] > .app-page-title-block > .app-page-return { grid-area: back; }
@@ -1972,16 +1994,17 @@ html[data-layout="docked"] .app-page-header[data-lead]::-webkit-scrollbar { disp
 /* In the macOS window the row is the window's band, so its tabs and actions sit level with the traffic lights at every
    Interface size: a larger size shrinks the band in CSS px, and the strip's insets shrink with it, the bottom one
    keeping the tabs' 16px of shadow room (at 100 % they are the 10px and 26px above; once the band is shorter than a
-   control the row grows below the band). */
-:root[data-window-chrome="integrated"][data-layout="docked"] .app-page-header[data-lead] {
+   control the row grows below the band). An open place's head is such a band in its window everywhere. */
+:root[data-window-chrome="integrated"][data-layout="docked"] .app-page-header[data-lead],
+html[data-layout="docked"] .place-window > .page > .app-page-header[data-lead] {
     --lead-inset: min(10px, max(0px, calc((var(--window-chrome-row) - var(--control-h-float)) / 2)));
     min-height: var(--page-header-row-h);
 }
-:root[data-window-chrome="integrated"][data-layout="docked"] .app-page-lead .app-tab-strip {
+:root[data-window-chrome="integrated"][data-layout="docked"] .app-page-lead .app-tab-strip,
+html[data-layout="docked"] .place-window .app-page-lead .app-tab-strip {
     padding-top: var(--lead-inset);
     padding-bottom: calc(16px + var(--lead-inset));
 }
-html[data-layout="docked"] .app-page-header[data-lead] > .app-page-leading { display: none; }
 html[data-layout="docked"] .app-page-header[data-lead] > .app-page-toolbar {
     --control-h: var(--control-h-float);
     min-width: max-content;
@@ -6026,16 +6049,9 @@ html[data-layout="stack"] body .room-veil.dragging {
     html[data-layout="stack"] :is(#primary-sidebar, #primary-sidebar.open, .nav-drawer-backdrop, #content,
         .project-panel, .room-veil) { transition: none; }
 }
-/* A place chosen in the open drawer changes inside the card (shell_motion.js; owner 20.10, 4A). The page that leaves
-   stays displayed for the beat, out of the flow, while its words fade; a Project room that leaves lies over the
-   arriving one inside the panel. The Project panel is the card whether arriving or leaving while the drawer is painted
+/* A room chosen in the open drawer changes inside the card (shell_motion.js; owner 20.10, 4A): a Project room that
+   leaves lies over the arriving one inside the panel while its words fade. The Project panel is the card whether arriving or leaving while the drawer is painted
    open (above), so it never rises over the drawer. */
-#content > .page[data-leaving] {
-    display: flex;
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-}
 .chat-instance-panel[data-leaving] {
     position: absolute;
     inset: 0;
@@ -6081,7 +6097,7 @@ html[data-layout="stack"] #content {
         box-shadow var(--drawer-settle, var(--motion-close)) ease;
 }
 html[data-layout="stack"] { --page-header-padding-x: var(--space-3); }
-/* The stack layout's header is one row of at most 56px at normal scale: `☰ · title · status … chip · Panic`
+/* The stack layout's header is one row of at most 56px at normal scale: `title · status … chip · Panic`
    (owner Q4=A; no separate ⋯, owner 25.10). Nothing wraps: the title ellipsizes, Restart and the budget are rows of the
    room status's Shade (page_header.js places them), and under a finger the status shows its mark alone
    (room_work.js fitWord). */
@@ -7856,6 +7872,16 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 /* A scrollbar is the room's furniture: neutral, never the accent (DESIGN.md design bible). */
 ::-webkit-scrollbar-thumb { background: rgba(var(--neutral-rgb), 0.16); border-radius: var(--pill-radius); }
 ::-webkit-scrollbar-thumb:hover { background: rgba(var(--neutral-rgb), 0.28); }
+/* In the window of an open place a page's bar runs along the straight of the edge, two pixels in from it: never into the
+   round corners, nor under the × where Settings scrolls beneath its head. */
+html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .skills-scroll, .widgets-scroll, .files-preview-content)::-webkit-scrollbar-track {
+    margin-block: 6px 22px;
+}
+html[data-layout="docked"] .place-window .settings-page::-webkit-scrollbar-track { margin-block-start: 64px; }
+html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .skills-scroll, .widgets-scroll, .files-preview-content)::-webkit-scrollbar-thumb {
+    border-inline-end: 2px solid transparent;
+    background-clip: padding-box;
+}
 
 .cost-table {
     width: 100%;
@@ -8593,8 +8619,22 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
         margin: 0;
         clip-path: none;
     }
-    /* A touch window's list keeps ☰ alone in its row while no page control or return stands in the band. On a desk
-       the band always holds the Dashboard's name over its list, so it stays in flow on every page. */
+    /* Extensions says no name of its own over its list: the return stands there, in the window's corner, where Settings
+       keeps its search. */
+    html[data-layout="docked"] #page-skills > .app-page-header[data-return-named] .section-lead { position: relative; }
+    html[data-layout="docked"] #page-skills > .app-page-header[data-return-named] .section-lead-page { container-type: normal; }
+    html[data-layout="docked"] #page-skills > .app-page-header[data-return-named] .app-page-return {
+        position: absolute;
+        inset-block: 0;
+        inset-inline-start: 0;
+        --return-words: block;
+        --return-width: auto;
+        --return-pad: var(--space-1) var(--space-3);
+        --return-nudge: none;
+        --return-cap: 16rem;
+    }
+    /* A touch window's band says the place's name while no page control or return stands in it. On a desk it always
+       holds the Dashboard's name over its list, so it stays in flow on every page. */
     html[data-layout="stack"] #page-dashboard > .app-page-header:not([data-controls]):not([data-return]) { grid-template-areas: "leading title toolbar"; }
     html[data-layout="stack"] #page-dashboard > .app-page-header:not([data-controls]):not([data-return]) .app-page-lead {
         position: absolute;
@@ -8605,11 +8645,17 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
         overflow: hidden;
         clip-path: inset(50%);
     }
+    html[data-layout="stack"] :is(#page-dashboard, #page-settings) > .app-page-header:not([data-controls]):not([data-return]) .app-page-title-row {
+        position: static;
+        width: auto;
+        height: auto;
+        overflow: visible;
+        clip-path: none;
+    }
 }
-/* A phone: the list's screen keeps `☰ Dashboard`, with nothing under it; a page's screen is one row, Back (to the
-   list, or to Settings) and the page's name in the header's title style, where ☰ and the place's name stood. Only a
-   page that REPLACED the list gives ☰ up: a drawer-width window that still holds the list beside its page (40rem up
-   to the shell's switch) has no Back, so there ☰ stays the way to every other destination. */
+/* A phone: the list's screen says `Dashboard`, with nothing under it; a page's screen is one row, Back (to the list, or
+   to Settings) and the page's name in the header's title style, where the place's name stood. A drawer-width window that
+   still holds the list beside its page (40rem up to the shell's switch) has no Back. */
 html[data-layout="stack"] #page-settings > .app-page-header:not([data-return]):not([data-controls]) .app-page-lead {
     position: absolute;
     width: 1px;
@@ -8621,7 +8667,6 @@ html[data-layout="stack"] #page-settings > .app-page-header:not([data-return]):n
 }
 @container sectionplace (max-width: calc(40rem - 0.02px)) {
     html[data-layout="stack"] #page-dashboard[data-section-view="auto"] > .app-page-header .app-page-lead { display: none; }
-    html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header > .app-page-leading,
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header .app-page-title-row { display: none; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
     html[data-layout="stack"] #page-dashboard[data-section-view="page"] > .app-page-header .app-page-lead { grid-area: lead; }
@@ -8644,7 +8689,6 @@ html[data-layout="stack"] #page-skills > .app-page-header[data-return] { grid-te
     #page-skills[data-section-view="home"] > .app-page-header[data-return] .section-lead-page { display: flex; }
     #page-skills[data-section-view="home"] > .app-page-header[data-return] .section-lead-rail { display: none; }
     html[data-layout="stack"] #page-skills > .app-page-header[data-return] .app-page-title-row,
-    html[data-layout="stack"] #page-skills[data-section-view="page"] > .app-page-header > .app-page-leading,
     html[data-layout="stack"] #page-skills[data-section-view="page"] > .app-page-header .app-page-title-row { display: none; }
     html[data-layout="stack"] #page-skills[data-section-view="page"] > .app-page-header { grid-template-columns: minmax(0, 1fr); grid-template-areas: "lead"; }
 }
@@ -8660,7 +8704,7 @@ html[data-layout="stack"] #page-skills > .app-page-header[data-return] { grid-te
 .extensions-views:focus { outline: none; }
 .extensions-views > .skills-search-chrome { margin-top: var(--space-2); }
 @container sectionplace (min-width: 40rem) {
-    /* With Places hidden, the lead spans the whole header and accounts for the full rail. */
+    /* The lead spans the whole header and accounts for the full rail. */
     html[data-layout="stack"] #page-skills > .app-page-header[data-return] .section-lead {
         grid-template-columns: calc(var(--section-rail-w) - var(--page-header-padding-x) - var(--section-rail-end)) minmax(0, 1fr);
     }
@@ -9164,6 +9208,13 @@ html[data-layout="docked"] #toast-stack {
    carry it into its shadow's room. */
 #toast-stack[tabindex] { pointer-events: auto; }
 #toast-stack:not([tabindex]) { overflow-y: hidden; }
+/* Over an open place the column stands in its window: under the head, inside its right edge and above its foot. */
+html[data-place-open][data-layout="docked"]:not([data-telegram-fullscreen]) #toast-stack {
+    inset-inline-end: calc((100% - var(--place-width)) / 2);
+    max-inline-size: var(--place-width);
+    --toast-room: calc(var(--vvh) - var(--toast-top) - var(--place-air) - 18px - var(--toast-lift, 0px));
+}
+html[data-place-open][data-telegram-fullscreen] #toast-stack { max-inline-size: 100%; }
 /* A notice taller than the column shows keeps its close button on screen, at the nearer edge; under a finger as far
    from it as the close's reach runs past it (ui.css touch reach), so the column clips none of that reach. */
 #toast-stack .toast-dismiss { position: sticky; top: 0; bottom: 0; }
@@ -12917,6 +12968,10 @@ html[data-layout="stack"] .project-panel {
     /* Opaque: the conversation must not show through the text being read. */
     background: var(--bg-primary);
 }
+/* A sheet opened from a place stands in its window, whose edge stays in sight above it and below. */
+html[data-place-open][data-layout="docked"]:not([data-telegram-fullscreen]) .document-reader {
+    height: min(var(--document-reader-size), calc(var(--vvh) - 2 * var(--place-air) - 48px));
+}
 
 .document-reader-panel {
     display: flex;
@@ -14782,9 +14837,10 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-head
 html[data-telegram-fullscreen="active"][data-layout="stack"] .app-page-title-row[data-title="off"] > .app-page-title { display: none; }
 /* Telegram's Back closes the open room and the open drawer (both layers.js layers, so Telegram shows its Back whenever
    either is open), so their own × is not drawn: the drawer's rail starts with its places and its card right under
-   Telegram's row. Keyed on the row itself, not on Back's flag, so nothing jumps while a layer closes. */
-html[data-telegram-fullscreen="active"][data-layout="stack"] .project-panel-close { display: none; }
-html[data-telegram-fullscreen="active"][data-layout="stack"] .nav-drawer-close { display: none; }
+   Telegram's row. Keyed on a Back that works (`data-host-back`), not on whether it shows now, so nothing jumps while a
+   layer closes. */
+html[data-host-back][data-telegram-fullscreen="active"][data-layout="stack"] .project-panel-close { display: none; }
+html[data-host-back][data-telegram-fullscreen="active"][data-layout="stack"] .nav-drawer-close { display: none; }
 /* The work list and the consciousness sheet opened from its row hang under Telegram's row at the page's width, as the
    list hangs under the page's own bar on a phone (consciousness.css would end the sheet under Panic). */
 html[data-telegram-fullscreen="active"][data-layout="stack"] :is(.chat-page-header, .project-panel-bar) .rw-shade-anchor > .rw-surface {
@@ -14799,82 +14855,6 @@ html[data-telegram-fullscreen="active"][data-layout="stack"] .chat-page-header .
     left: calc(var(--space-3) + var(--inset-left));
     right: calc(var(--space-3) + var(--inset-right));
 }
-
-/* A section shares Telegram's row: one drawer control and one title inside the host's safe gap.
-   One action ends that row; rails and further actions keep their nodes below. Rooms keep their placement. */
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header {
-    position: relative;
-    --telegram-header-start: 108px;
-    --telegram-header-end: 100px;
-    /* The row's one action is as wide as its label, which a translation sets: host_telegram.js measures it as drawn
-       (--telegram-row-action, absent while the row holds none) and the name's track ends a gap before it. */
-    --telegram-title-end: calc(var(--telegram-header-end) + var(--telegram-row-action) + var(--space-2));
-    --touch-target-min: 44px;
-    --control-h-float: var(--touch-target-min);
-    --telegram-row-top: calc(var(--inset-top) - var(--tg-content-safe-area-inset-top));
-    padding: calc(var(--telegram-row-top) + var(--touch-target-min) + var(--space-2)) var(--space-3) var(--space-2);
-    min-height: calc(var(--telegram-row-top) + var(--touch-target-min));
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "title toolbar";
-    gap: 0 var(--space-2);
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header > .app-page-leading {
-    display: flex;
-    position: absolute;
-    top: var(--telegram-row-top);
-    left: var(--telegram-header-start);
-    grid-area: auto;
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-title, .app-page-lead-title) {
-    position: absolute;
-    top: var(--telegram-row-top);
-    left: calc(var(--telegram-header-start) + var(--touch-target-min) + var(--space-1));
-    right: var(--telegram-title-end, var(--telegram-header-end));
-    width: auto;
-    height: var(--touch-target-min);
-    margin: 0;
-    /* A block whose line is the row's height: centred, and a long name ends in an ellipsis (a flex box cut it). */
-    display: block;
-    line-height: var(--touch-target-min);
-    clip-path: none;
-    grid-area: auto;
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) {
-    position: absolute; top: var(--telegram-row-top); right: var(--telegram-header-end); grid-area: auto;
-}
-/* Where the row cannot keep the name its least width beside the action as drawn, host_telegram.js says so
-   (data-telegram-row-full): the action keeps its node below with the others and the name takes the row up to the host's
-   buttons, ellipsizing there. The action stays the box its finger's reach is measured from (ui.css .ui-hit-area):
-   unpositioned, that reach spread over the header and took the presses of the tabs beside it. */
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-toolbar > button:last-child, .logs-clear-list, .costs-refresh) { position: relative; inset: auto; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header[data-telegram-row-full] :is(.app-page-title, .app-page-lead-title) { right: var(--telegram-header-end); }
-/* Below the host's row a rail and the actions that left the row share lines in flow: an action that does not fit
-   beside the tabs starts the next line, so no action, the last or another (Skills' Update), stands over a tab. */
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header:has(> .app-page-toolbar):has(> .app-page-title-block .app-tab-strip) {
-    display: flex; flex-wrap: wrap; align-items: center; row-gap: var(--space-2);
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header > .app-page-title-block { flex: 1 1 auto; min-width: 0; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header > .app-page-toolbar { margin-inline-start: auto; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="page"] > .app-page-header .app-page-title { display: none; }
-/* Two panes of an automatic view hold a page too: its name, not the place's, stands in the host's row. One column of
-   it is the list alone: the page's name and controls are not shown over it (the row shows the place). */
-@container sectionplace (min-width: 40rem) {
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-title { display: none; }
-}
-@container sectionplace (max-width: calc(40rem - 0.02px)) {
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header .app-page-lead { display: none; }
-    html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat).section-place[data-section-view="auto"] > .app-page-header { --telegram-title-end: var(--telegram-header-end); }
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header > .app-page-title-block { display: block; grid-area: title; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header .app-page-title-row { display: contents; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header .app-page-lead {
-    display: flex; position: static; width: auto; height: auto; min-height: 0; margin: 0; overflow: visible; clip-path: none;
-}
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header .app-tab-strip { padding: 0; margin: 0; }
-html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header .app-tab { --control-pad-x: var(--space-2); --button-font-size: var(--type-meta); }
-html[data-telegram-fullscreen="active"][data-layout="stack"] #page-dashboard .app-page-header[data-controls] .section-lead-page { display: flex; }
-html[data-telegram-fullscreen="active"] #page-dashboard .logs-filters:not([hidden]) { display: flex; }
-html[data-telegram-fullscreen="active"] #page-dashboard .logs-kinds { margin: 0; padding: 0; max-width: 100%; }
 
 /* A return always restores focus. Its input determines whether that cursor is visible. */
 :root [data-return-focus="keyboard"]:focus { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
