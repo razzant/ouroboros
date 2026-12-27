@@ -820,6 +820,24 @@ test('a requeued child entering Working before the retry\'s typed start says sin
     } finally { fx.close(); }
 });
 
+test('what a helper\'s executor said in the attempt before leaves the clock with its line, so a silent retry says when it started', async () => {
+    const {fx, member, scheduled, started, at, line} = childClockHarness();
+    try {
+        await fx.instance.refreshHistory({revision: 1});
+        fx.handlers.get('chat')({chat_id: 1, role: 'assistant', is_progress: true, task_id: 'root', content: 'Root still works'});
+        scheduled();
+        started('2026-11-22T10:07:00Z', {task_attempt: 1});
+        fx.handlers.get('chat')({chat_id: 1, role: 'system', is_progress: true, narration: false, task_id: 'child', content: 'run-1', ts: '2026-11-22T10:08:00Z',
+            subagent_event: 'progress', delegation_role: 'subagent', subagent_task_id: 'child', parent_task_id: 'root', subagent_role: 'reader', task_attempt: 1,
+            delegated_activity: {v: 1, task_id: 'child', run_id: 'run-1', after_seq: 0, through_seq: 1, source: {kind: 'run_events', read_through: 1, events: 1},
+                parts: [{kind: 'message', actor: 'codex/a01', text: 'Reading.', seq: 1}]}});
+        assert.ok(line().includes(`updated ${at('2026-11-22T10:08:00Z')}`), line());
+        for (const activity of ['queued', 'working']) { fx.states = {child: member(activity, {queue_attempt: 2})}; await fx.hydrate(); }
+        started('2026-11-22T10:20:00Z', {task_attempt: 2});
+        assert.ok(line().includes(`started ${at('2026-11-22T10:20:00Z')}`), line());
+    } finally { fx.close(); }
+});
+
 test('a requeued child\'s clock holds no earlier start while Queued and preserves an early retry start across both arrival orders', async () => {
     const {fx, member, scheduled, started, at, line} = childClockHarness();
     try {

@@ -50,7 +50,7 @@ export function offerWords(record, { text = '', at = '', attempt, saved = false,
 }
 
 /** The card goes on as another attempt, or learns when its attempt began: what an earlier one said, or reported, leaves the
- *  line. Returns whether it did. */
+ *  line, and its time the clock, which would hide when this one started. Returns whether it did. */
 export function settleWords(record) {
     const held = record?.isSubagent && record.collapsedActivity ? record.helperWords : null, now = attemptNow(record);
     if (!held) return false;
@@ -58,6 +58,7 @@ export function settleWords(record) {
     // placed under, and of none known until then: it can be the next one's, whose start was never heard.
     held.attempt ??= held.answer ? placedAttempt(record.answerRow) : now;
     if (!(now !== null && held.attempt < now || held.dated && held.at < record.wordsSince)) return false;
+    if (isoMicros(record.latestActivityRaw) === held.at) record.latestActivityRaw = record.latestActivityTs = '';
     return put(record, '', '', null);
 }
 

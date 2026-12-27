@@ -105,11 +105,13 @@ BEGAN = datetime.fromisoformat(SAID_AT).timestamp() - 60
     ("budget_paused", {}, {"pause_cause": "owner", "started_at": BEGAN + 61}, SAID),
     ("queued", {}, {"started_at": BEGAN + 61}, SAID),
     ("queued", {}, {"started_at": BEGAN + 61, "task_attempt": 2}, {}),
+    ("budget_paused", {}, {"pause_cause": "owner", "task_attempt": 2}, {}),
+    ("budget_paused", {"owner_pause_warm": True}, {"pause_cause": "owner", "task_attempt": 2}, {**SAID, "started_at": BEGAN}),
     ("unknown", {"running": True}, {}, {}),
     ("working", {"running": True}, {"required_question_unavailable": True}, {}),
     ("working", {"running": True}, {"parent_task_id": ""}, {}),
-], ids=["works", "said-by-an-earlier-run", "silent", "parked-warm", "parked", "resumed-and-queued", "queued-retry", "unknown",
-        "unread-question", "a-root"])
+], ids=["works", "said-by-an-earlier-run", "silent", "parked-warm", "parked", "resumed-and-queued", "queued-retry",
+        "parked-retry", "parked-warm-retry", "unknown", "unread-question", "a-root"])
 def test_a_helper_says_its_last_words_and_when_its_attempt_began(tmp_path, phase, raw, extra, expected):
     """A row that is not running carries the time it was queued in ``started_at``: never a start, nor a bound on its words."""
     member = row("kid", phase, **{"parent_task_id": "root", "root_task_id": "root", "started_at": BEGAN, **SAID, **extra})

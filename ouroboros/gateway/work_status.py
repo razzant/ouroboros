@@ -406,13 +406,13 @@ def member_with_words(row: Mapping[str, Any], raw: Mapping[str, Any], names: Map
                       works: Mapping[str, str]) -> Dict[str, Any]:
     """``classify_member``, and for a helper what it said last (``subagent_messages.last_words``) and when its running
     attempt began: card facts its census row already holds. A root's own census row says both, and a member this read
-    cannot confirm says neither. A row that is not running carries the time it was queued there, which starts no attempt,
-    and what a retry still in the queue has stored was said by the attempt before it."""
+    cannot confirm says neither. A row that is not running carries the time it was queued there, which starts no attempt:
+    nothing then tells whether a retry's stored words are its own or the attempt's before it, so it says none."""
     state = classify_member(row, raw, names, works)
     if not state["confirmed"] or not row.get("parent_task_id"):
         return state
     started = row.get("started_at") if raw.get("running") or raw.get("owner_pause_warm") else None
-    said = {} if row.get("phase") == "queued" and int(row.get("task_attempt") or 1) > 1 else last_words(row, started)
+    said = last_words(row, started) if started or int(row.get("task_attempt") or 1) <= 1 else {}
     return {**state, **said, **({"started_at": started} if started else {})}
 
 
