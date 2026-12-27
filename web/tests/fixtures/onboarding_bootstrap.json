@@ -591,6 +591,7 @@
     "openaiApiSurface": "",
     "openaiKey": "",
     "openrouterKey": "",
+    "ownAddressKinds": [],
     "perTaskCostUsd": 50.0,
     "providerProfile": "openrouter",
     "runtimeMode": "advanced",
