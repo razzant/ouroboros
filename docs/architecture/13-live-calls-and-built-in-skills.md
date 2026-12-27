@@ -22,9 +22,9 @@ Code, in `skills/telegram/`: `telegram_pairing.py`, `telegram_outbox.py`, `teleg
 
 My human can also connect a session that holds one window of this Mac (`window_session_server.py`). Its input is off by default. With Take, my human pauses this task's window actions on that application until they press Give for that Take. If the server cannot read which Takes are in force, it treats every application as held.
 
-**Letters.** `skills/desktop_agents/` writes into a chat that my human has open with Claude Code, Codex, Cursor or Antigravity. The letter says that it comes from me and that my human did not type it. An answer comes back only if the chat's own records prove that it answers this letter alone. A letter interrupts running work in Cursor only if I name the running turn and a last look shows it still running. A turn that begins right after that look can be stopped in its place.
+**Letters.** `skills/desktop_agents/` signs my letters to open Claude Code, Codex, Cursor and Antigravity chats. The watcher checks grants on its own threads so other work cannot fill their queue. Antigravity shortens long letters: only the matching full record proves receipt. A reply must answer the letter alone. To interrupt Cursor I name the running turn; another can still take its place after the last check.
 
-Code, in the folders of these skills: `macos_capture.py`, `macos_stream.py`, `mac_input.py`, `ax_window.py`, `ax_semantics.py`, `window_stop.py`, `macos_window_input.py`, `macos_cursor.py` (desktop); `service.py`, `connect.py`, `store.py`, `authority.py`, `cursor.py`, `cursor_history.py`, `codex.py`, `codex_inbox.py`, `reports.py`, `notices.py` (letters).
+Code: `macos_capture.py`, `macos_stream.py`, `mac_input.py`, `ax_window.py`, `ax_semantics.py`, `window_stop.py`, `macos_window_input.py`, `macos_cursor.py` (desktop); `service.py`, `connect.py`, `store.py`, `authority.py`, `antigravity.py`, `cursor.py`, `cursor_history.py`, `codex.py`, `codex_inbox.py`, `reports.py`, `notices.py` (letters).
 
 ### A live call: who does what
 
