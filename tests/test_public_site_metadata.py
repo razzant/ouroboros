@@ -85,11 +85,17 @@ INDEXABLE = {
 }
 
 
+def _lesson_routes():
+    """Every lesson of the user guide is a page of its own in both languages; the build writes them (no source file)."""
+    page = json.loads((SITE / "guide" / "text" / "page.json").read_text(encoding="utf-8"))
+    return {f"/guide/{lang}{lesson}/" for section in page["sections"] for lesson in section["ids"] for lang in ("", "ru/")}
+
+
 def test_sitemap_exactly_matches_indexable_html():
     root = ET.parse(SITE / "public" / "sitemap.xml").getroot()
     namespace = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
     urls = {node.text for node in root.findall("s:url/s:loc", namespace)}
-    assert urls == {f"{ORIGIN}{route}" for route in INDEXABLE}
+    assert urls == {f"{ORIGIN}{route}" for route in INDEXABLE.keys() | _lesson_routes()}
 
 
 def test_llms_file_is_a_small_absolute_navigation_map():

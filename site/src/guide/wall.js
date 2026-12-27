@@ -193,7 +193,7 @@ export function createWall(root, guide) {
   };
   bar.addEventListener("click", (event) => {
     const number = chips.indexOf(event.target.closest("a"));
-    if (number < 0) return;
+    if (number < 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; // a new tab or window
     event.preventDefault();
     if (field.value) clearSearch();
     light(number);
