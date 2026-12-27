@@ -220,6 +220,7 @@ Each quantity is one record in a style sheet; the book names its role and points
 | Role | Record |
 | --- | --- |
 | Type sizes · line heights | `--type-*` · `--line-*` (`web/ui.css`) |
+| The one large sum (what is left of the month, §5) | `--sum-size` (`web/ui.css`) |
 | Ink: primary, secondary, meta, disabled | `--text-primary`, `--text-secondary`, `--text-meta`, `--text-disabled` (`web/ui.css`) |
 | Spacing | `--space-*` (`web/ui.css`) |
 | Corner radii by role | `--radius-object`, `--radius-inner`, `--radius-sheet`, `--pill-radius` (`web/ui.css`) |
@@ -372,7 +373,7 @@ caps with `text-transform`.
 **A secondary page orders by meaning, not paint** (audit №9, owner
 2026-10-28T22:09Z). Costs leads with the known spend and, in that card,
 whether it is final, its unresolved upper bound and what is unknown; composition,
-hold and technical counts follow, quieter. Budget leads with the limit in force (Total budget, or This month under a monthly
+hold and technical counts follow, quieter. Under a monthly limit the month's calendar stands before them (§5 "A limit's card"). Budget leads with the limit in force (Total budget, or This month under a monthly
 limit) and Consciousness, last 24 hours (§5 "A limit's card"), then the limits' edit rows; a card whose limit holds a wake names it with its door and “If its
 charges stay as they are, there is room again by HH:MM ZONE” (rounded up, zone named, else unknown). New own-clock
 wakes that hit the limit in force or the 24 h consciousness allowance end cleanly as `Stopped` (keeping their unseen
@@ -3304,6 +3305,21 @@ an amount that is not known is a dash, never `$0`. A task's or a call's cost kee
 block). A row that names the limit elsewhere (Settings' Costs, Dashboard's list, Main's bar) shows the same
 reading written the same way (`web/modules/costs.js`). An emptied field lifts no limit: that is an act of its own
 in the row's line, in its own words (`Remove the monthly limit`), there only while a limit is set.
+
+**The month's calendar.** While a monthly limit is set Costs opens on the month (`web/modules/cost_month.js`), and all of the
+cards above are its second level, `Full breakdown`, read only while it is on screen. In order: what is left, in the one
+large size of the product, `of` the limit; how long it lasts and when it starts over; what is spent so far; Consciousness
+in one row with its state, its day and the most that day can take of the month; every day with its sum. Both limits are
+numbers in the text: a press turns the number into its field in place, leaving it or Enter saves, Escape gives the old
+number back and only the next one closes the window, an emptied field changes nothing, `Undo` stands where the change was
+made. A day is filled from below by its share of the month's dearest day; today is the crimson, the day the money runs out
+the amber, days to come are white and empty. On a phone a day keeps its number and fill, and the last seven stand under
+the calendar with their sums. A pressed day opens a sheet: its four largest works, Consciousness as one row and the rest
+as one, adding up to the day in the words shown; a work with a place in the chat is a door to it. Weeks begin on Monday.
+The zone is named here only where the month turns at another midnight than the reader's device. A past month says what was
+spent and never of what limit, the month to come only its sum; calls without a price, days not yet counted, a day still
+being counted and where the counting begins are each said in one quiet line. Without a monthly limit Costs is the cards
+alone, with `Set a limit for each month` leading to that limit's row.
 
 ## 6. Account group / row anatomy
 

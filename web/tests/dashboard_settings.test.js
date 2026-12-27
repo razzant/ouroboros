@@ -10,7 +10,8 @@ import { STATUS_READ_LIFETIME_MS, accountRows } from '../modules/claudexor_statu
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { AUTONOMY_LEVELS } from '../modules/consciousness_autonomy.js';
 import { cardWords, initConsciousnessDashboard, waitWords } from '../modules/consciousness_dashboard.js';
-import { allowancePresentation, costDashboardPresentation, initCosts, subscriptionDoors } from '../modules/costs.js';
+import { allowancePresentation, costDashboardPresentation, initCosts } from '../modules/costs.js';
+import { subscriptionDoors } from '../modules/costs_subscriptions.js';
 import { focusSettingRow, initDashboard, mountTabSettings } from '../modules/dashboard.js';
 import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_pages.js';
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';

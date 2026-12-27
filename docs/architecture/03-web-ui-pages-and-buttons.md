@@ -40,7 +40,7 @@ Works, questions and cards (§3.1)
 Pages
   dashboard.js, live_pages.js — the Dashboard and pages shared with Settings
   logs.js, task_checkpoints.js, cancel_presentation.js, worker_sha_presentation.js — Logs
-  costs*.js, cost_project_days.js — Costs
+  costs*.js, cost_month.js, cost_project_days.js — Costs
   files.js, files_say.js — Files
   extensions.js, section_levels.js, skills.js, skill_*.js — Extensions
   mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js, mcp_receipts.js, mcp_recovery.js, mcp_mend.js — MCP servers

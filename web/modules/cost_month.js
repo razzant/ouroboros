@@ -1,4 +1,4 @@
-/** Dashboard › Costs while a monthly limit rules: the month as a calendar (docs/DESIGN.md "The month's calendar").
+/** Dashboard › Costs while a monthly limit rules: the month as a calendar (docs/DESIGN.md "A limit's card").
  *
  *  First what is left and until when, then Consciousness in one row, then every day of the month with its sum. Both limits
  *  are the rows of settings_rows.js drawn as numbers in the text: a press turns the number into its field, and what is
