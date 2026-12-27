@@ -1319,7 +1319,7 @@ def _month_status(limit: float) -> str:
         return datetime.fromisoformat(facts[name]).astimezone(ZoneInfo(facts["zone"])).date().isoformat()
 
     lasts = f", lasts until about {day('lasts_until')}" if facts["lasts_until"] not in (None, facts["resets_at"]) else ""
-    return f"budget_month: ${limit:.0f} for {facts['key']}, starts over {day('resets_at')} ({facts['zone']}){lasts}"
+    return f"budget_month: ${limit:.2f} for {facts['key']}, starts over {day('resets_at')} ({facts['zone']}){lasts}"
 
 
 def status_text(workers_dict: Dict[int, Any], pending_list: list,
@@ -1394,7 +1394,7 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
         open_holds = uncounted_money_text(ledger_projection)  # each uncounted part by its ledger name (P8)
         pct = (spent / limit * 100.0) if limit is not None and limit > 0 else 0.0  # a share needs a positive limit
         remaining_text = (  # no limit is named as such, never "$inf"
-            f"${float(ledger_projection.get('remaining_known_usd') or 0.0):.0f}"
+            f"${float(ledger_projection.get('remaining_known_usd') or 0.0):.{2 if month else 0}f}"
             if limit is not None
             else "no limit"
         )

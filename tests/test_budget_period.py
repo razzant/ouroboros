@@ -75,7 +75,8 @@ def test_the_forecast_never_passes_the_reset_and_says_nothing_without_a_pace():
     zone, now = "Europe/Moscow", at("2026-12-22T00:20:00+03:00")
     reset = at("2027-01-01T00:00:00+03:00")
     assert lasts_until({"01": 1000}, 5000, now, zone) == reset == next_reset(now, zone)  # enough for the month
-    assert lasts_until({}, 1e300, now, zone) == reset  # nothing spent on any complete day
+    # All of it spent today, the first day of any spending: no complete day says how fast the rest goes, and it is not "enough".
+    assert lasts_until({"22": 19.99}, 0.01, now, zone) is None and lasts_until({}, 1e300, now, zone) is None
     assert lasts_until({"01": 1000}, 0, now, zone) is None  # nothing left: the day it starts over is all there is to say
     first = at("2026-12-01T23:59:00+03:00")
     assert lasts_until({"01": 900}, 100, first, zone) is None  # the first of the month has no complete day behind it

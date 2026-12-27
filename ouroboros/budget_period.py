@@ -42,11 +42,12 @@ def lasts_until(spent: Mapping[str, Any], room: Any, now: float, zone: str) -> O
 
     ``spent`` maps the days of this month (``"08"``) to dollars; today's is not complete and says nothing of the pace.
     The answer never passes ``next_reset``, and that instant itself means the rest is enough for the month. ``None``
-    when there is nothing to forecast: no complete day yet (the first), or no room left.
+    when there is nothing to forecast: nothing spent on a complete day yet, or no room left.
     """
     room, today = float(room), int(day_key(now, zone)[-2:])
-    if today == 1 or room <= 0:
+    before = sum(float(spent.get(f"{day:02d}") or 0) for day in range(1, today))
+    if before <= 0 or room <= 0:
         return None
-    pace = sum(float(spent.get(f"{day:02d}") or 0) for day in range(1, today)) / (today - 1)
+    pace = before / (today - 1)
     reset = next_reset(now, zone)
     return now + room / pace * _DAY_SEC if pace * (reset - now) > room * _DAY_SEC else reset
