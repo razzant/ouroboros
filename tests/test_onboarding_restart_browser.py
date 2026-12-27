@@ -210,7 +210,7 @@ def test_the_linux_qualification_sees_setup_begin_and_end_in_the_one_page(setup_
                 page.route(srv.url + "/", carry)
                 page.goto(srv.url + "/", wait_until="domcontentloaded", timeout=60_000)
                 qualify["assert_setup"](told(page, "setup_visible"), port)
-                expect(page.frame_locator(".onboarding-frame").locator("#next-btn")).to_be_in_viewport(ratio=1)
+                expect(page.frame_locator(".onboarding-frame").locator('[data-sign-in="codex"]')).to_be_in_viewport(ratio=1)
                 page.screenshot(path=str(out / f"desktop-first-start-{size[0]}.png"))
                 # The keyboard is setup's: no key reaches the app under it, and Escape does not end a setup that is due.
                 assert page.evaluate("document.activeElement.className") == "onboarding-frame"
