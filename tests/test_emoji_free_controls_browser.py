@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests._task_map_shared import pick_on_map
 from tests.settings_browser_helpers import commit_row, open_settings, setting_row
 from tests.settings_section_helpers import open_extensions
@@ -180,6 +181,7 @@ def test_settings_cost_warnings_skip_review_and_authored_widget(direct_server_wi
 
         page.route('**/api/settings', save)
         # A Settings row saves itself and its result line says the server's warnings in words, no glyph.
+        close_place(page)
         page.locator('[data-nav-page="settings"]').click()
         open_settings(page, 'computer/advanced')
         line = commit_row(page, 'OUROBOROS_MAX_WORKERS', 7)
@@ -187,6 +189,7 @@ def test_settings_cost_warnings_skip_review_and_authored_widget(direct_server_wi
         result = setting_row(page, 'OUROBOROS_MAX_WORKERS').locator('[data-setting-result]')
         assert result.get_attribute('data-tone') == 'warn'
         page.screenshot(path=str(evidence / 'settings-warning.png'))
+        close_place(page)
         page.locator('[data-nav-page="dashboard"]').click()
         page.locator('[data-dashboard-tab="costs"]').click()
         # A Costs limit saves itself when its field is left; its row says the server's warnings in words.
@@ -230,6 +233,7 @@ def test_settings_cost_warnings_skip_review_and_authored_widget(direct_server_wi
         tabs = [{"skill": "emoji-own", "tab_id": "authored", "title": "Authored widget", "icon": "🦊",
                  "render": {"kind": "module", "entry": "widget.js", "height": 320, "start": "manual"}}]
         page.route('**/api/widgets', lambda r: r.fulfill(content_type='application/json', body=json.dumps({"ui_tabs": tabs})))
+        close_place(page)
         page.locator('[data-nav-page="widgets"]').click()
         facade = page.locator('[data-widget-facade]')
         facade.wait_for(state='visible')

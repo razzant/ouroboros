@@ -18,7 +18,7 @@ from __future__ import annotations
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
-from tests._shell_navigation import CROWD, NEED, open_drawer, settle
+from tests._shell_navigation import close_place, CROWD, NEED, open_drawer, settle
 from tests.test_design_system_gate_browser import seed_page, sidebar_metrics
 from tests.test_shell_interactions_browser import boot, chromium_ui, evidence, shell_ui
 
@@ -823,7 +823,7 @@ def test_extensions_keeps_its_addresses_and_stands_under_settings(shell_ui, tmp_
         page.locator('#page-skills').wait_for(state='visible')
         settle(page)
         facts['address'] = page.evaluate(CHOSEN)
-        page.locator('#primary-sidebar [data-nav-page="chat"]').click()
+        close_place(page)
         page.locator('#page-chat').wait_for(state='visible')
         page.evaluate("window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {}}))")
         page.locator('#page-skills').wait_for(state='visible')

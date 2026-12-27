@@ -13,6 +13,7 @@ import threading
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests import test_batch4_owner_controls_browser as b4
 from tests import test_ui_smoke_playwright as smoke
 from tests._owner_controls_model import ALPHA, BRAVO, _reply, _ScriptedModel
@@ -125,7 +126,7 @@ def test_sleep_lends_capacity_preserves_identity_and_owner_hold(direct_server_wi
                     record['hold_ack'] = ack.json()
                     b4._wait(lambda: b4._fence(root, ALPHA).get('state') == 'paused', 60, 'saved owner Pause')
                 else:
-                    page.locator('[data-nav-page="chat"]').click()
+                    close_place(page)
                     b4._restart_dialog(page, page.locator('[data-chat-command="restart"]'))
                     b4._owner_restart(page, url, root)
                     b4._wait(lambda: b4._task(page, url, ALPHA).get('reason_code') == 'owner_restart_hold',
@@ -174,7 +175,7 @@ def test_sleep_lends_capacity_preserves_identity_and_owner_hold(direct_server_wi
                 record['done'] = done
                 assert done['root_task_id'] == ALPHA
                 assert not load_task_result(root, ALPHA).get('continued_by')
-                page.locator('[data-nav-page="chat"]').click()
+                close_place(page)
                 expect(b4._chip(page, ALPHA)).to_have_text('Done', timeout=30_000)
                 page.screenshot(path=str(evidence / '04-same-task-finished.png'))
                 assert not errors

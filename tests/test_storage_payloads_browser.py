@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests.test_emoji_free_browser import _browser, _open, _server
 from tests.test_storage_manual_browser import COPIES, POOL, STORAGE_API, VOLUME, _no_overflow
 from tests.ui_chat_viewport_smoke import wait_drawer_closed
@@ -186,6 +187,7 @@ def drive(page, url, stub, evidence, errors):
 
     page.route(STORAGE_API, stub.answer)
     _open(page, url)
+    close_place(page)
     page.locator('[data-nav-page="dashboard"]').click()
     page.wait_for_selector("#page-dashboard")
     page.locator('[data-dashboard-tab="storage"]').click()
@@ -391,6 +393,7 @@ def test_owner_releases_one_saved_file_through_storage(direct_server_with_data, 
         page.on("request", lambda req: sent.append(req.post_data_json) if release_post(req) else None)
         _open(page, base)
         assert_readable(files)
+        close_place(page)
         page.locator('[data-nav-page="dashboard"]').click()
         page.locator('[data-dashboard-tab="storage"]').click()
         page.locator("[data-storage-door]").click()

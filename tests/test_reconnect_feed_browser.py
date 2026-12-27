@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests import test_room_work_browser as rw
 
 room_ui = rw.room_ui
@@ -226,7 +227,7 @@ def test_main_keeps_the_reload_notice_until_its_first_visible_return(room_ui, aw
     if away == "hidden":
         page.evaluate("window.showTestDocument()")
     else:
-        page.locator('[data-nav-page="chat"]').first.click()
+        close_place(page)
     page.locator(f"{MAIN} {NOTICE}").wait_for()
     settle(page)
     shown = rows(page, MAIN)
@@ -234,8 +235,9 @@ def test_main_keeps_the_reload_notice_until_its_first_visible_return(room_ui, aw
     assert sum(row["type"] == "reconnect" for row in shown) == 1
     rw.capture(page, f"restart-complete-main-return-{away}")
     # A second return and a genuine reconnect do not duplicate the owed notice.
+    close_place(page)
     page.locator('[data-nav-page="settings"]').first.click()
-    page.locator('[data-nav-page="chat"]').first.click()
+    close_place(page)
     page.evaluate(HISTORY_LANDED)
     transport.await_reconnect(transport.disconnect())
     page.wait_for_function("() => window.historyLanded > 0")

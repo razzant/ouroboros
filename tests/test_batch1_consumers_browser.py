@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests.candidate_checkout import candidate_checkout
 from tests._shared import producer_evidence_dir
 from tests.system_e2e.harness import (
@@ -432,6 +433,7 @@ UNKNOWN_CHIP = "chip.getAttribute('aria-label').startsWith('Consciousness: The s
 
 
 def _evolution_pills(page):
+    close_place(page)
     page.locator('[data-nav-page="dashboard"]').click()
     page.locator('[data-dashboard-tab="evolution"]').click()
     page.locator("#evo-campaign-chip").wait_for(state="visible", timeout=30000)  # shown once the state answered
@@ -442,7 +444,7 @@ def _evolution_pills(page):
 
 
 def _to_chat(page):
-    page.locator('[data-nav-page="chat"]').click()
+    close_place(page)
     page.locator("#page-chat.active").wait_for(timeout=15000)
 
 
@@ -842,6 +844,7 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                     assert [call["state"] for call in served_calls[c_id]] == ["settled"]
                     passed("gateway_history_logical_calls",
                            states={task: [(c["tool"], c["state"], "wait_ended" in c) for c in calls] for task, calls in served_calls.items()})
+                    close_place(page)
                     page.locator('[data-nav-page="dashboard"]').click()
                     page.locator('[data-dashboard-tab="logs"]').click()
                     page.locator(".logs-history-status[hidden]").wait_for(state="attached", timeout=60000)

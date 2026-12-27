@@ -10,6 +10,7 @@ import threading
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests._shared import answer_projects, producer_evidence_dir
 from tests._work_projection_shared import state_fields
 from tests.test_header_question_a_browser import engine_ui as engine_ui, subscription_ui as subscription_ui
@@ -107,6 +108,7 @@ def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
                 page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
                 # The owner's own press: the held row's control offers Resume, and its answer says the whole
                 # Project hold it leaves (``work_stop.resume_outcome``), promising no start and offering no action.
+                close_place(page)
                 page.locator('[data-nav-page="dashboard"]').click()
                 page.locator('[data-dashboard-tab="activity"]').click()
                 trigger = page.locator(f'[data-act="task-control"][data-id="{TASK}"]')
@@ -129,7 +131,7 @@ def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
                 assert page.request.get(url + f"/api/tasks/{TASK}").json().get("reason_code") != "saved_work_hold"
                 record("resumed", said)
                 page.screenshot(path=str(evidence / "resumed.png"), animations="disabled")
-                page.locator('[data-nav-page="chat"]').click()
+                close_place(page)
                 for label in ("waiting", "reload", "reconnect"):
                     if label == "reload":
                         page.reload(wait_until="domcontentloaded")
@@ -163,6 +165,7 @@ def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
                 # name, the one its card shows (the census row's suggested_name), never by its whole order (#2886
                 # 2a1db3425, 95c39ab23, owner seed S2).
                 name = row["suggested_name"]
+                close_place(page)
                 page.locator('[data-nav-page="dashboard"]').click()
                 page.locator('[data-dashboard-tab="activity"]').click()
                 held_row = page.locator(".activity-row").filter(has=page.locator(".activity-name", has_text=name))
@@ -183,7 +186,7 @@ def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
                 assert len(calls) == 1
                 record("recovered", {"detail": detail, "calls": len(calls),
                     "result": load_task_result(root, TASK, strict=True)})
-                page.locator('[data-nav-page="chat"]').click()
+                close_place(page)
                 _open_project(page)
                 page.wait_for_function("([id, text]) => !document.getElementById(id)?.innerText.includes(text)",
                                        arg=["project-panel", WAIT], timeout=30_000)

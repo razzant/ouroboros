@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests.settings_browser_helpers import open_settings
 from tests.settings_section_helpers import open_extensions
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, PROFILE_FRAME, capture
@@ -57,6 +58,7 @@ def test_theme_choice_reload_and_main_surfaces(subscription_ui):
         if name == 'skills':
             open_extensions(page)  # through Settings' door: it has no place in the rail (owner 24.11)
         else:
+            close_place(page)
             page.locator(f'[data-nav-page="{name}"]').click()
         page.wait_for_selector(f'#page-{name}.active')
         capture(page, f'theme-light-{name}')
@@ -191,7 +193,7 @@ def test_light_contrast_and_mounted_views_follow_the_theme(subscription_ui):
             backgroundColor:'#654321',ouroSeries:0}]}});root.append(chart);
         document.querySelector('#chat-messages').append(root);enhanceChatMarkdown(root);
     }""")
-    page.locator('[data-nav-page="chat"]').click()
+    close_place(page)
     page.wait_for_selector('#mounted-views svg')
     page.wait_for_selector('#mounted-views canvas')
     assert '#f3e8ec' in page.locator('#mounted-views').inner_html().lower()
@@ -373,6 +375,7 @@ def test_widget_chart_repaints_in_place_and_releases_its_theme_listener(subscrip
 
     # Mount: the chart is born in the palette that is painted right now.
     canvas = '#page-widgets canvas[data-widget-chart-key]'
+    close_place(page)
     page.locator('[data-nav-page="widgets"]').click()
     page.wait_for_selector('#page-widgets.active')
     dark = chart_when(f'c.data.join() === "{",".join(map(str, first))}" && c.settled')
@@ -416,6 +419,7 @@ def test_widget_chart_repaints_in_place_and_releases_its_theme_listener(subscrip
     assert page.locator('html').get_attribute('data-theme') == 'light'
     assert page.evaluate('widgetThemeListeners()') == 0
     # Remount after the switch: a fresh instance, already in the new palette.
+    close_place(page)
     page.locator('[data-nav-page="widgets"]').click()
     remounted = chart_when('!c.probe && c.settled')
     assert remounted['data'] == later
@@ -569,6 +573,7 @@ def test_module_widget_theme_retains_state_when_hidden_and_releases_on_stop(subs
     page.route('**/api/extensions/theme_probe/module/theme.js', lambda r: r.fulfill(content_type='text/javascript', body=source))
     page.goto(ui['url'])
     page.wait_for_selector('#chat-input')
+    close_place(page)
     page.locator('[data-nav-page="widgets"]').click()
     page.wait_for_selector('#page-widgets.active')
     card = page.locator('[data-widget-key="theme_probe:module"]')
@@ -587,6 +592,7 @@ def test_module_widget_theme_retains_state_when_hidden_and_releases_on_stop(subs
     assert page.evaluate("() => document.querySelector('[data-widget-key=\\\"theme_probe:module\\\"] iframe').__themeProbe === true")
     retained = card.locator('iframe').element_handle().content_frame()
     assert retained.locator('#state').inner_text() == 'light:1'
+    close_place(page)
     page.locator('[data-nav-page="widgets"]').click()
     page.wait_for_selector('#page-widgets.active')
     # The owner's Stop is the card menu's while the widget runs (the head offers Start only).
