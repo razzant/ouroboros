@@ -306,8 +306,10 @@ def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: Li
             held = _with_words(query, maybe, raw, address.path)
         except (OSError, UnicodeDecodeError):
             return "unread"
+        if not held:
+            return None
         written = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
-        return None if not held else NoteHit(address, topic, raw, written, held) if since is None or since.has(written) else "older"
+        return NoteHit(address, topic, raw, written, held) if since is None or since.has(written) else "older"
 
     unlisted: List[str] = []
     for found, gap in _side_by_side(topics, _shelves(root, unlisted)):

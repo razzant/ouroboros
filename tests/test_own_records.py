@@ -539,18 +539,16 @@ def test_where_no_more_threads_start_the_same_is_read_and_counted_once(files, mo
     root, _room = files
     many_projects(root, 40)
     (root / "projects" / "many-000" / "knowledge" / "bad.md").write_bytes(b"juniper \xff")
-    whole, start, begun = own_records.find(root, dialogue_words.parse(["juniper"]), ctx=actor(root)), threading.Thread.start, []
+    whole, start = own_records.find(root, dialogue_words.parse(["juniper"]), ctx=actor(root)), threading.Thread.start
 
-    def limited(thread):
-        begun.append(thread)
-        if len(begun) > allowed:
+    def limited(thread):  # each pool numbers its threads from nought
+        if int(thread.name.rsplit("_", 1)[1]) >= allowed:
             raise RuntimeError("can't start new thread")
         start(thread)
 
     monkeypatch.setattr(threading.Thread, "start", limited)
-    monkeypatch.setattr(own_records, "_BATCH", 1)
+    monkeypatch.setattr(own_records, "_BATCH", 1, raising=False)
     for _ in range(3):
-        begun.clear()
         assert own_records._note_hits(root, dialogue_words.parse(["juniper"]), None, gaps := []) == (whole.notes, 0)
         assert gaps == whole.gaps == ["1 note was not read"]
 
