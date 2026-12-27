@@ -778,9 +778,9 @@ or the decision changed, the START and its resources can stay held for good: no 
 finds a command that never left. A fresh unclaimed local run or thread turn create,
 credit-bearing too, closes itself if our client could not connect or gave up still writing,
 unless its replay is on record first; any other failure, and any of a replay or review
-Continue, proves nothing. A run START still open closes in the periodic pass only by its
-ended sender's answer that it never connected (`delegate_unsent_start.py`): a miss only
-opens that reading; any gap stays unknown.
+Continue, proves nothing. For an old unclaimed run the sweep also needs `scope.ephemeral`,
+the ended sender's receipt of that failure and, after a miss, the same store's final refusal
+(`delegate_unsent_start.py`). Gaps stay unknown.
 A fresh credit start checks money outside the launch lock, then controls and the
 frozen cap inside. Contention retries these checks, never the start or the POST.
 Preparation leaves a second of headroom on a narrowing clock when possible;

@@ -1,11 +1,17 @@
-"""Old local starts whose own answer shows that their create never left this computer.
+"""Old local starts whose own answer shows that their create never arrived whole.
 
 A first create that never connects, or times out before its request is fully written, closes itself
 (``claudexor_observation.tag_unsent_create``). A start recorded before that kept only its pending request: the failure's
 words went to its sender alone, and the start held its tree's Continue like a writer nobody can find. The periodic
-orphan pass settles it here from the answer its ended sender was shown, as the task's result retains that author input
-(``context_input_selection``). A missing run proves nothing and only opens this reading. A missing, foreign or
-contradictory fact, and every failure after the connection, leave the start pending with nothing written.
+orphan pass settles it here, when its folder was a temporary one, from the answer its ended sender was shown, as the
+task's result retains that author input (``context_input_selection``). A missing run proves nothing and only opens this
+reading. A missing, foreign or contradictory fact, and every other failure, leave the start pending with nothing written.
+
+That answer speaks for the first send alone, and an older build, put back since, may have sent the start again. So the
+engine that does not know the start is made to refuse it for good before anything is closed
+(``delegate_accepted.decide_unclaimed``). What such a build sent to another engine, or into a store since replaced by
+another copy, stays out of sight. That risk is accepted, never proven away: the cost stays unknown, and nothing says
+that the start never ran.
 """
 from __future__ import annotations
 
@@ -16,8 +22,8 @@ import logging
 import re
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
+from ouroboros.gateways.claudexor_observation import UNSENT_CREATE_ERRORS
 from ouroboros.tool_capabilities import load_tool_call_arguments, unique_tool_fields
-from ouroboros.transport_custody import CONNECT_PHASE
 
 log = logging.getLogger(__name__)
 
@@ -27,7 +33,7 @@ _RECEIPT_HEAD = "[CONFIGURED SESSION STARTUP / WAKE RECEIPT]\n"
 _ANSWER = {"status": "refused", "ok": False, "tool": "delegate_start", "executor": "blocked",
            "reason": "daemon_unreachable", "host_code": "TOOL_REPORTED_FAILURE"}
 _POST_FAILED = re.compile(
-    r"Claudexor control POST /v2/runs failed after \d+\.\d{3}s: (" + "|".join(CONNECT_PHASE) + ")")
+    r"Claudexor control POST /v2/runs failed after \d+\.\d{3}s: (" + "|".join(UNSENT_CREATE_ERRORS) + ")")
 # Any handle or command named beside a pending start is work that may exist.
 _WORK = ("run_id", "job_id", "run_dir", "start_admitted", "start_reported", "bound_elsewhere")
 _OTHER_WORK = (*_WORK, "invocation_id", "pending_invocation_ids")
@@ -43,7 +49,7 @@ class _Answer(NamedTuple):
     start: str  # the pending start it names
     config: str
     session: str
-    transport: str  # the error that kept its create from connecting, or ""
+    transport: str  # the error that ended its create before the request was whole, or ""
 
 
 def _object(text: str, at: int = 0) -> Tuple[Dict[str, Any], int]:
@@ -114,8 +120,8 @@ def _answers(messages: List[Dict[str, Any]]) -> Iterator[Tuple[str, Dict[str, An
             yield TOOL, asked, call or {}, {} if call is None else _object(text)[0]
 
 
-def _never_connected(answer: Dict[str, Any]) -> str:
-    """The error type that kept this answer's own create from connecting, or ''."""
+def _unsent_by(answer: Dict[str, Any]) -> str:
+    """The error type that ended this answer's own create before its request was whole, or ''."""
     if any(answer.get(key) != value for key, value in _ANSWER.items()) or any(answer.get(key) for key in _OTHER_WORK):
         return ""
     told = _POST_FAILED.fullmatch(str(answer.get("detail") or ""))
@@ -137,18 +143,26 @@ def _shown(root: str, task_id: str, ref: str) -> Tuple[Any, Tuple[_Answer, ...]]
     return attempt, tuple(
         _Answer(basis, call.get("task_attempt", attempt), not asked.get("prompt"), asked.get("access"),
                 *(str(answer.get(name) or "") for name in (
-                    "pending_invocation_id", "config_fingerprint", "selected_subagent_id")), _never_connected(answer))
+                    "pending_invocation_id", "config_fingerprint", "selected_subagent_id")), _unsent_by(answer))
         for basis, asked, call, answer in _answers(source["selected_messages"]))
+
+
+def _temporary(scope: Any) -> bool:
+    """Exactly the scope of a folder no project was registered for (``tools/delegate``). The engine keeps its commands in
+    one place, whatever becomes of the folder's path. A registered folder's start is looked up in the project its path
+    names today, which may not be the one that took it: such a start stays pending, whatever its row says of it."""
+    root = scope.get("root") if isinstance(scope, dict) else None
+    return (isinstance(root, str) and root != "" and scope.get("ephemeral") is True
+            and scope == {"kind": "project", "root": root, "ephemeral": True})
 
 
 def _original(txn: Any, key: str) -> Optional[Tuple[Dict[str, Any], int]]:
     """``(request event, its ordinal)`` of an ordinary local start still open as its first sender left it, else None.
 
-    Such a row names the store its handshake saw and no admitting store. The builds that record the first, 7.11.0 and
-    later, never send that start again, by a retry or a sweep (``delegate_pending.replay_store_unproven``). An older
-    build, put back after that create, may send it again and leaves no mark that is read here. A second request on
-    record (``delegate_invocation.REPLAYED``) rules the start out: its run may be at work whatever the first create
-    met."""
+    Such a row names the store its handshake saw, no admitting store and no registered project. The builds that record
+    the first, 7.11.0 and later, never send that start again, by a retry or a sweep
+    (``delegate_pending.replay_store_unproven``). One that is on record as sent again (``delegate_invocation.REPLAYED``)
+    is ruled out: its run may be at work whatever the first create met."""
     from ouroboros.delegate_continuation import open_pending_request
     from ouroboros.delegate_engine_claims import opted_in
     from ouroboros.delegate_invocation import REPLAYED
@@ -160,7 +174,8 @@ def _original(txn: Any, key: str) -> Optional[Tuple[Dict[str, Any], int]]:
     record, request = pair
     facts, ordinal = txn.get_row("custody_open", f"invocation:{key}"), record.get("request_ordinal")
     if (record.get(REPLAYED) or opted_in(record) or opted_in(request) or not address(request) or recorded_ref(request)
-            or any(request.get(name) for name in ("continuation_of", "capture_id", "thread_id", "daemon_store_id"))
+            or any(request.get(name) for name in ("continuation_of", "capture_id", "thread_id", "daemon_store_id",
+                                                  "project_id", "project_owned", "project_resolution"))
             or any(facts.get(name) for name in ("containment_fault", "remote_start_phase"))
             or request.get("store_identity_unproven") is not True
             or not all((ordinal, *(request.get(name) for name in ("event_id", "request_ref", "handshake_store_id"))))):
@@ -211,12 +226,12 @@ def _sender_ended(request: Dict[str, Any], row: Dict[str, Any], launched: bool) 
 
 
 def _proof(drive_root: Any, request: Dict[str, Any], ordinal: int) -> Optional[Dict[str, Any]]:
-    """What its proof adds to this request's closing row, or None: the typed proof that its own create never connected
-    and, for a start of the work order, the effort of its frozen row. The work order's first start is answered by the
-    startup receipt in the task's first retained input, any start its model made by the call's result in the last one.
-    Exactly one answer may speak of it, given in the attempt that ended. A start of the work order must be the session
-    frozen on the task's row, which its answer names at the access its call asked for; any other start must have brought
-    its own prompt."""
+    """What its proof adds to this request's closing row, or None: the typed proof that its own create never arrived
+    whole, when that was and, for a start of the work order, the effort of its frozen row. The work order's first start is
+    answered by the startup receipt in the task's first retained input, any start its model made by the call's result in
+    the last one. Exactly one answer may speak of it, given in the attempt that ended. A start of the work order must be
+    the session frozen on the task's row, which its answer names at the access its call asked for; any other start must
+    have brought its own prompt."""
     from ouroboros.delegate_bootstrap_identity import assigned, read_identity
     from ouroboros.process_scope import task_scope_path
     from ouroboros.subagent_history import execution_identity, snapshot_handle
@@ -258,44 +273,53 @@ def _proof(drive_root: Any, request: Dict[str, Any], ordinal: int) -> Optional[D
             return None
         return {"unsent_proof": {"transport": told.transport, "basis": basis, "source_ref": kept[0],
                                  "request_event_id": request["event_id"], "request_ordinal": ordinal},
+                "occurred_at": request["ts"],
                 **({"row_effort": execution_identity(frozen)["effort"]} if frozen is not None else {})}
     return None
 
 
 def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any],
-                          looked: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Close a pending start whose ended sender was told that its create never connected; None leaves it as it was.
+                          looked: Dict[str, Any]) -> Optional[Tuple[Any, Dict[str, Any]]]:
+    """Have the engine decide a pending start whose ended sender was told that its create never arrived whole:
+    ``(custody, receipt)`` of ``delegate_accepted.decide_unclaimed``, or None without that proof.
 
     ``record`` carries the start's resolved body, ``looked`` this pass's read of the store its handshake saw: a found
     command, another store or no read is a veto, and a miss is no proof. The proof is read outside every custody
-    lock, and its one closing row lands only while ``unsent_admits`` still finds that very request."""
-    from ouroboros import delegate_custody as custody
+    lock. That very request must still be open when the engine is asked to refuse it, and again when its one closing
+    row lands (``unsent_admits``). Where the engine cannot decide, the start stays pending and nothing is sent."""
     from ouroboros import store
-    from ouroboros.delegate_engine_claims import closing_facts
+    from ouroboros.delegate_accepted import decide_unclaimed
+    from ouroboros.subagent_history import session_request_facts
 
     key, body = record["invocation_id"], record["request"]
     if (looked.get("lookup") != "not_found" or any(looked.get(name) for name in _WORK) or not looked.get("store_id")
-            or looked["store_id"] != record.get("handshake_store_id")
+            or looked["store_id"] != record.get("handshake_store_id") or not _temporary(body.get("scope"))
             or any(body.get(name) for name in ("_thread_id", "_use_thread", "continueFrom"))):
         return None
-    try:
+
+    def original():
         with store.open_store(drive_root, write=False) as txn:
-            found = _original(txn, key)
+            return _original(txn, key)
+
+    def still():
+        try:
+            return original() == found
+        except (OSError, RuntimeError):
+            return False
+
+    try:
+        found = original()
         if (found is None or found[0]["request_ref"] != record.get("request_ref")
                 or (proven := _proof(drive_root, *found)) is None):
             return None
-        task_id = found[0]["task_id"]
-        with custody.actor_decision_lock(drive_root, task_id):
-            facts = custody.invocation_record(drive_root, key) or {}
-            if not custody.emit(drive_root, custody.START_FAILED, {
-                    **closing_facts(gateway, key, _ANSWER["reason"], facts), **proven,
-                    "occurred_at": facts.get("requested_at")}):
-                return None
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
         log.debug("The pending start %s keeps its unknown outcome: its answer could not be read", key, exc_info=True)
         return None
-    return {"invocation_id": key, "task_id": task_id, "action": "invocation_closed", "reason": _ANSWER["reason"],
-            "lookup": looked["lookup"], "store_id": looked["store_id"], "unsent_proof": proven["unsent_proof"]}
+    # The pending row's reader drops when the start was asked for, and its closing row says whose start it was.
+    return decide_unclaimed(drive_root, gateway, {**record, "requested_at": proven["occurred_at"]}, looked, still, **{
+        **session_request_facts(body, selected_subagent_id=record.get("selected_subagent_id", ""), task_id=record["task_id"],
+                                route=record.get("route", ""), processing=record.get("processing") or {},
+                                row_processing=record.get("row_processing")), **proven})
 
 
 __all__ = ["settle_answered_start", "unsent_admits"]

@@ -390,7 +390,7 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
 
 
 def decide_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], read: Dict[str, Any],
-                     still: Optional[Callable[[], bool]] = None) -> Tuple[Any, Dict[str, Any]]:
+                     still: Optional[Callable[[], bool]] = None, **proof: Any) -> Tuple[Any, Dict[str, Any]]:
     """Have the engine decide an UNCLAIMED start its lookup (READ) left unknown, for a caller that proved nobody is left to
     send it (#5843): ``(custody, receipt)``, READ's own where nothing can be decided here.
 
@@ -399,8 +399,9 @@ def decide_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], read
     and refuses that request too, should it still arrive (it keeps a refusal for weeks). That closes the start, and nobody
     here sends it again; its cost stays unknown, for the store may have forgotten a run that ended. Accepted after all, the
     claim names the run. The controls, and STILL, the caller's own proof, are asked right before the decision, which cannot
-    be taken back. Only the store the start was recorded for can say so, and only of a thread's turn or a run in a scope of
-    its own: a registered folder is looked up by its path, which another project may have taken since.
+    be taken back; PROOF, the facts of it, goes on the closing row. Only the store the start was recorded for can say so,
+    and only of a thread's turn or a run in a scope of its own: a registered folder is looked up by its path, which another
+    project may have taken since.
 
     A request over ``ENGINE_POST_BODY_BYTES`` that the engine refuses to read was never accepted: each release has had that
     one bound, for a create and a lookup alike. Neither rule holds for a remote engine, which was sent a staged copy, not
@@ -434,7 +435,7 @@ def decide_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], read
     receipt = {**claim, **(decision or {})}
     if receipt.get("status") in claims._CLOSED:
         return None, close_unclaimed(drive_root, gateway, record, f"engine_claim_{receipt['status']}", receipt,
-                                     basis="a claim issued for this start after the engine did not know it")
+                                     basis="a claim issued for this start after the engine did not know it", **proof)
     if receipt.get("status") in claims._NO_HANDLE:
         return None, {**read, "reason": "accepted_start_unbound", "claim_resolution": claims.resolution(receipt)}
     if receipt.get("status") == "accepted" and (looked := claims._looked(gateway, claim, decision)).bindable:

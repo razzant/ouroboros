@@ -1,17 +1,20 @@
 """Old local starts close from the answer their own ended sender was shown (``delegate_unsent_start``).
 
-An older build kept a create that never connected as a pending start and told only its sender why. Here that build is
-production code without the proof it lacked (``tag_unsent_create``): the real bootstrap or tool meets a connection
-that is never made, the host shows its answer to the model, keeps that input and ends the task. Then the sweep decides.
+An older build kept a create that never arrived whole as a pending start and told only its sender why. Here that build
+is production code without the proof it lacked (``tag_unsent_create``): the real bootstrap or tool meets a connection
+that is never made, or is cut under the request, the host shows its answer to the model, keeps that input and ends the
+task. Then this build's sweep has the engine refuse the start for good, and closes it.
 """
 from __future__ import annotations
 
 import contextlib
 import contextvars
 import copy
+import dataclasses
 import hashlib
 import json
 import os
+import pathlib
 import subprocess
 import threading
 from types import SimpleNamespace
@@ -19,15 +22,18 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from ouroboros import config
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_custody_current as current
 from ouroboros import delegate_unsent_start as unsent
+from ouroboros.gateways import claudexor_metadata
 from tests import _delegated_transport_shared as transport
 from tests._budget_pause_exact_helpers import _install_queue
 from tests._delegated_transport_shared import _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._helper_owner_words_shared import _session_row, _settings
 from tests._owner_continue_helpers import NONCE, _interrupted
 from tests._store_shared import read_result, seed_result
+from tests.test_delegate_engine_claims import BASE, NOW, ClaimEngine
 
 ROOT, CHILD = "pred-1", "helper-1"
 HEAD = "[CONFIGURED SESSION STARTUP / WAKE RECEIPT]\n"
@@ -35,6 +41,44 @@ ARGS = {"subagent_id": "saved-session", "prompt": "Summarize the layout."}
 RECORD = "_tool_result_record"
 # What an installed build told such a sender, kept here byte for byte: those answers are no longer written.
 INSTALLED = "Claudexor control POST /v2/runs failed after 5.005s: ConnectTimeout"
+CUT = INSTALLED.replace("5.005s: ConnectTimeout", "60.005s: WriteTimeout")  # the same words of the other failure
+
+
+class _Engine(ClaimEngine):
+    """An engine that takes a scope it registers nowhere, and lets a session write. The release the older build ran on keeps
+    no start claims; ``restarted`` in a later one it does and, like the real one, answers a repeated issue with the same claim."""
+
+    version = config.CLAUDEXOR_DELEGATED_WORKSPACE_ROOT_MIN_VERSION
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.support, self.refuse_issue = False, None
+
+    def restarted(self, *, support=True):
+        """Its next process has a descriptor of its own, by which its catalog is read again."""
+        descriptor = pathlib.Path(self.endpoint.descriptor_path)
+        descriptor.write_text(json.dumps({"claims": support}), encoding="utf-8")
+        self.endpoint = dataclasses.replace(self.endpoint, descriptor_identity=claudexor_metadata.descriptor_stamp(descriptor))
+        self.support = support
+
+    def __call__(self, request):
+        path, held = request.url.path, self.pending.get(request.headers.get("Idempotency-Key"))
+        if path == "/v2/handshake":
+            return httpx.Response(200, json={"protocolMajor": transport.CLAUDEXOR_PROTOCOL_MAJOR, "compatible": True,
+                                             "engine": {"version": self.version}, **self._named(request)})
+        if path == "/v2/agent-capabilities":
+            return httpx.Response(200, json={"harnesses": [{"id": "some-route", "enabled": True, "status": self.health,
+                                                            "accessProfilesSupported": ["readonly", "workspace_write", "full"]}]})
+        if path == "/v2/trust":
+            root = request.url.params["repoRoot"]
+            return httpx.Response(200, json={"entries": [{"repoRoot": root, "path": f"{root}/trust.yaml",
+                                                          "allowFullAccess": True, "accessDefault": "workspace_write"}]})
+        if path == BASE + "/runs" and (held or self.refuse_issue):
+            self.claim_requests.append(path)
+            if self.refuse_issue:
+                return httpx.Response(400, json={"code": self.refuse_issue, "message": "no claim", "retryable": False})
+            return httpx.Response(200, json={**held["echo"], "state": "settled" if held["sealed"] else "open", "issuedAt": NOW})
+        return super().__call__(request)
 
 
 def _asked(call, args, name="delegate_start"):
@@ -57,17 +101,33 @@ def _called(sender, name, args, call="call-1"):
     return rows
 
 
-def _helper(root, monkeypatch, failure=None, *, engine_class=transport.Engine, access="readonly", effort="low", attempt=1,
-            **serving):
-    """A running helper of an interrupted tree, frozen on a session row. Its first create meets ``failure``, by default
-    a connection never made; ``boot`` is the host's own first start of its work order."""
+def _own_copy(root, monkeypatch, ctx, copies):
+    """The helper's own private copy of its worktree, made and recorded as admission does it; its writers work in place."""
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.subagent_worktrees import provision_worktree
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))  # where that copy's record is looked for
+    copy = provision_worktree(repo_dir=ctx.workspace_root, task_id=CHILD, worktree_root=copies, data_dir=root,
+                              source_is_system_repo=False).path
+    constraint = {"mode": "acting_subagent", "surface": "self_worktree", "write_root": copy}
+    ctx.workspace_root, ctx.task_constraint = copy, normalize_task_constraint(constraint)
+    ctx.task_metadata["workspace_copy"] = {"execution_root": copy, "source_is_system_repo": False}
+    return {"workspace_root": copy, "task_constraint": constraint}
+
+
+def _helper(root, monkeypatch, failure=None, *, registered=False, engine_class=None, access="readonly", effort="low",
+            attempt=1, **serving):
+    """A running helper of an interrupted tree, frozen on a session row. Its session's folder is one made for this task
+    alone, its scratch or, to write, its own copy, which the engine registers nowhere; ``registered``, a lasting one.
+    Its first create meets ``failure``, by default a connection never made; ``boot`` is the host's own first start of its
+    work order."""
     from ouroboros import delegate_registration_policy
     from ouroboros import subagent_bootstrap as bootstrap
     from ouroboros import subagent_runtime as runtime
     from ouroboros.task_results import write_task_result
     from ouroboros.tools import delegate
 
-    monkeypatch.setattr(transport, "Engine", engine_class)
+    monkeypatch.setattr(transport, "Engine", engine_class or (_Registering if registered else _Engine))
     # What the process learns of this engine's registration answer must not reach the next test's engine.
     monkeypatch.setattr(delegate_registration_policy, "_CREATED_REPORTED", {})
     registry, engine = transport._delegating(root, monkeypatch, **serving)
@@ -76,14 +136,18 @@ def _helper(root, monkeypatch, failure=None, *, engine_class=transport.Engine, a
     monkeypatch.setattr(runtime, "runtime_subagent_settings", lambda **_: settings)
     monkeypatch.setattr(delegate, "prepare_delegate_start_actor", runtime.prepare_delegate_start_actor)
     ctx, family = registry._ctx, {"root_task_id": ROOT, "parent_task_id": ROOT}
-    ctx.task_id, ctx.task_attempt, ctx.task_metadata = CHILD, attempt, dict(family)
+    ctx.task_id, ctx.task_attempt, ctx.task_metadata, placed = CHILD, attempt, dict(family), {}
     if access != "readonly":  # it owns a worktree, and its session works in a private copy of that
-        monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(root.parent / f"copies-{root.name}"))
+        copies = str(root.parent / f"copies-{root.name}")
+        monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", copies)
         own = transport._delegating_ctx(root, acting=True, task_id=CHILD)
         ctx.task_constraint, ctx.workspace_root, ctx.workspace_mode = (
             own.task_constraint, own.workspace_root, own.workspace_mode)
+        placed = {} if registered else _own_copy(root, monkeypatch, ctx, copies)
+    elif not registered:
+        ctx.task_metadata["resource_intent"] = {"kind": "explicit_none"}
     _interrupted(root, ROOT)
-    write_task_result(root, CHILD, "running", task_attempt=attempt, **family)
+    write_task_result(root, CHILD, "running", task_attempt=attempt, **family, **placed)
     snapshot, _ = runtime.select_subagent_snapshot(settings, subagent_id="saved-session")
     engine.unreached = failure or httpx.ConnectTimeout("no connection")
     task = {"id": CHILD, "configured_subagent": snapshot, "task_contract": {"objective": "Summarize the layout."}}
@@ -105,6 +169,7 @@ def _sender(root, monkeypatch, failure=None, *, called=None, **options):
             shown += _called(sender, *called)
         else:
             bootstrap.append_startup_receipt(sender.ctx, shown, sender.boot())
+    assert [row["definite"] for row in transport._rows(root, custody.START_FAILED)] == [False]  # all that build recorded
     return _held(sender, shown)
 
 
@@ -137,7 +202,8 @@ def _kept(sender, *views, attempt=1):
 
 
 def _ended(sender, *views, attempt=1, **fields):
-    """The helper's own executor ends it; by default its model saw the start's answer and then called once more."""
+    """The helper's own executor ends it; by default its model saw the start's answer and then called once more. From
+    here on this build runs, on an engine that keeps start claims."""
     from ouroboros.task_results import write_task_result
 
     later = [*sender.shown, *_turn("call-9", {"retry_of": sender.key}, _lookup_answer(sender))]
@@ -145,6 +211,7 @@ def _ended(sender, *views, attempt=1, **fields):
     write_task_result(sender.root, CHILD, "completed", **{
         "_terminal_observed": True, "result": "No session was started.", "task_attempt": attempt, **sender.row,
         "review_evidence": {"historical_author_inputs": kept}, **fields})
+    sender.engine.restarted()
     return sender
 
 
@@ -165,18 +232,24 @@ def _receipt(sender, **startup):
 
 
 def _closed_once(sender, basis, failure="ConnectTimeout"):
-    """One sweep closed the start with its proof, sent nothing, and the next one finds nothing to do."""
-    creates = list(sender.engine.creates)
+    """One sweep had the engine refuse the start for good and closed it with its proof, sent nothing, and the next one
+    finds nothing to do. What an older build may have sent elsewhere stays unknown, and so does the cost."""
+    creates, decided = list(sender.engine.creates), len(sender.engine.settle_requests)
     [closed] = [outcome for outcome in transport._sweep(sender.root, sender.engine) if "invocation_id" in outcome]
-    assert (closed["invocation_id"], closed["action"], closed["reason"], closed["lookup"], closed["store_id"]) == (
-        sender.key, "invocation_closed", "daemon_unreachable", "not_found", sender.engine.store), closed
-    *unknown, row = transport._rows(sender.root, custody.START_FAILED, sender.key)  # the older build's own came first
+    assert (closed["invocation_id"], closed["action"], closed["reason"]) == (
+        sender.key, "invocation_closed", "engine_claim_refused"), closed
+    assert closed["claim_resolution"]["cost_kind"] == "unknown" and "definitely_unrun" not in closed, closed
+    assert sender.engine.settle_requests[decided:] == [(sender.key, None)] and sender.engine.pending[sender.key]["sealed"]
+    *earlier, row = transport._rows(sender.root, custody.START_FAILED, sender.key)
     [request] = transport._rows(sender.root, custody.START_REQUESTED, sender.key)
-    assert unknown and not any(old["definite"] or "unsent_proof" in old for old in unknown)
+    assert not any(old["definite"] or "unsent_proof" in old for old in earlier)
     proof = row["unsent_proof"]
-    assert row["definite"] is True and not row["run_id"] and proof == closed["unsent_proof"]
+    assert row["definite"] is True and not row["run_id"] and row["start_sent"] is True
+    assert (row["engine_claim_receipt"]["status"], row["engine_claim_receipt"]["store_id"]) == ("refused", sender.engine.store)
     assert row["occurred_at"] == request["ts"]  # its history is dated by the start, not by this pass
     assert (proof["transport"], proof["basis"], proof["request_event_id"]) == (failure, basis, request["event_id"])
+    unpriced = current.task_snapshot(sender.root, CHILD, include_closed_cost=True)["closed_unpriced"]
+    assert [owed[0] for owed in unpriced] == [sender.key]
     assert custody.invocation_record(sender.root, sender.key)["state"] == "failed_definite"
     assert custody.invocation_record(sender.root, sender.key, rows=custody.custody_rows(sender.root))["state"] == "failed_definite"
     rows = custody.custody_rows(sender.root)
@@ -192,28 +265,52 @@ def _requested_again(sender):
     return custody.record_start_requested(sender.root, **again)
 
 
-def _untouched(sender, rows, **sweep):
-    """A sweep that settles nothing: the start stays pending, no row is written and nothing is sent."""
+def _untouched(sender, rows, *, asked=0, claims=True, **sweep):
+    """A sweep that settles nothing: the start stays pending, no row is written and nothing is sent. The engine, which
+    would refuse it for good if it keeps ``claims``, was not even asked to, or ``asked`` that many times."""
+    before = len(sender.engine.claim_requests)
     outcomes = transport._sweep(sender.root, sender.engine, **sweep)
     assert "invocation_closed" not in {outcome["action"] for outcome in outcomes}, outcomes
+    assert (len(sender.engine.claim_requests) - before, sender.engine.support) == (asked, claims), sender.engine.claim_requests
     assert custody.invocation_record(sender.root, sender.key)["state"] == "pending"
     assert custody.custody_rows(sender.root) == rows and not _sent(sender)
+    return outcomes
 
 
-def test_an_old_writer_that_never_connected_closes_from_its_receipt_and_frees_the_held_continue(tmp_path, monkeypatch):
-    """The reported wait: a helper with write access, its private copy and its registration made, never reached the
-    engine, and its interrupted tree's Continue waits for a writer nobody can find. The words are an installed build's.
-    Once the start is closed, the ordinary recheck releases that same Continue. Its row names no effort of its own, and
-    the receipt says so again, although an older build's retry had put there the level its session was asked for."""
+def _as_recorded(sender, body=None, **facts):
+    """The still open start as if its request had named these facts, and stored this body, from the beginning."""
+    from ouroboros import store
+    from ouroboros.delegate_invocation import INVOCATIONS
+    from ouroboros.observability import write_blob
+
+    if body is not None:
+        facts["request_ref"] = write_blob(sender.root, body, kind="json")
+    with store.open_store(sender.root, write=True) as txn:
+        for kept, key in (("custody_open", f"invocation:{sender.key}"), (INVOCATIONS, sender.key)):
+            row = txn.get_row(kept, key)
+            txn.put_row(kept, key, {**row, "request": {**row["request"], **facts}})
+
+
+@pytest.mark.parametrize(("failure", "said"), [(httpx.ConnectTimeout, INSTALLED), (httpx.WriteTimeout, CUT)],
+                         ids=["never connected", "cut under the request"])
+def test_an_old_writer_whose_create_never_arrived_whole_closes_and_frees_the_held_continue(tmp_path, monkeypatch, failure, said):
+    """The reported wait: a helper with full access was to work in its own private copy, its create never arrived whole,
+    and its interrupted tree's Continue waits for a writer nobody can find. The words are an installed build's. The row
+    calls the project persistent and lists registrations of other folders, as that build wrote it, yet its own folder has
+    none. Once the start is closed, the ordinary recheck releases that same Continue, once. Its row names no effort of its
+    own, and the receipt says so again, although an older build's retry had put there the level its session was asked for."""
     from ouroboros.subagent_history import record_last_delegation, subagent_last_delegation
     from supervisor.continuation_admission import admit_continuation, recheck_held_continuations
 
     _install_queue(tmp_path, monkeypatch)
-    sender = _sender(tmp_path, monkeypatch, engine_class=_Registering, access="workspace_write", effort="")
-    start = custody.invocation_record(tmp_path, sender.key)
-    assert start["request"]["access"] == "workspace_write" and start["snapshot_id"] and start["request"]["effort"]
-    assert start["project_owned"] and start["project_persistent"] is False
-    _ended(sender, _receipt(sender, detail=INSTALLED))
+    sender = _sender(tmp_path, monkeypatch, failure("its own failure"), access="full", effort="")
+    start, own = custody.invocation_record(tmp_path, sender.key), sender.ctx.workspace_root
+    assert start["request"]["scope"] == {"kind": "project", "root": own, "ephemeral": True}
+    assert start["request"]["access"] == "full" and start["request"]["execution"]["workspaceRoot"] == own
+    assert (start["project_id"], start["project_owned"], start["project_persistent"], start["snapshot_id"]) == ("", False, True, "")
+    assert start["request"]["effort"]
+    _as_recorded(sender, registration_links=["another folder's registration"])
+    _ended(sender, _receipt(sender, detail=said))
     ack = admit_continuation(ROOT, action_nonce=NONCE)
     assert ack["ok"] and ack["held"] and [row["invocation_id"] for row in ack["blockers"]] == [sender.key], ack
     assert recheck_held_continuations() == []
@@ -224,11 +321,11 @@ def test_an_old_writer_that_never_connected_closes_from_its_receipt_and_frees_th
         invocation_id=sender.key, identity={**unknown["identity"], "effort": start["request"]["effort"]})
     retried = subagent_last_delegation(tmp_path)["latest_by_subagent"]["saved-session"]
     assert retried["failure_code"] == "retried" and retried["identity"]["effort"] == start["request"]["effort"]
-    closing = _closed_once(sender, unsent.STARTUP)
+    closing = _closed_once(sender, unsent.STARTUP, failure.__name__)
     assert recheck_held_continuations() == [ack["successor_task_id"]]
-    assert recheck_held_continuations() == [] and not custody.open_runs(tmp_path)
-    last = subagent_last_delegation(tmp_path)["latest_by_subagent"]["saved-session"]
-    assert (last["invocation_id"], last["outcome"], last["failure_code"]) == (sender.key, "not_started", "daemon_unreachable")
+    assert recheck_held_continuations() == [] and not custody.open_runs(tmp_path) and not sender.engine.commands
+    last = subagent_last_delegation(tmp_path)["latest_by_subagent"]["saved-session"]  # over, never said to have not run
+    assert (last["invocation_id"], last["outcome"], last["failure_code"]) == (sender.key, "unknown", "engine_claim_refused")
     assert last["identity"] == unknown["identity"] and last["identity"]["effort"] == ""
     assert closing["effort"] == start["request"]["effort"] and last["occurred_at"] == closing["occurred_at"]
 
@@ -269,7 +366,7 @@ def test_a_process_whose_signal_was_denied_holds_the_start_and_the_continue_unti
         return lambda pids, **_kw: {pid: process_census._Identity(state, birth, pid) for pid in pids}
 
     _install_queue(tmp_path, monkeypatch)
-    sender = _sender(tmp_path, monkeypatch, engine_class=_Registering, access="workspace_write")
+    sender = _sender(tmp_path, monkeypatch, access="workspace_write")
     with _outlived(sender, monkeypatch) as child:
         scope, rows = read_result(tmp_path, CHILD)["process_scope"], custody.custody_rows(tmp_path)
         assert scope["settled"] is True and not scope["survivors"], scope
@@ -301,7 +398,7 @@ def test_what_its_task_was_told_to_keep_holds_the_continue_only_as_it_does_witho
     from supervisor.continuation_admission import admit_continuation, recheck_held_continuations
 
     _install_queue(tmp_path, monkeypatch)
-    sender = _sender(tmp_path, monkeypatch, engine_class=_Registering, access="workspace_write")
+    sender = _sender(tmp_path, monkeypatch, access="workspace_write")
     with _outlived(sender, monkeypatch, service=service, metadata={"service_teardown": "keep"}) as child:
         kept = read_result(tmp_path, CHILD).get("process_scope")
         assert kept is None if service else kept["kept_by_service_teardown"] is True, kept
@@ -314,53 +411,128 @@ def test_what_its_task_was_told_to_keep_holds_the_continue_only_as_it_does_witho
     assert recheck_held_continuations() == ([ack["successor_task_id"]] if service else [])
 
 
+@pytest.mark.parametrize("registered", [False, True], ids=["temporary folder", "lasting folder"])
 @pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.WriteTimeout])
-def test_the_same_start_closes_itself_on_this_build_and_nothing_waits_for_it(tmp_path, monkeypatch, failure):
-    """The failure proves itself at once: the helper ends unrun without a model turn, and the tree's Continue starts."""
+def test_the_same_start_closes_itself_on_this_build_and_nothing_waits_for_it(tmp_path, monkeypatch, failure, registered):
+    """The failure proves itself at once, whatever the folder: the helper ends unrun without a model turn, and the
+    tree's Continue starts."""
     from ouroboros.task_results import write_task_result
     from supervisor.continuation_admission import admit_continuation
 
     _install_queue(tmp_path, monkeypatch)
-    helper = _helper(tmp_path, monkeypatch, failure("its own failure"))
+    helper = _helper(tmp_path, monkeypatch, failure("its own failure"), registered=registered)
     assert helper.boot() == "" and helper.ctx._configured_startup_refusal["reason"] == "daemon_unreachable"
     [request] = transport._rows(tmp_path, custody.START_REQUESTED)
+    assert (request["project_id"], request["project_owned"]) == (("prj-1", True) if registered else ("", False))
     assert custody.invocation_record(tmp_path, request["invocation_id"])["state"] == "failed_definite"
     write_task_result(tmp_path, CHILD, "failed", _terminal_observed=True, result="No session was started.", **helper.row)
     ack = admit_continuation(ROOT, action_nonce=NONCE)
     assert ack["ok"] and not ack.get("held") and not ack.get("blockers"), ack
+    transport._sweep(tmp_path, helper.engine)  # the duty that releases a registration belongs to this pass
     rows = custody.custody_rows(tmp_path)
     assert transport._sweep(tmp_path, helper.engine) == [] and custody.custody_rows(tmp_path) == rows
     assert not helper.engine.creates
 
 
-def test_a_cut_start_whose_own_closing_row_is_lost_stays_unknown_and_its_continue_waits(tmp_path, monkeypatch):
-    """Without that row nothing on record says that the command was never whole, and the sweep takes an ended sender's
-    answer only for a connection that was never made. The start stays open with its private copy and its registration,
-    its tree's Continue waits, and nothing is sent again."""
-    from ouroboros import subagent_bootstrap as bootstrap
-    from ouroboros import subagent_worktrees
-    from supervisor.continuation_admission import admit_continuation, recheck_held_continuations
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.WriteTimeout])
+def test_the_registration_a_start_made_is_released_only_once_the_start_is_closed(tmp_path, monkeypatch, failure):
+    """This build's start closes itself and lets go of what it had registered. An old one, left open, keeps the
+    registration its run would need."""
+    closed, left = (tmp_path / name for name in ("closed", "left"))
+    closed.mkdir(), left.mkdir()
+    helper = _helper(closed, monkeypatch, failure("its own failure"), registered=True)
+    assert helper.boot() == ""
+    [row] = transport._rows(closed, custody.START_FAILED, definite=True)
+    assert row["project_id"] == "prj-1" and helper.engine.released == ["prj-1"] and not helper.engine.projects
+    assert transport._sweep(closed, helper.engine) == [] and not current.owed_registrations(closed)
 
-    _install_queue(tmp_path, monkeypatch)
-    sender = _helper(tmp_path, monkeypatch, httpx.WriteTimeout("its own failure"), engine_class=_Registering,
-                     access="workspace_write")
+    sender = _ended(_sender(left, monkeypatch, failure("its own failure"), registered=True))
+    _untouched(sender, custody.custody_rows(left))
+    assert list(sender.engine.projects) == ["prj-1"] and not sender.engine.released
+
+
+def test_a_cut_start_whose_own_closing_row_is_lost_closes_like_an_old_one(tmp_path, monkeypatch):
+    """This build's sender is told the same words, and its next pass goes by them where its own row could not be written."""
+    from ouroboros import subagent_bootstrap as bootstrap
+
+    sender = _helper(tmp_path, monkeypatch, httpx.WriteTimeout("its own failure"), access="workspace_write")
     shown = [{"role": "system", "content": "You are a helper."}, {"role": "user", "content": "Summarize the layout."}]
     emit = custody.emit
     with monkeypatch.context() as lost:
         lost.setattr(custody, "emit", lambda root, kind, row, **kw: not row.get("definite") and emit(root, kind, row, **kw))
         bootstrap.append_startup_receipt(sender.ctx, shown, sender.boot())
     _ended(_held(sender, shown))
+    assert not transport._rows(tmp_path, custody.START_FAILED, sender.key, definite=True)
+    _closed_once(sender, unsent.STARTUP, "WriteTimeout")
+
+
+@pytest.mark.parametrize("engine_version", [config.CLAUDEXOR_DELEGATED_MARKER_MIN_VERSION, _Engine.version],
+                         ids=["its own registration", "a person's project"])
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.WriteTimeout])
+def test_an_old_start_in_a_registered_folder_stays_unknown_and_its_continue_waits(tmp_path, monkeypatch, failure, engine_version):
+    """The engine looks such a start up by its folder's path, in the project that path names today: a miss may be another
+    project's, and the engine would refuse the start there. So the same words of the same ended sender settle nothing, also
+    once the folder is registered anew. The private copy and the registration stay, and the tree's Continue waits."""
+    from ouroboros import subagent_worktrees
+    from supervisor.continuation_admission import admit_continuation, recheck_held_continuations
+
+    _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(_Registering, "version", engine_version)
+    sender = _ended(_sender(tmp_path, monkeypatch, failure("its own failure"), registered=True, access="workspace_write"))
+    start, persistent = custody.invocation_record(tmp_path, sender.key), engine_version == _Engine.version
+    assert start["request"]["scope"].keys() == {"kind", "root"} and start["project_id"] == "prj-1"
+    assert start["project_owned"] and start["project_persistent"] is persistent
     ack = admit_continuation(ROOT, action_nonce=NONCE)
     assert ack["held"] and [row["invocation_id"] for row in ack["blockers"]] == [sender.key], ack
-    _untouched(sender, custody.custody_rows(tmp_path))
-    assert recheck_held_continuations() == []
-    kept = subagent_worktrees.find_execution_snapshot(custody.invocation_record(tmp_path, sender.key)["snapshot_id"])
+    rows = custody.custody_rows(tmp_path)
+    _untouched(sender, rows)
+    kept = subagent_worktrees.find_execution_snapshot(start["snapshot_id"])
     assert os.path.isdir(kept["path"]) and list(sender.engine.projects) == ["prj-1"] and not sender.engine.released
+    sender.engine.projects = {"prj-9": sender.engine.projects["prj-1"]}
+    _untouched(sender, rows)
+    assert recheck_held_continuations() == []
 
 
-@pytest.mark.parametrize("failure", [httpx.ReadTimeout, httpx.WriteTimeout, httpx.RemoteProtocolError])
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.WriteTimeout])
+def test_only_the_exact_scope_of_a_folder_never_registered_lets_an_old_start_close(subtests, tmp_path, monkeypatch, failure):
+    """What the request itself recorded decides, no guess from its other facts: each case changes that scope, or names a
+    registration beside it, in a start whose unchanged request closes at the end."""
+    from ouroboros import store
+    from ouroboros.delegate_invocation import INVOCATIONS
+
+    sender = _ended(_sender(tmp_path, monkeypatch, failure("its own failure"), access="workspace_write"))
+    rows, body = custody.custody_rows(tmp_path), custody.invocation_record(tmp_path, sender.key)["request"]
+    scope, root = body["scope"], body["scope"]["root"]
+    with store.open_store(tmp_path, write=False) as txn:
+        ref = txn.get_row(INVOCATIONS, sender.key)["request"]["request_ref"]
+    for case, changed in {
+        "it names no lifetime": {"kind": "project", "root": root},
+        **{f"it names its lifetime as {said!r}": {**scope, "ephemeral": said} for said in (False, None, 1, "true")},
+        "it names no folder": {"kind": "project", "ephemeral": True},
+        **{f"its folder is {said!r}": {**scope, "root": said} for said in ("", None, [root])},
+        "it is no project's": {**scope, "kind": "workspace"},
+        "it says more": {**scope, "projectId": "prj-1"},
+        "it is no object": [scope],
+        "there is none": None,
+    }.items():
+        with subtests.test(case):
+            _as_recorded(sender, {**body, "scope": changed} if changed else {
+                name: value for name, value in body.items() if name != "scope"})
+            _untouched(sender, rows)
+    _as_recorded(sender, request_ref=ref)
+    for fact, said in {"project_id": "prj-1", "project_owned": True,
+                       "project_resolution": {"registration_root": root, "registration_store_id": "store-a"}}.items():
+        with subtests.test(f"its row names {fact}"):
+            _as_recorded(sender, **{fact: said})
+            _untouched(sender, rows)
+            _as_recorded(sender, **{fact: type(said)()})
+    _closed_once(sender, unsent.STARTUP, failure.__name__)
+
+
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError])
 @pytest.mark.parametrize("called", [None, ("delegate_start", ARGS)], ids=["bootstrap", "its model"])
-def test_an_old_start_that_failed_after_its_connection_stays_unknown(tmp_path, monkeypatch, failure, called):
+def test_an_old_start_that_may_have_arrived_whole_stays_unknown(tmp_path, monkeypatch, failure, called):
+    """A lost answer, or a connection that broke, says nothing of how much of the request the engine has."""
     sender = _ended(_sender(tmp_path, monkeypatch, failure("the connection failed under the request"), called=called))
     _untouched(sender, custody.custody_rows(tmp_path))
 
@@ -446,6 +618,43 @@ def test_one_missing_foreign_or_contradictory_fact_leaves_the_start_unknown(subt
         engine.answer = None
     with subtests.test("no read is admitted"):
         _untouched(sender, rows, observe=None, replay=None)
+    _closed_once(sender, unsent.STARTUP)
+
+
+def test_a_start_that_follows_other_rules_is_not_its_senders_to_close(subtests, tmp_path, monkeypatch):
+    """A claim, a continuation, a thread's turn, a review's start and one bound to an engine or a store have rules of their
+    own. Each case names one such fact in an ordinary old start, which closes at the end without it."""
+    from ouroboros import store
+    from ouroboros.delegate_invocation import CLAIM, INVOCATIONS, MODE
+
+    sender = _ended(_sender(tmp_path, monkeypatch))
+    rows, places = custody.custody_rows(tmp_path), (("custody_open", f"invocation:{sender.key}"), (INVOCATIONS, sender.key))
+    with store.open_store(tmp_path, write=False) as txn:
+        saved = [txn.get_row(*place) for place in places]
+
+    def named(request, *beside):
+        with store.open_store(tmp_path, write=True) as txn:
+            for place, row, facts in zip(places, saved, (*beside, {}, {})):
+                txn.put_row(*place, {**row, **facts, "request": {**row["request"], **request}})
+            return unsent._original(txn, sender.key)
+
+    for case, facts in {
+        "it is claimed": ({MODE: True}, {}, {CLAIM: None}),
+        "it continues a run": ({"continuation_of": "run-0"},),
+        "it is a thread's turn": ({"thread_id": "thread-0"},),
+        "it goes on in an earlier run's copy": ({"capture_id": "capture-0"},),
+        "it is a review's": ({"operation_id": "operation-0"},),
+        "another engine has it": ({"engine_ref": {"kind": "peer", "link_id": "link-0", "place_id": "place-0"}},),
+        "its admitting store is named": ({"daemon_store_id": "store-a"},),
+        "its store was proven": ({"store_identity_unproven": False},),
+        "no store saw it": ({"handshake_store_id": ""},),
+        "an incident is open": ({}, {"containment_fault": {"reason": "run_absence_identity_unproven"}}),
+        "it was on its way to another computer": ({}, {"remote_start_phase": "posting"}),
+    }.items():
+        with subtests.test(case):
+            assert named({}) is not None and named(*facts) is None
+            _untouched(sender, rows, replay=None)
+    assert named({}) is not None
     _closed_once(sender, unsent.STARTUP)
 
 
@@ -595,7 +804,7 @@ def test_an_old_replacement_asked_for_with_less_access_closes_as_the_session_tha
     the frozen row give that name again; where they give another, the answer is not this start's."""
     from ouroboros.subagent_history import snapshot_handle
 
-    sender = _replaced(tmp_path, monkeypatch, {"access": "readonly"}, engine_class=_Registering, access="workspace_write")
+    sender = _replaced(tmp_path, monkeypatch, {"access": "readonly"}, access="workspace_write")
     ended, rows = read_result(tmp_path, CHILD), custody.custody_rows(tmp_path)
     opening, (call, answer) = sender.shown[:2], sender.shown[2:]
     frozen, lowered = snapshot_handle(ended["configured_subagent"]), json.loads(answer["content"])["selected_subagent_id"]
@@ -653,19 +862,39 @@ def test_a_run_the_engine_holds_or_reports_late_outranks_the_answer(tmp_path, mo
     assert [run.run_id for run in custody.open_runs(late)] == ["run-late"]
 
 
-def test_a_second_request_on_record_leaves_the_start_to_its_run(tmp_path, monkeypatch):
-    """The sender speaks for its own create alone: whatever it met, the replay's run may be at work."""
+@pytest.mark.parametrize("left", [
+    None, {"type": custody.RECONCILED, "action": "recovery_unreachable"}, {"type": custody.RECONCILED, "action": "recovery_pending"},
+    {"type": custody.RECONCILED, "action": "invocation_retained", "reason": "start_refusal_unproven"},
+    {"type": custody.START_FAILED, "reason": "recovery_refused_bad_request", "definite": False},
+], ids=["its request", "no answer", "an answer without a run", "a refusal that proves nothing", "that refusal itself"])
+def test_a_replay_on_record_leaves_the_start_to_its_run(tmp_path, monkeypatch, left):
+    """The sender speaks for its own create alone: whatever it met, the replay's run may be at work. This build records a
+    replay's request before it is sent, an older build's sweep only what came of it."""
     sender = _ended(_sender(tmp_path, monkeypatch))
-    assert _requested_again(sender)
+    assert custody.emit(tmp_path, left["type"], {"run_id": "", "invocation_id": sender.key, "task_id": CHILD, **{
+        name: said for name, said in left.items() if name != "type"}}) if left else _requested_again(sender)
     prove, read = unsent._proof, []
     monkeypatch.setattr(unsent, "_proof", lambda *args: read.append(args) or prove(*args))
     rows = custody.custody_rows(tmp_path)
     _untouched(sender, rows)
-    assert not read and custody.invocation_record(tmp_path, sender.key, rows=rows)["state"] == "pending"
+    assert custody.invocation_record(tmp_path, sender.key, rows=rows)["state"] == "pending"
+    current.rebuild(tmp_path, replace=True)  # the chain alone says so too
+    _untouched(sender, rows)
+    assert not read
 
 
+def test_a_pass_that_sent_nothing_is_no_replay(tmp_path, monkeypatch):
+    sender = _ended(_sender(tmp_path, monkeypatch))
+    assert custody.emit(tmp_path, custody.RECONCILED, {"invocation_id": sender.key, "task_id": CHILD, "action":
+                                                       "invocation_retained", "reason": "invocation_request_unrecorded"})
+    _closed_once(sender, unsent.STARTUP)
+
+
+@pytest.mark.parametrize("decided", [False, True], ids=["before the engine is asked", "once the engine has refused"])
 @pytest.mark.parametrize("between", ["a run", "a decision", "another closing", "a replay"])
-def test_what_commits_between_the_proof_and_its_row_wins(tmp_path, monkeypatch, between):
+def test_what_commits_between_the_proof_and_its_row_wins(tmp_path, monkeypatch, between, decided):
+    """The engine is not made to refuse a start that is no longer the one the proof was read for, and its refusal closes
+    none that changed meanwhile."""
     sender = _ended(_sender(tmp_path, monkeypatch))
     prove, proofs = unsent._proof, []
 
@@ -689,18 +918,87 @@ def test_what_commits_between_the_proof_and_its_row_wins(tmp_path, monkeypatch, 
 
     def raced(*args):
         proofs.append(prove(*args))
-        assert proofs[-1] and commit(proofs[-1])
+        assert proofs[-1] and (decided or commit(proofs[-1]))
         return proofs[-1]
 
+    def refusing(_observe):
+        assert decided and commit(proofs[-1])
+
     monkeypatch.setattr(unsent, "_proof", raced)
-    outcomes = transport._sweep(tmp_path, sender.engine)
-    assert len(proofs) == 1 and "invocation_closed" not in {outcome["action"] for outcome in outcomes}
+    sender.engine.before_settle_reply = refusing
+    [outcome] = [row for row in transport._sweep(tmp_path, sender.engine) if row.get("invocation_id") == sender.key]
+    assert len(proofs) == 1 and (outcome["action"], outcome["reason"]) == (
+        "invocation_retained", "engine_claim_close_not_recorded" if decided else "engine_claim_control_held")
+    assert len(sender.engine.settle_requests) == decided and sender.engine.pending[sender.key]["sealed"] is decided
     closings = transport._rows(tmp_path, custody.START_FAILED, sender.key, definite=True)
     record = custody.invocation_record(tmp_path, sender.key)
     assert ([row["reason"] for row in closings], record["state"], bool(record.get("resume_decisions"))) == {
         "a run": ([], "started", False), "a decision": ([], "pending", True), "a replay": ([], "pending", False),
         "another closing": (["first"], "failed_definite", False)}[between]
     assert not sender.engine.creates
+
+
+def _lost(_observe):
+    raise httpx.ReadTimeout("the decision was lost")
+
+
+@pytest.mark.parametrize("cause", ["no claims", "no claim of this start", "a lost decision", "another store", "Pause", "Panic",
+                                   "a lost row"])
+def test_a_start_nobody_can_decide_now_waits_for_a_later_pass(tmp_path, monkeypatch, cause):
+    """The proof alone closes nothing. Without the engine's own refusal, or while a control forbids to ask for one, the
+    start stays open and nothing is sent; the first pass that can have it decided closes it."""
+    from ouroboros import installation_stop
+
+    sender = _ended(_sender(tmp_path, monkeypatch))
+    engine, rows, tree = sender.engine, custody.custody_rows(tmp_path), read_result(tmp_path, ROOT)
+    with monkeypatch.context() as now:
+        if cause == "no claims":
+            engine.restarted(support=False)
+        elif cause == "no claim of this start":
+            engine.refuse_issue = "invalid_request"
+        elif cause == "a lost decision":
+            engine.before_settle_reply = _lost
+        elif cause == "another store":
+            engine.after_issue = lambda key: engine.pending[key]["echo"].update(storeId="store-b")
+        elif cause == "Pause":
+            seed_result(tmp_path, ROOT, {**tree, "owner_pause": {"fence_id": "f-1", "state": "paused"}})
+        elif cause == "Panic":
+            now.setattr(installation_stop, "installation_panic", lambda *_a, **_kw: True)
+        else:
+            now.setattr(custody, "emit", lambda *_a, **_kw: False)
+        [held] = _untouched(sender, rows, claims=cause != "no claims", asked={
+            "no claims": 0, "a lost decision": 2, "a lost row": 2}.get(cause, 1))
+    assert (held["action"], held["reason"]) == ("invocation_retained", {
+        "no claims": "accepted_start_not_found", "no claim of this start": "engine_claim_issue_refused",
+        "a lost decision": "engine_claim_unsettled", "another store": "engine_claim_unsettled", "Pause": "engine_claim_control_held",
+        "Panic": "engine_claim_control_held", "a lost row": "engine_claim_close_not_recorded"}[cause])
+    engine.refuse_issue = engine.before_settle_reply = engine.after_issue = None
+    if cause == "another store":
+        engine.pending.clear()
+    seed_result(tmp_path, ROOT, tree)
+    engine.restarted()
+    _closed_once(sender, unsent.STARTUP)
+
+
+@pytest.mark.parametrize("run", [True, False], ids=["with a run", "without one yet"])
+def test_a_replay_the_engine_took_after_the_miss_is_found_by_its_decision(tmp_path, monkeypatch, run):
+    """A miss is true only when it is read: what an older build sent again may be on its way in. The decision names that
+    work, which is bound to its start as asked for then, and the Continue goes on waiting for it."""
+    from supervisor.continuation_admission import admit_continuation, recheck_held_continuations
+
+    _install_queue(tmp_path, monkeypatch)
+    sender = _ended(_sender(tmp_path, monkeypatch, access="workspace_write"))
+    engine, body = sender.engine, custody.invocation_record(tmp_path, sender.key)["request"]
+    [request] = transport._rows(tmp_path, custody.START_REQUESTED, sender.key)
+    ack = admit_continuation(ROOT, action_nonce=NONCE)
+    assert ack["held"] and [row["invocation_id"] for row in ack["blockers"]] == [sender.key], ack
+    engine.after_issue = lambda key: engine.pending[key].update(job=engine.accept(key, body, run=run))
+    transport._sweep(tmp_path, engine)
+    assert custody.invocation_record(tmp_path, sender.key)["state"] == "started"
+    [held] = custody.open_runs(tmp_path)
+    assert (held.run_id, held.invocation_id, held.window_started_at) == ("run-1" if run else "job-1", sender.key, request["ts"])
+    assert not transport._rows(tmp_path, custody.START_FAILED, sender.key, definite=True) and not engine.creates
+    assert recheck_held_continuations() == []
 
 
 def test_only_the_open_request_the_proof_read_can_be_closed_by_it(tmp_path, monkeypatch):
@@ -722,7 +1020,7 @@ def test_only_the_open_request_the_proof_read_can_be_closed_by_it(tmp_path, monk
 def test_a_start_no_answer_settles_reads_its_kept_input_once(tmp_path, monkeypatch):
     from ouroboros import artifacts
 
-    sender = _ended(_sender(tmp_path, monkeypatch, httpx.WriteTimeout("the connection failed under the request")))
+    sender = _ended(_sender(tmp_path, monkeypatch, httpx.ReadTimeout("the answer was lost")))
     read, reads = artifacts.read_actor_source_bytes, []
     monkeypatch.setattr(artifacts, "read_actor_source_bytes", lambda *a, **k: reads.append(a) or read(*a, **k))
     rows = custody.custody_rows(tmp_path)
@@ -731,9 +1029,11 @@ def test_a_start_no_answer_settles_reads_its_kept_input_once(tmp_path, monkeypat
     assert len(reads) == 1
 
 
-class _Registering(transport.Engine):
-    """An engine that lets a session write and has no project of its folder: each start registers its own, never under
-    an id given before, and it is released by its registry's own address."""
+class _Registering(_Engine):
+    """An engine that has no project of the lasting folder: each start registers its own, never under an id given before,
+    and it is released by its registry's own address. Its version makes that registration the start's, to release."""
+
+    version = config.CLAUDEXOR_DELEGATED_MARKER_MIN_VERSION
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -741,17 +1041,10 @@ class _Registering(transport.Engine):
 
     def __call__(self, request):
         path, method = request.url.path, request.method
-        if path == "/v2/handshake":  # of a version that accepts a writable session's delegated marker
-            return httpx.Response(200, json={
-                "protocolMajor": transport.CLAUDEXOR_PROTOCOL_MAJOR, "compatible": True,
-                "engine": {"version": transport.CLAUDEXOR_DELEGATED_MARKER_MIN_VERSION}, **self._named(request)})
         if path == "/v2/operations":
             return httpx.Response(200, json={"operations": [
-                *transport.LOOKUPS, {"method": "GET", "path": "/v2/projects/:id/registration"},
+                *super().__call__(request).json()["operations"], {"method": "GET", "path": "/v2/projects/:id/registration"},
                 {"method": "POST", "path": "/v2/projects/:id/release"}]})
-        if path == "/v2/agent-capabilities":
-            return httpx.Response(200, json={"harnesses": [{"id": "some-route", "enabled": True, "status": self.health,
-                                                            "accessProfilesSupported": ["readonly", "workspace_write"]}]})
         if path == "/v2/projects" and method == "GET":
             return httpx.Response(200, json={"projects": [{"id": key, "root": root} for key, root in self.projects.items()]})
         if path == "/v2/projects":
@@ -769,18 +1062,7 @@ class _Registering(transport.Engine):
         return super().__call__(request)
 
 
-def test_the_registration_a_start_made_is_released_only_once_the_start_is_closed(tmp_path, monkeypatch):
-    sender = _ended(_sender(tmp_path, monkeypatch, engine_class=_Registering))
-    ended, rows = read_result(tmp_path, CHILD), custody.custody_rows(tmp_path)
-    seed_result(tmp_path, CHILD, {**ended, "review_evidence": {}})
-    _untouched(sender, rows)
-    assert list(sender.engine.projects) == ["prj-1"] and not sender.engine.released
-    seed_result(tmp_path, CHILD, ended)
-    assert _closed_once(sender, unsent.STARTUP)["project_id"] == "prj-1"
-    assert sender.engine.released == ["prj-1"] and not current.owed_registrations(tmp_path)
-
-
-class _Overtaken(transport.Engine):
+class _Overtaken(_Engine):
     """An engine of before store identities and lookups, the only kind an explicit retry may still be sent to.
     ``meanwhile`` runs while the first create is on its way: its caller stopped waiting, and its worker lives on."""
 

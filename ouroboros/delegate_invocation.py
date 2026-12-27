@@ -33,7 +33,7 @@ QUEUED_WITHOUT_RUN_ID = "queued_without_run_id"  # an entered start returned bef
 # transport call, moves it to ``entered`` and never back. No ``handoff`` (any other start, an older row) is unknown.
 HANDOFF_UNSENT, HANDOFF_ENTERED = "unsent", "entered"
 # A later START_REQUESTED of the same start is a replay's, durable before that replay may be sent
-# (``delegate_unsent_start.unsent_admits``).
+# (``delegate_unsent_start.unsent_admits``). An older body's sweep recorded only what became of its own (``replay_outcome``).
 REPLAYED = "replay_requested"
 # A START that creates only through its engine's start claim records ``MODE``; the claim it saved before that create
 # (ENGINE_CLAIM, first one only, while pending) is ``CLAIM`` (``delegate_engine_claims``).
@@ -69,6 +69,16 @@ def sealed_later(record: Mapping[str, Any]) -> bool:
     return (record.get(RECEIPT) or {}).get("status") == "refused" and MODE not in record and CLAIM not in record
 
 
+def replay_outcome(event: Mapping[str, Any]) -> bool:
+    """A sweep sent this start again and its answer proved nothing: a run may be at work, in whichever store it asked."""
+    from ouroboros.delegate_custody import RECONCILED, START_FAILED
+
+    kind, reason = event.get("type"), str(event.get("reason") or "")
+    return (kind == START_FAILED and event.get("definite") is not True and reason.startswith("recovery_refused_")
+            or kind == RECONCILED and (event.get("action") in ("recovery_unreachable", "recovery_pending")
+                                       or reason == "start_refusal_unproven"))
+
+
 def operation_key(operation_id: str, slot_id: str) -> str:
     return json.dumps([operation_id, slot_id], ensure_ascii=False)
 
@@ -96,7 +106,7 @@ def advance(record: dict, event: dict, ordinal: int) -> dict:
     record = dict(record or {"state": "pending", "run_id": ""})
     kind = event.get("type")
     record = _handoff(record, event)
-    if kind == START_REQUESTED and record.get("request"):
+    if record.get("request") and (kind == START_REQUESTED or replay_outcome(event)):
         record[REPLAYED] = True
     elif kind == START_REQUESTED:
         record.update(request=dict(event), request_ordinal=ordinal)
@@ -197,8 +207,8 @@ def reduce_event(txn, event: dict, ordinal: int) -> Optional[dict]:
         key = operation_key(str(event.get("operation_id") or ""), str(event.get("slot_id") or ""))
         if txn.get_row(OPERATIONS, key) is None:
             txn.put_row(OPERATIONS, key, {"invocation_id": iid, "request_ordinal": ordinal})
-    if not iid or kind not in (START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF,
-                               ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED):
+    if not iid or not (kind in (START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF,
+                                ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED) or replay_outcome(event)):
         return None
     record = txn.get_row(INVOCATIONS, iid)
     if record is None:

@@ -48,6 +48,7 @@ def _chain():
     add(custody.START_FAILED, invocation_id="inv-b", task_id="t2", definite=True)
     add(custody.START_REQUESTED, invocation_id="inv-b", task_id="t2", root_task_id="t1")
     add(custody.START_REQUESTED, invocation_id="inv-c", task_id="t3", root_task_id="t1")
+    add(custody.RECONCILED, invocation_id="inv-c", task_id="t3", action="recovery_unreachable")
     add(custody.STARTED, run_id="d", task_id="t4", root_task_id="t1",
         project_id="project", project_owned=True, delegated=True)
     origin = {"daemon_store_id": "store", "registration_store_id": "store", "registration_root": "/fixture/canonical"}
@@ -128,7 +129,7 @@ def test_required_chain_matches_at_every_prefix_and_at_import(tmp_path):
         live_cost, folded_cost = live.pop("cost_revisions"), folded.pop("cost_revisions")
         assert folded_cost.items() <= live_cost.items()
         assert live == folded, f"prefix {end}"
-    assert set(live["open"]) == {"invocation:inv-c"}
+    assert set(live["open"]) == {"invocation:inv-c"} and live["invocations"]["inv-c"][inv.REPLAYED] is True
     assert set(live["refused"]) == {"inv-b"}
     [duty] = live["registrations"].values()
     origin = live["runs"]["bound-run"][0]["project_resolution"]
