@@ -1390,6 +1390,82 @@ class CostProjectDaysResponse(TypedDict):
     project_days: Union[ProjectDaysView, ProjectDaysUnavailable]
 
 
+class _DayMoney(TypedDict):
+    spent_usd: Optional[float]  # known dollars, confirmed and estimated; null when only calls without a price are here
+    unpriced: int  # paid calls without a known price, in no sum; subscription and local calls are never counted
+
+
+class CostCalendarDay(_DayMoney):
+    day: str  # YYYY-MM-DD in the view's zone
+    pending_usd: float  # the most that calls without a final outcome may still add
+
+
+class CostMonthView(TypedDict):
+    """One month of the calendar, from stored day sums. ``spent_usd``, ``unpriced`` and ``days`` are null together, and
+    ``no_days`` says why: ``counting`` and ``not_counted`` (the first count runs, or is owed), ``before_count`` (the
+    month is before ``now.since``)."""
+
+    available: Literal[True]
+    month: str  # YYYY-MM
+    today: str  # YYYY-MM-DD in ``now.zone``, the zone of every day here
+    now: Dict[str, Any]  # the running month as ``/api/state`` says it in ``accounting.month``, from the same reading
+    spent_usd: Optional[float]
+    unpriced: Optional[int]
+    days: Optional[List[CostCalendarDay]]  # each from the first to today or the month's end; without spending 0.0
+    no_days: Optional[Literal["counting", "not_counted", "before_count"]]
+    earlier_usd: Optional[float]  # known dollars outside the days: before ``now.since`` or without a time; null uncounted
+
+
+class CostMonthUnavailable(TypedDict):
+    available: Literal[False]
+    month: str
+    error_code: Literal["unknown_month", "ledger_unavailable"]
+
+
+class CostMonthResponse(TypedDict):
+    """``GET /api/cost-breakdown?view=month[&month=YYYY-MM]``; a refusal answers 200 too."""
+
+    cost_month: Union[CostMonthView, CostMonthUnavailable]
+
+
+class CostDayWork(_DayMoney):
+    """A whole work, its helpers and continuations inside it."""
+
+    task_id: str
+    name: Optional[str]  # as its card shows it; null when no record names it
+    chat_id: Optional[int]  # Main or the active Project its card stands in; null when there is no place to open
+
+
+class CostDayRest(_DayMoney):
+    works: int
+
+
+class CostDayView(_DayMoney):
+    """One day by work. Works, Consciousness, calls of no task and the rest add up to the day; a row that has no paid
+    call is null, and works that ran on subscriptions or local models alone are not among them."""
+
+    available: Literal[True]
+    day: str
+    zone: str
+    pending_usd: float
+    works: List[CostDayWork]  # the four largest
+    consciousness: Optional[_DayMoney]  # its wake-ups, its places and the work it started
+    outside: Optional[_DayMoney]  # calls that belong to no task
+    more: Optional[CostDayRest]
+
+
+class CostDayUnavailable(TypedDict):
+    available: Literal[False]
+    day: str
+    error_code: Literal["unknown_day", "not_counted", "ledger_unavailable"]
+
+
+class CostDayResponse(TypedDict):
+    """``GET /api/cost-breakdown?view=day&day=YYYY-MM-DD``; a refusal answers 200 too."""
+
+    cost_day: Union[CostDayView, CostDayUnavailable]
+
+
 class CostAccountingUnavailable(TypedDict):
     available: Literal[False]
     authority: Literal["physical_attempt_ledger"]
@@ -1461,6 +1537,8 @@ __all__ = [
     "CommandRequest", "AgentNoteAuthor", "AgentNoteRequest", "AgentNoteResponse", "CommandResponse", "CommandRefusal",
     "GitRollbackRequest", "GitRollbackResponse", "GitPromoteResponse",
     "ResetRequest", "ResetResponse", "CostBreakdownResponse", "CostAccountingUnavailable", "CostBreakdownUnavailableResponse",
+    "CostMonthResponse", "CostMonthView", "CostMonthUnavailable", "CostCalendarDay",
+    "CostDayResponse", "CostDayView", "CostDayUnavailable", "CostDayWork", "CostDayRest",
     "CostProjectDaysResponse", "ProjectDayCost", "ProjectDaysView", "ProjectDaysUnavailable",
     "RouteObservationResponse", "RoutePreferencesClearResponse",
 ]

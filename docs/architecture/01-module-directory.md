@@ -78,7 +78,7 @@ gateway/history_reader.py, history_live.py, history_attribution.py — the child
 gateway/chat_search.py, chat_archive.py, recall.py, logs.py — read-only search of chats, room archive, log tails (§4)
 gateway/window_preview.py — the Window panel: one checked picture or command (§4)
 gateway/projects.py, files.py — Projects, folder browsing, files and attachments (§3, §6.15)
-gateway/cost_breakdown.py, cost_period.py — costs added up from the usage ledger (§6.2)
+gateway/cost_breakdown.py, cost_month.py, cost_period.py — costs added up from the usage ledger (§6.2)
 gateway/models.py, route_preferences_api.py — model catalog, provider test, local model, serving route (§4, §6.2)
 gateway/widgets.py, widget_assets.py, ui_holds.py, ui_preferences.py — the Widgets page and what pages remember or hold back (§3)
 gateway/claudexor_accounts.py, claudexor_passive.py, claudexor_quota.py, claudexor_credits.py — agent accounts, their quota and paid credits (§3.2)

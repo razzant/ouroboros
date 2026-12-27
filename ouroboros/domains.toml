@@ -625,6 +625,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/gateway/update_progress.py" = "D11"
 "ouroboros/gateway/cost_breakdown.py" = "D11"
 "ouroboros/gateway/route_preferences_api.py" = "D11"
+"ouroboros/gateway/cost_month.py" = "D11"
 "ouroboros/gateway/cost_period.py" = "D11"
 "ouroboros/gateway/extensions.py" = "D11"
 "ouroboros/gateway/widgets.py" = "D11"

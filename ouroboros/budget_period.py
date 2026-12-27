@@ -32,6 +32,13 @@ def month_bounds(month: str, zone: str) -> Tuple[float, float]:
             _dt.datetime(*following, 1, tzinfo=ZoneInfo(zone)).timestamp())
 
 
+def day_bounds(day: str, zone: str) -> Tuple[float, float]:
+    """The first instant of a local day (``"2026-12-26"``) and the first of the next one."""
+    first = _dt.date.fromisoformat(day)
+    return tuple(_dt.datetime(at.year, at.month, at.day, tzinfo=ZoneInfo(zone)).timestamp()
+                 for at in (first, first + _dt.timedelta(days=1)))
+
+
 def next_reset(instant: float, zone: str) -> float:
     """When the month of ``instant`` ends and its money starts over."""
     return month_bounds(month_key(instant, zone), zone)[1]
