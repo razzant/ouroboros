@@ -2,7 +2,7 @@
 
 These TypedDicts describe the generation's interface (``StateResponse.served_ui``) and its public
 configuration (``GET /api/ui/config``), read-only setup
-(``GET /api/onboarding/bootstrap`` mirrors ``settings_setup_contract``), the settings writers' durable-outcome refusal, the
+(``GET /api/onboarding/bootstrap`` mirrors ``setup_bootstrap``), the settings writers' durable-outcome refusal, the
 auth gate's JSON login, the derived ABI document ``GET /api/contract`` publishes, and the
 bodies of the everyday journey routes (projects, files, places, owner controls, schedules) whose
 handlers check their fields by hand.
@@ -232,7 +232,7 @@ class SetupInitialState(TypedDict):
 
 
 class SetupConsciousnessOffer(TypedDict):
-    """``settings_setup_contract.consciousness_offer``: the setup's Consciousness step (its words: ``first_run_words``)."""
+    """``setup_bootstrap.consciousness_offer``: the setup's Consciousness step (its words: ``first_run_words``)."""
 
     offered: bool  # the next boot mints a first state and setup never completed here; else no step (``stepOrder``)
     enabled: Optional[bool]  # the control as a state shows it; null on an offered step (the switch starts on) or unknown
@@ -243,7 +243,7 @@ class SetupConsciousnessOffer(TypedDict):
 
 
 class SetupBootstrap(TypedDict):
-    """``settings_setup_contract.build_setup_bootstrap``: what the builtin wizard page embeds."""
+    """``setup_bootstrap.build_setup_bootstrap``: what the builtin wizard page embeds."""
 
     hostMode: Literal["web", "desktop"]
     freshInstall: bool  # display provenance only; completion re-proves install eligibility

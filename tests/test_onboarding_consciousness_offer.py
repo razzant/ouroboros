@@ -20,9 +20,8 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from ouroboros.settings_setup_contract import (
-    ONBOARDING_COMPLETED_KEY, ONBOARDING_CONSCIOUSNESS_KEY, build_setup_bootstrap, completion_facts, consciousness_offer,
-)
+from ouroboros.settings_setup_contract import ONBOARDING_COMPLETED_KEY, ONBOARDING_CONSCIOUSNESS_KEY, completion_facts
+from ouroboros.setup_bootstrap import build_setup_bootstrap, consciousness_offer
 from tests.test_onboarding_complete_endpoint import WIZARD_PAYLOAD, onboarding as onboarding
 from tests.test_onboarding_complete_endpoint import _stub_setup_read
 

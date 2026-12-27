@@ -155,6 +155,6 @@ safety_config.py, ouroboros/gateway/safety_settings.py — how much Safety check
 remote_placement.py, remote_recipients.py, ouroboros/gateway/engine_connections.py — engines on other computers, consent (§4, §6.3)
 search_routes.py, search_sources.py — which source answers `web_search` (§6.14)
 review_run_isolation.py — a contributor review's own data folder and money cap (§6.4)
-gateway/onboarding.py, onboarding_host.py, ouroboros/onboarding_wizard.py, launcher_onboarding.py, settings_setup_contract.py, subscription_install_presets.py — first setup: the page, one save, proposed agents (§2)
+gateway/onboarding.py, onboarding_host.py, ouroboros/onboarding_wizard.py, launcher_onboarding.py, settings_setup_contract.py, setup_bootstrap.py, subscription_install_presets.py — first setup: the page, one save, proposed agents (§2)
 ui_language.py, i18n_memory.py, i18n_cleanup.py, ui_translation.py, ouroboros/gateway/ui_i18n.py — the interface language and its translations (§3.2, §10)
 ```

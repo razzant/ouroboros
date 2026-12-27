@@ -52,12 +52,8 @@ from ouroboros.gateway.owner_settings import (
 )
 from ouroboros.onboarding_wizard import render_onboarding_html
 from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider
-from ouroboros.settings_setup_contract import (
-    ATTEMPT_ID_FIELD,
-    ONBOARDING_ATTEMPT_KEY,
-    build_setup_bootstrap,
-    parse_completion_attempt,
-)
+from ouroboros.settings_setup_contract import ATTEMPT_ID_FIELD, ONBOARDING_ATTEMPT_KEY, parse_completion_attempt
+from ouroboros.setup_bootstrap import build_setup_bootstrap
 
 _NO_STORE = {"Cache-Control": "no-store"}
 FIRST_ACCESS_HEADER = "X-Ouroboros-First-Access"

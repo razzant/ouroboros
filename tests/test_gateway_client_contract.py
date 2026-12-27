@@ -543,7 +543,7 @@ def test_contract_modules_name_typed_dicts_only():
 
 
 def test_the_setup_bootstrap_types_mirror_the_producer_rows():
-    from ouroboros import settings_setup_contract as producer
+    from ouroboros import setup_bootstrap as producer
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
     from ouroboros.settings_launch_inputs import role_map_layer_key
 

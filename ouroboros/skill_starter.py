@@ -1190,7 +1190,7 @@ def skills_startup(drive_root: pathlib.Path, settings: Dict[str, Any], *, provid
 def starter_choice_open(drive_root: pathlib.Path, settings: Dict[str, Any]) -> bool:
     """Whether a completed setup's starter ticks are honored here (``after_onboarding``): this data root's starter
     list never ran. Before startup classifies the root, the evidence ``classify_first_start`` reads decides. The
-    setup's Skills step is offered only then (``settings_setup_contract.build_setup_bootstrap``). Never raises: a
+    setup's Skills step is offered only then (``setup_bootstrap.build_setup_bootstrap``). Never raises: a
     root whose evidence cannot be read offers no choice."""
     try:
         marker = _writable_marker(drive_root)  # one that stands unread is no "list never ran"

@@ -812,7 +812,7 @@ def _repeat_setup(onboarding, document, mode, **edits):
     (``localFallbackOnly``) while no edit of its route was made, which an edit of it in ``edits`` stands for.
     ``(form, preview, start, saved)``."""
     from ouroboros.gateway.onboarding import _setup_read
-    from ouroboros.settings_setup_contract import build_initial_setup_state
+    from ouroboros.setup_bootstrap import build_initial_setup_state
 
     onboarding.settings_path.write_text(json.dumps(document), encoding="utf-8")
     read, stored = _setup_read()
@@ -865,7 +865,7 @@ def test_a_repeat_start_keeps_the_local_roles_mixed_in_settings(onboarding, on):
     """Setup offers three ways to run on the local model, Settings › Models any mixture of roles. Over such a mixture the
     wizard shows it as it is, and a Start that changes only the budget leaves each role where it ran; it read as
     "Cloud only", which moved the role to the network and its bill. A routing the person presses still replaces it."""
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     flags = {f"USE_LOCAL_{role}": role in on for role in ("MAIN", "LIGHT", "CONSCIOUSNESS", "FALLBACK")}
     document = {"OPENROUTER_API_KEY": WIZARD_PAYLOAD["OPENROUTER_API_KEY"], "OUROBOROS_MODEL": "openai/gpt-5.6-luna",

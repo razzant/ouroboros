@@ -7,9 +7,9 @@ from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 from ouroboros.settings_setup_contract import (
     SKIP_SUBSCRIPTION_PRESETS_FIELD,
     SUBSCRIPTIONS_CONNECTED_FIELD,
-    build_setup_bootstrap,
     build_setup_contract,
 )
+from ouroboros.setup_bootstrap import build_setup_bootstrap
 
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -992,7 +992,7 @@ def test_browser_render_smoke_fixture_is_the_live_bootstrap():
     import json
     import pathlib
 
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     fixture_path = (
         pathlib.Path(__file__).resolve().parents[1]

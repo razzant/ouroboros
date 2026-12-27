@@ -1383,7 +1383,7 @@ def test_a_repeat_setup_keeps_the_local_only_fallback_until_its_route_is_typed(s
     chain and is saved as typed. Both Starts send that text; only `propose_models` tells them apart."""
     from playwright.sync_api import expect
     from ouroboros.gateway.onboarding import _setup_read
-    from ouroboros.settings_setup_contract import build_initial_setup_state
+    from ouroboros.setup_bootstrap import build_initial_setup_state
 
     monkeypatch.delenv('OUROBOROS_MODEL_FALLBACKS', raising=False)
     ui, page = subscription_ui, subscription_ui['page']
