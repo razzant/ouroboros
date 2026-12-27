@@ -574,7 +574,7 @@ def test_last_poll_name_release_race_recontends_and_sends_once(root, monkeypatch
         patch.setattr(platform, "kernel_file_locks_enforced", lambda _: True)
         patch.setattr(platform.os, "open", raced_open)
         patch.setattr(platform, "time", SimpleNamespace(
-            monotonic=lambda: next(ticks), sleep=lambda _: None))
+            time=time.time, monotonic=lambda: next(ticks), sleep=lambda _: None))
         assert platform.acquire_exclusive_file_lock(root / "race.lock", timeout_sec=.25, outcome=facts) is None
     assert facts["reason"] == "contention"
     original, waits, sends = ua._locked, [], []
