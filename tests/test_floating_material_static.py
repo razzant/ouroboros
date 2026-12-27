@@ -71,7 +71,7 @@ FLOAT_SHADOW = (".toast", ".files-preview-image", ".files-drop-card", ".onboardi
 OPAQUE = (".chat-find", ".agents-choice")
 FLOAT_SURFACE = (".toast", ".attach-badge")
 GLASS = (".toast", ".attach-badge", ".status-badge")
-SCRIMS = (".onboarding-overlay-backdrop", ".files-drop-overlay", ".project-panel-backdrop")
+SCRIMS = (".onboarding-overlay-backdrop", ".files-drop-overlay", ".project-panel-backdrop", ".place-scrim")
 _NO_RIM = re.compile(r"^(?:none|0|0px|transparent|\d+px solid transparent|0 none)$")
 
 
@@ -129,7 +129,7 @@ GOOD = (".toast { background: var(--surface-float); box-shadow: var(--elev-float
         ".agents-choice { background: var(--popup-float); box-shadow: var(--elev-float); outline: 1px solid transparent; }"
         ".onboarding-overlay-backdrop { backdrop-filter: var(--scrim-filter); }"
         ".files-drop-overlay { backdrop-filter: var(--scrim-filter); }"
-        ".project-panel-backdrop { backdrop-filter: var(--scrim-filter); }")
+        ".project-panel-backdrop, .place-scrim { backdrop-filter: var(--scrim-filter); }")
 
 
 def test_floating_material_scanner_sees_drift():

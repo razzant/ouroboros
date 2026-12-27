@@ -33,7 +33,7 @@ function fakeEl(name) {
 }
 function withStyle(el) { el.style = { setProperty: (k, v) => el.styleProps.set(k, v), removeProperty: (k) => el.styleProps.delete(k) }; return el; }
 
-function world({ open = false, stack = true, coarse = true, enabled = DRAWER_DRAG, blockers = null, also = null } = {}) {
+function world({ open = false, stack = true, coarse = true, enabled = DRAWER_DRAG, blockers = null, also = null, sheet = null } = {}) {
     const winL = listenerMap();
     const docL = listenerMap();
     const rootL = listenerMap();
@@ -63,7 +63,7 @@ function world({ open = false, stack = true, coarse = true, enabled = DRAWER_DRA
         onLayout: (fn) => { env.layoutHandlers.add(fn); return () => env.layoutHandlers.delete(fn); },
         isField: (el) => flags.field.has(el), isSideways: (el) => flags.sideways.has(el),
         ...(blockers ? {} : { isBlocked: () => flags.blocked }), hasSelection: () => flags.selection,
-        ...(also ? { also } : {}),
+        ...(also ? { also } : {}), ...(sheet ? { sheet } : {}),
     });
     // A touch event is dispatched at the element the touch started on; it bubbles to the root element and the
     // document only while that element is still in the page.
@@ -594,4 +594,100 @@ test('a finger that rested longer than the sample window before it lifted has no
     open(w, { from: 100, to: 100 + 12 + 96, steps: 4, dt: 16 });
     assert.deepEqual(w.state.set, [true], 'lifted moving: a fling opens');
     w.dispose();
+});
+
+// ---- an open place on a phone: the sheet over the room and the drawer (place_window.js)
+
+function sheetWorld(options = {}) {
+    const box = fakeEl('sheet'), head = fakeEl('head'), body = fakeEl('body'), answer = { closes: true, opened: true, asked: 0 };
+    Object.assign(box, { style: {}, offsetHeight: 800, sprang: [], animate(frames) { this.sprang.push(frames[0].transform); } });
+    head.parentElement = body.parentElement = box;
+    head.closest = (sel) => (sel.includes('.app-page-header') ? head : null);
+    const sheet = { box, isOpen: () => answer.opened, close: () => { answer.asked += 1; return Promise.resolve(answer.closes); } };
+    // Under an open place the app answers that the drawer has nothing to follow (app.js `isStack`).
+    const w = world({ stack: false, sheet, ...options });
+    w.root.dataset = { layout: options.layout || 'stack', ...(options.telegram ? { telegramFullscreen: 'active' } : {}) };
+    const pull = (to, { from = 100, x = 200, slide = 0, steps = 4, dt = 16, rest = dt, target = head } = {}) => {
+        const moves = [];
+        w.touch('touchstart', { x, y: from, target });
+        for (let i = 1; i <= steps; i += 1) moves.push(w.touch('touchmove', { x: x + (slide * i) / steps, y: from + ((to - from) * i) / steps, dt }));
+        w.touch('touchend', { x: x + slide, y: to, dt: rest });
+        return moves;
+    };
+    return { ...w, box, head, body, sheet, answer, pull };
+}
+
+test('a finger pulls the open sheet down by its head: it follows, closes past a third, and its last click presses nothing', async () => {
+    const w = sheetWorld();
+    w.touch('touchstart', { x: 200, y: 100, target: w.head });
+    w.touch('touchmove', { x: 200, y: 105 });
+    assert.equal(w.box.style.transform, undefined, 'a tap that trembles moves nothing');
+    const locked = w.touch('touchmove', { x: 203, y: 112 });
+    assert.ok(locked.prevented);
+    w.touch('touchmove', { x: 240, y: 400 });
+    assert.equal(w.box.style.transform, 'translateY(288px)', 'from where the axis was decided, with no sideways part');
+    w.touch('touchmove', { x: 240, y: 50 });
+    assert.equal(w.box.style.transform, '', 'never above its own place');
+    w.touch('touchmove', { x: 240, y: 400 });
+    w.touch('touchend', { x: 240, y: 400, dt: 300 });
+    assert.equal(w.answer.asked, 1);
+    assert.equal(w.box.style.transform, 'translateY(288px)', 'its way out begins where the finger left it');
+    assert.ok(w.click().prevented, 'the click the lifted finger may still send');
+    await Promise.resolve();
+    assert.equal(w.box.style.transform, '');
+    assert.deepEqual([w.box.sprang, w.state.set, w.state.snaps], [[], [], [false]], 'the drawer heard nothing');
+});
+
+test('a short slow pull springs back; a short fast one closes; a page that refuses brings the sheet back', async () => {
+    const slow = sheetWorld();
+    slow.pull(250, { rest: 300 });
+    assert.deepEqual([slow.answer.asked, slow.box.style.transform, slow.box.sprang], [0, '', ['translateY(112.5px)']]);
+    const fast = sheetWorld();
+    fast.pull(190);
+    assert.equal(fast.answer.asked, 1);
+    const asked = sheetWorld();
+    asked.answer.closes = false;
+    asked.pull(500);
+    await Promise.resolve();
+    assert.deepEqual([asked.box.style.transform, asked.box.sprang], ['', ['translateY(300px)']]);
+    // A second finger, or the system taking the touch.
+    const second = sheetWorld();
+    second.touch('touchstart', { x: 200, y: 100, target: second.head });
+    second.touch('touchmove', { x: 200, y: 112 });
+    second.touch('touchmove', { x: 200, y: 500 });
+    second.touch('touchstart', { x: 100, y: 100, id: 2, target: second.head });
+    second.touch('touchend', { x: 200, y: 500 });
+    assert.deepEqual([second.answer.asked, second.box.style.transform], [0, '']);
+    second.dispose();
+    assert.equal(second.root.listeners.count() + second.head.own.count(), 0);
+});
+
+test('the sheet stays under every other finger: sideways, upwards, on its page, in a field, under a menu, in a window, with a mouse', () => {
+    const still = (what, change = () => {}, options = {}, press = {}) => {
+        const w = sheetWorld(options);
+        change(w);
+        const moves = w.pull(500, { target: press.body ? w.body : w.head, ...press });
+        assert.deepEqual([w.answer.asked, w.box.style.transform || '', moves.some((move) => move.prevented), w.state.set], [0, '', false, []], what);
+    };
+    still('the head\'s own row scrolls sideways', undefined, {}, { slide: 420 });
+    still('up', undefined, {}, { from: 700 });
+    still('the page scrolls', undefined, {}, { body: true });
+    still('the search in the head', (w) => w.flags.field.add(w.head));
+    still('a menu over it', (w) => { w.flags.blocked = true; });
+    still('closed', (w) => { w.answer.opened = false; });
+    still('a window on a computer', undefined, { layout: 'docked' });
+    still('a mouse', undefined, { coarse: false });
+    const telegram = sheetWorld({ layout: 'docked', telegram: true });
+    telegram.pull(500);
+    assert.equal(telegram.answer.asked, 1, 'in Telegram it is a sheet at any width');
+});
+
+test('what is open in a covered room owns no finger', () => {
+    const shade = { getClientRects: () => [{}], closest: (sel) => (sel === '[inert]' ? {} : null) };
+    const w = sheetWorld({ blockers: [shade] });
+    w.pull(500);
+    assert.equal(w.answer.asked, 1);
+    const open = sheetWorld({ blockers: [{ getClientRects: () => [{}], closest: () => null }] });
+    open.pull(500);
+    assert.equal(open.answer.asked, 0);
 });

@@ -1533,14 +1533,14 @@ html[data-layout="stack"] .section-rail { padding-inline: 12px; }
         margin-inline-start: calc(var(--section-rail-start) - var(--page-header-padding-x));
     }
     .section-place:is([data-section-view="page"], [data-section-view="auto"]) .section-lead-rail { display: flex; }
-    /* One band even while a drawer-width window holds two panes: the 44px places control and its gap take room
-       from the rail's lead, keeping the page's name over its cards. The section name remains for readers. */
-    html[data-layout="stack"] .section-place > .app-page-header { grid-template-areas: "leading lead lead"; }
+    /* One band even while a drawer-width window holds two panes, each lead over its column. The section name remains
+       for readers. */
+    html[data-layout="stack"] .section-place > .app-page-header { grid-template-areas: "lead lead lead"; }
     html[data-layout="stack"] .section-place > .app-page-header > .app-page-title-block { display: contents; }
     html[data-layout="stack"] .section-place > .app-page-header .app-page-title-row { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
     html[data-layout="stack"] .section-place > .app-page-header .app-page-lead { grid-area: lead; min-height: var(--touch-target-min); }
     html[data-layout="stack"] .section-place:is([data-section-view="page"], [data-section-view="auto"]) .section-lead {
-        grid-template-columns: calc(var(--section-rail-w) - var(--section-rail-end) - var(--space-3) - 44px - var(--space-2)) minmax(0, 1fr);
+        grid-template-columns: calc(var(--section-rail-w) - var(--section-rail-end) - var(--space-3)) minmax(0, 1fr);
         margin-inline-start: 0;
     }
     .section-shell:is([data-section-view="page"], [data-section-view="auto"]) > .section-rail .section-list { gap: var(--space-4); }
