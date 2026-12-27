@@ -1,583 +1,700 @@
-// The sign-in step of first-run setup: the person's own accounts, a provider's key, a server or a model on this computer.
-// What is there first, in the order the draft always read it (a key, a plan, a local model), thinks for Ouroboros.
+// The first step of first-run setup: how Ouroboros begins to think. One question at a time, each on a face of its own: the
+// two big buttons, the sign-in through a program, "You're in." with the helpers under it, a helper without a mind, a key,
+// a server of the person's own, a model on this computer.
+//
+// The step owns the forms and which face stands. A form is the person's until its button is pressed: only then does it
+// enter the draft (`env.state`) and is the way named to the core (`env.think`), so a way left half-typed is neither sent
+// nor lost. Who thinks, whether that is so and what Start sends are the core's (onboarding_wizard.js); accounts and their
+// sign-ins are the controller's (onboarding_agents_step.js); what a provider says of a key is onboarding_key_check.js's.
 import { apiClient, fetchJson } from './api_client.js';
-import { fmt, tx } from './i18n.js';
-import { localModelDiagnostic, localModelStatusWords } from './local_model_status.js';
-import { ENGINE_WAIT_REASON, accessRowState, agentsStepHtml, createAgentsStep, mainSourceReason } from './onboarding_agents_step.js';
-import { createKeyChecks, providerFieldHtml } from './onboarding_key_check.js';
+import { CONSENT_CODE, providerTestNetworkErrorStatus, testVerdict } from './connection_server_check.js';
+import { loginWaitWords } from './harness_login_facts.js';
+import { sheetLoginHtml, waitHtml } from './harness_login_steps.js';
+import { fmt } from './i18n.js';
+import { KIMI, KIMI_CODE, kimiPlan, kimiPlanHtml, kimiRowPlan } from './kimi_code_preset.js';
+import { isLoopback } from './media_capture.js';
+import { createAgentsStep, readyHtml } from './onboarding_agents_step.js';
+import { createKeyChecks, keyCheckHtml, providerFieldHtml } from './onboarding_key_check.js';
+import { createLocalRun } from './onboarding_local_model.js';
 import { planName } from './onboarding_way.js';
-import { KIMI } from './kimi_code_preset.js';
-import { apiConnections, apiProviderLabel, configuredApiProviders, isLocalFilesystemSource } from './route_editor_primitives.js';
-import { catalogReadState, summarizeReadErrors } from './settings_catalog.js';
-import { connectionRows, createConnectionsEditor } from './settings_connections.js';
+import { controlIcon, fluentIcon } from './page_icons.js';
+import { isLocalFilesystemSource } from './route_editor_primitives.js';
+import { connectionNameFor, connectionRows } from './settings_connections.js';
 import { checkerFieldsNote, checkerReads } from './settings_policy.js';
-import { PROVIDER_CARDS, providerSettingsCard } from './settings_provider_cards.js';
-import { bindSecretInputs } from './settings_secrets.js';
+import { PROVIDER_CARDS } from './settings_provider_cards.js';
+import { copyTextToClipboard, shellBridgeApi } from './ui_helpers.js';
+import { bindMenu } from './ui_interactions.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
-const LOCAL_FIELDS = [
-    ['local-source', 'localSource', 'Model Source', 'unsloth/Qwen3.5-9B-GGUF or /absolute/path/model.gguf', 'Use either a HuggingFace repo ID or a local absolute GGUF path.', 'field field-full'],
-    ['local-filename', 'localFilename', 'GGUF Filename', 'Qwen3.5-9B-Q4_K_M.gguf', 'Required only for HuggingFace repo IDs. Leave empty when the source is a direct filesystem path.', 'field field-full'],
-    ['local-context', 'localContextLength', 'Context Length', '', '', 'field', 'number', '2048', '1'],
-    ['local-gpu-layers', 'localGpuLayers', 'GPU Layers', '', '-1: every layer on the GPU when the runtime finds one. 0: the processor only.', 'field', 'number', '', '1'],
-    ['local-chat-format', 'localChatFormat', 'Chat Format', 'Leave empty for auto-detect', '', 'field field-full'],
+const SERVER = 'openai-compatible';
+const LOCAL_KEYS = ['localPreset', 'localSource', 'localFilename', 'localContextLength', 'localGpuLayers', 'localChatFormat'];
+const FILE_FIELDS = [
+    ['localSource', 'File or repository', 'text', '/absolute/path/model.gguf or unsloth/Qwen3.5-9B-GGUF', ''],
+    ['localFilename', 'File in the repository', 'text', 'Qwen3.5-9B-Q4_K_M.gguf', 'Only for a Hugging Face repository.'],
+    ['localContextLength', 'Context length', 'number', '', ''],
+    ['localGpuLayers', 'GPU layers', 'number', '', '-1: every layer on the GPU when one is found. 0: the processor only.'],
+    ['localChatFormat', 'Chat format', 'text', 'Found by itself', ''],
 ];
+const trim = (value) => String(value ?? '').trim();
+const press = (words, attribute, { primary = false, icon = '', big = true, ghost = false } = {}) => `<button type="button" class="btn ${
+    primary ? 'btn-primary' : ghost ? 'btn-ghost' : 'btn-default'}${big ? ' sheet-big' : ''}" ${attribute}>${icon}<span>${words}</span></button>`;
+const hello = (title, copy) => `<h2 class="step-title" tabindex="-1" data-i18n-fmt>${escapeHtml(title)}</h2><p class="step-copy" data-i18n-fmt>${escapeHtml(copy)}</p>`;
+const inputHtml = (name, label, type, value, { placeholder = '', note = '', more = '' } = {}) => `<div class="field ui-field"><label for="signin-${name}">${label}</label>
+    <input id="signin-${name}" class="ui-control" type="${type}" data-form="${name}" value="${escapeHtml(value)}" placeholder="${escapeHtml(placeholder)}" autocomplete="off" spellcheck="false"${note ? ` aria-describedby="signin-${name}-help"` : ''}${more}>
+    ${note ? `<div id="signin-${name}-help" class="field-note ui-field-help">${note}</div>` : ''}</div>`;
 
 export function createSigninStep(env) {
-    const { bootstrap, contract, state, initial, saved, root, keyChoices, discovery, draft: draftSettings } = env;
-    const PROVIDER_FIELDS = contract.providerFields || [];
-    const PROVIDER_PROFILES = contract.providerProfiles || {};
-    const LOCAL_ROUTING_MODES = contract.localRoutingModes || [];
-    const LOCAL_PRESETS = bootstrap.localPresets || {};
-    const LOCAL_RUNTIME_CONTROLS = Boolean(bootstrap.supportsLocalRuntimeControls);
-    const compatibleCard = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
-    // The built-in compatible key's consent is a field of the draft beside its address (the setup contract's `providerFields`).
-    const consentState = PROVIDER_FIELDS.find((entry) => entry.settingKey === compatibleCard.consent?.settingKey)?.stateKey;
-    const trim = (value) => String(value || '').trim();
+    const { bootstrap, contract, state, initial, saved, root, keyChoices } = env;
+    const FIELDS = contract.providerFields || [];
+    const PRESETS = Object.entries(bootstrap.localPresets || {}).sort(([, a], [, b]) => (a.fileGb || 0) - (b.fileGb || 0));
     const el = (id) => document.getElementById(id);
-    Object.assign(state, { localSourceOpen: Boolean(initial.localSource), localStatusText: tx('Status: Offline'), localDiagnostic: '',
-        localStatusTone: 'muted', localTestResult: '', localTestTone: 'muted', localTestRuntime: '', localRuntimeReady: false,
-        moreProvidersOpen: PROVIDER_FIELDS.some((field) => field.group === 'more' && field.inputType === 'password'
-            && !field.settingKey.startsWith('OPENAI_COMPATIBLE_') && Boolean(initial[field.stateKey])) });
+    // The host's own word for where it lives: the desktop app and a page on the same computer say so, any other page a server.
+    const here = () => Boolean(shellBridgeApi(globalThis.window)) || isLoopback(globalThis.window?.location?.hostname || '');
+
+    // The menu's providers, the ones the contract names first on top. Each with its own fields; a key's own choice (which
+    // OpenAI API) is drawn by its strip.
+    const PROVIDERS = PROVIDER_CARDS.filter(({ kind }) => kind !== SERVER).map((card) => {
+        const fields = card.fields.flatMap(({ settingKey, secret = false }) => FIELDS.filter((field) => field.settingKey === settingKey && !keyChoices.owns(field))
+            .map((field) => ({ ...field, secret })));
+        const owned = card.fields.flatMap(({ settingKey }) => FIELDS.filter((field) => field.settingKey === settingKey));
+        return { kind: card.kind, title: card.title, key: fields.find(({ secret }) => secret), fields, owned };
+    }).filter(({ key }) => key).sort((a, b) => (a.key.group === 'more') - (b.key.group === 'more'));
+
     let destroyed = false;
-    let connectionsEditor = null;
-    let localStatusTimer = null;
-    let localStatusSequence = 0;  // a Start's or Stop's generation: a read begun before either, or answered after the reply of one it began in, never shows
-    let localStatusReads = 0, localStatusShown = 0;  // every status read's number, and the newest shown: an older one never
-    let localRefused = null;  // a Start's 412: its pip line, for the first status read begun after it (`updateLocalStatus`)
-    let localChanges = 0;
-    function beginLocalChange() { localChanges += 1; localStatusSequence += 1; }
-    function endLocalChange() { localChanges -= 1; if (!localChanges && !destroyed) void updateLocalStatus(); }
+    let face = 'home';
+    let from = 'home';        // the face the open form or sign-in was entered from
+    let note = '';            // what the last way back did, under the two buttons
+    let signing = '';         // the family whose sign-in stands on a face of its own
+    let choosing = [];        // its saved accounts, when the person has to say which
+    let held = null;          // the way that thought before the last change, with what it had typed: the way back to it
+    let menu = null;
+    // What is typed on this step and not used yet, by the draft's own names; the key form opens on what was saved.
+    const form = { provider: PROVIDERS[0]?.kind || '', plan: KIMI_CODE.profile, kimiKey: '', kimiModel: '', url: '', serverKey: '', serverModel: '', consent: false,
+        ...Object.fromEntries(PROVIDERS.flatMap(({ fields }) => fields.map(({ stateKey }) => [stateKey, state[stateKey] ?? '']))),
+        ...Object.fromEntries(LOCAL_KEYS.map((key) => [key, state[key] ?? ''])) };
+    // A server that was asked: what it said, for which address, and the models it lists.
+    const server = { said: null, asked: '', busy: false, models: [], listed: '', offersConsent: false, stands: '' };
+    const suffix = Array.from(crypto.getRandomValues(new Uint8Array(6)), (byte) => (byte % 36).toString(36)).join('');  // a Kimi key's own name (settings_connections.js)
+
+    const provider = () => PROVIDERS.find(({ kind }) => kind === form.provider) || null;
+    const kimi = () => (face === 'key' && form.provider === KIMI.choice ? kimiPlan(form.plan) : null);
+
+    // The draft as it would be with the open key form in it: what is asked about a key is exactly what would be saved.
+    function formDraft() {
+        const fields = face === 'key' && provider() ? provider().fields : [];
+        const before = fields.map(({ stateKey }) => [stateKey, state[stateKey]]);
+        for (const { stateKey } of fields) state[stateKey] = form[stateKey];
+        try { return env.draft(); } finally { for (const [key, value] of before) state[key] = value; }
+    }
+
     const agents = createAgentsStep({ ...env.agentsOptions,
-        onChange(connected, models) { env.agentsOptions.onChange(connected, models); follow(); } });
-    // What each provider said of a key typed here, under its field; only a refused key holds a way forward.
-    const keyChecks = createKeyChecks({ root, providerFields: PROVIDER_FIELDS, saved, draft: draftSettings,
-        elsewhere: initial.ownAddressKinds, changed: () => { if (!destroyed) env.sync(); } });
-    const hasLocalModel = () => trim(state.localSource).length > 0;
-    const hasApiAccess = () => configuredApiProviders(draftSettings(), PROVIDER_PROFILES).length > 0;
+        nameOf: (harness, label) => (harness === 'codex' ? planName('codex') : label), here,
+        omit: () => { const way = env.thinking(); return way?.kind === 'subscription' ? harnessOf(way.source) : ''; },
+        loginWords: (active, name, payload) => loginWaitWords(active, { name, statusPayload: payload }),
+        loginView: (active, facts) => sheetLoginHtml(active, { ...facts, nowMs: facts.now, inline: face !== 'login' }),
+        onLogin: () => { if (!destroyed) followLogin(); } });
+    const keyChecks = createKeyChecks({ root, providerFields: FIELDS, saved, draft: formDraft, elsewhere: initial.ownAddressKinds,
+        changed: () => { if (!destroyed) env.sync(); },
+        moved(source, target, key) {
+            const [old, next] = [source, target].map((kind) => PROVIDERS.find((entry) => entry.kind === kind));
+            form[old.key.stateKey] = state[old.key.stateKey] ?? '';
+            form[next.key.stateKey] = key;
+            form.provider = target;
+            turn('key');
+            keyChecks.ask(target);
+        } });
+    const local = createLocalRun({ offered: Boolean(bootstrap.supportsLocalRuntimeControls), changed: () => { if (!destroyed) followLocal(); } });
 
-    // Who is there to think: the first key, else a connected plan the engine serves models for, else the local model.
-    let followed = '';
-    function there() {
-        const [key] = configuredApiProviders(draftSettings(), PROVIDER_PROFILES);
-        if (key) return { kind: key.id.startsWith('openai-compatible') ? 'server' : 'key', source: key.id, name: apiProviderLabel(key.id, PROVIDER_PROFILES) };
-        const harness = state.modelsConnected[0];
-        const { sources } = env.facts();
-        const plan = harness && (sources.find((source) => source.credentialHarness === harness) || { id: harness });
-        if (plan) return { kind: 'subscription', source: plan.id, name: planName(plan.id, sources) };
-        return hasLocalModel() ? { kind: 'local', source: 'local', name: trim(state.localFilename) || trim(state.localSource) } : null;
+    // ---- Who thinks -----------------------------------------------------------------------------------------------
+    const sources = () => env.facts().sources;
+    const harnessOf = (source) => sources().find((entry) => entry.id === source)?.credentialHarness || source;
+    // ONE place says which program may think for Ouroboros himself: ChatGPT's, and any other whose models the engine offers
+    // here (Claude Code's, once the owner turned that on in Settings). Every other signs in as a helper.
+    const mayThink = (harness) => harness === 'codex' || sources().some((entry) => entry.credentialHarness === harness);
+    const localReady = () => !bootstrap.supportsLocalRuntimeControls || local.now.step === 'ready';
+    function inside() {  // whoever thinks can answer now
+        const way = env.thinking();
+        return way?.state === 'ready' && (way.kind !== 'local' || localReady());
     }
-    const nameOf = (way) => (way ? `${way.kind}:${way.source}` : '');
-    function follow() {
-        const way = there(), next = nameOf(way);
-        if (next === followed) return;
-        followed = next;
-        if (env.fresh || state.way || !env.thinking()) void env.think(way);
+    const localWay = () => state.way?.kind === 'local';
+
+    /** Before another way takes over: the one that thinks now is held with what it had typed, so that a way that fails or is
+     *  left again loses nothing. Several tries in a row keep the last one that worked. */
+    function remember() {
+        if (!inside()) return;
+        const keys = [...FIELDS.map(({ stateKey }) => stateKey), 'connections', ...LOCAL_KEYS];
+        held = { way: state.way && { kind: state.way.kind, source: state.way.source, name: state.way.name, model: state.way.model },
+            typed: Object.fromEntries(keys.map((key) => [key, state[key]])) };
     }
-    followed = nameOf(there());
-
-    // "group" comes from the shared setup contract: "more" fields live in the collapsed "More options" disclosure,
-    // the rest in the always-visible access grid, the compatible servers' fields in their own card; all stay mounted.
-    function providerFields(more) {
-        return PROVIDER_FIELDS.filter((field) => (field.group === 'more') === more && !field.settingKey.startsWith('OPENAI_COMPATIBLE_') && !keyChoices.owns(field));
-    }
-
-    // "Configured" stands for access that answered or was saved: a key typed here counts once its provider took it.
-    const provenApi = (settings = draftSettings()) => configuredApiProviders(settings, PROVIDER_PROFILES)
-        .map(({ id }) => id).filter((id) => keyChecks.stands(id)).join();
-
-    // Any typed value holds the section open; its badge needs a credential that makes an enabled connection ready,
-    // which a region or plan next to no key does not.
-    function moreProvidersConfigured() {
-        const draft = draftSettings();
-        return provenApi(draft) !== provenApi({ ...draft, ...Object.fromEntries(providerFields(true).map((field) => [field.settingKey, ''])) });
-    }
-
-
-    function applyPresetSelection(presetId) {
-        state.localPreset = presetId;
-        state.localSourceOpen = Boolean(presetId);
-        if (!presetId) {
-            state.localSource = '';
-            state.localFilename = '';
-            state.localContextLength = 80000;
-            state.localGpuLayers = -1;
-            state.localChatFormat = '';
-            state.localRoutingMode = 'cloud';
-            return;
-        }
-        if (presetId === 'custom') {
-            if (!trim(state.localSource)) {
-                state.localSource = '';
-                state.localFilename = '';
-            }
-            return;
-        }
-        const preset = LOCAL_PRESETS[presetId];
-        if (!preset) return;
-        state.localSource = preset.source;
-        state.localFilename = preset.filename;
-        state.localContextLength = preset.contextLength;
-        state.localChatFormat = preset.chatFormat || '';
-        if (activeProviderProfile() === 'local') {
-            state.localRoutingMode = 'all';
-        } else if (state.localRoutingMode === 'cloud') {
-            state.localRoutingMode = 'fallback';
-        }
+    async function thinkAsBefore() {
+        const back = held;
+        held = null;
+        if (back) Object.assign(state, back.typed);
+        await env.think(back?.way || null);
     }
 
-    function detectLocalPresetSelection() {
-        const source = trim(state.localSource);
-        const filename = trim(state.localFilename);
-        if (!source && !filename) return '';
-        for (const [presetId, preset] of Object.entries(LOCAL_PRESETS)) {
-            if (source === trim(preset.source) && filename === trim(preset.filename)) return presetId;
-        }
-        return 'custom';
+    // ---- The faces ------------------------------------------------------------------------------------------------
+    /** Show another face. The new one takes the focus: its title, or the field to fill where no keyboard would jump up. */
+    function turn(next, { origin, said = '', move = 'rise', focus = true } = {}) {
+        menu?.close();
+        if (next === 'in' && inside()) held = null;
+        if (origin) from = origin;
+        note = said;
+        face = next;
+        env.repaint(move);
+        if (!focus) return;
+        const field = ['key', 'server'].includes(next) && !globalThis.matchMedia?.('(pointer: coarse)').matches && root.querySelector('[data-first]');
+        (field || root.querySelector('.step-title'))?.focus?.({ preventScroll: true });
     }
 
-    // Our slots take the profile's defaults on the key the draft's proposals name, Main's own once the owner set it.
+    function homeHtml() {
+        const way = inside() ? env.thinking() : null;
+        const copy = way ? fmt('{name} thinks for me now. Pick another way or go back.', { name: way.name })
+            : here() ? fmt('I live on this computer, do the work you give me and remember what we did.') : fmt('I live on this server, do the work you give me and remember what we did.');
+        return `${hello(fmt('Hi, I’m Ouroboros.'), copy)}<div class="sheet-act">
+            ${press('Continue with ChatGPT', 'data-sign-in="codex"', { primary: true })}${press('Continue with Claude Code', 'data-sign-in="claude"')}
+            <p class="sheet-note signin-note" role="status" data-i18n-fmt>${escapeHtml(note || fmt('Your ChatGPT plan is enough. No key needed.'))}</p>
+            <div class="signin-alt"><span class="sheet-note">No plan?</span>${keyDoor(false)}${localDoor(false)}</div></div>`;
+    }
+    const keyDoor = (big) => press('API key', 'data-turn="key"', { icon: fluentIcon('key', big ? 18 : 16), big });
+    const localDoor = (big) => press('Local model', 'data-turn="local"', { icon: controlIcon('monitor', big ? 18 : 16), big });
 
-    function activeProviderProfile() { return env.facts().profile; }
+    // Signed in, and still nobody to think: what the program is good for, and the three ways that are left.
+    const helpersHtml = () => `${hello(fmt('{name} can run my helpers.', { name: state.agentsConnected.some((harness) => harness !== 'claude') ? nameOf(state.agentsConnected.find((harness) => harness !== 'claude')) : 'Claude' }), fmt('To think myself I need ChatGPT, a key or a local model.'))}
+        <div class="sheet-act">${press('Continue with ChatGPT', 'data-sign-in="codex"', { primary: true })}${keyDoor(true)}${localDoor(true)}</div>`;
 
-    function hold() {
-        const connectionError = connectionsEditor?.validate()[0];
-        if (connectionError) return connectionError.message;
-        const refusedKey = keyChecks.refusal();
-        if (refusedKey) return refusedKey;
-        const localSource = trim(state.localSource);
-        const { subscription, sources } = env.facts();
-        if (!hasApiAccess() && !localSource && !subscription && !env.thinking()) {
-            return mainSourceReason(state.agentsConnected, sources,
-                { models: state.modelsConnected, snapshot: agents.snapshot, catalogKnown: agents.catalogKnown, recovering: agents.recovering });
-        }
-        if (trim(state.minimaxRegion) && !['global_en', 'cn_zh'].includes(trim(state.minimaxRegion).toLowerCase())) {
-            return 'MiniMax Region must be global_en or cn_zh.';
-        }
-        if (localSource && localSource.includes('/') && !isLocalFilesystemSource(localSource) && !trim(state.localFilename)) return 'Local HuggingFace sources need a GGUF filename.';
-        if (localSource && (!Number.isInteger(Number(state.localContextLength)) || Number(state.localContextLength) <= 0)) {
-            return 'Local context length must be a positive integer.';
-        }
-        if (localSource && !Number.isInteger(Number(state.localGpuLayers))) return 'Local GPU layers must be an integer.';
-        return '';
+    // The controller paints the sign-in into its host; until it has something to show the line under it says what is awaited.
+    const loginHtml = () => `<div id="agents-login-host" class="signin-login"></div>
+        <div class="signin-login signin-soon"><h2 class="step-title" data-i18n-fmt>${escapeHtml(fmt('Sign in to {name}', { name: nameOf(signing) }))}</h2><div class="sheet-act">${waitHtml(fmt('Getting the sign-in ready'))}</div></div>`;
+
+    const accountsHtml = () => `${hello(fmt('Which {name} account?', { name: nameOf(signing) }), fmt('These are saved here and need a new sign-in.'))}
+        <div class="sheet-act">${choosing.map((id, index) => press(`<span data-i18n-authored>${escapeHtml(id)}</span>`, `data-account="${escapeHtml(id)}"`, { primary: index === 0 })).join('')}${press('Another account', 'data-account=""')}</div>`;
+
+    // Signed in; whether that plan lists a model for him is asked now, and "You're in." waits for the answer.
+    let settling = false, asked = '';  // a fresh sign-in whose account the next read brings; the state this face was drawn for
+    function askingHtml() {
+        const way = env.thinking(), name = way?.name || nameOf(signing);
+        asked = way?.state || '';
+        if (settling || way?.state !== 'failed') return `${hello(fmt('Signed in to {name}.', { name }), fmt('One more look before I can start.'))}<div class="sheet-act">${waitHtml(fmt('Asking which models your plan has'))}</div>`;
+        return `<span class="signin-alert">${fluentIcon('warning', 22)}</span>${hello(fmt('I can’t think with {name} yet', { name }), way.error)}
+            <div class="sheet-act"><p class="sheet-note">Nothing is lost.</p>${press('Try again', 'data-again', { primary: true, icon: fluentIcon('arrow-clockwise', 18, 'regular') })}${press('Pick another way', 'data-other')}</div>`;
     }
 
-    function renderLocalStatus() {
-        const statusEl = document.getElementById('wizard-local-status');
-        const stopButton = document.getElementById('wizard-local-stop');
-        const testButton = document.getElementById('wizard-local-test');
-        const resultEl = document.getElementById('wizard-local-test-result');
-        const diagnostic = document.getElementById('wizard-local-diagnostics');
-        const raw = diagnostic && document.getElementById('wizard-local-diagnostic-text');
-        if (diagnostic) diagnostic.hidden = !state.localDiagnostic;
-        if (raw && raw.textContent !== state.localDiagnostic) raw.textContent = state.localDiagnostic || '';
-        if (statusEl) {
-            statusEl.textContent = state.localStatusText || 'Status: Offline';
-            statusEl.dataset.tone = state.localStatusTone || 'muted';
+    const kimiMembership = (source) => (state.connections || []).some((row) => `${row.kind}@${row.name}` === source && kimiRowPlan(row) === KIMI_CODE);
+    const WORK = { subscription: 'Thinks for me and my helpers', key: 'Thinks for me, paid by use', server: 'Thinks for me, on your server', local: 'Thinks for me, free' };
+    function inHtml() {
+        const way = env.thinking() || {}, ready = inside();
+        const waits = way.state === 'reading' || (way.kind === 'local' && (under() || local.now.step === 'other'));
+        const title = ready ? fmt('You’re in.') : waits ? fmt('One moment.') : fmt('I can’t think right now.');
+        const copy = ready ? (way.kind === 'local' ? (here() ? fmt('I think right on this computer now. That’s enough to start.') : fmt('I think right on this server now. That’s enough to start.'))
+            : fmt('I think with {name} now. That’s enough to start.', { name: way.name }))
+            : way.kind === 'local' ? localWords() : waits ? fmt('Asking {name}.', { name: way.name }) : way.error || '';
+        const word = !ready ? '' : way.kind === 'subscription' ? 'Signed in' : way.kind === 'local' ? 'Ready'
+            : (way.source || '').startsWith(SERVER) ? (server.stands === way.source ? (way.kind === 'server' ? 'It answers' : 'Key works') : '') : keyWord(way.source);
+        return `${hello(title, copy)}
+            <div class="sheet-row signin-who" data-who="${escapeHtml(way.kind || '')}"><span class="signin-words"><b data-i18n-authored>${escapeHtml(way.name || '')}</b><small>${kimiMembership(way.source) ? 'Thinks for me, on your membership' : WORK[way.kind] || ''}</small></span>${
+            word ? readyHtml(word) : ''}<button type="button" class="btn btn-ghost" data-turn="home">Change</button></div>
+            <section class="signin-helpers" aria-labelledby="signin-also"><h3 id="signin-also">My helpers can use your other plans too<small>Optional</small></h3>
+                <div id="agents-status-row" class="wizard-access-row" hidden><div id="agents-status-note" class="wizard-inline-note agent-service-note"></div>
+                    <button id="agents-retry" class="btn btn-default" type="button" hidden>Try again</button></div>
+                <div id="agents-family-list" class="agent-family-list"></div><div id="agents-login-host"></div></section>`;
+    }
+    const typedKey = (source) => { const entry = PROVIDERS.find(({ kind }) => kind === source); return Boolean(entry) && trim(state[entry.key.stateKey]) !== trim(initial[entry.key.stateKey]); };
+    const keyWord = (source) => (!typedKey(source) ? 'Key saved' : keyChecks.stands(source) ? 'Key works' : '');
+
+    // ---- A key ----------------------------------------------------------------------------------------------------
+    function keyHtml() {
+        const plan = kimi(), entry = provider();
+        const title = plan ? KIMI.title : entry.title;
+        const pill = `<button type="button" class="btn btn-default signin-provider" data-provider aria-haspopup="menu" aria-expanded="false"><span data-i18n-skip>${escapeHtml(title)}</span>${controlIcon('chevron', 14)}</button>`;
+        const start = hello(fmt('Use an API key'), plan ? fmt(plan.note) : fmt('You pay the provider for what I use.'));
+        if (plan) {
+            return `${start}<div class="sheet-act signin-form"><div class="signin-key">${pill}
+                <input class="ui-control" type="password" data-form="kimiKey" data-first aria-label="${escapeHtml(fmt('{provider} key', { provider: title }))}" placeholder="Paste your key" value="${escapeHtml(form.kimiKey)}" autocomplete="off" spellcheck="false"></div>
+                <div class="signin-fields">${kimiPlanHtml(plan, { id: 'signin-kimi-plan' })}${modelHtml('kimiModel')}</div>${serverSaidHtml()}${press('Use this key', 'data-use="server"', { primary: true })}</div>`;
         }
-        if (stopButton) stopButton.disabled = !state.localRuntimeRunning;  // loading or ready: Stop ends either
-        if (testButton) testButton.disabled = !state.localRuntimeReady;
-        if (resultEl) {
-            resultEl.hidden = !state.localTestResult;
-            resultEl.dataset.tone = state.localTestTone || 'muted';
-            resultEl.textContent = state.localTestResult || '';
-        }
+        const { key } = entry, fixed = (field) => checkerReads(bootstrap.deployment, field.settingKey);
+        const why = checkerFieldsNote(entry.fields.filter(fixed).map(({ label }) => label));
+        return `${start}<div class="sheet-act signin-form"><div class="signin-key">${pill}
+            <input id="${escapeHtml(key.id)}" class="ui-control" type="password" data-form="${escapeHtml(key.stateKey)}" data-first aria-label="${escapeHtml(key.label)}" placeholder="Paste your key" value="${escapeHtml(form[key.stateKey])}" autocomplete="off" spellcheck="false"${fixed(key) ? ' readonly' : ''}></div>
+            <div class="signin-said">${keyCheckHtml(escapeHtml(key.id))}<p class="sheet-note" data-key-hint>I check it the moment you paste it.</p></div>
+            <div class="signin-fields">${keyChoices.html(key.settingKey)}${entry.fields.filter((field) => field !== key).map((field) => providerFieldHtml(field, { value: form[field.stateKey], fixed: fixed(field) ? why : '' })).join('')}
+                ${fixed(key) && why ? `<p class="sheet-note" data-checker-field="1">${escapeHtml(why)}</p>` : ''}${key.group === 'more' && key.note ? `<p class="sheet-note">${escapeHtml(key.note)}</p>` : ''}</div>
+            ${press('Use this key', 'data-use="key"', { primary: true })}<p class="sheet-note" data-tone="error" data-key-error role="alert" hidden></p></div>`;
     }
 
-    function setLocalTestResult(text, tone = 'muted', runtime = '') {
-        state.localTestResult = text || '';
-        state.localTestTone = tone;
-        state.localTestRuntime = text ? runtime : '';
-        renderLocalStatus();
+    async function useKey() {
+        const entry = provider();
+        if (!entry || !trim(form[entry.key.stateKey]) || keyChecks.refusal()) return env.sync();
+        const region = entry.fields.find(({ settingKey }) => settingKey === 'MINIMAX_REGION');
+        if (region && trim(form[region.stateKey]) && !['global_en', 'cn_zh'].includes(trim(form[region.stateKey]).toLowerCase())) return keyError(fmt('MiniMax Region must be global_en or cn_zh.'));
+        // The press waits for an answer still out and then goes on by itself; an edit or Back takes it back.
+        if (keyChecks.holds(() => { void useKey(); })) return env.sync();
+        remember();
+        for (const { stateKey } of entry.fields) state[stateKey] = form[stateKey];
+        const { ok, error } = await env.think({ kind: 'key', source: entry.kind, name: entry.title });
+        if (destroyed || face !== 'key') return undefined;
+        return ok ? turn('in') : keyError(error);
     }
+    const keyError = (words) => { const line = root.querySelector('[data-key-error]'); if (line) Object.assign(line, { textContent: words, hidden: !words }); };
 
-    async function updateLocalStatus() {
-        if (!LOCAL_RUNTIME_CONTROLS) return;
-        const mine = ++localStatusReads, stops = localStatusSequence;
-        // Shown when no Start or Stop began after the read and no newer read's answer is on screen: a slow answer still lands.
-        const shows = () => {
-            if (destroyed || stops !== localStatusSequence || mine < localStatusShown) return false;
-            localStatusShown = mine;
-            return true;
-        };
+    // ---- A server of the person's own, and a Kimi key: one named connection each -----------------------------------
+    const modelHtml = (name) => inputHtml(name, 'Model', 'text', form[name], { placeholder: 'The model’s name', more: ' list="signin-models"',
+        note: '<span data-models-said></span>' }) + `<datalist id="signin-models">${server.models.map((id) => `<option value="${escapeHtml(id)}"></option>`).join('')}</datalist>`;
+    const serverSaidHtml = () => `<div class="signin-said"><p class="ui-status" data-server-said role="status" hidden></p>
+        <label class="signin-consent" data-server-consent hidden><input class="ui-checkbox" type="checkbox" data-consent${form.consent ? ' checked' : ''}> <span>Send to it anyway. A server that does not say which program it runs may shorten a long conversation without telling.</span></label></div>`;
+    const serverHtml = () => `${hello(fmt('Use your own server'), fmt('Any server that speaks OpenAI’s language: Ollama, LM Studio, vLLM and others.'))}
+        <div class="sheet-act signin-form"><div class="signin-fields">${inputHtml('url', 'Address', 'url', form.url, { placeholder: 'http://localhost:11434/v1', more: ' data-first' })}
+            ${inputHtml('serverKey', 'Key', 'password', form.serverKey, { placeholder: 'Only if it asks for one' })}${modelHtml('serverModel')}</div>
+        ${serverSaidHtml()}${press('Use this server', 'data-use="server"', { primary: true })}</div>`;
+
+    // The connection the open form describes. An address the install already holds keeps its name and its saved key.
+    function serverRow() {
+        const plan = kimi(), rows = connectionRows(state.connections || []);
+        const url = plan ? plan.baseUrl : trim(form.url).replace(/\/+$/, ''), key = trim(plan ? form.kimiKey : form.serverKey);
+        const known = !plan && rows.find((row) => row.kind === SERVER && !row.profile && trim(row.base_url).replace(/\/+$/, '') === url);
+        let host = '';
+        try { host = new URL(url).host; } catch { /* `serverProblem` says it */ }
+        const label = plan ? plan.label : host;
+        const own = known || rows.find((row) => plan && row.name?.endsWith(`-${suffix}`) && row.profile === plan.profile);
+        return { ...(own || {}), kind: SERVER, name: own?.name || connectionNameFor(label, rows.filter((row) => row.kind === SERVER).map((row) => row.name), plan ? suffix : ''),
+            label: own?.label || label, base_url: url, ...(key ? { api_key: key } : {}), ...(plan ? { profile: plan.profile } : {}),
+            ...(form.consent && server.offersConsent ? { continue_unconfirmed: url } : {}) };
+    }
+    const model = () => trim(kimi() ? form.kimiModel : form.serverModel);
+    function serverProblem() {
+        const plan = kimi(), row = serverRow();
+        if (!/^https?:\/\/[^/\s]+/i.test(row.base_url)) return fmt('Start the address with http:// or https://.');
+        if (plan && !row.api_key) return fmt('Paste your key first.');
+        return model() ? '' : fmt('Name the model I should use.');
+    }
+    // An address is worth a question once it is whole; the list only helps to name the model and nothing waits for it.
+    async function listModels() {
+        const row = serverRow();
+        const body = { baseUrl: row.base_url, apiKey: row.api_key || '', connection: row.name }, asked = JSON.stringify(body);
+        if (asked === server.listed || !/^https?:\/\/[^/\s]+/i.test(row.base_url) || (row.profile && !row.api_key)) return;
+        Object.assign(server, { listed: asked, models: [] });
+        modelsSaid(fmt('Looking for its models'));
+        let words = '';
         try {
-            const data = await fetchJson('/api/local-model/status', { cache: 'no-store' });
-            if (!shows()) return;
-            const isReady = data.status === 'ready';
-            const words = localModelStatusWords(data, { setup: true });
-            state.localRuntimeReady = isReady;
-            state.localRuntimeRunning = isReady || data.status === 'loading' || data.runtime_status === 'installing'
-                || !!data.pending_start || data.stoppable === true;  // still its own, also a process a Stop could not end
-            state.localStatusText = fmt('Status: {state}', { state: words.text });
-            state.localStatusTone = words.tone === 'danger' ? 'error' : words.tone;
-            state.localDiagnostic = localModelDiagnostic(data);
-            // The first read begun after a Start's 412 shows its pip line, only while that read still says what the 412 said.
-            if (localRefused && mine > localRefused.after) {
-                if (localRefused.hint && data.runtime_status === 'missing' && data.runtime_install === 'offered'
-                    && !data.runtime_check_error) {
-                    Object.assign(state, { localTestResult: localRefused.hint, localTestTone: 'error', localTestRuntime: 'missing' });
-                }
-                localRefused = null;
-            }
-            // The pip line stands while the runtime is missing, its install offered and its check answered (else Start checks).
-            if (state.localTestRuntime && (state.localTestRuntime !== data.runtime_status || data.runtime_install !== 'offered'
-                || data.runtime_check_error)) {
-                state.localTestResult = state.localTestRuntime = '';
-            }
-            renderLocalStatus();
-        } catch (error) {
-            if (!shows()) return;
-            state.localRuntimeReady = state.localRuntimeRunning = false;
-            state.localStatusText = fmt('Status unavailable: {reason}', { reason: error.message });
-            state.localDiagnostic = '';
-            state.localStatusTone = 'error';
-            renderLocalStatus();
+            const data = await fetchJson('/api/openai-compatible/models', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: asked, cache: 'no-store' });
+            if (server.listed !== asked) return;
+            server.models = (data.models || []).map(trim).filter(Boolean).sort();
+            words = server.models.length > 1 ? fmt('Pick one of its {n} or type a name.', { n: server.models.length }) : server.models.length ? fmt('It lists this one.') : fmt('It lists none. Type the name.');
+        } catch { words = fmt('It did not list its models. Type the name.'); }
+        if (server.listed !== asked || destroyed) return;
+        const list = el('signin-models'), name = kimi() ? 'kimiModel' : 'serverModel', input = el(`signin-${name}`);
+        if (!list || !input) return;
+        list.innerHTML = server.models.map((id) => `<option value="${escapeHtml(id)}"></option>`).join('');
+        if (server.models.length === 1 && !trim(form[name])) input.value = form[name] = server.models[0];
+        modelsSaid(words);
+        paintServer();
+    }
+    const modelsSaid = (words) => { const line = root.querySelector('[data-models-said]'); if (line) line.textContent = words; };
+
+    /** Ask the server once whether it answers, then use it. A server that does not is said, and the same button uses it all
+     *  the same: some answer only the model that was named, and no list or test says which. */
+    async function useServer() {
+        if (server.busy) return;
+        const problem = serverProblem(), row = serverRow(), plan = kimi();
+        if (problem) { server.said = { tone: 'danger', text: problem }; return void paintServer(); }
+        const overrides = { base_url: row.base_url, api_key: row.api_key || '', ...(row.profile ? { profile: row.profile } : {}),
+            ...(row.continue_unconfirmed ? { continue_unconfirmed: row.continue_unconfirmed } : {}) };
+        const asked = JSON.stringify([row.name, overrides]);
+        let works = server.asked === asked && Boolean(server.said?.ok);
+        if (server.asked !== asked) {
+            Object.assign(server, { asked, busy: true, said: { wait: true, text: plan ? fmt('Asking {name}', { name: plan.title }) : fmt('Asking your server') } });
+            paintServer();
+            let said;
+            try {
+                const answer = await apiClient.providerTest({ provider_id: SERVER, connection: row.name, overrides, connections_if_unchanged: initial.connections_if_unchanged });
+                said = { ...testVerdict(answer), ok: answer?.ok === true };
+            } catch (error) { said = { tone: 'danger', text: providerTestNetworkErrorStatus(error), ok: false }; }
+            if (destroyed) return;
+            server.busy = false;
+            if (server.asked !== asked) return void paintServer();
+            works = said.ok;
+            server.said = said;
+            if (said.code === CONSENT_CODE) server.offersConsent = true;
+            if (!works) return void paintServer();
+        }
+        const chosen = model();
+        remember();
+        state.connections = [...connectionRows(state.connections || []).filter(({ kind, name }) => kind !== SERVER || name !== row.name), row];
+        server.stands = works ? `${SERVER}@${row.name}` : '';
+        const { ok, error } = await env.think({ kind: plan ? 'key' : 'server', source: `${SERVER}@${row.name}`, name: row.label, model: `${SERVER}@${row.name}::${chosen}` });
+        if (destroyed || !['key', 'server'].includes(face)) return;
+        if (ok) turn('in'); else { server.said = { tone: 'danger', text: error }; paintServer(); }
+    }
+    function paintServer() {
+        const line = root.querySelector('[data-server-said]'), use = root.querySelector('[data-use="server"]');
+        if (!line) return;
+        const { said } = server;
+        line.hidden = !said;
+        line.dataset.tone = said?.tone || 'muted';
+        if (said?.wait) line.innerHTML = waitHtml(said.text); else line.textContent = said?.text || '';
+        const consent = root.querySelector('[data-server-consent]');
+        if (consent) consent.hidden = !server.offersConsent;
+        if (use) {
+            use.disabled = server.busy;
+            use.firstElementChild.textContent = server.asked && said && !said.ok && !said.wait && !serverProblem() ? fmt('Use it anyway') : kimi() ? fmt('Use this key') : fmt('Use this server');
         }
     }
 
-    function readLocalModelBody() {
-        return {
-            source: trim(state.localSource),
-            filename: trim(state.localFilename),
-            port: saved.LOCAL_MODEL_PORT,
-            n_gpu_layers: Number.isNaN(parseInt(state.localGpuLayers, 10)) ? -1 : parseInt(state.localGpuLayers, 10),
-            n_ctx: parseInt(state.localContextLength, 10) || 80000,
-            chat_format: trim(state.localChatFormat),
-        };
+    // ---- A model on this computer ---------------------------------------------------------------------------------
+    const nameOf = (harness) => (harness === 'codex' ? planName('codex') : planName(harness, sources()));
+    const gb = (value) => (Number.isInteger(value) ? String(value) : value.toFixed(1));
+    // The memory was measured at one window; a model that opens at a larger one holds no less.
+    function sizeWords({ fileGb, memoryGb, memoryContextLength, contextLength }) {
+        const size = fmt('{size} GB to download', { size: gb(fileGb) });
+        if (!memoryGb) return size;
+        const more = memoryContextLength < contextLength;
+        return `${size} · ${more ? fmt('at least {size} GB of memory', { size: Math.floor(memoryGb) }) : fmt('{size} GB of memory', { size: gb(memoryGb) })}`;
+    }
+    function localWords() {
+        const { step, share, text } = local.now, size = (bootstrap.localPresets || {})[state.localPreset]?.fileGb;
+        if (step === 'installing') return fmt('Installing what runs it');
+        if (step === 'downloading') return share === null || !size ? fmt('Downloading') : fmt('{done} of {all} GB', { done: (share * size).toFixed(1), all: gb(size) });
+        if (step === 'loading') return fmt('Loading into memory');
+        if (step === 'starting') return fmt('Getting ready');
+        if (step === 'stopping') return fmt('Stopping');
+        return text || fmt('It is not running.');
+    }
+    const under = () => ['starting', 'installing', 'downloading', 'loading'].includes(local.now.step);
+    function localRow(id, name, words) {
+        const mine = localWay() && state.localPreset === id && local.wanted, { step, share } = local.now, failed = mine && step === 'failed';
+        const going = mine && under();
+        const small = going ? (step === 'downloading' && share !== null ? `<small>${escapeHtml(localWords())}</small>` : waitHtml(localWords()))
+            : `<small${failed ? ' data-tone="error" role="alert"' : ''}>${escapeHtml(failed ? localWords() : words)}</small>`;
+        return `<div class="sheet-row" data-model="${escapeHtml(id)}"${going ? ' data-going' : ''}><span class="signin-words"><b data-i18n-skip>${escapeHtml(name)}</b>${small}</span>${
+            going && step === 'downloading' && share !== null ? `<span class="signin-bar" role="progressbar" aria-label="Download" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(share * 100)}"><i style="width:${(share * 100).toFixed(1)}%"></i></span>` : ''}${
+            mine && step === 'ready' ? readyHtml('Ready') : going ? '<button type="button" class="btn btn-ghost" data-stop>Stop</button>'
+                : `<button type="button" class="btn btn-default" data-get="${escapeHtml(id)}"${under() || ['stopping', 'other'].includes(step) ? ' disabled' : ''}>${failed ? 'Try again' : 'Get'}</button>`}</div>`;
+    }
+    function localRowsHtml() {
+        const { step, text, detail } = local.now, own = localWay() && local.wanted && !(bootstrap.localPresets || {})[state.localPreset];
+        const file = trim(state.localFilename) || trim(state.localSource).split(/[\\/]/).at(-1);
+        return `${PRESETS.map(([id, preset]) => localRow(id, preset.label.split(' ')[0], sizeWords(preset))).join('')}${own ? localRow(state.localPreset, file, '') : ''}${
+            step === 'other' ? '<div class="signin-other"><p class="sheet-note">Another model is being started here.</p><button type="button" class="btn btn-ghost" data-stop>Stop</button></div>' : ''}${
+            !local.wanted && text ? `<p class="sheet-note" data-tone="error" role="alert">${escapeHtml(text)}</p>` : ''}${
+            detail ? `<details class="ui-disclosure"><summary>Details</summary><pre class="ui-result-details" data-i18n-skip>${escapeHtml(detail)}</pre></details>` : ''}`;
+    }
+    function localHtml() {
+        const custom = !(bootstrap.localPresets || {})[form.localPreset] && trim(form.localSource);
+        return `${here() ? hello(fmt('Run a model on this computer'), fmt('Nothing to pay, nothing leaves this computer. It thinks slower and needs memory.'))
+            : hello(fmt('Run a model on this server'), fmt('Nothing to pay, nothing leaves this server. It thinks slower and needs memory.'))}
+            <div class="sheet-act signin-local"><div class="signin-models" data-models>${localRowsHtml()}</div>
+            <details class="ui-disclosure signin-file"${custom ? ' open' : ''}><summary>Use a file or repository</summary><div class="signin-fields">${
+            FILE_FIELDS.map(([name, label, type, placeholder, help]) => inputHtml(name, label, type, custom || !['localSource', 'localFilename'].includes(name) ? form[name] : '', { placeholder, note: help })).join('')}
+                <p class="sheet-note" data-tone="error" data-file-said role="alert" hidden></p><button type="button" class="btn btn-default" data-get="custom">Start it</button></div></details>
+            ${press('I already run a model server', 'data-turn="server"', { icon: controlIcon('server', 16), big: false, ghost: true })}</div>`;
+    }
+    function fileProblem(typed) {
+        const source = trim(typed.localSource);
+        if (!source) return fmt('Name a file or a repository first.');
+        if (source.includes('/') && !isLocalFilesystemSource(source) && !trim(typed.localFilename)) return fmt('A repository also needs the name of its file.');
+        if (!Number.isInteger(Number(typed.localContextLength)) || Number(typed.localContextLength) <= 0) return fmt('The context length is a whole number above zero.');
+        return Number.isInteger(Number(typed.localGpuLayers)) ? '' : fmt('GPU layers are a whole number.');
     }
 
-    function startLocalStatusPolling() {
-        if (!LOCAL_RUNTIME_CONTROLS || localStatusTimer !== null) return;
-        updateLocalStatus();
-        localStatusTimer = setInterval(updateLocalStatus, 3000);
+    /** Start `id` here and let it think: the other steps stay open while it comes, and Start waits for it. */
+    async function get(id) {
+        const preset = (bootstrap.localPresets || {})[id];
+        const wanted = preset ? { localPreset: id, localSource: preset.source, localFilename: preset.filename, localContextLength: preset.contextLength,
+            localGpuLayers: -1, localChatFormat: preset.chatFormat || '' } : { ...Object.fromEntries(LOCAL_KEYS.map((key) => [key, form[key]])), localPreset: 'custom' };
+        const problem = fileProblem(wanted), line = root.querySelector('[data-file-said]');
+        if (line) Object.assign(line, { textContent: preset ? '' : problem, hidden: Boolean(preset) || !problem });
+        if (problem) return;
+        remember();
+        Object.assign(state, wanted);
+        const run = bootstrap.supportsLocalRuntimeControls && local.start({ source: trim(wanted.localSource), filename: trim(wanted.localFilename), port: saved.LOCAL_MODEL_PORT,
+            n_gpu_layers: trim(wanted.localGpuLayers) === '' ? -1 : Number(wanted.localGpuLayers), n_ctx: Number(wanted.localContextLength), chat_format: trim(wanted.localChatFormat) });
+        await env.think({ kind: 'local', source: 'local', name: preset ? preset.label.split(' ')[0] : trim(wanted.localFilename) || trim(wanted.localSource).split(/[\\/]/).at(-1) });
+        if (!run && !destroyed && face === 'local') return void turn('in');
+        env.sync();
+    }
+    async function stopLocal() {
+        const mine = localWay();
+        const stopped = local.stop();
+        if (mine) await thinkAsBefore();
+        await stopped;
+        env.sync();
+    }
+    let lastStep = '';
+    function followLocal() {
+        const { step } = local.now;
+        // The way arrived while its own face stood: the person sees it work. Anywhere else the rail says it.
+        if (step === 'ready' && lastStep !== 'ready' && localWay() && face === 'local' && state.currentStep === 'accounts') { lastStep = step; return turn('in'); }
+        lastStep = step;
+        return env.sync();
     }
 
-    function renderLocalControls() {
-        if (!LOCAL_RUNTIME_CONTROLS) return '';
-        return `
-            <div class="wizard-runtime-strip">
-                <button type="button" class="btn btn-ghost" id="wizard-local-start">Start local runtime</button>
-                <button type="button" class="btn btn-ghost" id="wizard-local-stop" disabled>Stop</button>
-                <button type="button" class="btn btn-ghost" id="wizard-local-test" disabled>Test tool calling</button>
-                <span id="wizard-local-status" class="wizard-runtime-status" data-i18n-skip role="status">Status: Offline</span>
-            </div>
-            <details class="ui-disclosure" id="wizard-local-diagnostics" hidden><summary>Details</summary>
-                <pre class="ui-result-details" id="wizard-local-diagnostic-text"></pre></details>
-            <div id="wizard-local-test-result" class="wizard-test-result" data-i18n-skip role="status"></div>
-        `;
+    // ---- A sign-in through a program ------------------------------------------------------------------------------
+    // The account of a sign-in that could not be confirmed at once may come with a later read.
+    function helperArrived() {
+        const active = agents.login;
+        if (!active?.verdict || !isIn(active.harness)) return;
+        if (face === 'login') { if (active.harness === signing) void arrived(); } else void agents.leaveLogin();
+    }
+    const isIn = (harness) => (harness === 'codex' ? state.modelsConnected : state.agentsConnected).includes(harness);
+    /** One of the two big buttons. A plan that is signed in already answers at once. */
+    async function signIn(harness) {
+        signing = harness;
+        const origin = face === 'helpers' ? 'helpers' : 'home';
+        if (isIn(harness)) return void arrived();
+        turn('login', { origin });
+        // Before the first read of the accounts nobody knows whether one is signed in: a new sign-in for it would be a second.
+        if (!agents.accountsKnown && agents.reads?.accounts === 'unread') await agents.refreshStatus();
+        if (destroyed || face !== 'login' || signing !== harness) return;
+        if (isIn(harness)) return void arrived();
+        const { profile, choices, newAccount } = agents.pressOf(harness);
+        const open = (choices || []).filter((choice) => !choice.disabled).map(({ id }) => id);
+        if (open.length && !newAccount) { choosing = open; return void turn('accounts', { origin }); }
+        void agents.signIn(harness, profile);
     }
 
-        const providerKeyField = (field) => providerFieldHtml(field, { value: state[field.stateKey], choices: keyChoices.html(field.settingKey),
-            fixed: checkerFieldsNote(checkerReads(bootstrap.deployment, field.settingKey) ? [field.label] : []) });
-
-        function localInputField([id, stateKey, label, placeholder, note, className, type = 'text', min = '', step = '']) {
-            const clear = ['local-source', 'local-filename', 'local-chat-format'].includes(id)
-                ? `<button class="field-clear" data-clear="${id}" type="button" aria-label="Clear ${label}">Clear</button>`
-                : '';
-            return `
-                <div class="${className} ui-field">
-                    <div class="field-label-row"><label for="${id}">${label}</label>${clear}</div>
-                    <input id="${id}" class="ui-control" type="${type}" ${note ? `aria-describedby="${id}-help"` : ''} ${min ? `min="${min}"` : ''} ${step ? `step="${step}"` : ''} placeholder="${placeholder}" value="${escapeHtml(state[stateKey])}">
-                    ${note ? `<div id="${id}-help" class="field-note ui-field-help">${note}</div>` : ''}
-                </div>
-            `;
+    /** `signing` is signed in: he thinks with it, or it is a helper and he still needs a mind of his own. */
+    let arriving = false;
+    async function arrived() {
+        if (arriving) return;
+        arriving = true;
+        const harness = signing;
+        try {
+            if (!mayThink(harness)) await env.discovery.sources({ force: true });
+            if (destroyed || signing !== harness) return;
+            if (!mayThink(harness)) return void turn(inside() ? 'in' : 'helpers');
+            const source = sources().find((entry) => entry.credentialHarness === harness)?.id || harness;
+            remember();
+            settling = true;
+            const going = env.think({ kind: 'subscription', source, name: planName(source, sources()) });
+            turn('asking', { origin: 'home' });
+            await going;
+            // The read that crossed the sign-in may still be without its account: one more says it.
+            if (!state.modelsConnected.includes(harness)) await agents.refreshStatus();
+        } finally {
+            settling = arriving = seen = false;
+            if (!destroyed && agents.login?.verdict?.kind === 'success') void agents.leaveLogin();
         }
-
-        // The provider fields, compatible servers and local model inside Accounts' API disclosure.
-        function renderProvidersStep() {
-        const localPreset = trim(state.localPreset);
-        const localSourceOpen = state.localSourceOpen || hasLocalModel();
-        const moreFields = providerFields(true);
-        const moreProvidersOpen = state.moreProvidersOpen || moreFields.some((field) => trim(state[field.stateKey]));
-        return `
-                <div class="field-grid">
-                    ${providerFields(false).map(providerKeyField).join('')}
-                </div>
-            <div data-settings-panel="providers">
-                ${providerSettingsCard({ ...compatibleCard, title: 'Custom OpenAI-compatible servers', presets: [KIMI],
-                    open: Boolean(state.compatibleBaseUrl || state.legacyCompatibleBaseUrl || state.connections?.length) })}
-            </div>
-            <details class="wizard-collapse" data-collapse="more-providers" ${moreProvidersOpen ? 'open' : ''}>
-                <summary>
-                    <span>More options</span>
-                    <span id="wizard-more-providers-badge" class="selection-badge">${moreProvidersConfigured() ? 'Configured' : 'Optional'}</span>
-                </summary>
-                <div class="wizard-collapse-body">
-                    <div class="field-grid">
-                        ${moreFields.map(providerKeyField).join('')}
-                    </div>
-                </div>
-            </details>
-            <details class="wizard-collapse" data-collapse="local-model" ${localSourceOpen ? 'open' : ''}>
-                <summary>
-                    <span>Local model settings</span>
-                    <span id="wizard-local-model-badge" class="selection-badge">${hasLocalModel() ? 'Configured' : 'Optional'}</span>
-                </summary>
-                <div class="wizard-collapse-body">
-                    <div class="field-grid">
-                        <div class="field ui-field">
-                            <div class="field-label-row">
-                                <label for="local-preset">Preset</label>
-                                <button class="field-clear" data-clear="local-preset" type="button" aria-label="Clear local preset">Clear</button>
-                            </div>
-                                <select id="local-preset" class="ui-control" aria-describedby="local-preset-help">
-                                    <option value="" ${localPreset === '' ? 'selected' : ''}>None</option>
-                                    ${Object.entries(LOCAL_PRESETS).map(([id, preset]) => `<option value="${escapeHtml(id)}" ${localPreset === id ? 'selected' : ''}>${escapeHtml(preset.label)}</option>`).join('')}
-                                    <option value="custom" ${localPreset === 'custom' ? 'selected' : ''}>Custom source</option>
-                                </select>
-                            <div id="local-preset-help" class="field-note ui-field-help">Most people can ignore this. Open it only if you want local GGUF routing.</div>
-                        </div>
-                        <div class="field ui-field">
-                                <div class="field-label-row"><label id="local-routing-label">Local routing</label></div>
-                                <div class="selection-row" role="group" aria-labelledby="local-routing-label" aria-describedby="local-routing-help">
-                                    ${LOCAL_ROUTING_MODES.map((mode) => `<button class="selection-pill ${state.localRoutingMode === mode.value ? 'active' : ''}" data-local-mode="${escapeHtml(mode.value)}" aria-pressed="${state.localRoutingMode === mode.value}" type="button">${escapeHtml(mode.buttonLabel || mode.label)}</button>`).join('')}
-                                </div>
-                                <div id="local-routing-help" class="field-note ui-field-help">Ignored unless a local model source is configured below.</div>
-                            </div>
-                            ${LOCAL_FIELDS.map(localInputField).join('')}
-                        </div>
-                    ${renderLocalControls()}
-                </div>
-            </details>
-        `;
+        settleAsking();
+    }
+    // The answer may come a read later than the sign-in: the face follows whatever is true now.
+    function settleAsking() {
+        if (destroyed || face !== 'asking') return;
+        if (inside()) turn('in'); else if (env.thinking()?.state !== asked) turn('asking', { move: '' });
     }
 
-    function html() {
-        const { agents: read, ...facts } = env.facts();
-        return `
-            <h2 class="step-title">${escapeHtml((contract.steps || []).find((step) => step.id === 'accounts')?.title || 'Sign in')}</h2>
-            ${agentsStepHtml()}
-            <div id="onboarding-access-row" class="wizard-access-row" hidden>
-                <div id="onboarding-access-note" class="wizard-inline-note" role="status" hidden></div>
-                <button id="onboarding-access-retry" class="btn btn-default" type="button" hidden>Retry model discovery</button>
-            </div>
-            <details class="wizard-collapse" data-collapse="api-access" ${state.apiAccessOpen || facts.api || facts.local ? 'open' : ''}>
-                <summary><span>API keys and local models</span><span class="selection-badge">${provenApi() || facts.local ? 'Configured' : 'Optional'}</span></summary>
-                <div class="wizard-collapse-body">${renderProvidersStep()}</div>
-            </details>`;
+    let seen = false;  // the sign-in this face was opened for has stood: without it now, its own Close ended it
+    function followLogin() {
+        const active = agents.login, verdict = active?.verdict?.kind;
+        if (face === 'login') {
+            if (active?.harness === signing) seen = true;
+            if (active?.harness === signing && (verdict === 'success' || (verdict && isIn(signing)))) return void arrived();
+            if (!active && seen && !arriving) { seen = false; return void turn(from === 'helpers' ? 'helpers' : 'home'); }
+        } else if (verdict === 'success' && isIn(active.harness)) void agents.leaveLogin();  // a helper's row says it from here
+        return env.sync();
     }
 
-        function bindClearButtons() {
-            const clearActions = Object.fromEntries(PROVIDER_FIELDS.map((field) => [
-                field.id,
-                () => { state[field.stateKey] = ''; },
-            ]));
-            Object.assign(clearActions, {
-                'local-preset': () => {
-                    state.localPreset = '';
-                    state.localSource = '';
-                state.localFilename = '';
-                state.localRoutingMode = 'cloud';
-                state.localSourceOpen = false;
-            },
-            'local-source': () => {
-                state.localSource = '';
-                state.localPreset = detectLocalPresetSelection();
-            },
-            'local-filename': () => {
-                state.localFilename = '';
-                state.localPreset = detectLocalPresetSelection();
-                },
-                'local-chat-format': () => { state.localChatFormat = ''; },
-                            });
-        root.querySelectorAll('[data-clear]').forEach((button) => {
-            button.addEventListener('click', () => {
-                const target = button.getAttribute('data-clear');
-                if (clearActions[target]) clearActions[target]();
-                state.error = '';
-                env.edited();
-                env.repaint();
+    /** Back out of a sign-in: it is ended, and the line under the buttons says whether that is certain. */
+    async function leaveLogin() {
+        const active = agents.login, running = active && !active.verdict && !active.error;
+        const back = from === 'helpers' ? 'helpers' : 'home', harness = signing;
+        seen = false; signing = '';
+        turn(back, { said: running ? fmt('Ending the sign-in…') : '' });
+        const ended = await agents.leaveLogin();
+        if (destroyed || !running || face !== back || signing) return;
+        note = ended === 'released' ? fmt('Sign-in cancelled. Nothing changed.')
+            : fmt('I could not confirm that the {name} sign-in ended. It may still be open.', { name: nameOf(harness) });
+        const line = root.querySelector('.signin-note');
+        if (line) line.textContent = note;
+    }
+
+    async function otherWay() {
+        await thinkAsBefore();
+        if (!destroyed) turn('home');
+    }
+
+    // ---- What the core asks ---------------------------------------------------------------------------------------
+    const HTML = { home: homeHtml, login: loginHtml, accounts: accountsHtml, asking: askingHtml, helpers: helpersHtml, in: inHtml, key: keyHtml, server: serverHtml, local: localHtml };
+    const html = () => HTML[face]();
+
+    function onPress({ target }) {
+        const at = (name) => target?.closest?.(`[${name}]`);
+        const door = at('data-turn')?.dataset.turn;
+        if (at('data-sign-in')) return void signIn(at('data-sign-in').dataset.signIn);
+        if (door === 'home') return void turn('home');
+        if (door) return void turn(door, { origin: face });
+        if (at('data-account')) { const id = at('data-account').dataset.account; turn('login', { origin: from }); return void agents.signIn(signing, id); }
+        if (at('data-again')) { signing = harnessOf(state.way.source); return void arrived(); }
+        if (at('data-other')) return void otherWay();
+        if (at('data-provider')) return void openProviders(at('data-provider'));
+        if (at('data-use')) return void (at('data-use').dataset.use === 'key' ? useKey() : useServer());
+        if (at('data-get')) return void get(at('data-get').dataset.get);
+        if (at('data-stop')) return void stopLocal();
+        const plan = at('data-kimi-plan-value')?.dataset.kimiPlanValue;
+        if (plan && plan !== form.plan) { Object.assign(form, { plan, kimiKey: '', kimiModel: '' }); forgetServer(); turn('key', { move: '' }); }
+        return undefined;
+    }
+    const forgetServer = () => Object.assign(server, { said: null, asked: '', models: [], listed: '', offersConsent: false });
+
+    function openProviders(anchor) {
+        if (menu) return menu.close({ restoreFocus: true });
+        const popup = document.createElement('div');
+        popup.className = 'ui-popup sheet-language-menu signin-providers';
+        popup.setAttribute('role', 'menu');
+        popup.setAttribute('aria-label', 'Provider');
+        const rows = [...PROVIDERS.map(({ kind, title }) => [kind, title]), [KIMI.choice, KIMI.title]];
+        for (const [kind, title] of rows) {
+            const item = document.createElement('button');
+            item.type = 'button';
+            item.setAttribute('role', 'menuitemradio');
+            item.setAttribute('aria-checked', String(kind === form.provider));
+            item.setAttribute('data-i18n-skip', '');
+            item.textContent = title;
+            item.addEventListener('click', () => { menu?.close(); if (kind !== form.provider) { form.provider = kind; forgetServer(); turn('key', { move: '' }); } });
+            popup.append(item);
+        }
+        document.body.append(popup);
+        anchor.setAttribute('aria-expanded', 'true');
+        menu = bindMenu(popup, { anchor, align: 'start', onClose: () => { popup.remove(); menu = null; anchor.setAttribute('aria-expanded', 'false'); } });
+        return undefined;
+    }
+
+    // The one press that opens the page also takes the code along. The copy starts first, while this page still has the
+    // focus; the link's own handler opens the page in the same press.
+    function openedPage(event) {
+        const link = event.target?.closest?.('[data-open-signin]'), active = agents.login;
+        if (!link || !active) return;
+        const done = (word) => { active.opened = word; if (!destroyed) agents.repaintLogin(); };
+        const code = link.hasAttribute('data-with-code') && link.closest('[data-login-card]')?.querySelector('[data-device-code]')?.textContent;
+        const copied = code ? copyTextToClipboard(code, { anchor: link }).then(() => 'copied', () => 'open') : Promise.resolve('open');
+        // The repaint replaces the link: after the press, not between its two listeners.
+        void copied.then((word) => setTimeout(() => done(word), 0));
+    }
+
+    function mount(body) {
+        // The body outlives its faces; each listener is bound once to what this face put into it.
+        const act = [...body.children];
+        for (const node of act) node.addEventListener('click', onPress);
+        body.querySelectorAll('[data-form]').forEach((input) => {
+            const name = input.dataset.form;
+            input.addEventListener('input', () => write(name, input.value));
+            if (['url', 'serverKey', 'kimiKey'].includes(name)) input.addEventListener('change', () => { void listModels(); });
+            input.addEventListener('keydown', (event) => {
+                if (event.key !== 'Enter' || event.isComposing) return;
+                event.preventDefault();
+                (input.closest('.signin-file')?.querySelector('[data-get]') || body.querySelector('[data-use]'))?.click();
             });
         });
-    }
-
-    function bindStateInput(id, key, after) {
-        const input = document.getElementById(id);
-        input?.addEventListener('input', () => {
-            state[key] = input.value;
-            after?.();
-            env.edited();
-        });
-    }
-
-    function bindChoices(attribute, stateKey) {
-        const buttons = root.querySelectorAll(`[${attribute}]`);
-        buttons.forEach((button) => button.addEventListener('click', () => {
-            state[stateKey] = button.getAttribute(attribute);
-            buttons.forEach((choice) => {
-                const selected = choice.getAttribute(attribute) === state[stateKey];
-                choice.classList.toggle('active', selected);
-                choice.setAttribute('aria-pressed', String(selected));
-            });
-            env.edited();  // its sync says again what a tick means under the mode just chosen
-        }));
-    }
-
-
-    function bindProvidersStep() {
-        keyChoices.bind(root);
-        const panel = root.querySelector('[data-settings-panel="providers"]');
-        if (panel) {
-            const mountedConnections = JSON.stringify(state.connections || []);
-            const mountedConsent = consentState ? state[consentState] || '' : '';
-            const changed = () => {
-                // collect() is a mount-relative patch; undo must restore that baseline too.
-                state.connections = connectionsEditor?.collect().OUROBOROS_CONNECTIONS ?? JSON.parse(mountedConnections);
-                for (const field of compatibleCard.fields) {
-                    const input = panel.querySelector(`#${field.id}`);
-                    const stateKey = PROVIDER_FIELDS.find((entry) => entry.settingKey === field.settingKey)?.stateKey;
-                    if (input && stateKey) state[stateKey] = input.value;
-                }
-                // A consent edit names the address shown; none leaves the draft as it was mounted (like the rows above).
-                if (consentState) state[consentState] = connectionsEditor?.consent(compatibleCard.kind) ?? mountedConsent;
-                env.edited();
-            };
-            connectionsEditor = createConnectionsEditor({ root, onChange: changed, test: (draft) => apiClient.providerTest({
-                ...draft, connections_if_unchanged: draft.connection ? initial.connections_if_unchanged : undefined,
-            }) });
-            for (const field of compatibleCard.fields) {
-                const input = panel.querySelector(`#${field.id}`);
-                input.value = draftSettings()[field.settingKey] || '';
-                const stateKey = PROVIDER_FIELDS.find((entry) => entry.settingKey === field.settingKey)?.stateKey;
-                input.dataset.appliedValue = initial[stateKey] || '';
-            }
-            // The card's own fields first, as Settings does: load() binds each row it mounts.
-            bindSecretInputs(panel);
-            connectionsEditor.load({ ...draftSettings(), _meta: { policy_state: { deployment: bootstrap.deployment } } }, { modelSlots: contract.modelSlots || [], saved: initial.connections || [], launchBacked: initial.launchBackedConnections || [] });
-            // Show and Test use edited values locally rather than look up an unsaved row's key.
-            panel.querySelectorAll('[data-connection-row][data-uid]').forEach((row) => {
-                const saved = connectionRows(initial.connections).find((entry) => entry.kind === row.dataset.kind && entry.name === row.dataset.name);
-                row.querySelectorAll('[data-connection-field]').forEach((input) => {
-                    input.dataset.appliedValue = saved?.[input.dataset.connectionField] || '';
-                });
-            });
-            // Back shows draft consent; Test sends only its changes against the saved projection in settings keys.
-            connectionsEditor.rebaseConsent(saved);
+        const entry = provider();
+        if (face === 'key' && entry) {
+            for (const field of entry.fields.filter((each) => each !== entry.key)) el(field.id)?.addEventListener('input', ({ target }) => write(field.stateKey, target.value));
+            body.querySelectorAll('[data-clear]').forEach((button) => button.addEventListener('click', () => {
+                const field = entry.fields.find(({ id }) => id === button.dataset.clear), input = field && el(field.id);
+                if (input) { input.value = ''; write(field.stateKey, ''); input.focus(); }
+            }));
+            keyChoices.bind(body);
+            const strip = body.querySelector('[data-flat-key-choice]');
+            if (strip) strip.hidden = !trim(form[entry.key.stateKey]);
         }
-        const localPreset = document.getElementById('local-preset');
-
-        PROVIDER_FIELDS.forEach(({ id, stateKey }) => bindStateInput(id, stateKey));
-        if (localPreset) localPreset.addEventListener('change', () => {
-            applyPresetSelection(localPreset.value);
-            state.error = '';
-            env.edited();
-            env.repaint();
-        });
-        // The local inputs are LOCAL_FIELDS' own; a typed Source or Filename names its preset again.
-        const followPreset = () => { state.localPreset = detectLocalPresetSelection(); if (localPreset) localPreset.value = state.localPreset || ''; };
-        const after = { localFilename: followPreset, localSource: () => {
-            followPreset();
-            state.localSourceOpen = true;
-            if (trim(state.localSource) && activeProviderProfile() === 'local' && trim(state.localRoutingMode) === 'cloud') {
-                state.localRoutingMode = 'all';
-            }
-        } };
-        LOCAL_FIELDS.forEach(([id, key]) => bindStateInput(id, key, after[key]));
-        bindChoices('data-local-mode', 'localRoutingMode');
-        if (LOCAL_RUNTIME_CONTROLS) {
-            startLocalStatusPolling();
-            document.getElementById('wizard-local-start')?.addEventListener('click', async () => {
-                const body = readLocalModelBody();
-                if (!body.source) {
-                    state.error = 'Enter a local model source before starting the local runtime.';
-                    env.repaint();
-                    return;
-                }
-                beginLocalChange();
-                setLocalTestResult('', 'muted');
-                localRefused = null;
-                try {
-                    const resp = await fetch('/api/local-model/start', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(body),
-                    });
-                    const data = await resp.json().catch(() => ({}));
-                    if (resp.status === 412 && data.error === 'runtime_missing') {
-                        // The next status read tells it, a pip line only where this server may run pip and its check answered.
-                        localRefused = { hint: data.hint || '', after: localStatusReads };
-                    } else if (data.error) {
-                        setLocalTestResult(fmt('Start failed: {reason}', { reason: data.error }), 'error');
-                    }
-                } catch (error) {
-                    setLocalTestResult(fmt('Start failed: {reason}', { reason: error.message }), 'error');
-                } finally {
-                    localStatusSequence += 1;  // a read begun while the server started it answers for the state before
-                    endLocalChange();  // the last change to end reads the status
-                }
-            });
-            document.getElementById('wizard-local-stop')?.addEventListener('click', async () => {
-                beginLocalChange();  // a read begun before the press answers for the state before it
-                localRefused = null;  // Stop clears the result line: a 412's pip line not yet shown stays unshown
-                try {
-                    await fetchJson('/api/local-model/stop', { method: 'POST' });
-                    localStatusSequence += 1;  // and one begun while the server stopped it
-                    setLocalTestResult('', 'muted');
-                } catch (error) {
-                    localStatusSequence += 1;
-                    setLocalTestResult(fmt('Stop failed: {reason}', { reason: error.message }), 'error');
-                } finally {
-                    endLocalChange();
-                }
-            });
-            document.getElementById('wizard-local-test')?.addEventListener('click', async () => {
-                setLocalTestResult(tx('Running tests...'), 'muted');
-                try {
-                    const result = await fetchJson('/api/local-model/test', { method: 'POST' });
-                    const lines = [];
-                    lines.push(`${result.chat_ok ? '✓' : '✗'} ${tx('Basic chat')}${result.tokens_per_sec ? fmt(' ({speed} tok/s)', { speed: result.tokens_per_sec }) : ''}`);
-                    lines.push(`${result.tool_call_ok ? '✓' : '✗'} ${tx('Tool calling')}`);
-                    if (result.details && !result.success) lines.push(result.details);
-                    setLocalTestResult(lines.join('\n'), result.success ? 'ok' : 'warn');
-                } catch (error) {
-                    setLocalTestResult(fmt('Test failed: {reason}', { reason: error.message }), 'error');
-                }
-            });
-        }
+        body.querySelector('[data-consent]')?.addEventListener('change', ({ target }) => { form.consent = target.checked; paintServer(); });
+        el('agents-login-host')?.addEventListener('click', openedPage, true);
+        if (face === 'local' || env.thinking()?.kind === 'local') local.watch();
+        agents.mount();
+        if ((face === 'server' || kimi()) && trim(kimi() ? form.kimiKey : form.url)) void listModels();
+        paintServer();
+    }
+    function write(name, value) {
+        form[name] = value;
+        if (LOCAL_KEYS.includes(name)) form.localPreset = 'custom';
+        if (['url', 'serverKey', 'kimiKey'].includes(name)) Object.assign(server, { said: null, asked: '' });
+        else if (server.said && !server.asked) server.said = null;
+        keyError('');
+        keyChecks.release();
         env.sync();
     }
 
-    function mount() {
-        root.querySelectorAll('[data-collapse]').forEach((details) => {
-            const key = { 'api-access': 'apiAccessOpen', 'more-providers': 'moreProvidersOpen', 'local-model': 'localSourceOpen' }[details.dataset.collapse];
-            if (key) details.addEventListener('toggle', () => { state[key] = details.open; });
-        });
-        bindClearButtons();
-        bindProvidersStep();
-        renderLocalStatus();
-        el('onboarding-access-retry')?.addEventListener('click', () => {
-            void Promise.allSettled([agents.refreshStatus(), discovery.sources({ force: true }), agents.refreshSubagentsPreview({ force: true })]);
-        });
-        agents.mount();
-    }
-
+    let drawn = '';  // the models' rows as they stand
     function sync() {
-        const { sources, sourceRead } = env.facts();
-        const facts = { connected: state.agentsConnected, models: state.modelsConnected, sources, read: catalogReadState(sourceRead),
-            checking: discovery.pending, readErrors: summarizeReadErrors(sourceRead.errors), previewError: agents.previewError, continueBlocked: Boolean(hold()) };
-        const access = accessRowState({ ...facts, configured: hasApiAccess() || hasLocalModel(), proven: Boolean(provenApi()) || hasLocalModel() });
-        const note = el('onboarding-access-note');
-        if (note) Object.assign(note, { textContent: access.note, hidden: !access.note });
-        const retry = el('onboarding-access-retry');
-        if (retry) Object.assign(retry, { hidden: access.retryHidden });
-        const optional = root.querySelector('[data-collapse="api-access"] > summary .selection-badge');
-        if (optional) Object.assign(optional, { textContent: access.badge, hidden: !access.badge });
-        for (const [id, set] of [['wizard-more-providers-badge', moreProvidersConfigured()], ['wizard-local-model-badge', hasLocalModel()]]) {
-            Object.assign(el(id) || {}, { textContent: set ? 'Configured' : 'Optional' });
+        if (face === 'asking' && !settling && (inside() || env.thinking()?.state !== asked)) return void Promise.resolve().then(settleAsking);
+        if (!['asking', 'accounts'].includes(face) && agents.login?.verdict) void Promise.resolve().then(() => { if (!destroyed) helperArrived(); });
+        const models = root.querySelector('[data-models]');
+        if (models) {
+            const next = localRowsHtml();
+            if (next !== drawn || !models.firstElementChild) { drawn = next; swap(models, next); }
         }
-        const row = el('onboarding-access-row');
-        if (row) row.hidden = Boolean(note?.hidden && retry?.hidden);
-        keyChecks.paint();
+        if (face === 'in') freshen();
+        if (face === 'key') {
+            const entry = provider(), use = root.querySelector('[data-use="key"]');
+            if (entry && use) {
+                const waits = keyChecks.waiting;
+                use.disabled = !trim(form[entry.key.stateKey]) || Boolean(keyChecks.refusal()) || waits;
+                use.toggleAttribute('aria-busy', waits);
+                const hint = root.querySelector('[data-key-hint]'), line = root.querySelector(`[data-key-check="${entry.key.id}"]`);
+                keyChecks.paint();
+                if (hint) hint.hidden = Boolean(line && !line.hidden && line.querySelector('.ui-status')?.textContent);
+            }
+        }
+        paintServer();
+        return undefined;
     }
+    // A press inside the rows keeps its focus over a change of words.
+    function swap(node, next) {
+        const on = document.activeElement, stop = node.contains(on) && on.hasAttribute('data-stop'), got = node.contains(on) && on.dataset.get;
+        node.innerHTML = next;
+        (stop || got ? node.querySelector('[data-stop]') || (got && node.querySelector(`[data-get="${got}"]`)) : null)?.focus?.({ preventScroll: true });
+    }
+    // "You're in." stays true to what is true now: its words, the state of the row, never the helpers under them.
+    let shownIn = '';
+    function freshen() {
+        const way = env.thinking(), said = JSON.stringify([way?.name, way?.kind, way?.state, way?.error, inside(), way?.kind === 'local' && !inside() ? localWords() : '', way?.kind === 'key' ? keyWord(way.source) : '']);
+        if (said === shownIn) return;
+        shownIn = said;
+        const fresh = document.createElement('div');
+        fresh.innerHTML = inHtml();
+        for (const selector of ['.step-title', '.step-copy', '.signin-who']) {
+            const old = root.querySelector(selector), next = fresh.querySelector(selector);
+            if (!old || !next || old.innerHTML === next.innerHTML) continue;
+            const on = old.contains(document.activeElement);
+            old.innerHTML = next.innerHTML;
+            if (on) old.querySelector('button')?.focus({ preventScroll: true });
+        }
+    }
+    const back = () => {
+        if (face === 'login') return () => { void leaveLogin(); };
+        if (face === 'asking') return () => { void otherWay(); };
+        if (face === 'home') return inside() ? () => turn('in') : null;
+        if (['key', 'server', 'local', 'helpers', 'accounts'].includes(face)) return () => turn(face === 'server' ? 'local' : face === 'helpers' ? 'home' : from === 'helpers' ? 'helpers' : 'home');
+        return null;
+    };
 
+    face = env.thinking() ? 'in' : 'home';
     return {
-        agents, html, mount, sync, hold,
-        leave() { connectionsEditor?.destroy(); connectionsEditor = null; keyChecks.release(); },
-        edited() { keyChecks.release(); connectionsEditor?.refresh(draftSettings()); follow(); },
-        waits: (then) => keyChecks.holds(then),
-        waiting: () => keyChecks.waiting,
+        agents, html, mount, sync,
+        leave() {
+            keyChecks.release();
+            drawn = shownIn = '';
+            // Whoever goes on to another step comes back to who thinks, not to a form he left; a running sign-in stays.
+            if (state.currentStep !== 'accounts' && inside() && !(face === 'login' && agents.login)) { face = 'in'; held = null; }
+        },
+        edited() { keyChecks.release(); },
+        // A press that goes on waits for a key still being asked about, and only for one that is in the draft.
+        waits: (then) => face !== 'key' && keyChecks.holds(then),
+        waiting: () => face !== 'key' && keyChecks.waiting,
         keySaid: (key) => keyChecks.said(key),
-        rail: () => env.thinking()?.name || '',
-        destroy() { destroyed = true; clearInterval(localStatusTimer); },
+        hold() {
+            if (face !== 'key' && keyChecks.refusal()) return keyChecks.refusal();
+            // The other steps are open while a model comes. Start is not: its first words would go to nobody.
+            if (state.currentStep !== 'summary' || !localWay() || localReady()) return '';
+            return under() ? fmt('My model is not ready yet: {state}. Start works once it is.', { state: localWords() }) : fmt('My model did not start: {reason}', { reason: localWords() });
+        },
+        face: () => ({ hero: face !== 'in', back: back(), forward: face === 'in' || (face === 'local' && localWay() && under()),
+            mood: face === 'in' ? (inside() ? 'in' : 'home') : face === 'asking' || (face === 'login' && agents.login?.opened) ? 'wait' : inside() ? 'in' : 'home' }),
+        rail() {
+            const way = env.thinking();
+            if (!way) return '';
+            const { step, share } = local.now;
+            return way.kind === 'local' && step === 'downloading' && share !== null ? `${way.name} · ${Math.round(share * 100)}%` : way.name;
+        },
+        destroy() { destroyed = true; menu?.close(); local.destroy(); },
     };
 }

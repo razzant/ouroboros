@@ -26,13 +26,12 @@ textarea::placeholder {
    is a neutral capsule standing on the rest shadow (a card, since it carries a paragraph). */
 .panel-card,
 .summary-card,
-.wizard-collapse,
-.wizard-runtime-strip {
+.wizard-collapse {
   border: 1px solid transparent;
   border-radius: var(--radius-inner);
   background: var(--surface-tray);
 }
-:is(.panel-card, .summary-card, .wizard-collapse) :is(.agent-family-row, .panel-card, .summary-card) {
+:is(.panel-card, .summary-card, .wizard-collapse) :is(.panel-card, .summary-card) {
   border-color: transparent;
   background: transparent;
 }
@@ -45,8 +44,7 @@ textarea::placeholder {
 
 .panel-card,
 .summary-card,
-.wizard-choice,
-.wizard-runtime-strip {
+.wizard-choice {
   padding: 14px;
 }
 
@@ -92,7 +90,6 @@ textarea::placeholder {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
-.field-grid,
 .wizard-choice-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -106,10 +103,6 @@ textarea::placeholder {
   min-width: 0;
 }
 
-
-.field-full {
-  grid-column: 1 / -1;
-}
 
 .field-label-row {
   display: flex;
@@ -207,19 +200,6 @@ textarea::placeholder {
   padding: 0 14px 14px;
 }
 
-.selection-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 5px 10px;
-  border-radius: var(--pill-radius);
-  background: var(--status-neutral-bg);
-  color: var(--status-neutral-fg);
-  font-size: var(--type-meta);
-  line-height: var(--line-meta);
-  font-weight: 600;
-}
-
 .wizard-choice-grid.one {
   /* A deployment's ceiling can leave the access picker one or two choices. */
   grid-template-columns: minmax(0, 1fr);
@@ -272,59 +252,6 @@ textarea::placeholder {
   color: var(--status-ok-fg);
 }
 
-.wizard-runtime-strip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-
-.wizard-runtime-status {
-  color: var(--muted);
-  font-size: var(--type-meta);
-  line-height: var(--line-meta);
-}
-
-.wizard-runtime-status[data-tone="muted"] {
-  color: var(--status-neutral-fg);
-}
-
-.wizard-runtime-status[data-tone="ok"] {
-  color: var(--status-ok-fg);
-}
-
-.wizard-runtime-status[data-tone="error"] {
-  color: var(--status-error-fg);
-}
-
-.wizard-test-result {
-  padding: 10px 12px;
-  border-radius: var(--radius-inner);
-  border: 1px solid rgba(var(--neutral-rgb), 0.08);
-  background: rgba(var(--neutral-rgb), 0.03);
-  color: var(--muted);
-  font-size: var(--type-meta);
-  line-height: var(--line-body);
-  white-space: pre-wrap;
-}
-
-.wizard-test-result[hidden] { display: none; }
-
-.wizard-test-result[data-tone="ok"] {
-  border-color: rgba(34, 197, 94, 0.22);
-  color: var(--status-ok-fg);
-}
-
-.wizard-test-result[data-tone="warn"] {
-  border-color: rgba(245, 158, 11, 0.18);
-  color: var(--status-warn-fg);
-}
-
-.wizard-test-result[data-tone="error"] {
-  border-color: rgba(239, 68, 68, 0.18);
-  color: var(--status-error-fg);
-}
-
 .summary-card {
   display: flex;
   flex-direction: column;
@@ -347,163 +274,8 @@ textarea::placeholder {
   font-weight: 600;
 }
 
-/* ---------------------------------------------------------------------------
-   Agents step (phase 3C). Semantics in docs/DESIGN.md §7 (onboarding density)
-   and §6 (row anatomy): one primary thing per row, meta ink for everything else.
-   --------------------------------------------------------------------------- */
-
-.agent-family-name,
-.agent-family-status {
-  display: block;
-}
-
-/* One equivalent row per agent family (docs/DESIGN.md §6): name, purpose and status on the left, its own action
-   docked right, moving below the words where a narrow list or the picker row needs it; no family is laid out
-   differently for being first. The list's own width picks the columns: two equal ones where two rows fit side by
-   side, else one (the card never fits three). auto-fill, not auto-fit: older WebKit collapses an inline-size query
-   container's auto-fit tracks to zero, so the rows overlap (WebKit bug 256047, #5348); with at least four rows and
-   at most two tracks both lay out alike. */
-.agent-family-list {
-  container: agentlist / inline-size;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
-  gap: 6px;
-  margin-top: 10px;
-}
-
-.agent-family-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-width: 0;
-  padding: 7px 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--panel-3);
-}
-
-.agent-family-identity {
-  display: grid;
-  flex: 1 1 auto;
-  gap: 2px;
-  min-width: 0;
-}
-
-.agent-family-row > .btn {
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
-/* The explicit pick of an existing saved account (docs/DESIGN.md §7): the shared field control — a
-   `.ui-control`, its own text box and inner radius, not a capsule — beside the press that starts with
-   exactly the chosen account; capped so the names stay a picker, not the row's widest thing. */
-.agent-family-row > select.ui-control {
-  flex: 0 1 auto;
-  max-width: 9rem;
-}
-
-.agent-family-name {
-  font-size: var(--type-body);
-  line-height: var(--line-title);
-  font-weight: 600;
-  color: var(--text);
-}
-
-.agent-family-status {
-  font-size: var(--type-meta);
-  line-height: var(--line-meta);
-  color: var(--status-neutral-fg);
-}
-
-.agent-family-status[data-tone="ok"] { color: var(--status-ok-fg); }
-.agent-family-status[data-tone="warn"] { color: var(--status-warn-fg); }
-.agent-family-status[data-tone="error"] { color: var(--status-error-fg); }
-
-.agent-family-status[data-tone]::before {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-right: 7px;
-  border-radius: var(--pill-radius);
-  background: currentColor;
-  vertical-align: middle;
-  position: relative;
-  top: -1px;
-}
-
-/* The engine's other programs it lacks (no subscription family): one line under the rows, across both columns, each
-   program the same compact program line with its own Install. */
-.agent-other-programs {
-  grid-column: 1 / -1;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--space-1) var(--space-4);
-  padding: 2px 12px;
-  font-size: var(--type-meta);
-  line-height: var(--line-meta);
-  color: var(--text-meta);
-}
-
-/* A family's program line (docs/DESIGN.md §7): the model chooser's compact line under the row's status, shown only
-   with something to act on. Its Update takes the in-row control size so the line stays compact. */
-.agent-other-programs .harness-model-program,
-.agent-family-identity .harness-model-program {
-  --control-h: var(--control-h-sm);
-  --control-pad-x: var(--space-3);
-  --button-font-size: var(--type-meta);
-}
-
-.agent-service-note,
-.agent-outcome {
-  font-size: var(--type-meta);
-  line-height: var(--line-body);
-  color: var(--text-meta);
-}
-
-.agent-family-purpose {
-  color: var(--text-meta);
-  font-size: var(--type-meta);
-  line-height: var(--line-meta);
-}
-.agent-family-heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--space-2);
-}
-.subscription-quota-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-2);
-  margin-block: var(--space-2);
-  font-size: var(--type-body);
-  color: var(--text-primary);
-}
-.subscription-quota-row > span {
-  font-size: var(--type-meta);
-  line-height: var(--line-meta);
-  color: var(--text-meta);
-}
-
 .agent-service-note[data-tone="warn"] { color: var(--status-warn-fg); }
 .agent-service-note[data-tone="error"] { color: var(--status-error-fg); }
-
-.agent-outcome {
-  margin-top: 10px;
-}
-
-.agent-outcome:empty {
-  display: none;
-}
-
-.agent-limits-note {
-  margin-top: 8px;
-}
 
 /* A discovery note beside its Retry, on the row the two share. */
 .wizard-access-row {
@@ -528,7 +300,7 @@ textarea::placeholder {
   margin-left: auto;
 }
 
-/* The shared login card (harness_login_cards.js) renders the same markup here
+/* The ordinary login card (harness_login_cards.js), which setup shows for the states its own sheet does not draw, has the same markup here
    as in Settings, but Settings' stylesheets are never loaded by this page — so
    its classes are given the same anatomy against the wizard's own tokens. */
 .harness-login-card {
@@ -638,7 +410,6 @@ textarea::placeholder {
 .settings-inline-status[data-tone="error"] { color: var(--status-error-fg); }
 
 @container setup (max-width: 719px) {
-  .field-grid,
   .grid.two,
   .grid.three,
   .wizard-choice-grid,
@@ -650,61 +421,6 @@ textarea::placeholder {
 
   .summary-kv {
     grid-template-columns: 1fr;
-  }
-}
-
-/* A narrow family list (docs/DESIGN.md §6): the list is the query container, so the row follows its own
-   width, never a viewport breakpoint (the Design System rule: content follows its container). The words get
-   the whole first line and the controls the one under them, so the name never breaks mid-word and the
-   select names accounts at a size that tells two apart; the press keeps the row's right edge. Wider than
-   that an ordinary row stays on one line, unchanged; the picker row below follows its own, narrower width. */
-@container agentlist (max-width: 420px) {
-  .agent-family-row {
-    flex-wrap: wrap;
-  }
-
-  .agent-family-identity {
-    flex: 1 1 100%;
-  }
-
-  .agent-family-row > select.ui-control {
-    flex: 1 1 auto;
-    min-width: 0;
-    max-width: none;
-  }
-
-  .agent-family-row > .btn {
-    margin-left: auto;
-  }
-}
-
-/* A picker row holds three things side by side: the words, the account choice and the press. In a two-track
-   list its own column is about half the list — narrower than the three need — while the list's container
-   stays wide, so the rule directly above never sees it (the medium shape: the 352px track of an 820px
-   window's 710px list). The row is its own query container, so only a row holding the picker changes shape,
-   and it follows its own width, never a viewport breakpoint: below 30rem the words take the whole line and
-   the choice with its press the one under them; from 30rem up the row stays on one line (there the words
-   keep about 12rem beside the 9rem choice and the press). The choice gets a definite 7rem basis, so it
-   shares that second line with the press instead of claiming a line of its own, and grows into the free
-   width — an account name reads at a size that tells two apart; the press keeps the row's right edge. */
-.agent-family-row:has(> select.ui-control) {
-  flex-wrap: wrap;
-  container: agentrow / inline-size;
-}
-
-@container agentrow (max-width: 30rem) {
-  .agent-family-row > .agent-family-identity {
-    flex: 1 1 100%;
-  }
-
-  .agent-family-row > select.ui-control {
-    flex: 1 1 7rem;
-    min-width: 0;
-    max-width: none;
-  }
-
-  .agent-family-row > .btn {
-    margin-left: auto;
   }
 }
 

@@ -342,11 +342,10 @@ export async function reconcileLoginJob(jobId, fetchImpl = apiFetch) {
 
 export function loginCardHtml(active, nowMs = Date.now(), {
     mode = LOGIN_CARD_FULL, statusPayload = null, slotMask = false, refused = false, requestedRefusal = null, inApp = false,
+    heading = harnessAccountIdentityMarkup,
 } = {}) {
-    // The card's whole body as a STRING — pure, so every face is asserted in
-    // node without a DOM: the unsafe-URL refusal, the unconfirmed re-check,
-    // and the rule that a verdict silences the live status line.
-    //
+    // The card's whole body as a STRING — pure, so every face is asserted in node without a DOM: the unsafe-URL refusal,
+    // the unconfirmed re-check, and the rule that a verdict silences the live status line.
     // `refused` alters earlier steps and advice only from a roster read begun after the verdict (#793).
     // `requestedRefusal` applies only to a new connect, never to the followed job's own steps.
     if (!active) return '';
@@ -366,7 +365,7 @@ export function loginCardHtml(active, nowMs = Date.now(), {
     // NOT .panel-card: that class lives in onboarding.css, which the settings
     // pages never load — the card rendered with no frame at all (finding #4).
     const bits = [`<div class="harness-login-card" data-login-card data-login-mode="${escapeHtml(compact ? LOGIN_CARD_COMPACT : LOGIN_CARD_FULL)}">`,
-        `<h4>Connect <span data-i18n-skip>${harnessAccountIdentityMarkup(active.harness, { label: active.familyLabel, profile: observedAccount(active) })}</span></h4>`];
+        `<h4>Connect <span data-i18n-skip>${heading(active.harness, { label: active.familyLabel, profile: observedAccount(active) })}</span></h4>`];
     bits.push(observedHeadHtml(active, face === 'device' && Boolean(safeExternalHrefAttr(disclosure.url)), requestedRefusal));
     if (face === 'error') {
         bits.push(`<div class="settings-inline-note" data-tone="error" data-i18n-skip>${escapeHtml(active.error)}</div>`);
@@ -565,6 +564,7 @@ export function preserveCardFocus(host, swap, doc = typeof document === 'undefin
  * @param {Function} [options.notify]      (sentence) a refusal said beside a sign-in that keeps running (a toast)
  * @param {Function} [options.onAnswer]    (harness) after each create answered (it may have installed the program)
  * @param {Function} [options.reveal]      () → a one-shot show(node) for an answer that arrives later, or null
+ * @param {Function} [options.cardHtml]    `loginCardHtml`, or a host's own drawing with the same data attributes (setup's sheet)
  * @returns {object} controller with start/addAccount/close/render/dispose/detach
  *
  * LIFECYCLE CONTRACT (public — two sibling branches mount this):
@@ -593,7 +593,7 @@ export function createLoginCardController({
     onSettled = () => {},
     installing = () => '', onAnswer = () => {},
     signInWithheld = () => '', notify = (sentence) => showToast(sentence, 'warn', { translate: false }),
-    refuseDisabled = false, reveal = () => null,
+    refuseDisabled = false, reveal = () => null, cardHtml = loginCardHtml,
 } = {}) {
     const getHost = typeof host === 'function' ? host : () => host;
     const getDoc = typeof doc === 'function' ? doc : () => doc;
@@ -711,7 +711,7 @@ export function createLoginCardController({
         active.linkShown ||= Boolean(deviceCodeDisclosure(active.envelope));
         const options = { mode, statusPayload, refused, requestedRefusal, inApp: inApp() };
         const refusalText = requestedRefusal?.text;
-        const markup = loginCardHtml(active, nowMs, options);
+        const markup = cardHtml(active, nowMs, options);
         // An answer that changes nothing leaves the DOM alone; one re-wording only this job's volatile slots
         // (SLOT_MASKS) leaves every control node alone too, so a held press survives the poll and its release
         // is one real click. Anything structural — another job, face or verdict — repaints the card instead.
@@ -719,7 +719,7 @@ export function createLoginCardController({
         const same = sameJob && painted.card && painted.card === hostEl.firstElementChild;
         painted.requestedRefusal = refusalText;
         if (same && painted.markup === markup) { writeInPlace(hostEl, active, statusPayload); return; }
-        const masked = loginCardHtml(active, nowMs, { ...options, slotMask: true });
+        const masked = cardHtml(active, nowMs, { ...options, slotMask: true });
         if (same && painted.masked === masked) { painted.markup = markup; writeInPlace(hostEl, active, statusPayload); return; }
         // Read the previous job's actual disclosure state even if Setup replaced its host or toggle has not fired.
         if (sameJob) for (const marker of DISCLOSURES) {
