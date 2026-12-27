@@ -1,9 +1,9 @@
 // A sign-in job's facts as its card reads them, pure and node-tested without a DOM: what the job's canonical
 // envelope says (its state and phase, the disclosed link or one-time code, the engine's own sentence, the live state
-// line) and what a card derives from it (its face, the verdict words, and whether it may offer a retry, an external
-// terminal continuation or the collapsed attach fallback). Nothing here requests, polls, renders or holds custody:
-// the job's lifecycle and the card's markup belong to harness_login_cards.js, which the Providers tab and the
-// onboarding wizard share.
+// line) and what a card derives from it (its face, the verdict words, which way ChatGPT's sign-in goes, and whether it may
+// offer a retry, that other way, an external terminal continuation or the collapsed attach fallback). Nothing here
+// requests, polls, renders or holds custody: the job's lifecycle and the card's markup belong to harness_login_cards.js,
+// which the Providers tab and the onboarding wizard share.
 
 import { fmt } from './i18n.js';
 
@@ -29,6 +29,40 @@ export function deviceCodeDisclosure(envelope) {
         code: String(disclosure.userCode || ''),
         flow: String(disclosure.flow),
     };
+}
+
+// The two ways the engine signs ChatGPT's program in (`loginFlow` of its setup request, accepted for codex alone): ChatGPT's
+// ordinary page, which comes back to the computer where Ouroboros runs, or a one-time code typed on ChatGPT's page from any
+// device. Every other family has the one way its engine gives it.
+const LOGIN_BY_PAGE = 'browser_callback';
+const LOGIN_BY_CODE = 'device_auth';
+const DISCLOSED_WAY = { chatgpt: LOGIN_BY_PAGE, chatgptDeviceCode: LOGIN_BY_CODE };
+
+/** The way a new sign-in starts: the page in the desktop app, whose browser is on that computer, the code wherever that is not
+ *  known (a browser, Docker, a phone). */
+export const startingLoginFlow = (harness, inApp) => (harness === 'codex' && inApp ? LOGIN_BY_PAGE : LOGIN_BY_CODE);
+
+const disclosedWay = (active) => DISCLOSED_WAY[deviceCodeDisclosure(active.envelope)?.flow];
+
+/** The way this sign-in goes: as the engine disclosed it (a create may answer with a job already open the other way), else as it
+ *  was asked for. '' where there is no choice: another family, the owner's own terminal, a sign-in the card only follows. */
+export function loginWay(active) {
+    if (active?.harness !== 'codex' || active.transport === 'client_pty' || active.observed) return '';
+    return disclosedWay(active) || active.loginFlow || '';
+}
+export const loginByCode = (active) => loginWay(active) === LOGIN_BY_CODE;
+export const otherLoginFlow = (active) => (loginByCode(active) ? LOGIN_BY_PAGE : LOGIN_BY_CODE);
+
+/** Whether the disclosed link ends on the computer where Ouroboros runs, so a browser elsewhere cannot finish it. */
+export const linkComesBack = (disclosure) => DISCLOSED_WAY[disclosure?.flow] === LOGIN_BY_PAGE;
+
+/** The other way is one press away while the job waits for the person, once the engine has said which way it goes (a create may
+ *  answer with a job already open the other way) and until it checks the sign-in, and beside its failure with the retry. */
+export function otherWayOffered(active, retry) {
+    if (!loginWay(active)) return false;
+    if (active.verdict) return retry && active.verdict.kind === 'failure';
+    const { terminal, phase } = jobStateSummary(active.envelope);
+    return Boolean(disclosedWay(active)) && !active.error && !active.confirming && !active.switching && !terminal && phase !== 'verifying';
 }
 
 // Which face the login card shows, in priority order. STRUCTURED WINS: when
@@ -114,6 +148,22 @@ export function loginCodeAvailable(active, refused) {
 
 export function failureText(reason) {
     return fmt('Sign-in failed — {reason}.', { reason: reason ? String(reason).replace(/_/g, ' ') : fmt('unknown reason') });
+}
+
+// ChatGPT refuses on its own page and the engine never hears why: a sign-in whose link or code the person had only fails or
+// runs out of time, refused or simply left, and what the engine then says is a guess for Details. Ended before either came, its
+// sentence is the reason.
+const UNEXPLAINED_ENDS = ['command_failed', 'timed_out'];
+export const loginEndUnexplained = (active) => active.verdict?.kind === 'failure' && Boolean(active.linkShown && loginWay(active))
+    && UNEXPLAINED_ENDS.includes(active.verdict.reason);
+
+/** What a failed sign-in says: the engine's typed reason; where that explains nothing, only what holds for a refused and an unused
+ *  one. A refused code usually runs out too, so the advice stands beside either end. */
+export function loginFailureText(active) {
+    if (!loginEndUnexplained(active)) return failureText(active.verdict.reason);
+    if (!loginByCode(active)) return fmt('The sign-in through ChatGPT’s page was not finished.');
+    return [active.verdict.reason === 'timed_out' ? fmt('The code ran out. Try again gives a new one.') : fmt('Nobody signed in with this code.'),
+        fmt('Some ChatGPT accounts do not allow codes until they are turned on under Security in ChatGPT’s settings.')].join(' ');
 }
 
 // A bounded re-check that RAN OUT is not a failure. The verdict it re-checks

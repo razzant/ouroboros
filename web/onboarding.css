@@ -791,10 +791,6 @@ textarea::placeholder {
   color: var(--text-meta);
 }
 
-.agent-service-note {
-  margin-bottom: 10px;
-}
-
 .agent-service-note[data-tone="warn"] { color: var(--status-warn-fg); }
 .agent-service-note[data-tone="error"] { color: var(--status-error-fg); }
 
