@@ -217,7 +217,7 @@ def test_loop_thread_cpu_separates_a_burning_thread_from_a_blocked_one(monkeypat
 def test_the_loop_publishes_one_monotonic_stamp_per_tick_phase():
     """Source pin of the PRODUCER (the behavioural tests feed hand-built stamps).
 
-    Three coarse phases, one stamp each, every stamp taken on ``time.monotonic()``
+    Three coarse phases, one stamp each and one more before a second events pass, every stamp taken on ``time.monotonic()``
     (OB-03: a wall-clock jump must never fabricate or mask a stall), and the drain
     itself observes the worker-event lag it reports. Startup names the usage
     store's one-time import as its own sub-phase, then returns to "startup".
@@ -245,6 +245,7 @@ def test_the_loop_publishes_one_monotonic_stamp_per_tick_phase():
     assert bound and re.search(r"_drain_foreground\(\s*event_q, _event_ctx, _loop_liveness,", tick), source
     foreground = inspect.getsource(server_liveness.drain_foreground)
     assert re.search(r"drain_worker_events\(\s*event_q, ctx, liveness,", foreground), foreground
+    assert re.findall(r'loop_phase_facts\(liveness, "(\w+)"\), time\.(\w+)\(\)', foreground) == [("events", "monotonic")]
 
 
 def _run_custody_tick(monkeypatch, *, failing_step=None):

@@ -107,7 +107,8 @@ def loop_phase_facts(liveness: list, phase: str, *, new_tick: bool = False) -> d
     """The measurements the LOOP THREAD publishes with its own liveness stamp.
 
     ``phase`` is the coarse tick phase the loop is entering — ``events`` |
-    ``maintenance`` | ``assign``, one stamp per phase and never per sub-step — so a
+    ``maintenance`` | ``assign``, one stamp per phase (one more before a second events
+    pass, ``drain_foreground``) and never per sub-step — so a
     stall names where the thread went silent instead of only how long it was.
     ``loop_thread_cpu_sec`` is the ``time.thread_time()`` delta over the interval
     that ENDS with this stamp, sampled on the loop thread itself, and
@@ -153,7 +154,11 @@ def observe_worker_event_lag(liveness: list, waited_sec: Optional[float]) -> Opt
 
 def drain_foreground(server, event_q, ctx, liveness, offset, *, stopping, on_restart, idle_timeout=1,
                       split_telemetry=False, restart_requested=None) -> bool:
-    """The event pass owns intake timing; the serving generation owns routing and its single offset."""
+    """The event passes own intake timing; the serving generation owns routing and its single offset.
+
+    Under load the rest of a turn (starts, wakes, time limits) lasts longer than one pass, so a pass that stopped at its
+    bound or for newer control is followed by a second one. My human's message, a stop and a restart come before it, and
+    a message that arrives as it begins comes before its first event too."""
     from supervisor.event_observation import ProgressRetryWait
 
     bridge, early = ctx.bridge, False
@@ -169,15 +174,26 @@ def drain_foreground(server, event_q, ctx, liveness, offset, *, stopping, on_res
         early = True
         intake(0)
 
-    backlog = server.drain_worker_events(event_q, ctx, liveness, on_restart=on_restart, inbox_pending=inbox_pending,
-                                  stopping=stopping, restart_requested=restart_requested, split_telemetry=split_telemetry,
-                                  progress_intake=intake_while_writing if writer is not None else None)
-    if not stopping() and not (restart_requested is not None and restart_requested()):
+    def closing() -> bool:
+        return stopping() or (restart_requested is not None and restart_requested())
+
+    def one_pass(**second):
+        return server.drain_worker_events(event_q, ctx, liveness, on_restart=on_restart, inbox_pending=inbox_pending,
+                                          stopping=stopping, restart_requested=restart_requested, split_telemetry=split_telemetry,
+                                          progress_intake=intake_while_writing if writer is not None else None, **second)
+
+    backlog = one_pass()
+    again = backlog is True and not (early or closing() or (inbox_pending is not None and inbox_pending()))
+    if again:
+        liveness[1], liveness[0] = loop_phase_facts(liveness, "events"), time.monotonic()  # one pass's silence, not two
+        backlog = one_pass(second=True)
+    busy = again or bool(backlog) or early
+    if not closing():
         if isinstance(backlog, ProgressRetryWait):
             intake(backlog.seconds)  # input can arrive before the original room retry becomes eligible
         elif not early or inbox_pending():
-            intake(0 if backlog or early else idle_timeout)
-    return bool(backlog) or early
+            intake(0 if busy else idle_timeout)
+    return busy
 
 
 def _settle_progress_slot(bridge: Any, writer: Any, intake: Callable[[], None],
@@ -199,13 +215,14 @@ def _settle_progress_slot(bridge: Any, writer: Any, intake: Callable[[], None],
 
 def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: Callable[..., Any],
                         inbox_pending=None, stopping=None, restart_requested=None,
-                        split_telemetry=False, progress_intake: Callable[[], None] | None = None) -> bool | ProgressRetryWait:
+                        split_telemetry=False, progress_intake: Callable[[], None] | None = None,
+                        second: bool = False) -> bool | ProgressRetryWait:
     """Serve one bounded pass on the supervisor thread before bridge intake (§5).
 
     The bus owns order and eligible prefixes; a separate consumer owns telemetry only when
     ``split_telemetry`` is set. The first take opens one handler deadline and activity retry
     for the whole pass; each take gets its own binding read. An already pending inbox
-    allows the first event unless stopping. An ordinary Restart can finish its taken batch.
+    allows the first event unless stopping or in a turn's ``second`` pass. An ordinary Restart can finish its taken batch.
     True skips idle waits at a bound or when newer control is waiting beyond the prefix.
     Before an idle wait, a short split pass checks for control again after dispatch;
     combined mode keeps that check only for a batch that served progress.
@@ -287,7 +304,7 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
                     late_control or (not remaining and (used >= chunk or not check_tail))):
                 reason = "late_control" if late_control else "exhausted"
                 break
-            if not closing and used and inbox_pending is not None and inbox_pending():
+            if not closing and (used or second) and inbox_pending is not None and inbox_pending():
                 reason = "inbox"
                 break
             if need_batch:
