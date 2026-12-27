@@ -2521,6 +2521,28 @@ test('Costs ends its reads when the window narrows to one column and reads anew 
     dashboard.destroy();
 });
 
+test('another place that opens has nothing of the Dashboard measured, which would lay the whole app out inside the press', async (t) => {
+    const { dashboard, state, window, open } = costsInDashboard(t, { twoPanes: true });
+    await open();
+    const measured = [];
+    for (const [name, box] of [['page', dashboard.page], ['panes', dashboard.page.querySelector('.dashboard-panels')]]) {
+        for (const ask of ['getClientRects', 'getBoundingClientRect']) {
+            const own = box[ask];
+            box[ask] = (...args) => { measured.push(`${name}.${ask}`); return own?.apply(box, args) ?? { width: 0 }; };
+        }
+    }
+    const show = (page) => {
+        state.activePage = page;
+        window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } }));
+    };
+    show('files');
+    assert.deepEqual(measured, [], 'Files opens and the Dashboard asks for no box');
+    show('dashboard');
+    assert.ok(measured.length, 'its own opening asks whether its page stands beside the list');
+    await settle();
+    dashboard.destroy();
+});
+
 test('Costs reads nothing for a setting saved while its page is not drawn, its own rows’ late saves included, and reads what each moves when it is', async (t) => {
     const { dashboard, calls, window, open } = costsInDashboard(t);
     const base = calls.length;

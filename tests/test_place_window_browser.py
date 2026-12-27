@@ -158,7 +158,7 @@ def test_a_press_outside_only_closes(shell_ui, tmp_path):
 
 
 # The motion held still at its two ends and let go, with a key pressed in its middle; what of the room is written meanwhile.
-TURN = """() => new Promise((told) => {
+TURN = """(place) => new Promise((told) => {
     const box = document.getElementById('place-window'), paper = document.querySelector('.place-window:not(#place-window)'), facts = {writes: 0};
     const round = (node) => { const b = node.getBoundingClientRect(); return [b.left, b.top, b.width, b.height].map(Math.round); };
     new MutationObserver((all) => { facts.writes += all.length; }).observe(document.getElementById('content'), {attributes: true, attributeFilter: ['inert', 'data-still']});
@@ -177,26 +177,28 @@ TURN = """() => new Promise((told) => {
             requestAnimationFrame(step);
         });
     }), {once: true});
-    document.querySelector('.nav-rail [data-nav-page="files"]').dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
-    document.querySelector('.nav-rail [data-nav-page="files"]').click();
+    const icon = document.querySelector(`.nav-rail [data-nav-page="${place}"]`);
+    icon.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+    icon.click();
 })"""
 
 
-def test_it_grows_out_of_its_icon_and_a_key_on_the_way_turns_it_round(shell_ui, tmp_path):
+@pytest.mark.parametrize('place', ['files', 'widgets'])  # Widgets opens wider than the rest: its paper grows to that width too
+def test_it_grows_out_of_its_icon_and_a_key_on_the_way_turns_it_round(shell_ui, tmp_path, place):
     page = seed_page(shell_ui, *DESK)
     rows(page)
     facts = {}
     try:
         room = enter(page, shell_ui, DESK, 'main')
         before = page.evaluate(SNAP, room)
-        icon = page.locator('.nav-rail [data-nav-page="files"]').bounding_box()
-        facts = {'icon': [round(icon[key]) for key in ('x', 'y', 'width', 'height')], **page.evaluate(TURN)}
+        icon = page.locator(f'.nav-rail [data-nav-page="{place}"]').bounding_box()
+        facts = {'icon': [round(icon[key]) for key in ('x', 'y', 'width', 'height')], **page.evaluate(TURN, place)}
         page.wait_for_function(CLOSED)
         page.wait_for_timeout(200)
         after = page.evaluate(SNAP, room)
         caret = page.evaluate("document.activeElement?.closest('.chat-field') !== null")
     finally:
-        evidence(tmp_path, f'place-window-turned-{shell_ui["engine"]}', facts)
+        evidence(tmp_path, f'place-window-turned-{place}-{shell_ui["engine"]}', facts)
         page.close()
     assert facts['moving'] == 3, facts
     assert all(abs(a - b) <= 1 for a, b in zip(facts['start']['paper'], facts['icon'])), ('from the very icon', facts)
