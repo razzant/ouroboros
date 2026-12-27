@@ -3553,7 +3553,7 @@ Dashboard › Consciousness has it and setup changes nothing of it, so clicking 
 
 **Review** is one quiet row for each choice with Change, which leads to the step it was made on, then Start. Under the rows
 stands a way out only when a Start was refused and needs it: reviewers without the usual helpers, no reviewers on purpose,
-the default speed, saved agents read again. Skip agent defaults keeps the reviewers of a saved list and otherwise gives
+the default speed, saved agents read again. Go on without helpers keeps the reviewers of a saved list and otherwise gives
 them the main model, and says so before anything is saved. After a save whose answer was lost Check status comes first.
 
 Every way forward, Continue, Skip to review, a step in the rail and Start, asks the same questions; one that cannot go

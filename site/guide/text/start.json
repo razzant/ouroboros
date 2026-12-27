@@ -159,8 +159,8 @@
         "`Start Ouroboros` fails or does not finish"
       ],
       "a": [
-        "Если программа пишет, что результат сохранения неизвестен, нажмите `Check status`. Если не удалось подобрать субагентов, нажмите `Skip agent defaults` на шаге `Review` и настройте их позже.",
-        "If the save result is unknown, click `Check status`. If default subagents could not be set up, click `Skip agent defaults` on `Review` and configure them later."
+        "Если программа пишет, что результат сохранения неизвестен, нажмите `Check status`. Если не удалось подобрать субагентов, нажмите `Go on without helpers` на шаге `Review` и настройте их позже.",
+        "If the save result is unknown, click `Check status`. If default subagents could not be set up, click `Go on without helpers` on `Review` and configure them later."
       ]
     }
   ],

@@ -114,14 +114,13 @@ log = logging.getLogger(__name__)
 # stale, or the account was removed between the Agents step and Save. Nor does
 # it prescribe repairing the engine, because the typed `detail` beside it may
 # simply read "claude: not signed in", which no repair addresses.
-# The copy promises no action the detail cannot deliver: "finish without
-# agent defaults" is always true, while "fix the cause and try again" is
+# The copy promises no action the detail cannot deliver: "go on without
+# helpers" is always true, while "fix the cause and try again" is
 # conditional — an exact required model missing from discovery may need an
 # owner edit rather than a retry, unlike daemon_unavailable.
 PRESET_UNVERIFIED_MESSAGE = (
-    "Agent defaults could not be applied, and nothing was saved. "
-    "The detail below says why. You can finish without agent defaults, "
-    "or fix the cause — where it names one — and try again."
+    "I could not set up my helpers, and nothing was saved. The detail below says why. "
+    "You can go on without helpers, or fix the cause — where it names one — and try again."
 )
 
 
