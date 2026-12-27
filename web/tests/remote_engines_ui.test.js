@@ -17,6 +17,7 @@ import { buildModelIndex, describeRoute, sourceUnlisted } from '../modules/chat_
 import { sourceMark } from '../modules/model_source_mark.js';
 import { connectionUsage } from '../modules/settings_connections.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
+import { applyPayload } from '../modules/i18n.js';
 import {
     engineDetails, SESSION_RECEIVES, accountsThere, checkSteps, computerHeads, deadlineWords, engineConnectionRows,
     engineNameFor, engineRowFacts, enginePath, engineTitle, mayConnect, parseEnginePath, removedOwedLine, engineAccountsWords,
@@ -502,12 +503,21 @@ const TRUST = 'OUROBOROS_ENGINE_TRUST';
 
 /** The settings server with its computers: the document with each key's token, a 409 for a list that changed since its
  *  token was read, and the engine endpoints (`status`: GET /api/engine-connections, `null` = unreadable; `checks` and
- *  `catalogs` by name; `hosts` of ~/.ssh/config). No host is contacted by any of them; every request is recorded. */
-function server(t, { rows = [], status = [], checks = {}, catalogs = {}, disconnect = { closed: true }, hosts = [], extra = {} } = {}) {
+ *  `catalogs` by name; `hosts` of ~/.ssh/config). A no-save preview (ouroboros/remote_recipients.py) writes nothing:
+ *  `sharing[scope]` is that choice's media permission on the computer, absent when its model runs elsewhere, and
+ *  `sharingHold` delays the answer. No host is contacted by any of them; every request is recorded. */
+function server(t, { rows = [], status = [], checks = {}, catalogs = {}, disconnect = { closed: true }, hosts = [], extra = {},
+    sharing = {} } = {}) {
     forgetSettingRows();
     const env = setup(t);
     const state = { calls: [], revision: 1, rows: structuredClone(rows), status: structuredClone(status), checks, catalogs, disconnect,
-        answer: true, extra: { [TRUST]: '{}', ...structuredClone(extra) } };
+        answer: true, extra: { [TRUST]: '{}', ...structuredClone(extra) }, sharing, sharingHold: null };
+    const preview = ({ media_scope: scope, engine }) => {
+        const allowed = state.sharing[scope];
+        const recipients = allowed === undefined ? [] : [{ engine, sends: [{ scope, media: !allowed }] }];
+        return response({ saved: false, code: 'remote_recipient_preview', recipients: {
+            needed: recipients.length > 0, fingerprint: recipients.length ? 'a'.repeat(32) : '', recipients } }, 409);
+    };
     const documentNow = () => ({ OUROBOROS_MODEL: 'claudexor@vps::codex=gpt-6', OUROBOROS_CONNECTIONS: [], [KEY]: structuredClone(state.rows),
         ...state.extra,
         _meta: { connections: [], effects: { [KEY]: 'next_call', [TRUST]: 'next_call' },
@@ -519,6 +529,11 @@ function server(t, { rows = [], status = [], checks = {}, catalogs = {}, disconn
         const body = init.body ? JSON.parse(init.body) : null;
         state.calls.push({ method, path, body });
         if (path === '/api/settings' && method === 'GET') return response(documentNow());
+        if (path === '/api/settings' && body.recipient_confirmation?.preview) {
+            const answer = preview(body.recipient_confirmation);
+            if (state.sharingHold) await state.sharingHold;
+            return answer;
+        }
         if (path === '/api/settings') {
             const { if_unchanged: wanted, ...changed } = body;
             if ((wanted?.[KEY] && wanted[KEY] !== `engines-${state.revision}`)
@@ -574,14 +589,16 @@ function server(t, { rows = [], status = [], checks = {}, catalogs = {}, disconn
         await settle();
         return handle;
     };
-    const posts = () => state.calls.filter((call) => call.method === 'POST' && call.path === '/api/settings').map((call) => call.body);
+    const settingsPosts = () => state.calls.filter((call) => call.method === 'POST' && call.path === '/api/settings').map((call) => call.body);
+    const previews = () => settingsPosts().filter((body) => body.recipient_confirmation?.preview);
+    const posts = () => settingsPosts().filter((body) => !body.recipient_confirmation?.preview);  // the writes
     const click = async (selector, into = container) => { await into.fire('click', { target: into.querySelector(selector) }); await settle(); };
     const type = async (field, text) => {
         const input = container.querySelector(`[data-engine-field="${field}"]`);
         input.value = text;
         await container.fire('input', { target: input });
     };
-    return { state, container, beside, asked, opened, mount, posts, click, type,
+    return { state, env, container, beside, asked, opened, mount, posts, previews, click, type,
         find: (selector) => container.querySelector(selector), text: (selector) => container.querySelector(selector)?.textContent || '' };
 }
 const contacted = (world) => world.state.calls.filter((call) => /\/(check|disconnect)$/.test(call.path));
@@ -763,6 +780,62 @@ test('a computer\'s page: Check reads it and its accounts, an edit sets Check as
     await settle();
     assert.deepEqual(world.posts().at(-1)[KEY], [{ name: 'vps', label: 'build-box', ssh_host: 'other@vds', trusted: true, enabled: false }]);
     assert.equal(world.text('[data-editor-result]'), 'Takes no new sessions · applies from the next model call');
+    page.unmount();
+});
+
+test('a computer\'s media buttons say where Main and Vision stand, again on a return and in another language', async (t) => {
+    const world = server(t, { rows: [{ name: 'vps', label: 'build-box', ssh_host: 'ouroboros@vds', trusted: true }],
+        status: [{ name: 'vps', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }],
+        extra: { [TRUST]: trustOf({ vps: 'store-vps' }) }, sharing: { main: false } });
+    const page = await world.mount('engines/vps');
+    const said = () => ['main', 'vision'].map((scope) => world.text(`[data-computer-sends-review="${scope}"]`));
+    const shownAgain = async () => {
+        globalThis.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'engines/vps' } });
+        await settle();
+    };
+    assert.deepEqual(said(), ['Main media sharing · Off', 'Vision media sharing · Not used there']);
+    await world.click('[data-computer-sends-review="vision"]');
+    assert.equal(world.text('[data-computer-sends-result]'), 'Vision has no model of its own on this engine.', 'not a failed check');
+    assert.equal(world.posts().length, 0, 'asked, never written');
+
+    // Main and Vision moved in Settings › Models; this computer's row did not. The form is not drawn again.
+    const field = world.find('[data-engine-field="label"]');
+    await world.type('label', 'Renamed box');
+    field.focus();
+    world.state.sharing = { vision: true };
+    await shownAgain();
+    assert.deepEqual(said(), ['Main media sharing · Not used there', 'Vision media sharing · On']);
+    assert.equal(world.find('[data-engine-field="label"]'), field);
+    assert.deepEqual([field.value, globalThis.document.activeElement === field], ['Renamed box', true]);
+
+    // A newer read is asked while an older one is out: the older answer writes nothing.
+    let release, releaseNewer;
+    world.state.sharing = { main: false, vision: false };
+    world.state.sharingHold = new Promise((resolve) => { release = resolve; });
+    await shownAgain();
+    world.state.sharing = { main: true, vision: true };
+    world.state.sharingHold = new Promise((resolve) => { releaseNewer = resolve; });
+    await shownAgain();
+    release();
+    await settle();
+    assert.deepEqual(said(), ['Main media sharing · Not used there', 'Vision media sharing · On']);
+    world.state.sharingHold = null;
+    releaseNewer();
+    await settle();
+    assert.deepEqual(said(), ['Main media sharing · On', 'Vision media sharing · On']);
+
+    // Another interface language says the recorded answers again; nothing is asked for it.
+    const asked = world.previews().length;
+    world.env.document.documentElement = new Stub('html');
+    world.env.document.createTreeWalker = () => ({ nextNode: () => null });
+    try {
+        applyPayload({ language: 'ru', english: false, entries: { '{label} · {status}': { text: '{label} · {status}' },
+            'Main media sharing': { text: 'Медиа Main' }, 'Vision media sharing': { text: 'Медиа Vision' },
+            'code:media.sharing.on': { text: 'Вкл.' } } });
+        await settle();
+        assert.deepEqual(said(), ['Медиа Main · Вкл.', 'Медиа Vision · Вкл.']);
+        assert.equal(world.previews().length, asked);
+    } finally { applyPayload({ language: 'en', english: true }); }
     page.unmount();
 });
 

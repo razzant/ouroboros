@@ -275,7 +275,9 @@ def test_the_inert_class_is_its_closed_names_and_the_older_sets_keep_their_membe
         "query_data", "recent_tasks", "web_search", "chat_history", "vcs_read", "service_status", "service_logs",
         "get_task_result", "list_projects", "memory_read", "search_ui_translations", "schedule_subagent"}
     assert cap.PURE_READ_TOOLS == cap.READ_ONLY_PARALLEL_TOOLS | cap.INERT_READ_TOOLS | {
-        "inspect_route", "browse_page", "view_image", "github_read"}
+        "inspect_route", "browse_page", "view_image", "view_media", "github_read"}
+    assert "view_media" not in (cap.INERT_READ_TOOLS | cap.READ_ONLY_PARALLEL_TOOLS | cap.LEGACY_POOL_TOOLS)
+    assert cap.call_segments(["read_file", "view_media", "read_file"]) == [[0], [1], [2]]
 
 
 def test_every_inert_read_is_an_unchecked_silent_call_by_its_real_declarations(tmp_path):
@@ -309,7 +311,7 @@ def test_extract_video_frames_visible_where_media_siblings_are_visible():
     )
 
     for tool_set in (LOCAL_READONLY_SUBAGENT_TOOL_NAMES, ACTING_SUBAGENT_TOOL_NAMES):
-        assert {"ocr_pdf", "youtube_transcript", "extract_video_frames"} <= tool_set
+        assert {"ocr_pdf", "youtube_transcript", "extract_video_frames", "extract_pdf_text", "view_media"} <= tool_set
 
 
 def test_extract_video_frames_visible_to_workspace_tasks(tmp_path):
@@ -323,7 +325,8 @@ def test_extract_video_frames_visible_to_workspace_tasks(tmp_path):
     registry = ToolRegistry(repo_dir=repo, drive_root=data)
     registry.set_context(ToolContext(repo_dir=repo, drive_root=data, workspace_root=workspace, workspace_mode="external"))
 
-    assert registry.get_schema_by_name("extract_video_frames") is not None
+    assert all(registry.get_schema_by_name(name) is not None
+               for name in ("extract_video_frames", "extract_pdf_text", "view_media"))
 
 
 # ---------------------------------------------------------------------------

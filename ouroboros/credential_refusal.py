@@ -91,7 +91,7 @@ def target_credentials(target: Mapping[str, Any]) -> dict:
 def target_account(target: Mapping[str, Any]) -> dict:
     """The account ``target``'s client sends as: its credentials with the organization and project the direct OpenAI
     SDK sends (``sdk_account``), in clear, so only a digest of it leaves this process's memory
-    (``context_window.bound_target_scope``, ``vision_media.media_route_key``). What the SDK's environment would add
+    (``context_window.bound_target_scope``, ``vision_media_recipient.media_route_key``). What the SDK's environment would add
     beyond it holds an attached original back (``net_transport.sdk_environment_identity``)."""
     return target_credentials(target) | (target.get("sdk_account") or {})
 

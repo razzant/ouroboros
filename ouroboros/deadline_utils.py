@@ -18,6 +18,15 @@ _SYSTEM_TIME = time.time
 _ACCEPTED_READ_CLOCK: contextvars.ContextVar[bool] = contextvars.ContextVar("caller_accepted_read_clock", default=False)
 
 
+def caller_calendar_scope(deadline_ts: Optional[float], *, dispatch_only: bool):
+    """Bind one caller clock, including for work that prepares a send before entering the client."""
+    from ouroboros.model_wait import calendar_scope
+
+    if deadline_ts is None:
+        return contextlib.nullcontext()
+    return calendar_scope(datetime.fromtimestamp(float(deadline_ts), timezone.utc).isoformat(), dispatch_only=dispatch_only)
+
+
 def caller_deadline_scoped(function):
     """Carry caller-owned absolute bounds through preparation and all recovery sends.
 
@@ -30,7 +39,7 @@ def caller_deadline_scoped(function):
 
     @functools.wraps(function)
     def scoped(*args, **kwargs):
-        from ouroboros.model_wait import calendar_scope, execution_deadline_scope
+        from ouroboros.model_wait import CALLER_BOUNDS, execution_deadline_scope
 
         values = signature.bind(*args, **kwargs).arguments
         has_cal = values.get("caller_deadline_ts") is not None
@@ -39,11 +48,12 @@ def caller_deadline_scoped(function):
             if has_cal or has_disp:
                 tok = _ACCEPTED_READ_CLOCK.set(has_cal and has_disp)
                 stack.callback(_ACCEPTED_READ_CLOCK.reset, tok)
+            bounds = {key: values.get(key) for key in ("model_poll_control", "timeout")}  # the preparation's, as the send's
+            stack.callback(CALLER_BOUNDS.reset, CALLER_BOUNDS.set(bounds))
             execution = values.get("caller_execution_deadline")
             for key, dispatch_only in (("caller_deadline_ts", False), ("caller_dispatch_deadline_ts", True)):
                 if values.get(key) is not None:
-                    stack.enter_context(calendar_scope(datetime.fromtimestamp(
-                        float(values[key]), timezone.utc).isoformat(), dispatch_only=dispatch_only))
+                    stack.enter_context(caller_calendar_scope(values[key], dispatch_only=dispatch_only))
             if execution is not None:
                 stack.enter_context(execution_deadline_scope(float(execution)))
             return function(*args, **kwargs)

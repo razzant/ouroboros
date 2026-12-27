@@ -12,6 +12,7 @@ Rooms and their feed (§3.1)
 Replies, search and actions on a message
   chat_reply.js, chat_reply_quote.js, chat_reply_excerpt.js, chat_search*.js — quotes and search
   chat_row_receipts.js, chat_media_rows.js — saved addresses of rows and pictures
+  chat_attachment_receipts.js — what of each file reached the answering model, live and on replay (DESIGN "Chat attachments")
   chat_relay_deck.js, earlier_words.js — notes between works; earlier messages in Main
   chat_row_menu.js, row_menu_gesture.js, message_actions.js — the menu of a row
   routing_receipt.js, text_fit.js — where a message went; fitting text

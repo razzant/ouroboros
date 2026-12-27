@@ -2219,7 +2219,7 @@ file (owner choice 1C/2A/3A/4A/5A/6A with mobile first-class).
   one sits inside a `--chat-photo-min-box` box so its `•••` is never clipped
   (either side); several share the existing two-column grid with
   letterboxed (`contain`) tiles, one column in a narrow chat column. Ouroboros's
-  own photo tiles letterbox the same way — no side crops an image.
+  own photo tiles letterbox the same way.
 - **Video and audio** play in the existing inline players; every other file is
   the existing file card (no PDF viewer). A preview the engine cannot show (HEIC
   in Chromium, an unsupported codec) becomes an ordinary card with Open/Download
@@ -2235,11 +2235,20 @@ file (owner choice 1C/2A/3A/4A/5A/6A with mobile first-class).
 - **Handing a file to a task adds nothing on success:** it arrives in the task's
   own message. A file the host could not attach is named in one wrapping line
   right under the owner's words ("Not attached to the task: …", from the routing
-  receipt, live and on replay, never folded away in Main), and Telegram gets the
-  same line. A new turn whose every file was refused is the System mark "Not
-  started: the attachments could not be staged (N files)", except a late answer
-  to a question card, which starts and says why; one that starts with only some
-  says so in its own words.
+  receipt); a file an answer's model did not get whole is named the same way
+  under the answer's words, one line per file from the accepted sends and tool
+  receipts: partly read or seen (pages, frames, sound, span or share; what reached
+  a model for this answer precedes a whole only an earlier request had), seen
+  only by another model or in an earlier request, only its path, not shown, or
+  not confirmed. A long list names its first pages or moments and counts the
+  rest, apart from frames whose time is unknown. Keep the reason when known and
+  the next step visible; files that share a step say it once.
+  A quiet **Files received in full** disclosure names the file and receiving
+  model. Live and replay use the same receipt; Telegram and the terminal say it
+  in text. A new turn whose every file was refused is the
+  System mark "Not started: the attachments could not be staged (N files)",
+  except a late answer to a question card, which starts and says why; one that
+  starts with only some says so in its own words.
 - **The same view everywhere:** the sender's bubble, another tab and the replay
   after reload or restart render the one server view of each attachment. The
   stored text still names the files for the model; only the exact tail the web
@@ -3690,6 +3699,7 @@ there, `Where Safety checks actions` offers `Keep the checker it has now · <mod
 each only where it is open (else disabled, its reason under it), with what is known of that checker (set here,
 missing, or unknown); a checker on a server stays only while its checks are confirmed there, and Main's sheet saves
 `Send` through Safety's own owner settings. With neither open the dialog only explains and OK saves nothing.
+Media sharing in those existing choices opens the same confirmation for adding or removing audio, PDF and video for the selected scope.
 Confirming saves the change and its consent in one write; Cancel changes nothing and accepts nothing; a composition that
 changed meanwhile is shown again and never sent on unasked. A room's sheet says before the pick, under its head when a
 server engine is connected, `On a server engine, this work's context can include other rooms' memory; checks of other

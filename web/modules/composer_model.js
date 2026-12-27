@@ -49,7 +49,8 @@ import { bindPopoverPosition } from './ui_interactions.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { computerMarkHtml, computersOf, connected, engineOf } from './computers.js';
 import { apiRouteParts } from './harness_presentation.js';
-import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
+import { CONFIRMATION_FIELD, confirmRecipients, mediaSharingWords, readMediaSharing, withRecipients } from './recipient_disclosure.js';
+import { showMediaSharingSaved } from './room_notice.js';
 import {
     MAIN_CHOICE, RULES_CHOICE, catalogLocalRoute, describeRoute, normalizeChoice, normalizeRoute, routeKey, routeSource, sameRoute,
     settingsPlanSource, sourceUnlisted,
@@ -113,11 +114,15 @@ export function createModelControl({
     // (`main_chat.processing_withheld`), so its tier reads Default and the strip says why. `keepsChat`: whether the running server keeps the Main chat's own model
     // and tier apart from Main the role, which its state body says by carrying `main_chat` (null until one is read).
     // `computers`: the state body's engines (computers.js `computersOf`, null until read), for the sheet's server note.
-    // `recipients`: the state body's `media_recipients`, an opaque word per shown route naming where its original goes.
+    // `recipients`: the state body's `media_recipients`, an opaque word per shown route naming where its original goes;
+    // `ownRecipients`: the same from an answer about this chat alone (its own read, its model save), since a state body
+    // names no recipient of a room it does not list. `mainAccount`: Main's account from the same reading as
+    // `recipients`, so the account the window names is the one its file goes to; null from an older host (the settings
+    // then say it).
     // `routing`: the model rules as the state body says them (model_routing.js `routingOf`), null for a server without
     // them; `name` is this room's in its owner's words.
     const state = { main: null, choice: { ...MAIN_CHOICE }, tier: '', tierCopied: false, withheld: false, keepsChat: null,
-        computers: null, recipients: {}, routing: null, name: '', saving: null, tierSaving: null, lastOk: true, destroyed: false };
+        computers: null, recipients: {}, ownRecipients: {}, mainAccount: null, routing: null, name: '', saving: null, tierSaving: null, lastOk: true, destroyed: false };
     // The scope each save names: a room by its id, the Main chat by `scope` (a body with neither is an older page's
     // write of Main the role, which the host refuses).
     const scoped = (body) => (projectId ? { ...body, project_id: projectId } : { ...body, scope: 'main_chat' });
@@ -139,6 +144,7 @@ export function createModelControl({
     // before its answer corrects that too, so either order of the two arms the same (`land`).
     let armed = null, flight = null, picked = null, unanswered = null;
     let sheet = null, markKey = null, nameWords = null;
+    let sharing = null;
     let detailAsked = null;  // the routed value whose own endpoints the open sheet asked for
     // The Effort capsule's Kimi words stand on a settings document read for its opening, or for the model that came
     // under it since: another window may have added, replaced or removed that key. `effortAsk` holds the route key
@@ -187,10 +193,11 @@ export function createModelControl({
     // A server engine's computer by its saved name: as the state body names it now (a rename reaches it first), else as
     // the window's catalog read named it (the list's words), else by its id; '' for a route on no server engine.
     const computerName = (said) => (said?.computer ? engineOf(state.computers, said.computer)?.label || said.computerLabel || said.computer : '');
-    // The account `route` runs on here: Main's own for what follows Main (its pin, '' for Auto, null until the
-    // settings say which: then no account's word is taken), Auto for a room's own model (CLIENT_CONTRACT: a carried
+    // The account `route` runs on here: Main's own for what follows Main (its pin, '' for Auto, null until the state
+    // body or the settings say which: then no account's word is taken), Auto for a room's own model (CLIENT_CONTRACT: a carried
     // model has no pinned account).
-    const accountOf = (route) => (follows() ? store.mainAccount?.(route) ?? null : '');
+    const mainAccount = (route) => state.mainAccount ?? store.mainAccount?.(route) ?? null;
+    const accountOf = (route) => (follows() ? mainAccount(route) : '');
     const tiersOf = (route, account = accountOf(route)) => routeTiers({ index: store.index(), route, account,
         detail: store.detail?.(route) || null, sourceLabel: describe(route)?.sourceLabel });
     // The open sheet asks once for its route's own endpoints, and again when the route under it changes.
@@ -275,6 +282,7 @@ export function createModelControl({
                 : fmt(follows() ? 'Model for new work here: {model}, {source}. Set in Settings › Models.'
                     : 'Model for new work here: {model}, {source}.', facts));
         syncDetail();
+        syncMediaSharing();
         sheet?.paint();
         // The open sheet may already have asked for a fresh document. Otherwise read it only when it changes a word:
         // why an unlisted saved API source cannot send.
@@ -305,7 +313,7 @@ export function createModelControl({
     // Main's row in the sheet: where its model is set, and the pinned account work that follows it runs on.
     function mainFacts() {
         const { short: model } = describe(state.main);
-        const account = store.mainAccount?.(state.main);
+        const account = mainAccount(state.main);
         return account ? fmt('Follows Settings › Models · {model} · account {account}', { model, account })
             : fmt('Follows Settings › Models · {model}', { model });
     }
@@ -330,6 +338,9 @@ export function createModelControl({
     const subscribed = (route) => /^(subscription|remote):/.test(routeSource(route));
     // Whether new work here has its own model on a server engine (never one it follows Main to).
     const ownRemote = () => !follows() && Boolean(shown()) && routeSource(shown()).startsWith('remote:');
+    // The model whose sharing of originals is asked about here: one picked by name. Rules send no original, nor does the
+    // ordinary choice that stands in for them once they are removed (`shownRoute`).
+    const mediaRoute = () => (state.choice.kind === 'model' && ownRemote() ? shown() : null);
     // Whether new work here runs pinned to a named subscription profile (never while its pin is Auto or not read).
     const profiled = () => { const route = shown(); return Boolean(route && subscribed(route) && accountOf(route)); };
     // Under the rules a tier is asked of whichever allowed model leads, so each tier says what all of them say; Ultrafast
@@ -399,7 +410,7 @@ export function createModelControl({
     }
 
     /* --- saving: a pick posts at once and answers for itself --- */
-    function saveChoice(choice, rulesFromSettings = null) {
+    function saveChoice(choice, { rulesFromSettings = null, mediaScope = '' } = {}) {
         if (state.saving || state.destroyed) return state.saving;
         // The room's saved choice now, which every window shares: a pin of the model the room followed is that model
         // since, wherever Main went. A pick still waiting for its message keeps what the room had before it, until
@@ -418,7 +429,7 @@ export function createModelControl({
                 // (recipient_disclosure.js), for this room or this chat alone; Cancel saves and arms nothing.
                 const sent = scoped(choice);
                 const reply = await withRecipients((answer) => save(answer ? { ...sent, [CONFIRMATION_FIELD]: answer } : sent),
-                    { ask: (preview) => confirmRecipients({ preview, dialog: askRecipients, doc }) });
+                    { ask: (preview) => confirmRecipients({ preview, dialog: askRecipients, doc }), mediaScope });
                 if (state.destroyed) return false;
                 if ((reply?.project_id || '') !== projectId) throw new Error('The answer belongs to another room.');
                 const saved = reply?.model_choice;
@@ -429,6 +440,7 @@ export function createModelControl({
                 // The room's positive reply binds it to this pick; keep a more recent observation if one did arrive.
                 if (rulesFromSettings && state.routing === routingBeforePost) state.routing = rulesFromSettings;
                 state.choice = normalizeChoice(saved);
+                state.ownRecipients = { ...reply.media_recipients };
                 if (Object.hasOwn(reply, 'processing_choice')) {
                     state.tier = String(reply.processing_choice || '');
                     state.tierCopied = Boolean(reply.processing_choice_copied);
@@ -438,15 +450,18 @@ export function createModelControl({
                     state.withheld = false;
                 }
                 state.lastOk = true;
-                // Back on the model it was, the room is as it was: the next message is an ordinary one again.
-                const { baseline } = pending;
-                picked = token ? { token, choice: state.choice, baseline } : null;
-                arm(token && !sameStart(state.choice, baseline) ? picked : null);
+                if (mediaScope) showMediaSharingSaved(el, showToast);  // no pick: what the next message is sent as stands
+                else {
+                    // Back on the model it was, the room is as it was: the next message is an ordinary one again.
+                    const { baseline } = pending;
+                    picked = token ? { token, choice: state.choice, baseline } : null;
+                    arm(token && !sameStart(state.choice, baseline) ? picked : null);
+                }
             } catch (error) {
                 if (state.destroyed) return false;
                 state.lastOk = false;
-                if (error?.declined) showToast('Nothing was changed.', 'info');
-                else showToast(error?.message || 'Could not change the model.', 'error', { translate: error?.status === undefined || 'server' });
+                if (!error?.declined) showToast(error?.message || 'Could not change the model.', 'error', { translate: error?.status === undefined || 'server' });
+                else if (!mediaScope) showToast('Nothing was changed.', 'info');
             } finally {
                 state.saving = null;
                 if (unanswered === pending) unanswered = null;
@@ -454,7 +469,7 @@ export function createModelControl({
                     el.dataset.disabled = 'false';
                     render();
                     refreshState(true);
-                    void store.readRecents();  // the server wrote this act into the recent models
+                    if (!mediaScope) void store.readRecents();  // the server wrote this act into the recent models
                 }
             }
             return state.lastOk;
@@ -484,7 +499,7 @@ export function createModelControl({
         if (serverOlder()) return false;
         haptic('tick');
         const revision = (rulesFromSettings || state.routing)?.revision;
-        return saveChoice({ ...RULES_CHOICE, ...(revision ? { routing_revision: revision } : {}) }, rulesFromSettings);
+        return saveChoice({ ...RULES_CHOICE, ...(revision ? { routing_revision: revision } : {}) }, { rulesFromSettings });
     }
     /** The rules' page. `use`: opened to choose them here, so the page that saves them does (`askForRules`). */
     function openRules({ use = false } = {}) {
@@ -546,20 +561,51 @@ export function createModelControl({
     }
 
     /* --- the sheet: opened by a press, never hover; one capsule or sheet open at a time --- */
+    const mediaScope = isMain ? 'main_chat' : 'room';
+    function syncMediaSharing() {
+        if (!sheet || !sharing) return;
+        const { box, note, button } = sharing;
+        const own = ownRemote(), route = mediaRoute();
+        box.hidden = !own && !(state.computers?.engines || []).some(connected);
+        const words = own ? ROOM_SERVER_OWN_NOTE : ROOM_SERVER_NOTE;
+        if (words !== sharing.noteWords) { note.textContent = words; sharing.noteWords = words; }
+        button.hidden = !route;
+        button.disabled = Boolean(state.saving);
+        const key = route?.model || '';
+        if (sharing.key === key) return;
+        sharing.key = key;
+        if (!route) return;
+        button.textContent = mediaSharingWords(undefined);
+        const observation = sharing.observation = {};
+        void readMediaSharing((answer) => save(scoped({ kind: 'model', ...route, [CONFIRMATION_FIELD]: answer })), mediaScope)
+            .then((allowed) => {
+                if (sharing?.observation === observation && sharing.key === key) {
+                    button.textContent = mediaSharingWords(allowed);
+                    sheet?.reposition();
+                }
+            });
+    }
     function openSheet() {
         if (sheet || state.destroyed) return;
         control.peers.forEach((peer) => peer.snapClosed());
         head.setAttribute('aria-expanded', 'true');
         el.dataset.sheetOpen = 'true';
         row.dataset.ownerSheet = 'true';
-        // A room, the Main chat included, with a connected server engine says before the pick what a model there
-        // carries (the preview of the pick names the engine and asks when it is not confirmed yet) and, while its own
-        // model is there, how its own answer is given.
-        const serverNote = (state.computers?.engines || []).some(connected) ? doc.createElement('p') : null;
-        if (serverNote) {
-            serverNote.className = 'model-sheet-note';
-            serverNote.textContent = ownRemote() ? ROOM_SERVER_OWN_NOTE : ROOM_SERVER_NOTE;
-        }
+        const serverNote = doc.createElement('div');
+        serverNote.className = 'model-sheet-server';
+        const note = doc.createElement('p');
+        note.className = 'model-sheet-note';
+        const button = doc.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-default btn-sm';
+        button.addEventListener('click', () => {
+            if (!mediaRoute() || serverOlder()) return;
+            closeSheet({ focus: true });
+            saveChoice(state.choice, { mediaScope });
+        });
+        serverNote.append(note, button);
+        serverNote.hidden = true;
+        sharing = { box: serverNote, note, button };
         sheet = openModelSheet({
             anchor: row, label: isMain ? 'Model for new work here and in new rooms' : 'Model for new work here', doc, place, head: serverNote,
             stack: isStack, coarse: isCoarse, returnFocus: head,
@@ -584,6 +630,7 @@ export function createModelControl({
             tier: { onChoose: chooseTier, view: tierView, mainRoute: () => state.main },
             onClose: () => {
                 sheet = null;
+                sharing = null;
                 head.setAttribute('aria-expanded', 'false');
                 delete el.dataset.sheetOpen;
                 delete row.dataset.ownerSheet;
@@ -657,7 +704,12 @@ export function createModelControl({
             if (state.destroyed || !data) return;
             if (data.computers !== undefined) state.computers = computersOf(data);
             if (data.processing_tiers) store.adoptTiers?.(data.processing_tiers);
-            if (data.media_recipients && typeof data.media_recipients === 'object') state.recipients = { ...data.media_recipients };
+            const room = projectId ? data.projects?.find?.((project) => project?.id === projectId) : data.main_chat;
+            if (data.main_route && data.media_recipients) {
+                state.recipients = { ...data.media_recipients };
+                state.mainAccount = typeof data.main_account === 'string' ? data.main_account : null;
+            }
+            if (room) state.ownRecipients = data.main_route ? {} : { ...data.media_recipients };
             // A whole body names Main's route, and the rules where its server has them: without them it has none.
             if (data.main_route || data.model_routing !== undefined) state.routing = routingOf(data);
             // A whole state body names Main's route; the server that also keeps the Main chat's own choice names it.
@@ -670,7 +722,6 @@ export function createModelControl({
             const main = normalizeRoute(data.main_route);
             if (main) state.main = main;
             if (!state.saving) {
-                const room = projectId ? data.projects?.find?.((project) => project?.id === projectId) : data.main_chat;
                 if (room) state.choice = normalizeChoice(room.model_choice);
                 if (typeof room?.name === 'string') state.name = room.name;
                 if (room && !state.tierSaving) {
@@ -696,13 +747,19 @@ export function createModelControl({
         chooseTier,
         /** The model the capsule shows now and the host's word for its recipient, `{model, use_local, witness}` or
          *  null (an attachment's recipient, composer.js). Rules vouch for no recipient, even when removed and the
-         *  capsule shows their ordinary fallback. `witness` is '' when the host confirmed none. */
+         *  capsule shows their ordinary fallback. The word is the shown choice's kind's (`main`: following Main;
+         *  `model`: its own); `witness` is '' when the host named none, since a typed map's bare word is another
+         *  route's. An older host types no word: its one word is the name's. */
         shownRoute: () => {
             if (state.choice.kind === 'rules') return null;
             const route = shown();
             if (!route) return null;
             const local = Boolean(route.use_local);
-            return { model: route.model, use_local: local, witness: String(state.recipients[`${route.model}|${local ? 1 : 0}`] || '') };
+            const label = `${route.model}|${local ? 1 : 0}`;
+            const kind = `${label}|${follows() ? 'main' : 'model'}`;
+            const typed = Object.keys(state.recipients).some((key) => /\|(?:main|model)$/.test(key));
+            const word = state.ownRecipients[kind] || state.recipients[kind] || (typed ? '' : state.recipients[label]);
+            return { model: route.model, use_local: local, witness: String(word || '') };
         },
         /** What this window's next message is sent as (composer.js). */
         newWork: {

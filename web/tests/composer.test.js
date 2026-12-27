@@ -1102,6 +1102,30 @@ test('failed file Send says so before cleanup; retry leaves no stale error', asy
     } finally { deletion.resolve({ ok: true }); await tick(); instance.destroy(); restoreDom(env.prior); }
 });
 
+test('a file sent from a Project the sidebar does not list names the recipient its own read gave, not Main\'s for that name', async () => {
+    const stored = `${'0'.repeat(31)}4_clip.mp4`, frames = [], fallback = fetchStub();
+    const answers = {
+        '/api/projects?chat_id=7': { projects: [{ id: 'p7', chat_id: 7, cognition: COGNITION, model_choice: { kind: 'model', model: ASTRA, use_local: false } }],
+            media_recipients: { [`${ASTRA}|0|model`]: 'w-own' } },
+        '/api/chat/upload': { ok: true, filename: stored, display_name: 'clip.mp4', mime: 'video/mp4',
+            view: { name: 'clip.mp4', kind: 'video', available: true, size: 3, url: `/api/files/download?upload=${stored}` } },
+    };
+    const env = installDom(async (url) => (Object.hasOwn(answers, url) ? { ok: true, json: async () => answers[url] } : fallback(url)));
+    const instance = mount(env, { ...PROJECT, frames, transport: { ws: { readyState: WebSocket.OPEN } } });
+    try {
+        instance.hydrateStateSnapshot({ main_route: { model: ASTRA, use_local: false }, projects: [],
+            media_recipients: { [`${ASTRA}|0|main`]: 'w-main', [`${ASTRA}|0`]: 'w-main' } });
+        await tick();
+        const file = node(instance, 'pchat-p7-file-input');
+        file.files = [{ name: 'clip.mp4', type: 'video/mp4' }];
+        for (const fn of file.listeners.get('change')) fn({ target: file });
+        instance.composer.setDraft('When does the tone start?');
+        node(instance, 'pchat-p7-send').click();
+        await tick();
+        assert.deepEqual(frames.map((frame) => frame.attachment_recipient), [{ model: ASTRA, use_local: false, witness: 'w-own' }]);
+    } finally { instance.destroy(); restoreDom(env.prior); }
+});
+
 test('storage refusal leaves the new words in the field and does not replace the saved text', () => {
     const env = installDom(fetchStub());
     let instance = mount(env, PROJECT);

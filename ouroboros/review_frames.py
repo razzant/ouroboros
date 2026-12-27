@@ -213,15 +213,17 @@ def freeze_frames_manifest(manifest: Any, *, data_root: Any, task_id: str,
 
 def tool_frames_admission(ctx: Any) -> dict:
     """A tool call's intake: its task's store and the reading boundary its own ``view_image`` holds (the admitted
-    roots, the read-file parity guards and the protected-artifact policy); a relative manifest path is the active
-    workspace's, as for ``view_image``. ``admit`` names which of the three refused, in words that hold no path, beside
-    that boundary's own words (a rule's text can name a path, so it never enters a frame's row)."""
+    roots with read_file's reach outside the home, the read-file parity guards and the protected-artifact policy); a
+    relative manifest path is the active workspace's, as for ``view_image``. ``admit`` names which of the three
+    refused, in words that hold no path, beside that boundary's own words (a rule's text can name a path, so it never
+    enters a frame's row)."""
     from ouroboros.tool_access import canonical_data_root
+    from ouroboros.tools.core_file_tools import reads_outside_roots
     from ouroboros.tools.review_multi_model import review_request_task_id
     from ouroboros.tools.vision import _allowed_file_roots, _path_is_under, _read_file_parity_block
 
     def admit(path: pathlib.Path) -> tuple[str, str]:
-        if not any(_path_is_under(path, root) for root in _allowed_file_roots(ctx)):
+        if not (any(_path_is_under(path, root) for root in _allowed_file_roots(ctx)) or reads_outside_roots(ctx, path)):
             return "outside the roots view_image may read", "outside every root view_image may read"
         if words := _read_file_parity_block(ctx, path):
             return "a read rule of this task refuses it", words

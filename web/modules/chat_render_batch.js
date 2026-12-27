@@ -12,6 +12,7 @@ import { isStoreMigrating } from './api_client.js';
 import { tr, tx } from './i18n.js';
 import { replaceScrollFade } from './scroll_fade.js';
 import { noticesBelow } from './toast.js';
+import { clearMediaSharingNotice } from './room_notice.js';
 import { bindInteractionRelease, heldWithin, keepSelection, rebaseSelectionText, restoreSelection } from './selection_lifecycle.js';
 import { timelineSlot } from './chat_timeline_order.js';
 import { escapeHtmlAttr, escapeHtmlText, isoMicros } from './utils.js';
@@ -66,7 +67,11 @@ export function createHistoryControls(messagesDiv, {
     const episodes = { failed: { words: FAILED_NOTICE }, approximate: { words: APPROXIMATE_NOTICE } };
     // The room's other notices (the archive's restore, Main's Panic list) keep the same rules: `owed`, `announce`, `hide`.
     const extra = [archive, ...others].filter(Boolean);
-    const hideNotice = () => { for (const ep of Object.values(episodes)) { ep.notice?.dispose?.(); ep.notice = null; } extra.forEach(x => x.hide?.()); };
+    const hideNotice = () => {
+        for (const ep of Object.values(episodes)) { ep.notice?.dispose?.(); ep.notice = null; }
+        extra.forEach(x => x.hide?.());
+        clearMediaSharingNotice(messagesDiv);
+    };
     // Protect the action and warnings, not the row's empty space or the passive Beginning marker.
     const guards = new Map();
     function guardEdge(explanation, gap) {

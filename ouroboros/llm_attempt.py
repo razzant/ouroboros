@@ -113,17 +113,21 @@ def grant_host_repair_send() -> None:
             state.host_repair_granted, state.maximum = True, state.maximum + 1
 
 
-def require_physical_dispatch_window() -> Optional[float]:
-    """The model family's launch handoff: the reservation row already exists.
+def require_physical_dispatch_window(*, raise_busy: bool = True) -> Optional[float]:
+    """Check the physical send window from preparation through handoff.
 
     Before executor handoff, Pause refuses this attempt as NOT STARTED. After
     confirmed handoff only this exact attempt may proceed through later SDK
     checks. Stop and execution deadlines remain effective; packet timing is opaque.
     """
-    from ouroboros.model_wait import current_model_wait, dispatch_control_reason, dispatch_deadline_remaining_sec
+    from ouroboros.model_wait import (
+        current_model_wait, dispatch_control_reason, dispatch_deadline_remaining_sec, pre_dispatch_control_reason,
+    )
     from ouroboros.owner_pause import model_handed_off
 
-    reason = dispatch_control_reason(current_model_wait(), handed_off=model_handed_off())
+    owner = current_model_wait()
+    reason = (dispatch_control_reason(owner, handed_off=True) if model_handed_off() else
+              pre_dispatch_control_reason(owner, raise_busy=raise_busy))
     if reason:
         raise _PhysicalSendNotStarted(reason)
     remaining = dispatch_deadline_remaining_sec()

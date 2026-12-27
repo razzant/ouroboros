@@ -214,6 +214,35 @@ def test_openai_compatible_model_fetch_omits_blank_bearer_header():
     assert captured["headers"] is None
 
 
+@pytest.mark.parametrize("answer, listed", [
+    ({"data": [{"id": "claude-a"}, {"id": "claude-b"}], "has_more": False}, ["claude-a", "claude-b"]),
+    ({"data": [{"id": "claude-a"}], "has_more": True}, None), (httpx.ReadTimeout("slow"), None)],
+                         ids=["whole", "more_follow", "failed"])
+def test_the_anthropic_catalog_is_one_read_of_the_largest_page_recorded_only_whole(monkeypatch, answer, listed):
+    """The list's default page is 20 models: without a ``limit`` the older ones would be missing from the picker."""
+    asked, recorded = [], []
+    monkeypatch.setattr("ouroboros.vision_routing.record_catalog_image_input",
+                        lambda _provider, _url, rows, **_kw: recorded.append([row["id"] for row in rows]))
+
+    class Client:
+        async def get(self, url, *, headers, params):
+            assert url == "https://api.anthropic.com/v1/models" and headers["x-api-key"] == "key"
+            asked.append(params)
+            if isinstance(answer, Exception):
+                raise answer
+            return _Response(answer)
+
+    def read():
+        return asyncio.run(model_catalog_api._fetch_anthropic_model_catalog(Client(), "key", record_image_input=True))
+
+    if listed is None:
+        with pytest.raises((httpx.ReadTimeout, ValueError)):
+            read()
+    else:
+        assert [row["value"] for row in read()] == [f"anthropic::{name}" for name in listed]
+    assert asked == [{"limit": 1000}] and recorded == ([listed] if listed else [])
+
+
 def test_model_catalog_runs_provider_loaders_as_native_async(monkeypatch):
     monkeypatch.setattr(model_catalog_api, "load_settings", lambda: {})
     calls = []
