@@ -292,6 +292,25 @@ def test_only_ouroboros_own_words_in_the_private_chat_carry_a_native_table(tmp_p
     _run(scenario)
 
 
+@pytest.mark.parametrize("markdown", [True, False], ids=["markdown", "plain text"])
+def test_an_answer_about_the_owner_s_file_keeps_its_native_table_above_the_file_s_line(tmp_path, monkeypatch, markdown):
+    """The line on what the model received of the file is the phone's own: it changes no form of the answer above it."""
+    access = [{"n": 1, "name": "sales.pdf", "kind": "pdf", "access": "original", "by": "gpt-6"}]
+
+    async def scenario():
+        wire = Wire(monkeypatch)
+        bridge = wire.attach(_Bridge(tmp_path / "state", _BASE))
+        await bridge.publish("chat.outbound", {"text": _SIGNS, "attachment_access": access,
+                                               **({} if markdown else {"markdown": False})})
+        [(method, sent)] = wire.calls
+        assert method == ("sendRichMessage" if markdown else "sendMessage")
+        words = json.dumps(sent, ensure_ascii=False)
+        assert ("<table" in words) is markdown and words.count("sales.pdf") == 1
+        assert words.index("sales.pdf") > words.rindex("</table>" if markdown else "| A |")
+        await bridge.stop()
+    _run(scenario)
+
+
 def test_an_answer_the_earlier_release_began_is_finished_in_its_own_form(tmp_path, monkeypatch):
     row = "row:1@2026-01-01T10:00:00+00:00#123456abcdef"
     text = (f"[[items\n- [x] done]]({row}) 2 * 3 * 4 [a][x]\n\n{_LONG}\n\n~~~\n{_TABLE}~~~\n[x]: https://example.org\n\n"

@@ -230,7 +230,9 @@ function server(t, { trusted = true, periods = { vps: 900 }, env = setup(t) } = 
         },
         reads: () => state.calls.filter((call) => call.method === 'GET' && call.path === '/api/settings').length,
         writes: () => state.calls.filter((call) => call.path === '/api/engine-connections/vps/silent-period').map((call) => call.body),
-        formPosts: () => state.calls.filter((call) => call.method === 'POST' && call.path === '/api/settings').length,
+        // Settings writes: the page's no-save media previews (ouroboros/remote_recipients.py) write nothing.
+        formPosts: () => state.calls.filter((call) => call.method === 'POST' && call.path === '/api/settings'
+            && !call.body?.recipient_confirmation?.preview).length,
         radios, selected: () => radios().filter((button) => button.getAttribute('aria-checked') === 'true').map(secOf),
         enabled: () => radios().filter((button) => !button.disabled).map(secOf),
         press: async (sec) => { await container.fire('click', { target: find(`[data-silent-period="${sec}"]`) }); await settle(); },

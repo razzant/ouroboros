@@ -150,6 +150,21 @@ def test_a_completion_copys_answer_row_is_published_optional_live_and_in_history
         assert "project_row_address" not in schema.get("required", ()), cls.__name__
 
 
+def test_the_published_attachment_receipt_is_optional_on_both_answer_carriers(tmp_path):
+    from ouroboros.attachment_access_rows import ACCESS, KINDS
+
+    with TestClient(_contract_app(tmp_path)) as client:
+        schemas = client.get("/api/contract").json()["schemas"]
+    for schema in (schemas["ChatOutbound"], schemas["ChatHistoryResponse"]["properties"]["messages"]["items"]):
+        assert "attachment_access" not in schema.get("required", ())
+        receipt = schema["properties"]["attachment_access"]
+        assert receipt["type"] == "array"
+        assert set(receipt["items"]["required"]) == {"n", "name", "kind", "access"}
+        fields = receipt["items"]["properties"]
+        assert fields["access"]["enum"] == list(ACCESS) and fields["kind"]["enum"] == list(KINDS)
+        assert not {"path", "sha256", "route", "account"} & fields.keys()
+
+
 def test_contract_exposes_calls_without_diagnostic_probe_frames():
     from ouroboros.gateway.contracts import ChatInbound
 

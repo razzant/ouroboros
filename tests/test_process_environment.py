@@ -34,6 +34,15 @@ def test_environment_resolution_retains_settings_classification():
     assert secrets == ('!',)
 
 
+def test_a_selected_provider_key_reaches_the_program_clean_and_is_masked_in_that_spelling():
+    """The masking list names what the program holds. Any other selected secret goes as it is."""
+    env, secrets = resolve_process_env({}, {'KEY': 'OPENAI_API_KEY', 'PASSWORD': 'GIGACHAT_PASSWORD', 'OWN': 'CUSTOM_KEY'},
+                                       settings={'OPENAI_API_KEY': '\t padded-fixture-key \r\n',
+                                                 'GIGACHAT_PASSWORD': ' own spaces ', 'CUSTOM_KEY': ' custom '})
+    assert env == {'KEY': 'padded-fixture-key', 'PASSWORD': ' own spaces ', 'OWN': ' custom '}
+    assert set(secrets) == set(env.values())
+
+
 def test_mcp_literal_environment_and_unknown_extras_preserve_working_server():
     raw = {'id': 'local', 'enabled': True, 'transport': 'stdio', 'command': 'unused',
            'env': {'PORT': '8080', 'DEBUG': '1'}, 'future_option': {'retained': True}}

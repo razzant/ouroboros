@@ -33,6 +33,14 @@ def test_worker_registration_and_restart_reaping(tmp_path, monkeypatch, same_ses
     killed = []
     monkeypatch.setattr(custody, "_fingerprint_matches", lambda row, **_: matches and not killed)
     monkeypatch.setattr(custody, "kill_process_group_id", lambda pid, **kw: killed.append(pid))
+
+    def end_tree(pid, birth, _spared=(), *, before=None, **_how):  # Windows: by the proven birth, once the row says so
+        assert birth == "observed birth" and before is not None
+        assert before()
+        killed.append(pid)
+        return True
+
+    monkeypatch.setattr(custody, "windows_end_tree", end_tree)
     reaped = custody.reap_orphaned_processes(tmp_path)
     assert reaped == killed == ([111] if matches and not same_session else [])
 

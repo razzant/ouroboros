@@ -969,10 +969,8 @@ test('one writer: these tabs post nothing to /api/settings themselves and read n
         const text = code(name);
         assert.doesNotMatch(text, /\/api\/settings/, `${name} reaches settings only through settings_controls.js`);
         assert.doesNotMatch(text, /\b(immediate_changed|next_task_changed|saveSettings|jsonPost)\b/, name);
-        // Updates reads restart_required of the update's own answers, never of a settings save.
-        const restart = [...text.matchAll(/^.*\brestart_required\b.*$/gm)].map(([line]) => line);
-        assert.deepEqual(restart.filter((line) => !/(progress|data|err\?\.body)\??\.restart_required|'restart_required'/.test(line)), [], name);
-        if (name !== 'updates.js') assert.deepEqual(restart, [], name);
+        // Updates also gets restart_required from Apply. Its channel save is checked below on the receipt itself.
+        if (name !== 'updates.js') assert.doesNotMatch(text, /\brestart_required\b/, name);
     }
     // The links into the old Settings tabs are gone.
     assert.doesNotMatch(source('consciousness_dashboard.js'), /openSettingsTab|data-cx-act="settings"|settings-consciousness/);
@@ -1372,8 +1370,16 @@ for (const list of ['Dashboard', 'Settings']) {
         const known = heard('read');
         assert.equal(new Set([reading, unread, known].map(([words]) => words)).size, 3, 'each state of the read says so');
         assert.deepEqual([reading, unread, known].map(([, result]) => result), ['', '', '']);
+        // A restart pending for another setting can appear on this save too.
+        const restart = t.mock.fn(() => true);
+        server.routes.set('/api/settings', (url, init) => {
+            const reply = ordinary(url, init);
+            if (init?.method !== 'POST') return reply;
+            return { ...reply, json: async () => Object.defineProperty(await reply.json(), 'restart_required', { get: restart }) };
+        });
         await press('qa');
         const saved = heard('saved');
+        assert.equal(restart.mock.callCount(), 0, 'Updates never reads restart_required from a settings save');
         assert.deepEqual([saved[0] === known[0], Boolean(saved[1])], [true, true], 'the result joins the row\'s own line');
         server.routes.set('/api/settings', (url, init = {}) => (init.method === 'POST' ? response({ saved: false, error: 'Fixed by this deployment.' }, 403) : ordinary(url, init)));
         await press('development');
@@ -1895,7 +1901,6 @@ test('an accepted channel save redraws without losing the local Restart now acti
     shown(window, 'updates');
     await settle();
     dashboard.noteUpdateStatus({ ...stable, checked_at: '2026-12-05T12:01:00Z' });
-    dashboard.activateTab('costs');
     const replace = mount.querySelector('#btn-update-replace');
     const replacing = replace.fire('click');
     await settle();
@@ -1911,10 +1916,11 @@ test('an accepted channel save redraws without losing the local Restart now acti
     const action = () => mount.querySelector('#btn-update-primary').dataset.action;
     const statusReads = () => calls.filter((url) => url === '/api/update/status').length;
     assert.equal(action(), 'restart', 'the Apply reply, before any status receipt, offers Restart');
-    assert.match(tab.querySelector('[data-dashboard-answer]').textContent, /needs a restart/);
     const before = statusReads();
     await saved.fire('click', { target: qa });
+    dashboard.activateTab('costs');
     await settle();
+    assert.match(tab.querySelector('[data-dashboard-answer]').textContent, /needs a restart/);
     const pending = [action(), statusReads() - before, mount.querySelector('#updates-meta').textContent.includes('stable')];
     read.resolve(response({ update_channel: 'qa', check_ok: null, warnings: ['official_status_requires_check'],
         update_progress: { operation_id: 'update-1', result: 'restart_required' } }));

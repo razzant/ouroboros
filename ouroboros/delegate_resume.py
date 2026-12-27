@@ -674,6 +674,7 @@ class AnswerHeld(Exception):
 
     def park(self, ctx):
         from ouroboros.budget_pause import RAIL_CONTROL_AUTHORITY, enter_owner_pause, request_pause
+        from ouroboros.delivery_facts import release_candidate
         from ouroboros.model_wait import ModelWaitInterrupted
         from ouroboros.loop_round_limits import _handle_model_wait_control
 
@@ -695,7 +696,7 @@ class AnswerHeld(Exception):
                 raise
             return _handle_model_wait_control(limit, control)
         finally:
-            ctx._delivery_candidate, ctx._delivery_control_required = None, False
+            release_candidate(ctx)  # a rail may have left other words
 
 
 def finish_selected_answer(ctx, emit, result, events, worker_stopped):

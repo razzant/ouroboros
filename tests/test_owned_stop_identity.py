@@ -112,7 +112,8 @@ def test_an_older_release_s_date_refutes_nothing_without_another_command_too(tmp
     assert custody.measured_identity_mismatch(row)["mismatches"] == ["start_time", "cmd_sha256"]
 
 
-@pytest.mark.parametrize("purpose,scope", [("worker:1", "session"), ("service:kept", "daemon")])
+@pytest.mark.parametrize("purpose,scope", [
+    ("worker:1", "session"), ("service:kept", "daemon"), ("maintenance", "daemon")])
 def test_the_update_door_leaves_a_row_it_may_not_stop_to_the_sweep(tmp_path, monkeypatch, member, purpose, scope):
     """A stranger on the pid of a row that is no task or session service costs the door no measurement and no record;
     the row stays as it is, and the ordinary sweep journals the refutation and retires it."""
@@ -121,8 +122,10 @@ def test_the_update_door_leaves_a_row_it_may_not_stop_to_the_sweep(tmp_path, mon
     assert custody.append_jsonl(custody.ledger_path(tmp_path), row)
     stored = custody.ledger_path(tmp_path).read_bytes()
     state["birth"] = ANOTHER
+    monkeypatch.setattr(custody, "pid_provably_gone", lambda _: not state["alive"])
     with monkeypatch.context() as patch:
-        patch.setattr(custody, "pid_is_alive", lambda _: pytest.fail("measured a row the door may not stop"))
+        for name in ("pid_is_alive", "pid_provably_gone"):
+            patch.setattr(custody, name, lambda _: pytest.fail("measured a row the door may not stop"))
         assert custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (True, [])
     assert custody.ledger_path(tmp_path).read_bytes() == stored and _outcomes(tmp_path) == []
     assert custody.reap_orphaned_processes(tmp_path) == []

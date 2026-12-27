@@ -19,6 +19,7 @@ import pytest
 from ouroboros import store
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import queue, queue_schedules as schedules, task_admission, worker_assignment
+from tests._cancel_intents_shared import _LiveProc, _reap_spawned_live_procs  # noqa: F401 -- autouse reaper of _LiveProc
 from tests._store_journal_shared import exclusive_hold
 from tests.test_g1_followup_policy import _assignment_world, register, row, world as _world
 
@@ -729,7 +730,6 @@ def test_stop_after_a_raised_put_captures_the_bound_worker(world, monkeypatch, c
     from ouroboros import cancel_intents
     from ouroboros.task_results import STATUS_COMPLETED
     from supervisor import task_lifecycle
-    from tests._cancel_intents_shared import _LiveProc, _reap_spawned_live_procs  # noqa: F401
 
     world, workers, sent = _assignment_world(world, monkeypatch)
     _, root, pending = world

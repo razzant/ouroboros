@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.26
+version: 1.6.27
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -54,7 +54,8 @@ owner chat can still be saved in the skill's settings. /panic from that chat sto
 mode from its first message. Text, photos and files (documents, video, audio and voice notes) can be sent
 to Ouroboros, with or without a caption. The bridge checks the complete download against any size Telegram announced.
 A file over this integration's 10 MiB cap or one that failed to download still delivers its caption and why it is missing, as one
-message you can Reply to; only intake Ouroboros cannot confirm gets a bot notice. Replies,
+message you can Reply to; only intake Ouroboros cannot confirm gets a bot notice. An answer ends with one line for each
+file it answers: whole deliveries are named, and gaps say what the model received and how to try again. A Project status notice carries no such lines. Replies,
 photos, videos, documents, typing state, subagent cards, quiz cards, and opt-in notifications are mirrored back to that owner;
 a link to a skill's sign-in or an MCP server's card inside Ouroboros arrives as a line saying where to finish it on the computer running Ouroboros. A helper's own final report
 stays in the app, where its card shows it; Ouroboros's answer speaks for it, while a helper's

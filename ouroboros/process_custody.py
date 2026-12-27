@@ -1329,14 +1329,12 @@ def stop_ledgered_processes(
 def quiesce_custodied_services(
     drive_root: pathlib.Path, *, timeout_sec: float = 5.0
 ) -> tuple[bool, List[str]]:
-    """Kill and verify every ledgered task/session service before repo replacement; any other row passes through
-    untouched, the ordinary sweep's to end or to judge.
+    """End task/session services and maintenance before replacing files. Leave other rows untouched for the sweep.
 
-    A row that recorded its launch identity (``_owned_service_row``) ends in ONE pass with the others by that identity
-    (``end_service_rows``), even after its leader died or its pid was reused. A measured stranger on that pid is recorded
-    (``process_not_ours``) only once the launch's end is confirmed: it refutes the leader, never the launch. An older row
-    joins that pass while its leader proves its group (``measured_row``), else
-    is signalled only where ``signal_recorded`` proves it. A target stays in custody and blocks the replacement, named with
+    ``end_service_rows`` ends all identified launches in one pass, even after their leaders died or their PIDs were
+    reused. A measured stranger refutes the leader, never the launch: record ``process_not_ours`` only once the launch
+    ended. An older row joins the pass if its leader proves the group (``measured_row``); otherwise ``signal_recorded``
+    needs its own proof. A target stays in custody and blocks the replacement, named with
     what its stop recorded, until its end and the row's own liveness both confirm; so does a store that cannot be read,
     and any launch of the installation whose Windows tree was not seen to end (``trees_left``): it may still write.
     One kind does not block: earlier maintenance of which only a number is left (``unproven_group``) keeps its row, is
@@ -1354,19 +1352,21 @@ def quiesce_custodied_services(
     targets: List[Dict[str, Any]] = []
     survivors: List[Dict[str, Any]] = []
     blockers: List[str] = []
-
     unattributed: List[Dict[str, Any]] = []
     settled: List[Dict[str, Any]] = []
-    rows = [(met_leader(row), measured_row(row), row) for row in custody.rows]
+    rows = []
+    for row in custody.rows:
+        purpose, scope = str(row.get("purpose") or ""), str(row.get("scope") or "")
+        if scope in {"task", "session"} and (purpose == "maintenance" or purpose.startswith(_LAUNCH_PURPOSES)):
+            rows.append((met_leader(row), measured_row(row), row))
+        else:
+            survivors.append(row)  # not ours to measure
     stored = {id(entry): row for _met, entry, row in rows}  # what the ledger holds stays until its end is confirmed
     met = {id(entry) for there, entry, _row in rows if there}
     left = trees_left(custody)
 
     for _met, entry, _row in rows:
-        purpose, scope = str(entry.get("purpose") or ""), str(entry.get("scope") or "")
-        if scope not in {"task", "session"} or not (purpose == "maintenance" or purpose.startswith(_LAUNCH_PURPOSES)):
-            survivors.append(entry)
-        elif id(entry) not in met and unproven_group(entry):
+        if id(entry) not in met and unproven_group(entry):
             unattributed.append(entry)
         elif _owned_service_row(entry) or recorded_alive(entry) or custody_key(entry) in left:
             targets.append(entry)  # a launch whatever its leader pid names now: its own reach is read below
@@ -1436,7 +1436,7 @@ def quiesce_custodied_services(
             "ts": utc_now_iso(), "type": "process_group_unproven", "pid": int(entry["pid"]), "pgid": int(entry["pgid"]),
             "purpose": entry.get("purpose"), "record_id": custody_record_id(entry),
             "recorded_session": str(entry.get("session_id") or ""), "signalled": bool(done), "ended": done})
-    _rewrite_ledger(drive_root, [stored[id(entry)] for entry in [*survivors, *unattributed]],
+    _rewrite_ledger(drive_root, [stored.get(id(entry), entry) for entry in [*survivors, *unattributed]],
                     previous=custody.previous, settled=settled)
     return not blockers, blockers
 

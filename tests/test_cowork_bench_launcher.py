@@ -177,7 +177,8 @@ def dry_launcher(tmp_path, monkeypatch):
         },
     })
     monkeypatch.setattr(launcher, "_git", lambda *_a: "")
-    monkeypatch.setattr(launcher.subprocess, "run", clone)
+    # Fake only the launcher's clone. The profile reader uses Git to verify the shipped template.
+    monkeypatch.setattr(launcher, "subprocess", SimpleNamespace(run=clone))
     argv = ["--bench-root", str(bench), "--repo-dir", str(repo), "--run-root", str(out),
             "--docker-host", "unix:///fake.sock", "--min-free-gib", "0", "--dry-run"]
     return out, argv

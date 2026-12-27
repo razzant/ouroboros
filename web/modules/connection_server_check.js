@@ -156,7 +156,8 @@ export function providerTestNetworkErrorStatus(error) {
         return `Not tested. ${error.body.error}`;
     }
     const body = error?.status === 400 && error?.body;
-    return body?.code === 'masked_key_endpoint_changed' ? providerTestStatusText(body) : 'Not ready';
+    return ['masked_key_endpoint_changed', 'duplicate_connection_name'].includes(body?.code)
+        ? providerTestStatusText(body) : 'Not ready';
 }
 
 /** A Test's result line as a host keeps it: words, tone and the typed code the check withheld for (''). */

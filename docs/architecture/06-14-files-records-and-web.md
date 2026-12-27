@@ -96,7 +96,7 @@ Code: `search_routes.py`, `search_sources.py` (a skill as the source), `tools/co
 
 ### Vision and local image evidence
 
-**How a picture arrives.** My human's pictures come as pixels, at most five for each message and up to 8 MiB each; any other comes as a note with its path. `view_image` attaches a local picture, and results of skills and MCP servers can bring one. If a skill's picture cannot be attached, the result does not say so. Image, PDF and video tools reach fewer folders than my file tools, so I first copy a file they cannot reach into my workspace.
+**How a picture arrives.** My human's pictures come as pixels, at most five for each message and up to 8 MiB each; any other comes as a note with its path. `view_image` attaches a local picture, and results of skills and MCP servers can bring one. If a skill's picture cannot be attached, the result does not say so. Media tools resolve relative paths from the workspace or the task’s staged `attachments/` and accept absolute paths where `read_file` reaches, including for `frames_manifest`.
 
 **Old pictures become notes** with the path, so each can be seen again. They leave in batches, because each removal breaks the prompt cache.
 
@@ -110,11 +110,27 @@ Code: `tools/vision.py`, `vision_routing.py`, `image_preparation.py` and `vision
 
 ### Original video, audio and PDF files
 
-**Such a file goes to a model unconverted,** at most 20 MiB of them in one request; a larger one is never sent whole. The model and connection that may receive it are fixed when my human sends it, because the same model name could later mean another account, and the file would go to somebody they did not choose. For a Reply to a work it is that work's main model. For new work under routing rules my human has to pick a model by name and attach the file again. Among other conditions, a fresh catalog of the route must list this kind of input, unless the same route has already read the file. Otherwise the request, also one to a fallback model, carries the text, the path and a note with the reason.
+**What reaches a model as it is.** The bytes identify the format, including a sound-only WebM. Originals share 20 MiB per request; confirmed ones go first, then the newest. A larger file, AVI or Matroska needs a cut. `media_wire.py` supplies one Chat shape (`video_url`, `input_audio`, PDF `file`) for the adapters. Logical history keeps references; the host checks bytes at send and records what went out per attempt (`physical_llm_candidate`).
 
-**`vlm_query(file_path=…)`** sends such a file only to the Vision model my human chose, and tries no fallback. For a PDF through public OpenRouter it asks for the model's own file input, or else the gateway would use paid text recognition.
+**Who gets it.** Send fixes the recipient (§5). The digest must match, the client must be able to stop redirects, and ambient headers must not change accounts. `vision_image_limits.wire_carries` describes our adapters: Messages takes PDF; direct OpenAI Chat and Responses also take some audio; Claudexor takes PDF and supported audio, no video. Built-in local, GigaChat and native Ollama take no originals, and other compatible Chat routes get the canonical part. Main needs current evidence for the exact model: a route catalog (underlying model on `:nitro` or `:floor`), direct provider documentation or public catalog, or a subscription engine's proof (§6.3). Remote engines also need Media sharing (CLIENT_CONTRACT §13). Failed checks leave text and a reference with the reason, including on fallback.
 
-Code: `tools/vision_media.py`.
+**What a later request keeps.** Same-route, unchanged originals already received can keep their place without fresh public catalog evidence; subscriptions still prove input. A note stays a note. After my answer and my human's next message, old originals become notes so later questions do not pay for them again. Verified Continue preserves the facts. An unproved delivery stays unknown; dropping an original the request carried records the cache break (`media_original`).
+
+**After a refusal that allows a media retry** the round first leaves out originals that no answer received, in every image mode, while keeping its pictures. An answer keeps those originals out for the task. If the engine proves it sent nothing and names a file, the retry omits it, then all originals if required; if it names a picture, the retry omits the picture while keeping the other admissible media. An unnamed engine refusal drops originals before pictures, with a final attempt carrying neither. A picture refused beside an original is held only when a request carries one (`vision_routing.retry_refused_image_round`).
+
+**`vlm_query(file_path=…)`** sends only to my human's chosen Vision recipient, selected in Settings or on the work's wait card. A named model must match; there is no fallback. The adapter and recipient must be confirmed; subscription input still needs engine proof, but the tool makes no separate model-catalog check. The reply names the recipient, choice and digest. A PDF through public OpenRouter explicitly uses native file input to avoid paid text recognition.
+
+### Cuts of recordings and PDFs
+
+**Cutting on this computer.** `extract_video_frames` produces timestamped stills, a stretch of WAV or an MP4 clip; `extract_pdf_text` reads the text layer or saves selected pages as images or PDF, including scans. A smaller PDF can retain shared parts, so it is not a redaction tool. The tools cut from one read; the source digest and output coverage travel with the cut (`tools/media.py`, `view_media.record_cut`). A still uses its presentation time, not the nominal frame rate; unknown times and missing sound are named. Clips report each track's actual coverage, including what overlaps. The app sees a bounded view; the tool row keeps all output facts. A hard kill can leave a temporary copy.
+
+**Looking and sharing.** `view_media` prepares references for my next request; `view_image` also takes a cut picture. Only the next answered send shows what reached the model. Frames and page images follow ordinary image routing, including fallback and captions; a remote engine needs Media sharing if the cut record names an owner attachment. An audio, MP4 or PDF cut needs the source's grant to the current recipient, or separate chosen Vision and an eligible source record. A file too large or unsupported whole can still grant a supported cut. A missing grant sends none. Reopening or cutting retains the witnessed account for the same source and recipient across verified Continue. A paid picture caption is reused; errors or empty captions may retry, unknown sends may not.
+
+### What an answer says about each file
+
+**The answer's receipt** (`attachment_access`) says whether the answering model received each file whole, read it, received a part (pages or times), got only its path, got nothing, or whether delivery is unknown. A fitted picture counts as a part. Evidence comes from the answered requests and the tool results they carried, not what the model says it saw. Other models and earlier requests are named separately, without paths, digests or keys.
+
+The receipt is frozen with the answer or saved draft, including an older draft delivered later and a Reply answered on its own. Without a receipt delivery is unknown. Main mirrors it only with the Project's answer; host notices and outside chats get none. See CLIENT_CONTRACT "History rows" and DESIGN "Chat attachments".
 
 ### Image and video orders
 

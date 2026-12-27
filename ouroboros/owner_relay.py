@@ -32,6 +32,7 @@ from ouroboros.owner_held_state import held_copy as _held_copy
 from ouroboros.owner_held_state import owner_row_identity as owner_row_identity
 from ouroboros.owner_held_state import owner_source_row as owner_source_row
 from ouroboros.owner_held_state import persist_held_state as persist_held_state
+from ouroboros.owner_held_state import quote_content as quote_content
 from ouroboros.owner_held_state import takes_source as takes_source
 from ouroboros.owner_held_state import uncarried as _uncarried
 from ouroboros.owner_source import QUOTED_SPEECH, SPEECH, recognized_speech
@@ -117,7 +118,7 @@ def source_upload_specs(ctx, refs) -> list:
     from ouroboros.chat_uploads import stored_refs, upload_id, uploads_dir
     from ouroboros.tool_access import canonical_data_root
     root, own, specs = canonical_data_root(ctx), None, []
-    for ref in stored_refs(refs):
+    for ref, held in zip(stored_refs(refs), [item for item in refs if isinstance(item, dict)]):
         upload, reason = upload_id(ref.get("upload")), str(ref.get("unavailable") or "")
         path = str(uploads_dir(root) / upload) if upload and not reason else ""
         if reason == "outside_store" and ref.get("sha256"):
@@ -125,7 +126,8 @@ def source_upload_specs(ctx, refs) -> list:
                 own = _own_staged_files(ctx, root)
             path = own.get((ref["sha256"], ref.get("size")), "")
         specs.append({**ref, "path": path, "label": str(ref.get("name") or "attachment"), "inherited": True,
-                      "path_only": True, **({} if path or reason else {"unavailable": "missing"})})
+                      "path_only": True, **({} if path or reason else {"unavailable": "missing"}),
+                      **({"admitted_to": held["admitted_to"]} if held.get("admitted_to") else {})})
     return specs
 
 
@@ -168,12 +170,14 @@ def mark_context_files(carried, own, reached=()) -> None:
 
 
 def origin_snapshot(row, root, *, include_reply=False) -> dict:
-    """Display facts attested by this exact row. A different store's files have no local download. A Place opening
-    must be checked even without files: keep that fact, not account data (``owner_source.place_source_rows``)."""
+    """Display facts attested by this exact row, its files with the word of their acceptance (``admitted_to``). A
+    different store's files have no local download. A Place opening must be checked even without files: keep that
+    fact, not account data (``owner_source.place_source_rows``)."""
     from ouroboros.chat_references import reference_from_row
     from ouroboros.dialogue_provenance import row_provenance
     from ouroboros.project_dialogue import opening_input
     from ouroboros.room_membership import binding_origin_allowed
+    from ouroboros.tools.vision_media_recipient import row_admitted_to
     clean = {k: v for k, v in row.items() if k not in ("carried", "_owner_source_root")}
     facts = {"projectable": binding_origin_allowed(_row_chat_id(clean), clean)}
     if typed := opening_input(row, root):
@@ -182,7 +186,7 @@ def origin_snapshot(row, root, *, include_reply=False) -> dict:
         facts["reply"] = reference_from_row(owner_source_row(row), row.get("_owner_source_root") or root)
     files = origin_files(row, root)
     if files:
-        facts.update(attachments=files, source=str(clean.get("source") or ""))
+        facts.update(attachments=files, source=str(clean.get("source") or ""), **row_admitted_to(clean))
     if row_provenance(clean) == "place" and row_provenance(facts) != "place":
         facts["from_place"] = True
     if placeholder := source_placeholder_text(clean):
@@ -445,7 +449,7 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
         entry["sender_origin"] = copy.deepcopy(sender_origin)
     if isinstance(host_carried, dict):
         entry["host_carried"] = dict(host_carried)
-    if work_reply:  # ``attachment_route``: its fresh original's recipient (``vision_media.addressed_media_route``)
+    if work_reply:  # ``attachment_route``: its fresh original's recipient (``vision_media_recipient.addressed_media_route``)
         entry.update(work_reply=True, **({"_attachment_route": dict(attachment_route)} if attachment_route else {}))
     with task_mail_lock(root, task_id) as locked:
         if not locked:
@@ -746,7 +750,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
     # The deferred ACK describes this injection, not a later account snapshot. In particular, revocation after
     # injection cannot erase a real read, while a row refused before it earns no read or return context.
     entry["_relay_delivery"] = retained_relay(entry, delivered)
-    if entry.get("work_reply") and entry["_relay_delivery"]:
+    if addressed and entry["_relay_delivery"]:
         entry["_relay_delivery"]["work_reply"] = True
     if ctx is not None:
         relays = getattr(ctx, "_open_relays", None)
@@ -1061,19 +1065,6 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
                 "source", "schedule_id", "field", "supplier", "supplier_task_id", "supplied_at") if key in item} for item in items])
     schedule = render_schedule_text(items, audience=audience, indent=indent)
     return "\n\n".join(part for part in (words, schedule) if part)
-
-
-def quote_content(ctx, entry, row, body):
-    """The quoted row's content for the model: its body and, for a row with files, their copies staged here."""
-    if ctx is None or not row_attachments(row, row.get("_owner_source_root") or entry.get("relay_canonical_root")):
-        return body  # a card answer row's files are its recorded winner's (``row_attachments``)
-    from ouroboros.artifacts import attachment_manifest_projection
-    from ouroboros.gateway.tasks import _render_attachment_lines
-    from ouroboros.tools.vision_media import quoted_content
-    manifest = stage_quoted(ctx, entry, row)
-    body += "\n[Host attachment delivery]\n" + _render_attachment_lines(
-        attachment_manifest_projection(ctx.drive_root, ctx.task_id, manifest))
-    return quoted_content(entry, {"text": body, "attachment_manifest": manifest}, ctx.drive_root, ctx.task_id)
 
 
 def select_return(ctx, relay_id: str) -> tuple[dict, str]:

@@ -19,7 +19,8 @@ argv = sys.argv[1:]
 value = lambda flag: argv[argv.index(flag) + 1]
 with open(os.environ["STAND_IN_CALLS"], "a") as fh:
     fh.write(json.dumps({{"url": value("--url"), "result": value("--result-json-out"),
-                         "env": {{k: v for k, v in os.environ.items() if k.startswith("OUROBOROS_") or "proxy" in k.lower()}}}}) + "\\n")
+                         "no_proxy": os.environ.get("no_proxy", "").split(","),
+                         "env": {{k: v for k, v in os.environ.items() if k.startswith("OUROBOROS_")}}}}) + "\\n")
 if pathlib.Path(value("--prompt-file")).read_text() == "fail":
     sys.exit("synthetic failure")
 prompt = pathlib.Path(value("--prompt-file")).read_text()
