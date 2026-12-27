@@ -7,9 +7,13 @@ from __future__ import annotations
 
 import json
 import math
+import pathlib
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 
+from ouroboros.preflight_node import resolve_node
 from ouroboros.settings_setup_contract import (
     BUDGET_TIMEZONE_KEY, CONSCIOUSNESS_DAILY_KEY, MONTHLY_BUDGET_FACTS, MONTHLY_BUDGET_KEY, MONTHLY_BUDGET_RAISED_AT_KEY,
     MONTHLY_BUDGET_SINCE_KEY, ONBOARDING_ATTEMPT_KEY, ONBOARDING_COMPLETED_KEY,
@@ -109,6 +113,8 @@ INSTALLS = {
     "older-review-lanes": {**USED, "OUROBOROS_REVIEWER_SLOTS": "[]"},
     "blank-roles": {**USED, **dict.fromkeys(ROLES[1:], "")},
     "plan-main": {MAIN: PLAN, LIGHT: PLAN, SPARE: ""},
+    # Settings writes each field by itself: a file and a format can stand where the model was cleared.
+    "local-model-cleared": {**USED, "LOCAL_MODEL_SOURCE": "", "LOCAL_MODEL_FILENAME": "own.gguf", "LOCAL_MODEL_CHAT_FORMAT": "chatml"},
 }
 
 
@@ -123,6 +129,21 @@ def _keep(install, document):
 
 def _facts(document):
     return {key: value for key, value in document.items() if not key.startswith("OUROBOROS_ONBOARDING_")}
+
+
+def _page_request(install):
+    """What the page itself posts when setup is opened over this document and nothing on it is touched."""
+    from ouroboros.gateway.onboarding_host import _live_setup
+
+    drive_root = install.settings_path.parent
+    _settings, bootstrap = _live_setup(SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(drive_root=drive_root))))
+    node = resolve_node()
+    assert node, "the page's own request needs Node"
+    run = subprocess.run([node, "web/tests/helpers/setup_request.js"], input=json.dumps(bootstrap), text=True, encoding="utf-8",
+                         cwd=pathlib.Path(__file__).resolve().parents[1], capture_output=True, timeout=120, check=True)
+    answer = json.loads(run.stdout.splitlines()[-1])
+    assert answer["body"], answer
+    return answer["body"]
 
 
 @pytest.mark.parametrize("launched", [False, True], ids=["", "launch-variables"])
@@ -140,6 +161,14 @@ def test_a_second_setup_without_an_edit_leaves_the_document_as_it_is(onboarding,
     assert onboarding.client.post(PREVIEW, json=body).status_code == 200
     assert onboarding.saved() == before
     _start(onboarding, body)
+    assert _facts(onboarding.saved()) == _facts(before)
+    assert onboarding.saved()[ONBOARDING_COMPLETED_KEY]
+
+
+@pytest.mark.parametrize("case", ["no-limits", "a-month", "local-main", "local-model-cleared"])
+def test_the_page_opened_again_and_left_untouched_changes_nothing(onboarding, case):
+    before = _keep(onboarding, INSTALLS[case])
+    _start(onboarding, _page_request(onboarding))
     assert _facts(onboarding.saved()) == _facts(before)
     assert onboarding.saved()[ONBOARDING_COMPLETED_KEY]
 
