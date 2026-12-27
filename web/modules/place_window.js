@@ -121,8 +121,9 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
             Object.assign(paper.style, { inset: 'auto', margin: 0, left: `${box.offsetLeft}px`, top: `${box.offsetTop}px`, width: `${at.width}px`, height: `${at.height}px`, transformOrigin: '0 0' });
             box.style.boxShadow = 'none';  // the paper carries the one shadow meanwhile
             track(paper, [{ transform: `translate(${from.left - at.left}px, ${from.top - at.top}px) scale(${from.width / at.width}, ${from.height / at.height})` }, { transform: 'none' }], ease);
-            // The page comes last and goes first: until then the paper is not under all of it.
-            track(box, [{ opacity: 0 }, { opacity: 0, offset: 1 - fades / opens }, { opacity: 1 }]);
+            // The page shows once the paper is four fifths on its way, some 90 ms in: earlier its words would stand beside
+            // the paper, later the paper would be a large empty box.
+            track(box, [{ opacity: 0 }, { opacity: 0, offset: 0.26 }, { opacity: 1 }]);
         } else track(box, [{ opacity: 0 }, { opacity: 1 }]);
         // Pressed on its icon, the window sets off before its page is laid out: on a slow computer the longest part of the press.
         if (!out && icon?.isConnected) {

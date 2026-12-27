@@ -302,7 +302,7 @@ test('the window grows out of the pressed icon, its page after its paper, and fo
     const at = { direction: 'normal', duration: 340, rate: 1 };
     assert.deepEqual(moves(s), [{ part: 'veil', by: 'opacity', easing: 'linear', ...at }, { part: 'paper', by: 'transform', easing: 'sheet', ...at }, { part: 'box', by: 'opacity', easing: 'linear', ...at }]);
     assert.deepEqual(s.tracks[1].frames, [{ transform: 'translate(-160px, 652px) scale(0.05, 0.1)' }, { transform: 'none' }]);
-    assert.deepEqual(s.tracks[2].frames.map(({ opacity, offset }) => [opacity, offset]), [[0, undefined], [0, 1 - 180 / 340], [1, undefined]], 'laid out at full size, the page only fades');
+    assert.deepEqual(s.tracks[2].frames.map(({ opacity, offset }) => [opacity, offset]), [[0, undefined], [0, 0.26], [1, undefined]], 'laid out at full size, the page only fades');
     assert.equal(w.box.style.boxShadow, 'none', 'one shadow, the paper\'s');
     assert.deepEqual([measured, w.box.style.contentVisibility], [['place-window'], 'hidden'], 'measured before anything of it changed, its page laid out later');
     assert.equal(s.content.inert || s.content.hasAttribute('data-still'), false, 'the room waits for the end');
