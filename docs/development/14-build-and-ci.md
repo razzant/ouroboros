@@ -183,7 +183,7 @@ The gate compares your files, new ones included and ignored ones not, with `HEAD
 - The contract floor `FLOOR_TESTS`, a few modules for what every installation relies on.
 - The test modules you changed and every test module that itself imports a changed module.
 - Some tests that read files as data, which no import shows: for the web files, the constitution, the prompts, the books and the Python of the core.
-- The web tests that read Python sources, or every web test after a change in `web/`, `skills/` or `tests/fixtures/` or of what picks the Node version.
+- All web tests if `web/`, `skills/`, `tests/fixtures/` or what picks the Node version changes; otherwise those that read files outside these folders.
 
 **What you add.** Imports do not show every test that depends on your change. Name in `extra_tests` the Python test modules that reach it through another module, a dynamic import, a prompt, a skill or another language, and ask for `full_tests` if you cannot tell how far the change reaches. Both need a `test_reason`, which the reviewers read.
 
