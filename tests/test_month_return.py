@@ -433,13 +433,18 @@ def test_an_unreadable_ledger_presses_nothing_and_is_asked_once(month, monkeypat
     assert asked == [False, True]
 
 
-def test_the_card_never_waits_for_the_exact_read(month, monkeypatch):
+def test_a_card_never_waits_for_the_exact_read_and_reads_nothing_its_state_has_read(month, monkeypatch):
     from ouroboros import usage_admission
 
     month.parked("work")
-    month.first()
+    raised = time.time()
+    month.save(20, raised=raised)  # still spent: only the exact read may refuse, and a card does not ask it
     monkeypatch.setattr(usage_admission, "_deciding_read", lambda *_a, **_k: pytest.fail("the exact read"))
-    assert month_return.returning(month.workers.PENDING) == {"work": _iso(month_bounds(contract.budget_month(), ZONE)[0])}
+    assert month_return.returning(month.workers.PENDING) == {"work": _iso(next_reset(raised, ZONE))}
+    month.save(200, raised=raised)
+    monkeypatch.setattr(usage_admission, "global_limit_reached", lambda *_a, **_k: pytest.fail("a second read"))
+    [stopped] = _snapshot(month)["works"]
+    assert stopped["members"]["states"]["work"]["returns_on"] == _iso(raised)
 
 
 def test_a_refusal_the_clock_heals_is_tried_again_and_its_card_keeps_the_promise(month, monkeypatch):
@@ -555,6 +560,15 @@ def test_a_returned_root_can_still_resume_its_helper(month):
     assert month.queue.resume_budget_paused_task("helper", selected_by="root")["ok"] is True
 
 
+def _snapshot(month):
+    from starlette.requests import Request
+
+    from ouroboros.gateway import state as gateway_state
+
+    app = SimpleNamespace(state=SimpleNamespace(drive_root=month.root, repo_dir=month.root))
+    return gateway_state._state_snapshot(Request({"type": "http", "app": app, "headers": [], "query_string": b""}))
+
+
 def _shown(month):
     from ouroboros.gateway.main_decisions import owner_actions
     from ouroboros.gateway.state import _chat_activities_snapshot_safe
@@ -592,18 +606,13 @@ def test_without_a_month_the_card_waits_for_a_person_as_before(month):
 
 
 def test_the_state_counts_the_works_that_wait_for_the_month(month):
-    from starlette.requests import Request
-
-    from ouroboros.gateway import state as gateway_state
-
     month.parked("one")
     month.queued("two")
     month.assign()
-    app = SimpleNamespace(state=SimpleNamespace(drive_root=month.root, repo_dir=month.root))
-    request = Request({"type": "http", "app": app, "headers": [], "query_string": b""})
-    assert gateway_state._state_snapshot(request)["accounting"]["month"]["waiting"] == 2
+    assert _snapshot(month)["accounting"]["month"]["waiting"] == 2
     month.parked("own-cap", scope="root")
-    assert gateway_state._state_snapshot(request)["accounting"]["month"]["waiting"] == 2
+    month.parked("late", extra={"deadline_at": _iso(time.time() - 60)})
+    assert _snapshot(month)["accounting"]["month"]["waiting"] == 2
 
 
 def test_the_hold_of_an_own_wake_says_that_it_goes_on(month):
