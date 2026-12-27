@@ -12,7 +12,7 @@ import { taskCancelPending } from './log_events.js';
 import { waitingModel } from './project_activity.js';
 import {
     confirmedHelperAttemptInQueue, confirmedPausedHelperAttempt, deadlineExpiredState, indexCloseOffers, indexDeadlineExpired,
-    lineReason, memberState, openWorkControls, reasonText, resumeTargets, shownOutcome, workCloseOffer, workControls, workLine, workMenuActions,
+    lineReason, memberState, openWorkControls, reasonText, resumeTargets, returnsOn, shownOutcome, workCloseOffer, workControls, workLine, workMenuActions,
     workMenuTargetGuard, workOfEpisode, workRowView,
 } from './work_status.js';
 import { censusTaskFacts, censusTaskPhase, paintTaskPhase } from './task_phase_chip.js';
@@ -579,7 +579,7 @@ export function initActivity({ mount, ws, openDashboardTab = null, stateSnapshot
             const root = phases.has(ownId) || isRootTaskRow(t, ownId);
             const work = root ? ownWork : null;
             const budgetPaused = parked || resumable.has(ownId);
-            const returns = root && !expired && Boolean(lineReason(shown || {})?.returns_on);  // its tree's Pause keeps it from going on by itself
+            const returns = root && !expired && Boolean(returnsOn(shown));  // its tree's Pause keeps it from going on by itself
             const actions = work ? workMenuActions(workControls(work), { resume: true })
                 : taskControlActions({ budgetPaused: budgetPaused || expired, resume: resumable.has(ownId) && !expired, wholeTree: root, returns });
             // A deadline that has passed leaves Resume, Hurry and Pause nothing to do: the set is the Stop the host

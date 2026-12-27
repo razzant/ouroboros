@@ -77,7 +77,7 @@ export function monthPresentation(facts, unresolved = 0) {
             open: coverageLine(facts.unpriced, unresolved, limit), when } };
 }
 
-/** When work the month's money stopped goes on (`returns_on` of its reason, an instant: supervisor/month_return.py), as a
+/** When work the month's money stopped goes on (`returns_on` of its member, an instant: supervisor/month_return.py), as a
  *  clause of its line: `goes on by itself on January 1`; '' for work that waits for a person. The instant is always the first
  *  midnight of a month, and a day later is inside that month in every zone, so the date needs neither the limit's zone nor
  *  the reader's. One that has passed leaves only the work's turn in the queue. */

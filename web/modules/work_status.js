@@ -316,7 +316,6 @@ function renderReason(reason, sayFixed) {
     const text = typeof reason.text === 'string' ? reason.text : code;
     if (!code || !text) return text;
     if (Number.isInteger(reason.count)) return COUNTED_REASONS[code] ? COUNTED_REASONS[code](reason.count) : text;
-    if (reason.returns_on) return tr('work.because.monthly_limit', text);  // the month's words under the code any limit's stop has
     if (reason.by?.text) return `${tr(`work.because.${code}`, text)}: ${String(reason.by.text)}`;
     if (code === 'technical_pause' && text !== 'After a technical problem') return tx(text);
     if (code === 'sleeping' && Array.isArray(reason.wake)) return sleepText(reason.wake) || text;
@@ -375,7 +374,7 @@ export function resumeAttemptWords(attempt) {
  * A work's line, said beside its word (the card's quieter line, the work-list row's, the sidebar's name after the word):
  * the current episode's own sentence (the owner's Pause with the time it was pressed), then what still runs beside
  * it, one sentence per tail, then its latest refused Resume with its time, joined " · ". Work the monthly limit stopped says
- * when it goes on by itself, while the server says that it will (its reason's `returns_on`). The line never repeats
+ * when it goes on by itself, while the server says that it will (`returnsOn`). The line never repeats
  * `word`: an answer wait's own words are compared by their code, in any language.
  */
 // What a Pause says of itself once its deadline has passed: who or what stopped it, dated. The instruction to wait
@@ -390,15 +389,20 @@ export function lineReason(work = {}) {
     return deadlineExpiredState(work) ? reasons.find((reason) => PAUSE_ATTRIBUTION.has(reason?.code)) : reasons[0];
 }
 
+/** When this work goes on by itself, '' while it waits for a person: a member's own `returns_on`, a work's as the member of
+ *  its live episode says it. */
+export const returnsOn = (work) => work?.returns_on || work?.members?.states?.[work.episode?.task_id]?.returns_on || '';
+
 // `leave` the tails a root's subagent map says itself: its helpers on the fork and its Team door, its external runs on
 // the card's telemetry line (chat_activity.js renderLiveCardMeta; projectedCardView).
 const TEAM_TAILS = new Set(['helpers_running', 'delegated_running']), RUN_TAILS = new Set(['delegated_running']);
 const HELPER_TAILS = new Set(['helpers_running']);
 export function workLine(work = {}, word = activityWord(work), { leave = null } = {}) {
     const first = lineReason(work);
-    const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? '' : reasonText(first);
+    const returns = first?.code === 'spending_limit' && !deadlineExpiredState(work) ? returnClause(returnsOn(work)) : '';
+    const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? ''
+        : returns ? tr('work.because.monthly_limit', 'Monthly limit reached') : reasonText(first);
     const sentence = said === word ? '' : said;
-    const returns = deadlineExpiredState(work) ? '' : returnClause(first?.returns_on);
     const pressed = sentence && first.code === 'paused_by_owner' ? clock(first.since) : '';
     const tails = list(work.tails).filter((tail) => !leave?.has(tail?.code));
     return [sentence, pressed, returns, ...tailWords(tails), resumeAttemptClause(work.last_resume)]

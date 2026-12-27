@@ -206,7 +206,7 @@ test('a queue row no work speaks for offers Pause while its task will go on by i
     // One helper nobody can confirm keeps the whole work unconfirmed: its controls are not offered, the root's own state is known.
     const show = (more) => routes.set('/api/state', response({ supervisor_ready: true, works_complete: true, active_chat_activities: [], active_chat_activities_complete: true,
         works: [{ ...work('unknown', 'none', running, []), confirmed: false, work_id: 'w', episode: { task_id: id, live: true },
-            members: { ids: [id], states: { [id]: { activity: 'paused', confirmed: true, tails: [], turn: [], because: [{ code: 'spending_limit', text: 'Any limit', ...more }] } } } }] }));
+            members: { ids: [id], states: { [id]: { activity: 'paused', confirmed: true, tails: [], turn: [], because: [{ code: 'spending_limit', text: 'Spending limit reached' }], ...more } } } }] }));
     routes.set('/api/tasks?queue_only=1', response({ queue: { running: [], pending: [{ id, task: { id } }] } }));
     routes.set('/api/schedules', response({ tasks: [] }));
     routes.set('/api/services/kept', response({ services: [], complete: true }));
@@ -215,7 +215,7 @@ test('a queue row no work speaks for offers Pause while its task will go on by i
     activity = initActivity({ mount, ws });
     await activity.refresh();
     const button = () => mount.querySelector(`[data-act="task-control"][data-id="${id}"]`);
-    assert.match(button().closest('.activity-row').textContent, /Any limit · goes on by itself on January 1/);
+    assert.match(button().closest('.activity-row').textContent, /Monthly limit reached · goes on by itself on January 1/);
     const offered = (await press(button())).querySelectorAll('[role="menuitem"]').map((row) => row.dataset.taskControl);
     assert.deepEqual(offered, ['pause', 'stop_now']);
     closeTaskControlMenu();
