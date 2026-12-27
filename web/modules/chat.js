@@ -601,7 +601,7 @@ export function createChatInstance({
     function hydrateStateSnapshot(data, snapshotRequestedAt = Infinity, dispatchOrder) {
         if (destroyed || leaving) return;
         if (document.hidden) return void held.owe();  // read again on its return
-        if (data) void refreshChildProjectHolds();
+        if (data && page.dataset.covered === undefined) void refreshChildProjectHolds();
         const before = workState;
         workState = reconcileWorkState(workState, data, chatId, wsUp(), snapshotRequestedAt, dispatchOrder);
         if (Array.isArray(data?.works)) settleAbsentChildren(snapshotRequestedAt);
