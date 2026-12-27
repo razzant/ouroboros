@@ -34,9 +34,9 @@ MONTH = "OUROBOROS_MONTHLY_BUDGET_USD"
 IN, HELLO = "You\u2019re in.", "Hi, I\u2019m Ouroboros."
 
 
-def _open(ui, onboarding, monkeypatch, document=None, *, subscriptions=False, **environ):
+def _open(ui, onboarding, monkeypatch, document=None, *, subscriptions=False, ran=True, **environ):
     """The wizard on the real bootstrap of an install whose environment holds ``environ`` (fresh unless a
-    ``document`` is stored); every preview answer is kept in ``ui["previews"]`` as ``(status, body)``. API keys only,
+    ``document`` is stored; ``ran``: that install has run before); every preview answer is kept in ``ui["previews"]`` as ``(status, body)``. API keys only,
     unless ``subscriptions``: then the fixture's Codex account is connected and the engine snapshot serves it."""
     from starlette.applications import Starlette
     from starlette.routing import Route
@@ -57,6 +57,8 @@ def _open(ui, onboarding, monkeypatch, document=None, *, subscriptions=False, **
     with TestClient(app) as client:
         bootstrap = client.get("/api/onboarding/bootstrap").json()["bootstrap"]
     assert bootstrap["freshInstall"] is (document is None)
+    if document is not None and ran:
+        bootstrap["consciousnessOffer"].update(offered=False, enabled=True)  # an install that has run has a state
     ui["bootstrap"].clear()
     ui["bootstrap"].update(bootstrap)
     if subscriptions:
@@ -283,6 +285,19 @@ def test_a_second_run_without_an_edit_writes_nothing(subscription_ui, onboarding
     _titled(page, IN)
     _start(ui, page)
     assert not _changed(document, onboarding)
+
+
+def test_a_settings_file_before_the_first_setup_gets_the_helpers_setup_shows(subscription_ui, onboarding, monkeypatch):
+    """A language or a window chosen first writes a file. The list saved here is the preview's, so the first start makes
+    none up by itself and has nothing to tell about it."""
+    ui = subscription_ui
+    document = {"OPENAI_API_KEY": "fixture-stored-key-0001"}
+    page = _open(ui, onboarding, monkeypatch, document, ran=False)
+    _titled(page, IN)
+    _start(ui, page)
+    assert _changed(document, onboarding) == {"OUROBOROS_SUBAGENTS"}
+    assert _reviewers(ui) == [row["route"]["target_id"] for row in json.loads(onboarding.saved()["OUROBOROS_SUBAGENTS"])["items"]
+                              if row.get("review_eligible")]
 
 
 def test_one_sum_changed_changes_one_sum(subscription_ui, onboarding, monkeypatch):

@@ -305,6 +305,17 @@ test('a Start pressed while the helpers are still asked for goes on by itself; B
     }
 });
 
+test('a settings file that stood before the first setup gets the proposed helpers; an own list and a used install do not', async (t) => {
+    const items = { enabled: true, items: [] };
+    for (const [offered, source, sent] of [[true, 'onboarding_default', true], [true, 'configured', false], [false, 'onboarding_default', false]]) {
+        const shown = await page(t, () => openSetup({ fresh: false, state: { openrouterKey: '***set***' }, agents: { answer: { source, available_subagents: items } },
+            bootstrap: { consciousnessOffer: { ...BOOTSTRAP.consciousnessOffer, offered } } }));
+        await shown.press('skip-btn');
+        await shown.press('next-btn');
+        assert.equal('OUROBOROS_SUBAGENTS' in shown.posted[0], sent, `${offered} ${source}`);
+    }
+});
+
 test('Review\'s ways out are sent with the next Start: no reviewers on purpose, Main at the default speed', async (t) => {
     const shown = await page(t, () => signedIn({ state: { modelProcessingPreferences: { main: 'ultrafast', light: 'fast' }, role_tiers_if_unchanged: 't1' } }));
     await shown.press('skip-btn');

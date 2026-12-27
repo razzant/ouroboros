@@ -38,6 +38,9 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     installDesktopShellLinkInterceptor();
     const contract = bootstrap.contract || {};
     const FRESH = bootstrap.freshInstall === true;
+    // A settings file can stand before the first setup (a language or a window chosen, a container's own): nothing has run
+    // there yet, so the helpers' list is still this setup's to save, or the first start would make one up by itself.
+    const FIRST = FRESH || bootstrap.consciousnessOffer?.offered === true;
     const served = bootstrap.stepOrder || (contract.steps || []).map((step) => step.id);
     const ORDER = ['accounts', 'skills', 'budget', 'summary'].filter((id) => served.includes(id));
     const META = Object.fromEntries((contract.steps || []).map((step) => [step.id, step]));
@@ -66,6 +69,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         presetFailure: null,
         allowNoReviewers: false,
         failure: null,  // the last refused Start, `{ code, text }`
+        listProposed: false,  // the helpers' list is a proposal of the preview, no saved one
         assignmentsMoved: false,  // Start was refused: saved agents or engines changed after setup read them
         // The id of the last save whose outcome is unknown (503 `settings_save_timeout`, a lost or
         // unreadable answer): "Check status" reads back exactly that attempt instead of a blind retry
@@ -247,6 +251,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             (draft) => sentTiers({ ...draft, [MODEL_PROCESSING_PREFERENCES_KEY]: state.modelProcessingPreferences }));
     }
     function adoptPreview(response) {
+        state.listProposed = response.source === 'onboarding_default';  // else the install's own, shown and kept as it is
         if (!state.skipSubscriptionPresets) state.presetFailure = null;
         const settings = response.model_settings;
         if (settings && !foreign(settings)) {
@@ -481,7 +486,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             ...draft,
             ...proposals(),
             // Completion validates this list and never replaces it. Where it was set up before, it is not this run's to say.
-            ...(FRESH || state.recoveryPrepared ? { OUROBOROS_SUBAGENTS: roster() } : {}),
+            ...(FRESH || state.recoveryPrepared || (FIRST && state.listProposed) ? { OUROBOROS_SUBAGENTS: roster() } : {}),
             ...(agents()?.allowEmptyReviewPool || state.allowNoReviewers ? { [ALLOW_EMPTY_REVIEW_POOL]: true } : {}),
             ...limits.payload?.(), ...signin.payload?.(), ...skills.payload(),
         };
@@ -603,7 +608,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const stop = blocked('summary');
         if (stop) { navigate(stop.id); return say(stop.why); }
         if (signin.waits?.(saveWizard)) return sync();
-        if (proposing() && agents()?.previewPending) { owed = true; return sync(); }
+        if ((FIRST || proposing()) && agents()?.previewPending) { owed = true; return sync(); }
         const hold = previewHold();
         if (hold) return say(hold);
         // This save supersedes an earlier unknown one, so a late answer to that never confirms this one,
