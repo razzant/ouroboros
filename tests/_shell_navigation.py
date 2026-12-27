@@ -28,7 +28,15 @@ def rest(page, timeout=5000):
     settle(page)
 
 
+def close_place(page):
+    """Close the window of an open place by its own ×, as a person does before pressing anything it covers."""
+    if page.locator('html').get_attribute('data-place-open'):
+        page.locator('.place-close').click()
+        page.wait_for_function("() => !document.querySelector('.place-window:is(.open, [data-leaving])')")
+
+
 def open_nav(page, name):
+    close_place(page)
     door = page.evaluate("async (name) => (await import('/static/modules/pages.js')).pageById(name)?.door || ''", name)
     if door:
         # A place behind a door is opened as a person opens it (Extensions: Settings → Connections → Extensions): the
