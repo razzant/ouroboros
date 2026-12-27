@@ -171,7 +171,9 @@ def test_a_key_a_menu_and_a_reload_meet_the_window_as_it_stands(shell_ui, tmp_pa
     finally:
         evidence(tmp_path, f'place-meets-{shell_ui["engine"]}', facts)
         page.close()
-    assert [facts['closing'][name] for name in ('inside', 'room', 'moving', 'free')] == [False, True, False, True], facts
+    assert [facts['closing'][name] for name in ('inside', 'moving', 'free')] == [False, False, True], facts
+    # WebKit's Tab goes from field to field, and none comes after the message.
+    assert facts['closing']['room'] == (shell_ui['engine'] == 'chromium'), facts
     assert facts['closing']['name'] != 'chat-input', ('the key went on from the message, which had the focus', facts)
     assert [facts['opening'][name] for name in ('inside', 'free')] == [True, False], facts
     assert facts['menu'] == ['files', 0], facts

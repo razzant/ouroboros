@@ -542,7 +542,7 @@ def test_the_widgets_board_scrolls_with_crisp_edges_under_its_named_band(engine_
         assert not edges['missed'] and edges['frame'] and edges['page'] <= 0, edges
         # A card carried up into the named band still scrolls the board under it (widget_reorder.js reads the
         # scroller's box, the press holds the pointer), up to the board's top, and is dropped back unsaved by Escape.
-        head = page.locator('#widgets-list .widgets-card-head').nth(2)
+        head = page.locator('#widgets-list .widgets-card-head').nth(7)  # low enough to stay in sight 200 px further down
         head.scroll_into_view_if_needed()
         page.locator('#page-widgets .widgets-scroll').evaluate("el => { el.scrollTop += 200; }")
         box = head.bounding_box()
@@ -900,7 +900,7 @@ PAGE_ROW = """(control) => {
     const box = (el) => { const r = painted(el); return r && {left: r.left, right: r.right, cy: r.top + r.height / 2}; };""" % PAINTED + """
     return {layout: document.documentElement.dataset.layout, overflow: lead.scrollWidth - lead.clientWidth,
         back: box(lead.querySelector('[data-shell-back]')), name: box(lead.querySelector('[data-dashboard-lead-name]')),
-        control: box(lead.querySelector(control))};
+        control: box(lead.querySelector(control)), list: Boolean(painted(document.querySelector('#page-dashboard .section-rail')))};
 }"""
 BETA = {**PROJECT, 'id': 'proj-beta', 'name': 'Beta', 'chat_id': 43}
 LONG_TOO = {**PROJECT, 'id': 'proj-long-too', 'name': 'Review the sidebar navigation and keyboard shortcuts for accessibility', 'chat_id': 45}
@@ -1019,13 +1019,16 @@ def test_a_place_opened_from_a_project_gives_it_back_and_a_named_return_yields_t
         for width, room in seen.items():
             assert room['words'] == '' and abs(room['back']['w'] - room['back']['h']) < 1, (width, room)
         for width, row in rows.items():
-            assert row['back'] and row['control'], (width, 'Back and the command are painted before they are compared', row)
+            assert row['control'] and bool(row['back']) != row['list'], (width, 'Back leads to a list that is not beside the page', row)
             # Logs' rail runs to the page's edges past the column (its own sideways scroller): only Costs' row has no overflow.
             logs = width == 'logs-390'
             assert (logs or row['overflow'] <= 0.5) and row['control']['right'] <= (390 if logs else width) + 0.5, (width, row)
+            if width in (670, 715):
+                assert row['list'], (width, 'a wide sheet holds both', row)
+                continue
             assert row['control']['left'] >= row['back']['right'] - 0.5 and abs(row['control']['cy'] - row['back']['cy']) < 1, (width, row)
             # On a phone the page's name is on that row too, painted between Back and the command (review delta of
-            # 02.12.2026); the docked rows of 670 to 760 px leave the name to the page's own title.
+            # 02.12.2026); the docked row of 760 px leaves the name to the page's own title.
             if width in (390, 'logs-390'):
                 assert row['name'] and row['back']['right'] - 0.5 <= row['name']['left'] and row['name']['right'] <= row['control']['left'] + 0.5 \
                     and abs(row['name']['cy'] - row['back']['cy']) < 2, (width, 'the page name stands between Back and the command', row)
