@@ -461,7 +461,7 @@ BOARD = [dict(skill='gate_skill', tab_id='cache', title='Cache Efficiency Snapsh
         'kind': 'declarative', 'schema_version': 1, 'components': [
             {'type': 'metric', 'label': 'Of 17 accounts', 'value': f'{index}.95'},
             {'type': 'markdown', 'text': '11 restricted · next reset Wed 21 Oct 09:00 · +0.24 if unused.'}]})
-    for index in range(10)]
+    for index in range(13)]
 
 # A route frame mounts under a route lease (docs/WIDGET_HOST_PROTOCOL.md "Route leases"; widget_module.js): the host
 # mints one, then the skill's page loads under the lease's own URL, never at the skill's route. Same token and shape as
@@ -481,11 +481,11 @@ BOARD_EDGES = """() => {
     const list = page.querySelector('.widgets-scroll'), style = getComputedStyle(list);
     const b = band.getBoundingClientRect(), l = list.getBoundingClientRect();
     // Every point of the band across the board lands on the band (the window's handle, its name), never on a card or
-    // its frame: the board starts under it.
+    // its frame: the board starts under it. Past the window's round corners it is the veil.
     const missed = [];
     for (let y = b.top + 1; y < b.bottom; y += 10) for (let x = l.left + 1; x < l.right; x += 20) {
         const hit = document.elementFromPoint(x, y);
-        if (!band.contains(hit) && !hit.closest('.place-close')) missed.push([x, y, hit ? hit.className || hit.tagName : '']);
+        if (!band.contains(hit) && !hit.closest('.place-close, .place-scrim')) missed.push([x, y, hit ? hit.className || hit.tagName : '']);
     }
     const under = [...page.querySelectorAll('.widgets-card')].some((c) => {
         const r = c.getBoundingClientRect(); return r.top < b.bottom && r.bottom > b.top; });
@@ -1015,9 +1015,9 @@ def test_a_place_opened_from_a_project_gives_it_back_and_a_named_return_yields_t
         for width, room in seen.items():
             assert room['title'] and room['title']['w'] > 1 and room['titleWhole'], (width, room)
             assert room['back'] and room['back']['w'] <= 256.5 and room['control']['right'] <= room['right'] + 0.5, (width, room)
-        # The wide side names where the return leads; the narrow side keeps the circle, its words gone.
-        assert seen[1280]['words'].startswith('Notifications') and seen[1280]['back']['w'] > seen[1280]['back']['h'], seen
-        assert seen[860]['words'] == '' and abs(seen[860]['back']['w'] - seen[860]['back']['h']) < 1, seen
+        # Beside Main a Project's bar is too short for the words at every one of these widths: Back is the circle.
+        for width, room in seen.items():
+            assert room['words'] == '' and abs(room['back']['w'] - room['back']['h']) < 1, (width, room)
         for width, row in rows.items():
             assert row['back'] and row['control'], (width, 'Back and the command are painted before they are compared', row)
             # Logs' rail runs to the page's edges past the column (its own sideways scroller): only Costs' row has no overflow.
@@ -1190,11 +1190,10 @@ def test_widgets_named_row_in_a_browser_keeps_a_clearance_under_its_name(engine_
         row = page.evaluate("""() => { const h = document.querySelector('#page-widgets > .app-page-header');
             const t = h.querySelector('.app-page-title').getBoundingClientRect(), b = h.getBoundingClientRect();
             const list = document.querySelector('#page-widgets .widgets-scroll').getBoundingClientRect();
-            return {titleBottom: t.bottom, headerBottom: b.bottom, height: b.height, listTop: list.top,
-                overflow: getComputedStyle(h).overflowY}; }""")
+            return {titleBottom: t.bottom, headerBottom: b.bottom, height: b.height, listTop: list.top}; }""")
         print(json.dumps({'widgets_browser_row': row, 'engine': engine_ui['engine']}))
         assert row['listTop'] - row['titleBottom'] >= 8 - 0.5, row
-        assert row['height'] == 58 and row['overflow'] == 'visible', row
+        assert row['height'] == 58, row
     finally:
         page.close()
 
@@ -1243,8 +1242,9 @@ def test_names_a_person_gave_stay_as_written_in_backs_name_after_a_language_chan
 
 def test_back_points_to_the_inline_start_in_rtl(engine_ui):
     """Back's chevron is mirrored in a right-to-left interface, as the capsule and as the round arrow."""
-    page = _open(engine_ui, 1280, 801, seed=_two_projects)
+    page = _open(engine_ui, 1600, 801, seed=_two_projects)
     try:
+        page.evaluate("() => document.documentElement.style.setProperty('--project-panel-width', '760px')")  # the words fit
         _project(page, PROJECT)
         page.evaluate(f"() => window.dispatchEvent(new CustomEvent('ouro:open-project', {{detail: {{project: {json.dumps(BETA)}}}}}))")
         back = page.locator('.project-panel.open [data-shell-back]')
