@@ -1077,6 +1077,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
         gateway.results[1], gateway.dispatch[1] = native.result(outcome="unknown"), "unknown"
     first, high = f.ctx.unsent_max, f.ctx.context_fit_plan
     low, slot = first.low, f.tool_ctx
+    high.model = low.model = native.MODEL  # a plan always names it: a size refusal of this round is kept by model
     high.model_route = low.model_route = native.ROUTE
     low.core, low.preferred_mode = SimpleNamespace(memory_view=object()), "max"
     second = SimpleNamespace(**{**vars(high), "name": "standard-max"})
