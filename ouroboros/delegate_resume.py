@@ -272,7 +272,7 @@ def _admit_start(root, task_id, iid, *, wait=True):
             if not wait and exc.reason == "contention":
                 if isinstance(exc, store.StoreBusy):
                     raise
-                raise LaunchBusy("contention") from exc
+                raise LaunchBusy("contention", wait_kind="actor_decision_wait") from exc
             busy = getattr(exc, "reason", "") == "contention" or isinstance(exc, store.StoreBusy)
             raise StartHeld(BUSY if busy else UNREADABLE) from exc
         except Exception as exc:

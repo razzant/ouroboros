@@ -57,6 +57,9 @@ function holdWords(evt) {
 }
 
 const WAIT_LABELS = {
+    launch_lock_wait: ['Waiting for launch.lock', 'launch.lock wait ended', 'launch.lock waits'],
+    model_control_wait: ['Waiting for model controls', 'Model control wait ended', 'Model control waits'],
+    actor_decision_wait: ['Waiting for the delegated start lock', 'Delegated start wait ended', 'Delegated start waits'],
     usage_lock_wait: ['Waiting for accounting access', 'Accounting wait ended', 'Accounting waits'],
     control_store_wait: ['Waiting for control storage', 'Control storage wait ended', 'Control storage waits'],
     // The Safety Supervisor's check of one tool call; an open one also shows on the closed card's face (chat.js).
@@ -69,7 +72,7 @@ function waitSeconds(s) {
     return whole < 60 ? `${whole} s` : `${Math.floor(whole / 60)} min${whole % 60 ? ` ${whole % 60} s` : ''}`;
 }
 
-/** A host wait (accounting, control storage, a Safety check) is how the host ran, not the turn's work. Its episode
+/** A host wait (admission or a Safety check) is how the host ran, not the turn's work. Its episode
  *  facts, or null for any other checkpoint; the producer still writes both phases of every episode.
  *  Python twin: ``ouroboros/checkpoint_waits.py`` (cases in ``web/tests/fixtures/wait_fold_parity.json``). */
 export function waitEpisode(evt = {}) {

@@ -3016,9 +3016,9 @@ host jobs (routing, census `kind`, Stop custody, terminal rows); the client
 draws no chrome or status from it. A block that existed only for open attention leaves when it
 closes: a wait-only block when its wait resolves, and the resolved
 episode's no-reopen ledger stays with the record, so a stale revision cannot
-revive it. A host wait (accounting access, control storage: the typed
-`usage_lock_wait`/`control_store_wait`/`safety_check_wait` episodes) is how the host ran, not the
-turn's work: a block's episodes of one kind are one receipt row, live while one
+revive it. Host waits name the resource (for example `launch.lock`, accounting,
+control storage or Safety). They describe how the host ran. Each kind has
+one receipt row per block, live while one
 is open, then their count and the longest measured one, so a wait never makes or
 keeps a block, live or on reload; Logs keep every phase, and the model's progress
 window folds them the same way (`checkpoint_waits`); an open Safety check also shows a quiet still-mark line under a

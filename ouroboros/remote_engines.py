@@ -670,7 +670,7 @@ def tunnel(name: str, *, new_work: bool = True, settings: Optional[Mapping[str, 
     folder = _tunnel_dir(name)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     held = acquire_exclusive_file_lock(folder / "attach.lock", timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 4,
-                                       stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8)
+                                       stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8, recover_released=True)
     if held is None:
         raise _unavailable("remote_engine_busy", f"Another attach to {name} is still in progress; try again shortly.")
     try:
@@ -704,7 +704,7 @@ def retire(name: str, *, reason: str = "disconnected") -> Optional[bool]:
     from ouroboros.runtime_limits import REMOTE_ENGINE_SSH_COMMAND_SEC
 
     lock = _tunnel_dir(name) / "attach.lock"
-    held = acquire_exclusive_file_lock(lock, timeout_sec=0, stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8)
+    held = acquire_exclusive_file_lock(lock, timeout_sec=0, stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8, recover_released=True)
     if held is None:
         return None
     try:

@@ -108,7 +108,7 @@ desktop_media.py, desktop_files.py, desktop_notifications.py — the app's micro
 packaged_cli.py, packaged_cli_install.py, cli.py, cli_peer.py, cli_local_http.py — the `ouroboros` command, a client of the server (§1)
 cli_interactive.py, cli_interactive_view.py, cli_interactive_wire.py, cli_rooms.py, cli_questions.py, cli_work_controls.py, cli_attachments.py, cli_receipts.py — `ouroboros interactive`, the chat in a terminal (§1)
 runtime_venv.py, git_selection.py, node_runtime.py — which Python environment, Git and Node are used (§2, §6.5)
-platform_layer.py, platform_win32_abi.py, platform_darwin_abi.py, platform_process_target.py, platform_drives.py, platform_file_rename.py, host_memory.py — one set of operating system calls for all three systems (§1)
+platform_layer.py, platform_lock_stamp.py, platform_win32_abi.py, platform_darwin_abi.py, platform_process_target.py, platform_drives.py, platform_file_rename.py, host_memory.py — OS calls and lock stamps (§1)
 loopback_http.py, platform_tcp_owner.py, platform_peer.py — local connections: no proxy, and who is at the other end
 win_hosting.py, win_hosting_setup.py, win_hosting_script.py, win_hosting_copy.py, win_hosting_keys.py, ouroboros/gateway/win_hosting.py — SSH access to a Windows computer: needs, Setup, Undo, keys (§12.1)
 win_hosting_consent.py, win_hosting_passkeys.py, ouroboros/gateway/win_hosting_passkeys.py — my human's approval of one exact Windows hosting change (§12.1)

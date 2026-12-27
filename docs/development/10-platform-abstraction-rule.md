@@ -30,7 +30,7 @@ Code: `platform_layer.py`, `platform_darwin_abi.py`, `platform_win32_abi.py`, `p
 
 **Use `read_json_dict` only to show something,** because it answers `None` for a missing and a damaged file alike. Whoever decides or writes by the answer takes `read_json_strict`, where a damaged or unreadable file raises an error. If several processes change one JSON file, use `update_json_locked`, or one overwrites another's change.
 
-**Take the lock that all other users of the file take.** `acquire_exclusive_file_lock` serves one short operation. Pass `owner_aware_stale=True`, so that a lock left by a crash is taken over once its process is proved dead. If it returns `None`, do not write. `file_lock_exclusive`, `file_lock_exclusive_nb` and `file_lock_shared` lock a file that stays. Never delete such a file, or the next one locks a new file while the old holder still lives. The lock file of the Projects registry also proves that the registry's spare copy is the latest.
+**Use the file's existing lock.** For short operations use `acquire_exclusive_file_lock` with `owner_aware_stale=True`; `recover_released=True` alone keeps expiry by age (§1, PERSISTENCE). On `None` do not write. Release by descriptor. Never unlink a persistent lock (`file_lock_exclusive`, `file_lock_exclusive_nb`, `file_lock_shared`): another writer could lock a new file. The Projects registry lock also certifies its spare copy.
 
 **Write settings only through `save_settings` or `gateway/owner_settings.py`,** which take the settings' own lock. If the lock cannot be had, write nothing.
 

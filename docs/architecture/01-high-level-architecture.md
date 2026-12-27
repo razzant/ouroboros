@@ -28,11 +28,11 @@ Code: `android/install.py`, `android/host/build.py`, `android/provision/runtime.
 
 ### Platform substrate
 
-**Locks.** Where the file system has no kernel locks, a lock is just a file that one process can create. The kernel then keeps nobody out, so a caller may refuse such a lock; for the data folder it is always refused. A crash can leave a lock file behind: most callers take it over once its owner is proved dead. A lock refused for technical reasons never counts as granted, and whoever loses a hold must drop the work it protected.
+**Locks.** Temporary locks expire by age or owner death. A Windows reader can prevent deletion. Early recovery while the owner lives needs its completed stamp and a fresh `LockFileEx` or `flock` on that file. Callers may refuse name-only locks; the server must for its data folder. Never proceed on refusal or loss of a hold.
 
 **Processes.** Their numbers are reused, so a process is known by its birth, the time it was started. One whose identity cannot be settled is spared: its row stays, and nothing signals it. The few paths that still signal without this proof are defects, not examples (§9 "Process custody"). A command's result comes back when the command ends, even if some of its processes still run; the host sees to their end later, for example when the task finishes, but on Windows it can stay unknown.
 
-Code: `platform_layer.py`, `process_identity.py`, `tools/shell_process.py`, `node_runtime.py` (the pinned Node).
+Code: `platform_layer.py`, `platform_lock_stamp.py`, `process_identity.py`, `tools/shell_process.py`, `node_runtime.py` (the pinned Node).
 
 ### Gateway Boundary v1
 

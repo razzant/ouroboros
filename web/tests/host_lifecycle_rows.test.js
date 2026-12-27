@@ -426,6 +426,9 @@ test('host wait folds word the shared Python/browser cases', () => {
 });
 
 for (const [kind, labels] of [
+    ['launch_lock_wait', ['Waiting for launch.lock', 'launch.lock wait ended']],
+    ['model_control_wait', ['Waiting for model controls', 'Model control wait ended']],
+    ['actor_decision_wait', ['Waiting for the delegated start lock', 'Delegated start wait ended']],
     ['usage_lock_wait', ['Waiting for accounting access', 'Accounting wait ended']],
     ['control_store_wait', ['Waiting for control storage', 'Control storage wait ended']],
 ]) {

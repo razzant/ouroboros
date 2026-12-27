@@ -112,7 +112,7 @@ Code: `route_rules.py` (the rules and the decision), `routing_policy.py` (what i
 
 ### Budget tracking
 
-**The life of an attempt.** As a rule it goes from `reserved` to `dispatched` just before the request leaves, and then to `settled` or `unresolved`. One that was never sent is `released` without a charge, after the mark `dispatched` only on proof that nothing was sent; a refusal by the provider is none. An unresolved attempt takes one late receipt. Accounting never sends an attempt with an unknown outcome again; if the loop later starts a new one, both may be billed. While the store is only busy, the call waits ("Waiting for accounting access") and is not sent twice.
+**Attempts** go from `reserved` to `dispatched` just before sending, then `settled` or `unresolved`. Unsent ones become `released` at no charge; after dispatch this requires proof of no send, which a provider refusal cannot give. An unresolved attempt accepts one late receipt. Accounting never resends it. If the loop starts another, both may be billed. Pre-send waits keep the attempt and deadline. The card names each cause, e.g. `launch.lock`.
 
 **What a card says about cost.** An amount without a priced row is unknown and never shown as $0. If some calls have no price, the known sum is shown as tracked and the total as unknown. The cost of a tree stays open while a delegated run is live or its receipt may still come, and while the work after a root's answer goes on. A run closed without a receipt leaves the total unknown for good. A run on another Ouroboros is left out, because that installation pays for it.
 

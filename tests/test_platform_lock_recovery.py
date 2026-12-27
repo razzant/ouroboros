@@ -21,7 +21,7 @@ def test_dead_owner_recovery_keeps_kernel_exclusion(tmp_path, monkeypatch, age):
     assert fd is not None
     try:
         os.utime(lock, (time.time() - age,) * 2)
-        monkeypatch.setattr(platform, "pid_is_alive", lambda pid: False)
+        monkeypatch.setattr(platform, "pid_provably_gone", lambda pid: True)
         assert platform.acquire_exclusive_file_lock(
             lock, timeout_sec=0.1, stale_sec=90, owner_aware_stale=True,
         ) is None
@@ -34,7 +34,7 @@ def test_dead_owner_recovery_keeps_kernel_exclusion(tmp_path, monkeypatch, age):
 def test_unproven_or_unrequested_owner_recovery_keeps_age_grace(tmp_path, monkeypatch, metadata, owner_aware):
     lock = tmp_path / "state.lock"
     lock.write_text(metadata)
-    monkeypatch.setattr(platform, "pid_is_alive", lambda pid: False)
+    monkeypatch.setattr(platform, "pid_provably_gone", lambda pid: True)
     assert platform.acquire_exclusive_file_lock(
         lock, timeout_sec=0.1, stale_sec=90, owner_aware_stale=owner_aware,
     ) is None
@@ -47,10 +47,36 @@ def test_unproven_or_unrequested_owner_recovery_keeps_age_grace(tmp_path, monkey
     platform.release_exclusive_file_lock(lock, fd)
 
 
+@pytest.mark.parametrize("enforced", [False, True])
+def test_only_a_completed_released_kernel_hold_shortens_ordinary_expiry(tmp_path, monkeypatch, enforced):
+    lock = tmp_path / "review.lock"
+    lock.write_bytes(b"pid=424242\n")
+    monkeypatch.setattr(platform, "kernel_file_locks_enforced", lambda path: enforced)
+    take = partial(platform.acquire_exclusive_file_lock, lock, timeout_sec=0, recover_released=True)
+    monkeypatch.setattr(platform, "pid_provably_gone", lambda pid: True)
+    assert take() is None  # apparent death cannot cut short a fresh writer's grace
+    monkeypatch.setattr(platform, "pid_provably_gone", lambda pid: False)
+    os.utime(lock, (0, 0))
+    fd = take()  # a reused PID cannot extend the original expiry
+    assert fd is not None
+    try:
+        assert platform.platform_lock_stamp.read(lock.read_bytes(), windows=platform.IS_WINDOWS)[2] is enforced
+        assert take() is None  # the original holder still excludes us
+    finally:
+        if enforced:
+            platform.file_unlock(fd)
+        os.close(fd)  # leave the new, fresh sidecar behind
+    monkeypatch.setattr(platform, "kernel_file_locks_enforced", lambda path: False)
+    assert take() is None  # even a completed marker cannot serve on a lockless volume
+    monkeypatch.setattr(platform, "kernel_file_locks_enforced", lambda path: True)
+    recovered = take()
+    assert (recovered is not None) is enforced  # only the marked leftover is recoverable
+    platform.release_exclusive_file_lock(lock, recovered)
+
+
 @pytest.mark.parametrize("stamped, taken", [("another", True), ("its own", False), ("", False)])
 def test_a_number_that_lives_again_frees_the_lock_of_the_dead_one(tmp_path, monkeypatch, stamped, taken):
-    """Where the kernel proves nothing (Windows' stamp, a volume without its locks) a settings lock left by a hard death
-    was never freed while its number belonged to another program. A living writer still keeps its own."""
+    """On the name tier, a different measured birth distinguishes PID reuse from a living writer."""
     monkeypatch.setattr(platform, "kernel_file_locks_enforced", lambda path: False)
     monkeypatch.setattr(platform, "_BIRTH_IN_STAMP", True)
     path = tmp_path / "settings.lock"
@@ -155,8 +181,8 @@ def test_only_a_new_create_tells_a_finished_deletion_from_a_denied_folder(
 @pytest.mark.parametrize(("step", "error", "winerror", "reason"), [
     ("os.read", PermissionError(13, "Permission denied"), None, "permission"),
     ("os.read", PermissionError(13, "Permission denied"), 32, "permission"),
-    ("pid_is_alive", PermissionError(13, "Permission denied"), 5, "permission"),
-    ("pid_is_alive", FileNotFoundError(2, "No such file or directory"), 2, "unknown"),
+    ("pid_provably_gone", PermissionError(13, "Permission denied"), 5, "permission"),
+    ("pid_provably_gone", FileNotFoundError(2, "No such file or directory"), 2, "unknown"),
     ("file_lock_exclusive_nb", OSError(5, "Input/output error"), None, "kernel_refused"),
 ])
 def test_a_failure_after_the_probe_opened_is_reported_as_itself(tmp_path, monkeypatch, step, error, winerror, reason):
@@ -215,7 +241,7 @@ def test_windows_refuses_to_evict_a_stale_lock_open_elsewhere_or_read_only(tmp_p
     contention until it closes; a file nobody may delete is a denial."""
     lock, outcome = tmp_path / "queue.lock", {}
     lock.write_bytes(b"pid=424242\n")
-    monkeypatch.setattr(platform, "pid_is_alive", lambda pid: False)
+    monkeypatch.setattr(platform, "pid_provably_gone", lambda pid: True)
     take = partial(platform.acquire_exclusive_file_lock, lock, timeout_sec=0, owner_aware_stale=True, outcome=outcome)
     probe = os.open(str(lock), os.O_RDONLY)
     try:

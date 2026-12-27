@@ -179,7 +179,7 @@ TYPED_ROW_CARRIERS = {
     ("supervisor/events_chat_delivery.py", "bundled_rows._row", "typed_row"): (1, "bundled custody rows carry the bundler's text and row facts; the answer's notice stays with the answer row."),
     ("ouroboros/project_dialogue.py", "project_question_pointer", "typed_row"): (1, "pointer to the model's question; its wording stays authored."),
     ("ouroboros/owner_pause.py", "wait_member_fence.publish", "typed_row"): (1, "control-store wait checkpoint; the checkpoint's kind and phase drive the card."),
-    ("ouroboros/_usage_wait.py", "_hold", "typed_row"): (1, "accounting wait checkpoint; its kind and phase drive the card."),
+    ("ouroboros/_usage_wait.py", "_hold", "typed_row"): (1, "Admission wait checkpoint. Its kind and phase drive the card."),
     ("ouroboros/safety_records.py", "safety_check_wait.say", "typed_row"): (1, "Safety wait checkpoint; its kind and phase drive the card."),
     ("ouroboros/tools/service_stop.py", "publish_stop", "typed_row"): (1, "service stop checkpoint; the card displays its custody payload."),
 }

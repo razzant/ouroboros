@@ -158,7 +158,7 @@ def _preferences_lock(path: pathlib.Path):
 
     lock_path = path.with_name(path.name + ".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = acquire_exclusive_file_lock(lock_path, timeout_sec=4.0)
+    fd = acquire_exclusive_file_lock(lock_path, timeout_sec=4.0, recover_released=True)
     if fd is None:
         raise TimeoutError(f"could not lock UI preferences: {lock_path}")
     try:
