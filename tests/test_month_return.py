@@ -639,7 +639,8 @@ def test_a_first_call_refused_before_anything_was_sent_bears_the_time_of_the_ref
         "status": "paused_before_dispatch", "scope": "global", "root_task_id": "work", "physical_calls": 0,
         "replay_safe": True, "auto_resume": False}}, _supervisor_ctx(month.root, month.workers, month.queue, [], []))
     paused_at = month.row("work")["_budget_pause"]["paused_at"]
-    assert paused_at == _iso(began - 3) if dated else began <= dt.datetime.fromisoformat(paused_at).timestamp() <= time.time()
+    stopped = dt.datetime.fromisoformat(paused_at).timestamp()  # whole microseconds, of a clock Windows moves every 16 ms
+    assert paused_at == _iso(began - 3) if dated else began - 1e-3 <= stopped <= time.time()
     assert load_task_result(month.root, "work")["resource_limit"]["paused_at"] == paused_at
     month.save(200, raised=began - 1)  # before the word of a dated refusal came, and before an undated one can have been
     assert (month.tick() or {}).get("task_id") == ("work" if dated else None)
