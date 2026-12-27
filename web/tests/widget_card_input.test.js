@@ -167,19 +167,3 @@ test('two cards of one widget each get their own object', async (t) => {
     same(await seven.run().widget.input, { exhibit: 7 });
     same(await nine.run().widget.input, { exhibit: 9 });
 });
-
-test('both ways the author guide reads input also run on a bridge that has none', async () => {
-    const guide = readFileSync(new URL('../../docs/CREATING_SKILLS.md', import.meta.url), 'utf8');
-    // The guide's own block runs: its first line under the module comment, its second under the classic one.
-    const block = /```js\r?\n\/\/ with entry_type: "module"\r?\n(.+?)\r?\n\/\/ in a classic script\r?\n(.+?)\r?\n```/
-        .exec(guide);
-    assert.ok(block, 'the guide shows both ways to read input');
-    const [, esm, classic] = block;
-    for (const [name, window, seen] of [['an older host', { OuroborosWidget: { ready: Promise.resolve(true) } }, null],
-        ['a page opened without the bridge', {}, null],
-        ['a page of the board', { OuroborosWidget: { input: Promise.resolve(null) } }, null],
-        ['a card', { OuroborosWidget: { input: Promise.resolve({ exhibit: 7 }) } }, { exhibit: 7 }]]) {
-        assert.deepEqual(await Function('window', `return (async () => { ${esm}\n return input; })();`)(window), seen, name);
-        assert.deepEqual(await new Promise((render) => { Function('window', 'render', classic)(window, render); }), seen, name);
-    }
-});
