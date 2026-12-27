@@ -20,24 +20,24 @@
   "version": "1.0.0"
  },
  "gemini_live": {
-  "content_hash": "5d4dd66be806a35897039d158bbfa97acfeb53bf38ed3ca4ce0a34ee85a99e8b",
-  "version": "0.1.30"
+  "content_hash": "62d12a9b75ae0b76c7c3747e7e63d64dddd599f2cf88d5da9ed78d39aff13866",
+  "version": "0.1.31"
  },
  "grok_realtime": {
-  "content_hash": "923622aee68207610bd36302abdbdc271863412702be92f8368ba64f64204ce7",
-  "version": "0.1.25"
+  "content_hash": "1b5122c46543605bce9b3649d89676d32ddd387f78aac6c072355b9232193cf7",
+  "version": "0.1.26"
  },
  "live_conversation": {
-  "content_hash": "82dc89238e2f1c1779e81521622107547ee1f0f7d1c15b82ebdaf8e784e0426c",
-  "version": "0.1.66"
+  "content_hash": "2e736dddfca3efa0b7013a836b51cee4f16358b2db5a89e40daa9313933adad9",
+  "version": "0.1.67"
  },
  "openai_realtime": {
   "content_hash": "89fb740bdb88cf45ec190adf781594e19e6b80f0073a1b3fa5752b7a9b13a680",
   "version": "0.1.21"
  },
  "telegram": {
-  "content_hash": "7169b96fbfae14704c9105c9115fd5caf3d863f4615a7c069a23a2dc0b64fb24",
-  "version": "1.6.26"
+  "content_hash": "4948f6bf6bac8d5544d7bc8a391f99ad4959a58ba118502fd8fa6a86ee0997bc",
+  "version": "1.6.27"
  },
  "templates": {
   "content_hash": "b5504b55b528b85dce8fccb8b3c7a5f77d94cea21f36c05cb842422fea0d8d4a",

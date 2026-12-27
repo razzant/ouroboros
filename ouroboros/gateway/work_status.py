@@ -326,6 +326,8 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
         elif raw.get("execution_transport") is None and state["activity"] == "waiting" and state["reasons"][0]["code"] == "earlier_work_unconfirmed" \
                 and earlier_starts(task_id, raw):
             state["check"] = True
+        if state["resumable"] and (returns := view["stop"].get("returns_on")):
+            state["returns_on"] = returns
         return state
     wait = _owner_wait(row)
     if wait == "owner_wait":
@@ -445,10 +447,12 @@ def controls_for(current: Optional[Mapping[str, Any]], current_row: Optional[Map
                 (current["activity"] == "working" and current.get("transition") in {"none", "finalizing"})
                 or (current["activity"] == "waiting" and ("sleeping" in codes or current.get("redials")))) and phase in _RUNNING_PHASES:
             controls += [{"action": "wrap_up", "target": target}, {"action": "hurry", "target": target}]
-        # A Pause still settling keeps its Pause: the door coalesces a repeat, which retries an uncertain reply.
+        # A Pause still settling keeps its Pause: the door coalesces a repeat, which retries an uncertain reply. A work
+        # that will go on by itself with the next month's money can be told not to.
         if current.get("transition") in {"none", "finalizing", "pausing"} \
                 and current["activity"] in {"working", "queued", "waiting"} \
-                and "earlier_work_unconfirmed" not in codes and phase != "budget_paused":
+                and "earlier_work_unconfirmed" not in codes and phase != "budget_paused" \
+                or current.get("returns_on"):
             controls.append({"action": "pause", "target": target})
         if (current["activity"] == "paused" and current.get("resumable")) or (earlier_check and current.get("check")):
             controls.append({"action": "resume", "target": target})
@@ -572,7 +576,7 @@ def awaited_tails(current: Optional[Mapping[str, Any]], paused_helpers: Mapping[
     stop holds: they finish only after their own Resume, so the sleep does not end by itself. One ``held`` tail
     per classified release, named only when it is true here: Ouroboros for a mind release only when this
     episode holds the helper's request door (its root or parent), else no releaser at all (a Continue's
-    predecessor's helper). The episode keeps its word, its controls and its turn."""
+    predecessor's helper, or one that goes on by itself with the month's money). The episode keeps its word, its controls and its turn."""
     holder = (current or {}).get("task_id")
     selected: Dict[str, List[str]] = {"mind": [], "owner": [], "paused": []}
     for task_id in (current or {}).get("waits_on") or ():
@@ -580,7 +584,8 @@ def awaited_tails(current: Optional[Mapping[str, Any]], paused_helpers: Mapping[
         if member is None:
             continue
         release = member["release"]
-        can_name = release == "owner" or (release == "mind" and holder in (member.get("door_holders") or ()))
+        can_name = release == "owner" or (release == "mind" and holder in (member.get("door_holders") or ())
+                                          and not member.get("returns_on"))
         selected[release if can_name else "paused"].append(task_id)
     return [_tail("helper", f"awaited_helpers_{release}", ids, state="held")
             for release, ids in selected.items() if ids]
@@ -608,9 +613,9 @@ def _member_state(member: Mapping[str, Any], runs: List[Mapping[str, Any]],
     return {**state, "because": member["reasons"], "tails": tails,
             "mark": mark_of(member["activity"], member["confirmed"], live=member["live"]),
             **({"close_expired": member["close_expired"]} if member.get("close_expired") else {}),
-            **{key: member[key] for key in ("queue_attempt", "task_attempt", "standard_retry", "last_line", "last_line_at",
-                                            "started_at") if key in member},
-            **({"last_resume": member["last_resume"]} if member.get("last_resume") else {})}
+             **{key: member[key] for key in ("queue_attempt", "task_attempt", "standard_retry", "last_line", "last_line_at",
+                                             "started_at") if key in member},
+             **{key: member[key] for key in ("last_resume", "returns_on") if member.get(key)}}
 
 
 def _expired(member: Mapping[str, Any]) -> bool:

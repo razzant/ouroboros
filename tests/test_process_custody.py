@@ -34,7 +34,7 @@ _POSIX_ONLY = pytest.mark.skipif(
 # Raw spawn exemptions: waited helpers, cleanup layers and custody hosts.
 # Long-lived sites require spawn_supervised/record_process or an explicit justification.
 _SPAWN_ALLOWLIST = {
-    # The pool's one ``ctx.Process``: the pool's _record_worker_processes ledgers it by measured birth.
+    # The pool's one ``ctx.Process``: the child ledgers itself first (_register_own_process).
     "supervisor/worker_process.py",
     "launcher.py",                        # custody host process (pre-runtime)
     # exec_source_launcher spawns the next custody host and exits.
@@ -152,7 +152,7 @@ def test_spawn_sites_are_custodied_or_allowlisted():
     assert not offenders, (
         "New raw spawn sites (Popen or multiprocessing.Process) outside the custody allowlist: "
         f"{offenders}. Route long-lived spawns through "
-        "process_custody.spawn_supervised (or record_process write-through) "
+        "process_custody.spawn_supervised (or record_process, which a multiprocessing child calls itself) "
         "or extend the allowlist with a justification comment."
     )
 
@@ -206,8 +206,8 @@ _PROCESS_KINDS = {
     "ouroboros/startup_historical_audit.py::HistoricalAudit._run": "historical audit",
     "ouroboros/server_control.py::restart_current_process": "restart successor",
     "supervisor/worker_process.py::spawn_worker_process": "pool worker",
-    "supervisor/worker_pool_lifecycle.py::_record_worker_processes": "pool worker",
-    "supervisor/workers.py::get_event_q": "event bus",
+    "supervisor/worker_process.py::_register_own_process": "pool worker",  # each child writes its own row
+    "supervisor/workers.py::_manager_entry": "event bus",  # and so does the manager
     "ouroboros/tools/services.py::_start_service": "task service",
     "ouroboros/workspace_executor.py::start_service": "task service",
     "ouroboros/workspace_executor.py::_handed_off_popen": "executor process",

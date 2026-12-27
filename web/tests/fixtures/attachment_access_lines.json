@@ -1,0 +1,162 @@
+[
+ {
+  "row": {
+   "name": "clip.mp4",
+   "kind": "video",
+   "by": "vision-model",
+   "other": true,
+   "access": "original"
+  },
+  "line": "clip.mp4: seen by vision-model, not by the model that answered"
+ },
+ {
+  "row": {
+   "name": "clip.mp4",
+   "kind": "video",
+   "by": "vision-model",
+   "other": true,
+   "access": "read",
+   "whole": true
+  },
+  "line": "clip.mp4: seen by vision-model, not by the model that answered"
+ },
+ {
+  "row": {
+   "name": "clip.mp4",
+   "kind": "video",
+   "by": "vision-model",
+   "other": true,
+   "access": "sample",
+   "part": {
+    "frames": 1,
+    "times_sec": [
+     4.416667
+    ]
+   }
+  },
+  "line": "clip.mp4: partly seen by vision-model (frame at 0:04.42), not by the model that answered. Ask about a shorter clip or a specific moment."
+ },
+ {
+  "row": {
+   "name": "clip.mp4",
+   "kind": "video",
+   "access": "path",
+   "why": "remote_media_unconfirmed"
+  },
+  "line": "clip.mp4: not opened (the remote connection did not confirm it may receive files); only its path reached the model. Turn on Media sharing for this connection, then attach it again."
+ },
+ {
+  "row": {
+   "name": "photo.png",
+   "kind": "image",
+   "by": "vision-model",
+   "other": true,
+   "access": "sample",
+   "why": "caption"
+  },
+  "line": "photo.png: seen by vision-model, not by the model that answered (a description in words replaced it)"
+ },
+ {
+  "row": {
+   "name": "photo.png",
+   "kind": "image",
+   "access": "omitted",
+   "why": "caption_failed"
+  },
+  "line": "photo.png: not shown to the model (no description could be made)"
+ },
+ {
+  "row": {
+   "name": "photo.png",
+   "kind": "image",
+   "access": "omitted",
+   "why": "caption_unavailable"
+  },
+  "line": "photo.png: not shown to the model (no description could be made)"
+ },
+ {
+  "row": {
+   "name": "photo.png",
+   "kind": "image",
+   "access": "omitted",
+   "why": "refusal_marker"
+  },
+  "line": "photo.png: not shown to the model (the provider refused this picture). Try one smaller image in a new message."
+ },
+ {
+  "row": {
+   "name": "voice.wav",
+   "kind": "audio",
+   "access": "path",
+   "why": "encoding_unsupported"
+  },
+  "line": "voice.wav: not opened (the model does not take this file's encoding); only its path reached the model. Save it as a 16-bit WAV or an MP3, then attach it again."
+ },
+ {
+  "row": {
+   "name": "scan.pdf",
+   "kind": "pdf",
+   "access": "path",
+   "why": "encoding_unsupported"
+  },
+  "line": "scan.pdf: not opened (the model does not take this file's encoding); only its path reached the model. Choose a model that accepts this file, then attach it again."
+ },
+ {
+  "row": {
+   "name": "scan.pdf",
+   "kind": "pdf",
+   "access": "path",
+   "why": "no_media_form"
+  },
+  "line": "scan.pdf: not opened (the connection does not carry this file type); only its path reached the model. Choose a model that accepts this file, then attach it again."
+ },
+ {
+  "row": {
+   "name": "rider.pdf",
+   "kind": "pdf",
+   "access": "sample",
+   "part": {
+    "pages": "7",
+    "of": 12
+   }
+  },
+  "line": "rider.pdf: partly seen (page 7 of 12). Try attaching only the pages you need."
+ },
+ {
+  "row": {
+   "name": "rider.pdf",
+   "kind": "pdf",
+   "access": "sample",
+   "part": {
+    "pages": "7"
+   }
+  },
+  "line": "rider.pdf: partly seen (page 7). Try attaching only the pages you need."
+ },
+ {
+  "row": {
+   "name": "rider.pdf",
+   "kind": "pdf",
+   "access": "sample",
+   "part": {
+    "pages": "1-2,5",
+    "of": 8
+   }
+  },
+  "line": "rider.pdf: partly seen (pages 1–2, 5 of 8). Try attaching only the pages you need."
+ },
+ {
+  "row": {
+   "name": "clip.mp4",
+   "kind": "video",
+   "access": "sample",
+   "part": {
+    "picture": true,
+    "sound": true,
+    "from_sec": 59.996,
+    "to_sec": 3599.999
+   }
+  },
+  "line": "clip.mp4: partly seen (picture and sound, 1:00–1:00:00). Ask about a shorter clip or a specific moment."
+ }
+]

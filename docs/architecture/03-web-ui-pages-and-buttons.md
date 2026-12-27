@@ -12,6 +12,7 @@ Rooms and their feed (§3.1)
 Replies, search and actions on a message
   chat_reply.js, chat_reply_quote.js, chat_reply_excerpt.js, chat_search*.js — quotes and search
   chat_row_receipts.js, chat_media_rows.js — saved addresses of rows and pictures
+  chat_attachment_receipts.js — what of each file reached the answering model, live and on replay (DESIGN "Chat attachments")
   chat_relay_deck.js, earlier_words.js — notes between works; earlier messages in Main
   chat_row_menu.js, row_menu_gesture.js, message_actions.js — the menu of a row
   routing_receipt.js, text_fit.js — where a message went; fitting text
@@ -53,7 +54,7 @@ Settings and accounts (§3.2)
   subagents_settings.js, agent_reasoning_facets.js, subagent_status_primitives.js, route_editor_primitives.js — Agents
   harness_account*.js, account_resources.js, account_credits.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js, claude_model_source.js — accounts of outside agents
 First start (§2)
-  onboarding_agents_step.js, onboarding_key_check.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js, onboarding_overlay.js — steps of setup, a typed key tried, the connection card, the frame
+  onboarding_agents_step.js, onboarding_key_check.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js, onboarding_overlay.js, setup_restart.js — steps of setup, a typed key tried, the connection card, the frame, its restart
 Shared
   page_header.js, ui_interactions.js, scroll_fade.js, utils.js, ui_primitives.js — headers, dialogs, menus, helpers
   i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translation of the interface
@@ -124,11 +125,13 @@ Code: `widget_card.js` (starting), `widget_list.js`, `widget_job.js`, `widget_mo
 
 A skill can describe a widget from the parts in CREATING_SKILLS instead of programming it. What a widget draws from live events never contains active controls, so events cannot slip in unvalidated ones.
 
-Code: `card_components.js`.
+In a message, copies of one widget card share the latest edits to each field (never passwords) and each part’s answer and job until reload. A changed declaration keeps only compatible fields. Another widget or `input` starts clean.
+
+Code: `card_components.js`, `widgets.js`, `widget_memory.js`.
 
 #### Module widget bridge
 
-With `entry_type: module` a widget's script is a real module with a finite list of `assets`, captured in one step, so versions never mix. A **lease** is an address with a token through which a frame reads its files or the skill's own routes, by GET and HEAD and without needing cookies. Whoever copies such an address can read with it while the lease lasts. The policy of a module's frame allows no other connection, but cannot stop a navigation; a page from a skill's route keeps the policy of its skill.
+With `entry_type: module` a widget's script is a real module with a finite list of `assets`, captured in one step, so versions never mix. A **lease** is an address with a token through which a frame reads its files or the skill's own routes, by GET and HEAD and without needing cookies. Whoever copies such an address can read with it while the lease lasts. The policy of a module's frame allows no other connection, but cannot stop a navigation; a page from a skill's route keeps the policy of its skill. A widget in a message receives the card’s optional `input` only over its own verified channel, so another card of the same tab can open a different object (WIDGET_HOST_PROTOCOL §9).
 
 Code: `gateway/widget_assets.py`, `widget_assets.js`, `widget_frame_bridge.js`, `widget_frame.js`.
 
@@ -158,19 +161,19 @@ Consciousness, Evolution, Costs, Updates and Storage also open from Settings.
 
 **Activity** shows the queue, what tasks left running, and schedules. It follows the queue by itself while something of mine works. A partial answer does not mean idle.
 
-**Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names the groups, such as Agents or Web search, whose spending the limits cannot fully count. A new total budget applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards; a Continue keeps the limit of its work, and a lower new one holds for it too. Raising a limit alone resumes no held wake.
+**Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names the groups, such as Agents or Web search, whose spending the limits cannot fully count. While my human has a limit for each month, the first card shows this month's money and when it starts over. A new total budget or monthly limit applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards; a Continue keeps the limit of its work, and a lower new one holds for it too. It counts the work that waits for that month's money and goes on by itself. Raising any other limit resumes no held wake.
 
 **Storage** lists what can go, and *Remove* deletes the items chosen in this ordinary list, after checking each again; what it could not delete is named, and only what already lay in the trash is tried again. Stop asks the removal to end and brings nothing back. Two other choices accept a loss, so only my human can make them, not my tool `free_storage`: discarding something by hand, and the saved groups, kinds of saved work that are never removed automatically.
 
 **Evolution.** Stop campaign cancels the cycles and, once none is alive, closes the campaign for good. Start is disabled while Access is Light (§6.13).
 
-Code: `live_pages.js`; `consciousness_dashboard.js`, `consciousness_held_wake.js`; `logs.js`, `log_events.js`, `logs_raw.js`; `activity.js`, `activity_clock.js`, `activity_watch.js`; `costs.js`; `storage.js`, `storage_free.js`, `storage_removers.js`; `evolution_history.py`.
+Code: `live_pages.js`; `consciousness_dashboard.js`, `consciousness_held_wake.js`; `logs.js`, `log_events.js`, `logs_raw.js`; `activity.js`, `activity_clock.js`, `activity_watch.js`; `costs.js`, `limit_words.js`; `storage.js`, `storage_free.js`, `storage_removers.js`; `evolution_history.py`.
 
 #### Updates
 
 A failed or missing check is never shown as "no update". My own commits and changed files are a caution beside Update and do not take it away.
 
-**Describe this update** starts at most one ordinary task in Main, which costs model calls. The confirmation of Update says what it does to running work, to the engine and to its data; it warns and never refuses. Then uncommitted files are set aside, Git applies the update and the server restarts; after a healthy start the files are put back or, if they do not fit, stay in the stash. If the update conflicts with my own commits, I first resolve them in a reviewed task, which also costs model calls. What is unknown about its reviews and checks on GitHub never counts as passed and does not stop the update.
+**Describe this update** starts at most one Main task. Update shows effects on work, engine and data. Failed or unknown checks never block it or count as passed. Git sets edits aside and restores them after a healthy restart; conflicts on return stay in the stash. When commits conflict, patch matches (ignoring whitespace) or the same title and author time may predate reverts. Choose a reviewed merge (both tasks use model calls) or confirm Replace separately for the same commits. Replace drops local work from the checkout (§2).
 
 **Going back.** If the last attempt to update was applied, Restore previous version returns to the version before it; Recovery also restores recent commits and tagged versions. Save recovery point moves the branch `ouroboros-stable` to the last commit of the working branch. If that branch cannot be imported, a start as a rule falls back to it; a successful start of a clean checkout moves it too (§8). An installation managed by an administrator offers neither Update nor Recovery.
 

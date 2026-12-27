@@ -231,7 +231,7 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
                     retire()
         elif step == "review-copy-retirement":  # ended tasks' review copies, a crashed process's orphans
             _prune_review_checkouts(stop_event=stop_event)
-        elif step == "registration-retirement":  # reads each owned registration's history: nobody waits for it (#5845)
+        elif step == "registration-retirement":  # one engine request per registration it lets go: nobody waits (#5845)
             from ouroboros.delegate_custody_reconcile import delegate_wait_custody, retire_registrations
 
             def look():  # the carriers before the live set, as the reconcile reads them: a task handed off between is seen
@@ -1340,8 +1340,9 @@ def _startup_live_task_ids(drive_root: pathlib.Path, *, include_pending: bool = 
     return ids - {""}
 
 
-def _startup_worker_pids(drive_root: pathlib.Path) -> set[int] | None:
-    """Capture prior worker ownership from the process ledger before spawn.
+def _startup_worker_pids(drive_root: pathlib.Path) -> dict[int, dict] | None:
+    """Capture prior worker ownership from the process ledger before spawn: each number with its whole row,
+    which custody may strike before recovery asks whose the number is now.
 
     These observations only defer recovery; they grant no signal authority. An
     unconfirmed survivor or unreadable record never proves safe file capture.
@@ -1351,11 +1352,22 @@ def _startup_worker_pids(drive_root: pathlib.Path) -> set[int] | None:
         readable, entries = _read_ledger_strict(pathlib.Path(drive_root))
         if not readable:
             return None
-        pids = {int(row["pid"]) for row in entries if str(row.get("purpose") or "").startswith("worker:")}
-        return pids - {0, os.getpid()}
+        rows = {int(row["pid"]): row for row in entries if str(row.get("purpose") or "").startswith("worker:")}
+        if any(pid <= 0 for pid in rows):
+            return None
+        rows.pop(os.getpid(), None)
+        return rows
     except (OSError, ValueError, TypeError, KeyError):
         log.warning("Startup worker ownership is unreadable; file recovery is deferred", exc_info=True)
         return None
+
+
+def _prior_worker_ended(row: dict) -> bool:
+    """Another process measurably holds the recorded worker's number, or the worker's own exit is proven. What cannot
+    be told still holds recovery, and so does an exited leader whose threads run on."""
+    from ouroboros.process_custody import measured_identity_mismatch
+
+    return bool(measured_identity_mismatch(row)) or owned_shutdown._exit_proven(int(row["pid"]))
 
 
 def _recover_terminal_task_files(drive_root: pathlib.Path, protected: set[str]) -> dict:
@@ -1365,7 +1377,7 @@ def _recover_terminal_task_files(drive_root: pathlib.Path, protected: set[str]) 
 
 def _run_startup_task_recovery(
     drive_root: pathlib.Path, repo_dir: pathlib.Path, *, skip_live_data: bool,
-    prior_worker_pids: set[int] | None = None,
+    prior_worker_pids: dict[int, dict] | None = None,
     providerless_hold: Optional[Callable[[], bool]] = None,
 ) -> dict:
     """File recovery precedes the orphan reconcile and the caller's actual prune.
@@ -1382,7 +1394,6 @@ def _run_startup_task_recovery(
     report = {"recovered": [], "unresolved": [], "protected": [], "errors": []}
     if skip_live_data:
         return report
-    from ouroboros.platform_layer import pid_is_alive
     from ouroboros.store import StoreMigrating
     from ouroboros.store_switch import require_published
 
@@ -1398,7 +1409,7 @@ def _run_startup_task_recovery(
         report["errors"].append("store_not_published")
         log.warning("Startup task recovery deferred: %s", exc)
         return report
-    if prior_worker_pids is None or any(pid_is_alive(pid) for pid in prior_worker_pids):
+    if prior_worker_pids is None or not all(_prior_worker_ended(row) for row in prior_worker_pids.values()):
         report["errors"].append("prior_worker_ownership_unconfirmed")
         log.warning("Startup file/task recovery deferred: prior worker ownership is unconfirmed")
         keep_owed_stops()

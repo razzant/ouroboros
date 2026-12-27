@@ -99,6 +99,27 @@ def test_only_admitted_successor_can_receive_an_answer(tmp_path, monkeypatch):
     assert debt(tmp_path)["state"] == "delivered"
 
 
+@pytest.mark.parametrize("judged_for", ["successor", "asker"])
+def test_a_continue_reads_an_answers_file_with_the_recipient_recorded_for_it_alone(tmp_path, monkeypatch, judged_for):
+    """The recipient of the original belongs to the reader it was judged for. A Continue that held the question's mail
+    when the answer won keeps it; one that took over since reads the same words and file without any."""
+    from ouroboros.chat_uploads import store_upload
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.owner_quiz import record_answered
+    from ouroboros.question_answers import deliver_answer
+    _app, _bridge, q, task = runtime(tmp_path, monkeypatch, running=False)
+    continue_to(tmp_path)
+    q.RUNNING["successor"] = {"task": {**task, "id": "successor"}}
+    pin = {"model": "m", "key": "k", "task_id": judged_for}
+    block = record_answered(tmp_path, "asker", quiz_id="q", option_index=None, request_id="r", comment="exact answer",
+                            attachments=[store_upload(b"synthetic clip", "clip.mp4", data_dir=tmp_path)[1]],
+                            attachment_route=pin)["block"]
+    deliver_answer(tmp_path, "asker", "q", block, td._mail_holder, td._forward_late_quiz_answer)
+    [letter] = drain_owner_entries(tmp_path, "successor")
+    assert "exact answer" in letter["text"] and [row["status"] for row in letter["attachment_manifest"]] == ["staged"]
+    assert letter.get("_attachment_route") == (pin if judged_for == "successor" else None)
+
+
 def test_bound_claim_and_unrelated_room_reader_cannot_take_the_answer(tmp_path, monkeypatch):
     app, bridge, q, task = runtime(tmp_path, monkeypatch, running=False)
     continue_to(tmp_path, "bound")

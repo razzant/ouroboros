@@ -46,6 +46,7 @@ from ouroboros.provider_models import (
     CONNECTIONS_KEY,
     DEEPSEEK_BASE_URL,
     RouteParts,
+    clean_key,
     compatible_endpoint,
     compatible_endpoint_configured,
     resolve_zai_base_url,
@@ -148,6 +149,7 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     target = {"provider": provider, "resolved_model": resolved_model, "usage_model": usage_model,
             **_kind_target(provider, get, route.connection, configured),
             "connection": route.connection, **compatible_profiles.target_profile(provider, get, route.connection)}
+    target["api_key"] = clean_key("api_key", target["api_key"])
     if kimi_code.uses_kimi_reasoning_echo(target):
         target["requires_reasoning_echo"] = True
     if kimi_code.known_adjustable_effort(target):

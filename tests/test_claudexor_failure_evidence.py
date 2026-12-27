@@ -66,6 +66,9 @@ def test_capture_is_negotiated_once_without_changing_provider_payload(setup, fai
 
 @pytest.mark.parametrize(("failure", "effort"), [(False, False), (True, False), (False, True), (True, True)])
 def test_gateway_replacement_reuses_frozen_capture_after_create(setup, monkeypatch, failure, effort):
+    from ouroboros.task_results import write_task_result
+    from tests._task_controls import running
+
     root, gateway, client = setup
     gateway.operation_catalog = capture_catalog(failure, effort)
     gateway.pending = gateway.read_error = True
@@ -74,8 +77,6 @@ def test_gateway_replacement_reuses_frozen_capture_after_create(setup, monkeypat
     for name in ("accepted_operations", "creates", "capture_requests"):
         setattr(replacement, name, getattr(gateway, name))
     monkeypatch.setattr(transport, "read_owned_gateway", lambda: replacement)
-    monkeypatch.setattr(transport, "current_model_wait", lambda: SimpleNamespace(
-        tool_context=SimpleNamespace(task_id="task-one", is_direct_chat=False), control_reason=lambda: None))
     monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_START_SEC", 0.001)
     monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_MAX_SEC", 0.001)
     manifests, request_writes = [], []
@@ -94,7 +95,9 @@ def test_gateway_replacement_reuses_frozen_capture_after_create(setup, monkeypat
         manifests.append(json.loads(
             Path(receipt["request_manifest_ref"]["path"]).read_text(encoding="utf-8")))
 
-    answer, usage = call(client, model_operation_observer=observe)
+    write_task_result(root, "task-one", "running")
+    with running(SimpleNamespace(task_id="task-one", is_direct_chat=False), root, "task-one"):
+        answer, usage = call(client, model_operation_observer=observe)
     assert answer == result()["message"]
     assert gateway.catalog_reads == 1 and replacement.catalog_reads == 0
     expected = {key: True for key, enabled in (

@@ -558,7 +558,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
     if fd is None:  # only contention is another collector; any other refusal keeps the platform's cause
         return ({"status": "pending", "reason": "collection_in_progress"} if held.get("reason") == "contention"
                 else {"status": "pending", "reason": "collection_lock_unavailable", "lock_outcome": dict(held)})
-    capture, accepted, transient = None, False, False
+    capture, accepted, transient, gone = None, False, False, False
     retention = {}
     errors = []
     owned_gateway = earlier_gateway = None
@@ -613,6 +613,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             try:
                 observe_run(root, entry, output_gateway.get_run(run_id, timeout_sec=SHORT_POLL_TIMEOUT_SEC))
             except Exception as exc:
+                gone = getattr(exc, "status_code", 0) == 404 and entry.daemon_store_id in ("", c.answering_store_id(exc))
                 _collection_failure(entry, "observation", exc, failures)
             entry = read_run(root, run_id)
         try:
@@ -621,6 +622,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             _collection_failure(entry, "terminal_source", exc, failures)
             if due:
                 record_attempt(root, entry, generation=generation, retry=failure_retry(exc),
+                               output={} if gone else None,  # the run is gone too: no earlier read is worth a wait
                                errors=[f"terminal_source:{type(exc).__name__}"])
             return {"status": "pending", "reason": "terminal_source_unavailable"}
         if retry_output and output_gateway is not None and _content_withheld(detail):

@@ -15,7 +15,6 @@ def owner_facts(store=STORE, root=ROOT, **route):
 
 class BoundRegistry:
     store_identity = STORE
-    compares_candidates = True  # False: an engine that ignores ``candidate`` and answers without ``candidateMatch``
 
     def operations(self):
         return [{"method": "POST", "path": "/v2/projects/:id/release"},
@@ -28,7 +27,7 @@ class BoundRegistry:
         """This engine's own identity of a folder spelling: its alias table (``aliases``), never the host's disk."""
         return (getattr(self, "aliases", None) or {}).get(path, path)
 
-    def bound_registration(self, project_id, store_id, root, *, release=False, candidate=""):
+    def bound_registration(self, project_id, store_id, root, *, release=False):
         if store_id != self.store_identity:
             raise ClaudexorUnavailable("store_mismatch", "different store", status_code=409)
         actual = self.registered_root(project_id)
@@ -36,16 +35,10 @@ class BoundRegistry:
             raise ClaudexorUnavailable("project_root_mismatch", "different folder", status_code=409)
         state = "absent" if actual is None else "present"
         if release:
-            assert not candidate, "a release never carries a candidate"
             state = self.release_registered(project_id)
             if state not in ("released", "absent"):
                 raise ClaudexorUnavailable("receipt_unverified", "unconfirmed release")
-        reply = {"state": state, "projectId": project_id, "root": root, "storeId": store_id}
-        if candidate:
-            self.__dict__.setdefault("asked", []).append((project_id, candidate))
-            if state == "present" and self.compares_candidates:
-                reply["candidateMatch"] = "same" if self.folder(candidate) == self.folder(root) else "different"
-        return reply
+        return {"state": state, "projectId": project_id, "root": root, "storeId": store_id}
 
     def remove_project(self, project_id):
         raise AssertionError("automatic cleanup sent an unconditional DELETE")
@@ -80,7 +73,7 @@ def enable_start_registry(monkeypatch, gateway_class):
 
 def release(root, gateway, project_id, engine, *, registration_root="", lane="custody"):
     """A bound release as the host sends one (``remove_custody_registration``, the historical walk): marked under a
-    short hold of the route's workspace lock (``mark_release``), sent once that lock went (``send_release``)."""
+    short hold of the route's lock (``mark_release``), sent once that lock went (``send_release``)."""
     from ouroboros.delegate_registration_policy import _offered, mark_release, send_release
     from ouroboros.delegate_workspace_hold import workspace_lock
 

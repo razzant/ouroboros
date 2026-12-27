@@ -34,6 +34,12 @@ HELD_WORDS = {
     # total budget has room now is the client's line, from the budget the same state carries.
     "total_budget": ("Its own wake-up stopped when the total budget was spent.",
                      f"Raising Total budget alone resumes nothing. {_FREES}"),
+    # The same cause while a monthly sum is the limit (``held_sentence``); the total may have stopped it before that.
+    "monthly_limit": ("Its own wake-up stopped when the spending limit was reached.",
+                      f"Raising the monthly limit alone resumes nothing. {_FREES}"),
+    # A wake that limit stopped after it was set (the hold's ``returns_on``) needs nobody's press.
+    "monthly_limit_returns": ("Its own wake-up stopped when the monthly limit was reached.",
+                              f"It goes on by itself when the month starts over or you raise that limit above what is spent. {_FREES}"),
     "per_task_fence": ("Its own wake-up is paused at a spending limit of its own work; its card shows which.",
                        f"Resume once that limit has room. {_FREES}"),
     "sleep": ("Its own wake-up sleeps until what it waits for happens, then goes on by itself; its card shows what.",
@@ -68,6 +74,10 @@ def held_sentence(hold: Any) -> tuple:
                 "continues this wake without resetting its spend." if "resume_additional_usd" in hold
                 else "No spending estimate is available for Resume. Raising the limit alone resumes nothing.")
         return f"Its own wake-up stopped at its allowance{limit}.", f"{room} {_FREES}"
+    from ouroboros.settings_setup_contract import budget_month
+
+    if cause == "total_budget" and budget_month():
+        cause = "monthly_limit_returns" if hold.get("returns_on") else "monthly_limit"
     detail, note = HELD_WORDS.get(cause) or HELD_WORDS[""]
     return detail.format(limit=limit), note
 
@@ -209,7 +219,7 @@ def held_wake_cause(drive_root, task_id: str, *, window=None) -> dict:
             # nothing: unknown, never a queue position, and no stored fact (an old pause, a fence) is read as its hold.
             if row is None:
                 return {"cause": "", "ceiling_usd": None}
-            metadata = dict(row.get("metadata") or {})
+            row, metadata = dict(row), dict(row.get("metadata") or {})
             held, veto = queue_hold(row, q.BUDGET_ROOT_FENCES), queue_veto(row, q.BUDGET_ROOT_FENCES)
         facts = controls(drive_root, task_id)
         own = facts.get("budget_pause") or {}
@@ -238,6 +248,11 @@ def held_wake_cause(drive_root, task_id: str, *, window=None) -> dict:
     result = {**hold_cause(metadata, own, members, held, veto), **started}
     if window is not None and allowance_stopped(metadata, own, witnesses):
         result.update(_resume_room(drive_root, task_id, metadata, own))
+    if result["cause"] == "total_budget":
+        from supervisor.month_return import returning
+
+        if returns := returning([row]).get(task_id):  # the monthly limit stopped it: it goes on without a press
+            result["returns_on"] = returns
     return result
 
 

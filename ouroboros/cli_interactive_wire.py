@@ -31,6 +31,34 @@ UPLOAD_PATH = "/api/chat/upload"
 TERMINAL_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
 
 
+def room_attachment_recipient(state: dict, room: Any) -> dict:
+    """The already observed recipient of this room, as the common chat frame spells it.
+
+    Absent room or older gateway: keep sending words and files without an original-recipient claim.
+    The server compares this witness against its own choice at acceptance; it cannot select a route.
+    """
+    if room.project_id:
+        saved = next((row for row in rows(state.get("projects")) if row.get("id") == room.project_id
+                      and chat_id(row.get("chat_id")) == room.chat_id), None)
+    else:
+        saved = state.get("main_chat")
+    if not isinstance(saved, dict):
+        return {}
+    choice = mapping(saved.get("model_choice"))
+    if choice.get("kind") == "model":
+        route, kind = choice, "model"
+    elif not choice or choice.get("kind") == "main":
+        route, kind = mapping(state.get("main_route")), "main"
+    else:
+        return {}
+    model, local = route.get("model"), route.get("use_local") is True
+    words = mapping(state.get("media_recipients"))
+    witness = words.get(f"{model}|{int(local)}|{kind}")
+    if not witness and not any(str(key).endswith(("|main", "|model")) for key in words):
+        witness = words.get(f"{model}|{int(local)}")  # an older host types no word: its one word is the name's
+    return {"model": model, "use_local": local, "witness": witness} if model and witness else {}
+
+
 @dataclass(frozen=True)
 class Upload:
     attachment: dict

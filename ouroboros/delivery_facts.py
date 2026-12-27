@@ -24,6 +24,8 @@ import logging
 import re
 from typing import Any, Dict, List
 
+from ouroboros.attachment_access import file_receipt
+
 log = logging.getLogger(__name__)
 
 FACTS_NOTED_CONTROL = "delivery_facts_noted"
@@ -108,7 +110,7 @@ def show_replaced_answer(prior: Any, was_noted: bool, current: Any, emit_progres
 def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, emit_progress: Any) -> Any:
     """Select the offer before reading its writer or display proof. Only a kept answer or whole held response can
     already have been checked. A new literal is this call's own words. The kept unshown answer can name its own send
-    (``_drafted_by``); other hashes select bytes but name no send, so those words are checked without a paid repair."""
+    (``_drafted_by``); other hashes select bytes but name no send, so those words are checked without a paid repair. Each offer keeps its own file receipt."""
     from ouroboros.mermaid_repair import written_by as is_authoring_route
 
     tool_ctx, literal = tools._ctx, "answer" in request
@@ -131,7 +133,11 @@ def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, e
     else:  # full bytes, or a repeated selection after the changed evidence was shown
         candidate = _loop()._replace_delivery_candidate(tools, ctx, trace, text, control="selected")
     candidate.quiet = bool(request.get("wake_silent"))
-    if not by_hash:
+    if by_hash:
+        candidate.file_receipt = prior.file_receipt
+    else:
+        candidate.file_receipt = (request.get("_file_receipt") if literal else
+                                  getattr(tool_ctx, "_completion_held_file_receipt", None))
         from ouroboros.loop_completion_schema import written_by
 
         note_author(tool_ctx, candidate.content_sha256, written_by(tool_ctx, request, "answer") if literal else None,
@@ -177,15 +183,18 @@ def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, ret
     if "answer" in request:
         note_author(tool_ctx, candidate.content_sha256, written_by(tool_ctx, request, "answer"))
     elif not retained:  # the latest whole held response, chosen by its digest: nothing recorded which send wrote it
+        candidate.file_receipt = getattr(tool_ctx, "_completion_held_file_receipt", None)
         note_author(tool_ctx, candidate.content_sha256, None)
 
 
 def retained_author(tool_ctx: Any, candidate: Any, *, fresh: bool, quiet: bool = False) -> None:
-    """A new candidate's writer: prose this attempt wrote now (``fresh``) is its own; other bytes keep a record that
-    already names exactly them (a forced or stale preserve of the same answer), else none."""
+    """A new candidate's writer: prose this attempt wrote now (``fresh``) is its own, with what this round's request
+    received of the owner's files; other bytes keep a record that already names exactly them (a forced or stale
+    preserve of the same answer), else none."""
     if fresh:
         from ouroboros import mermaid_check, mermaid_repair
 
+        candidate.file_receipt = file_receipt(tool_ctx)
         unshown_diagram = quiet and mermaid_check.names_mermaid(candidate.full_text)
         route = mermaid_repair.authoring_route(tool_ctx) if unshown_diagram else None
         note_author(tool_ctx, candidate.content_sha256, getattr(tool_ctx, "authoring_attempt", None), route=route)
@@ -318,6 +327,21 @@ def unposted_record(tools: Any) -> bool:
     from ouroboros.place_reply import _focus_turn, records_only_now
 
     return _focus_turn(getattr(tools._ctx, "task_metadata", None)) and records_only_now(tools._ctx)
+
+
+def note_held(ctx: Any, raw: str, *, private: bool, kept: Any = None) -> None:
+    """The latest whole held response a digest can select ("" for a private control body) and what its writer received
+    of the owner's files: the ``kept`` answer's own record when these are its words, else this round's."""
+    ctx._completion_held_sha256 = "" if private else _digest(raw)
+    ctx._completion_held_file_receipt = (None if private else kept.file_receipt
+                                         if getattr(kept, "full_text", None) == raw else file_receipt(ctx))
+
+
+def release_candidate(ctx: Any) -> None:
+    """The kept answer leaves the loop; what its writer received of the owner's files stays for the final that sends it
+    (``owner_delivery.stamp_final_attachment_receipt``)."""
+    ctx._answer_file_receipt = getattr(getattr(ctx, "_delivery_candidate", None), "file_receipt", None)
+    ctx._delivery_candidate, ctx._delivery_control_required = None, False
 
 
 def _rewrite_held(ctx: Any, old: str, new: str) -> None:

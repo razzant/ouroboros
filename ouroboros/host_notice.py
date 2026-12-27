@@ -46,6 +46,7 @@ STEPS: Dict[str, str] = {
     "restart": "Restart Ouroboros to recover.",
     "send_after_restart": "Send it again after Restart.",
     "raise_total_budget": "Raise Total budget in Dashboard → Costs.",
+    "raise_monthly_limit": "Raise the limit for each month in Dashboard → Costs.",
     "choose_reviewer": "Run /review with a row this install can pay: any enabled row in Settings → Agents, or the Main model.",
     "evolution_start": "/evolve start resumes it.",
     "press_again": "You can press it again.",
@@ -151,9 +152,13 @@ def managed_update_source(code: str, stash_status: str) -> str:
 
 # The code must name the exact closed English: a historical notice code can also accompany raw diagnostics.
 _LEGACY_FIXED_PHRASES = {
+    # Of the total budget, then the same three of the monthly limit (``budget_spent`` picks by place).
     "budget_exhausted": ("The total budget is spent, so this turn did not start.",
                          "The total budget is spent, so this task stopped before its next paid call.",
-                         "Background consciousness wake-up stopped when the total budget was spent; unseen observations were kept for the next wake."),
+                         "Background consciousness wake-up stopped when the total budget was spent; unseen observations were kept for the next wake.",
+                         "The monthly limit is reached, so this turn did not start.",
+                         "The monthly limit is reached, so this task stopped before its next paid call.",
+                         "Background consciousness wake-up stopped when the monthly limit was reached; unseen observations were kept for the next wake."),
     "body_adoption_adopted": ("A change Ouroboros prepared for its own code is now running.",),
     "body_adoption_superseded": ("A change Ouroboros adopted for its own code was replaced by a later checkout.",),
     "body_adoption_not_applied": ("A change Ouroboros prepared for its own code was not applied; the running code is unchanged.",),
@@ -405,6 +410,31 @@ def record_origin_gap(gaps, gap_notices, kind: str, **values: Any) -> None:
             gaps.add(text)
         if gap_notices is not None:
             gap_notices[text] = fields
+
+
+def limit_word() -> str:
+    """What a sentence calls the limit all works share, so nobody is sent to raise a number that no longer decides."""
+    from ouroboros.settings_setup_contract import budget_month
+
+    return "monthly limit" if budget_month() else "total budget"
+
+
+def limit_spent() -> str:
+    """The same limit with nothing left of it."""
+    from ouroboros.settings_setup_contract import budget_month
+
+    return "monthly limit is reached" if budget_month() else "total budget is spent"
+
+
+def budget_spent(stopped: int = 0) -> Dict[str, Any]:
+    """What that limit refused once it was spent: ``text``, the ``record`` with the owner's step to raise it, and the notice
+    whose detail is its setting's key. ``stopped``: 0 a turn that did not start, 1 a task before its next paid call, 2 a
+    wake-up of the consciousness' own clock."""
+    from ouroboros.settings_setup_contract import MONTHLY_BUDGET_KEY, limit_key
+
+    month = (key := limit_key()) == MONTHLY_BUDGET_KEY
+    step, text = "raise_monthly_limit" if month else "raise_total_budget", fixed_source("budget_exhausted", stopped + 3 * month)
+    return {"text": text, "record": f"{text} {STEPS[step]}", **fields("budget_exhausted", step=step, details=f"setting: {key}")}
 
 
 def notice_meta(meta: Optional[Mapping[str, Any]], code: str, **kwargs: Any) -> Dict[str, Any]:

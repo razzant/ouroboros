@@ -37,7 +37,7 @@ SELECTION_RULE = ("floor + changed tests + direct importers of changed code, tes
                   "+ the interface's static witnesses when web/ changes + the book witnesses when a runtime book "
                   "changes + the voice census when a runtime Python source changes + authored widening; "
                   "Node: its floor, or every web test when the lane's inputs change")
-NOT_CHOSEN = "a test that reaches a changed file only through another module, or reads it as text, is not chosen"
+NOT_CHOSEN = "the selection can miss tests that import a changed file indirectly or read it as text"
 OFFICIAL_RULE = "changed = what this installation has apart from the official version, no file asking for the whole suite; "
 # An update's resolution becomes the running body with no candidate of its own between, and what would undo it starts with
 # the server: so one real start of the resolved server is proven with it, whatever the person's edits touch.
@@ -71,14 +71,15 @@ def voice_census_input(path: str) -> bool:
     return posix.suffix == ".py" and (path == "server.py"
                                       or bool(posix.parts) and posix.parts[0] in ("ouroboros", "supervisor"))
 # The Node lane (web/tests/*.test.js) is no import graph either. A selected run takes this floor, the web tests that
-# read Python sources as data (#5253: the whole lane took 404 of a selected run's 666 s on a loaded Mac). The lane's
-# own inputs (web/, skills/, tests/fixtures/, what picks its Node), a full tier, each-commit history, a deferred leg
-# and a floor member the tree lacks run every web test; a tree without the suite, none. A missing Node is never waived.
+# read files beyond the lane's inputs (#5253: the whole lane took 404 of a selected run's 666 s on a loaded Mac). The
+# inputs (web/, skills/, tests/fixtures/, what picks its Node), a full tier, each-commit history, a deferred leg and
+# a floor member the tree lacks run every web test; a tree without the suite, none. A missing Node is never waived.
 NODE_FLOOR_TESTS = {
     "tests/chat_preview.test.js": "ouroboros/server_auth.py",
     "tests/consciousness_settings.test.js": "ouroboros/gateway/safety_settings.py",
     "tests/host_notice_text.test.js": "host notices across ouroboros/, supervisor/ and server.py",
     "tests/reason_detail.test.js": "the loop's reasons in ouroboros/loop*.py and outcomes.py",
+    "tests/widget_card_example.test.js": "docs/examples/card_object/ and docs/CREATING_SKILLS.md",
     "tests/window_chrome_script.test.js": "ouroboros/launcher_window_chrome.py",
     "tests/wire_contract.test.js": "the gateway's wire contracts and the modules that build them",
 }

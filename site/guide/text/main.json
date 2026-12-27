@@ -75,8 +75,8 @@
     {
       "t": ["Напишите запрос обычными словами", "Write your request in plain words"],
       "p": [
-        "Откройте `Main Chat` вверху боковой панели и отправьте сообщение. Если в чате остались вопросы к вам, кнопка над полем ввода прокрутит ленту прямо к ним.",
-        "Click `Main Chat` at the top of the sidebar and send your message. If questions wait elsewhere in chat, the amber button above the message field scrolls straight to them."
+        "Откройте `Main Chat` вверху боковой панели и отправьте сообщение. Если вас ждут несколько вопросов, жёлтая кнопка над полем ввода открывает их список, а строка списка ведёт к своему вопросу.",
+        "Click `Main Chat` at the top of the sidebar and send your message. If several questions wait for you, the amber button above the message field opens a list of them, and each row leads to its question."
       ]
     },
     {

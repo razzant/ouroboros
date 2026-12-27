@@ -35,6 +35,7 @@ class AttachmentSelection:
 
     def __init__(self, facts):
         self.facts = facts
+        self.decisions = {}  # attachment_access consumes all positions; only the diagnostic preview is bounded
 
     def omit_remaining(self, count):
         if self.facts is not None:
@@ -43,6 +44,7 @@ class AttachmentSelection:
     def record(self, ordinal, decision):
         if self.facts is None:
             return
+        self.decisions[ordinal + 1] = decision
         if ordinal >= self.limit:
             self.omit_remaining(1)
         else:
@@ -277,7 +279,8 @@ def _layout_carriers(candidate, row, notice=None, spans=None, parts=None):
     message its sender sent as one string (``wire_layout["system_spans"]``), the only place a block of that string is
     looked for, the first block too (an earlier view's first block can hash the whole string), and only in its own
     role. ``parts``: the blocks a send that cuts or moves some put each one in (``_sent_blocks``)."""
-    from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_AFTER_TASK
+    from ouroboros.llm_messages import (
+        HOST_CONTEXT_NOTICE_AFTER_TASK, HOST_CONTEXT_NOTICE_BEFORE_TASK, HOST_CONTEXT_NOTICE_IN_SYSTEM)
 
     index = row['block']
     for key in ('system', 'instructions'):
@@ -305,7 +308,8 @@ def _layout_carriers(candidate, row, notice=None, spans=None, parts=None):
             continue
         # An item-end send cuts resident memory at its declared head (``llm_messages._item_blocks``): a block lies in
         # its own item, or its head there and its rest in the next one, nothing between them, and C's notice then
-        # stands one item later. Each carrier is still bound by its witness's digest.
+        # stands one item later: before or after the task, or as the last leading item itself (Claude Code's split
+        # start). Each carrier is still bound by its witness's digest.
         lead = int(isinstance(current, dict) and current.get('role') in role)  # this place is still a leading item
         if lead:
             later = messages[index + 1] if index + 1 < len(messages) else None
@@ -316,7 +320,8 @@ def _layout_carriers(candidate, row, notice=None, spans=None, parts=None):
                     if rest:  # an empty item holds no rest: the block is whole in its own
                         yield path, text, 0, len(text), (more, rest, 0, len(rest), '')
         if row['changing']:
-            for pos, notice_role, prefix in ((index + lead, 'user', HOST_CONTEXT_NOTICE_BEFORE_TASK),
+            inside = ((index, 'system', HOST_CONTEXT_NOTICE_IN_SYSTEM), (index + 1, 'system', HOST_CONTEXT_NOTICE_IN_SYSTEM))
+            for pos, notice_role, prefix in (*(inside if lead else ()), (index + lead, 'user', HOST_CONTEXT_NOTICE_BEFORE_TASK),
                                              (index + lead + 1, 'developer', HOST_CONTEXT_NOTICE_AFTER_TASK)):
                 if pos >= len(messages) or not isinstance(notice := messages[pos], dict) or notice.get('role') != notice_role:
                     continue
@@ -526,6 +531,9 @@ _CONTRIBUTION_PARTS = 32
 def bind_contribution_input(context, kwargs, canonical, slot=None):
     from dataclasses import replace
 
+    from ouroboros.media_wire import request_parts
+    from ouroboros.vision_routing import _is_image
+
     # References to this call's existing rows; no copy of the request body. Not a
     # dataclass field, and never in the logical rows or provider payload.
     rows = kwargs.get('messages') or ()
@@ -543,7 +551,19 @@ def bind_contribution_input(context, kwargs, canonical, slot=None):
     projected = getattr(slot, '_context_image_projections', {})
     image_forms = tuple(_image_forms(row, projected) for row in tail)
     from ouroboros.chronicle_lead import lead_fact_rows  # anywhere in the request, not the tail alone: the seal reads them back
-    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms, lead_fact_rows(rows)))
+    pictures = tuple(part for part in request_parts(rows) if _is_image(part))
+    # One accepted attempt can match its resized pixels to this projection only. Keep every occurrence, even
+    # outside the tail or without a staged path: equal pixels elsewhere can make the source ambiguous.
+    converted_input = pictures if any(part.get('_original_image_url') and part.get('_attachment_image')
+                                      for part in pictures) else ()
+    return replace(context, contribution_input=(tail, tools, len(rows), notes, origins, image_forms,
+                                                lead_fact_rows(rows), converted_input))
+
+
+def converted_image_input(physical_context):
+    """Private parts of the answering attempt's prepared copy; an unbound or original-only copy adds no evidence."""
+    captured = getattr(physical_context, 'contribution_input', None)
+    return captured[7] if captured and len(captured) > 7 else ()
 
 
 def _noted_rows(slot, bound, observations):

@@ -1,13 +1,12 @@
-"""Selected task documents for a delegated start, attached as engine-owned immutable refs.
+"""Selected task attachments for a delegated start (docs/DELEGATED_ADMISSION.md §3a).
 
 ``attachment_paths`` names retained task inputs by exact manifest relpath
 (``attachments/<name>``) on ``delegate_start`` and on an agent-session
-``schedule_subagent``, whose child's first start carries it. Omitted keeps the
-work order's input paths and readonly copies exactly as before; ``[]`` adds no engine
-document. Each selected staged, non-image input is imported into the engine's store
-(``POST /v2/uploads/imports``) and the canonical run body carries
-``attachments: [{resourceId}]``, so ``retry_of`` replays the same refs and never
-reselects files. A continuation or replacement inherits no refs: it selects again.
+``schedule_subagent``, whose child's first start carries it. A fresh selection uses
+the serving route's advertised input classes before any import. The same keyed
+import carries images and files in selection order; no model-operation purpose or
+caller paths enter the run wire. Omission keeps the usual work-order and copy paths.
+``retry_of`` reuses the recorded refs; a continuation or replacement selects again.
 
 One current import intent exists per input, bound to its engine store and any recorded remote recipient:
 a host-minted random key, written to this task's custody marks (the ordinary custody
@@ -61,6 +60,8 @@ import uuid
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
+from ouroboros.contracts.task_contract import attachment_input_kind
+
 log = logging.getLogger(__name__)
 
 # Task-scoped custody facts, reduced onto the task's marks row by ``fold_document_import``.
@@ -96,8 +97,8 @@ _UNSENT_CODES = frozenset({"store_mismatch", "upload_import_unavailable"})
 _FINISHING_CODES = {"idempotency_conflict": "conflict", "upload_import_content_conflict": "conflict",
                     "sensitive_resource_rejected": "rejected"}
 _PATHS_CONTRACT = (
-    "Files that came with this work, by their exact name in its list ('attachments/<name>'), handed to the session as "
-    "documents. Omitted: it gets them as paths in its order and read-only copies, as images always travel. []: none.")
+    "Files and images that came with this work, by their exact name in its list ('attachments/<name>'), attached to the "
+    "session in this order. Omitted: it gets them as paths in its order and read-only copies. []: none.")
 
 
 def attachment_parameters(scope: str) -> Dict[str, Any]:
@@ -105,7 +106,7 @@ def attachment_parameters(scope: str) -> Dict[str, Any]:
     return {
         "attachment_paths": {"type": "array", "items": {"type": "string"}, "description": f"{_PATHS_CONTRACT} {scope}"},
         "attachment_import": {"type": "string", "enum": ["reuse", "new"], "description": (
-            "reuse (default): each document is imported once, and a repeat finds that import, also after an unknown "
+            "reuse (default): each input is imported once, and a repeat finds that import, also after an unknown "
             "outcome. new: imports all of attachment_paths again and may leave a second copy; it is for an import that "
             "was cancelled, has gaps or a conflict, or lies in another engine store.")},
     }
@@ -194,8 +195,8 @@ def validate_attachment_paths(paths: Any, field: str = "attachment_paths") -> No
                                          f"{path!r} is not an exact 'attachments/<name>' manifest relpath.")
 
 
-def select_inputs(rows: List[Dict[str, Any]], paths: Any, *, allow_images: bool = False) -> List[Dict[str, Any]]:
-    """Select exact staged rows in request order. Only local copies can select images."""
+def select_inputs(rows: List[Dict[str, Any]], paths: Any) -> List[Dict[str, Any]]:
+    """Select exact staged rows in request order, independently of their eventual carrier."""
     validate_attachment_paths(paths)
     selected = []
     for path in paths:
@@ -203,15 +204,13 @@ def select_inputs(rows: List[Dict[str, Any]], paths: Any, *, allow_images: bool 
         if not matches or not all(row.get("abs_path") for row in matches):
             raise DocumentSelectionError("attachment_path_unknown",
                                          f"{path!r} names no staged retained input of this task.")
-        if not allow_images and any(row.get("is_image") for row in matches):
-            raise DocumentSelectionError("attachment_image_unsupported",
-                                         f"{path!r} is an image; images keep their existing path.")
-        if len({(row.get("sha256"), row.get("size"), row.get("mime")) for row in matches}) != 1:
+        if len({(row.get("sha256"), row.get("size"), row.get("mime"), attachment_input_kind(row))
+                for row in matches}) != 1:
             raise DocumentSelectionError("attachment_path_ambiguous",
-                                         f"{path!r} names inputs with different recorded bytes or MIME.")
+                                         f"{path!r} names inputs with different recorded bytes, kind or MIME.")
         row = matches[0]
-        if (type(row.get("size")) is not int or not _SHA256.fullmatch(str(row.get("sha256") or ""))
-                or not str(row.get("mime") or "")):
+        if (type(row.get("size")) is not int or row["size"] < 0 or not _SHA256.fullmatch(str(row.get("sha256") or ""))
+                or not isinstance(row.get("mime"), str) or not row["mime"]):
             raise DocumentSelectionError("attachment_identity_missing",
                                          f"{path!r} has no captured size, sha256 and MIME.")
         selected.append(row)
@@ -231,9 +230,10 @@ def task_inputs(ctx: Any, paths: Any) -> List[Dict[str, Any]]:
 # -- custody records -----------------------------------------------------------
 
 def material_id(row: Dict[str, Any]) -> str:
-    """One retained input's identity: manifest relpath, recorded bytes and MIME. The store is
-    a fact of the input's import record, never part of this key, so a store change finds it."""
+    """Kind-bound identity; keep the historical key of every file import."""
     identity = [row.get("relpath"), row.get("sha256"), row.get("size"), row.get("mime")]
+    if attachment_input_kind(row) == "image":
+        identity.append("image")
     return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode("utf-8")).hexdigest()[:32]
 
 
@@ -376,22 +376,24 @@ def carried_receipts(row: Dict[str, Any], records: Dict[str, Dict[str, Any]]) ->
     return normalize_engine_import_receipts([*receipts, *(row.get("engine_imports") or [])], row)
 
 
-def carry_owner_receipts(custody_drive: Any, task_id: str, rows: List[Dict[str, Any]]) -> None:
+def carry_owner_receipts(custody_drive: Any, task_id: str, rows: List[Dict[str, Any]], *, selected: Any = ()) -> None:
     """Attach the owner's observed imports before copying staged document rows to a child, including finished keys.
 
-    Every copy of a staged non-image row reads the owner's marks once, selected or not, so a
-    later selection by the child reuses the resource; images never become documents and read
-    nothing. Unreadable custody refuses typed before the child exists: a copy without the
-    owner's import identity would let the child mint a fresh import and hide that gap.
+    Unreadable custody refuses files and explicit imports. An ordinary image copy still works;
+    carry the gap so a later keyed import cannot mistake it for a never-imported input.
     """
     from ouroboros.store import StoreError
 
-    staged = [row for row in rows if row.get("status") == "staged" and not row.get("is_image")]
+    staged = [row for row in rows if row.get("status") == "staged"]
     if not staged:
         return
     try:
         records = task_document_imports(custody_drive, task_id)
     except StoreError as exc:
+        if all(attachment_input_kind(row) == "image" and row["relpath"] not in (selected or ()) for row in staged):
+            for row in staged:
+                row["engine_import_unavailable"] = True
+            return
         raise DocumentSelectionError("document_import_custody_unavailable", (
             f"The document import records of {task_id} could not be read ({type(exc).__name__}), so its inputs "
             "cannot be copied with their engine identities; nothing was scheduled.")) from exc
@@ -399,6 +401,8 @@ def carry_owner_receipts(custody_drive: Any, task_id: str, rows: List[Dict[str, 
         receipts = carried_receipts(row, records)
         if receipts:
             row["engine_imports"] = receipts
+            if records.get(material_id(row), {}).get("state") not in (None, "minted"):
+                row.pop("engine_import_unavailable", None)
 
 
 # -- the engine ----------------------------------------------------------------
@@ -417,32 +421,43 @@ def _admitted_store(gateway: Any, route_id: str, rows: List[Dict[str, Any]]) -> 
     operations = gateway.operations()
     if not upload_import_supported(operations):
         raise _refusal("document_import_unsupported", (
-            "This Claudexor engine's catalog has no keyed document import (POST /v2/uploads/imports), so the "
-            "selected documents cannot be attached and nothing was started. Omit attachment_paths to keep the "
+            "This Claudexor engine's catalog has no keyed import (POST /v2/uploads/imports), so the "
+            "selected inputs cannot be attached and nothing was started. Omit attachment_paths to keep the "
             "work order's input paths and readonly copies."))
     store = str(getattr(gateway, "store_identity", "") or "")
     if not store:
         raise _refusal("document_store_identity_unknown",
                        "The engine handshake named no store identity, so no import can be bound to a store.")
-    harness = next((item for item in gateway.agent_capabilities().get("harnesses") or []
+    harness = next((item for item in gateway.agent_capabilities(include_attachment_input_limits=True).get("harnesses") or []
                     if isinstance(item, dict) and item.get("id") == route_id), None)
-    classes = [item for item in (harness or {}).get("attachmentInputs") or []
-               if isinstance(item, dict) and item.get("kind") == "file"]
-    used: Dict[int, int] = {}
-    for row in rows:
-        match = next((index for index, item in enumerate(classes)
-                      if row["mime"] in (item.get("mime_types") or [])
-                      and type(item.get("max_bytes")) is int and row["size"] <= item["max_bytes"]), None)
-        if match is None:
+    selected = [(attachment_input_kind(row), row) for row in rows]
+    admitted, limits = set(), {}
+    total = sum(row["size"] for row in rows)
+    # Match Claudexor's lane admission: a class counts every matching kind/MIME,
+    # even when another overlapping class can admit one of those same inputs.
+    for item in (harness or {}).get("attachmentInputs") or []:
+        if not isinstance(item, dict) or not isinstance(mimes := item.get("mime_types"), list):
+            continue
+        matching = [row for kind, row in selected if kind == item.get("kind") and row["mime"] in mimes]
+        limit, size = item.get("max_count"), item.get("max_bytes")
+        if type(limit) is int and 0 < limit and len(matching) <= limit and type(size) is int and size > 0:
+            for field, amount in (("max_total_bytes", sum(row["size"] for row in matching)), ("max_turn_bytes", total)):
+                if field not in item:  # older engines keep the individual byte and count bounds
+                    continue
+                bound = item[field]
+                invalid = type(bound) is not int or not 0 < bound < 2**53  # a positive JS safe integer
+                if invalid or amount > bound:
+                    why = f"invalid {field} declaration" if invalid else f"{field}={bound}, requested {amount} bytes"
+                    limits.update((row["relpath"], f" ({why})") for row in matching if row["size"] <= size)
+                    break
+            else:
+                admitted.update(row["relpath"] for row in matching if row["size"] <= size)
+    for kind, row in selected:
+        if row["relpath"] not in admitted:
             raise _refusal("document_route_unsupported", (
-                f"Route {route_id} declares no attachment input for {row['relpath']} ({row['mime']}, "
-                f"{row['size']} bytes); nothing was imported or started."))
-        used[match] = used.get(match, 0) + 1
-    for index, count in used.items():
-        limit = classes[index].get("max_count")
-        if type(limit) is not int or count > limit:
-            raise _refusal("document_route_unsupported",
-                           f"Route {route_id} admits at most {limit} such documents per run; {count} were selected.")
+                f"Route {route_id} has no attachment input admitting {row['relpath']} ({kind}, {row['mime']}, "
+                f"{row['size']} bytes) within its size and count limits{limits.get(row['relpath'], '')}; "
+                "nothing was imported or started."))
     return store, resource_release_supported(operations)
 
 
@@ -491,7 +506,7 @@ def _retained_bytes(row: Dict[str, Any]) -> bytes:
 def _request_for(task_id: str, store: str, row: Dict[str, Any], managed: bool) -> Dict[str, Any]:
     """A fresh intent's exact declaration; ``lifetime`` only where the engine admits it (absent keeps a body
     byte-identical to one minted before managed lifetime existed)."""
-    return {"expectedStoreId": store, "kind": "file", "mime": row["mime"],
+    return {"expectedStoreId": store, "kind": attachment_input_kind(row), "mime": row["mime"],
             "name": pathlib.PurePosixPath(row["relpath"]).name,
             "source": f"ouroboros-task-input:{task_id}/{row['relpath']}",
             **({"lifetime": "managed"} if managed else {}),
@@ -499,7 +514,8 @@ def _request_for(task_id: str, store: str, row: Dict[str, Any], managed: bool) -
 
 
 def _input_identity(row: Dict[str, Any]) -> Dict[str, Any]:
-    return {name: row[name] for name in ("relpath", "ordinal", "label", "sha256", "size", "mime") if name in row}
+    return {**{name: row[name] for name in ("relpath", "ordinal", "label", "sha256", "size", "mime") if name in row},
+            "kind": attachment_input_kind(row)}
 
 
 def _outcome_unknown(key: str, cause: str, status_code: int = 0) -> Exception:
@@ -593,6 +609,16 @@ def _resource(answer: Dict[str, Any]) -> Dict[str, Any]:
     return {name: answer["resource"][name] for name in _RESOURCE_FIELDS if name in answer["resource"]}
 
 
+def _check_import_recipient(gateway: Any, record: Dict[str, Any]) -> None:
+    """A live trust change after capability discovery or upload reservation cannot authorize the next write."""
+    if callable(admit := getattr(gateway, "admit_new", None)):
+        admit()
+    if (gateway.store_identity != record["store_id"]
+            or not _same_import_recipient(record, _bound_engine(gateway))):
+        raise _refusal("document_import_recipient_mismatch", "The import recipient changed before delivery; "
+                       "no further attachment data was sent and nothing was started.")
+
+
 def _import(gateway: Any, drive: pathlib.Path, task_id: str, store: str, row: Dict[str, Any],
             new_intent: str, first_start: bool = False, managed: bool = False) -> Dict[str, Any]:
     from ouroboros.contracts.task_contract import normalize_engine_import_receipts
@@ -611,6 +637,10 @@ def _import(gateway: Any, drive: pathlib.Path, task_id: str, store: str, row: Di
             raise _refusal("document_import_custody_unavailable",
                            f"This task's import records could not be read: {type(exc).__name__}") from exc
         receipts = normalize_engine_import_receipts(row.get("engine_imports"), row)
+        if row.get("engine_import_unavailable") and record is None and not new_intent:
+            raise _refusal("document_import_custody_unavailable", f"The parent import history for {row['relpath']} "
+                           "was unreadable at copy time. Reuse would risk creating another resource; "
+                           "attachment_import='new' explicitly starts another import.")
         data, origin, superseded, intent = None, "replayed", "", None
         # A saved first-start intent begins only an input's first import here; an input with a record (from
         # that intent or any of the task's own starts) keeps its key, and only an explicit new supersedes it.
@@ -658,10 +688,13 @@ def _import(gateway: Any, drive: pathlib.Path, task_id: str, store: str, row: Di
         fresh = record.get("state") == "minted"
         if fresh:
             data = data if data is not None else _retained_bytes(row)
+            _check_import_recipient(gateway, record)
             _emit(drive, DOCUMENT_IMPORT_SENDING, facts, required=True)
         answer = _post(gateway, drive, facts, record, fresh)
         if answer["state"] == "open":
-            _put(gateway, answer["uploadId"], data if data is not None else _retained_bytes(row), row)
+            data = data if data is not None else _retained_bytes(row)
+            _check_import_recipient(gateway, record)
+            _put(gateway, answer["uploadId"], data, row)
             # The binding and PUT were accepted: refusal of this later lookup cannot undo
             # their effects or turn the release obligation back into an unsent intent.
             answer = _post(gateway, drive, facts, record, False)
@@ -683,6 +716,7 @@ def _import(gateway: Any, drive: pathlib.Path, task_id: str, store: str, row: Di
         resource = _resource(answer)
         _emit(drive, DOCUMENT_IMPORT_OBSERVED, {**facts, "state": "ready", "resource": resource}, required=False)
     return {"path": row["relpath"], "label": str(row.get("label") or ""), "mime": row["mime"], "size": row["size"],
+            "kind": attachment_input_kind(row),
             "sha256": row["sha256"], "store_id": store, "import_key": record["import_key"],
             "resource_id": resource["resourceId"], "origin": origin, **({"superseded": superseded} if superseded else {})}
 

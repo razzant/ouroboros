@@ -1,4 +1,5 @@
-"""Main loop fixture shared by the authored-view and first-request consumers."""
+"""Main loop fixtures: the loop itself, for the authored-view and first-request consumers, and the context a forced last
+answer is priced and sent from."""
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -15,6 +16,15 @@ from tests._context_fit_fixtures import _plan
 def call(name, arguments, identifier):
     return {"role": "assistant", "content": "", "tool_calls": [{"id": identifier, "type": "function",
         "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+
+
+def _forced_ctx(client, root, model):
+    return SimpleNamespace(
+        tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, context_fit_plan=None, model_turn_state=None)),
+        llm=client, messages=[{"role": "user", "content": "finish the report"}], active_model=model,
+        tool_schemas=None, active_effort="high", max_retries=1, drive_logs=root / "logs", task_id="processing",
+        round_idx=3, event_queue=queue.Queue(), accumulated_usage={}, task_type="task", active_use_local=False,
+        deadline_ts=None, model_role=""), loop
 
 
 @pytest.fixture

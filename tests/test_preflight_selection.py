@@ -71,12 +71,12 @@ def test_real_selected_run_records_inventory_and_cannot_qualify_managed_update(c
 
 
 @pytest.mark.skipif(not _usable_node(), reason="no Node.js >= 20.11 here, so the Node lane cannot run")
-def test_a_server_change_runs_the_node_floor_never_a_red_web_test_beside_it_and_its_proof_binds_the_six(candidate,
-                                                                                                       monkeypatch):
-    """#5253 over the real gate and ``preflight_test_workload``: the base carries the six Node floor tests and a red
-    seventh web test, the candidate changes one ordinary server file. The selected run is green because its Node lane
-    ran the floor alone; its proof binds those six (a workload naming every web test, or a lane running them, would
-    run the seventh red or fail the scope match), the disclosure and the reviewer exhibit name the floor, and the
+def test_a_server_change_runs_the_node_floor_never_a_red_web_test_beside_it_and_its_proof_binds_the_floor(candidate,
+                                                                                                         monkeypatch):
+    """#5253 over the real gate and ``preflight_test_workload``: the base carries the Node floor and one other,
+    failing web test. The candidate changes one ordinary server file. The selected run is green because its Node lane
+    ran the floor alone; its proof binds the floor (a workload naming every web test, or a lane running them, would
+    run the red one or fail the scope match), the disclosure and the reviewer exhibit name the floor, and the
     unchanged candidate reuses the proof without starting a lane."""
     from ouroboros import preflight_receipts
 
@@ -94,7 +94,7 @@ def test_a_server_change_runs_the_node_floor_never_a_red_web_test_beside_it_and_
     assert pr.run_hermetic_pytest(ctx.repo_dir, ctx=ctx, selected=True, phase=pr.PRE_COMMIT_PHASE) is None
     proof = ctx._preflight_test_proof
     assert proof.selection.changed == ("leaf.py",) and proof.selection.node_tests == tuple(floor)
-    assert proof.workload[4][1] == tuple(floor)  # what the proof covers: the floor, never the seventh
+    assert proof.workload[4][1] == tuple(floor)  # what the proof covers: the floor, never the red one
     row = ctx._preflight_test_disclosure
     assert (row["action"], row["tier"], row["node_tests"]) == ("created", "selected", floor)
     exhibit = preflight_receipts.execution_exhibit(ctx)

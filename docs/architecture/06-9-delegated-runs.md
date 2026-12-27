@@ -70,7 +70,7 @@ A decision that ends a task asks its runs to stop too. An accident that ends the
 
 **A run found after a Resume.** If my human resumed a task although one of its starts was lost, and the run is later found at work, it goes on as the task's run, but the work is paused again (§6.8). `started_uncustodied` means that the engine accepted a start the host could not record, so I stay with that run to its end.
 
-Code: `delegate_resume.py` (a run found late), `delegate_workspace_hold.py` (who still uses a folder).
+Code: `delegate_resume.py` (a run found late), `delegate_workspace_hold.py` (one lock for registering and releasing folders).
 
 ### Nanny verbs and continuation
 

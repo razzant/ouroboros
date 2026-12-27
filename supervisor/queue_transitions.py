@@ -600,6 +600,10 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         if refusal := release_refusal(observed_control_stop(
                 q.DRIVE_ROOT, task, budget=q.BUDGET_ROOT_FENCES), resume_author()):
             return refusal
+        if resume_author().get("actor") == "host":  # the monthly limit's own press: the sum may be gone since its look
+            from supervisor.month_return import still_due
+            if not still_due(q, task):
+                return {"ok": False, "error": "selection_authority_changed"}
         pause = task.get("_budget_pause") if isinstance(task.get("_budget_pause"), dict) else None
         if pause and pause.get("exact_continuation"):
             if task is not located or (task != located_state and not confirmed_during_resume_observation(
@@ -685,11 +689,12 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             return select_held_budget_row(q, task, hold, selected_by=selected_by, observation=observation, current=current)
         else:
             from ouroboros.presence_carrier import owner_resume_lift
+            from supervisor.budget_resume_unstarted import end_queue_pause
             if refusal := owner_resume_lift(task, result_root):  # the owner's Resume of a moved Presence turn (#2566)
                 return refusal
             resumed_at = utc_now_iso()
             prior_pause = dict(pause)
-            task.pop("_budget_pause", None)
+            end_queue_pause(task)
             task.pop("_budget_pause_hold", None)
             clear_refusal(task)
             if budget_resume_dispatch_allowed(q, task) is False:  # dispatch's own check: only a stale choice leaves

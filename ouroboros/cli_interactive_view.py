@@ -15,6 +15,7 @@ from textwrap import fill
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from ouroboros import cli_interactive_wire as wire
+from ouroboros.attachment_access_rows import lines as access_lines
 
 if TYPE_CHECKING:
     from prompt_toolkit.document import Document
@@ -27,8 +28,8 @@ PromptUpdate = Callable[[], tuple[str, PromptContext, tuple] | None]
 _UNSAFE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
 # The terminal sets its own background. Use its readable foreground for System text on either theme.
 _STYLES = {"owner": "1;34", "mind": "1;38;5;168", "system": "1", "strong": "1", "accent": "38;5;161"}
-MEDIA_DELIVERY = ("Ordinary messages share PDF, audio and video as file references. "
-                  "An addressed /reply can send the original to the task’s model if it supports that format.")
+MEDIA_DELIVERY = ("PDF, audio and video go to this room’s model as they are when it takes that format, "
+                  "with /reply to the task’s model. Otherwise the model gets a file reference.")
 ATTACH_HELP = f"Copies the file to this server immediately. {MEDIA_DELIVERY}"
 HELP = f"""Enter sends, even while work runs.
 Alt+Enter, Ctrl+J or final \\: new line
@@ -652,9 +653,11 @@ class Terminal:
             return False
 
         limitation = ""
+        authored = role not in ("user", "system")  # only an answer's words carry what its model received
         if role == "system" and row.get("system_type") == "project_completion_summary":
             answer = row.get("completion_answer")
             if isinstance(answer, str) and answer.strip():
+                authored = True  # a Project's final answer mirrored into Main; a status-only row stays quiet
                 project = one(row.get("target_label") or row.get("project_name"))
                 tone, label, text = "mind", f"Ouroboros · {project}" if project else "Ouroboros", answer
                 notice = wire.mapping(row.get("completion_notice"))
@@ -674,6 +677,8 @@ class Terminal:
         if source.get("snippet"):
             text = f"Reply to {one(source.get('author_label') or 'a message')}: {one(source['snippet'])}\n{text}"
         self.say(f"\n{label}: {text}".rstrip(), tone)
+        for line in access_lines(row.get("attachment_access"), include_whole=True) if authored else ():
+            self.say(line, "system")  # what the answer's model received of the owner's files, under its words
         self.show_presence_source(row)
         if isinstance(limitation, str) and limitation.strip():
             self.say(f"System: {limitation}", "system")

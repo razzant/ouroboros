@@ -632,8 +632,9 @@ def budget_remaining(
     ``projection`` is an optional pre-computed global usage projection (same limit and drive
     root) so a caller that already replayed the ledger — e.g. ``/api/state`` — does not replay
     it again. It is accepted only when its ``limit_usd`` is exactly the unrounded ``max(0.0, limit)``
-    ``usage_projection`` stamps for the limit this call resolved; any other value, however close,
-    falls through to the read below.
+    ``usage_projection`` stamps for the limit this call resolved, and its ``period`` the month that
+    limit counts now (none without a monthly limit); any other value, however close, falls through
+    to the read below.
 
     ``display_only`` reads published usage within the display allowance, with no exact retry.
     Otherwise ``allow_stale`` is a loop-thread pre-check: it rides the
@@ -641,13 +642,13 @@ def budget_remaining(
     attempt still passes ``reserve_attempt``): an answer at or below ``refuse_below`` and a cold
     memo are decided on the exact locked read; a passed ``projection`` is display, never re-read.
     """
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.settings_setup_contract import limit_identity
 
-    total = resolve_total_budget_usd()
+    total, month = limit_identity()
     if total is None:
         return float('inf')
     root = DRIVE_ROOT if drive_root is None else drive_root
-    if projection is not None and projection.get("limit_usd") != max(0.0, total):
+    if projection is not None and (projection.get("limit_usd"), projection.get("period", "")) != (max(0.0, total), month):
         projection = None
     try:
         if projection is None:
@@ -1305,6 +1306,22 @@ def _token_text(value: Any, form: str = "{}", unknown: str = "unknown") -> str:
     return unknown if value is None else form.format(int(value))
 
 
+def _month_status(limit: float) -> str:
+    """The monthly limit in one line: its month, when it starts over and, while there is a pace, how long it lasts."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from ouroboros.usage_days import month_facts
+
+    facts = month_facts(DRIVE_ROOT)
+
+    def day(name: str) -> str:
+        return datetime.fromisoformat(facts[name]).astimezone(ZoneInfo(facts["zone"])).date().isoformat()
+
+    lasts = f", lasts until about {day('lasts_until')}" if facts["lasts_until"] not in (None, facts["resets_at"]) else ""
+    return f"budget_month: ${limit:.2f} for {facts['key']}, starts over {day('resets_at')} ({facts['zone']}){lasts}"
+
+
 def status_text(workers_dict: Dict[int, Any], pending_list: list,
                 running_dict: Dict[str, Dict[str, Any]]) -> str:
     """Build status text from worker and queue state."""
@@ -1358,9 +1375,9 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
             lines.extend([f"  - {d}" for d in details])
     if running_dict and busy_count == 0:
         lines.append("queue_warning: running>0 while busy=0")
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.settings_setup_contract import limit_identity
 
-    limit = resolve_total_budget_usd()  # one read for every line below; None: the owner set no limit
+    limit, month = limit_identity()  # one read for every line below; None: the owner set no limit
     accounting_available = True
     try:
         from ouroboros.usage_accounting import usage_breakdown, usage_projection
@@ -1377,7 +1394,7 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
         open_holds = uncounted_money_text(ledger_projection)  # each uncounted part by its ledger name (P8)
         pct = (spent / limit * 100.0) if limit is not None and limit > 0 else 0.0  # a share needs a positive limit
         remaining_text = (  # no limit is named as such, never "$inf"
-            f"${float(ledger_projection.get('remaining_known_usd') or 0.0):.0f}"
+            f"${float(ledger_projection.get('remaining_known_usd') or 0.0):.{2 if month else 0}f}"
             if limit is not None
             else "no limit"
         )
@@ -1389,7 +1406,7 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
         accounting_available = False
         spent = pct = remaining_text = open_holds = None
         spent_calls = prompt_tokens = completion_tokens = cached_tokens = None
-    lines.append("budget_total: no limit" if limit is None else f"budget_total: ${limit:.0f}")
+    lines.append("budget_total: no limit" if limit is None else _month_status(limit) if month else f"budget_total: ${limit:.0f}")
     if not accounting_available:
         lines.append("accounting: unavailable (physical-attempt ledger read failed; dispatch is fail-closed)")
         lines.append("budget_remaining: unavailable")
@@ -1406,6 +1423,7 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
             lines.append(f"spent_usd: ${spent:.2f}")
         if open_holds:
             lines.append(f"not counted as spending: {open_holds}")
+        lines.extend(["all time:"] if month else [])  # the calls, tokens and breakdowns below never start over
         lines.append(f"spent_calls: {spent_calls}")
         lines.append(
             f"prompt_tokens: {prompt_tokens}, completion_tokens: {completion_tokens}, "

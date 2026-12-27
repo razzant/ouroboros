@@ -429,6 +429,25 @@ def test_a_slow_uploads_picture_reaches_every_surface_once_and_a_late_one_on_joi
         hub.close("fixture_cleanup")
 
 
+def test_a_surface_that_joins_while_a_tool_runs_is_told_so():
+    """The second window of a call shows the running tool as the first one does; one that ended is no news to it."""
+    hub = LiveCallHub(cp.CallSpec("synthetic-activity", 1, "synthetic", "synthetic"), rates=(24000, 24000))
+
+    def joined(peer_id):
+        hub.join(cp.PeerInfo(peer_id, cp.PEER_OWNER, True, True), 24000)
+        messages = [json.loads(text) for text in iter(lambda: hub.next_outgoing(peer_id), None)]
+        return [message for message in messages if message["type"] == "activity"]
+
+    try:
+        assert joined("owner") == []
+        hub.send_activity("working", "Reading a file")
+        assert joined("late") == [{"type": "activity", "activity": "working", "label": "Reading a file"}]
+        hub.send_activity("idle")
+        assert joined("later") == []
+    finally:
+        hub.close("fixture_cleanup")
+
+
 def test_the_video_status_is_a_published_server_message():
     from ouroboros.gateway.call_contracts import socket_contract
 

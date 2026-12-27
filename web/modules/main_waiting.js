@@ -31,7 +31,7 @@ import { dayHeading, formatMsgTime } from './utils.js';
 import { showToast } from './toast.js';
 import { currentLanguage, fmt, patchChromeAttribute, tx, withPassiveLookups } from './i18n.js';
 import { normalizeConsciousness } from './consciousness_api.js';
-import { allowanceHold, heldWake, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
+import { allowanceHold, heldWake, monthRules, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
 import { verifiedRunTitle, workTitle } from './task_episodes.js';
 
 const GLYPH = QUESTION_ICON.replace('<svg ', '<svg class="chat-question-nav-glyph" ');
@@ -52,6 +52,7 @@ const REASONS = { budget: 'Paused at the spending limit. Change the limit if nee
 // The spending limit named, where the same body proves which one held its own wake: the past stop, then what the same
 // body's budget says now (raising it is the step only while nothing is left).
 const TOTAL_BUDGET_REASON = 'Paused when the total budget was spent.';
+const MONTH_REASON = 'Paused when the spending limit was reached.';  // the total may have stopped it before a month ruled
 const systemSender = () => tx('System', 'chat.sender.system');
 
 // The wake the same body names as held: at its daily share, what its Resume may add (in Costs' words), said beside
@@ -62,8 +63,8 @@ function heldWakeRoom(data) {
     if (!bg || typeof bg !== 'object') return null;
     const wake = normalizeConsciousness(bg, { enabled: data.bg_consciousness_enabled });
     if (!heldWake(wake)) return null;
-    const { available, remaining_known_usd, limit_usd } = data.accounting || {};
-    return { taskId: wake.liveWakeTaskId, wake, accounting: { available, remaining_known_usd, limit_usd } };
+    const { available, remaining_known_usd, limit_usd, month } = data.accounting || {};
+    return { taskId: wake.liveWakeTaskId, wake, accounting: { available, remaining_known_usd, limit_usd, month } };
 }
 
 // A direct Project turn's activity need not carry `cancelable`. Join its queue ordinal to the same read's
@@ -249,6 +250,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
 
     function reasonOf({ row, expired }) {
         const attempt = resumeAttemptWords(row.last_resume);
+        const month = monthRules(row.heldWake?.accounting);
         const budget = row.attention_reason === 'budget' && row.heldWake?.wake.holdCause === 'total_budget';
         const resume = row.attention_reason === 'resume' && row.can_resume === true && row.pause_cause !== 'owner';
         const fallback = Object.hasOwn(REASONS, row.attention_reason) ? tx(REASONS[row.attention_reason])
@@ -257,9 +259,10 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             ? (row.expiredSource ? workLine({ ...row.expiredSource, last_resume: undefined }) : '')
             : resume ? (row.resumeReason?.code === 'technical_pause' && row.resumeReason.text !== 'After a technical problem'
                 ? row.resumeReason.text || '' : reasonText(row.resumeReason))
-                : budget ? [tx(TOTAL_BUDGET_REASON), totalBudgetNow(row.heldWake.accounting).words].filter(Boolean).join(' ') : fallback;
+                : budget ? [tx(month ? MONTH_REASON : TOTAL_BUDGET_REASON), totalBudgetNow(row.heldWake.accounting).words].filter(Boolean).join(' ')
+                    : fallback;
         const head = needs && attempt && !/[.!?…]$/.test(needs) ? `${needs}.` : needs;
-        const room = !expired && allowanceHold(row.heldWake?.wake) ? wakeResumeRoomWords(row.heldWake.wake) : '';
+        const room = !expired && allowanceHold(row.heldWake?.wake) ? wakeResumeRoomWords(row.heldWake.wake, { month }) : '';
         const end = words => words && (/[.!?…]$/.test(words) ? words : `${words}.`);
         return [head, end(room), end(attempt)].filter(Boolean).join(' ');
     }

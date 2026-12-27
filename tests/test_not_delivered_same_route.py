@@ -27,7 +27,8 @@ from ouroboros.loop_llm_call import (RETRY_WALL_EXHAUSTED_KEY, RESTORED_UNKNOWN_
                                      call_llm_with_retry, classify_llm_exception)
 from ouroboros.tools.registry import ToolRegistry
 from tests.test_loop_transport_wait import _counting_chain, _loop_kwargs, _read_network_wait_events, _typed_transport_exc
-from tests._native_model_testing import MODEL, ROUTE, _bounded_creates, _reply, result, setup as setup
+from tests._native_model_testing import (MODEL, ROUTE, _bounded_creates, _pool_quota, _reply, live_wait as live_wait,
+                                         main_call as main_call, result, setup as setup)
 from tests._usage_store_testing import ledger_rows
 
 
@@ -412,6 +413,81 @@ def test_granted_repeat_binds_the_same_account_choice_through_settings_edits(set
         ["continuation_route_moved"] if timing == "backoff" else [])
 
 
+@pytest.mark.parametrize("timing", ["before_send", "backoff"])
+def test_granted_continuation_wakes_route_moved_when_main_moves_to_another_source_with_pin(
+        setup, monkeypatch, loop_env, timing):
+    """After a recovery probe succeeds on Codex, moving Main to Claude Code + a Claude pin must wake with
+    ROUTE_MOVED_WAKE (never raise ConnectionUnavailable) and never dial Codex with Claude's pin."""
+    from datetime import datetime, timezone
+    from ouroboros import config, llm_claudexor
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.utils import atomic_write_json
+
+    CLAUDE_MODEL = "claudexor::claude=claude-opus-5-6"
+    CLAUDE_ROUTE = {"source": "claude", "model": "claude-opus-5-6", "credentialProfileId": "claude-acct"}
+    root, gateway, llm = setup
+    settings = root / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings)
+
+    def save(model_id, pin):
+        atomic_write_json(settings, {"OUROBOROS_MODEL": model_id, "USE_LOCAL_MAIN": False,
+                                    MODEL_ACCOUNTS_KEY: {"main": pin}, "OUROBOROS_MODEL_FALLBACKS": ""})
+
+    save(MODEL, "account-a")
+    old = result(outcome="unknown", problem={"code": "transport_unknown", "message": "Lost provider outcome."})
+    released = result(outcome="failed", problem={"code": "transport_not_delivered", "message": "Upload was not delivered.",
+                                                 "context": {"generationStarted": False}})
+    failures = (old,) if timing == "before_send" else (old, released)
+    gateway.results = [{**row, "message": None, "usage": None, "cost": None} for row in failures]
+    gateway.results.append(_reply(CLAUDE_ROUTE, {"role": "assistant", "content": "claude answered"}))
+    gateway.dispatch = ["unknown"] + ([] if timing == "before_send" else ["not_started"]) + ["response_received"]
+    _bounded_creates(monkeypatch, gateway, len(gateway.results))
+
+    probed = []
+
+    def catalog(source, account, **_kwargs):
+        probed.append((source, account))
+        active = CLAUDE_ROUTE if source == "claude" else ROUTE
+        return {**active, "observedAt": datetime.now(timezone.utc).isoformat(), "provenance": "provider_http",
+                "models": [{"id": active["model"]}]}
+
+    monkeypatch.setattr(llm_claudexor, "model_catalog", catalog)
+    orig_continue = loop_mod._continue_unknown_transport
+    moved = []
+
+    def continue_then_move(*args, **kwargs):
+        granted = orig_continue(*args, **kwargs)
+        if timing == "before_send" and granted and not moved:
+            save(CLAUDE_MODEL, "claude-acct")
+            moved.append(True)
+        return granted
+
+    monkeypatch.setattr(loop_mod, "_continue_unknown_transport", continue_then_move)
+
+    def wait(sec, wake):
+        loop_env.append(sec)
+        assert len(loop_env) <= 3, "old outage kept waiting after Main moved to Claude"
+        if timing == "backoff" and len(gateway.creates) == 2:
+            save(CLAUDE_MODEL, "claude-acct")
+        return wake()
+
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", wait)
+    monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_args, **_kwargs: (plan, "max"))
+    tools = ToolRegistry(repo_dir=root, drive_root=root)
+    logs = root / "logs"
+    kwargs = _loop_kwargs(logs, tools, [], llm=llm) | {"drive_root": root, "task_id": "task-move"}
+    text, usage, _trace = run_llm_loop(**kwargs)
+
+    assert text == "claude answered"
+    assert moved == ([True] if timing == "before_send" else [])
+    if timing == "before_send":
+        assert probed == [("codex", "account-a"), ("claude", "claude-acct")]
+    uploads = [(p["source"], p["account"]) for p, _ in gateway.uploads]
+    expected_codex = [("codex", {"mode": "pin", "profileId": "account-a"})] * (1 if timing == "before_send" else 2)
+    assert uploads == [*expected_codex, ("claude", {"mode": "pin", "profileId": "claude-acct"})]
+    assert usage["transport_recovery"]["old_outcome"] == "unknown"
+
+
 @pytest.mark.parametrize("different", [
     {"model": "claudexor@other::codex=exact-model"},
     {"model": "claudexor::other-source=exact-model"},
@@ -591,6 +667,328 @@ def test_an_addressed_letter_never_asks_the_held_account_early(setup, monkeypatc
     assert case.sent_at == pytest.approx(sent_at)
     assert asked == [("pin" if account else "auto", account) for account in accounts]
     assert text == "answered" and any("1 lost answer" in line for line in case.notes)
+
+
+def _claim_letter(letter, request, _candidate, reservation):
+    from ouroboros.extension_late_result import VERSION, _binding_path
+
+    letter.claim = {"attempt_id": reservation.attempt_id, "candidate_sha256": request.candidate_raw_sha256}
+    binding = _binding_path(letter.root, letter.ref)
+    binding.write_text(json.dumps({"version": VERSION, "send_claim": letter.claim}), encoding="utf-8")
+    return True
+
+
+@pytest.mark.parametrize("expiry, wait", [
+    ("preparation-check", False), ("preparation-return", True), ("busy-at-recheck", True),
+    ("before-reservation", True), ("before-reservation", False), ("after-claim", True), ("after-claim", False),
+])
+def test_expired_optional_letter_during_message_preparation_gives_way_to_plain_main(setup, monkeypatch, loop_env, expiry, wait):
+    """A letter can expire before any send even when projection returns normally. Main prepares a plain request anew."""
+    from contextlib import nullcontext
+    from contextvars import ContextVar
+    from datetime import datetime, timezone
+
+    from ouroboros import deadline_utils, loop_llm_call, loop_model_call, model_wait, vision_routing
+    from ouroboros.extension_late_result import VERSION, LetterSend, _binding_path, binding_for_report
+    from ouroboros.llm_attempt import require_physical_dispatch_window
+    from ouroboros.store import StoreBusy
+    from ouroboros.task_results import write_task_result
+
+    root, gateway, llm = setup
+    gateway.results = [_reply(ROUTE, {"role": "assistant", "content": "plain Main answered"})]
+    busy = expiry == "busy-at-recheck"
+    _bounded_creates(monkeypatch, gateway, 0 if busy else 1)
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    tools = ToolRegistry(repo_dir=root, drive_root=root)
+    tools._ctx.task_model_override = MODEL
+    now = [float(int(time.time()))]
+    cutoff = now[0] + 5
+    monkeypatch.setattr(deadline_utils.time, "time", lambda: now[0])
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(now[0], timezone.utc))
+    ref = "late-result-" + "a" * 64
+    binding = _binding_path(root, ref)
+    binding.parent.mkdir(parents=True, exist_ok=True)
+    binding.write_text(json.dumps({"version": VERSION, "deadline_at": datetime.fromtimestamp(cutoff, timezone.utc).isoformat()}),
+                       encoding="utf-8")
+    entry = {"text": "A staged late letter."}
+    mail = tools._ctx._late_result_mail = {ref: entry}
+    windows, finished_preparing = [], []
+    caption = ua.PhysicalAttemptCapture(attempt_id="pa-vision-caption", model="vision-model",
+                                        provider="claudexor", state="settled", candidate_measurement_kind="opaque")
+    monkeypatch.setattr(ua, "_LAST_PHYSICAL_ATTEMPT", ContextVar("test_caption_capture", default=None))
+
+    def prepare(rows, *, routing):
+        if (left := model_wait.dispatch_deadline_remaining_sec()) is not None:
+            windows.append(left)
+            assert left == 5 and not ledger_rows(root) and not gateway.uploads
+            if expiry == "before-reservation":
+                # Vision receives its own receipt while preparing the send.
+                ua.adopt_physical_attempt_capture(caption)
+            if expiry not in {"before-reservation", "after-claim"}:
+                now[0] = cutoff  # a catalog or attachment read used the letter's last five seconds
+            if expiry == "preparation-check" or busy:
+                try:
+                    require_physical_dispatch_window()
+                finally:
+                    finished_preparing.append(True)
+        return rows
+
+    if busy:
+        def fence():
+            if finished_preparing:
+                raise StoreBusy("launch authority is unreadable on the Main recheck", reason="unknown")
+            return {}
+
+        monkeypatch.setattr("ouroboros.owner_pause.scope_fence", fence)
+
+    if expiry == "before-reservation":
+        record_request = loop_llm_call.record_main_request
+
+        def record_then_expire(*args, **kwargs):
+            receipt = record_request(*args, **kwargs)
+            if now[0] < cutoff:
+                assert ua.last_physical_attempt_capture() is None and not ledger_rows(root) and not gateway.uploads
+                assert {"role": "user", "content": entry["text"]} in kwargs["send_messages"]
+                now[0] = cutoff  # recording finished; the live dispatch gate must still withhold the letter
+            return receipt
+
+        monkeypatch.setattr(loop_llm_call, "record_main_request", record_then_expire)
+
+    if expiry == "after-claim":
+        def claim_then_expire(letter, *send):
+            _claim_letter(letter, *send)
+            now[0] = cutoff
+            return True
+
+        monkeypatch.setattr(LetterSend, "admit", claim_then_expire)
+
+    monkeypatch.setattr(vision_routing, "prepare_messages_for_send", prepare)
+    monkeypatch.setattr(loop_model_call, "take_letter_send", lambda ctx, **_kw: LetterSend(
+        ctx, root, ref, {}, live_entry=entry, frame=entry["text"]))
+    kwargs = _loop_kwargs(root / "logs", tools, [], llm=llm)
+    if expiry != "preparation-check":
+        write_task_result(root, "task-one", "running")
+    with (nullcontext() if not wait else model_wait.task_model_wait_scope(
+            task={"id": "task-one", "_attempt": 1}, drive_root=root, event_queue=None, worker_slot_held=False)) as waiter:
+        if waiter is not None:
+            waiter.tool_context = tools._ctx
+        if busy:
+            with pytest.raises(model_wait.ModelWaitInterrupted) as ended:
+                run_llm_loop(**(kwargs | {"drive_root": root, "task_id": "task-one"}))
+            assert ended.value.control_reason == "owner_launch_authority_unavailable:unknown"
+        else:
+            text, _, _ = run_llm_loop(**(kwargs | {"drive_root": root, "task_id": "task-one"}))
+
+    assert windows == [5]
+    assert mail == {ref: entry}  # no model inclusion or delivery was credited to the letter
+    assert not {"send_claim", "model_inclusion"}.intersection(binding_for_report(root, ref))
+    if busy:
+        assert not gateway.uploads and ledger_rows(root) == []
+    else:
+        assert text == "plain Main answered"
+        [upload] = gateway.uploaded_bytes
+        assert entry["text"].encode() not in upload
+        assert [row["state"] for row in ledger_rows(root)] == (
+            ["released", "settled"] if expiry == "after-claim" else ["settled"])
+
+
+@pytest.mark.parametrize("pause", [True, False], ids=["owner-pause", "engine-not-dispatched"])
+def test_interrupted_preparation_keeps_optional_letter_staged(setup, monkeypatch, pause):
+    from types import SimpleNamespace
+
+    from ouroboros import loop_llm_call, model_wait
+    from ouroboros.extension_late_result import LetterSend
+
+    root, gateway, llm = setup
+    control = model_wait.ModelWaitInterrupted("owner_pause", role="main")
+    error = control if pause else ClaudexorModelNotDispatched({
+        "code": "daemon_not_answering", "message": "Engine still silent.", "retryable": True}, model_role="main")
+    entry = {"text": "A staged late letter."}
+    tool = SimpleNamespace(_late_result_mail={"letter": entry})
+    letter = LetterSend(SimpleNamespace(tools=SimpleNamespace(_ctx=tool)), root, "letter", {},
+                        live_entry=entry, frame=entry["text"])
+    usage = {}
+
+    def preparation(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(loop_llm_call, "_prepare_main_messages", preparation)
+    monkeypatch.setattr(letter, "dispatch_deadline", lambda: None)
+    _bounded_creates(monkeypatch, gateway, 0)
+
+    def call():
+        return call_llm_with_retry(llm, [{"role": "user", "content": "go"}], MODEL, None, "low", 1,
+                                   root / "logs", "task-one", 1, None, usage, letter_send=letter)
+
+    if pause:
+        with pytest.raises(model_wait.ModelWaitInterrupted) as stopped:
+            call()
+        assert stopped.value is control
+    else:
+        assert call()[0] is None and usage["_last_llm_failure"]["provider_code"] == "daemon_not_answering"
+    assert tool._late_result_mail == {"letter": entry} and letter.claim is None
+    assert not ledger_rows(root) and not gateway.uploads
+
+
+@pytest.mark.parametrize("reason, wait", [
+    ("owner_pause", True), ("cancelled", True), ("owner_launch_authority_unavailable", True),
+    ("deadline", True), ("deadline", False),
+])
+def test_a_released_optional_letter_stays_staged_without_retrying_past_control(setup, monkeypatch, reason, wait):
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from ouroboros import deadline_utils, model_wait
+    from ouroboros.extension_late_result import VERSION, LetterSend, _binding_path, binding_for_report
+    from ouroboros.store import StoreBusy
+    from ouroboros.task_results import write_task_result
+
+    root, gateway, llm = setup
+    ref = "late-result-" + "a" * 64
+    binding = _binding_path(root, ref)
+    binding.parent.mkdir(parents=True, exist_ok=True)
+    binding.write_text(json.dumps({"version": VERSION}), encoding="utf-8")
+    entry = {"text": "A staged late letter."}
+    tool = SimpleNamespace(_late_result_mail={ref: entry})
+    letter = LetterSend(SimpleNamespace(tools=SimpleNamespace(_ctx=tool)), root, ref, {},
+                        live_entry=entry, frame=entry["text"])
+    admitted = []
+    deadline = None
+    if reason == "deadline":
+        deadline = time.time() + 300
+        monkeypatch.setattr(deadline_utils.time, "time", lambda: deadline if admitted else deadline - 300)
+        monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(time.time(), timezone.utc))
+
+    def admit(request, candidate, reservation):
+        _claim_letter(letter, request, candidate, reservation)
+        admitted.append(reservation.attempt_id)  # the control arrives after the claim, before the upload
+        return True
+
+    def fence():
+        if admitted and reason == "owner_launch_authority_unavailable":
+            raise StoreBusy("unable to check the letter send", reason="contention")
+        return {"state": "requested"} if admitted and reason == "owner_pause" else {}
+
+    monkeypatch.setattr("ouroboros.owner_pause.scope_fence", fence)
+    monkeypatch.setattr("ouroboros.cancel_intents.immediate_stop", lambda *_: (
+        {"policy": "immediate"} if admitted and reason == "cancelled" else None))
+    monkeypatch.setattr(letter, "admit", admit)
+    _bounded_creates(monkeypatch, gateway, 0)
+    write_task_result(root, "task-one", "running")
+    with (model_wait.task_model_wait_scope(task={"id": "task-one", "_attempt": 1}, drive_root=root,
+                                           event_queue=None, worker_slot_held=False) if wait else nullcontext()):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as ended:
+            call_llm_with_retry(llm, [{"role": "user", "content": "go"}], MODEL, None, "low", 1,
+                                root / "logs", "task-one", 1, None, {}, letter_send=letter, deadline_ts=deadline)
+
+    assert ended.value.control_reason == reason and not gateway.uploads
+    [row] = ledger_rows(root)
+    assert admitted == [row["attempt_id"]] and row["state"] == "released"
+    assert tool._late_result_mail == {ref: entry} and letter.claim is None
+    assert not {"send_claim", "model_inclusion"}.intersection(binding_for_report(root, ref))
+
+
+def test_unknown_optional_letter_send_keeps_its_claim_and_never_retries(setup, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros.extension_late_result import VERSION, LetterSend, _binding_path, binding_for_report
+
+    root, gateway, llm = setup
+    gateway.results, gateway.dispatch = [result(outcome="unknown")], ["unknown"]
+    _bounded_creates(monkeypatch, gateway, 1)
+    ref = "late-result-" + "a" * 64
+    binding = _binding_path(root, ref)
+    binding.parent.mkdir(parents=True, exist_ok=True)
+    binding.write_text(json.dumps({"version": VERSION}), encoding="utf-8")
+    entry = {"text": "A staged late letter."}
+    tool = SimpleNamespace(_late_result_mail={ref: entry})
+    letter = LetterSend(SimpleNamespace(tools=SimpleNamespace(_ctx=tool)), root, ref, {},
+                        live_entry=entry, frame=entry["text"])
+    monkeypatch.setattr(LetterSend, "admit", _claim_letter)
+    usage = {}
+    answer, _ = call_llm_with_retry(llm, [{"role": "user", "content": "go"}], MODEL, None, "low", 3,
+                                    root / "logs", "task-one", 1, None, usage, letter_send=letter)
+    assert answer is None and usage["_last_llm_error_kind"] == "provider_outcome_unknown"
+    [row] = ledger_rows(root)
+    assert row["state"] == "unresolved" and len(gateway.creates) == 1 and not tool._late_result_mail
+    assert binding_for_report(root, ref)["send_claim"]["attempt_id"] == row["attempt_id"]
+
+
+def _caption_with_receipt(monkeypatch, client):
+    from ouroboros import vision_routing
+
+    captions = []
+    monkeypatch.setattr(vision_routing, "resolve_vision_caption_model", lambda *_args, **_kwargs: "fixture/vision")
+
+    def caption(*args, **kwargs):
+        reply = ua.execute_physical_attempt(
+            ua.AttemptRequest(model="fixture/vision", provider="openai", reservation_usd=0.0, allow_live_fetch=False,
+                              physical_context=ua.current_physical_attempt_context()),
+            lambda: ("A blue circle", {"prompt_tokens": 2, "completion_tokens": 3, "cost": 0.01}),
+            task_receiver=False, extractor=lambda reply: (reply[1], reply[1]["cost"], True))
+        captions.append(ua.last_physical_attempt_capture())
+        return reply
+
+    monkeypatch.setattr(client, "vision_query", caption)
+    return captions
+
+
+def test_a_caption_before_local_size_refusal_does_not_spend_mains_fresh_facts(setup, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros import loop_model_call, vision_routing
+    from tests.test_nano_local_exact import _local_lane, _nano
+
+    root = setup[0]
+    lane = _local_lane(root, monkeypatch)
+    lane["count"] = lambda payload: 15_000  # the serving count leaves less than the 4,096 reply floor
+    monkeypatch.setattr(vision_routing, "get_image_input_mode", lambda: "caption")
+    captions = _caption_with_receipt(monkeypatch, lane["client"])
+    rows = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}}]}]
+    usage = {loop_model_call.FRESH_FACTS_KEY: "still unsent"}
+    prior = ua.last_physical_attempt_capture()
+    with loop_model_call._presend_context_fit(SimpleNamespace(accumulated_usage=usage)) as admit:
+        answer, _ = call_llm_with_retry(lane["client"], rows, "local-model", None, "low", 1, root / "logs",
+                                       "task-one", 1, None, usage, use_local=True, physical_context=_nano(16_384),
+                                       physical_fit_predicate=admit)
+    assert answer is None and not lane["sent"] and "A blue circle" in str(lane["measured"])
+    assert usage[loop_model_call.REFUSED_CANDIDATE_KEY]["input_tokens"] == 15_000
+    [vision] = ledger_rows(root)
+    assert vision["state"] == "settled" and vision["attempt_id"] == captions[0].attempt_id and usage["cost"] == 0.01
+    assert usage.get(loop_model_call.FRESH_FACTS_KEY) == "still unsent"
+    assert ua.last_physical_attempt_capture() is prior
+
+
+def test_pause_after_waiting_mains_caption_keeps_the_two_attempts_separate(main_call, monkeypatch):
+    from ouroboros import model_wait, vision_routing
+    from tests._shared import saved_settings
+
+    ctx, gateway, waiter, *_ = main_call
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL_FALLBACKS="")
+    gateway.results, gateway.dispatch = [_pool_quota()], ["not_started"]
+    _bounded_creates(monkeypatch, gateway, 1)
+    ctx.messages[-1]["content"] = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}}]
+    captions = _caption_with_receipt(monkeypatch, ctx.llm)
+    prior = []
+
+    def wait(_client, error, values):
+        assert error.code == "subscription_window_exhausted"
+        prior.append(ua.last_physical_attempt_capture())
+        return values
+
+    monkeypatch.setattr(waiter, "wait", wait)
+    monkeypatch.setattr(vision_routing, "get_image_input_mode", lambda: "caption" if prior else "off")
+    monkeypatch.setattr("ouroboros.owner_pause.scope_fence", lambda: {"state": "requested"} if captions else {})
+    with pytest.raises(model_wait.ModelWaitInterrupted) as ended:
+        loop_mod._call_round_model(ctx)
+    assert ended.value.control_reason == "owner_pause"
+    assert len(gateway.creates) == len(captions) == len(prior) == 1
+    assert [(row["attempt_id"], row["state"]) for row in ledger_rows(ctx.drive_root)] == [
+        (prior[0].attempt_id, "released"), (captions[0].attempt_id, "settled")]
+    assert ctx.accumulated_usage["cost"] == 0.01
+    assert ua.physical_attempt_capture_from_exception(ended.value) is prior[0]
+    assert ua.current_physical_attempt_drive_root() == ctx.drive_root
 
 
 def test_continuation_retry_respects_the_owner_deadline_and_control(monkeypatch):

@@ -22,7 +22,8 @@ const TONE_ALIASES = Object.freeze({
 });
 const SAFE_FIELD_TYPES = new Set(['text', 'number', 'url', 'email', 'password', 'textarea', 'select', 'checkbox']);
 
-function safeFieldType(value) {
+/** The type a field is drawn and collected as: any other than these is text. */
+export function safeFieldType(value) {
     const type = String(value || 'text').toLowerCase();
     return SAFE_FIELD_TYPES.has(type) ? type : 'text';
 }

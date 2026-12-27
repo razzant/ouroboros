@@ -66,7 +66,7 @@ def _authority_metadata(tx):
 
 
 def _conflict_repo(tmp_path, monkeypatch):
-    """A repo where the official target and a local uncommitted edit collide on a.txt."""
+    """A legacy assisted transaction could merge the dirty snapshot instead of stashing it."""
     repo, head = _init_repo(tmp_path)
     _git(repo, "checkout", "-q", "-b", "remote-sim")
     (repo / "a.txt").write_text("remote change\n")
@@ -81,7 +81,8 @@ def _conflict_repo(tmp_path, monkeypatch):
 
 def test_materialize_sets_merge_head_and_markers(tmp_path, monkeypatch):
     repo, head, plan = _conflict_repo(tmp_path, monkeypatch)
-    assert plan["kind"] == "conflicting", plan
+    # Today's plan fast-forwards after stashing. A legacy resolver must still handle the old snapshot.
+    assert plan["kind"] == "clean" and plan["local_snapshot"] != plan["base_sha"], plan
     ok, msg, _m0 = update_merge.materialize_assisted_merge_live(
         head, plan["local_snapshot"], plan["target_sha"], plan["base_sha"]
     )
@@ -720,7 +721,8 @@ def test_cancelled_resolver_task_done_keeps_event_authority(tmp_path, monkeypatc
     }
 
 
-def test_assisted_objective_is_truthful_for_any_conflict_free_reviewed_merge():
+def test_assisted_objective_never_calls_a_merge_clean_because_nothing_is_unmerged():
+    """No path is unmerged after a mechanical resolution, and after an interrupted attempt that staged its own."""
     from supervisor.update_merge_policy import assisted_objective
 
     objective = assisted_objective({
@@ -728,8 +730,8 @@ def test_assisted_objective_is_truthful_for_any_conflict_free_reviewed_merge():
         "conflict_paths": [],
     })
 
-    assert "merge itself is clean" in objective
-    assert "combines local and official history" in objective
+    assert "clean" not in objective
+    assert f'base="{"b" * 40}"' in objective  # the whole result is compared with the official version all the same
     assert "conflicts are marked" not in objective
     assert "see `git status` for unmerged paths" not in objective
     # No prior rescue on the tx → the objective must not invent one.
@@ -2010,12 +2012,20 @@ def test_boot_rematerialize_rescues_dirty_work_and_points_resolver_at_it(tmp_pat
     it must not lose the pointer), and the resumed resolver's objective points at it.
     A further boot keeps that pointer, because `materialize_assisted_merge_live` sets
     MERGE_HEAD and dirties the tree WITHOUT replaying the rescued edits — dropping the
-    pointer on those two signals would lose the rescue nobody has read yet."""
+    pointer on those two signals would lose the rescue nobody has read yet.
+    Both boots repeat the comparison of the histories that the start saved, and make none."""
     import supervisor.queue as queue
     import supervisor.workers as workers
     from ouroboros.task_results import write_task_result
+    from supervisor.update_merge_policy import duplicate_commit_leads
 
-    repo, head, plan, _tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    repo, head, plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    tx["duplicate_local_commits"] = {
+        "scan": "partial", "matches": [{"sha": plan["base_sha"], "subject": "local a", "kind": "patch"}]}
+    update_merge.write_update_tx(tx)
+    leads = duplicate_commit_leads(tx)
+    monkeypatch.setattr(update_merge, "detect_duplicate_local_commits",
+                        lambda *_a: pytest.fail("a resumed resolver reads the saved comparison"))
     # The interrupted resolver's readable result: the managed resume of the same id.
     write_task_result(git_ops.DRIVE_ROOT, "resolver", "interrupted", admitted_dispatch="possible")
     (repo / "a.txt").write_text("half-finished resolution\n")
@@ -2055,7 +2065,7 @@ def test_boot_rematerialize_rescues_dirty_work_and_points_resolver_at_it(tmp_pat
     assert meta["reason"] == "managed_update_rescue:assisted_rematerialize"  # not rollback:*
     assert captured, "the resumed resolver task must be enqueued"
     assert str(rescue_dirs[0]) in captured[0]["text"]
-    assert "do not run git commands" in captured[0]["text"]
+    assert plan["base_sha"][:12] in leads and leads in captured[0]["text"]
     # Second boot with the merge state intact (has_progress=True). "MERGE_HEAD +
     # dirty" is exactly what the materialize above just produced, and materialize
     # never re-applies the rescued edits — so this state is NOT evidence that the
@@ -2064,7 +2074,7 @@ def test_boot_rematerialize_rescues_dirty_work_and_points_resolver_at_it(tmp_pat
     assert result2.get("resumed") is True, result2
     assert update_merge.read_update_tx()["progress_rescue"]["path"] == str(rescue_dirs[0])
     assert str(rescue_dirs[0]) in captured[-1]["text"]
-    assert "was rescued to" in captured[-1]["text"]
+    assert "was rescued to" in captured[-1]["text"] and leads in captured[-1]["text"]
 
 
 @pytest.mark.parametrize("post_read_outage", [False, True])

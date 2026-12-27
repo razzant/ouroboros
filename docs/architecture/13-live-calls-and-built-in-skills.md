@@ -46,13 +46,15 @@ Code: `live_conversation.py` and `gateway/call_ws.py` (host), `skills/live_conve
 
 ### Keeping a call alive
 
-A call can outlast one connection to its engine. The connection is renewed when, for example, the talk outgrows the engine's window or the engine announces its end. For a fresh one my memory is fitted again.
+A call can renew its connection when, for example, it outgrows the engine's window or the engine gives notice. A fresh connection fits my memory again.
 
-**Overlap.** If the provider allows it, a fresh connection, but not a resumed one, is prepared while the old one still serves, so that nobody hears a pause. Until the next quiet moment, for which there is no time limit, two connections can be open and billed. Before the switch the host checks that the prepared one still matches the talk, the tools and the account.
+**Overlap.** To avoid a pause, providers may let the host prepare a fresh connection (never a resume) while the old one serves. Both can be billed until the next quiet moment, with no time limit. Before switching, the host checks the talk, tools and account still match.
 
 **If a replacement fails,** the old connection as a rule goes on serving with its old tools, and I am told what is missing. A refusal by the host that concerns the whole call, like the spending limit, ends it. If no connection serves and the history does not fit a new one, the call ends with `context_capacity`.
 
-**Lost connections.** A call survives three reconnects in a row without an answer in between, not counting those the engine announced; the next loss ends it with `reconnect_failed`. The same code ends it if no connection serves and the next one cannot be reached. A refusal, a provider error and depleted credit end the call at once, unless they concern only a connection still being prepared.
+**Lost connections.** After three unannounced reconnects without an answer, another loss ends the call with `reconnect_failed`. So does failing to reach a replacement when none serves. Refusal, provider error or depleted credit ends the call at once unless confined to preparation.
+
+**Talk status.** Loss releases Speaking until speech resumes. Late receipts settle costs without ending a newer answer. Joining peers also see work in progress (DESIGN, “Voice controls”).
 
 **My notes in a call.** The notes that concern the call stay in view (§6.15 "Held notes"). New rows of another conversation may go to the vendor only while a note of mine links it to this room. The host checks this before it sends them. A provider skill that declares `LiveSession.checks_rows_at_write` checks once more at the write; any other gets a row that is new to this call only later, with an ordinary request.
 

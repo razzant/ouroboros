@@ -280,7 +280,7 @@ def test_supervisor_reaches_ready_and_real_assignment_while_both_captures_are_bl
     _queue, _state, workers = _install_queue(root, monkeypatch)
     monkeypatch.setattr(server, "_startup_custody_sweep", maintenance._startup_custody_sweep)
     monkeypatch.setattr(server, "_periodic_supervisor_maintenance", maintenance._periodic_supervisor_maintenance)
-    monkeypatch.setattr(server, "_startup_worker_pids", lambda root: set())
+    monkeypatch.setattr(server, "_startup_worker_pids", lambda root: {})
     monkeypatch.setattr(workers, "assign_tasks", worker_assignment.assign_tasks)
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 100)
     monkeypatch.setattr(workers, "repo_writer_task_allowed", lambda task: True)

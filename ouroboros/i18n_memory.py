@@ -420,7 +420,7 @@ def _memory_lock(path: pathlib.Path, *, timeout_sec: float = _MEMORY_LOCK_TIMEOU
     def _held():
         lock_path = path.with_name(path.name + ".lock")
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = acquire_exclusive_file_lock(lock_path, timeout_sec=timeout_sec)
+        fd = acquire_exclusive_file_lock(lock_path, timeout_sec=timeout_sec, recover_released=True)
         if fd is None:
             raise TimeoutError(f"could not lock the translation memory: {lock_path}")
         try:

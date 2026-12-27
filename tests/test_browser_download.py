@@ -529,6 +529,41 @@ def test_receipt_only_recommends_applicable_readers(tmp_path, name, mime, reader
         assert 'read' not in ref
 
 
+@pytest.mark.parametrize('text_spare,files_spare,options', [
+    (0, 1, {}),  # exactly the text layer's limit
+    (-1, 0, {'pages': '1', 'output': 'images'}),  # a byte past it, exactly the limit for pages as files
+    (-2, -1, None),  # a byte past that
+])
+def test_pdf_receipt_offers_only_what_its_size_admits(tmp_path, monkeypatch, text_spare, files_spare, options):
+    from ouroboros.tools import media
+
+    body = fixture_pdf()
+    text_limit, files_limit = len(body) + text_spare, len(body) + files_spare
+    monkeypatch.setattr(media, '_OCR_PDF_MAX_BYTES', text_limit)
+    monkeypatch.setattr(media, '_PDF_FILES_MAX_BYTES', files_limit)
+    path = tmp_path / 'completed-browser-file'
+    path.write_bytes(body)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / 'data', task_id='a4018005')
+    candidate = browser_download.Candidate(None, ('fixture',), 200, 'application/pdf', len(body), None)
+    report, ref = browser_download.retain(ctx, path, candidate, 'scan.pdf', time.monotonic() + 5, lambda: True)
+    absolute = str(ctx.drive_root / 'task_results' / 'artifacts' / ctx.task_id / ref['path'])
+    suggestions = [line for line in report.splitlines() if line.startswith('extract_')]
+    if options is None:
+        assert not suggestions and 'read' not in ref
+        assert f'refuses files over {files_limit} bytes (FILE_TOO_LARGE)' in report
+    else:
+        assert ref['read'] == {'tool': 'extract_pdf_text', 'arguments': {'path': absolute, **options}}
+        assert len(suggestions) == 1 and ('output="images"' in suggestions[0]) == bool(options)
+        assert (f'the text layer of files over {text_limit} bytes' in report) == bool(options)
+    # The real handler draws the same two lines; no page renderer is needed to see which call it admits.
+    registry = ToolRegistry(ctx.repo_dir, ctx.drive_root)
+    registry.set_context(ctx)
+    text = registry.execute_result('extract_pdf_text', {'path': absolute})
+    pictures = registry.execute_result('extract_pdf_text', {'path': absolute, 'pages': '1', 'output': 'images'})
+    assert ('FILE_TOO_LARGE' in text.text) == (options != {}), text.text
+    assert ('FILE_TOO_LARGE' in pictures.text) == (options is None), pictures.text
+
+
 @pytest.mark.parametrize('mime,raw,readable', [
     ('text/plain; boundary=x; Charset="UTF-16"', 'A short note.\n'.encode('utf-16'), False),
     ('text/plain; charset=utf-16le', 'A short note.\n'.encode('utf-16le'), False),
@@ -748,12 +783,9 @@ def test_direct_download_retention_and_readers(tmp_path, monkeypatch, local_docu
         ref = result.meta['browser_download_source']
         assert ref['path'] == path.relative_to(root).as_posix()
         assert (ref['sha256'], ref['size']) == (content_hash, len(content))
-        readers[path] = ref.get('read')
-        if readers[path] is None:
-            assert 'PDF retained whole;' in result.text and 'FILE_TOO_LARGE' in result.text
-        else:
-            assert readers[path]['tool'] + '(' in result.text
-            assert readers[path]['arguments']['path'] == str(path)
+        readers[path] = ref['read']
+        assert readers[path]['tool'] + '(' in result.text
+        assert readers[path]['arguments']['path'] == str(path)
         return path
 
     def check_original_document(outcome):
@@ -855,7 +887,8 @@ def test_direct_download_retention_and_readers(tmp_path, monkeypatch, local_docu
         before = own_sources(root)
         assert before == {direct, text, recovered, large, *legacy}
         assert not own_sources(drive / 'task_results' / 'artifacts' / 'a4018000')
-        assert readers[large] is None
+        assert readers[large] == {'tool': 'extract_pdf_text',
+                                  'arguments': {'path': str(large), 'pages': '1', 'output': 'images'}}
 
         normal = browser_policy.browser_url_block_reason
 

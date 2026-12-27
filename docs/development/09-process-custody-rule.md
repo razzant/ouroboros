@@ -8,7 +8,7 @@ Read this before you start or end a process, or change a shutdown, a Restart, Pa
 
 **Choose the way to start by who waits for the process.**
 
-- **Nobody waits, or the wait has no limit.** `spawn_supervised` writes the process into the ledger, `state/process_ledger.jsonl`. A sweep ends what has lost its owner, by the `scope` you give: `task` after the task that `owner_task_id` names, `session` and every `task` at the next start of the server, `daemon` never, except a skill companion, which the next server ends. Where your own code starts the process, call `record_process` as soon as you have its number (PID).
+- **Nobody waits, or the wait has no limit.** `spawn_supervised` writes the process into the ledger, `state/process_ledger.jsonl`. A sweep ends what has lost its owner, by the `scope` you give: `task` after the task that `owner_task_id` names, `session` and every `task` at the server's next start, `daemon` never, except a skill companion, which the next server ends. After your own `Popen`, call `record_process` at once. A `multiprocessing` child calls it itself before any work, because the number (PID) its parent holds may already be a stranger's, whatever `is_alive()` says.
 - **The call waits, but a Stop must reach the process.** See "Commands that a call waits for".
 - **The call waits for a limited time and itself ends the process on every failure.** A plain `Popen` is enough.
 

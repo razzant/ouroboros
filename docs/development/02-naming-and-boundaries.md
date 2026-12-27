@@ -174,7 +174,7 @@ Tests: `tests/test_image_capability_contract.py`, `tests/test_model_name_invaria
 |---|---|
 | what the image APIs take and return ([contracts](../IMAGE_GENERATION.md#direct-api-contracts)) | `tools/imagegen.py`, `gateways/image_api.py` |
 | the same for video | `gateways/video_api.py` |
-| size, number and formats of pictures | `vision_image_limits.py` |
+| picture limits and which adapters carry original audio, PDF or video | `vision_image_limits.py` |
 | length of a DeepSeek Search query | `gateways/search_api.py` |
 | tool schemas and efforts a provider takes | `provider_models.py` |
 | old spellings of ids, former defaults | `provider_models.py`, `server_runtime.py` |
@@ -185,6 +185,7 @@ Tests: `tests/test_image_capability_contract.py`, `tests/test_model_name_invaria
 | Ollama and local reply grammars | `llm_ollama_wire.py`, `local_reply_grammar.py` |
 | where a cached prefix may end | `llm_attempt.py` |
 | Codex: a cached prefix shared by conversations | `llm_claudexor.py` |
+| Claude Code: its cache marks and how far back they reach | `claudexor_model_source.py` |
 | live tariffs | `pricing.py`, `llm_pricing.py` |
 | DeepSeek: a forced tool call only without thinking | `llm_openai_compatible.py` |
 | when signed reasoning is dropped | `transcript_prefix.py` |

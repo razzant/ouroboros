@@ -39,6 +39,8 @@ test('a typed known prefix loses only its leading mark; everything else stays', 
     assert.equal(hostNoticeDisplayText('♻️ Something new happened.', 'startup_notice'), '♻️ Something new happened.');
     assert.equal(hostNoticeDisplayText('🎉 Restored pending queue from snapshot: 2 tasks.', 'startup_notice'),
         '🎉 Restored pending queue from snapshot: 2 tasks.');
+    // The at-limit pass names the limit in force: both of its openings are known.
+    assert.equal(hostNoticeDisplayText('🚫 The monthly limit is reached. Queued tasks wait.', 'budget_notice'), 'The monthly limit is reached. Queued tasks wait.');
     // A translated sentence (a `tx` type) loses the same mark; the match reads the stored English.
     assert.equal(hostNoticeDisplayText('🧠 Memory: kept.', 'legacy_memory_notice', '🧠 Память: сохранена.'), 'Память: сохранена.');
     assert.equal(hostNoticeDisplayText('🧠 Memory: kept.', 'legacy_memory_notice', 'Память: сохранена.'), 'Память: сохранена.');

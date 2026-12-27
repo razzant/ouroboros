@@ -7,11 +7,9 @@ values: Settings masking keeps key prefixes, and addresses and error bodies are 
 An adapter whose server the operator or a container starts uses the same halves as commands, from
 the checkout's root: ``python -m devtools.benchmarks.common.run_profile render|observe --help``.
 
-Why a document needs more than its deviations: once any settings file exists, the loader reads
-an absent Context mode, round limit, Safety level or task ceiling as an OLDER install's value
-(``settings_scales.EXISTING_DOCUMENT_DEFAULTS``). A ports-only file is enough to turn a fresh
-Low/unlimited/Light profile into Max/200/Full. The compiler carries exactly the values whose
-absence would move the setting in force.
+Even a ports-only file can turn fresh Low/unlimited/Light into legacy Max/200/Full
+(``settings_scales.EXISTING_DOCUMENT_DEFAULTS``). The compiler carries values a first save
+would otherwise change, and persists background coverage separately as ``config.py`` does.
 """
 
 from __future__ import annotations
@@ -47,6 +45,7 @@ from ouroboros.provider_models import (
     resolve_minimax_base_url,
     resolve_zai_base_url,
 )
+from ouroboros.safety_config import OWN_LIFE_COVERAGE_KEY
 from ouroboros.search_sources import is_skill_source
 from ouroboros.server_runtime import apply_runtime_provider_defaults
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS
@@ -333,10 +332,10 @@ def fresh_settings(deviations: Deviations, by_environment: Deviations | None = N
     decided = {key: value for key, (value, _why) in deviations.items()}
     fresh = in_force({}, present=False, environ={})
     marks = {key: value for key, value in fresh.items() if key.startswith("_")}
-    target = in_force({**marks, **decided}, present=False, environ={})
-    document: dict[str, Any] = {}
-    # A carried value can itself seed another one (a saved Safety level seeds the consciousness
-    # level), so repeat until the document stops changing.
+    # First save persists the independent background level even if it agrees with foreground.
+    target = in_force({**marks, OWN_LIFE_COVERAGE_KEY: fresh[OWN_LIFE_COVERAGE_KEY], **decided}, present=False, environ={})
+    document: dict[str, Any] = {OWN_LIFE_COVERAGE_KEY: target[OWN_LIFE_COVERAGE_KEY]}
+    # Carrying one value can move another; repeat until the document stops changing.
     for _ in range(_PASSES):
         landed = landed_document({**target, **document}, view=target, saved=document, decided=decided, environ={})
         if landed == document:
@@ -362,8 +361,7 @@ def fresh_settings(deviations: Deviations, by_environment: Deviations | None = N
                              "same_as_fresh": _same(key, value, fresh.get(key)),
                              "set_by": "environment" if key in by_environment else "settings_file"}
                        for key, (value, why) in sorted(both.items())},
-        # The product derives these from a named choice (Safety also sets the consciousness level, a
-        # connection proposes models), so they differ from a fresh install without being chosen.
+        # The product derives these from named choices (e.g. a connection proposes models).
         "implied_by_deviations": {key: public_value(key, value) for key, value in sorted(target.items())
                                   if key not in both and not key.startswith("_") and fresh.get(key) != value},
         "carried_first_save_values": {key: public_value(key, value) for key, value in sorted(document.items())

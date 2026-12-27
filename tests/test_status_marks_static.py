@@ -85,6 +85,7 @@ warning | web/style.css | .harness-maintenance-notice[data-tone="warn"] | color
 warning | web/style.css | :is(.harness-model-program, .agent-other-programs) [data-tone="warn"] | color
 warning | web/style.css | .message-share-status[data-tone="warn"] | color
 warning | web/style.css | .model-fallback | color
+warning | web/style.css | .msg-attachment-gaps | color
 warning | web/style.css | .msg-attachment-outcome | color
 warning | web/style.css | .new-project-trust-note | background, color
 warning | web/style.css | .skills-skip-glyph | color

@@ -35,7 +35,7 @@ from ouroboros.context_measurement import (
 from ouroboros.context_layout import reference_doc_sections, whole_development_book
 from ouroboros.section_floor import (HostSection, RequiredBookPlacement, _governance_blocks as _section_governance, _system_blocks,
     capture_system_projection, kept_view, predicted_section, projection_fields, redrawn, render_governance, rendered_texts,
-    lowered_maps, replay_book_maps, section_views, with_program_history, yield_for_book)
+    lowered_maps, replay_book_maps, retained_once, section_views, with_program_history, yield_for_book)
 from ouroboros.reference_books import ReferenceBook
 from ouroboros import context_budget, density_identity
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
@@ -522,7 +522,17 @@ def seal_task_transcript(messages: List[Dict[str, Any]], min_prefix_tokens: int 
 
 
 def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Resolve the same effective settings and account identity on success or failure."""
+    """Resolve the same effective settings and account identity on success or failure. A pin of another source sizes as
+    Auto (``lead_fact.named_route_binding``): the send that would carry it refuses, never the view prepared for it."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+
+    try:
+        return _bound_context_route(task)
+    except ConnectionUnavailable:
+        return _bound_context_route({**task, "credential_profile_id": ""})
+
+
+def _bound_context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     from ouroboros.capability_evidence import model_account_options
     from ouroboros.config import runtime_settings
     from ouroboros.gateway.settings import _active_main_route
@@ -537,18 +547,12 @@ def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]
         local_override = box_checked(settings.get("USE_LOCAL_MAIN"))
     route = _active_main_route(settings, model_override=model,
                                use_local_override=None if local_override is None else bool(local_override))
-    from ouroboros.model_slots import task_model_binding
-    role, account = task_model_binding(task, send_route=(route["model"], route["use_local"]), settings=settings)
-    route["model_role"] = role
-    route["options"] = {}
+    from ouroboros.model_slots import prepared_model_binding
+    role, account = prepared_model_binding(task, send_route=(route["model"], route["use_local"]), settings=settings)
+    route.update(model_role=role, options={})
     if route["provider"] == "claudexor":
-        route["options"] = model_account_options(
-            route["model"], role=role, settings=settings,
-            credential_profile_id=account,
-            model_route=task.get("model_route"),
-        )
-        route["account_pin"] = str(model_account_options(route["model"], role=role, settings=settings,
-                                                         credential_profile_id=account)["credential_profile_id"])
+        named = partial(model_account_options, route["model"], role=role, settings=settings, credential_profile_id=account)
+        route.update(options=named(model_route=task.get("model_route")), account_pin=str(named()["credential_profile_id"]))
     from ouroboros.response_limits import bind_context_route
     bind_context_route(route, settings)
     from ouroboros.server_window import bind_native_load
@@ -579,9 +583,7 @@ def resolve_context_fit_route(
                and bool(task.get("model_route_preferred")))
     evidence = probe_context_route(
         DATA_DIR, route, task=task, allow_fetch=allow_fetch,
-        **({"ask": {"source_id": route["options"]["source_id"], "credential_profile_id": route["account_pin"]}}
-           if carried else {}),
-    )
+        **({"ask": {"source_id": route["options"]["source_id"], "credential_profile_id": route["account_pin"]}} if carried else {}))
     if route["provider"] == "claudexor" and getattr(evidence, "account_fingerprint", ""):  # the account receipts name
         route["options"] = {**route["options"], **{key: getattr(evidence, key) for key in (
             "source_id", "credential_profile_id", "account_fingerprint")}}
@@ -1244,8 +1246,9 @@ def build_context_fit_plan(
         return replace(plan, tool_frame=tool_frame), state
 
     saved = (core.held_note_resume or {}).get("tool_frame") if tool_registry is not None else None
-    plan, state = built(saved if saved in TOOL_FRAMES else "")  # another version may have saved a frame I do not know
-    return lighter_start(plan, tool_schemas, tool_registry, lambda frame: built(frame, state)[0])
+    with retained_once():
+        plan, state = built(saved if saved in TOOL_FRAMES else "")  # another version may have saved a frame I do not know
+        return lighter_start(plan, tool_schemas, tool_registry, lambda frame: built(frame, state)[0])
 
 
 def _fitted_start(

@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
     CONFIRMATION_FIELD, PREVIEWED, UNCONFIRMED, blockedChecker, confirmRecipients, mountDisclosure, recipientsOf,
-    withRecipients,
+    mediaSharingChange, mediaSharingWords, readMediaSharing, withRecipients,
 } from '../modules/recipient_disclosure.js';
 import { sendDecision } from '../modules/model_wait.js';
 import { readCompletionAnswer } from '../modules/onboarding_agents_step.js';
@@ -252,6 +252,17 @@ test('an engine\'s page reviews what routes there with no consent and confirms i
     assert.equal(nothing.tone, 'muted');
     assert.equal(saved.length, 1, 'nothing to confirm: nothing is written');
     saved.length = 0;
+    const elsewhere = await reviewEngineSends('orchard', 'Orchard box', { mediaScope: 'vision', save: async (body) => {
+        saved.push(body);
+        throw refusal({ needed: false, fingerprint: '', recipients: [] }, PREVIEWED);
+    }, ask: dialog, doc });
+    assert.deepEqual(elsewhere, { text: 'Vision has no model of its own on this engine.', tone: 'muted' });
+    assert.deepEqual(saved, [{ [CONFIRMATION_FIELD]: { preview: true, engine: 'orchard', media_scope: 'vision' } }],
+        'a press asks again and writes nothing');
+    const unread = await reviewEngineSends('orchard', 'Orchard box', { mediaScope: 'main',
+        save: async () => { throw refusal(PREVIEW, PREVIEWED); }, ask: dialog, doc });
+    assert.equal(unread.tone, 'warn', 'a preview that says neither way is still a failed check');
+    saved.length = 0;
     const cancelled = await reviewEngineSends('orchard', 'Orchard box', { save, ask: async () => false, doc });
     assert.equal(cancelled.text, 'Nothing was changed.');
     assert.equal(saved.length, 1, 'Cancel writes nothing');
@@ -334,4 +345,57 @@ test('a checker moving only to another model of a confirmed provider names that 
     }
     assert.ok(!said.includes('Send its checks there too'));
     assert.deepEqual(view.answer(), { fingerprint: FINGERPRINT, checker: '' });
+});
+
+test('media status comes from its scoped preview, and the same disclosure names the opposite action', async () => {
+    const media = (change) => ({ needed: true, fingerprint: FINGERPRINT, recipients: [
+        { ...recipient, sends: [{ ...sends[0], media: change }] },
+    ] });
+    for (const [change, status, title, action] of [
+        [true, 'Off', 'Allow media sharing', 'Allow sharing'],
+        [false, 'On', 'Withdraw media sharing', 'Withdraw permission'],
+    ]) {
+        const preview = media(change);
+        const requests = [];
+        assert.equal(mediaSharingWords(await readMediaSharing(async (body) => {
+            requests.push(body);
+            throw refusal(preview, PREVIEWED);
+        }, 'main', 'orchard')), `Media sharing · ${status}`);
+        assert.deepEqual(requests, [{ preview: true, engine: 'orchard', media_scope: 'main' }]);
+        assert.equal(mediaSharingChange(preview, 'vision', 'orchard'), null);
+        assert.equal(mediaSharingChange(preview, 'main', 'elsewhere'), null);
+        await confirmRecipients({ preview, doc, dialog: async (options) => {
+            assert.equal(options.title, title);
+            assert.equal(options.confirmLabel, action);
+            // The heading and button already name the act: the line under them says only what Cancel leaves.
+            assert.equal(options.body, 'Nothing is saved until you confirm. Cancel changes nothing.');
+            options.content.mount(new ElementStub('section', doc));
+            return false;
+        } });
+    }
+    for (const bad of [PREVIEW, media('false'), { ...media(false), fingerprint: '' }]) {
+        assert.equal(mediaSharingWords(await readMediaSharing(async () => { throw refusal(bad, PREVIEWED); }, 'main')),
+            'Media sharing · Status unavailable');
+    }
+    // A named engine's empty preview says the choice's model runs elsewhere. Without an engine, as a refusal, in another
+    // shape or as a failed request it stays an unread status.
+    const empty = { needed: false, recipients: [], fingerprint: '' };
+    const read = (preview, code, engine = 'orchard') => readMediaSharing(async () => { throw refusal(preview, code); },
+        'main', engine);
+    assert.equal(mediaSharingWords(await read(empty, PREVIEWED)), 'Media sharing · Not used there');
+    for (const [preview, code, engine] of [[empty, UNCONFIRMED], [empty, PREVIEWED, ''], [{ ...empty, needed: true }, PREVIEWED],
+        [{ ...empty, fingerprint: FINGERPRINT }, PREVIEWED], [{ needed: false, fingerprint: '' }, PREVIEWED]]) {
+        assert.equal(await read(preview, code, engine), null, JSON.stringify([preview, code, engine]));
+    }
+    assert.equal(await readMediaSharing(async () => { throw new TypeError('Failed to fetch'); }, 'main', 'orchard'), null);
+    const refused = refusal(media(false));
+    assert.equal(await readMediaSharing(async () => { throw refused; }, 'main'), null);
+    assert.equal(await readMediaSharing(async () => ({ ok: true }), 'main'), null);
+    await assert.rejects(withRecipients(async () => ({ ok: true }), { mediaScope: 'main' }), /could not be checked/);
+    const receipt = { ok: true, task_id: 'test' };
+    assert.equal(await withRecipients(async () => receipt, { mediaScope: 'work', replay: true }), receipt);
+    let asked = 0;
+    await assert.rejects(withRecipients(async () => { throw refusal(media(true), PREVIEWED); },
+        { mediaScope: 'vision', ask: () => { asked += 1; } }));
+    assert.equal(asked, 0, 'a different scope cannot reach the confirmation button');
 });

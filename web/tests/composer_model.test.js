@@ -198,6 +198,37 @@ test('before Main\'s model is read nothing is named, and a room never borrows an
     m.controls.destroy();
 });
 
+test('the recipient named for an original is the shown choice\'s own, by the host\'s word for it, never the one Main has under that name', async () => {
+    // Main runs the same model name for another recipient: the word typed `main` and the name's bare one are Main's.
+    const own = { kind: 'model', ...route(ASTRA) };
+    const words = { [`${ASTRA}|0|main`]: 'w-main', [`${ASTRA}|0`]: 'w-main' };
+    const r = room({ choice: own });
+    const shown = () => r.controls.model.shownRoute();
+    const read = (projects, more) => r.controls.syncState(r.state({ projects, media_recipients: { ...words, ...more } }));
+    const row = { id: 'p7', chat_id: 7, cognition: COGNITION, model_choice: own };
+    read([]);  // the sidebar's rooms, this one not among them
+    assert.deepEqual(shown(), { ...route(ASTRA), witness: '' }, 'no word of its own yet: none is borrowed');
+    r.controls.syncState({ projects: [row], media_recipients: { [`${ASTRA}|0|model`]: 'w-read' } });  // the room's own read
+    read([]);
+    assert.equal(shown().witness, 'w-read', 'it stands while the state body does not list the room');
+    read([row], { [`${ASTRA}|0|model`]: 'w-listed' });
+    assert.equal(shown().witness, 'w-listed', 'a state body that lists the room answers for it');
+    r.modelAnswer.value = { ok: true, project_id: 'p7', model_choice: { kind: 'model', ...route(GLM) }, choice_token: tokenOf('p7', GLM),
+        media_recipients: { [`${GLM}|0|model`]: 'w-saved' } };
+    r.controls.model.pick(route(GLM));
+    await r.controls.pendingSave();
+    assert.deepEqual(shown(), { ...route(GLM), witness: 'w-saved' }, 'a save names the recipient of the model it saved, before any read');
+    r.modelAnswer.value = null;
+    r.controls.model.pick(null);
+    await r.controls.pendingSave();
+    assert.deepEqual(shown(), { ...route(ASTRA), witness: 'w-main' }, 'following Main, Main\'s own');
+    // An older host types no word: its one word is the name's.
+    const older = room({ choice: own });
+    older.controls.syncState(older.state({ media_recipients: { [`${ASTRA}|0`]: 'w-bare' } }));
+    assert.equal(older.controls.model.shownRoute().witness, 'w-bare');
+    for (const made of [r, older]) made.controls.destroy();
+});
+
 test('closed it always shows the room\'s choice, never a running work\'s model', () => {
     const works = [
         { work_id: 'w1', room: 7, live: true, lead: { model: GLM, use_local: false, basis: 'owner' } },
@@ -266,13 +297,15 @@ test('a press opens the Model sheet over the page, by the composer row; a second
         ['ui-popup model-sheet', 'dialog', 'Model for new work here', true], 'not in the composer\'s flow');
     // In order, each by the classes it must have: the field (the one search capsule) and its help, the list, and the
     // tier strip at its foot.
+    const [recipient, ...fields] = sheet.children;
     const parts = [['chat-model-search', 'ui-search'], ['ui-field-help'], ['model-sheet-list'], ['model-tier']];
-    assert.equal(sheet.children.length, parts.length);
-    parts.forEach((names, at) => names.forEach((name) => assert.ok(sheet.children[at].classList.contains(name), `${at}: ${name}`)));
+    assert.equal(recipient.hidden, true, 'the remote controls are hidden without a server engine here');
+    assert.equal(fields.length, parts.length);
+    parts.forEach((names, at) => names.forEach((name) => assert.ok(fields[at].classList.contains(name), `${at}: ${name}`)));
     assert.equal(r.input().getAttribute('aria-controls'), r.list().id);
     // The help invites, never refuses (owner decision 27.11.2026): the chooser's one sentence, under the field by a
     // stable id of the sheet's own that the field describes itself with.
-    const help = sheet.children[1];
+    const help = fields[1];
     assert.equal(help.textContent, 'You can enter a model ID your source supports.');
     // The overlay's words (web/modules/i18n.js): nothing from the help up is marked for the overlay to leave alone, so
     // they follow the interface language while the sheet is open.
@@ -646,6 +679,12 @@ const remotePreview = (body) => ({ needed: true, fingerprint: FINGERPRINT, recip
         : { scope: 'main_chat', role: 'lead', model: body.model, carries: 'New work in the Main chat' }] }] });
 const remoteWriter = (sent) => async (body) => {
     sent.push(body);
+    if (body.recipient_confirmation?.preview === true) {
+        const recipients = remotePreview(body);
+        recipients.recipients[0].sends[0].media = true;  // adding sharing is available: this scope's current state is Off
+        throw Object.assign(new Error('Preview only.'), { status: 409,
+            body: { ok: false, saved: false, code: 'remote_recipient_preview', recipients } });
+    }
     if (!body.recipient_confirmation) {
         throw Object.assign(new Error('Not confirmed there. Nothing was saved.'), { status: 409,
             body: { ok: false, code: 'remote_recipient_unconfirmed', recipients: remotePreview(body) } });
@@ -661,17 +700,23 @@ const answering = (asked, press = () => true) => async (options) => {
     return press();
 };
 const SCOPES = [['p7', 7, { project_id: 'p7' }, 'p7'], ['', 1, MAIN_CHAT, 'Main chat']];
+const sharingPreviewFor = (body) => ({ ...body, recipient_confirmation: {
+    preview: true, media_scope: body.project_id ? 'room' : 'main_chat',
+} });
 
 test('a sheet with a connected server engine says what a model there carries, in a room and in the Main chat alike', async () => {
     for (const [projectId, chatId] of SCOPES) {
         const plain = room({ projectId, chatId });
         await plain.open();
-        assert.equal(plain.sheet().querySelector('.model-sheet-note'), null, 'no connected server engine: nothing is said');
+        assert.equal(plain.sheet().querySelector('.model-sheet-note').parentElement.hidden, true,
+            'no connected server engine: nothing is said');
         plain.controls.destroy();
         const r = room({ projectId, chatId });
         r.controls.syncState(r.state({ computers: ENGINES }));
         await r.open();
-        assert.equal(r.sheet().querySelector('.model-sheet-note').textContent, ROOM_SERVER_NOTE);
+        const note = r.sheet().querySelector('.model-sheet-note');
+        assert.equal(note.parentElement.hidden, false);
+        assert.equal(note.textContent, ROOM_SERVER_NOTE);
         r.controls.destroy();
     }
 });
@@ -698,8 +743,9 @@ test('a pick of a server engine\'s model asks what goes there and saves it with 
         await r.open();
         await r.take(`route|${VPS_SOL}`);
         assert.equal(await r.controls.model.pendingSave(), false);
-        assert.deepEqual([sent.length, r.toasts.at(-1), r.value(), r.newWork.armed()?.token],
-            [1, ['Nothing was changed.', 'info'], 'gpt-6-astra', tokenOf(projectId, VPS)]);
+        assert.deepEqual([sent, r.toasts.at(-1), r.value(), r.newWork.armed()?.token],
+            [[sharingPreviewFor(body), { ...body, model: VPS_SOL }], ['Nothing was changed.', 'info'],
+                'gpt-6-astra', tokenOf(projectId, VPS)]);
         r.controls.destroy();
     }
 });
@@ -717,7 +763,7 @@ test('a server engine\'s model held without this room\'s own answer is confirmed
         const body = { kind: 'model', model: VPS, use_local: false, ...scope };
         await r.take(`route|${VPS}`);  // the row it stands on, pressed again
         assert.equal(await r.controls.model.pendingSave(), true, 'the model it has now, chosen again, is saved again');
-        assert.deepEqual(sent, [body, { ...body, recipient_confirmation: { fingerprint: FINGERPRINT } }]);
+        assert.deepEqual(sent, [sharingPreviewFor(body), body, { ...body, recipient_confirmation: { fingerprint: FINGERPRINT } }]);
         assert.deepEqual(asked, [['What goes to a server engine', scopeName]]);
         assert.deepEqual([r.value(), r.newWork.armed()], ['gpt-6-astra', null], 'the same choice arms no new task');
         r.controls.destroy();
@@ -765,6 +811,34 @@ test('a room that follows a Main on a server engine pins that model only with it
     assert.equal(await r.controls.model.pendingSave(), true);
     assert.deepEqual([sent.at(-1), asked.length, r.name()], [{ kind: 'main', project_id: 'p7' }, 2, 'Main'], 'following Main asks nothing here');
     r.controls.destroy();
+});
+
+test('changing media sharing alone picks no model: what the next message is sent as and the recent models stand', async () => {
+    for (const [projectId, chatId, scope] of SCOPES) {
+        const sent = [];
+        const r = room({ projectId, chatId, storeOptions: { recents: [route(VPS)] },
+            model: { save: remoteWriter(sent), askRecipients: answering([]) } });
+        await r.open();
+        await r.take(`route|${VPS}`);
+        await r.controls.pendingSave();
+        // Another window moved this chat since: Send still owes this window the word that its pick no longer stands.
+        const moved = { model_choice: { kind: 'model', ...route(VPS_SOL) }, processing_choice: '' };
+        r.controls.syncState(r.state(projectId ? { projects: [{ id: projectId, ...moved }] } : { main_chat: moved }));
+        const armed = { token: tokenOf(projectId, VPS), model: 'gpt-6-astra', changed: true };
+        assert.deepEqual(r.newWork.armed(), armed);
+        await r.open();
+        const recents = r.reads.recents;
+        sent.length = 0;
+        await r.fire(r.sheet().querySelector('.model-sheet-note').parentElement.children[1], 'click', {});
+        assert.equal(await r.controls.model.pendingSave(), true);
+        await flush();
+        const body = { kind: 'model', ...route(VPS_SOL), ...scope };
+        const preview = sharingPreviewFor(body);
+        assert.deepEqual(sent, [preview, { ...body, recipient_confirmation: { fingerprint: FINGERPRINT,
+            media_scope: preview.recipient_confirmation.media_scope } }], 'the model it has, with the answer about sharing');
+        assert.deepEqual([r.newWork.armed(), r.value(), r.reads.recents], [armed, 'gpt-6.1-sol', recents]);
+        r.controls.destroy();
+    }
 });
 
 test('the closed capsule and its name say a server engine\'s computer by its saved name, a rename included, never by its id', () => {
@@ -1120,6 +1194,23 @@ test('the sheet names where Main\'s model is set and its pinned account in Main\
     };
     assert.equal(await lead(pinned), `lead: This model is set in Settings › Models, on its pinned account work. ${OWN_ROUTE}`);
     assert.equal(await lead(unread), FOLLOWS);
+});
+
+test('the account the window names is the one its file\'s recipient was read with, whatever Settings said earlier', async () => {
+    const r = room({ storeOptions: { settings: { OUROBOROS_MODEL_ACCOUNTS: { main: 'work' } } } });
+    const read = (account, word) => r.controls.syncState(r.state({ main_account: account, media_recipients: { [`${ASTRA}|0|main`]: word } }));
+    const named = () => r.rows().find((entry) => entry.key === 'main').facts;
+    read('work', 'w-work');
+    await r.open();
+    await flush();
+    assert.equal(named(), 'Follows Settings › Models · gpt-6-astra · account work');
+    read('home', 'w-home');  // another window moved Main's pin alone: the open sheet says so with the word
+    assert.deepEqual([named(), r.controls.model.shownRoute().witness], ['Follows Settings › Models · gpt-6-astra · account home', 'w-home']);
+    read('', 'w-auto');
+    assert.deepEqual([named(), r.controls.model.shownRoute().witness], ['Follows Settings › Models · gpt-6-astra', 'w-auto']);
+    read(undefined, 'w-older');  // an older host names no account: the settings read for this sheet do
+    assert.equal(named(), 'Follows Settings › Models · gpt-6-astra · account work');
+    r.controls.destroy();
 });
 
 test('the choice current now changes nothing: both a room and the Main chat keep following Main by Main\'s row', async () => {

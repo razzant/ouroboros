@@ -309,6 +309,15 @@ def owed(root, *tasks):
         return set(tasks) & set(txn.set_rows("delegated_runs"))
 
 
+def paid_by_an_earlier_release(root, tid):
+    """It acknowledged a cost debt without stating a due first block, and its later evidence write was lost."""
+    from ouroboros import store
+
+    with store.open_store(root, write=True) as txn:
+        debt = txn.get_row("delegated_runs", tid)
+        txn.put_row("delegated_runs", tid, {key: value for key, value in debt.items() if key != "cost_revision"})
+
+
 def stored_costs(root):
     evidence = load_task_result(root, "task-run-one")["subagent_envelope"]["execution_evidence"]
     receipt = load_task_result(root, "tree")["delegate_terminal_reconciliation"]["owner_stop_children"]
@@ -398,6 +407,360 @@ def test_an_ordinary_cost_unread_at_the_end_is_read_by_a_later_sweep(env, booked
     evidence = load_task_result(booked, "task-run-one")["subagent_envelope"]["execution_evidence"]
     runs = load_task_result(booked, "tree")["delegate_terminal_reconciliation"]["owner_stop_children"]["runs"]
     assert "subscription_cost_unread" not in evidence and "cost_unread" not in runs[0]["accounting"]
+
+
+def nested(root, task_id="task-run-one"):
+    return load_task_result(root, task_id)["subagent_envelope"]["execution_evidence"]
+
+
+def restore(root, **fields):
+    """Put the nested evidence back to an earlier statement, as a lost evidence write leaves it."""
+    envelope = load_task_result(root, "task-run-one")["subagent_envelope"]
+    store_result(root, "task-run-one", subagent_envelope={
+        **envelope, "execution_evidence": {**envelope["execution_evidence"], **fields}})
+
+
+def spill_late(root):
+    """A retry keeps the settled run's whole answer: the task's closing receipt is owed again, its cost is not."""
+    from ouroboros.delegate_output import _stage_full_output
+    from ouroboros.tools.registry import ToolContext
+
+    artifact = _stage_full_output(ToolContext(repo_dir=root, drive_root=root, task_id="task-run-one"), "run-one", "late answer")
+    assert custody.emit(root, custody.OUTPUT_SPILLED, {
+        "run_id": "run-one", "artifact": artifact["source"]["path"], "source": artifact["source"],
+        "sha256": artifact["sha256"], "staged": True, "full_content": True})
+    return artifact["sha256"]
+
+
+def without_ledger(patch):
+    for name in ("read", "hold"):
+        patch.setattr(usage_store, name, lambda *_a, **_k: pytest.fail("money work without a debt"))
+
+
+@pytest.mark.parametrize("stale_counter", [False, True], ids=["receipt-only", "receipt-and-counter"])
+def test_a_late_receipt_keeps_the_corrected_cost_and_reads_no_ledger(reported, monkeypatch, stale_counter):
+    """Custody's settlement event names the estimate for ever, so neither it nor the ledger may answer for a paid cost."""
+    from ouroboros import server_maintenance
+
+    root = reported.root
+    correct(root, listing(root))
+    server_maintenance._reconcile_abandoned_usage(root)
+    assert custody.replay(root)["run-one"].cost_usd == 1.25 and not owed(root, "task-run-one")
+    paid = nested(root)
+    assert paid["subscription_cost_usd"] is None and paid["subscription_cost_partial"] is True
+    if stale_counter:
+        restore(root, delegated_runs_source_unresolved=1)
+    with monkeypatch.context() as patch:
+        without_ledger(patch)
+        digest = spill_late(root)
+    [receipt] = load_task_result(root, "task-run-one")["delegate_terminal_reconciliation"]["terminal_runs"]
+    assert receipt["staged_output"]["sha256"] == digest
+    assert nested(root) == paid and not owed(root, "task-run-one")
+
+
+def test_a_failed_evidence_write_is_retried_without_the_ledger_once_its_cost_is_paid(booked, monkeypatch):
+    from ouroboros import delegate_terminal, store
+
+    before = {"delegated_runs_started": 1, "delegated_runs_settled": 0, "delegated_runs_succeeded": 0,
+              "delegated_runs_failed": 0, "delegated_runs_source_unresolved": 0, "subscription_cost_usd": None,
+              "subscription_cost_estimated": False, "subscription_cost_partial": False}
+    store_result(booked, "task-run-one", subagent_envelope={"execution_evidence": before})
+    correct(booked, listing(booked, ["run-one"]))
+    with monkeypatch.context() as patch:
+        patch.setattr(delegate_terminal, "_rewrite_execution_evidence", unreadable)
+        assert delegate_terminal.refresh_terminal_reconciliation(booked, "task-run-one") is False
+    paid = nested(booked)  # the payment counts the settlement it read, so only the other counters are left to heal
+    assert (paid["delegated_runs_settled"], paid["delegated_runs_failed"], paid["subscription_cost_partial"]) == (1, 0, True)
+    with store.open_store(booked, write=False) as txn:
+        debt = txn.get_row("delegated_runs", "task-run-one")
+    assert debt["closed_runs"] and "cost_revision" not in debt
+    with monkeypatch.context() as patch:
+        without_ledger(patch)
+        assert delegate_terminal.refresh_terminal_reconciliation(booked, "task-run-one") is True
+    evidence = nested(booked)
+    assert (evidence["delegated_runs_settled"], evidence["delegated_runs_failed"]) == (1, 1)
+    assert evidence["subscription_cost_usd"] is None and evidence["subscription_cost_partial"] is True
+    assert not owed(booked, "task-run-one")
+
+
+@pytest.mark.parametrize("run,substrate,cost,partial", [("run-paid", "harness_attempted", 2, False),
+                                                       ("run-one", "native_only", None, True)], ids=["booked", "corrected"])
+def test_a_first_evidence_block_lost_after_its_payment_still_states_the_ledger_cost(
+        booked, monkeypatch, run, substrate, cost, partial):
+    """The payment waits for the block; one an earlier release acknowledged without it leaves the charge to the retry."""
+    from ouroboros import delegate_terminal, store
+    from ouroboros.delegate_terminal import refresh_recently_settled_terminals
+    from supervisor import events_task_done
+
+    tid = f"task-{run}"
+    store_result(booked, tid, actual_substrate=substrate, delegated_runs_started=1, delegated_runs_settled=0)
+    assert correct(booked, listing(booked))["status"] == "applied"
+
+    def busy(*_args, **_kwargs):
+        raise store.StoreBusy("synthetic lost evidence write", reason="contention")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delegate_terminal, "_rewrite_execution_evidence", busy)
+        with pytest.raises(store.StoreBusy, match="lost evidence write"):
+            refresh_recently_settled_terminals(booked, propagate_handoff=True)
+    with store.open_store(booked, write=False) as txn:
+        debt = txn.get_row("delegated_runs", tid)
+    assert set(debt["closed_runs"]) == {run} and debt["cost_revision"]  # nothing is paid before the block is stated
+    assert "subagent_envelope" not in load_task_result(booked, tid)
+    paid_by_an_earlier_release(booked, tid)
+    ledger, reads, read = ledger_rows(booked), [], usage_store.read
+    monkeypatch.setattr(events_task_done, "_refresh_terminal_task_cost", lambda *_a, **_k: pytest.fail("paid twice"))
+    with store.open_store(booked, write=False) as txn:
+        txn_type = type(txn)
+    get_row = txn_type.get_row
+
+    def busy_debt_read(txn, table, key):
+        if (table, key) == ("delegated_runs", tid):
+            patch.setattr(txn_type, "get_row", get_row)
+            raise store.StoreBusy("synthetic unread cost debt", reason="contention")
+        return get_row(txn, table, key)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(txn_type, "get_row", busy_debt_read)
+        assert delegate_terminal.refresh_terminal_reconciliation(booked, tid) is False
+    assert owed(booked, tid) and "subagent_envelope" not in load_task_result(booked, tid)
+    with monkeypatch.context() as patch:
+        patch.setattr(delegate_custody_usage, "_recorded_session_costs", unreadable)
+        assert refresh_recently_settled_terminals(booked) == 1  # only the custody disclosure the failed payment preceded
+    assert load_task_result(booked, tid)["delegate_terminal_reconciliation"]["terminal_runs"]
+    assert owed(booked, tid) and "subagent_envelope" not in load_task_result(booked, tid)
+    with monkeypatch.context() as patch:
+        patch.setattr(usage_store, "read", lambda *a, **k: reads.append(a) or read(*a, **k))
+        assert refresh_recently_settled_terminals(booked) == 1
+    evidence = nested(booked, tid)
+    assert (evidence["subscription_cost_usd"], evidence["subscription_cost_partial"]) == (cost, partial)
+    assert evidence["delegated_runs_settled"] == 1 and "subscription_cost_unread" not in evidence
+    assert len(reads) == 1 and ledger_rows(booked) == ledger and not owed(booked, tid)
+    without_ledger(monkeypatch)
+    assert delegate_terminal.refresh_terminal_reconciliation(booked, tid) is False and nested(booked, tid) == evidence
+
+
+def test_a_result_that_gets_no_evidence_block_reads_no_ledger_without_a_debt(booked, monkeypatch):
+    from ouroboros.delegate_terminal import refresh_recently_settled_terminals
+
+    store_result(booked, "task-run-one", actual_substrate="harness_attempted", delegated_runs_started=1)
+    refresh_recently_settled_terminals(booked)
+    assert not owed(booked, "task-run-one")
+    without_ledger(monkeypatch)
+    spill_late(booked)
+    assert not owed(booked, "task-run-one") and "subagent_envelope" not in load_task_result(booked, "task-run-one")
+
+
+@pytest.mark.parametrize("debt", ["none", "owed"])
+@pytest.mark.parametrize("rewritten", [True, False], ids=["evidence-write", "receipt-only"])
+def test_a_refresh_that_read_no_ledger_keeps_a_newer_unread_mark_and_its_receipt(reported, monkeypatch, debt, rewritten):
+    """Another writer could not read the ledger meanwhile: the older amount is no answer to it, a later sweep is."""
+    from ouroboros import delegate_terminal
+
+    root = reported.root
+    if rewritten:
+        restore(root, delegated_runs_source_unresolved=1)
+    if debt == "owed":
+        owe(root)
+        reported.live.add("task-run-one")
+    record = delegate_terminal._stored_disclosure_matches
+    marked = []
+
+    def unread_meanwhile(*args):
+        if not marked:
+            marked.append(True)
+            restore(root, subscription_cost_usd=None, subscription_cost_partial=True, subscription_cost_unread=True)
+        return record(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delegate_terminal, "_stored_disclosure_matches", unread_meanwhile)
+        spill_late(root)
+    assert marked and nested(root)["subscription_cost_usd"] is None and nested(root)["subscription_cost_unread"] is True
+    assert nested(root)["delegated_runs_source_unresolved"] == 0 and owed(root, "task-run-one")
+    reported.live.clear()
+    delegate_terminal.refresh_recently_settled_terminals(root)
+    assert nested(root)["subscription_cost_usd"] == 1.25 and "subscription_cost_unread" not in nested(root)
+    assert not owed(root, "task-run-one")
+
+
+def test_a_debt_raised_while_one_is_paid_leaves_its_cost_to_its_own_payment(reported, monkeypatch):
+    from ouroboros import delegate_terminal
+    from ouroboros.delegate_custody_current import owe_cost_refresh
+
+    root = reported.root
+    owe(root)
+    restate = correction.restate_stored_session_costs
+
+    def corrected_after(*args, **kwargs):
+        answer = restate(*args, **kwargs)
+        monkeypatch.setattr(correction, "restate_stored_session_costs", restate)
+        assert correct(root, listing(root))["status"] == "applied"
+        owe_cost_refresh(root, "task-run-one")
+        return answer
+
+    monkeypatch.setattr(correction, "restate_stored_session_costs", corrected_after)
+    delegate_terminal.refresh_terminal_reconciliation(root, "task-run-one")
+    assert nested(root)["subscription_cost_usd"] == 1.25 and owed(root, "task-run-one")
+    delegate_terminal.refresh_terminal_reconciliation(root, "task-run-one")
+    assert nested(root)["subscription_cost_usd"] is None and not owed(root, "task-run-one")
+
+
+def test_a_cost_stated_as_unread_is_read_without_a_debt_until_its_write_lands(reported, monkeypatch):
+    from ouroboros import delegate_terminal
+
+    root = reported.root
+    restore(root, subscription_cost_usd=None, subscription_cost_partial=True, subscription_cost_unread=True)
+    assert not owed(root, "task-run-one")
+    for fault, name in ((usage_store, "read"), (delegate_terminal, "_rewrite_execution_evidence")):
+        with monkeypatch.context() as patch:
+            patch.setattr(fault, name, unreadable)
+            assert delegate_terminal.refresh_terminal_reconciliation(root, "task-run-one") is False
+        assert nested(root)["subscription_cost_unread"] is True
+    assert delegate_terminal.refresh_terminal_reconciliation(root, "task-run-one") is True
+    assert nested(root)["subscription_cost_usd"] == 1.25 and "subscription_cost_unread" not in nested(root)
+
+
+def owe(root, task_id="task-run-one"):
+    """Leave the task a custody cost debt, as a settlement raises it."""
+    from ouroboros import store
+
+    with store.open_store(root, write=True) as txn:
+        txn.put_row("delegated_runs", task_id, {**(txn.get_row("delegated_runs", task_id) or {}), "cost_revision": 1})
+
+
+def corrected_everywhere(root):
+    """The whole correction: the ledger rows, then the ordinary cost pass that restates the copies and is paid."""
+    from ouroboros import server_maintenance
+
+    assert correct(root, listing(root))["status"] == "applied"
+    server_maintenance._reconcile_abandoned_usage(root)
+    assert stored_costs(root) == (None, [None, 2])
+
+
+def results(root):
+    return [load_task_result(root, tid) for tid in ("tree", "task-run-one")]
+
+
+@pytest.mark.parametrize("start", ["paid", "unread", "owed"])
+def test_an_evidence_write_keeps_a_cost_corrected_while_it_ran(reported, monkeypatch, start):
+    """The refresh read the estimate before the correction and its cost pass: its write leaves their answer."""
+    from ouroboros import delegate_terminal
+
+    root = reported.root
+    restore(root, delegated_runs_source_unresolved=1, **({
+        "subscription_cost_usd": None, "subscription_cost_partial": True, "subscription_cost_unread": True}
+        if start == "unread" else {}))
+    if start == "owed":
+        owe(root)
+    rewrite = delegate_terminal._rewrite_execution_evidence
+
+    def corrected_first(*args, **kwargs):
+        corrected_everywhere(root)
+        return rewrite(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delegate_terminal, "_rewrite_execution_evidence", corrected_first)
+        assert delegate_terminal.refresh_terminal_reconciliation(root, "task-run-one") is True
+    evidence = nested(root)
+    assert evidence["delegated_runs_source_unresolved"] == 0 and "subscription_cost_unread" not in evidence
+    assert evidence["subscription_cost_usd"] is None and evidence["subscription_cost_partial"] is True
+    assert not owed(root, "task-run-one") and not dirty(reported)
+    after = results(root)
+    without_ledger(monkeypatch)
+    for _sweep in range(2):
+        assert delegate_terminal.refresh_terminal_reconciliation(root, "task-run-one") is False
+    assert results(root) == after
+
+
+@pytest.mark.parametrize("task_id", ["task-run-one", "tree"], ids=["evidence", "wrap-up-receipt"])
+def test_a_restatement_never_overwrites_a_later_correction(reported, monkeypatch, task_id):
+    """It read the estimate, then the correction's own pass restated the copy: nothing is written and it stays owed."""
+    root = reported.root
+    restore(root, subscription_cost_usd=None, subscription_cost_partial=True, subscription_cost_unread=True)
+    audit = load_task_result(root, "tree")["delegate_terminal_reconciliation"]
+    audit["owner_stop_children"]["runs"][0]["accounting"].update(cost_usd=None, cost_unread=True)
+    store_result(root, "tree", delegate_terminal_reconciliation=audit)
+    read = delegate_custody_usage.stated_session_costs
+
+    def corrected_after(*args, **kwargs):
+        costs = read(*args, **kwargs)
+        monkeypatch.setattr(delegate_custody_usage, "stated_session_costs", read)
+        assert costs["run-one"]["cost_usd"] == 1.25
+        corrected_everywhere(root)
+        after.extend(results(root))
+        return costs
+
+    after = []
+    monkeypatch.setattr(delegate_custody_usage, "stated_session_costs", corrected_after)
+    assert correction.restate_stored_session_costs(root, task_id) is False
+    assert results(root) == after
+    assert correction.restate_stored_session_costs(root, task_id) is True and results(root) == after
+
+
+@pytest.mark.parametrize("stated", ["estimate", "unread"])
+@pytest.mark.parametrize("deferral", ["live-owner", "unavailable", "unread-ledger"])
+def test_a_deferred_cost_is_stated_only_by_its_payment(reported, monkeypatch, deferral, stated):
+    """The debt waits: the refresh may heal the counters, but states no cost before the payment and drops none."""
+    from ouroboros import delegate_terminal, store
+    from supervisor import events_task_done
+
+    root = reported.root
+    correct(root, listing(root))
+    restore(root, delegated_runs_source_unresolved=1, **({
+        "subscription_cost_usd": None, "subscription_cost_partial": True, "subscription_cost_unread": True}
+        if stated == "unread" else {}))
+    owe(root)
+    before = nested(root)
+    with monkeypatch.context() as patch:
+        if deferral == "live-owner":
+            reported.live.add("task-run-one")
+        elif deferral == "unavailable":
+            patch.setattr(events_task_done, "_refresh_terminal_task_cost", lambda *_a, **_k: False)
+        else:
+            patch.setattr(delegate_custody_usage, "_recorded_session_costs", unreadable)
+        delegate_terminal.refresh_terminal_reconciliation(root, "task-run-one")
+    healed = deferral != "unread-ledger" and stated == "estimate"  # an unread cost proves nothing to rest on
+    assert nested(root) == {**before, "delegated_runs_source_unresolved": 0 if healed else 1}
+    with store.open_store(root, write=False) as txn:
+        debt = txn.get_row("delegated_runs", "task-run-one")
+    assert debt["cost_revision"] == 1
+    reported.live.clear()
+    assert delegate_terminal.refresh_terminal_reconciliation(root, "task-run-one") is True
+    evidence = nested(root)
+    assert evidence["subscription_cost_usd"] is None and evidence["subscription_cost_partial"] is True
+    assert evidence["delegated_runs_source_unresolved"] == 0 and "subscription_cost_unread" not in evidence
+    assert not owed(root, "task-run-one")
+
+
+def test_evidence_without_a_cost_is_not_rewritten_by_every_refresh(reported):
+    """An old report states no cost at all: a refresh that owes none heals the rest once and mints no cost."""
+    from ouroboros import delegate_terminal
+
+    root = reported.root
+    corrected_everywhere(root)
+    envelope = load_task_result(root, "task-run-one")["subagent_envelope"]
+    bare = {key: value for key, value in envelope["execution_evidence"].items() if not key.startswith("subscription_cost")}
+    store_result(root, "task-run-one", subagent_envelope={
+        **envelope, "execution_evidence": {**bare, "delegated_runs_source_unresolved": 1}})
+    assert delegate_terminal.refresh_terminal_reconciliation(root, "task-run-one") is True
+    assert nested(root) == bare
+    after = results(root)
+    for _sweep in range(2):
+        unchanged = []
+        assert delegate_terminal.refresh_terminal_reconciliation(root, "task-run-one", unchanged=unchanged) is False
+        assert unchanged == ["task-run-one"]
+    assert results(root) == after
+
+
+def test_refresh_clears_unread_even_when_the_amount_is_unchanged(reported):
+    from ouroboros import delegate_terminal
+
+    root = reported.root
+    previous = nested(root)
+    assert previous["subscription_cost_usd"] == 1.25 and not owed(root, "task-run-one")
+    restore(root, subscription_cost_unread=True)
+    assert delegate_terminal.refresh_terminal_reconciliation(root, "task-run-one") is True
+    assert nested(root) == previous
 
 
 def test_a_ledger_waiting_for_its_import_is_unread_and_one_never_kept_has_no_rows(tmp_path):

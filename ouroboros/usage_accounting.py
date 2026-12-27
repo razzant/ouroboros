@@ -38,7 +38,8 @@ from ouroboros.usage_origin import UsageScope
 from ouroboros.usage_store import hold as _locked  # noqa: F401 — the money acquisition primitive
 from ouroboros.zai_chat import interrupted_batch_end, private_batch_diagnostic
 from ouroboros._usage_rows import (  # noqa: F401  (re-exported substrate vocabulary)
-    BINDING_KEYS, REVIEW_ATTRIBUTION_KEYS, _summary, _with_integrity, _with_limit)
+    BINDING_KEYS, REVIEW_ATTRIBUTION_KEYS, _summary, _with_integrity, projection_view)
+from ouroboros.usage_days import month_money
 log = logging.getLogger(__name__)
 __all__ = (
     "AttemptRequest", "AttemptReservation", "BillingAuthorityUnavailable", "BudgetExceeded", "ControlAuthorityUnavailable", "PhysicalAttemptCapture",
@@ -414,9 +415,11 @@ def capture_attempt_ids() -> Iterator[list[str]]:
     try:
         yield bucket
     except BaseException as exc:
-        prior = [str(v) for v in (getattr(exc, "ledger_attempt_ids", None) or []) if v]
+        # An abandoned call names only what may still run (``_usage_wait``); all its attempts stand beside that one.
+        named = "call_attempt_ids" if getattr(exc, "receiver_abandoned", False) else "ledger_attempt_ids"
+        prior = [str(v) for v in (getattr(exc, named, None) or []) if v]
         try:
-            setattr(exc, "ledger_attempt_ids", list(dict.fromkeys([*prior, *bucket])))
+            setattr(exc, named, list(dict.fromkeys([*prior, *bucket])))
         except Exception: pass
         raise
     finally:
@@ -536,14 +539,19 @@ def usage_breakdown(
 
 def usage_writer_snapshot(
     drive_root: pathlib.Path | str | None = None, *, allow_stale: bool = False,
+    limit_usd: Optional[float] = None, month: bool = False,
 ) -> Dict[str, Any]:
     """The compatibility writer's slim read: the global totals it persists, the
     publication marker, the OpenRouter provider bucket its drift check compares
-    and the totals-only money projection, all from ONE store read."""
+    and the totals-only projection of the money the limit in force counts (under
+    ``limit_usd``), all from ONE store read; for ``/api/state`` the ``month``'s
+    facts too (``usage_days.month_of``), of the same reading of its days, so one body names one number."""
     root = _drive_root(drive_root)
     with usage_store.read(root, allow_stale=allow_stale) as txn:
         top, openrouter, marker = txn.bucket("global"), txn.bucket("provider", "openrouter"), txn.marker()
         degraded = usage_store.integrity_degraded(root)
+        facts, money = month_money(txn) if month else ({}, None)
+        projection = projection_view(txn, limit=limit_usd, degraded=degraded, money=money)
     provider = openrouter.render_breakdown() if openrouter.rows else None
     if provider is not None and degraded:
         _with_integrity(provider, True)
@@ -551,7 +559,7 @@ def usage_writer_snapshot(
         **_with_integrity(top.render_breakdown(), degraded),
         "_ledger_high_water_seq": marker,
         "by_provider": {"openrouter": provider} if provider is not None else {},
-        "_usage_projection": _with_integrity(_with_limit(top.render_summary(), None), degraded),
+        "_usage_projection": projection, **({"_month": facts} if month else {}),
     }
 
 

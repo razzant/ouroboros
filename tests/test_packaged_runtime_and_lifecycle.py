@@ -905,6 +905,7 @@ def test_cancelling_a_subagent_rescues_its_partial_result(monkeypatch, tmp_path)
     from ouroboros.task_results import load_task_result
     import supervisor.queue as q
     from supervisor import task_lifecycle, workers
+    from tests.worker_pool_support import double_tree_kill
 
     monkeypatch.setattr(q, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(q, "PENDING", [])
@@ -920,10 +921,7 @@ def test_cancelling_a_subagent_rescues_its_partial_result(monkeypatch, tmp_path)
     worker = types.SimpleNamespace(wid=0, proc=proc, busy_task_id="live-salvage", reaping=False)
     monkeypatch.setattr(workers, "WORKERS", {0: worker}, raising=False)
     monkeypatch.setattr(workers, "respawn_worker", lambda wid, **_kwargs: None, raising=False)
-    monkeypatch.setattr(
-        "ouroboros.platform_layer.kill_pid_tree",
-        lambda *a, **k: state.__setitem__("alive", False),
-    )
+    double_tree_kill(monkeypatch, lambda *a, **k: state.__setitem__("alive", False))
     monkeypatch.setattr(q, "RUNNING", {
         "live-salvage": {
             "task": {"id": "live-salvage", "delegation_role": "subagent"}, "worker_id": 0,
@@ -1006,6 +1004,7 @@ def test_cancelling_a_subagent_preserves_the_full_output_on_the_canonical_drive(
     import supervisor.queue as q
     from supervisor import task_lifecycle, workers
     from tests._cancel_intents_shared import settled_off_loop, stub_worker_retirement
+    from tests.worker_pool_support import double_tree_kill
 
     monkeypatch.setattr(q, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(q, "PENDING", [])
@@ -1028,10 +1027,7 @@ def test_cancelling_a_subagent_preserves_the_full_output_on_the_canonical_drive(
     worker = types.SimpleNamespace(wid=0, proc=proc, busy_task_id=task_id, reaping=False)
     monkeypatch.setattr(workers, "WORKERS", {0: worker}, raising=False)
     stub_worker_retirement(q, workers, monkeypatch)
-    monkeypatch.setattr(
-        "ouroboros.platform_layer.kill_pid_tree",
-        lambda *a, **k: state.__setitem__("alive", False),
-    )
+    double_tree_kill(monkeypatch, lambda *a, **k: state.__setitem__("alive", False))
     monkeypatch.setattr(q, "RUNNING", {
         task_id: {
             "task": {

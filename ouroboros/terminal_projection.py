@@ -84,7 +84,7 @@ def _publication_lock(root: Any, tid: str):
     from ouroboros.install_identity import require_owned_root
     require_owned_root(root)
     path = task_result_path(root, tid, create=False).with_suffix(".projection.lock")
-    fd = acquire_exclusive_file_lock(path, timeout_sec=0.01, poll_sec=0.005)
+    fd = acquire_exclusive_file_lock(path, timeout_sec=0.01, poll_sec=0.005, recover_released=True)
     try:
         yield fd is not None
     finally:

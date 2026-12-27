@@ -174,7 +174,7 @@ def test_a_start_refused_for_its_working_folder_says_so_and_offers_no_other_mode
     from ouroboros.subagents import SubagentExecutorResolution
 
     rows = [{"subagent_id": "helper-b", "route_kind": "agent_session", "target_id": "agy=model-b"}]
-    detail = "Could not enter the workspace fence: the lock was not free in time. Nothing was sent."
+    detail = "Could not take the lock for registering this folder: the lock was not free in time. Nothing was sent."
     monkeypatch.setattr(runtime, "exact_start", lambda _ctx, _prompt, _spec: _fail(
         "delegate_start", reason, detail, definitely_unrun=True, workspace_unprepared=True))
     monkeypatch.setattr(runtime, "current_subagent_alternatives", lambda _exclude: [dict(row) for row in rows])

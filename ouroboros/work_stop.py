@@ -1088,9 +1088,9 @@ _ROOT_RESUME_ACTION_TEXT = {
 
 def fixed_resume_refusal_sources() -> frozenset[str]:
     """Closed text for the response and its history projection; never include per-attempt blockers or labels."""
-    from ouroboros.pause_notices import AUTHORITY_WAIT_TEXTS, RESUME_REFUSAL_WORDS
+    from ouroboros.pause_notices import AUTHORITY_WAIT_TEXTS, MONTH_REFUSAL_WORDS, RESUME_REFUSAL_WORDS
 
-    sources = frozenset((*_RESUME_CONTROL_WORDS.values(), *RESUME_REFUSAL_WORDS.values(),
+    sources = frozenset((*_RESUME_CONTROL_WORDS.values(), *RESUME_REFUSAL_WORDS.values(), *MONTH_REFUSAL_WORDS.values(),
                          *AUTHORITY_WAIT_TEXTS, *_REFUSAL_TEXT.values(), STOP_TEXT["held"],
                          STOP_TEXT["start_unconfirmed"], STOP_TEXT["awaiting_selection"], APP_STOP_LIFETIME_DETAIL,
                          *(_RESUME_CONTROL_WORDS["root_resume_grant_missing"] + suffix
@@ -1117,8 +1117,9 @@ def resume_outcome(outcome: dict) -> dict:
     if outcome.get("runs") and not outcome.get("blockers"):
         outcome = {**outcome, "blockers": [{"kind": "delegated_run", **run} for run in outcome["runs"]]}
     error = str(outcome.get("error") or "")
-    from ouroboros.pause_notices import RESUME_REFUSAL_WORDS, authority_wait_text
-    phrases = {**_RESUME_CONTROL_WORDS, **RESUME_REFUSAL_WORDS}
+    from ouroboros.pause_notices import MONTH_REFUSAL_WORDS, RESUME_REFUSAL_WORDS, authority_wait_text
+    from ouroboros.settings_setup_contract import budget_month
+    phrases = {**_RESUME_CONTROL_WORDS, **RESUME_REFUSAL_WORDS, **(MONTH_REFUSAL_WORDS if budget_month() else {})}
     if error == outcome.get("refusal_basis") == "lifetime_exhausted":
         phrases[error] = APP_STOP_LIFETIME_DETAIL
     if error == "root_resume_grant_missing":

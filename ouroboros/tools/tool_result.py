@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Mapping
 
 from ouroboros.platform_layer import posix_signal_name
+from ouroboros.tool_capabilities import TOOL_MEDIA_REFS_KEY as TOOL_MEDIA_REFS_KEY
 
 ToolStatus = Literal["ok", "error", "blocked", "timeout", "unavailable"]
 _TOOL_STATUSES = frozenset({"ok", "error", "blocked", "timeout", "unavailable"})
@@ -256,6 +257,9 @@ class ToolResult:
     meta: Mapping[str, Any] = field(default_factory=dict)
     producer_text: str | None = None
     host_annotations: tuple[str, ...] = ()
+    # The whole ``meta["attachment_delivered"]`` where bounded ``meta`` had to shorten it. Host-only: the call's own row
+    # keeps it (``tool_result_record``); no wire, trace or view carries it.
+    whole_receipt: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.code, str) or not _CODE_RE.fullmatch(self.code):
@@ -307,6 +311,9 @@ class ToolResult:
         if len(encoded.encode("utf-8")) > total_limit:
             raise ValueError("tool result host metadata exceeds its reserved overhead")
         object.__setattr__(self, "meta", MappingProxyType(json.loads(encoded)))
+        if self.whole_receipt is not None:
+            object.__setattr__(self, "whole_receipt", MappingProxyType(
+                json.loads(json.dumps(dict(self.whole_receipt), allow_nan=False))))
 
 
 def _replace_tool_result(
@@ -328,6 +335,7 @@ def _replace_tool_result(
         meta=meta,
         producer_text=result.producer_text,
         host_annotations=result.host_annotations,
+        whole_receipt=result.whole_receipt,
     )
 
 
@@ -870,6 +878,7 @@ def _compose_execute_result_result(
             else base_result.text if notes else None
         ),
         "host_annotations": base_result.host_annotations + notes,
+        "whole_receipt": base_result.whole_receipt,
     }
     meta = dict(base_result.meta)
     if route_note:

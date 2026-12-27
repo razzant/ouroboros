@@ -189,7 +189,7 @@ def record_last_delegation(*, route: str, requested_model: str, applied_model: s
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_suffix(".lock")
-        lock = acquire_exclusive_file_lock(lock_path, timeout_sec=2.0, stale_sec=30.0)
+        lock = acquire_exclusive_file_lock(lock_path, timeout_sec=2.0, stale_sec=30.0, recover_released=True)
         if lock is None:
             return
         try:

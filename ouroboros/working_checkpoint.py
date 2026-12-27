@@ -175,8 +175,8 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
         degraded.append(type(value).__name__)
         return {"__unserializable__": type(value).__name__}
 
-    def encode(value: Any) -> bytes:
-        return json.dumps(value, ensure_ascii=False, default=opaque).encode("utf-8")
+    def encode(value: Any) -> bytes:  # half a surrogate pair in anything the state holds stays its JSON escape, not a hold
+        return json.dumps(value, ensure_ascii=False, default=opaque).encode("utf-8", "backslashreplace")
 
     data, whole_bytes, parts_written = working_checkpoint_encoding.encode_working(ctx, _root(ctx), state, encode)
     if degraded:
@@ -414,7 +414,7 @@ def read_working(root: Any, task_id: str, attempt: int, *, expected_sha256: str 
             if not retain_unavailable:
                 raise
             return b"", {**state, "_pending_rolling_sha256": digest}
-        data = json.dumps(state, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(state, ensure_ascii=False).encode("utf-8", "backslashreplace")
     return data, {**state, "_pending_rolling_sha256": digest} if retain_unavailable else state
 
 
@@ -745,7 +745,7 @@ def complete_pause_from_working(root: Any, task_id: str, row: Dict[str, Any], at
         return None
     ref = store_actor_source_bytes(pathlib.Path(root), str(task_id), category="context_checkpoints",
                                    source_id="budget-pause-" + str(row.get("pause_id") or ""),
-                                   data=json.dumps(source, ensure_ascii=False).encode("utf-8"), extension="json")
+                                   data=json.dumps(source, ensure_ascii=False).encode("utf-8", "backslashreplace"), extension="json")
     completed = {**row, "source_ref": ref, "resume_point": point, "external_runs": external,
                  "local_producers": local, "paused_at": paused_at or time.time(), "execution_drive_root": str(root),
                  "cost_ceiling": state.get("cost_ceiling"), "physical_calls": None, "exact_continuation": True,
@@ -902,6 +902,7 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     here (spend stays on the ledger's tree), and it borrows no review or delivery authority
     from the attempt it continues. Nothing is re-executed; runs are disclosed.
     """
+    from ouroboros.attachment_access import earlier_usage
     from ouroboros.budget_pause import observe_task_runs
     from ouroboros.owner_wait import rebind_restored_route, restore_continuation_state
     from ouroboros.transport_custody import LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY, legacy_resume_send
@@ -910,26 +911,24 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     handoff = state.get("_working_handoff") or {}
     source_task = str(handoff.get("source_task_id") or ctx.task_id)  # load_recovery verified the frozen source's identity
     same_id = source_task == str(ctx.task_id)
+    saved = state.get("usage") or {}
     restore_continuation_state(tools, state if same_id else {
-        **state, "usage": {}, "delivery": {key: value for key, value in state.get("delivery", {}).items()
+        **state, "usage": earlier_usage(saved, state.get("trace")),
+        "delivery": {key: value for key, value in state.get("delivery", {}).items()
             if key in {"_delivery_candidate_revision", "_delivery_evidence_revision", "_delivery_evidence_fingerprint",
                        "_delivery_effective_criteria", "_delivery_repair",
                        "_display_checked"}},  # the kept version already checked: its selection checks nothing again
         "acceptance": {}}, messages, trace, usage, seen, context_source_task_id=source_task)
-    # A new ID inherits an armed Resume fence, never a grant. A timeout repeat keeps its remaining allowance, caption memo and failure owners, not old spend.
-    saved = state.get("usage") or {}
-    if not same_id:
-        from ouroboros.tools.vision_media import restore_media_seen
-
-        restore_media_seen(usage, saved)
-        if legacy_resume_send(saved, state["round_idx"]) is not None:
-            usage.update({key: saved[key] for key in (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY) if key in saved})
+    # A new ID inherits an armed Resume fence, never a grant. A timeout repeat keeps its remaining allowance and failure owners, not old spend.
+    if not same_id and legacy_resume_send(saved, state["round_idx"]) is not None:
+        usage.update({key: saved[key] for key in (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY) if key in saved})
     from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY
     if record := saved.get(TIMEOUT_REPEAT_KEY):
         usage[TIMEOUT_REPEAT_KEY] = {**record, "recovered": True, **({} if same_id else {
             row: {"task_id": source_task, **record[row]} for row in ("first", "repeat") if isinstance(record.get(row), dict)})}
-        if not same_id:
-            usage.setdefault("_vision_caption_memo", dict(state["usage"].get("_vision_caption_memo") or {}))
+    if not same_id:  # paid descriptions and unresolved sends survive; older generic failures do not
+        usage.setdefault("_vision_caption_memo", {key: words for key, words in (
+            saved.get("_vision_caption_memo") or {}).items() if not key.startswith("cut_failure|")})
     from ouroboros.loop_output_exhaustion import RECORD_KEYS as OUTPUT_RECOVERY_KEYS
     for key in OUTPUT_RECOVERY_KEYS:
         if record := saved.get(key):

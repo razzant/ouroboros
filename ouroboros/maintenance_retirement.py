@@ -57,8 +57,8 @@ def record_startup(root, *, gaps, report=None):
     which carries no count. Every start also publishes
     ``workers_unconfirmed``, which ``record_compression``'s log plane reads beside the generation:
     true unless the recovery report says the previous generation's workers ended
-    (``prior_workers_ended``, set only once its PID check passed; one of them may still hold a log
-    by inode). No report, a recovery skipped or one that returned before that check confirms
+    (``prior_workers_ended``, set only once each of them is proven gone; one that is not may still hold a
+    log by inode). No report, a recovery skipped or one that returned before that check confirms
     nothing. A start reads no history for it: the record costs the same on any install."""
     from ouroboros.plan_collection_job import recover_startup
 

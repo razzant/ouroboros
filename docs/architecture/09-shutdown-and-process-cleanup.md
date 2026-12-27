@@ -38,7 +38,7 @@ Code: `owned_shutdown.py`, `server_process.py`, `engine_pin_policy.py` (when a r
 
 ### Closing the desktop app
 
-**Closing the window** hides it when my human chose to keep me running and an icon in the tray or menu bar leads back to it; Linux has none. With such an icon but no saved choice a close asks for one, and closing the question is saved as Quit. **Quit** comes from the icon, Cmd+Q, signing out of the computer or a signal to a launcher without a window. It never asks and never changes the saved choice. It also asks the engine to end, and with it the runs of every program that uses it; only then can another copy of the app start.
+**Closing the window** hides it when my human chose to keep me running and an icon in the tray or menu bar leads back to it; Linux has none. With such an icon but no saved choice a close asks for one, and closing the question is saved as Quit; until a new installation's Setup is saved, a close is a Quit and asks nothing. **Quit** comes from the icon, Cmd+Q, signing out of the computer or a signal to a launcher without a window. It never asks and never changes the saved choice. It also asks the engine to end, and with it the runs of every program that uses it; only then can another copy of the app start.
 
 Code: `launcher_background.py`, `launcher_pre_main.py` (a Quit during the start), `launcher_server_reaper.py`.
 
@@ -131,7 +131,7 @@ Code: `process_scope.py`.
 
 ### Process custody
 
-I keep hold of each process I start until its end is measured, because a forgotten one goes on writing, spending or keeping a folder in use. Before the host signals a process by its recorded number it compares the measured birth with the record, because numbers are reused (§1 "Platform substrate"). A port, a number read from a file or a group whose first process is gone helps to find a process and never by itself allows its stop. What cannot be identified gets no signal and stays recorded. Before it stops a service the host writes down which processes that could leave behind; if it cannot, only a Panic sends a signal. Rules for a change: DEVELOPMENT "Process Custody Rule".
+I keep hold of each process I start until its end is measured, because a forgotten one goes on writing, spending or keeping a folder in use. Before the host signals a process by its recorded number, or holds back task recovery while an earlier server's worker may still write, it compares the measured birth with the record (§1 "Platform substrate"). A port, a number read from a file or a group whose first process is gone helps to find a process and never by itself allows its stop. What cannot be identified gets no signal and stays recorded; such a worker holds recovery back. Before it stops a service the host writes down which processes that could leave behind; if it cannot, only a Panic sends a signal. Rules for a change: DEVELOPMENT "Process Custody Rule".
 
 **The records** are `state/process_ledger.jsonl`, `state/workspace_executor_processes/` for commands, and `state/owned_processes.json`, the index of all of them, with changes waiting in `state/owned_processes.pending/`. After a crash the next start leaves alone a command that nobody had asked to stop: it may go on until its task ends or this server exits.
 

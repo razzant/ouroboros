@@ -67,7 +67,11 @@ from ouroboros.safety_config import SUPERVISOR_AXES
 from ouroboros.settings_integrity import (
     SettingsDocumentUnknown, SettingsIntegrityError, read_settings_json_strict, read_settings_json_verified,
 )
-from ouroboros.settings_setup_contract import BUDGET_SETTING_KEYS, parse_budget_setting
+from ouroboros.settings_scales import monthly_sum
+from ouroboros.settings_setup_contract import (
+    BUDGET_SETTING_KEYS, BUDGET_TIMEZONE_KEY, MONTHLY_BUDGET_FACTS, MONTHLY_BUDGET_KEY, MONTHLY_BUDGET_RAISED_AT_KEY,
+    MONTHLY_BUDGET_SINCE_KEY, parse_budget_setting, parse_monthly_budget,
+)
 from ouroboros.utils import append_jsonl, utc_now_iso, write_text_atomic
 
 log = logging.getLogger(__name__)
@@ -307,6 +311,7 @@ _SURFACE_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _ROW_PHRASES = {  # the decisions the owner reads by name; any other key is said by its name
     "OUROBOROS_MODEL": "Main model: {old} → {new}.",
     "OUROBOROS_CONSCIOUSNESS_DAILY_USD": "Consciousness allowance: {old} → {new} USD per rolling 24 hours.",
+    MONTHLY_BUDGET_KEY: "Limit for each month, in USD: {old} → {new}.",
     # The Main chat's own choice, which a word to Ouroboros can change: said as its capsule says it.
     "OUROBOROS_MAIN_CHAT_MODEL": "Model for new work in Main: {old} → {new}.",
     "OUROBOROS_MAIN_CHAT_PROCESSING": "Processing tier for new work in Main: {old} → {new}.",
@@ -780,6 +785,50 @@ def normalize_budget_patch(body: dict, undo: Optional[dict]) -> str:
         if value is not None:
             body[key] = value
     return ""
+
+
+def month_refusal(request: Request, body: Any) -> JSONResponse | None:
+    """Prepare the monthly sum a save sets, before the settings lock: the sum as it is stored and, in place of whatever
+    zone the body names, the one its months will turn in (``usage_days.sum_zone``: the page's own for a first sum, with
+    this month's money already counted in it, which on a large ledger outlasts the time a writer may hold the lock).
+    Answers the refusal of a value that is no sum, or of a first sum the ledger cannot count now."""
+    if not isinstance(body, dict):
+        return None
+    named = body.pop(BUDGET_TIMEZONE_KEY, None)
+    if MONTHLY_BUDGET_KEY not in body:
+        return None
+    try:
+        body[MONTHLY_BUDGET_KEY] = parse_monthly_budget(body[MONTHLY_BUDGET_KEY])
+    except ValueError as exc:
+        return unsaved_error(str(exc), 400)
+    if monthly_sum(body[MONTHLY_BUDGET_KEY]) is None:
+        return None
+    from ouroboros.usage_days import sum_zone
+    from ouroboros.usage_ledger import UsageAccountingError
+
+    try:
+        body[BUDGET_TIMEZONE_KEY] = sum_zone(request_drive_root(request), named)
+    except UsageAccountingError:
+        log.warning("The monthly limit was not saved: the usage store did not answer", exc_info=True)
+        return unsaved_error("What was spent this month could not be read, so the monthly limit was not saved. Try again "
+                             "in a moment.", 503, code="month_unavailable")
+    return None
+
+
+def settle_month(document: dict, body: dict, written: dict, unset: Sequence[str], dropped: set) -> None:
+    """What goes into the file beside the monthly sum, in the same commit, decided on the ``document`` this save replaces.
+    A first sum starts its months in the zone ``month_refusal`` left in ``body`` and is dated; a higher one is dated as a
+    raise, an Undo that brings it back too; without a sum all three facts leave (``MonthlyBudget``)."""
+    if MONTHLY_BUDGET_KEY not in {*written, *unset}:
+        return
+    before, now = monthly_sum(document.get(MONTHLY_BUDGET_KEY)), monthly_sum(written.get(MONTHLY_BUDGET_KEY))
+    if now is None:
+        dropped.update(MONTHLY_BUDGET_FACTS)
+    elif before is None:
+        dropped.add(MONTHLY_BUDGET_RAISED_AT_KEY)
+        written.update({BUDGET_TIMEZONE_KEY: body[BUDGET_TIMEZONE_KEY], MONTHLY_BUDGET_SINCE_KEY: utc_now_iso()})
+    elif now > before:
+        written[MONTHLY_BUDGET_RAISED_AT_KEY] = utc_now_iso()
 
 
 def _undo_restores(undo: Optional[dict], condition: Optional[dict]) -> dict:
@@ -1407,7 +1456,8 @@ def _committed_changes(saved: dict, written: dict, before: dict, after: dict, *,
     role_authored = {key for key in decided.intersection(MODEL_ROLE_OPTION_KEYS)
                      if has_role_map_layer(written, key) and saved.get(key, _ABSENT) != written.get(key, _ABSENT)}
     moved |= role_authored
-    for key in sorted((held.keys() | put.keys() | moved) - layers.keys() - {EXPLICIT_BLANKS_KEY}):
+    # The facts of a monthly sum are the host's record of its save (``settle_month``), no change of their own to name.
+    for key in sorted((held.keys() | put.keys() | moved) - layers.keys() - {EXPLICIT_BLANKS_KEY, *MONTHLY_BUDGET_FACTS}):
         if key not in moved and held.get(key, _ABSENT) == put.get(key, _ABSENT):
             continue
         sides = {"old": old.get(key, _ABSENT), "new": new.get(key, _ABSENT)}
@@ -1494,7 +1544,7 @@ __all__ = [
     "SettingsPreconditionFailed", "SettingsChangedElsewhere",
     "OWNER_SETTING_WRITERS", "CONNECTION_CONDITION", "connection_revision", "connection_revisions", "setting_tokens", "settings_receipt", "settings_read_view", "settings_in_place_of",
     "project_settings_changes", "settings_writer_fields", "settings_unset_keys", "settings_roster_error", "settings_write_refusal",
-    "UNREADABLE_SETTINGS_REFUSAL",
+    "UNREADABLE_SETTINGS_REFUSAL", "month_refusal", "settle_month",
     "settings_document_mutation",
     "_CONTEXT_MODE_KEYS",
     "_owner_audit",
