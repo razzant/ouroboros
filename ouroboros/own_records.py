@@ -38,6 +38,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
+from itertools import chain
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple
 
@@ -49,7 +50,7 @@ KINDS = ("telling", "page", "part", "account", "note", "legacy", "mark")
 _ACTS = ("correction", "decision", "mark_release")  # what says how a record stands now
 _PAGE = 500  # records one short read takes: a publisher never waits behind the whole pass
 _WAIT = 0.25  # seconds a read beside messages gives a publisher's commit; a longer one is a gap there
-_AT_ONCE = 8  # files read side by side: thousands of small ones wait for the disk one by one, not for the processor
+_AT_ONCE, _BATCH = 8, 16  # threads that read files, and files one takes at a time: small ones wait for the disk, not to be read
 _EXCERPT = 240  # as a message's excerpt (``dialogue_recall.EXCERPT_CHARS``)
 _ORDER = "newest first"
 _SCRATCHPAD = "scratchpad"  # the address of its notes, as ``project:<id>`` is of a Project's files without a room
@@ -95,14 +96,17 @@ class Found(NamedTuple):
 
 
 def _side_by_side(read: Callable[[Any], Any], items: Iterable[Any]) -> Iterator[Any]:
-    """``read`` of each, in the order of ``items``."""
+    """``read`` of each, in the order of ``items``. It returns all it has to say: where not every thread could start
+    (a PID-limited container) some items are read twice."""
     items = list(items)
+    batches = [items[at:at + _BATCH] for at in range(0, len(items), _BATCH)]
+    some = lambda batch: [read(each) for each in batch]  # noqa: E731
     with ThreadPoolExecutor(_AT_ONCE, thread_name_prefix="own-records") as threads:
         try:
-            results = threads.map(read, items)
-        except RuntimeError:  # no thread to start (a PID-limited container)
-            results = map(read, items)
-        yield from results
+            results = threads.map(some, batches)
+        except RuntimeError:
+            results = map(some, batches)
+        yield from chain.from_iterable(results)
 
 
 def readable(ctx: Any, tool: str, args: Mapping[str, Any]) -> bool:
@@ -146,7 +150,8 @@ def _read(db: sqlite3.Connection, where: str, *given: Any) -> List[List[Any]]:
     """The records ``where`` selects, in their order, handed over as one row: after each row SQLite gives, a thread that
     computes beside this one takes its turn. A value that is an object stays its text."""
     rows = json.loads(db.execute(_SQL + where, given).fetchone()[0])
-    return [[json.dumps(each) if isinstance(each, (dict, list)) else each for each in row] for row in sorted(rows)]
+    return [[json.dumps(each, ensure_ascii=False, separators=(",", ":")) if isinstance(each, (dict, list)) else each
+             for each in row] for row in sorted(rows)]
 
 
 def _maybe(query: dw.WordQuery) -> Callable[[str], bool]:
@@ -280,7 +285,7 @@ def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: Li
 
     from ouroboros.knowledge import GLOBAL_ADDRESS_TOPICS, _shelf_addresses
 
-    maybe, listed, unread = _maybe(query), [], []  # type: ignore[var-annotated]
+    maybe, listed = _maybe(query), []  # type: ignore[var-annotated]
     since = bound_of({"date_from": bound.first}) if bound is not None and bound.first else None
 
     def topics(shelf: Any) -> Tuple[List[Tuple[Any, str]], str]:
@@ -293,26 +298,26 @@ def _note_hits(root: Path, query: dw.WordQuery, bound: Optional[Bound], gaps: Li
             skipped.append(exc)
         return found, f"part of the {shelf.scope} shelf was not read" if skipped else ""
 
-    def note(item: Tuple[Any, str]) -> Optional[NoteHit]:
+    def note(item: Tuple[Any, str]) -> Any:
+        """The note as a hit, None without the words, or what else it is: "unread", or "older" than the dates."""
         address, topic = item
         try:
             raw, stamp = address.path.read_bytes(), address.path.stat().st_mtime
             held = _with_words(query, maybe, raw, address.path)
         except (OSError, UnicodeDecodeError):
-            unread.append(topic)
-            return None
-        return NoteHit(address, topic, raw, datetime.fromtimestamp(stamp, timezone.utc).isoformat(), held) if held else None
+            return "unread"
+        written = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+        return None if not held else NoteHit(address, topic, raw, written, held) if since is None or since.has(written) else "older"
 
     unlisted: List[str] = []
     for found, gap in _side_by_side(topics, _shelves(root, unlisted)):
         listed += found
         gaps.extend([gap] if gap else [])
     gaps += unlisted
-    notes = [each for each in _side_by_side(note, listed) if each is not None]
-    if unread:
-        gaps.append(f"{len(unread)} {'note was' if len(unread) == 1 else 'notes were'} not read")
-    inside = [each for each in notes if since is None or since.has(each.written)]
-    return sorted(inside, key=lambda each: each.written, reverse=True), len(notes) - len(inside)
+    read = list(_side_by_side(note, listed))
+    if unread := read.count("unread"):
+        gaps.append(f"{unread} {'note was' if unread == 1 else 'notes were'} not read")
+    return sorted((each for each in read if isinstance(each, NoteHit)), key=lambda each: each.written, reverse=True), read.count("older")
 
 
 # --- the pass over the files beside the chronicle -----------------------------------------------------

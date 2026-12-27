@@ -529,12 +529,30 @@ def test_small_files_are_read_side_by_side_and_told_in_their_order(files, monkey
         return real(*args) if together.wait(30) else ([], 1)
 
     monkeypatch.setattr(own_records, "_workpad_hits", meeting)
-    search = lambda: [hit.ident for hit in own_records._file_hits(actor(root), root, dialogue_words.parse(["juniper"]), "", None, [])[0]  # noqa: E731
-                      if hit.kind == "workpad"]
-    pads = search()
+    pads = [hit.ident for hit in own_records._file_hits(actor(root), root, dialogue_words.parse(["juniper"]), "", None, [])[0]
+            if hit.kind == "workpad"]
     assert together.is_set() and pads == sorted(pads) and len(pads) == 22
-    monkeypatch.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("can't start new thread")))
-    assert search() == pads  # a container that allows no more threads: in turn
+
+
+@pytest.mark.parametrize("allowed", [0, 1])
+def test_where_no_more_threads_start_the_same_is_read_and_counted_once(files, monkeypatch, allowed):
+    root, _room = files
+    many_projects(root, 40)
+    (root / "projects" / "many-000" / "knowledge" / "bad.md").write_bytes(b"juniper \xff")
+    whole, start, begun = own_records.find(root, dialogue_words.parse(["juniper"]), ctx=actor(root)), threading.Thread.start, []
+
+    def limited(thread):
+        begun.append(thread)
+        if len(begun) > allowed:
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", limited)
+    monkeypatch.setattr(own_records, "_BATCH", 1)
+    for _ in range(3):
+        begun.clear()
+        assert own_records._note_hits(root, dialogue_words.parse(["juniper"]), None, gaps := []) == (whole.notes, 0)
+        assert gaps == whole.gaps == ["1 note was not read"]
 
 
 def test_a_page_of_records_is_handed_over_as_one_row(tmp_path, monkeypatch):
@@ -562,9 +580,12 @@ def test_a_span_stored_as_text_reads_as_before(tmp_path):
         for number, kept in enumerate((span, json.dumps(span), None)):
             db.execute("INSERT INTO records (id, kind, room, target, body) VALUES (?, 'telling', '1', '', ?)",
                        (f"tel-{number}", json.dumps({**body, "over": {"scope": {"ts_span": kept}}})))
+        db.execute("INSERT INTO records (id, kind, room, target, body) VALUES ('odd', 'legacy', '1', '', ?)",
+                   (json.dumps({"ts": "2020-01-02T01:00:00Z", "text": {"note": "Киноварь, cinnabar"}}),))
         db.commit()
     hits, outside, _gaps = own_records._record_hits(tmp_path, words, "", then, False)
-    assert ([hit.ident for hit in hits], outside, hits[0].state) == (["tel-1", "tel-0"], 1, "offered, not accepted")
+    assert ([hit.ident for hit in hits], outside, hits[1].state) == (["odd", "tel-1", "tel-0"], 1, "offered, not accepted")
+    assert hits[0].said == '{"note":"Киноварь, cinnabar"}'
 
 
 def test_a_link_leads_out_of_no_shelf(files):
