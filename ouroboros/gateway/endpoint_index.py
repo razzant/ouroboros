@@ -258,8 +258,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/skills/{skill}/update",
     "POST /api/skills/{skill}/uninstall",
     "GET /api/onboarding/starter-skills",
-    # The wizard PAGE (one onboarding host: desktop setup window, blocking
-    # overlay frame, plain browser). /api/onboarding stays the readiness probe.
+    # The wizard PAGE (one onboarding host: blocking overlay frame, a page of
+    # its own). /api/onboarding stays the readiness probe.
     "GET /onboarding",
     "GET /api/onboarding",
     "GET /api/onboarding/bootstrap",

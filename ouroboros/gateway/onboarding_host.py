@@ -3,8 +3,8 @@
 ``GET /onboarding`` serves the selected complete setup page, else the builtin
 wizard. ``?builtin=1`` explicitly opens recovery. Three consumers share it:
 
-* the desktop launcher, which opens this URL in its setup window AFTER the
-  managed gateway is healthy (there is no pre-server wizard any more);
+* the desktop launcher, which opens this URL in its main window where the
+  owner's own interface at ``/`` shows no setup (``launcher_onboarding``);
 * the blocking overlay of an already-running but unconfigured app, which
   frames this URL instead of an inlined ``srcdoc`` document;
 * an ordinary browser / Docker / Linux-fallback owner, who can open it directly.

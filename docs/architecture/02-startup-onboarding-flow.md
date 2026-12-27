@@ -14,7 +14,7 @@ If neither the system's Git nor the bundled one runs, a page tells my human how 
 
 **The first server** may take any time to answer while it lives, because stores may have to be imported first. If it fails before it answers, the page Startup Failed names the logs (`launcher.log`, `agent_stdout.log`) and, if it can, shows the last output with secrets masked; my human repairs the cause and reopens the app. **A later server** that ends unasked is started again. At the fifth such end within 120 seconds the launcher stops trying and shows the page of a stopped server. A restart I asked for (exit code 42) does not count.
 
-**When Setup is due,** the launcher opens `/onboarding`, the wizard of a first start. Neither the start nor opening Setup writes `settings.json`, because its absence marks a new installation. A new access mode needs a new server: after Setup in its window the launcher starts one; in a browser the page asks once for the restart of a first setup, and on an installation in use my human is told to restart.
+**When Setup is due,** the main page puts `/onboarding`, the wizard of a first start, over itself, on the desktop in its one window. An interface of my human's own shows no Setup, so there that window opens the wizard itself. Neither the start nor opening or leaving Setup writes `settings.json`, because its absence marks a new installation. A new access mode needs a new server: the page asks once for the restart of a first setup; on an installation in use, or under such an interface, my human is told to restart.
 
 Code: `launcher.py`, `launcher_readiness.py`, `launcher_bootstrap.py` (who may start), `git_selection.py`, `desktop_renderer.py` (when the page's process dies on Linux).
 

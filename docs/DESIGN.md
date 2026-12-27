@@ -247,8 +247,8 @@ controls: the page's band is the lights' row, as much air under their line as ab
 the window, and a double-click follows the Mac's setting:
 Zoom, Minimize, Do Nothing or Fill. Fill relies on an available undocumented native
 action, not an imitation by Zoom. Its appearance follows Light or Dark and inherits
-under System. In full screen the bar hides until the pointer reveals it; the setup
-and error windows and a UI that does not declare it keep the ordinary title bar. A
+under System. In full screen the bar hides until the pointer reveals it; the
+notice and error windows and a UI that does not declare it keep the ordinary title bar. A
 browser, another OS or a desktop app without the integrated bar reserves nothing; an older integrated desktop app,
 which reports no centre for the lights, keeps the whole band as the page's row.
 
@@ -3601,7 +3601,7 @@ with every row, the limits warning and Continue in view: subscriptions
 are equal rows, two columns where they fit, the warning under them in every state,
 before any connection. A narrow or short window, expanded keys, a sign-in or a long
 error may scroll; Continue, Back and the reason stay on the bottom edge, and focus
-stops clear of them. On Windows the desktop setup window opens no larger than its
+stops clear of them. On Windows the desktop's one window opens no larger than its
 screen's working area, so that edge is on screen.
 
 - Step title `--type-page`; card titles `--type-section`; field labels and

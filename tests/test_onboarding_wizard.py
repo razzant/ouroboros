@@ -861,7 +861,7 @@ def _launcher_hosts_onboarding_on_the_live_server() -> bool:
     return all(marker in source for marker in (
         "has_startup_ready_provider(settings)",
         "prepare_onboarding_settings(data, settings)",
-        "def present_first_run_onboarding(",
+        "def first_run_page(",
     ))
 
 _LAUNCHER_HOSTS_ONBOARDING = _launcher_hosts_onboarding_on_the_live_server()
@@ -871,13 +871,13 @@ _LAUNCHER_HOSTS_ONBOARDING = _launcher_hosts_onboarding_on_the_live_server()
     reason="launcher.py does not host onboarding (may be an older bundle or post-refactor version)",
 )
 def test_launcher_points_first_run_onboarding_at_the_live_server():
-    """The desktop setup window loads the SAME served page a browser owner sees,
+    """The desktop's main window shows the SAME served setup a browser owner sees,
     at the authoritative loopback port — not a detached pre-server document."""
     source = (REPO / "ouroboros" / "launcher_onboarding.py").read_text(encoding="utf-8")
     launcher_source = (REPO / "launcher.py").read_text(encoding="utf-8")
 
-    assert "_present_first_run_onboarding(" in launcher_source
-    assert 'url=f"http://127.0.0.1:{port}/onboarding"' in source
+    assert "_first_run_page(" in launcher_source
+    assert 'path="/onboarding"' in source
     assert "has_startup_ready_provider(settings)" in source
     assert "prepare_onboarding_settings(data, settings)" in source
     # The desktop bridge is window lifecycle + the disclosed legacy save only.

@@ -433,7 +433,7 @@ class Background:
     """The desktop window's close policy, its indicator (None where there is none) and the way back."""
 
     def __init__(self, exit_launcher, read_port, shutdown_event, *, panic_child=lambda: (None, None),
-                 owner_exit=None, panic_exiting=None, endpoint=None) -> None:
+                 owner_exit=None, panic_exiting=None, endpoint=None, first_setup=lambda: False) -> None:
         cls = indicator_class()
         self._close = exit_launcher  # the launcher's close body: stop the agent, clean up, ``leave``
         self._closing = False  # that body runs now, on the one closer thread
@@ -460,6 +460,7 @@ class Background:
         self.panic = threading.Event()
         self.panic_exiting = panic_exiting or threading.Event()  # the lifecycle's Panic exit owns the process (#5015)
         self.window = None
+        self.first_setup = first_setup  # true while this install is new and its setup is not saved
         self.stopped = ""  # the indicator's line once the crash fuse ended a server that served (#5185)
         self.native_ready = False
         self.indicator = cls(self) if cls is not None else None
@@ -521,8 +522,8 @@ class Background:
         return window
 
     def attach_setup(self, window):
-        """A Git-setup, onboarding or Startup Failed window: the app's Quit is this launcher's Quit (``request_quit``),
-        while the window's own close keeps its meaning (no ``closing`` policy, no ``native_ready``)."""
+        """A Git-setup, Startup Failed or cannot-open-setup window: the app's Quit is this launcher's Quit
+        (``request_quit``), while the window's own close keeps its meaning (no ``closing`` policy, no ``native_ready``)."""
         if self.indicator is not None:
             window.events.before_show += self._attach_app
         return window
@@ -559,8 +560,8 @@ class Background:
     def end_setup(self, release_lock, windows) -> None:
         """A startup close body's end, after its stops. A pending AppKit terminate is answered by this process's exit
         (``leave``: lock, then exit); destroying the windows first would stop pywebview's loop (``app.stop_``,
-        ``abortModal``) inside AppKit's wait. Otherwise, or under an accepted Panic, the setup windows close so
-        their ``webview.start`` returns to main."""
+        ``abortModal``) inside AppKit's wait. Otherwise, or under an accepted Panic, the windows before the main one
+        close so their ``webview.start`` returns to main."""
         if self.app_quit.is_set():
             self.leave(release_lock)  # returns only when an accepted Panic owns the exit
         notice = self._setup_notice
@@ -687,9 +688,11 @@ class Background:
         decide()
 
     def window_closed(self):
-        """The owner closed the window (never a quit request). False cancels the close."""
+        """The owner closed the window (never a quit request). False cancels the close. Before the first setup is
+        saved the close quits and asks nothing: the answer would write the settings document whose absence says that
+        this install is new, and the next start would lose a new install's defaults."""
         choice = keep_running_choice()
-        if choice == "" and not self.stopped:  # a stopped server's window closes as a terminal notice
+        if choice == "" and not self.stopped and not self.first_setup():  # a stopped server's window: a terminal notice
             if self._asking.acquire(blocking=False):
                 threading.Thread(target=self._ask, name="ouroboros-background-consent", daemon=True).start()
             return False
