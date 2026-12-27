@@ -126,12 +126,13 @@ export function createSheet({ root, steps, press, language }) {
         body,
         /** The step's markup in the body. `move`: 'step' slides it in from where the walk goes, 'rise' lifts a new face, ''
          *  stands still and keeps the scroll; `top` is where a step left by Back is shown again. */
-        show(html, { hero = false, move = '', back = false, top = 0 } = {}) {
+        show(html, { hero = false, move = '', back = false, top = 0, mount = () => {} } = {}) {
             const kept = move ? top : body.scrollTop;
             const from = move && sign?.getBoundingClientRect?.();
             const was = shell.hasAttribute('data-hero');
             shell.toggleAttribute('data-hero', hero);
             body.innerHTML = html;
+            mount();  // what the step paints itself gives the body its height
             body.scrollTop = kept;
             if (was !== hero) travel(from);
             const offset = move === 'step' ? `translateX(${back ? -26 : 26}px)` : 'translateY(12px)';

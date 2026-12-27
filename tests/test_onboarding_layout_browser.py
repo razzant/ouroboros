@@ -96,11 +96,13 @@ def test_a_tall_step_scrolls_inside_and_back_returns_to_its_place(setup, size):
     page.wait_for_function("() => document.querySelector('.sheet-body').scrollTop >= 100")
     left = body.evaluate("el => el.scrollTop")
     assert page.evaluate("document.scrollingElement.scrollTop") == 0 and page.locator("#next-btn").bounding_box() == foot
-    if size[0] >= 720:  # the title stays, so nothing goes under the language chip
-        assert page.locator(".step-title").bounding_box()["y"] >= page.locator(".wizard-shell").bounding_box()["y"]
     walk(page, "skills", "budget")
     assert body.evaluate("el => el.scrollTop") == 0
     assert page.evaluate("document.activeElement.matches('.step-title')")
+    if size[0] >= 720:  # the title stays, so nothing goes under the language chip
+        _fill(page, 1200)
+        body.evaluate("el => { el.scrollTop = 300; }")
+        assert abs(page.locator(".step-title").bounding_box()["y"] - page.locator(".wizard-shell").bounding_box()["y"]) <= 1
     walk(page, "budget", "skills")
     page.wait_for_function("(top) => Math.abs(document.querySelector('.sheet-body').scrollTop - top) <= 1", arg=left)
     # What the keyboard reaches comes into the scroller's view, clear of the footer.

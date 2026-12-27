@@ -13,7 +13,8 @@ import { bindDialogFocus, bindEnterSubmit, bindMenu, bindPopoverPosition } from 
 export function bindLanguageChip(host, { staged, stage }) {
     let open = null;
     const now = () => staged() || (isEnglish() ? ENGLISH_VALUE : currentLanguage());
-    const label = (value) => (value === ENGLISH_VALUE ? 'English' : displayName(value));
+    // A code is said by its name; a name or a description typed in «Other…» stays as it was written.
+    const label = (value) => (value === ENGLISH_VALUE ? 'English' : /^[a-z]{2,3}(-|$)/i.test(value) ? displayName(value) : value);
     if (host) {
         host.innerHTML = `<button type="button" class="btn btn-default" id="setup-language" aria-haspopup="menu">${controlIcon('globe', 16)}<span data-i18n-authored></span>${controlIcon('chevron', 14)}</button>`;
     }

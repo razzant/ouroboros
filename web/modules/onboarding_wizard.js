@@ -342,9 +342,11 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         resetSecretReveals(root);
         const face = here().face?.() || {};
         sheet.show(state.completedRestartMode ? restartHtml() : here().html(), { move, back, hero: Boolean(face.hero || state.completedRestartMode),
-            top: back ? scrolled.get(state.currentStep) || 0 : 0 });
-        if (state.completedRestartMode) document.getElementById('open-app-btn')?.addEventListener('click', () => { window.location.replace('/'); });
-        else here().mount(sheet.body);
+            top: back ? scrolled.get(state.currentStep) || 0 : 0,
+            mount() {
+                if (state.completedRestartMode) document.getElementById('open-app-btn')?.addEventListener('click', () => { window.location.replace('/'); });
+                else here().mount(sheet.body);
+            } });
         sync();
     }
 
