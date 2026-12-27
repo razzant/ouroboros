@@ -561,7 +561,7 @@ def awaited_tails(current: Optional[Mapping[str, Any]], paused_helpers: Mapping[
     stop holds: they finish only after their own Resume, so the sleep does not end by itself. One ``held`` tail
     per classified release, named only when it is true here: Ouroboros for a mind release only when this
     episode holds the helper's request door (its root or parent), else no releaser at all (a Continue's
-    predecessor's helper). The episode keeps its word, its controls and its turn."""
+    predecessor's helper, or one that goes on by itself with the month's money). The episode keeps its word, its controls and its turn."""
     holder = (current or {}).get("task_id")
     selected: Dict[str, List[str]] = {"mind": [], "owner": [], "paused": []}
     for task_id in (current or {}).get("waits_on") or ():
@@ -569,7 +569,8 @@ def awaited_tails(current: Optional[Mapping[str, Any]], paused_helpers: Mapping[
         if member is None:
             continue
         release = member["release"]
-        can_name = release == "owner" or (release == "mind" and holder in (member.get("door_holders") or ()))
+        can_name = release == "owner" or (release == "mind" and holder in (member.get("door_holders") or ())
+                                          and not member.get("returns_on"))
         selected[release if can_name else "paused"].append(task_id)
     return [_tail("helper", f"awaited_helpers_{release}", ids, state="held")
             for release, ids in selected.items() if ids]

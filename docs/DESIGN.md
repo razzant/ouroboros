@@ -1770,8 +1770,8 @@ task's own row or card, described by that name (a granted Stop stays, Panic sele
 message — and its time last, in the viewer's clock, a time alone also waking on a message; a record
 that saved no choice reads `until it is woken`), unless a subagent its sleep chose is paused: the line then says so and who resumes
 that subagent (`… until Ouroboros resumes it` only when this episode may ask for it,
-or `until you resume it` after Panic; a Continue's earlier subagent is just
-`paused`), with no new control or turn; subagents an earlier attempt left running
+or `until you resume it` after Panic; a Continue's earlier subagent, or one
+the monthly limit stopped, is just `paused`), with no new control or turn; subagents an earlier attempt left running
 read `Working`, with their count; `Queued` names a listed work holding
 its lane (`behind “…”`), never a free worker; an
 access wait is not an answer wait, and unknown stays unknown. Under the state a
