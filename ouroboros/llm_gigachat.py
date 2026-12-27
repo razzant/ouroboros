@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
@@ -137,6 +138,19 @@ def _bind_library_requests(client: Any) -> Any:
     return observe_model_posts(client)
 
 
+_GIGACHAT_ENV_TLS_KEYS = frozenset({"GIGACHAT_CERT_FILE", "GIGACHAT_KEY_FILE", "GIGACHAT_CA_BUNDLE_FILE"})
+
+
+def _has_gigachat_env_tls() -> bool:
+    """Case-insensitive check matching ``gigachat.settings.Settings`` (Pydantic BaseSettings).
+
+    ``gigachat``'s ``Settings`` inherits ``case_sensitive=False`` on POSIX too. When a client cert or
+    SDK CA bundle is configured in any casing, we must not pass the process-shared ``SSLContext``:
+    ``httpx.create_ssl_context`` mutates a passed ``SSLContext`` in-place via ``load_cert_chain()``.
+    """
+    return any(key.upper() in _GIGACHAT_ENV_TLS_KEYS and bool(val) for key, val in os.environ.items())
+
+
 def gigachat_client_options(target: Dict[str, Any]) -> Dict[str, Any]:
     """What every client of the library is built with, the sender's and the model list's: the connection's own address,
     trust and auth."""
@@ -149,7 +163,7 @@ def gigachat_client_options(target: Dict[str, Any]) -> Dict[str, Any]:
     bundle = extra_ca_bundle()
     if bundle:
         kwargs["ca_bundle_file"] = bundle
-    elif kwargs["verify_ssl_certs"]:
+    elif kwargs["verify_ssl_certs"] and not _has_gigachat_env_tls():
         kwargs["ssl_context"] = trust_ssl_context()
     # The target's auth is the connection's own and the only one. The library fills an auth field the caller omits
     # from ``GIGACHAT_*`` in the process environment (the built-in account's, beside a named connection) and tries

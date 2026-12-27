@@ -46,7 +46,11 @@ from collections.abc import Mapping
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.loopback_http import is_loopback_base_url
-from ouroboros.net_tls import _ssl_context_cache, default_ssl_context, ssl_context_for_bundle
+from ouroboros.net_tls import (
+    _ssl_context_cache,
+    default_ssl_context as _default_ssl_context,
+    ssl_context_for_bundle,
+)
 
 
 class ExtraCaBundleError(RuntimeError):
@@ -196,15 +200,14 @@ def extra_ca_bundle() -> Optional[str]:
     return str(target)
 
 
-def trust_ssl_context():
-    """The process-shared ``ssl.SSLContext`` for first-party HTTP clients.
+def default_ssl_context():
+    return _default_ssl_context(cache=_ssl_context_cache)
 
-    With ``OUROBOROS_EXTRA_CA_BUNDLE`` configured, returns the cached context
-    for the content-addressed merged bundle; otherwise returns
-    ``default_ssl_context()`` (shared across clients and threads).
-    """
+
+def trust_ssl_context():
+    """Process-shared ``ssl.SSLContext`` (merged extra CA bundle or ``default_ssl_context()``)."""
     bundle = extra_ca_bundle()
-    return default_ssl_context() if bundle is None else ssl_context_for_bundle(bundle)
+    return default_ssl_context() if bundle is None else ssl_context_for_bundle(bundle, cache=_ssl_context_cache)
 
 
 def verify_kwargs() -> Dict[str, Any]:
@@ -667,26 +670,21 @@ def redirect_free_sdk_client() -> bool:
 
 
 def keepalive_http_client(*, follow_redirects: bool = True, target: Any = None):
-    """openai DefaultHttpxClient on the keepalive transport, or None.
+    """openai DefaultHttpxClient on the keepalive transport (or proxy-preserving default), or None.
 
     ``target`` is what it sends to; one reached directly (``reaches_directly``) takes that transport on any install.
-    None on proxy-routed installs without a trust bundle: they keep the SDK
-    default construction so httpx env-proxy mounts survive (disclosed residual:
-    no TCP-keepalive tuning there); with a bundle the Default client carries it
-    as ``verify`` and still mounts the env proxies. ``follow_redirects=False`` is
-    held by the client itself (openai<2 has no per-request redirect option), so a
-    proxy-routed install then gets the Default client without a transport, not None.
+    Proxy-routed installs omit an explicit ``transport`` so httpx env-proxy mounts survive (disclosed residual:
+    no TCP-keepalive tuning there), while still passing ``verify_kwargs()`` so both default roots and merged
+    extra-CA bundles share the process-scoped ``ssl.SSLContext``. ``follow_redirects=False`` is held by the
+    client itself (openai<2 has no per-request redirect option).
     """
     proxied = not reaches_directly(target or {})
-    bundle = extra_ca_bundle()
-    if proxied and bundle is None and follow_redirects:
-        return None
     import openai
 
     cls = getattr(openai, "DefaultHttpxClient", None)
     if cls is None:
         return None  # keep SDK default construction rather than fail over optional pool tuning
-    # Only the no-explicit-transport case keeps env proxy mounts; both paths use the trust bundle.
+    # Only the no-explicit-transport case keeps env proxy mounts; both paths share the trust SSLContext.
     kwargs: Dict[str, Any] = (
         verify_kwargs() if proxied
         else {"transport": remote_httpx_transport(limits=_sdk_pool_limits())}

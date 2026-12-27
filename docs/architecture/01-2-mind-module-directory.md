@@ -33,6 +33,7 @@ live_conversation.py, live_connections.py, realtime_setup.py, realtime_turn.py, 
 llm.py, llm_routing.py, provider_models.py, route_spec.py — model client, route names, address, key (§7.1)
 provider_connections.py, compatible_profiles.py, credential_refusal.py, route_health.py, llm_probe.py — connections, their keys, health and Test (§7.1)
 llm_attempt.py, transport_custody.py, llm_stream.py, net_transport.py, model_concurrency.py, llm_observability.py — one physical send and its record (§6.8)
+net_tls.py — process-shared TLS trust contexts (§6.12, §6.16)
 llm_fallback.py, failure_classification.py, llm_substitution.py — how a failed or refused call is tried again (§6.12)
 request_wire_recovery.py, request_wire_contract.py, request_wire_refusal.py, request_wire_prework.py, request_wire_resolution.py, request_wire_receipts.py, request_wire_attempt.py, request_wire_temperature.py — repair of a refused request shape (§10 invariant 13)
 llm_openai_compatible.py, llm_messages.py, send_clock.py, reasoning_artifacts.py, zai_chat.py, request_wire_google.py — OpenAI's Chat form and history reshaped per provider (§6.12)
