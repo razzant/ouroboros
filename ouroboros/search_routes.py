@@ -17,14 +17,16 @@ from ouroboros.search_sources import SOURCE_KEY, apply_to_route, describe, is_sk
 # The model Ouroboros recommends for each source Auto tries, in Auto's order: the one home of that choice and of
 # Auto's sources, curated, never a ranking of model names or catalogs. A blank saved Model follows it; a saved
 # model stays as saved.
-# Checked 2026-11-01; re-check the source's own guide before changing its row:
-# OpenAI recommends gpt-5.5 with Responses web_search (developers.openai.com/api/docs/guides/tools-web-search);
-# OpenRouter lists openrouter:web_search on the openai/gpt-5.5 endpoints
-# (openrouter.ai/docs/guides/features/server-tools/web-search; GET /api/v1/models/openai/gpt-5.5/endpoints);
-# Anthropic lists claude-sonnet-5-5 (platform.claude.com/docs/en/about-claude/models/overview), and its
-# web_search_20250305 tool (llm_anthropic.py) serves every model. If stale: a retired id fails its own
+# Re-check the source's own guide before changing its row:
+# OpenAI lists web_search among the Responses tools of gpt-6.2-sol (developers.openai.com/api/docs/models/gpt-6.2-sol,
+# read 2026-12-27) and offers no Flex on it (llm_attempt reads that refusal);
+# OpenRouter answered a live openrouter:web_search on openai/gpt-6.2-sol (2026-12-27;
+# openrouter.ai/docs/guides/features/server-tools/web-search);
+# Anthropic lists claude-sonnet-5-5 (platform.claude.com/docs/en/about-claude/models/overview, read 2026-11-01), and
+# its web_search_20250305 tool (llm_anthropic.py) serves every model. If stale: a retired id fails its own
 # leg loudly (Auto then tries the next source); a superseded one keeps answering until a release moves it.
-SEARCH_MODELS = {"openai": "gpt-5.5", "openrouter": "openai/gpt-5.5", "anthropic": "claude-sonnet-5-5", "ddgs": ""}
+SEARCH_MODELS = {"openai": "gpt-6.2-sol", "openrouter": "openai/gpt-6.2-sol", "anthropic": "claude-sonnet-5-5",
+                 "ddgs": ""}
 # Every source a Source setting may name, with its transport. DeepSeek's own Search API is only an explicit choice
 # (owner decision, 11 Nov 2026): Auto never tries it, and its saved Model can only name its connection.
 SEARCH_BACKENDS = {"openai": "openai_responses", "openrouter": "openrouter_server_tool", "anthropic": "anthropic_server_tool",
@@ -58,7 +60,7 @@ def resolve_web_search_route(*, backend=None, model=None, settings=None, per_cal
     selected = selected.strip()
     strict = per_call and bool(selected)
     result = {"scope": "builtin_web_search", "source": source, "model": selected, "legs": [], "unavailable": [],
-              "note": "Applies only to built-in web_search. Tools from skills, MCP and browsers remain independent."
+              "note": "Tools from skills, MCP and browsers are independent of this route."
                       + (" This call named its model: only these legs send it (a routed model or named connection has one),"
                          " and no other model or ddgs substitutes." if strict else "")}
     if source not in {"auto", *SEARCH_BACKENDS} and not by_skill:
