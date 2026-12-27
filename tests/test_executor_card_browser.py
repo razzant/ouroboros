@@ -66,7 +66,7 @@ def test_observed_executor_role_activity_and_project_pointer_live_replay(subscri
     }''')
     card = page.locator('#executor-proof [data-task-id="child"]')
     card.wait_for(state='attached')
-    pick_on_map(page, 'child', within='#executor-proof')  # a helper is read under its root's map once picked there
+    pick_on_map(page, 'child', within='#executor-proof')  # a helper is read on its root's map once picked there
     card.wait_for()
     root_card = page.locator('#executor-proof [data-task-id="root"]')
     root_meta = root_card.locator(':scope > .chat-live-foot > .chat-live-meta')
@@ -98,7 +98,8 @@ def test_observed_executor_role_activity_and_project_pointer_live_replay(subscri
     assert '(requested)' in detail.text_content() and not detail.is_visible()
     activity=card.locator('.chat-live-activity').first
     assert activity.is_visible() and activity.inner_text().startswith('Checking every')
-    assert activity.evaluate('e=>getComputedStyle(e).webkitLineClamp') == '1'
+    # Read in its root's place a helper's line stands whole, as a root's does (DESIGN §5 "The subagent map").
+    assert activity.evaluate('e=>getComputedStyle(e).webkitLineClamp') == 'none'
     # root card one press away. Outside the real panel bar it stays in the instance's status bar.
     trigger = page.locator('#executor-proof .rw-trigger')
     assert trigger.locator('.status-badge').count() == 1
@@ -223,6 +224,9 @@ def open_matrix(ui, page, theme, size):
     page.evaluate(MOUNT, rows)
     # The helpers rest on their root's map and no card shows until it is picked there (DESIGN §5, the subagent map).
     page.locator('#executor-matrix [data-task-id="m-blocked"]').wait_for(state='attached')
+    # The fixture's history always fails to load: its notices float over the head of the card read.
+    page.evaluate("() => document.querySelectorAll('#toast-stack .toast-dismiss').forEach((close) => close.click())")
+    page.wait_for_function("() => !document.querySelector('#toast-stack .toast')")
 
 
 def part(card, selector):
@@ -241,7 +245,7 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     open_matrix(ui, page, theme, size)
 
     def look(task, on=page):
-        # One helper is read under its root's map at a time: the reader picks it there, then reads its card.
+        # One helper is read on its root's map at a time: the reader picks it there, then reads its card.
         pick_on_map(on, task, within='#executor-matrix')
         return on.locator(f'#executor-matrix [data-task-id="{task}"]')
 
@@ -803,7 +807,7 @@ def test_failed_child_retry_keeps_addressed_report(engine_ui):
     phase = card.locator(f'{head} [data-live-phase]')
     activity = card.locator(f'{head} [data-live-activity]')
     expect(phase).to_have_text('Done')
-    pick_on_map(page, child_id)  # the helper is read under its root's map once the reader picks it there
+    pick_on_map(page, child_id)  # the helper is read on its root's map once the reader picks it there
     with page.expect_response(lambda r: r.url == detail_url and r.status == 503):
         card.locator(f'{head} [data-live-disclosure]').click()
     retry = card.locator('[data-review-hydrate-retry]')

@@ -440,6 +440,7 @@ def test_chat_card_uses_authoritative_controls_and_describes_each_helper_close(s
     core.extra["works"][0]["controls"] = [close(root_id, TOKEN, scope="cascade"), stop(root_id)]
     core.extra["active_chat_activities"][0]["cancelable"] = True
     page.evaluate("() => window.dispatchEvent(new Event('focus'))")
+    page.locator(f"{root_card} .task-map-hub").click()   # the root's own words and commands again
     root_stop = page.locator(f"{root_card} > .chat-live-foot [data-cancel-run]")
     root_stop.wait_for(state="visible", timeout=15_000)
     assert page.locator(f"{root_card} > .chat-live-foot [data-close-expired-run]").is_visible()
