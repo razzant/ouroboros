@@ -127,6 +127,8 @@ def test_a_helper_pressed_moves_nothing_and_every_way_home_brings_the_task_back(
             assert back["nameInRow"] is False and page.locator(f"{CARD} .chat-live-card.subagent[data-task-id='p-b'] .chat-live-summary > .chat-live-title").count() == 1
             assert _moved(rest, back)[0] <= (1 if coarse else 0.01), (way, _moved(rest, back))
             assert page.evaluate(maps.KEYS_AT) == {"back": "row p-a", "centre": f"centre {ROOT}"}.get(way, "row p-b"), way
+            # The row keeps the focus for the next key, yet no curve stays red for it: neither the pointer nor a key is on it.
+            assert back["lit"] == [] or way in ("escape", "row"), (way, back["lit"])
 
 
 def test_heights_that_no_written_style_says_exactly_settle_in_one_paint():

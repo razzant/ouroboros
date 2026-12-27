@@ -151,10 +151,12 @@ export function createTaskMaps({ records, write = (fn) => fn(), claim = () => {}
         el.addEventListener('keydown', (e) => onKeys(I, e));
         I.box.addEventListener('keydown', I.onEscape = (e) => onEscape(I, e));
         I.box.addEventListener('click', I.onPress = (e) => onPress(I, e));
-        // A pointer over a row (not a finger) and the keyboard on one light its curve, as the pressed row's is lit.
+        // A pointer over a row (not a finger) and the keyboard on one light its curve, as the pressed row's is lit. A row that
+        // only keeps the focus for the next key after a press elsewhere (`‹`) does not: nobody points at it.
+        const typed = (at) => (I.rows.el.contains(at) && at.matches(':focus-visible') ? rowKey(at) : '');
         el.addEventListener('pointerover', (e) => { if (e.pointerType !== 'touch') light(I, rowKey(e.target)); });
-        el.addEventListener('pointerleave', () => light(I, I.rows.el.contains(document.activeElement) ? rowKey(document.activeElement) : ''));
-        el.addEventListener('focusin', (e) => light(I, rowKey(e.target)));
+        el.addEventListener('pointerleave', () => light(I, typed(document.activeElement)));
+        el.addEventListener('focusin', (e) => light(I, typed(e.target)));
         el.addEventListener('focusout', (e) => { if (!I.rows.el.contains(e.relatedTarget)) light(I, ''); });
         if (globalThis.ResizeObserver) {
             // The curves follow the fork's own size (a card that grows, a wrap of a row's words); a motion draws its own. A
