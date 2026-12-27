@@ -17,10 +17,10 @@ import time
 import pytest
 
 from tests import fixtures_mock_llm
-from tests._wizard_walk import step_order
+from tests._wizard_walk import press_step, walk
 from tests.test_onboarding_attempt_browser import _start
 from tests.test_onboarding_consciousness_browser import (  # noqa: F401 - setup_server is a fixture
-    OFFLINE, STEP, _browser, _fresh_accounts_and_models, _get, _meetings, _next, _record,
+    OFFLINE, _browser, _fresh_accounts_and_models, _get, _meetings, _record,
     _wait_supervisor_ready, setup_server,
 )
 
@@ -41,12 +41,9 @@ def _to_start(wizard, llm_url: str, access: str) -> None:
     """The whole wizard with ``access`` chosen, up to its last page."""
     wizard.wait_for_selector(".wizard-step", timeout=60_000)
     _fresh_accounts_and_models(wizard, llm_url)
-    order = step_order(wizard)
-    wizard.locator("#back-btn").click()
+    press_step(wizard, "budget")
     wizard.locator(f'[data-runtime-mode="{access}"]').click()
-    _next(wizard, 1)
-    wizard.wait_for_selector(STEP)
-    _next(wizard, order.index("summary") - order.index("consciousness"))
+    walk(wizard, "budget", "summary")
 
 
 def _met(srv, page, since: float) -> float:

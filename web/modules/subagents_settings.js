@@ -1214,14 +1214,14 @@ export function createAvailableSubagentsEditor({
         return true;
     }
 
-    // At the limit each held Add and Duplicate carries the one hint (ui_hint.js) in its host, all saying the one fact, inside the box that clips it: the Settings page's scroller, or onboarding's collapse (overflow hidden).
+    // At the limit each held Add and Duplicate carries the one hint (ui_hint.js) in its host, all saying the one fact, inside the scroller that clips it.
     function bindFullHints(container) {
         disposeHints();
         if (!atLimit(state)) return;
         const said = { text: `The list holds at most ${MAX_AVAILABLE_SUBAGENTS} ${page ? 'agents' : 'subagents'}, including those switched off.`,
             rule: 'Remove one to add another.' };
         for (const host of container.querySelectorAll?.('[data-full-hint]') || []) {
-            const hint = createHint(host, { doc: getDoc(), boundary: host.closest?.('.settings-page, .wizard-collapse'), dismissOutside: true });
+            const hint = createHint(host, { doc: getDoc(), boundary: host.closest?.('.settings-page'), dismissOutside: true });
             hint.say(said);
             host.querySelector('button')?.setAttribute('aria-describedby', hint.el.id);
             for (const type of ['pointerenter', 'focusin', 'click']) host.addEventListener(type, () => hint.show());

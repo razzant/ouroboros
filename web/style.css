@@ -12247,9 +12247,8 @@ html[data-layout="stack"] .project-panel {
 :root[data-theme="light"] .harness-account-row.harness-exhausted { background: var(--status-warn-bg); }
 /* "Checking…" keeps the inspect button's width, so a press resizes nothing (DESIGN principle 6). */
 .harness-maintenance-actions [data-maintenance-action="inspect"] { min-width: 7.5em; }
-/* The login card frames itself: .panel-card is an onboarding.css class the
-   settings pages never load, so leaning on it rendered a bare, frameless
-   card (finding #4). Same ui-card tokens as every other panel surface. */
+/* The login card frames itself: setup's sheets (onboarding.css) are never loaded here, nor these there. Same ui-card
+   tokens as every other panel surface. */
 .harness-login-card {
     margin-top: 8px;
     display: flex;

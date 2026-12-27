@@ -1,1 +1,217 @@
-/* The skills, limits and review steps of first-run setup (onboarding_starter_skills.js, onboarding_limits.js, onboarding_summary.js). */
+/* The Skills, Limits and Review steps of first-run setup (onboarding_starter_skills.js, onboarding_connection_card.js,
+   onboarding_limits.js, onboarding_summary.js). The sheet's own box, its scroller and the parts the steps share are
+   onboarding_sheet.css; from 720 px the sheet has two columns, below it is a phone. */
+
+/* ---- Skills: every name in sight, in as many columns as fit, its box before it. ---- */
+.skills-starter-step { overflow-anchor: none; }  /* the step holds the reading place itself (onboarding_starter_skills.js) */
+.skills-starter-list { display: grid; gap: 10px; min-width: 0; }
+.skills-starter-sub { margin: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: 1.4; }
+.skills-starter-bar { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; margin: 4px 0 -4px; }
+.skills-starter-bar h3 { margin: 0; font-size: var(--type-body); line-height: 1.35; font-weight: 600; }
+.skills-starter-count { color: var(--text-meta); font-size: var(--type-meta); line-height: 1.35; font-weight: 400; }
+.skills-starter-bar .skills-starter-count { margin-inline-start: 6px; }
+.skills-starter-bulk { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); white-space: nowrap; }
+.skills-starter-bulk button {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text-primary);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+.skills-starter-bulk button:hover { text-decoration: underline; text-decoration-color: rgba(var(--neutral-rgb), 0.3); text-underline-offset: 3px; }
+.skills-starter-bulk button:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.skills-starter-groups { columns: 3 145px; column-gap: 12px; }
+.skills-starter-group { min-width: 0; padding-bottom: 8px; break-inside: avoid; }
+.skills-starter-group h3 { margin: 0 0 2px; color: var(--text-meta); font-size: var(--type-meta); line-height: 18px; font-weight: 600; }
+.skills-starter-skill { position: relative; display: flex; align-items: flex-start; gap: 9px; min-width: 0; padding: 2px 0; cursor: pointer; break-inside: avoid; }
+.skills-starter-skill .ui-checkbox { flex: none; margin-top: calc((20px - var(--checkbox-size)) / 2); }  /* the name's 20px line */
+.skills-starter-words { min-width: 0; font-size: var(--type-meta); line-height: 1.35; overflow-wrap: anywhere; }
+.skills-starter-words strong { display: block; color: var(--text-primary); font-size: var(--type-body); line-height: 20px; font-weight: 500; }
+.skills-starter-pitch, .skills-starter-needs { color: var(--text-meta); }
+.skills-starter-needs::before { content: "· "; }
+/* A tick whose source changed under it asks for the owner's attention in words, on its own line (amber's ink). */
+.skills-starter-recheck { display: block; color: var(--status-warn-fg); font-weight: 500; }
+/* The line under the list stays in view while the list scrolls: what the row under the hand does, else the catalog. */
+.skills-starter-line { position: sticky; bottom: -20px; display: grid; margin: 0 -2px -20px; padding: 2px 2px 4px; background: var(--surface-object-opaque); box-shadow: 0 -8px 8px var(--surface-object-opaque); }
+.skills-starter-line > * { grid-area: 1 / 1; min-width: 0; }
+.skills-starter-line > div { display: grid; gap: 4px; align-content: start; }
+.skills-starter-tell { margin: 0; visibility: hidden; font-size: var(--type-meta); line-height: 1.4; }
+.skills-starter-tell strong { margin-inline-end: 4px; color: var(--text-primary); font-weight: 600; }
+.skills-starter-line[data-telling] > div { visibility: hidden; }
+.skills-starter-line[data-telling] > .skills-starter-tell { visibility: visible; }
+@container setup (min-width: 720px) { .sheet-body:has(.skills-starter-line) { --scroll-fade-bottom: 0px; } }
+.skills-starter-fold { padding-inline-start: 14px; }
+.skills-starter-name { display: flex; flex: 1; flex-direction: column; gap: 1px; min-width: 0; }
+.skills-starter-name b { font-size: var(--type-body); line-height: 1.3; font-weight: 600; }
+.sheet-dots:is(p) { display: flex; align-items: center; gap: 8px; }
+
+/* Where a hand points, a name is enough in the list and the rest is said in the line; read out it is all there. */
+@media (hover: hover) {
+    @container setup (min-width: 720px) {
+        .skills-starter-group :is(.skills-starter-pitch, .skills-starter-needs) {
+            position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    }
+}
+@media (hover: none) {
+    .skills-starter-groups { columns: 2 200px; column-gap: 20px; }
+    .skills-starter-skill { padding: 4px 0; }
+}
+@container setup (max-width: 719px) {
+    .skills-starter-groups { columns: 1; }
+    .skills-starter-group { padding-bottom: 14px; }
+    .skills-starter-skill { gap: 12px; padding: 4px 0; }  /* more, and a tap just under a row's edge goes to the row above */
+    .skills-starter-words strong { font-weight: 600; }
+    .skills-starter-line { position: static; margin: 0; padding: 0; box-shadow: none; }
+    .skills-starter-tell { display: none; }
+}
+/* Under a finger the two words over the list are targets of their own. */
+@media (pointer: coarse) {
+    .skills-starter-bulk { align-items: center; }
+    .skills-starter-bulk button { display: inline-flex; align-items: center; justify-content: center; min-width: var(--touch-target-min); min-height: var(--touch-target-min); }
+    .skills-starter-bar { align-items: center; }
+}
+/* The entrance (owner 2026-11-21: «анимированным списком»): each name comes after the one above it in its own column,
+   so the columns build at one pace. Only the paint that first shows the rows in an entry carries data-arrive; the boxes
+   answer from the first frame. */
+@keyframes skills-starter-arrive { from { opacity: 0; transform: translateY(8px); } }
+.skills-starter-list[data-arrive] :is(.skills-starter-group h3, .skills-starter-group .skills-starter-skill) {
+    animation: skills-starter-arrive var(--motion-open) var(--ease-sheet) both;
+    animation-delay: calc(180ms + var(--arrive, 0) * 60ms);
+}
+@media (prefers-reduced-motion: reduce) {
+    .skills-starter-list[data-arrive] :is(.skills-starter-group h3, .skills-starter-group .skills-starter-skill) { animation: none; }
+}
+
+/* A skill's declared connection card: one tray over the list, opened in place. */
+.skills-connection { border-radius: 14px; background: var(--surface-tray); }
+.skills-connection-head { display: flex; align-items: center; gap: 12px; box-sizing: border-box; min-height: 56px; padding: 7px 10px 7px 12px; }
+.skills-connection-head .skills-starter-skill { flex: 1 1 auto; align-items: center; gap: 12px; padding: 2px 0; }
+.skills-connection-head .skills-starter-skill .ui-checkbox { margin-top: 0; }
+.skills-connection-head .skills-starter-words strong { font-weight: 600; }
+.skills-connection-head .btn { flex: none; }
+.skills-connection-ok { display: grid; place-items: center; flex: none; width: 20px; height: 20px; border-radius: 50%; background: var(--tone-green); color: var(--status-ok-fg); }
+.skills-connection-body { display: grid; gap: 12px; min-width: 0; padding: 2px 16px 16px; }
+.skills-connection-steps { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; counter-reset: step; }
+.skills-connection-steps > li { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 26px; padding-inline-start: 36px;
+    font-size: var(--type-body); line-height: 1.4; counter-increment: step; }
+.skills-connection-steps > li::before { content: counter(step); position: absolute; inset-block-start: 1px; inset-inline-start: 0; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%;
+    background: rgba(var(--neutral-rgb), 0.08); color: var(--text-secondary); font-size: var(--type-meta); line-height: 1; font-weight: 600; }
+.skills-connection-steps .btn { text-decoration: none; }
+.skills-connection-field { display: flex; flex: 1 0 100%; gap: 8px; min-width: 0; }
+.skills-connection-token:is(div) { position: relative; }
+.skills-connection-field .ui-control { flex: 1; min-height: 40px; }
+.skills-connection-field .btn { --control-h: 40px; flex: none; }
+.skills-connection-said { margin: 0; padding-inline-start: 36px; color: var(--text-secondary); font-size: var(--type-meta); line-height: 1.4; }
+.skills-connection-said:is([data-connection-status="refused"], [data-connection-status="spaced"], [data-connection-status="long"]) { color: var(--status-error-fg); }
+.skills-connection-pair { display: grid; grid-template-columns: 148px minmax(0, 1fr); align-items: center; gap: 20px; }
+.skills-connection-qr { width: 148px; height: 148px; overflow: hidden; border-radius: 14px; box-shadow: var(--elev-rest); }
+.skills-connection-qr svg { display: block; width: 100%; height: 100%; }
+.skills-connection-facts { display: flex; flex-direction: column; gap: 7px; min-width: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: 1.4; overflow-wrap: anywhere; }
+.skills-connection-facts strong { color: var(--text-primary); font-size: var(--type-body); }
+.skills-connection-facts [data-connection-qr-hint] { color: var(--text-primary); font-size: var(--type-body); }
+.skills-connection-facts [data-connection-this-device] a { color: var(--text-primary); font-weight: 600; }
+.skills-connection-facts .skills-connection-go { display: none; text-decoration: none; }
+.skills-connection-option { display: flex; align-items: flex-start; gap: 8px; --checkbox-line: 1lh; color: var(--text-primary); cursor: pointer; }
+.skills-connection-option .ui-checkbox { flex: none; }
+@media (pointer: coarse) { .skills-connection-option { align-items: center; } }
+.skills-starter-sr { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@container setup (max-width: 719px) {
+    .skills-connection-pair { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+    .skills-connection-head .btn { --control-h: 40px; }
+    .skills-connection-field { flex-wrap: wrap; }
+    .skills-connection-field .ui-control { flex: 1 1 180px; min-height: 46px; }
+    .skills-connection-field .btn { --control-h: 46px; }
+}
+/* On the phone itself a QR cannot be scanned by its own camera: the link alone, as the button (owner, 2026-11-27). */
+@media (pointer: coarse) {
+    @container setup (max-width: 719px) {
+        .skills-connection-qr, [data-connection-qr-hint], [data-connection-this-device] { display: none; }
+        .skills-connection-facts .skills-connection-go { display: inline-flex; }
+    }
+}
+@media (pointer: coarse) and (max-height: 30rem) {  /* the same phone turned sideways */
+    .skills-connection-qr, [data-connection-qr-hint], [data-connection-this-device] { display: none; }
+    .skills-connection-pair { grid-template-columns: minmax(0, 1fr); }
+    .skills-connection-facts .skills-connection-go { display: inline-flex; }
+}
+
+/* ---- Limits: Access as four choices, then a tray for each thing that holds the work. ---- */
+.limits-access { display: grid; gap: 10px; }
+.limits-access h3 { margin: 0; font-size: var(--type-body); line-height: 1.3; font-weight: 600; }
+.limits-access h3 small { margin-inline-start: 6px; color: var(--text-meta); font-size: var(--type-meta); line-height: 1.3; font-weight: 400; }
+.limits-levels { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; }
+.limits-level { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; box-sizing: border-box; min-height: 96px; padding: 12px; border: 0; border-radius: 14px;
+    background: var(--surface-capsule); box-shadow: var(--elev-rest); color: var(--text-primary); font-family: var(--font-sans); text-align: start; cursor: pointer; transition: var(--motion-tone); }
+.limits-level b { font-size: var(--type-body); line-height: 1.3; font-weight: 600; }
+.limits-level small { color: var(--text-meta); font-size: var(--type-meta); line-height: 1.38; text-wrap: balance; }
+.limits-level:hover { background: var(--surface-capsule-hover); }
+.limits-level:active { filter: var(--press); }
+.limits-level[aria-pressed="true"] { background: var(--tone-crimson-soft); color: var(--tone-crimson-soft-ink); }
+.limits-level[aria-pressed="true"] small { color: inherit; }
+.limits-level:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.limits-rows, [data-limits] { display: grid; gap: 8px; }
+.limits-rows { margin-top: -4px; }
+[data-limits] > .sheet-note { margin-top: 4px; }
+.limits-row { display: flex; align-items: center; gap: 14px; box-sizing: border-box; min-height: 64px; padding: 10px 14px; border-radius: 14px; background: var(--surface-tray); }
+.limits-words { display: flex; flex: 1 1 0; flex-direction: column; gap: 2px; min-width: 0; }
+.limits-words b { font-size: var(--type-body); line-height: 1.3; font-weight: 600; }
+.limits-words small { color: var(--text-meta); font-size: var(--type-meta); line-height: 1.38; text-wrap: pretty; }
+.limits-row > .ui-switch, .limits-noswitch { flex: none; }
+.limits-noswitch { width: 40px; }  /* the sums of both rows stand under each other */
+.limits-row > .btn { margin-inline-end: -8px; color: var(--text-secondary); }
+.limits-row[data-limits-row="later"] { flex-wrap: wrap; row-gap: 6px; }
+.limits-lines { display: grid; flex: 1 0 100%; gap: 4px; }
+.limits-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; color: var(--text-secondary); font-size: var(--type-body); }
+.limits-sum { display: inline-flex; align-items: center; flex: none; gap: 6px; }
+.limits-sum .btn-glyph { --control-h: 32px; }
+/* The sum is a field that looks like its words until the hand is on it. */
+.limits-amount { display: inline-flex; align-items: baseline; justify-content: center; box-sizing: border-box; min-width: 120px; padding: 5px 6px; border-radius: var(--radius-inner);
+    color: var(--text-primary); font-size: var(--type-body); line-height: 1.4; font-weight: 600; font-variant-numeric: tabular-nums; white-space: pre; cursor: text; }
+.limits-amount:hover { background: rgba(var(--neutral-rgb), 0.05); }
+.limits-amount:focus-within { box-shadow: 0 0 0 2px var(--focus-accent-ring); background: var(--surface-object-opaque); }
+.limits-amount:has([aria-invalid="true"]) { box-shadow: 0 0 0 2px var(--status-error-word, var(--red)); }
+.limits-sum .limits-amount > input[data-limits-sum] { box-sizing: content-box; width: 2ch; min-width: 0; max-width: 12ch; margin: 0; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none;
+    color: inherit; font: inherit; font-variant-numeric: inherit; text-align: center; outline: none; }
+.limits-sum:has(input:disabled) { opacity: var(--control-disabled-opacity); }
+@media (pointer: coarse) { .limits-amount { font-size: var(--type-section); } }  /* a phone zooms into a field smaller than this */
+@container setup (max-width: 859px) {
+    .limits-levels { grid-template-columns: 1fr 1fr; }
+}
+@container setup (max-width: 719px) {
+    .limits-level { min-height: 84px; }
+    .limits-row { padding: 12px 14px; }
+    .limits-row[data-sum] { flex-wrap: wrap; }
+    .limits-row[data-sum] > .limits-words { flex-basis: 100%; }
+    .limits-row > .limits-sum { margin-inline-end: auto; }
+    .limits-noswitch { display: none; }
+    .limits-sum .btn-glyph, .limits-row > .btn { --control-h: 44px; }
+    .limits-amount { min-width: 110px; }
+}
+
+/* ---- Review: one quiet row for each choice. ---- */
+.review-rows { display: grid; gap: 6px; }
+.review-rows > div { display: contents; }
+.review-row { display: grid; grid-template-columns: 20px 168px minmax(0, 1fr) auto; align-items: center; gap: 12px; box-sizing: border-box; min-height: 48px; padding: 5px 8px 5px 14px;
+    border-radius: 14px; background: var(--surface-tray); }
+.review-row-icon { display: grid; place-items: center; color: var(--text-meta); }
+.review-row-title { color: var(--text-secondary); font-size: var(--type-body); line-height: 1.3; }
+.review-row-value { display: flex; flex-direction: column; gap: 1px; min-width: 0; overflow-wrap: anywhere; }
+.review-row-value b { font-size: var(--type-body); line-height: 1.3; font-weight: 600; }
+.review-row-value small { color: var(--text-meta); font-size: var(--type-meta); line-height: 1.35; }
+.review-row .btn { color: var(--text-secondary); }
+.review-out { display: grid; gap: 10px; }
+.review-out:empty { display: none; }
+.review-answer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; border-radius: 14px; background: var(--surface-tray); font-size: var(--type-body); line-height: 1.4; }
+.review-answer > span { flex: 1 1 200px; }
+.review-answer > .ui-checkbox { flex: none; }
+label.review-answer { flex-wrap: nowrap; cursor: pointer; }
+@container setup (max-width: 859px) { .review-row { grid-template-columns: 20px 104px minmax(0, 1fr) auto; } }
+@container setup (max-width: 719px) {
+    .review-row { grid-template: "icon title change" auto "icon value change" auto / 20px minmax(0, 1fr) auto; row-gap: 1px; min-height: 60px; padding: 8px 4px 8px 14px; }
+    .review-row-icon { grid-area: icon; }
+    .review-row-title { grid-area: title; font-size: var(--type-meta); line-height: 1.3; }
+    .review-row-value { grid-area: value; }
+    .review-row .btn { --control-h: 44px; grid-area: change; }
+}
