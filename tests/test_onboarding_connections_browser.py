@@ -229,7 +229,8 @@ def test_setup_asks_the_provider_about_a_typed_key_and_stops_only_at_a_refused_o
 
         key.press_sequentially("fixture-mistyped")
         assert asked == [], "no letter is sent"
-        height = line.bounding_box()["height"]  # the line is there from the first one, so nothing moves under a press
+        room = page.locator(".signin-said")  # one place for the hint and the answer, so nothing moves under a press
+        height = room.bounding_box()["height"]
         assert height > 0
         key.blur()
         refused = "Cloud.ru Foundation Models rejected this key. Copy it again or clear it."
@@ -245,7 +246,7 @@ def test_setup_asks_the_provider_about_a_typed_key_and_stops_only_at_a_refused_o
             expect(said).to_have_text(words)
             expect(again).to_be_visible()
             expect(use).to_be_enabled()
-            assert line.bounding_box()["height"] == height, "the answer takes the room that was there"
+            assert room.bounding_box()["height"] == height, "the answer takes the room that was there"
         assert key.get_attribute("aria-invalid") is None
         _frame(page, evidence, "down")
         assert asked == ["fixture-mistyped", "fixture-unpaid", "fixture-busy", "fixture-down"], "each key once"

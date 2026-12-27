@@ -287,7 +287,7 @@ def test_a_second_run_without_an_edit_writes_nothing(subscription_ui, onboarding
 
 def test_one_sum_changed_changes_one_sum(subscription_ui, onboarding, monkeypatch):
     ui = subscription_ui
-    document = {"OPENAI_API_KEY": "fixture-stored-key-0001", "TOTAL_BUDGET": 120.0, "OUROBOROS_RUNTIME_MODE": "light"}
+    document = {"OPENAI_API_KEY": "fixture-stored-key-0001", "TOTAL_BUDGET": 120.0}
     page = _open(ui, onboarding, monkeypatch, document)
     _titled(page, IN)
     press_step(page, "budget")
