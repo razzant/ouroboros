@@ -3,12 +3,12 @@
 A move binds the moved root alone (``project_placement``): the parent's running row, its worker's scope
 (``ctx.project_id``) and its current attempt keep the room they started in. A child scheduled now reads its
 lineage's nearest binding once, before its drive and inputs are prepared; admission refuses it as never admitted
-if that room changed since, and a parent's legacy basis (a room the queue recaptured) proves no admission for new
-work, nor an absence it recorded once its lineage is bound to a room of that id. A parent gone from RUNNING gives
-its lineage (its root included) and its room (a positive id, or an absence its host attested) from its own record
-alone, never from the request's root. With no binding in that lineage, the room the parent is in (its running
-scope, or a room its record names) is the only one its child is admitted to, none included. Real
-``schedule_subagent`` and supervisor admission on synthetic rooms; nothing launches.
+if that room changed since, and a parent's legacy basis (a room the queue recaptured) proves no admission for
+new work, nor does an absence it recorded. A parent gone from RUNNING gives its lineage (its root included) and
+its room (a positive id, or an absence its host attested) from its own record alone, never from the request's
+root. With no binding in that lineage, the room the parent is in (its running scope, or a room its record names)
+is the only one its child is admitted to, none included. Real ``schedule_subagent`` and supervisor admission on
+synthetic rooms; nothing launches.
 """
 
 from __future__ import annotations
@@ -145,18 +145,18 @@ def test_a_parents_legacy_basis_is_no_admission_for_new_work(tmp_path, monkeypat
     assert basis["project_id"] == "room-b" and not basis.get("legacy_basis") and basis is not recaptured
 
 
-@pytest.mark.parametrize("bound", [True, False])
-def test_a_parents_recorded_absence_gives_way_only_to_a_room_its_lineage_is_bound_to(tmp_path, monkeypatch, bound):
-    """An API task started in a scope no room had yet; a room of that id was created since. Placed into it (a binding
-    of its lineage), a new helper gets that room's registered basis while the running parent keeps its own lease;
-    with no binding the same name proves nothing: the helper carries the absence its parent recorded (the queue's
-    final guard then refuses it as a changed room)."""
+@pytest.mark.parametrize(("created", "bound"), [(True, True), (True, False), (False, False)])
+def test_a_parents_recorded_absence_is_no_basis_to_lend(tmp_path, monkeypatch, created, bound):
+    """An API task started in a scope no room had yet. A new helper is new work: it is admitted on what the registry
+    says of that scope now, a room created since included, whether or not its lineage was placed into it. The running
+    parent keeps its own lease. Lent the old absence, the queue's final guard would refuse every helper it asks for."""
     import copy
 
     repo, drive = _tree(tmp_path, bound_to="")
     absent = registry.project_admission_view(drive, "room-n", allow_unregistered=True, frozen=True)
     assert absent["project"] is None
-    registry.create_project(drive, "room-n", name="room-n")
+    if created:
+        registry.create_project(drive, "room-n", name="room-n")
     if bound:
         registry.bind_task_to_project(drive, "parent", "room-n", origin=MOVED)
     lease = copy.deepcopy(absent)
@@ -167,8 +167,8 @@ def test_a_parents_recorded_absence_gives_way_only_to_a_room_its_lineage_is_boun
     [task] = supervisor.PENDING
     basis = task["_project_admission"]
     assert task["project_id"] == basis["project_id"] == "room-n" and not basis.get("legacy_basis")
-    assert (basis["project"] or {}).get("id") == ("room-n" if bound else None)
-    assert basis == (registry.project_admission_view(drive, "room-n", frozen=True) if bound else lease)
+    assert (basis["project"] or {}).get("id") == ("room-n" if created else None)
+    assert basis == registry.project_admission_view(drive, "room-n", allow_unregistered=True, frozen=True)
     assert supervisor.RUNNING["parent"]["task"]["_project_admission"] == lease  # the parent's own lease, intact
 
 
@@ -229,9 +229,8 @@ def test_a_parent_gone_from_running_names_its_room_by_its_own_record_alone(tmp_p
 @pytest.mark.parametrize("bound", [False, True])
 def test_a_parent_gone_from_running_lends_its_recorded_basis_as_a_running_one_does(tmp_path, recorded, bound):
     """The parent left RUNNING before its child's admission; its stored record keeps the basis it was admitted on.
-    The child inherits that record for the same room exactly as from a running row: an absence it recorded stays
-    the child's unless a binding of its lineage names the room now, a registered basis is lent as it was, and a
-    legacy stamp proves no admission (a fresh read of the room)."""
+    The child inherits that record for the same room exactly as from a running row: a registered basis is lent as it
+    was, while an absence it recorded and a legacy stamp are no basis to lend (a fresh read of the room)."""
     from types import SimpleNamespace
 
     from supervisor.events_schedule_task import _admitted_child_project
@@ -252,8 +251,7 @@ def test_a_parent_gone_from_running_lends_its_recorded_basis_as_a_running_one_do
         {"project_id": room}, SimpleNamespace(RUNNING={}, DRIVE_ROOT=drive), None, "gone")
     assert refusal is None and project_id == basis["project_id"] == room and not basis.get("legacy_basis")
     fresh = registry.project_admission_view(drive, room, frozen=True)
-    lent = recorded == "registered" or recorded == "absent" and not bound
-    assert basis == (own if lent else fresh)
+    assert basis == (own if recorded == "registered" else fresh)
 
 
 def _parent_elsewhere(drive, where, event, room):

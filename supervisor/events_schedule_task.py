@@ -347,7 +347,7 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
     record, read strictly, names its room by a positive id (its own or its basis's) or, attested by its host
     (``host_unscoped``), none; a record that only lacks one proves no scope. A parent's basis is the child's only
     for the same room and only when admitted: a legacy stamp of an ancestor's recaptured room proves no admission
-    for new work, and an absence it recorded gives way to the room a binding of this lineage names now (the
+    for new work, and an absence it recorded is nothing to lend: what the registry says of that id is read anew (the
     parent's lease stays). The lineage is the parent's own: its retry ids, parent and root from its running row or
     stored record. Its actual ancestor IDs are returned separately for event ordering. Without a record
     only the parent id is known; an event's suggested root establishes no room."""
@@ -384,7 +384,7 @@ def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
         if "_project_admission" in facts:
             validate_project_admission(inherited)
         if (isinstance(inherited, dict) and inherited.get("project_id") == project_id
-                and not inherited.get("legacy_basis") and not (inherited["project"] is None and bound == project_id)):
+                and not inherited.get("legacy_basis") and inherited["project"] is not None):
             return project_id, dict(inherited), None, lineage, ancestors
         return project_id, project_admission_view(ctx.DRIVE_ROOT, project_id, allow_unregistered=bound != project_id,
                                                   frozen=True), None, lineage, ancestors

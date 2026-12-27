@@ -77,6 +77,71 @@ def test_bare_promotion_checks_scope_before_drive_effects(host, tmp_path, monkey
         assert queued["workspace_root"] == str(folder)
 
 
+@pytest.mark.parametrize("opened_by", ["its own start", "a person", "the host"])
+def test_sleeping_work_outlives_a_restart_after_its_id_became_a_project(host, tmp_path, monkeypatch, opened_by):  # noqa: F811
+    """Work admitted under an id that no Project had: taken from its folder, or named through the task API. One is
+    registered under it later: by new work that it starts in a second folder, naming no Project, by a person, or by
+    the host, which registers the shelf such work writes its notes on. Asleep through a restart, the work goes on
+    from its saved point as it was admitted: its own folder, its own chat, no room."""
+    from starlette.requests import Request
+    from ouroboros.gateway.tasks import _create_task_from_body
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.tools.project_journal import append_journal_milestone
+    from supervisor import queue, workers
+    from supervisor.events_project_routing import _handle_promote_chat_to_task
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from tests._budget_pause_exact_helpers import cold_park
+    from tests.worker_pool_support import worker
+
+    registry.create_project(host.root, "unrelated")
+
+    def start(tid, **event):
+        folder = tmp_path / tid
+        folder.mkdir()
+        answer = _handle_promote_chat_to_task({"task_id": tid, "routing_token": tid, "objective": "Use this folder",
+                                               "workspace_root": str(folder), "chat_id": 1, **event}, host.ctx)
+        assert answer["status"] == "scheduled", answer
+
+    if opened_by == "its own start":
+        start("first")
+    else:
+        request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(
+            drive_root=host.root, repo_dir=workers.REPO_DIR))})
+        response = _create_task_from_body(request, {"task_id": "first", "description": "Check seedlings",
+                                                    "project_id": "garden-notes", "memory_mode": "empty"})
+        assert response.status_code == 200, response.body
+    [first] = host.pending
+    scope = first["project_id"]
+    assert first["_project_admission"]["project"] is None
+    sent = worker(host, monkeypatch)
+    workers.assign_tasks()
+    if opened_by == "its own start":
+        start("second", project_id=scope)  # what ``start_task`` inherits when none is named
+        host.pending.clear()
+    elif opened_by == "a person":
+        registry.create_project(host.root, scope, name="Garden Notes")
+    else:
+        assert append_journal_milestone(scope, "note", "Beds are ready", task_id="first")
+        assert registry.reconcile_projects(host.root) == 1
+    assert registry.get_project(host.root, scope)["lifecycle"] == "active"
+    cold_park(host.root, monkeypatch, workers, queue, "first", wake_after_sec=3600)
+    assert queue.persist_queue_snapshot()
+    host.pending.clear()
+
+    assert queue.restore_pending_from_snapshot() == 1
+    [row] = host.pending
+    assert row["_budget_pause"]["reason"] == "sleep" and not row.get("_project_admission_restore_hold")
+    assert write_owner_message(row["drive_root"], "Go on", "first", msg_id="wake")
+    [wake] = wake_ready_sleepers(queue, only="first")
+    assert wake["ok"], wake
+    workers.WORKERS[0].busy_task_id = None
+    workers.assign_tasks()
+    assert [task["id"] for task in sent] == ["first", "first"] and sent[1]["_budget_pause_resume"]["grant_id"]
+    kept = ("project_id", "chat_id", "workspace_root", "drive_root", "_project_admission")
+    assert {key: sent[1].get(key) for key in kept} == {key: first.get(key) for key in kept}
+    assert registry.project_binding_for_task(host.root, "first", strict=True) is None
+
+
 def test_explicit_promotion_cannot_write_into_replacement_incarnation(host, tmp_path, monkeypatch):  # noqa: F811
     from ouroboros import workspace_admission
     from supervisor.events_project_routing import _handle_promote_chat_to_task

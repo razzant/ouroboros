@@ -492,6 +492,7 @@ def enqueue_task(
     t = dict(task)
     task_id = str(t.get("id") or "").strip()
     readmitted = (_HOST_READMISSION.get() or ("",))[0] == task_id != ""
+    accepted = restoring_snapshot or readmitted  # this host admitted the row before, on the Project record it carries
     from ouroboros.consciousness_authority import is_own_work, work_kind
     from ouroboros.server_restart import agent_restart_pending
     from ouroboros.route_choice import capture_lead, start_refusal
@@ -641,6 +642,7 @@ def enqueue_task(
         )
 
         lookup = "project_routing_fence_lookup_failed"  # the authority whose read failed
+        known_room = False
         try:
             from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
             from ouroboros.store import acquisition_budget
@@ -670,7 +672,7 @@ def enqueue_task(
             if has_project_admission:
                 validate_project_admission(project_admission)
             if project_admission is None or project_admission["project"] is None:
-                unscoped = (restoring_snapshot or readmitted) and host_unscoped(t)
+                unscoped = accepted and host_unscoped(t)
                 # Host-attested absence is the admitted scope, read against the row's own room alone: a room bound
                 # to its lineage since neither retargets nor refuses it, its own binding since does (hold release
                 # applies the same rule). A host readmission of a row with neither mark mints nothing and is refused
@@ -702,8 +704,6 @@ def enqueue_task(
                         project_admission = project_admission_view(
                             DRIVE_ROOT, project_id, allow_unregistered=not known_room, frozen=True)
                         project_admission["legacy_basis"] = True
-                    elif known_room:
-                        raise ProjectAdmissionError("project_routing_fence_changed", "The registered Project is missing.")
             if project_admission is not None and project_admission["project_id"] != project_id:
                 raise ProjectAdmissionError("project_routing_fence_changed", "The prepared Project scope changed.")
             # Preparation/allowance reads precede these short control locks.
@@ -714,14 +714,14 @@ def enqueue_task(
                 if not allowed:
                     t["_admission_blocked"] = "followup_control_wait"
                     return t
-                with (project_admission_guard(DRIVE_ROOT, project_admission) if project_id else contextlib.nullcontext(None)) as project:
+                with (project_admission_guard(DRIVE_ROOT, project_admission, admitted=accepted, bound=known_room) if project_id else contextlib.nullcontext(None)) as project:
                     if project_id:
                         # Recovery keeps the resource actually admitted, without a
                         # transient derived-selection census or current-folder substitution.
                         t["_project_admission"] = {key: value for key, value in project_admission.items()
                                                    if key != "workspace_claims"}
                         t["_project_admission"]["frozen"] = True
-                    elif not (restoring_snapshot or readmitted or has_project_admission):
+                    elif not (accepted or has_project_admission):
                         t["_project_scope_none"] = True
                     if subagents_settings is not None:
                         from ouroboros.settings_integrity import record_subagents_admission
@@ -739,7 +739,7 @@ def enqueue_task(
 
                             t["metadata"].pop(INTENT_KEY, None)
                     PENDING.append(t)
-                    _record_admitted_closure(task_id, project_id, project, fresh=not (restoring_snapshot or readmitted))
+                    _record_admitted_closure(task_id, project_id, project, fresh=not accepted)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             from supervisor.schedule_occurrence import contention
 

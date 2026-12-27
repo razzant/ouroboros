@@ -1,6 +1,7 @@
-"""Explicit fake process readiness for assignment consumers and a parked fake worker's command reader
-(no product fallbacks)."""
+"""Explicit fake process readiness for assignment consumers, one free fake worker that keeps what it is sent, and a
+parked fake worker's command reader (no product fallbacks)."""
 
+import copy
 import queue
 from types import SimpleNamespace
 
@@ -37,6 +38,22 @@ def fixed_pool(monkeypatch):
 
     monkeypatch.setenv("OUROBOROS_MAX_WORKERS", "")
     monkeypatch.setattr(worker_pool_lifecycle, "admissible_starts", lambda reading=None: 0)
+
+
+def worker(_host, monkeypatch):
+    """Slot 0 of a fake pool, free: the list it returns receives a copy of each task the pool sends it."""
+    from supervisor import state, workers
+
+    sent = []
+    # These consumers finish each task on slot 0 before assigning the next one.
+    # Keep demand reconciliation inside this fake pool: no new process starts.
+    fixed_pool(monkeypatch)
+    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=lambda _event: None))
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    workers.WORKERS[0] = affirm_ready(SimpleNamespace(wid=0, busy_task_id=None, reaping=False,
+        in_q=SimpleNamespace(put=lambda row: sent.append(copy.deepcopy(row))
+                             if row.get("type") != "worker_quiescence" else None)))
+    return sent
 
 
 class ParkedWorkerInbox:
