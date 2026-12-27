@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRelayDecks } from '../modules/chat_relay_deck.js';
 import { createChatReplies } from '../modules/chat_reply.js';
+import { createLayerStack } from '../modules/layers.js';
 import { installDomDouble } from './dom_double.js';
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -1125,6 +1126,29 @@ test('a press that takes Main off the screen folds its open groups without searc
             project.hidden = true;
         }
     } finally { f.close(); }
+});
+
+test('the press that opens the phone\'s drawer folds nothing in Main, though the room is out of reach only once it has moved', async () => {
+    const f = fixture({ chatId: 1 }), { el, doc } = f.env;
+    const layers = createLayerStack({ win: doc.defaultView, doc, history: null, shell: true });
+    try {
+        f.note('first', { summary: 'First' });
+        const front = f.note('second', { summary: 'Second' }), menu = el('button'), drawer = el('aside');
+        doc.body.append(menu, drawer);
+        await settle();
+        f.act(front).click();
+        await settle();
+        const opens = () => layers.batch(() => layers.push({ id: 'drawer', el: drawer, focus: false }), { inertAfter: new Promise(() => {}) });
+        menu.addEventListener('click', opens);
+        pressOn(menu);
+        await settle();
+        assert.equal(front.dataset.deck, 'open');
+        menu.removeEventListener('click', opens);
+        layers.remove('drawer');
+        pressOn(menu);
+        await settle();
+        assert.equal(front.dataset.deck, 'closed', 'any other press outside folds it as before');
+    } finally { layers.destroy(); f.close(); }
 });
 
 test('the press that opens a place over Main folds nothing in it: open under the window, or resting under a sheet', async () => {

@@ -987,11 +987,12 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
                 const lone = other?.row === started.lone && !protects(other.row) ? other : null;
                 // A room the press took off the screen (a room over it) folds at once where it lies: the place it keeps
                 // for the reader's return and the focus of what is shown now stay as they are. A room a menu, a dialog,
-                // an open place (resting under it or not) or a layer covers keeps the group for what the press opened.
+                // an open place (resting under it or not) or a layer covers keeps the group for what the press opened;
+                // the phone's drawer is there at once, the room's `inert` with the end of its motion.
                 // A hidden window is not a navigation away from its room.
                 if (!(runs.length || lone) || doc?.hidden) return;
                 const left = !roomPresent() && !doc?.documentElement?.dataset?.placeOpen;
-                if (!left && (roomInert() || popupShown() || selected())) return;
+                if (!left && (roomInert() || shellLayers()?.has('drawer') || popupShown() || selected())) return;
                 // The view belongs to what the click placed: the row its navigation landed (the focus), else the rows in
                 // sight; a plain press holds the row pressed.
                 const navigated = !left && generation !== reading?.()?.generation;
