@@ -26,6 +26,8 @@ The engine, Claudexor, runs outside coding agents and keeps their accounts. It o
 
 **What starts the engine.** A sleeping engine is started by opening the page of an agent program, by a button for this and by Connect, which also installs what is missing. Regular polling never does. Only Refresh asks the vendors about quota.
 
+**ChatGPT** can be signed in by its ordinary page, which comes back to the computer I run on, or by a one-time code from any device. The desktop app starts with the page, every other window with the code.
+
 **An early quota reset** is sent only after my human confirms it. The request is saved in the browser with its key first, so a retry cannot use up a second reset. Refresh never uses one.
 
 **Paid credits.** My human decides whether text requests to Codex, background work included, may use paid credits once the subscription is used up, and can withdraw that at any time, also when the page shows old data.

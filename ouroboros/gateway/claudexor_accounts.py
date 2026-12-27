@@ -31,8 +31,8 @@ transport/discovery failures, other daemon 5xx and untyped poll/cancel conflicts
 collapse to this proxy's honest 503.
 
 Login shapes ("красота-сначала", D30): a structural link/device-code card
-wherever the engine can host the flow itself — codex device-code today, and
-other harnesses according to the engine's per-harness, host-effective
+wherever the engine can host the flow itself — codex by its page or a device
+code, and other harnesses according to the engine's per-harness, host-effective
 ``setupLogin`` fact: the job snapshot's transient overlay carries the sign-in
 link and supported input. Only a legacy row that truly omits that field may
 consult the old engine-global operations catalog. Explicit null delegates

@@ -39,7 +39,7 @@ import { apiClient, apiFetch, extensionRoutePath, extensionRoutePrefix } from '.
 import { fmt, tx } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { collectSafeFieldValues, downloadViaHostBridge } from './ui_helpers.js';
-import { getContributions } from './contributions.js';
+import { getContributions, widgetCardOf } from './contributions.js';
 import { mountPinnedCard, setCardPinned } from './card_components.js';
 import { getHolds, HELD_LINES, settleAfterFrameLoad } from './holds.js';
 import { bindScrollFade } from './scroll_fade.js';
@@ -1500,5 +1500,21 @@ export function initWidgets(ctx = {}) {
                 if (card && tab && isFramedWidget(tab)) settleStopped(card, tab);
             }
         }
+    });
+
+    // A contribution's `open.tab` or a placed card's door (contributions.js) asks for this page, at the card it names once
+    // it is drawn (the tab its key names; a skill alone, that skill's first card).
+    window.addEventListener('ouro:open-widgets', async (event) => {
+        const named = { skill: String(event?.detail?.skill || ''), key: String(event?.detail?.key || '') };
+        if (!named.skill || !await ctx.showPage?.('widgets')) return;
+        const card = () => widgetCardOf(list, named);
+        if (card()) return card().scrollIntoView({ block: 'nearest' });
+        const observer = new MutationObserver(() => {
+            if (!card()) return;
+            observer.disconnect();
+            card().scrollIntoView({ block: 'nearest' });
+        });
+        observer.observe(list, { childList: true, subtree: true });
+        setTimeout(() => observer.disconnect(), 10000);  // a card that never comes leaves the page as it is
     });
 }

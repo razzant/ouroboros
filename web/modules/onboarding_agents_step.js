@@ -402,12 +402,8 @@ export function agentsOutcomeText(connected = [], {
     }
     // The note above says that the engine recovers, the reason beside Continue what to do meanwhile.
     if (!accountsKnown && recovering) return 'Your draft is kept.';
-    if (!accountsKnown) {
-        return 'Accounts could not be checked. Your draft is kept; refresh the connection '
-            + 'or configure API access to continue.';
-    }
-    // Nothing connected: the rows and the reason beside Continue already say what to do.
-    if (!connected.length) return '';
+    // Any other gap has its one sentence in that note; with nothing connected the rows and that reason say what to do.
+    if (!accountsKnown || !connected.length) return '';
     const labels = joinLabels(familyLabels(connected, snapshot, { catalogKnown }));
     if (skipPresets) {
         return `Signed in to ${labels}, but you chose to `
@@ -555,7 +551,10 @@ export function agentsStepHtml() {
     return `
         <div class="panel-card" id="agents-accounts">
             <h3>Subscriptions</h3>
-            <div id="agents-status-note" class="agent-service-note" hidden></div>
+            <div id="agents-status-row" class="wizard-access-row" hidden>
+                <div id="agents-status-note" class="wizard-inline-note agent-service-note"></div>
+                <button id="agents-retry" class="btn btn-default" type="button" hidden>Try again</button>
+            </div>
             <div id="agents-family-list" class="agent-family-list"></div>
             <div class="wizard-inline-note agent-limits-note">Subscription limits still apply. This connection does not enable paid credits or change your provider's spending limits.</div>
             <div id="agents-login-host"></div>
@@ -625,9 +624,6 @@ export function createAgentsStep({
     function accountsKnown() {
         return Boolean(store.accountsKnown);
     }
-
-    // One decision with the note above the list, which names the recovery once for the whole step.
-    const recovering = () => Boolean(store.unavailableNote('accounts')?.recovering);
 
     // FULL, not compact (phase 2 disclosed the gap): compact omits the paste-code entry and the
     // collapsed terminal fallback, so a Claude login whose localhost callback cannot complete —
@@ -785,6 +781,9 @@ export function createAgentsStep({
         const snapshot = store.snapshot;
         const known = accountsKnown();
         const unsupported = Boolean(store.accountsUnsupported);
+        // The note above the rows names a gap once for the whole step: a recovery, and a failed read with its Try again.
+        const unavailable = store.unavailableNote('accounts');
+        const recovering = Boolean(unavailable?.recovering);
         const list = el('agents-family-list');
         if (list) {
             // The standing rows hold the owner's own account picks: read them BEFORE the list is replaced, so a later rebuild renders that same account (§7).
@@ -799,7 +798,7 @@ export function createAgentsStep({
                 catalogKnown: Boolean(store.catalogKnown),
                 programLine: programs.line,
                 programMissing: programs.missing,
-                others: programs.others({ waitSaid: recovering() }),
+                others: programs.others({ waitSaid: recovering }),
                 chosen: state.accountChoice,
                 modelFamilies: state.modelFamilies,
             });
@@ -808,19 +807,21 @@ export function createAgentsStep({
                 rebuildList(list, html);
             }
         }
+        const noted = el('agents-status-row');
+        if (noted) noted.hidden = !unavailable;
         const note = el('agents-status-note');
         if (note) {
-            const unavailable = store.unavailableNote('accounts');
-            note.hidden = !unavailable;
             note.textContent = unavailable ? unavailable.text : '';
             if (unavailable) note.dataset.tone = unavailable.tone;
         }
+        const retry = el('agents-retry');
+        if (retry) retry.hidden = unsupported || !unavailable || unavailable.tone === 'muted';
         const outcome = el('agents-outcome');
         if (outcome) {
             outcome.textContent = agentsOutcomeText(state.connected, {
                 accountsKnown: known,
                 accountsUnsupported: unsupported,
-                recovering: recovering(),
+                recovering,
                 catalogKnown: Boolean(store.catalogKnown),
                 skipPresets: state.skipPresets,
                 snapshot,
@@ -898,6 +899,11 @@ export function createAgentsStep({
         }
         // A remount rebuilds the DOM the wizard just replaced.
         state.listHtml = null;
+        el('agents-retry')?.addEventListener('click', async ({ currentTarget: press }) => {
+            press.disabled = true;
+            await store.refresh();
+            press.disabled = false;
+        });
         programs.observe({ remount: true });
         paint();
         subagents.mount();
@@ -979,7 +985,7 @@ export function createAgentsStep({
         get snapshot() { return store?.snapshot || null; },
         get catalogKnown() { return Boolean(store?.catalogKnown); },
         get accountsKnown() { return accountsKnown(); },
-        get recovering() { return recovering(); },
+        get recovering() { return Boolean(store.unavailableNote('accounts')?.recovering); },
         get reads() { return store.reads; },
         refreshStatus() { return store.refresh(); },
         adoptCatalog: subagents.adoptCatalog, refreshCatalogs: subagents.refreshCatalogs,

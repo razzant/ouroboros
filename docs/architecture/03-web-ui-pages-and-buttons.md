@@ -35,7 +35,7 @@ Works, questions and cards (§3.1)
   delegated_activity.js, verification_presentation.js, task_activity_types.js — an outside agent's work; failed checks
   review_command.js, review_presentation.js, review_opinions.js, review_record_card.js, review_dom_patch.js, plan_record_presentation.js — reviews and plans
   harness_presentation.js, executor_card_facts.js — names of outside agents; who does a work
-  acceptance_incident_presentation.js, project_create.js — a note in old records; New Project
+  acceptance_incident_presentation.js, project_create.js, project_pin.js — a note in old records; New Project; Pin
 Pages
   dashboard.js, live_pages.js — the Dashboard and pages shared with Settings
   logs.js, task_checkpoints.js, cancel_presentation.js, worker_sha_presentation.js — Logs
