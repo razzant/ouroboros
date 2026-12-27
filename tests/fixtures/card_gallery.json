@@ -4268,6 +4268,7 @@
               "history_id": "chat:0",
               "out_of_order": false
             },
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -5337,6 +5338,7 @@
               "history_id": "chat:0",
               "out_of_order": false
             },
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -6235,6 +6237,7 @@
               "history_id": "chat:0",
               "out_of_order": false
             },
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -7370,6 +7373,7 @@
               "history_id": "chat:0",
               "out_of_order": false
             },
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -8365,6 +8369,7 @@
               "history_id": "chat:0",
               "out_of_order": false
             },
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -8582,6 +8587,7 @@
           "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjAsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjAsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
+            "teams": {},
             "truncated_by": []
           }
         }
@@ -8979,6 +8985,7 @@
           "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjAsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjAsInByb2dyZXNzIjoxMDEwfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
+            "teams": {},
             "truncated_by": []
           }
         }
