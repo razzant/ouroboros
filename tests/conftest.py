@@ -80,6 +80,10 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     # attach-only engine selection (no test reaches a host engine) and the host's chosen Git.
     for _key in _NEVER_INHERITED:
         os.environ.pop(_key, None)
+    # Start as a plain test process, without a worker's role or background UI
+    # translation. Tests may still request either explicitly in a child env.
+    os.environ.pop("OUROBOROS_IN_WORKER", None)
+    os.environ.pop("OUROBOROS_UI_LANGUAGE", None)
     os.environ["OUROBOROS_TEST_LIVE_DATA_ROOT"] = _LIVE_DATA_ROOT
     _PYTEST_DATA_DIR = pathlib.Path(os.environ["OUROBOROS_DATA_DIR"])
     if _SAFE_TEMP_ROOT:

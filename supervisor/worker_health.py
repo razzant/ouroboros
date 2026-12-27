@@ -970,6 +970,9 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
                     result=(
                         "Worker crashed and its retry was blocked by the active "
                         f"{admission_block} admission fence."
+                        # The Project's own refusals name what differs; a failed read's text may hold a path.
+                        + (f" {admitted.get('_admission_detail')}" if admission_block in {
+                            "project_routing_fence", "project_routing_fence_changed"} else "")
                     ),
                     reason_code=reason_code,
                     outcome_axes=terminal_outcome_axes(
