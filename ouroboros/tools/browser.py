@@ -841,7 +841,29 @@ def _detach_browser(ctx: ToolContext, expected: Any = None) -> tuple[Any, Any]:
     return retired, fresh
 
 
-def cleanup_browser_handles(retired: Any) -> None:
+def _record_browser_custody(retired: Any, *, attempts: int) -> None:
+    """Append one unconfirmed-closure line to ``state/browser_custody.jsonl``
+    (best effort, never raises): an unconfirmed close is a fact to keep, not
+    an exception to swallow. No process-name killing, no global gate here."""
+    try:
+        root = pathlib.Path(os.environ.get("OUROBOROS_DATA_DIR") or "data")
+        path = root / "state" / "browser_custody.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "event": "browser_cleanup_unconfirmed", "attempts": attempts,
+                "generation": id(retired), "ts": time.time(),
+            }) + "\n")
+    except Exception:
+        log.debug("browser custody record failed", exc_info=True)
+
+
+def retry_browser_custody(retired: Any) -> bool:
+    """Exactly one more close attempt for a retired generation."""
+    return cleanup_browser_handles(retired)
+
+
+def cleanup_browser_handles(retired: Any) -> bool:
     """Close a retired generation's Playwright, from any thread but its own loop's.
 
     Its owner elects one close: the winner reads and clears the handles on the loop
@@ -849,9 +871,10 @@ def cleanup_browser_handles(retired: Any) -> None:
     them there before the loop stops; a concurrent or later call closes nothing of
     its own and reports that outcome, and the closed owner starts nothing again.
     The timeout path queues this behind the hung call on the retiring worker; the
-    task's end may close the same generation meanwhile, and one of them closes it."""
+    task's end may close the same generation meanwhile, and one of them closes it.
+    Returns whether the close was confirmed; unconfirmed closes are recorded."""
     if retired is None:
-        return
+        return True
     owner = browser_session.owner_of(retired)
     confirmed = owner.close(functools.partial(_close_generation, retired))
     if not owner.started:  # no loop ever held anything: closed only if nothing is open
@@ -860,6 +883,11 @@ def cleanup_browser_handles(retired: Any) -> None:
     # a driver stop that hung or failed, or a loop that did not stop, keeps it counted.
     if confirmed:
         setattr(retired, "_cleanup_done", True)
+    else:
+        attempts = int(getattr(retired, "_custody_attempts", 0)) + 1
+        setattr(retired, "_custody_attempts", attempts)
+        _record_browser_custody(retired, attempts=attempts)
+    return confirmed
 
 
 async def _close_generation(bs: Any) -> bool:
@@ -874,10 +902,17 @@ def cleanup_browser(ctx: ToolContext, expected: Any = None) -> Any:
     too, each on its own loop, whether or not those calls settled."""
     retired, fresh = _detach_browser(ctx, expected)
     if fresh is not None:
-        cleanup_browser_handles(retired)
+        confirmed = cleanup_browser_handles(retired)
+        if not confirmed:
+            confirmed = retry_browser_custody(retired)  # one retry, no more
+        try:
+            setattr(fresh, "_last_cleanup_confirmed", confirmed)
+        except Exception:
+            pass
         if expected is None:
             for generation in _live_retired_generations(ctx):
-                cleanup_browser_handles(generation)
+                if not cleanup_browser_handles(generation):
+                    retry_browser_custody(generation)
     return fresh
 
 

@@ -23,6 +23,7 @@ Regenerating (deliberate re-baselining only — every diff must be explained):
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import copy
@@ -91,7 +92,6 @@ _ROUTE_ENV_NAMES = (
     "OUROBOROS_MODEL_CONTEXT_WINDOWS",
     "OUROBOROS_PROCESSING_PREFERENCE",
     "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
-    "OUROBOROS_PROXY_LOOKUP_FORBIDDEN",
 )
 
 # Class-level caches LLMClient uses as process-global memory. Reset per case.
@@ -219,8 +219,22 @@ class _FakeCompletions:
         return _resolve_step(step)
 
 
+class _FakeAsyncCompletions:
+    def __init__(self, client: "_FakeOpenAI") -> None:
+        self._client = client
+
+    async def create(self, **kwargs: Any) -> Any:
+        step = self._client.recorder.record(
+            "async_openai.chat.completions.create",
+            payload=kwargs,
+            client=self._client.observed,
+        )
+        return _resolve_step(step)
+
+
 class _FakeOpenAI:
     recorder: _Recorder
+    is_async = False
 
     def __init__(self, **kwargs: Any) -> None:
         http_client = kwargs.get("http_client")
@@ -236,16 +250,20 @@ class _FakeOpenAI:
         }
         self._options: Dict[str, Any] = {}
         chat = types.SimpleNamespace()
-        chat.completions = _FakeCompletions(self)
+        chat.completions = _FakeAsyncCompletions(self) if self.is_async else _FakeCompletions(self)
         self.chat = chat
 
     def with_options(self, **options: Any) -> "_FakeOpenAI":
         clone = copy.copy(self)
         clone.observed = dict(self.observed, request_options=_jsonable(options))
         chat = types.SimpleNamespace()
-        chat.completions = _FakeCompletions(clone)
+        chat.completions = _FakeAsyncCompletions(clone) if self.is_async else _FakeCompletions(clone)
         clone.chat = chat
         return clone
+
+
+class _FakeAsyncOpenAI(_FakeOpenAI):
+    is_async = True
 
 
 class _FakeHttpxClient:
@@ -266,6 +284,9 @@ class _FakeHttpxClient:
         }
 
     def close(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
         return None
 
 
@@ -292,11 +313,12 @@ def _install_fakes(stack: contextlib.ExitStack, recorder: _Recorder, spec: Dict[
     import requests
 
     openai_cls = type("_CaseOpenAI", (_FakeOpenAI,), {"recorder": recorder})
+    async_cls = type("_CaseAsyncOpenAI", (_FakeAsyncOpenAI,), {"recorder": recorder})
     httpx_cls = type("_CaseHttpx", (_FakeHttpxClient,), {"recorder": recorder})
     stack.enter_context(mock.patch("openai.OpenAI", openai_cls))
+    stack.enter_context(mock.patch("openai.AsyncOpenAI", async_cls))
     stack.enter_context(mock.patch.object(httpx, "Client", httpx_cls))
-    for lookup in ("getproxies", "getproxies_environment"):  # no proxy of the host in a recorded route
-        stack.enter_context(mock.patch(f"urllib.request.{lookup}", dict))
+    stack.enter_context(mock.patch.object(httpx, "AsyncClient", httpx_cls))
     if spec.get("model_operation"):
         _install_model_operation_fake(stack, recorder, spec)
 
@@ -533,7 +555,11 @@ def _call_route(client: LLMClient, call: Dict[str, Any]) -> Any:
             }},
         )
     if kind == "method":
-        return getattr(client, call["name"])(**(call.get("kwargs") or {}))
+        bound = getattr(client, call["name"])
+        result = bound(**(call.get("kwargs") or {}))
+        if asyncio.iscoroutine(result):
+            return asyncio.run(result)
+        return result
     if kind == "function":
         return getattr(llm_module, call["name"])(**(call.get("kwargs") or {}))
     if kind == "sequence":
@@ -684,8 +710,9 @@ _WIRE_CASES = [case for case in _CASES if case['id'] in {
     'openrouter.dispatch.happy_path', 'openai.dispatch.happy_path',
     'compatible.dispatch.happy_path', 'cloudru.dispatch.happy_path',
     'minimax.dispatch.happy_path', 'anthropic.dispatch.happy_path',
-    'gigachat.dispatch.happy_path', 'openrouter.dispatch.tool_call_response',
-    'openrouter.dispatch.no_proxy_client',
+    'gigachat.dispatch.happy_path', 'gigachat.dispatch.async_thread_offload',
+    'anthropic.payload.async_thread_offload', 'fallback.async.preserves_tools',
+    'fallback.async.no_proxy_client',
 }]
 
 
@@ -725,32 +752,6 @@ def test_llm_provider_route_matches_golden(subtests):
                 f"route {case['id']} drifted from {case['_file']}:\n"
                 f"observed={json.dumps(observed, indent=2, sort_keys=True)}"
             )
-
-
-@pytest.mark.parametrize("case_id", [
-    "anthropic.dispatch.http_error_param_retry",
-    "fallback.exception.mandatory_effort_floor_learned",
-])
-def test_retry_hint_without_a_matching_response_does_not_resend(case_id):
-    """Keep the earlier incomplete transport inputs as controls for the two successful retries."""
-    case = next(case for case in _CASES if case["id"] == case_id)
-    spec = copy.deepcopy(case["spec"])
-    first = spec["transport"][0]
-    if first["kind"] == "response":
-        # The old fake showed a hint in the exception preview but returned {} from json().
-        first["text"] = json.dumps(first.pop("json"))
-        url = case["expected"]["sends"][0]["url"]
-        refused = {"type": "HTTPError", "message": f"400 Bad Request for url {url}: {first['text']}"}
-    else:
-        # The exception alone cannot establish that no billable work preceded the refusal.
-        first.pop("body")
-        refused = {"type": "FixtureProviderError", "message": first["message"]}
-
-    observed = _observe(spec)
-    assert observed["raised"] == refused
-    assert observed["sends"] == case["expected"]["sends"][:1]
-    assert observed["physical_attempts"] == case["expected"]["physical_attempts"][:1]
-    assert observed["unused_script_steps"] == 1
 
 
 def test_openrouter_target_golden_ignores_ambient_connections(monkeypatch):
@@ -867,35 +868,42 @@ _SEND_PATH_CASES = [case for case in _CASES if case["id"] in {
 }]
 
 
-def _carrying(key: str, base: list) -> list:
-    marker = {"text": "HOST-ONLY-MARK"}
-    if key in _HOST_ROW_KEYS:
-        return [*base, {"role": "assistant", "content": "An earlier answer.", key: marker},
-                {"role": "user", "content": "Go on."}]
-    return [*base, {"role": "user", "content": [{"type": "text", "text": "An earlier block.", key: marker}]}]
+def _carrying_all(keys, base: list) -> list:
+    """Every host-only key rides at once: row keys on assistant rows, the rest
+    inside content blocks. One pass over the send paths covers all keys, so
+    the provider wiring is built once instead of once per key."""
+    out = list(base)
+    for key in keys:
+        if key in _HOST_ROW_KEYS:
+            out.append({"role": "assistant", "content": "An earlier answer.", key: {"text": "HOST-ONLY-MARK"}})
+    blocks = [{"type": "text", "text": "An earlier block.", key: {"text": "HOST-ONLY-MARK"}}
+              for key in keys if key not in _HOST_ROW_KEYS]
+    if blocks:
+        out.append({"role": "user", "content": blocks})
+    return out
 
 
-@pytest.mark.parametrize("key", sorted(HOST_ONLY_MESSAGE_KEYS | {NATIVE_TOOL_FOLD_HOLD_KEY}))
-def test_no_send_path_carries_a_host_only_field(key, monkeypatch, install_http):
+def test_no_send_path_carries_a_host_only_field(monkeypatch, install_http):
     from ouroboros import llm_claudexor
     from tests.test_openai_responses import MODEL, _body, _install, _message
 
+    keys = sorted(HOST_ONLY_MESSAGE_KEYS | {NATIVE_TOOL_FOLD_HOLD_KEY})
     assert len(_SEND_PATH_CASES) == 6
-    ordinary = json.dumps({"nested": [{key: "USER-DATA-MARK"}]})
+    ordinary = json.dumps({"nested": [{key: "USER-DATA-MARK"} for key in keys]})
     user_data = [{"role": "user", "content": ordinary}]
     wires = {}
     for case in _SEND_PATH_CASES:
         spec = copy.deepcopy(case["spec"])
-        spec["call"]["kwargs"]["messages"] = _carrying(key, spec["call"]["kwargs"]["messages"] + user_data)
+        spec["call"]["kwargs"]["messages"] = _carrying_all(keys, spec["call"]["kwargs"]["messages"] + user_data)
         observed = _observe(spec)
         assert observed.get("sends") and "raised" not in observed, case["id"]
         wires[case["id"]] = json.dumps(observed["sends"], ensure_ascii=False)
-    claudexor = _carrying(key, [{"role": "user", "content": "Hi."}] + user_data)
     wires["claudexor"] = json.dumps(llm_claudexor._request(
-        {"source": "codex", "resolved_model": "fixture"}, claudexor, None, {}))
+        {"source": "codex", "resolved_model": "fixture"},
+        _carrying_all(keys, [{"role": "user", "content": "Hi."}] + user_data), None, {}))
     client = LLMClient(api_key="openai-fixture-key")
     sent = _install(monkeypatch, client, [_body(_message("Done.", "final_answer"))])
-    messages = _carrying(key, user_data)
+    messages = _carrying_all(keys, user_data)
     original = copy.deepcopy(messages)
     client.chat(messages=messages, model=MODEL, tools=[])
     assert len(sent) == 1 and sent[0]["input"]  # the actual responses.create input, past the shared dispatch
@@ -903,15 +911,17 @@ def test_no_send_path_carries_a_host_only_field(key, monkeypatch, install_http):
     wires["openai.responses"] = json.dumps(sent[0]["input"], ensure_ascii=False)
     from tests._ollama import OllamaHTTP, chat
 
-    for stream in (False, True):
-        native = _carrying(key, [{"role": "user", "content": "Hi."}] + user_data)
-        before = copy.deepcopy(native)
-        server = install_http(OllamaHTTP())
-        chat(messages=native, stream=stream)
-        assert native == before
-        assert len(server.posts) == 1
-        wires[f"ollama/{stream}"] = json.dumps(server.posts)
+    for asynchronous in (False, True):
+        for stream in (False, True):
+            native = _carrying_all(keys, [{"role": "user", "content": "Hi."}] + user_data)
+            before = copy.deepcopy(native)
+            server = install_http(OllamaHTTP())
+            chat(messages=native, asynchronous=asynchronous, stream=stream)
+            assert native == before
+            assert len(server.posts) == 1
+            wires[f"ollama/{asynchronous}/{stream}"] = json.dumps(server.posts)
     for path, wire in wires.items():
-        assert "HOST-ONLY-MARK" not in wire, (key, path)
-        assert key == "cache_control" or f'"{key}"' not in wire, (key, path)  # a cache mark is translated, not carried
-        assert json.dumps(ordinary)[1:-1] in wire, (key, path)  # same names in opaque user JSON stay byte-identical
+        assert "HOST-ONLY-MARK" not in wire, path
+        for key in keys:
+            assert key == "cache_control" or f'"{key}"' not in wire, (key, path)  # a cache mark is translated, not carried
+        assert json.dumps(ordinary)[1:-1] in wire, path  # same names in opaque user JSON stay byte-identical

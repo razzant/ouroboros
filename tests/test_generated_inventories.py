@@ -54,6 +54,33 @@ def facades():
     return report, findings, Counter((facade, leaf) for facade, _, leaf in bindings)
 
 
+_ui_inventory_cache: dict = {}
+
+
+def _ui_inventory_fingerprint():
+    """Stat fingerprint of everything the UI inventory renders from: the web
+    sources and the scanner itself. The cache is keyed by it and revalidated
+    on every access, so an edit between tests rebuilds instead of serving stale."""
+    roots = [REPO_ROOT / "web", REPO_ROOT / "scripts" / "ui_control_inventory.py"]
+    fingerprint = []
+    for root in roots:
+        paths = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
+        for path in paths:
+            stat = path.stat()
+            fingerprint.append((str(path.relative_to(REPO_ROOT)), stat.st_mtime_ns, stat.st_size))
+    return tuple(fingerprint)
+
+
+@pytest.fixture(scope="module")
+def ui_inventory():
+    fingerprint = _ui_inventory_fingerprint()
+    if _ui_inventory_cache.get("fingerprint") != fingerprint:
+        _ui_inventory_cache.clear()
+        _ui_inventory_cache["fingerprint"] = fingerprint
+        _ui_inventory_cache["text"] = inv.build_ui_control_inventory()[0]
+    return _ui_inventory_cache["text"]
+
+
 # ---------------------------------------------------------------------------
 # The tracked UI snapshot and source-derived report invariants
 # ---------------------------------------------------------------------------
@@ -113,18 +140,18 @@ def test_facade_inventory_is_byte_identical(facades):
             assert cross_domain == (None if modules[leaf] == domain else modules[leaf]), (path, leaf)
 
 
-def test_ui_control_text_inventory_is_byte_identical():
-    _assert_identical(inv.UI_CONTROLS_OUT, inv.build_ui_control_inventory()[0])
+def test_ui_control_text_inventory_is_byte_identical(ui_inventory):
+    _assert_identical(inv.UI_CONTROLS_OUT, ui_inventory)
 
 
-def test_fixed_translated_selection_and_menu_actions_are_in_the_inventory():
-    text = inv.build_ui_control_inventory()[0]
+def test_fixed_translated_selection_and_menu_actions_are_in_the_inventory(ui_inventory):
+    text = ui_inventory
     assert "| Reply to quote | `btn btn-float btn-sm ui-hit-area chat-reply-selection-action`" in text
     assert "| Select text | `(no class)` | modules/chat_row_menu.js |" in text
 
 
-def test_inventory_lists_fixed_names_of_decorative_glyph_controls():
-    text = inv.build_ui_control_inventory()[0]
+def test_inventory_lists_fixed_names_of_decorative_glyph_controls(ui_inventory):
+    text = ui_inventory
     for label, classes, rel in (
         ("More actions", "chat-plus-btn ui-hit-area", "modules/composer.js"),
         ("Move fallback up", "btn btn-default", "modules/model_roles.js"),
@@ -184,10 +211,10 @@ def test_row_menu_entries_are_listed_however_the_menu_is_built():
     assert interpolated == 0, "a computed entry label is counted, never invented"
 
 
-def test_the_row_menu_entries_the_source_has_are_in_the_generated_inventory():
+def test_the_row_menu_entries_the_source_has_are_in_the_generated_inventory(ui_inventory):
     """The tracked snapshot carries the English Reply row-menu action (PR #3759 moved it to the
     front of the menu) beside the menu's other fixed entries."""
-    text = inv.build_ui_control_inventory()[0]
+    text = ui_inventory
     for row in ("| Reply | `(no class)` | modules/chat_row_menu.js | 1 |",
                 "| Open project | `(no class)` | modules/chat_row_menu.js | 1 |",
                 "| Resume | `(no class)` | modules/chat_row_menu.js | 1 |",

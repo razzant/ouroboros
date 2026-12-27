@@ -26,6 +26,21 @@ STOP_RATIONALE = "Not ready: the export endpoint still fails on empty input."
 STOP_TEXT = STOP_RATIONALE + " Stopping with the work unfinished."
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _warm_tool_registry(tmp_path_factory):
+    """Pay the ToolRegistry's one-time lazy imports once per module, not per
+    test: each _run_stop_loop builds a fresh registry, and the first build
+    imports the whole tool surface (~11 s) while later builds only register."""
+    from ouroboros.tools.registry import ToolRegistry
+
+    base = tmp_path_factory.mktemp("warm-registry")
+    repo, data = base / "repo", base / "data"
+    repo.mkdir()
+    data.mkdir()
+    ToolRegistry(repo_dir=repo, drive_root=data)
+    yield
+
+
 def _fail_result_wave(monkeypatch, reviews: list) -> None:
     """Replace only the paid wave under the REAL delivery step: each new result
     subject is reviewed FAIL once (a settled ledger-shaped record the step binds);
