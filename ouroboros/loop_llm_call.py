@@ -68,7 +68,7 @@ from ouroboros._usage_response import (CONTENT_REFUSAL_FINISH_REASONS, INTERMEDI
                                        reply_usability, response_finish_reason, typed_values, usage_reply_usability)
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, UsageAccountingError, bind_physical_attempt_context, current_usage_scope, last_physical_attempt_capture, physical_attempt_capture_from_exception
 from ouroboros.physical_attempt_context import OBSERVED, observe_dispatch
-from ouroboros.effort_evidence import asked_and_sent_effort
+from ouroboros.effort_evidence import asked_and_confirmed_cache_ttl, asked_and_sent_effort
 from ouroboros.transcript_prefix import note_prefix_answer, own_change_fields, refresh_attempt_prefix, served_account_fields
 from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, MAIN_REPLY_RESERVE_TOKENS
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
@@ -1027,8 +1027,7 @@ def _record_round_cache_facts(
         # The native load statement it was dispatched under, a pair (what it binds: context_anchor.record_input_anchor).
         **({"ollama_load_statement": list(pair)} if isinstance(pair := usage.get("ollama_load_statement"), (list, tuple)) and len(pair) == 2 else {}),
         "finished_at": time.time(), **served_account_fields(usage, earlier, provider, model),  # wall clock: survives a restart
-        **({"requested_cache_ttl": asked} if (asked := ((usage.get("claudexor") or {}).get("requested_options") or {}).get("promptCacheTtl")) else {}),
-        **asked_and_sent_effort(usage),  # this call's own wire record: the aggregate may still hold an earlier call's
+        **asked_and_sent_effort(usage), **asked_and_confirmed_cache_ttl(usage),  # this call's own: the aggregate may hold an earlier one's
         **own_change_fields(physical),  # its own attempt's receipt, whatever counts the answer reports
         REPORTED_TOKENS_KEY: reported}  # cache routing reads the billing-shaped counters above; route facts these
     return {"prompt_cache_ttl": prompt_cache_ttl, "cache_hit_rate": cache_hit_rate,

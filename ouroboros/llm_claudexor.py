@@ -572,20 +572,14 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
             isinstance(block, dict) and block.get("type") == "text" for block in content
         ):
             message["content"] = context_fit.extract_plain_text_from_content(content)
-    account = request_account(target, prepared, parameters, work=getattr(current_model_wait(), "tool_context", None))
-    options.update({wire: parameters[key] for key, wire in (
-        ("reasoning_effort", "reasoningEffort"), ("temperature", "temperature"),
-        ("cache_affinity", "cacheKey"),
-        ("service_tier", "serviceTier"),
-    ) if parameters.get(key) is not None and parameters.get(key) != ""})
+    work = getattr(current_model_wait(), "tool_context", None)
+    account = request_account(target, prepared, parameters, work=work)
+    options.update({wire: parameters[key] for key, wire in (("reasoning_effort", "reasoningEffort"), ("temperature", "temperature"), ("cache_affinity", "cacheKey"), ("service_tier", "serviceTier")) if parameters.get(key) is not None and parameters.get(key) != ""})
+    from ouroboros.compatible_profiles import reconcile_ultrafast_processing
     from ouroboros.route_spec import harness_model_named_effort
-
-    # A level in the model name is the route's identity: the wire never carries a
-    # different separate effort beside it (the host's request stays recorded as asked).
-    named_effort = harness_model_named_effort(target["source"], target["resolved_model"])
-    if named_effort:
+    if named_effort := harness_model_named_effort(target["source"], target["resolved_model"]):
         options["reasoningEffort"] = named_effort
-    processing = parameters.get("_processing_submission", target.get("processing_preference"))
+    processing = reconcile_ultrafast_processing(target, parameters, account, work)
     if processing and processing in target.get("processing_preferences", []):
         options["processingPreference"] = processing
     # A copy rebuilt from an already stripped send copy (a substitution's re-request) keeps the round's issuer.
@@ -1332,24 +1326,20 @@ def _retry_preparation(target: dict, payload: dict, parameters: dict, error: Cla
     If the original preparation cannot be rebound, decline the optional repair;
     the caller keeps the exact provider refusal, not a task-control interruption.
     """
-    values = {**parameters, "messages": payload["messages"], "tools": payload["tools"],
-              "model": target["usage_model"], "use_local": False}
-    waiter = current_model_wait()
-    if waiter is None:
-        if current_physical_attempt_context() is not None:
-            return None
-        return values  # Bare helpers have no captured Main fit to replace.
+    values = {**parameters, "messages": payload["messages"], "tools": payload["tools"], "model": target["usage_model"], "use_local": False, **({"processing_preference": target["processing_preference"]} if "processing_preference" in target else {})}
+    if (waiter := current_model_wait()) is None:
+        return None if current_physical_attempt_context() is not None else values  # Bare helpers have no captured Main fit.
     values["_model_observed_route"] = {**error.route, "source": target["source"], "model": target["resolved_model"]}
     if error.code == "invalid_continuation" and getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released":
-        # A processing-only repair may also report another account. Only the
-        # typed no-start native reset authorizes Main to scrub its source copy.
-        values["_model_observed_route"]["_native_reset"] = True
+        values["_model_observed_route"]["_native_reset"] = True  # Only typed no-start reset authorizes Main to scrub.
     try:
-        return waiter.reprepare(parameters.get("model_role", ""), values)
+        reprepared = waiter.reprepare(parameters.get("model_role", ""), values)
     except ModelWaitInterrupted as exc:
-        if exc.control_reason != "model_wait_reprepare_required" or getattr(exc, "held_native_continuation", False):
-            raise
+        if exc.control_reason != "model_wait_reprepare_required" or getattr(exc, "held_native_continuation", False): raise
         return None
+    from ouroboros.llm_route_options import _same_route_dest
+    dest = reprepared.kwargs if isinstance(reprepared, PreparedModelCall) else reprepared
+    return reprepared if isinstance(dest, dict) and _same_route_dest((dest.get("model", ""), bool(dest.get("use_local"))), (target["usage_model"], False)) else None
 
 
 def _legacy_auth_reply_conflicts(detail: dict, result: dict | None = None) -> bool:
@@ -1498,9 +1488,11 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
         invocation = _ModelInvocation(target, payload, parameters, included_only="included_only" in repaired)
         try:
             with prepared_call_scope(retry_preparation or {}) as prepared:
-                if prepared:
+                if prepared:  # a rebuilt call reserves its own ask (``loop_model_call._reprepare_waiting_main``)
                     messages, invocation.target = bind_rebuilt(invocation, prepared)
                     target = invocation.target
+                    if "processing_preference" in prepared and prepared["processing_preference"] != target.get("processing_preference"):
+                        invocation.target = target = prepare_processing_target({**target, "processing_preference": prepared["processing_preference"]}, prepared.get("model_turn_state") or parameters.get("model_turn_state"))
                     invocation.payload = payload = _request(target, messages, prepared.get("tools"), prepared)
                     invocation.output_reserve = int(prepared.get("max_tokens") or invocation.output_reserve)
                 request, before = _accounted_request(invocation)

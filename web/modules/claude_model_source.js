@@ -135,11 +135,11 @@ function engineLine({ desired, daemon, statusError, answer, reading = false, mai
     // A restart also cuts off the engine's model requests, counted by the status (`daemon.admission`).
     const cut = place ? '' : interruptedRequestsSentence(daemon.admission?.active?.model, daemon.admission?.queued?.model);
     const apply = [`Restart Claudexor ${above} to apply it.`, cut].filter(Boolean).join(' ');
-    if (without) return { tone: 'warn', text: `${without} ${apply}` };
-    if (phase === 'silent') {
+    if (phase === 'silent') {  // before any Restart advice: nobody can count now what a restart would end
         return desired || mainUses ? { tone: 'muted', text: 'Claudexor is not answering. Its model sources are read here once it does.',
             details: lastError } : null;
     }
+    if (without) return { tone: 'warn', text: `${without} ${apply}` };
     if (!answer) {
         // Other clients can use the running engine's source even with this switch Off and Main elsewhere.
         return reading && (state === 'running' || desired || mainUses)

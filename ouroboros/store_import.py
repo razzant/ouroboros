@@ -613,9 +613,11 @@ def set_file_path(root: pathlib.Path, name: str) -> pathlib.Path:
 
 def _read_sets(root: pathlib.Path) -> Dict[str, Dict[str, Dict[str, Any]]]:
     """One complete snapshot: missing files are absent; unreadable or malformed files abort
-    typed, leaving their bytes in place and published rows intact for a later retry."""
+    typed, leaving their bytes in place and published rows intact for a later retry. A retired set is not read."""
     sets: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for path in _json_paths(set_file_path(root, "nonterminal").parent, "obligation sets"):
+        if path.stem in o.RETIRED_SETS:
+            continue
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(value, dict) or not all(isinstance(row, dict) for row in value.values()):
@@ -807,7 +809,7 @@ def _reconcile_sets(txn: Txn, files: Dict[str, Dict[str, Dict[str, Any]]]) -> in
     baseline: Dict[str, Dict[str, str]] = txn.meta("sets_baseline") or {}
     current = _sets_baseline(files)
     moved = 0
-    for name in sorted(set(current) | set(baseline)):
+    for name in sorted((set(current) | set(baseline)) - set(o.RETIRED_SETS)):
         held, before, after = o.owner_held_rows(name, files.get(name, {})), baseline.get(name, {}), current.get(name, {})
         for identity in sorted(set(before) | set(after)):
             if before.get(identity) == after.get(identity):
@@ -856,13 +858,12 @@ def export_facts(root: Any) -> Dict[str, Any]:
     result files, refused files and quarantine. T2 updates the baselines and completes the
     manifest. After interruption, ``absorb_own_export`` uses it to recognize our writes."""
     from ouroboros.delegate_custody_current import REGISTRATION_SETS
-    from ouroboros.delegate_workspace_hold import HISTORICAL_WINDOWS
 
     root = pathlib.Path(root)
     with store.open_store(root, write=True, service=True) as txn:  # T1: the plan, durable before the first write
         baseline = txn.meta("baseline") or {}
         task_ids = txn.task_ids()
-        ended = (*REGISTRATION_SETS, HISTORICAL_WINDOWS, o.SAFETY_FLAGS, o.SENT_NOTES)  # a discharged set has no SQL row naming it:
+        ended = (*REGISTRATION_SETS, *o.RETIRED_SETS, o.SAFETY_FLAGS, o.SENT_NOTES)  # a discharged set has no SQL row naming it:
         previous = {name for name in ended if set_file_path(root, name).exists()}  # its old export becomes {}
         names = sorted(set(txn.set_names()) | set(o.BOOT_SETS) | previous)
         stale = sorted(path.stem for path in task_results_dir(root, create=False).glob("*.json")

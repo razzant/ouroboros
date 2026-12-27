@@ -367,10 +367,12 @@ def _source_stamp(root):
 
 
 # Families of rows nothing reads: the per-call join rows and the per-task copies of a measurement (the producer row is
-# its one home). ``WHERE`` over the primary key, with its arguments; the job removes what any body left. This code
-# can be deleted once no body a rollback can reach writes either family.
+# its one home), and what an earlier body kept of a registration folder's history (``obligations.RETIRED_SETS``).
+# ``WHERE`` over the primary key, with its arguments; the job removes what any body left. This code can be deleted
+# once no body a rollback can reach writes any of them.
 RETIRED = (("set_name=?", ("subagent_metric_call_sources",)),
-           ("set_name>=? AND set_name<?", ("swarm_actors-", "swarm_actors.")))
+           ("set_name>=? AND set_name<?", ("swarm_actors-", "swarm_actors.")),
+           ("set_name=?", ("custody_registration_uses",)), ("set_name=?", ("historical_registration_windows",)))
 RETIRE_BATCH = 250  # a transport bound: how long one delete holds the store, nothing else
 
 

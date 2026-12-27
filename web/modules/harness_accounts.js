@@ -549,9 +549,12 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         }
         return { tone: 'muted', explainsUnread: true, text: standing || 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon automatically.' };
     }
+    if (enginePhase(payload) === 'silent' && status !== 'foreign_daemon' && !daemonAnswered(payload)) {
+        // Still starting, or too busy to answer in time. Only a child of this process is known to be alive.
+        const now = daemon.self_started ? 'is installed; the agent daemon is running but not answering yet' : 'is not answering';
+        return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} ${now}. ${standing || 'Ouroboros checks again by itself.'}` };
+    }
     if (status === 'stale') {
-        // The process this Ouroboros started is alive: still starting, or too busy to answer in time.
-        if (daemon.self_started) return { tone: 'muted', explainsUnread: true, text: `Claudexor${version} is installed; the agent daemon is running but not answering yet. ${standing || 'Ouroboros checks again by itself.'}` };
         // An idle owned home and an observed crash share this liveness state.
         // daemonStatusLine appends any saved exit fact without changing tone;
         // the next explicit wake or delegated run still owns restart policy.

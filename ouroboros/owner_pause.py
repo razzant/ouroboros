@@ -707,7 +707,6 @@ def admit_delegated_start(drive_root: Any, payload: Dict[str, Any], *,
     from ouroboros._usage_wait import retry_presend
     from ouroboros.delegate_custody import emit, START_REQUESTED
     from ouroboros.delegate_custody_current import defer_outbox
-    from ouroboros.delegate_workspace_hold import start_fence
     from ouroboros.model_wait import current_model_wait
     from ouroboros.usage_admission import task_billing_fields
     from ouroboros.utils import utc_now_iso
@@ -739,14 +738,14 @@ def admit_delegated_start(drive_root: Any, payload: Dict[str, Any], *,
                 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
                 raise PhysicalDispatchInterrupted(reason)
         retrying = True
-        with start_fence(drive_root, payload), launch_admission(source, wait=False), (
+        with launch_admission(source, wait=False), (
             request_write_scope() if request_write_scope is not None else nullcontext()
-        ) as unwritten:  # links and claim: one fence
+        ) as unwritten:
             if unwritten is not None:
                 return emit(drive_root, START_REQUESTED, payload, propagate_contention=True, on_unwritten=unwritten)
             return emit(drive_root, START_REQUESTED, payload, propagate_contention=True)
 
-    with defer_outbox():  # Drain outside both fences, and outside the proven-unsent retry.
+    with defer_outbox():  # Drain outside the launch fence, and outside the proven-unsent retry.
         return retry_presend(claim_once, check=False)
 
 

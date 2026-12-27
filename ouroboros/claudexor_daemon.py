@@ -100,6 +100,7 @@ _SETUP_ATTACH_ROLE = "setup_attach"
 _SHELL_POSIX = "posix"
 _SHELL_POWERSHELL = "powershell"
 _TRANSPORT_UNREACHABLE = "transport_unreachable"
+_TRANSPORT_TIMED_OUT = "transport_timed_out"  # no answer within the check's own limit: it proves no engine gone
 # The typed answer of ``OwnedClaudexorDaemon.stop_outcome``: an unconfirmed stop
 # is already disclosed (critical log + supervisor row) with custody retained.
 DaemonStopOutcome = Literal["stopped", "nothing_to_stop", "unconfirmed"]
@@ -433,6 +434,14 @@ def _daemon_env(
     return env
 
 
+def timed_out(exc: BaseException) -> bool:
+    """Whether an unrefused daemon request ran into its wire time limit, rather than a local pool wait or HTTP error."""
+    import httpx
+
+    return (int(getattr(exc, "status_code", 0) or 0) < 400 and getattr(exc, "code", "") == "daemon_unreachable"
+            and isinstance(exc.__cause__, (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout)))
+
+
 class OwnedClaudexorDaemon:
     """Supervisor for the one Ouroboros-owned daemon (module singleton)."""
 
@@ -468,7 +477,7 @@ class OwnedClaudexorDaemon:
     def _classify_liveness(self, *, timeout_sec: Optional[float] = None) -> tuple:
         """(endpoint_or_None, state, detail) — the ONE liveness probe. Our descriptor's bearer
         token is the identity proof, so a 401/403 is a foreign daemon on a recycled port
-        (disclosed, never killed or adopted); a transport failure is kept apart from other
+        (disclosed, never killed or adopted); a transport failure, its time limit by name, is kept apart from other
         stale evidence so explicit stop can use measured custody; protocol, discovery and
         malformed-response failures confer no such authority."""
         from ouroboros.gateways.claudexor import (
@@ -511,18 +520,17 @@ class OwnedClaudexorDaemon:
         except ClaudexorUnavailable as exc:
             _release(gateway)
             self._engine_version = self._engine_build_sha = ""
-            self._silent_listener = isinstance(exc.__cause__, (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError))
             status = int(getattr(exc, "status_code", 0) or 0)
+            self._silent_listener = status < 400 and isinstance(exc.__cause__, (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError))
             if status in (401, 403):
                 return None, "foreign_daemon", (
                     f"{exc.code}: a live daemon answered on the owned home's descriptor port but REFUSED "
                     "our home's token — a foreign daemon recycled the port; not ours, disclosed, not killed.")
             # Local request/configuration errors and decoded response failures
             # do not prove an unavailable network; received refusals still win.
-            if status < 400 and exc.code == "daemon_unreachable" and isinstance(
-                exc.__cause__, (httpx.NetworkError, httpx.ConnectTimeout,
-                                httpx.ReadTimeout, httpx.WriteTimeout),
-            ):
+            if timed_out(exc):
+                return None, _TRANSPORT_TIMED_OUT, f"{exc.code}: {exc}"
+            if status < 400 and exc.code == "daemon_unreachable" and isinstance(exc.__cause__, httpx.NetworkError):
                 return None, _TRANSPORT_UNREACHABLE, f"{exc.code}: {exc}"
             return None, "stale", f"{exc.code}: {exc}"
         except BaseException:
@@ -583,11 +591,12 @@ class OwnedClaudexorDaemon:
         ), running=state == "running")
         self_started = (proc := self._proc) is not None and proc.poll() is None
         return {
-            "state": "stale" if state == _TRANSPORT_UNREACHABLE else state,
+            "state": "stale" if state in (_TRANSPORT_UNREACHABLE, _TRANSPORT_TIMED_OUT) else state,
             "config_dir": str(owned_config_dir()),
             "engine_version": self._engine_version,
             "engine_build_sha": self._engine_build_sha,
             "self_started": self_started,
+            "silent": state == _TRANSPORT_TIMED_OUT,  # whoever started that engine
             "extra_ca": getattr(proc, "_ouroboros_extra_ca", None) if self_started else None,
             "claude_model_source": getattr(proc, "_ouroboros_claude_source", None) if self_started else None,
             "runtime": runtime,
@@ -1208,7 +1217,7 @@ class OwnedClaudexorDaemon:
                     self._last_error = detail
             pre_listener = state == "not_provisioned" and not os.path.lexists(owned_descriptor_path())
             operator_stopped = False
-            if endpoint is not None or state == _TRANSPORT_UNREACHABLE or pre_listener:
+            if endpoint is not None or state in (_TRANSPORT_UNREACHABLE, _TRANSPORT_TIMED_OUT) or pre_listener:
                 expected_entries, observed = [], set()
                 try:
                     expected_entries = ([target["custody"] for target in self._panic_targets]

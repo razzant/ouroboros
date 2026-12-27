@@ -1096,6 +1096,7 @@ def test_commit_reference_projects_only_its_saved_stop_evidence(tmp_path, regist
 @pytest.mark.parametrize(("adopted", "has_earlier"), [(False, True), (True, True), (False, False)],
                          ids=["creator", "settled-adopter", "established-no-earlier-turn"])
 def test_registration_keeps_a_live_blockers_earlier_report_owed_after_its_vote(tmp_path, registered_review, adopted, has_earlier):
+    from ouroboros.delegate_collection import collect_terminal
     from ouroboros.delegate_custody_current import held_runs
     from ouroboros.delegate_custody_reconcile import retire_registrations
     from ouroboros.delegate_invocation import invocation_state
@@ -1119,6 +1120,8 @@ def test_registration_keeps_a_live_blockers_earlier_report_owed_after_its_vote(t
             **owner_facts(store=engine.store_identity, root=engine.canonical_root))
         assert custody.record_started(tmp_path, creator)
         assert custody.settle_run(tmp_path, engine, creator, _terminal_detail("Already saved ordinary output"))["settled"]
+        collect_terminal(tmp_path, creator.run_id, gateway=engine)
+        engine.reads.clear()
         seed_result(tmp_path, creator.task_id, {"task_id": creator.task_id, "status": "completed"})
     [actor] = run_review_request(request, slots=[slot], drive_root=tmp_path, llm=FakeLLM()).actors
     assert ("run-1" not in held_runs(tmp_path)) is adopted  # the indexed sibling read is necessary

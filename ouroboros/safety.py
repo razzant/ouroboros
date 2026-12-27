@@ -969,7 +969,7 @@ def _safety_routes(model: str, use_local: bool, overrides: Optional[dict] = None
     ``USE_LOCAL_FALLBACK`` lane, as the main loop walks it), each complete binding once: the effective model and
     locality a live wait-card switch gives the role (what is sent, recorded and charged), its role, its binding.
     A deployment's checker walks only its own routes, with their own accounts, and no switch moves them."""
-    from ouroboros.model_slots import route_binding
+    from ouroboros.model_slots import kept_route_binding, route_binding
     from ouroboros.provider_models import fallback_candidate_targets
 
     if (managed := checker()) is not None:
@@ -979,8 +979,8 @@ def _safety_routes(model: str, use_local: bool, overrides: Optional[dict] = None
                                              in enumerate(fallback_candidate_targets(preserve_slots=True))]
     routes, seen = [], set()
     for row in rows:
-        binding = route_binding(*row, overrides=overrides)
-        if (key := (binding[0].removesuffix(" (local)"), *binding[1:]) if binding[1] else binding) not in seen:
+        binding = route_binding(*row, overrides=overrides) if row[2] == "safety" else kept_route_binding(*row, overrides=overrides)
+        if binding and (key := (binding[0].removesuffix(" (local)"), *binding[1:]) if binding[1] else binding) not in seen:
             seen.add(key)  # the local lane's trailing `` (local)`` is a label: one runtime, walked once as first chosen
             routes.append((binding[0], binding[1], row[2], binding))
     return routes

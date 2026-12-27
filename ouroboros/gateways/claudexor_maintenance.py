@@ -23,16 +23,6 @@ def registration_receipt_matches(body, project_id, store_id, root, states):
             and body.get("root") == root and body.get("state") in states)
 
 
-CANDIDATE_MATCHES = ("same", "different", "unknown")
-
-
-def candidate_match(body) -> str:
-    """The engine's word on a ``candidate`` folder beside a ``present`` bound read: ``same`` or ``different`` in
-    its own domain, else ``unknown`` (no field from an engine that ignores the query, or any other value)."""
-    value = body.get("candidateMatch") if isinstance(body, dict) and body.get("state") == "present" else None
-    return value if value in CANDIDATE_MATCHES else "unknown"
-
-
 def supports_program_maintenance(gateway) -> bool:
     from ouroboros.gateways.claudexor import engine_at_least
 
@@ -210,11 +200,8 @@ class ClaudexorMaintenanceGateway:
         return {"id": body["id"], "created": body.get("created") if isinstance(body.get("created"), bool) else None,
                 "registration_root": body.get("root"), "registration_store_id": body.get("storeId")}
 
-    def bound_registration(self, project_id: str, store_id: str, root: str, *, release: bool = False,
-                           candidate: str = "") -> dict:
-        """The addressed read or release of one registration bound by store and root. A read may name a
-        ``candidate`` execution folder exactly as a start sends it; the engine compares it with this
-        registration's folder in its own domain (``candidate_match``). The release never carries one."""
+    def bound_registration(self, project_id: str, store_id: str, root: str, *, release: bool = False) -> dict:
+        """The addressed read or release of one registration bound by store and root."""
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
         if not all(isinstance(value, str) and value for value in (project_id, store_id, root)):
@@ -224,8 +211,7 @@ class ClaudexorMaintenanceGateway:
         if release:
             body = self._request("POST", path + "/release", json_body=fields)
         else:
-            query = {**fields, **({"candidate": candidate} if candidate else {})}
-            body = self._request("GET", path + "/registration?" + urlencode(query))
+            body = self._request("GET", path + "/registration?" + urlencode(fields))
         states = ("released", "absent") if release else ("present", "absent")
         if not registration_receipt_matches(body, project_id, store_id, root, states):
             raise ClaudexorUnavailable("receipt_unverified", "Claudexor did not confirm the addressed registration")

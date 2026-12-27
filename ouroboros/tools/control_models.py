@@ -341,7 +341,7 @@ def _subscription_switch_refusal(ctx, model: str, use_local: bool, role: str) ->
     from ouroboros.capability_evidence import model_account_options
     from ouroboros.config import runtime_settings
     from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.model_slots import task_model_binding
+    from ouroboros.model_slots import task_model_binding, task_model_role
     from ouroboros.provider_models import provider_for_model
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
@@ -351,7 +351,7 @@ def _subscription_switch_refusal(ctx, model: str, use_local: bool, role: str) ->
     task = {"model_role": role, "task_metadata": ctx.task_metadata}
     plan = getattr(ctx, "context_fit_plan", None)
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None) or {}
-    card = overrides.get(role or task_model_binding(task, context_fit_plan=plan)[0]) or {}
+    card = overrides.get(role or task_model_role(task, context_fit_plan=plan)) or {}
     hint = " Check the model and account in Settings → Models. Nothing was switched."
     if card.get("model_account_override") is not None and (
             card.get("model"), bool(card.get("use_local"))) != (model, use_local):

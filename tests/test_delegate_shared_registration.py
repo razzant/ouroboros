@@ -50,6 +50,7 @@ class Engine(BoundRegistry, _LiveRunStub):
         super().__init__()
         self.engine_ref, self.store_identity, self.preexisting = engine_ref, store_identity, preexisting
         self.projects, self.minted, self.refuse = {}, 0, {}
+        self.working = {}  # run id -> the folder an accepted, unfinished run of any project names (the engine's fence)
         self.posts, self.lookups, self.deletes, self.run_posts, self.started = [], [], [], [], []
         self.start_error = self.on_register = self.on_lookup = self.on_start = self.on_delete = None
 
@@ -95,6 +96,8 @@ class Engine(BoundRegistry, _LiveRunStub):
         _fire(self, "on_delete")
         if project_id in self.refuse:
             raise ClaudexorUnavailable(self.refuse[project_id], "refused", status_code=409)
+        if any(self.folder(folder) == self.folder(self.registered_root(project_id)) for folder in self.working.values()):
+            raise ClaudexorUnavailable("project_has_active_run", "unfinished work names the folder", status_code=409)
         for root, known in list(self.projects.items()):
             if known == project_id:
                 del self.projects[root]
@@ -1292,7 +1295,7 @@ def _start_in_folder(w, folder, task, invocation):
     with ExitStack() as preparation:
         project, owned, _, _, resolution = policy.resolve_for_start(
             w.root, w.engine, folder, "", "readonly", task_id=task, invocation_id=invocation,
-            preparation=preparation, used_workspace=folder)
+            preparation=preparation)
         assert custody.record_start_requested(w.root, gateway=w.engine, run_id="", task_id=task, route="r",
             idempotency_key=invocation, invocation_id=invocation, project_id=project, project_owned=bool(owned),
             request=body, registration_resolution=resolution, **policy.engine_facts(w.engine))
@@ -1358,26 +1361,26 @@ def test_an_unrelated_start_can_send_while_a_cold_registry_lookup_waits(w, monke
     assert _owed(w.root) == sorted([project, established_id])
 
 
-@pytest.mark.parametrize("answer,arrival_budget", [("absent", 20), ("same", 20), ("unknown", 20), ("absent", 0), ("unknown", 0)])
-def test_exact_folder_start_rechecks_a_lost_release_on_the_original_binding(w, monkeypatch, answer, arrival_budget):
+@pytest.mark.parametrize("applied", [True, False])
+def test_a_start_on_the_folder_of_a_lost_release_needs_only_the_engines_present_word(w, monkeypatch, applied):
+    """The release of the folder's registration left and its answer was lost. Applied, the engine has no registration
+    there any more: the start registers the folder anew and runs under the new id. Not applied, the old one is still
+    there, and the release may yet land on it: the start is refused, nothing sent."""
     _creator_run_ended(w)
-    monkeypatch.setattr(hold, "ARRIVALS_SEC", arrival_budget)
-    facts = policy.engine_facts(w.engine)
-    old_id = "prj-1"
-    root = w.engine.registered_root(old_id)
-    current.mark_removal(w.root, hold.FOLDER + root, facts, old_id)
-    real, reads = w.engine.bound_registration, []
+    facts, old_id = policy.engine_facts(w.engine), "prj-1"
+    root, real = w.engine.registered_root(old_id), w.engine.release_registered
 
-    def addressed(project, store, address, **kw):
-        reads.append((project, store, address, kw.get("candidate")))
-        if answer == "unknown":
-            raise TimeoutError("bound observation failed")
-        return real(project, store, address, **kw)
+    def lost(project_id):
+        if applied:
+            real(project_id)
+        raise TimeoutError("the answer was lost")
 
-    if answer == "absent":
-        del w.engine.projects[root]  # release took effect, its reply was lost
-    monkeypatch.setattr(w.engine, "bound_registration", addressed)
-    if answer == "absent":
+    with monkeypatch.context() as patch:
+        patch.setattr(w.engine, "release_registered", lost)
+        custody.retire_settled_registrations(w.root, w.engine, live_task_ids=set())
+    assert current.removal_status(w.root, old_id, facts)[0] == "custody"
+    assert hold.folder_release(w.root, root, facts) == old_id
+    if applied:
         new_id, run = _start_in_folder(w, root, "t-b", "b")
         [request] = _rows(w.root, custody.START_REQUESTED, "t-b")
         assert request["project_id"] == new_id != old_id and request["registration_workspace"] == root
@@ -1387,8 +1390,7 @@ def test_exact_folder_start_rechecks_a_lost_release_on_the_original_binding(w, m
             _start_in_folder(w, root, "t-b", "b")
         assert denied.value.code == "registration_unconfirmed"
         assert len(w.engine.run_posts) == 1 and not _rows(w.root, custody.START_REQUESTED, "t-b")
-    assert reads and all(row == (old_id, STORE, root, root) for row in reads), reads
-    assert not w.engine.deletes and hold.folder_release(w.root, root, facts) == old_id
+    assert hold.folder_release(w.root, root, facts) == old_id, "the marks wait for the next pass's answer"
 
 
 @pytest.mark.parametrize("lock_reason,retention", [("contention", "retirement_owed"),
@@ -1496,13 +1498,12 @@ def test_retirement_acquisition_failure_keeps_the_consumers_original_start_fate(
         armed.clear()
 
 
-@pytest.mark.parametrize("scope", ["project", "workspace"])
 @pytest.mark.parametrize("fault", ["mkdir", "open"])
-def test_preparation_os_error_is_not_busy(w, monkeypatch, scope, fault):
+def test_preparation_os_error_is_not_busy(w, monkeypatch, fault):
     from ouroboros import platform_layer
 
     engine = policy.engine_facts(w.engine)
-    bucket = usage._project_lock_path(w.root, "prj-1" if scope == "project" else hold.FOLDER, engine).with_suffix(".preparing")
+    bucket = usage._project_lock_path(w.root, "prj-1", engine).with_suffix(".preparing")
     mkdir, open_file = Path.mkdir, platform_layer.os.open
 
     def denied_mkdir(path, *args, **kw):
@@ -1517,15 +1518,12 @@ def test_preparation_os_error_is_not_busy(w, monkeypatch, scope, fault):
 
     monkeypatch.setattr(Path, "mkdir", denied_mkdir)
     monkeypatch.setattr(platform_layer.os, "open", denied_open)
-    preparing = (usage.project_preparation(w.root, "prj-1", engine, "p") if scope == "project"
-                 else hold._preparing(w.root, "/work", engine, "p"))
     with ExitStack() as stack, pytest.raises(ClaudexorUnavailable) as refused:
-        hold.acquired(stack, preparing, "The preparation could not be held")
+        hold.acquired(stack, usage.project_preparation(w.root, "prj-1", engine, "p"), "The preparation could not be held")
     assert refused.value.code == "registration_unconfirmed", str(refused.value)
     assert ("fixture filesystem deadline" if fault == "mkdir" else "lock could not be taken: unknown") in str(refused.value)
     assert str(refused.value).endswith("Nothing was sent.")
     assert refused.value.__cause__.errno == (errno.ETIMEDOUT if fault == "mkdir" else errno.EIO)
-    assert list(bucket.glob("*.folder")) == []
 
 
 def test_retirement_does_not_treat_protected_publication_failure_as_acquisition_refusal(w):
@@ -1636,71 +1634,43 @@ def test_a_fresh_scope_root_is_resolved_on_this_host_only_for_the_owned_engine(m
     assert calls == [selected], "a work engine's folder is never resolved on this host"
 
 
-@pytest.mark.parametrize("carrier", ["projected", "legacy-inline", "legacy-root", "legacy-ref"])
-def test_workspace_use_holds_only_its_registration_through_preparation_start_and_settlement(w, carrier):
-    from contextlib import ExitStack
-
+def test_work_in_a_folder_needs_only_the_registration_it_is_scoped_to(w):
+    """P's helper works in Q's folder. Its preparation, its START, its run and its Continue hold P's own registration;
+    Q's and R's temporary ones go at once, and P's start and run go on without them."""
     from ouroboros.delegate_custody_reconcile import recovered_custody
-    from ouroboros.delegate_pending import request_shape
-    from ouroboros.observability import write_blob
-    from ouroboros.owner_continue import continuation_offer
-    from ouroboros.task_results import load_task_result
-    from tests._owner_continue_helpers import _interrupted
 
     paths = {name: str(w.root / name) for name in ("p", "q", "r")}
     w.engine.projects.update({folder: name for name, folder in paths.items()})
-    for reg in ("q", "r"):
+    for reg in ("p", "q", "r"):
         assert policy.owe_registration(w.root, reg, binding(root=paths[reg]), task_id="t-a")
-    request = {"prompt": "check fixture", "scope": {"root": paths["p"]},
+    _finish(w.root, "t-a")
+
+    def pass_():
+        custody.retire_settled_registrations(w.root, w.engine, live_task_ids=set())
+        return w.engine.deletes, _owed(w.root)
+
+    request = {"prompt": "check fixture", "scope": {"kind": "project", "root": paths["p"]},
                "execution": {"workspaceRoot": paths["q"], "isolation": "live"}}
-    facts = dict(run_id="", task_id="t-b", project_id="p", project_owned=False,
-                 idempotency_key="b", invocation_id="b", route="r", request=request)
     with ExitStack() as preparing:
         pid, owned, _, _, resolution = policy.resolve_for_start(w.root, w.engine, paths["p"], paths["q"],
             "workspace_write", task_id="t-b", invocation_id="b", preparation=preparing)
-        assert (pid, owned) == ("p", "") and w.engine.posts == [paths["p"]]
-        custody.retire_settled_registrations(w.root, w.engine, live_task_ids=set())
-        assert w.engine.deletes == ["r"] and _owed(w.root) == ["q"], "only Q is held before START"
-        if carrier == "projected":
-            assert custody.record_start_requested(w.root, gateway=w.engine, registration_resolution=resolution, **facts)
-        else:
-            legacy_facts = dict(facts)
-            if carrier == "legacy-root":
-                legacy_facts.update(execution_root=paths["q"], request={"scope": request["scope"]})
-            elif carrier == "legacy-ref":
-                del legacy_facts["request"]
-                legacy_facts.update(request_ref=write_blob(w.root, request, kind="json"),
-                                    request_shape=request_shape(request))
-            assert custody.emit(w.root, custody.START_REQUESTED, legacy_facts)
-    assert custody.record_start_requested(w.root, **{**facts, "task_id": "t-c", "invocation_id": "foreign",
-        "idempotency_key": "foreign", "engine_ref": WORK_REF})
-
-    custody.retire_settled_registrations(w.root, w.engine, live_task_ids=set())
-    assert w.engine.deletes == ["r"] and _owed(w.root) == ["q"]
-
+        assert (pid, owned) == ("p", "") and pass_() == (["q", "r"], ["p"]), "only P's own is held before START"
+        assert custody.record_start_requested(w.root, gateway=w.engine, registration_resolution=resolution, run_id="",
+            task_id="t-b", project_id="p", project_owned=False, idempotency_key="b", invocation_id="b", route="r",
+            request=request)
+    assert pass_() == (["q", "r"], ["p"]), "a START of unknown fate"
     record = custody.invocation_record(w.root, "b")
+    assert record["registration_workspace"] == paths["q"], "still recorded: an earlier body reads it after a rollback"
     entry, shape = recovered_custody(w.root, w.engine, {**record, "invocation_id": "b"}, "bound-b", daemon_store_id=STORE)
-    if carrier == "legacy-ref":
-        entry.execution_root = paths["q"]  # The legacy STARTED row also records its execution geometry.
     assert custody.bind_started(w.root, entry, shape=shape, exclusive=True).durable
     current.rebuild(w.root, replace=True)
-    assert {row["invocation_id"] for row in custody.pending_invocations(w.root)} == {"foreign"}
-    custody.retire_settled_registrations(w.root, w.engine, live_task_ids=set())
-    assert w.engine.deletes == ["r"] and not current.run(w.root, "bound-b").project_owned
+    assert pass_() == (["q", "r"], ["p"]), "its unsettled run"
     _settle(w.root, "bound-b", "t-b")
-    _interrupted(w.root, "t-b")
-    assert continuation_offer(load_task_result(w.root, "t-b"), "t-b")["eligible"]
-    custody.retire_settled_registrations(w.root, w.engine, live_task_ids=set())
-    assert w.engine.deletes == ["r"], "B's Continue offer holds Q"
     seed_result(w.root, "t-b", {"status": "completed", "root_task_id": "t-b", "owner_keep": {"scope": "task"}})
-    custody.retire_settled_registrations(w.root, w.engine, live_task_ids=set())
-    assert w.engine.deletes == ["r"], "Keep holds Q even after B finishes"
+    assert pass_() == (["q", "r"], ["p"]), "its Keep"
     _finish(w.root, "t-b")
-    for _ in range(2):
-        custody.retire_settled_registrations(w.root, w.engine, live_task_ids=set())
-    assert w.engine.deletes == ["r", "q"] and not _owed(w.root)
-    assert w.engine.projects == {paths["p"]: "p"}
-    assert set(w.engine.asked) == {("r", paths["q"])}, "R was asked about Q exactly as sent; Q's own root needs no read"
+    pass_()
+    assert pass_() == (["q", "r", "p"], [])
 
 
 # -- controls ---------------------------------------------------------------------------------------------------------

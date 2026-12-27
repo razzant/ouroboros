@@ -71,11 +71,11 @@ def _consciousness_autonomy_is_full(ctx: Any) -> bool:
 def _active_processing_mode(ctx: Any, target: Mapping[str, Any], model: str, *, role: str = "") -> str:
     """The work's dispatch tier on this exact OpenRouter connection, not a flat metadata hint."""
     from ouroboros.model_slots import (acting_model_role, processing_on_target, send_processing_options,
-                                      task_model_binding)
+                                      task_model_role)
     from ouroboros.transport_custody import processing_transport_modes
 
     meta = getattr(ctx, "task_metadata", None)
-    role = acting_model_role(ctx, model_role=role) or task_model_binding({"task_metadata": meta})[0]
+    role = acting_model_role(ctx, model_role=role) or task_model_role({"task_metadata": meta})
     options = send_processing_options(meta, model, False, role)
     tier = processing_on_target(target, options["processing_preference"], options.get("processing_connection"))
     return tier if tier and tier in (processing_transport_modes(target) or ()) else ""
