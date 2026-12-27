@@ -916,9 +916,10 @@ def _projection_cap(bucket: Bucket, binding, cap, *, group=False) -> Optional[fl
 
 def projection_view(txn: Any, *, root_task_id: str = "", billing_group_id: str = "",
                     limit: Optional[float] = None, include_roots: bool = False,
-                    degraded: bool = False) -> Dict[str, Any]:
+                    degraded: bool = False, money: Optional[tuple] = None) -> Dict[str, Any]:
     """``usage_projection``'s shape: a group or root (with its recorded and amended cap),
-    or the money the limit in force counts under ``limit``, with its ``period`` while a month rules."""
+    or the money the limit in force counts under ``limit`` (``money``: as this transaction has already read it), with its
+    ``period`` while a month rules."""
     if billing_group_id or root_task_id:
         bucket = txn.bucket("group", billing_group_id) if billing_group_id else txn.bucket("root", root_task_id)
         group = bool(billing_group_id)
@@ -926,7 +927,7 @@ def projection_view(txn: Any, *, root_task_id: str = "", billing_group_id: str =
         key = billing_group_id or str(binding.get("billing_group_id") or root_task_id)
         cap = _projection_cap(bucket, binding, txn.binding(WORK_CAP_SCOPE, key), group=group)
         return _with_integrity(_with_limit(bucket.render_summary(), cap, bucket.cash), degraded)
-    total, period = txn.limit_money()
+    total, period = money or txn.limit_money()
     result = {**_with_limit(total.render_summary(), limit, total.cash), **period}
     if include_roots:
         amendments = txn.bindings(WORK_CAP_SCOPE)
