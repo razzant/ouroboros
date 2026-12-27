@@ -148,7 +148,14 @@ export function spareWords(walks, verdicts, span) {
 }
 
 const RULES_SAVED = 'Saved · applies from the next task or turn';
+const NOT_SAVED = { text: 'Not saved yet', tone: 'warn' };
 let unsavedRules = null;  // text typed and not saved survives leaving the page, in this window
+// A reload of the window would lose it, whichever page is open then: the browser asks first.
+const askBeforeUnload = (event) => {
+    if (unsavedRules === null) return;
+    event.preventDefault();
+    event.returnValue = '';
+};
 
 /** What Save says: the page's own sentence once saved, else the row helper's words (a refusal, an unknown outcome,
  *  a failed after-step); `{ text, tone, details }`. */
@@ -181,7 +188,7 @@ export function mountRulesPage(container, { ctx, save = commitSetting } = {}) {
     let gone = false;
     let locked = false;
     const say = (words) => setResult(result, words || {});
-    const unsaved = () => (unsavedRules === null ? null : { text: 'Not saved yet', tone: 'warn' });
+    const unsaved = () => (unsavedRules === null ? null : NOT_SAVED);
     // Until a read answers the text is no value: not operable, and it says it is being read or could not be.
     const lock = () => {
         const words = stored === null ? settingsReadMessage() : '';
@@ -223,7 +230,8 @@ export function mountRulesPage(container, { ctx, save = commitSetting } = {}) {
         const landed = outcome.state === 'saved' || outcome.state === 'saved_then_failed' || outcome.state === 'unchanged';
         if (landed) {
             stored = text;
-            if (field.value === text) unsavedRules = null;
+            const now = gone ? unsavedRules : field.value;  // what was typed since, here or on the page opened anew, stays unsaved
+            unsavedRules = now === text ? null : now;
         }
         if (gone) return;
         button.disabled = false;
@@ -235,6 +243,7 @@ export function mountRulesPage(container, { ctx, save = commitSetting } = {}) {
     field.addEventListener('input', onInput);
     button.addEventListener('click', onSave);
     globalThis.window?.addEventListener?.('ouro:settings-page-shown', onShown);
+    globalThis.window?.addEventListener?.('beforeunload', askBeforeUnload);  // the same one each time, and it stays: the text does
     void read();
     return { unmount() {
         gone = true;
@@ -319,7 +328,8 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
     let fixed = false;
     let saving = false;
     let baseline = null;
-    let draftBaseline = null;  // kept frozen while dirty so a background read never refreshes tokens beneath user edits
+    let draftBaseline = null, opened = [];  // the document the fields were filled from and what they said: a read beneath an edit changes neither
+    const fields = () => [sourceSelect, modelInput, accountInput, procSelect].map((field) => field.value);
     let anchor = '';
     let readSeq = 0, intentSeq = 0;
     let lastSource = '', pendingSources = null;
@@ -411,6 +421,7 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
             const proc = dedicated ? String(settings?.[SAFETY_RECHECK_PROCESSING_KEY] ?? '')
                 : (legacyActive ? String(legacyRow?.processing_preference || '') : '');
             syncProcessing(PROCESSING_CHOICES.includes(proc) ? proc : '');
+            opened = fields();
         } else syncProcessing();
         readSources();
         syncDisabled();
@@ -433,11 +444,10 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
         return settings;
     }
     const buildIfUnchanged = () => {
-        const sourceDoc = dirty && draftBaseline ? draftBaseline : baseline;
-        const tokens = sourceDoc?._meta?.tokens;
+        const tokens = draftBaseline?._meta?.tokens;
         if (!tokens || typeof tokens !== 'object') return null;
         const keys = [SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY];
-        if (recheckFromSettings(sourceDoc).rowId) keys.push('OUROBOROS_SUBAGENTS');
+        if (recheckFromSettings(draftBaseline).rowId) keys.push('OUROBOROS_SUBAGENTS');
         const map = Object.fromEntries(keys.filter((k) => tokens[k]).map((k) => [k, tokens[k]]));
         return Object.keys(map).length ? map : null;
     };
@@ -501,7 +511,7 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
             }
         }
     };
-    const onInput = () => { ++intentSeq; dirty = true; say(null); syncOff(); syncProcessing(); readSources(); };
+    const onInput = () => { ++intentSeq; dirty = fields().some((value, i) => value !== opened[i]); say(null); syncOff(); syncProcessing(); readSources(); };
     const readDraft = () => [buildSecondCheckRoute(sourceSelect.value, modelInput.value, anchor), accountInput.value.trim(), procSelect.value];
     const onSave = async () => {
         if (locked()) return;
@@ -529,7 +539,11 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
         ++intentSeq;
         return write({ [SAFETY_RECHECK_MODEL_KEY]: '', [SAFETY_RECHECK_ACCOUNT_KEY]: '', [SAFETY_RECHECK_PROCESSING_KEY]: '' });
     };
-    const onShown = (event) => { if (event.detail?.path === 'permissions/second-check') void read().then(() => { if (!gone) readSources({ again: true }); }); };
+    const onShown = (event) => {
+        if (event.detail?.path !== 'permissions/second-check') return;
+        if (dirty && !result.textContent) say(NOT_SAVED);  // kept as it was left
+        void read().then(() => { if (!gone) readSources({ again: true }); });
+    };
     sourceSelect.addEventListener('change', onInput);
     modelInput.addEventListener('input', onInput);
     accountInput.addEventListener('input', onInput);
@@ -540,7 +554,7 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
     const disposeTiers = catalog.subscribe(() => syncProcessing());
     if (settingsSnapshot()) adopt(settingsSnapshot());
     void read();
-    return { unmount() {
+    return { unsaved: () => dirty, unmount() {
         gone = true;
         disposeTiers();
         sourceSelect.removeEventListener('change', onInput);

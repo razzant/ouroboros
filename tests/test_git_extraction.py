@@ -7,11 +7,16 @@ backedges, and the facade re-exports every moved identity.
 
 from __future__ import annotations
 
-import ast
+import builtins
 import hashlib
+import importlib.util
 import json
-import pathlib
 
+from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA
+from ouroboros.review_doctrine import AUTHOR_DISPOSITION_SCHEMA
+from ouroboros.review_frames import FRAMES_MANIFEST_SCHEMA
+from ouroboros.review_waiting import wake_on_schema
+from ouroboros.test_selection import widening_properties
 from ouroboros.tools import (
     git,
     git_evolution,
@@ -23,11 +28,6 @@ from ouroboros.tools import (
 )
 
 
-REPO = pathlib.Path(__file__).parents[1]
-TOOLS = REPO / "ouroboros" / "tools"
-
-_LEAVES = (git_plumbing, git_review_cycle, git_managed_postcommit, git_evolution, git_repo_edit, git_vcs_ops)
-
 _MOVED_OWNERS = {
     "_BINARY_EXTENSIONS": git_plumbing,
     "_acquire_git_lock": git_plumbing,
@@ -38,9 +38,11 @@ _MOVED_OWNERS = {
     "_release_git_lock": git_plumbing,
     "_sanitize_git_error": git_plumbing,
     "_finalize_blocked_review": git_review_cycle,
+    "_finalize_pending_review": git_review_cycle,
     "_fingerprint_staged_diff": git_review_cycle,
     "_handle_revalidation_failure": git_review_cycle,
     "_review_binding_precondition_error": git_review_cycle,
+    "_review_custody_pending": git_review_cycle,
     "_review_cycle_infra_failure": git_review_cycle,
     "_run_non_committing_review_cycle": git_review_cycle,
     "_run_reviewed_stage_cycle": git_review_cycle,
@@ -69,22 +71,37 @@ _MOVED_OWNERS = {
 }
 
 
-def test_git_leaves_are_non_catalog_owners_without_git_backedges():
-    for module in _LEAVES:
-        source_path = pathlib.Path(module.__file__)
-        tree = ast.parse(source_path.read_text(encoding="utf-8"))
-        assert not any(
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == "get_tools"
-            for node in tree.body
-        )
-        # No import-time backedge onto the facade: the leaves reach parent-owned
-        # helpers only at call time through their _git() handle.
-        for node in tree.body:
-            if isinstance(node, ast.ImportFrom):
-                assert node.module != "ouroboros.tools.git", module.__name__
-            if isinstance(node, ast.Import):
-                assert all(a.name != "ouroboros.tools.git" for a in node.names), module.__name__
+def _load_again(leaf):
+    """Observe imports during a fresh execution without replacing the module used by the suite."""
+    spec, asked = leaf.__spec__, set()
+
+    def recording_import(name, globals=None, locals=None, fromlist=(), level=0):
+        module = importlib.util.resolve_name("." * level + name, spec.parent)
+        asked.update((module, *(f"{module}.{member}" for member in fromlist or ())))
+        return __import__(name, globals, locals, fromlist, level)
+
+    again = importlib.util.module_from_spec(spec)
+    again.__builtins__ = {**vars(builtins), "__import__": recording_import}
+    spec.loader.exec_module(again)
+    return again, asked
+
+
+def test_git_leaves_are_non_catalog_owners_without_git_backedges(tmp_path):
+    # First prove that the record can show such an import. A blind record would pass every leaf below.
+    for form, source in enumerate(("from . import git_plumbing, git as early", "from .git import get_tools as early")):
+        path = tmp_path / f"early_{form}.py"
+        path.write_text(source, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location(f"{git.__package__}.{path.stem}", path)
+        _, asked = _load_again(importlib.util.module_from_spec(spec))
+        assert git.__name__ in asked, f"the record misses: {source}"
+    for module in dict.fromkeys(_MOVED_OWNERS.values()):
+        # The registry takes whatever a discovered module offers under this name, however it was bound.
+        assert not hasattr(module, "get_tools"), f"{module.__name__} would register tools of its own"
+        # Only import statements run by this load are recorded. An import_module() call is not, early or late. A late
+        # one passes here, but test_module_handle_extraction.py and test_code_shape_facts.py expect a statement.
+        again, asked = _load_again(module)
+        assert git.__name__ not in asked, f"{module.__name__} imports its facade while it loads"
+        assert again._git() is git, f"{module.__name__}._git() does not reach the facade"
 
 
 def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
@@ -96,6 +113,23 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
         "vcs_restore",
         "vcs_revert",
     )
+    # Both commit names carry these parts as their suppliers define them now. A copy kept in the assembly would leave
+    # the digest below green while its supplier moves on.
+    widening = widening_properties()
+    assert {"extra_tests", "full_tests", "test_reason"} <= widening.keys()
+    supplied = {
+        "wake_on": wake_on_schema(),
+        "author_disposition": AUTHOR_DISPOSITION_SCHEMA,
+        "frames_manifest": FRAMES_MANIFEST_SCHEMA,
+        **widening,
+    }
+    for entry in entries[:2]:
+        carried = entry.schema["parameters"]["properties"]
+        assert {name: carried.get(name) for name in supplied} == supplied, entry.name
+        # The assembly introduces the condition before the colon. The full remainder belongs to the supplier.
+        seats = dict(carried["continue_seats"])
+        seats["description"] = seats["description"].partition(": ")[2]
+        assert seats == CONTINUE_SEATS_SCHEMA, entry.name
     schema_bytes = json.dumps(
         [entry.schema for entry in entries],
         sort_keys=True,
@@ -168,10 +202,9 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
 
 
 def test_git_facade_reexports_every_moved_identity():
-    """``tools/git.py`` keeps the exact objects, so existing importers and
-    ``inspect.getsource`` consumers see no identity change."""
+    """Under every name listed the facade holds the leaf's own object. Most are read there: by the leaves themselves
+    through ``_git()``, by other tools, ``scripts/run_external_review.py`` and tests, which also replace them there."""
     for name, owner in _MOVED_OWNERS.items():
-        assert hasattr(git, name), name
-        assert getattr(git, name) is getattr(owner, name), name
-    owned = {name for module in _LEAVES for name in vars(module)}
-    assert set(_MOVED_OWNERS) <= owned
+        assert name in vars(owner), f"{owner.__name__} does not bind {name} itself"
+        assert hasattr(git, name), f"the facade does not re-export {name}"
+        assert getattr(git, name) is vars(owner)[name], f"the facade's {name} is not the object of {owner.__name__}"

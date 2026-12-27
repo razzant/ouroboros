@@ -936,7 +936,7 @@ def test_words_of_another_conversation_the_view_drew_whole_are_shown_for_a_write
     assert not reading.record_of(shown)["rooms"].get(str(alpha), {}).get("spans")
     # The other direction: a word this level drew as its address was not shown, and stays where it stood.
     assert store.decide(told["node_id"], False, shared.MIND, "to tell it at another level").ok
-    short = focus("main0002", [("F7", [words[_addr(a[1])]["id"]])])
+    short = focus("main0002", [("F7", ["bare:" + words[_addr(a[1])]["id"]])])
     partly = tell(short, text="What alpha said, as far as I was shown.", over=over, told=tag(*a))
     assert partly["ok"] and store.get(partly["node_id"])["over"]["rooms"] == {str(alpha): [sha(a[0]), sha(a[2])]}
     assert [(item["count"], item["from"]) for item in partly["left"]["unread"]] == [(1, _addr(a[1]))]

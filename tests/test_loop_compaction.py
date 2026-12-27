@@ -340,6 +340,41 @@ def test_each_pass_earns_one_retry_and_the_second_pass_runs_only_after_a_refused
     assert context.tools._ctx._context_overflow_retries == ({PASS_ONE, PASS_TWO} if second_refused else {PASS_ONE})
 
 
+def test_every_refusal_of_a_round_is_read_for_its_window_and_the_view_it_narrows_is_asked_first(tmp_path, monkeypatch):
+    """The first refusal names no number, so a pass earns the retry. The provider then refuses that one with its window, in
+    words only that window explains: the plan is bound to it as after a first refusal, and the view this narrowed goes out
+    before any further pass."""
+    from ouroboros import context_anchor, loop, window_learning
+
+    context = _ctx(tmp_path)
+    monkeypatch.setattr(loop, "_measure_round_main_fit", _measure_cycle([_fit()]))
+    steps = _steps_applied(monkeypatch)
+    first, second = _failed_capture(size=1_000), _failed_capture(size=900)
+    current, sends, read, named = {"value": first}, [], [], []
+    monkeypatch.setattr(context_anchor, "reservation_refusal", lambda _usage, failed, _fit: named.append(failed) or failed is second)
+    monkeypatch.setattr(context_anchor, "cited_limit_refusal", lambda *_args: False)
+
+    def learn(_ctx, _loop, candidate, _round):
+        read.append(candidate)
+        return candidate is second
+
+    monkeypatch.setattr(window_learning, "learn_window_from_refusal", learn)
+
+    def dispatch(ctx, _disposition, **_kwargs):
+        sends.append(len(steps))
+        if len(sends) == 3:
+            return {"role": "assistant", "content": "fits", "tool_calls": []}, 0.0
+        current["value"] = (first, second)[len(sends) - 1]
+        ctx.accumulated_usage["_last_llm_error_kind"] = ("context_overflow", "request_too_large")[len(sends) - 1]
+        return None, 0.0
+
+    monkeypatch.setattr(loop, "_dispatch_round_model", dispatch)
+    monkeypatch.setattr(loop, "last_physical_attempt_capture", lambda: current["value"])
+    msg, _cost, _mode = loop._call_round_model(context)
+    assert msg["content"] == "fits" and read == named == [first, second]
+    assert sends == [0, 3, 3], steps  # one pass before the second request, none before the third
+
+
 def test_a_pass_that_changes_nothing_earns_no_retry_and_the_next_pass_still_runs(tmp_path, monkeypatch):
     from ouroboros import loop
 

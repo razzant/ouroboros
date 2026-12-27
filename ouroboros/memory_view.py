@@ -52,7 +52,7 @@ from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _in
 from ouroboros.memory_view_marks import (_capture_marks, _late_reviews_text, _marks_text, _portable_ref, journal_alone,
                                          source_reader, unread)
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
-from ouroboros.memory_view_parts import standing_story, story_block_chars, story_record_form, story_record_lines
+from ouroboros.memory_view_parts import beside_text, standing_story, story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_rows import bound_numbers, printed, room_name, row_facts, row_name, row_time, rows_legend, rows_upto, run_ids
 from ouroboros.memory_view_work import entry_reader_rank, sized, stored_row_extents as stored_row_extents, stored_row_fields
 from ouroboros.context_timing import counted, timed_section
@@ -1375,8 +1375,8 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
     the run and ``key`` names it (its source by position in the captured room) with every fact of ``gone`` ``make``
     reads, so equal keys draw equal lines on one snapshot. ``drawn()``: the lines so far. ``works``: the room's works."""
     from ouroboros.owner_words import _FRAMES, _HEADINGS
-    from ouroboros.memory_view_work import (task_line, task_gist_line, task_gists_before_work_lines, row_reader, told_by_count,
-                                            work_folds, work_line, works as works_of)
+    from ouroboros.memory_view_work import (task_line, task_gist_line, task_gists_before_work_lines, row_reader, taken_works, told_by_count,
+                                            work_folds, work_line, works as works_of, works_by_address)
 
     works = works_of(room) if works is None else works
     retold, mine, owners, facts = (set(gone.get(step, ())) for step in ("F4", "F2", "F7", "F1"))
@@ -1426,29 +1426,30 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
     if room["notes"]:
         put(("notes",), lambda: ["", "### My notes not yet sealed"])
         _room_note_lines(room["notes"], gone, put=put)
+    aggregate = []  # the rows a range stands for: a range that holds none is none
     if room["lane1"]:
         work_rows, folds = work_folds(works, gone)
-        addressed = mine | people | work_rows
+        addressed = mine | people | works_by_address(works, gone)
         aggregate = [item for item in room['lane1'] if item['address'] in addressed
                      and not item.get('immune')] if gone.get('F7a') else []
-        grouped = {item['address'] for item in aggregate}
-        omitted = grouped | work_rows
-        description = "people and my replies" if folds and not aggregate else "verbatim: people and my replies"
+        omitted = work_rows.union(item['address'] for item in aggregate)
+        folds = {at: fold for at, fold in folds.items() if not aggregate or fold[1] != "address"}
+        description = "people and my replies" if folds else "verbatim: people and my replies"
         put(("open", description), lambda: ["", f"### Open conversation since {room['since']} ({description})"])
         if room.get("project_words") is not None:  # the root's frame over the open rows
             put(("frame",), lambda: [_FRAMES["root"]])
-        if folds and not aggregate:
+        if folds:
             put(("gists",), lambda: ["Completed work replies may stand as their gist. " + row_reader(room['room_id'])])
         for n, item in enumerate(room['lane1']):
             if aggregate and item is aggregate[0]:
                 put(("rows", rows_span(aggregate)), lambda: [_rows_line(room, aggregate)], "room_rows", aggregate, "count")
-            if item['address'] in folds and not aggregate:
-                key, final, taken = folds[item['address']]
-                put(("work", key, final), lambda: [work_line(taken)], "work", [item], "gist")
+            if item['address'] in folds:
+                key, how, taken = folds[item['address']]
+                put(("work", key, how), lambda: [work_line(taken, how == "address")], "work", [item],
+                    "address" if how == "address" else "gist")
             if item['address'] not in omitted:
                 pointer = item['address'] in bare or item['address'] in owners
-                # Outside work rows (omitted above), ``addressed`` is exactly mine | people: no per-row union.
-                short = not item.get('immune') and item['address'] in addressed
+                short = not item.get('immune') and (item['address'] in mine or item['address'] in people)
                 what = 'my reply' if item['address'] in mine else 'words'
                 put(("row", n, short and pointer, short and what),
                     lambda: [(_row_pointer if pointer else _row_opening)(item, what) if short else item['line']],
@@ -1456,8 +1457,8 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
     if room["lane2"]:
         early_at = [n for n, item in enumerate(room["lane2"]) if item["first"] in facts]
         early = [room["lane2"][n] for n in early_at]
-        gists = task_gists_before_work_lines(room, gone, works)  # a telling another room shows names that room's reader
-        folded = {key for key, _rows in works if any("work:" + key + suffix in mine for suffix in (":progress", ":final"))}
+        gists = [] if aggregate else task_gists_before_work_lines(room, gone, works)  # one another room shows names its reader
+        folded = {key for key, _rows, _taken, form in taken_works(works, gone) if form != "address"}  # told by their own line
         an = "a row:… address" if room.get("rows_upto") is None else "a row"  # as its lines name one
         put(("tasks",), lambda: ["", f"### Task facts of this conversation (host; one line per task; {an} reads with "
                                  f"memory_read(room_id='{room['room_id']}', rows=true, from=<address>, to=<address>))"])
@@ -1467,7 +1468,7 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
             put(("gist", id(t)), lambda: [task_gist_line(t, room['room_id'])], "task_gist", [t], "gist")
         for n, item in enumerate(room["lane2"]):
             if item["first"] not in facts:
-                short = not gone.get("F7a") and item.get("task") in folded
+                short = item.get("task") in folded
                 put(("task", n, short), lambda: [task_line(item, folded=short)], "task_fact", [item],
                     "without_gist" if short else "whole")
     if drawn() == 1:
@@ -1491,7 +1492,7 @@ def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, 
 def room_chars(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "") -> int:
     """``json_chars(render_room(snapshot, level, floor_note=...))`` from the snapshot's pieces and the blank lines joining them."""
     sizes = snapshot.__dict__.setdefault("_room_sizes", {})
-    key = tuple((step, ids) for step, ids in level.addressed if step in (*_ROOM_STEPS, 'F6w', 'F6g', 'F6a'))
+    key = tuple((step, ids) for step, ids in level.addressed if step in (*_ROOM_STEPS, 'F5w', 'F6w', 'F6g', 'F6a'))
     if key not in sizes:
         gone = dict(level.addressed)
 
@@ -1531,6 +1532,7 @@ def _room_parts(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
         parts.append(piece(("late_reviews",), lambda: _late_reviews_text(late, snapshot.spec.role, part=part)))
     if ordinary:
         parts.append(piece(("marks",), lambda: _marks_text(ordinary, part=part)))
+    parts += [piece(("beside", told), lambda: beside_text(snapshot, told, _page_lines, part))] if (told := gone.get("F5w")) else []
     if room and snapshot.holds("room"):
         parts.append(piece(("room", tuple((step, gone.get(step, ())) for step in _ROOM_STEPS)),
                            lambda: _room_text(room, gone, part=part, pages=pages)))

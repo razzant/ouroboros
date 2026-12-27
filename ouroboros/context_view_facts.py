@@ -313,7 +313,8 @@ def _resident_text(snapshot, level):
         sizes.append("my marks none")
     if spec.story:
         told, _retold, accounts, *_rest = mv.standing_story(snapshot)
-        chars = sum(mv.json_chars("\n".join(mv.account_run(entry, mv.story_record_form(entry, (), gone.get("F5l", ())), told))) for entry in accounts)
+        short = set(gone.get("F5l", ())).difference(gone.get("F5w", ()))  # one that stands whole beside the talk is resident whole
+        chars = sum(mv.json_chars("\n".join(mv.account_run(entry, mv.story_record_form(entry, (), short), told))) for entry in accounts)
         sizes.append(f"my selected accounts {floor.tokens_of(chars):,} ({len(accounts)})" if accounts else "my selected accounts none")
     room = snapshot.room if spec.room_page or spec.room_lanes or spec.origin_words else None
     if room:

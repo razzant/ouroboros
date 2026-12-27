@@ -809,6 +809,34 @@ def _staged_source_candidate(resolved: pathlib.Path) -> bool:
             and resolved.parent.parent.name == "source_handles")
 
 
+def _staged_name(run_id: str, sha256: str = "") -> str:
+    """The file a run's output is staged in, by its writers' own rules: with ``sha256`` in the source store, else on
+    the task's own drive (before #1573)."""
+    from ouroboros.artifacts import actor_source_reference
+
+    safe = _safe_run_filename(run_id)
+    return f"{safe}.json" if not sha256 else actor_source_reference(
+        category=_STAGED_SOURCE_CATEGORY, source_id=f"{_STAGED_SOURCE_PREFIX}{safe}", data=b"", extension="json",
+        measured={"sha256": sha256, "size": 0})["path"].rpartition("/")[2]
+
+
+def _runs_named(drive: Any, name: str, sha256: str = ""):
+    """The durable rows of the runs whose output is staged under ``name``, one at a time: a mind reads one answer, not
+    the facts of every run there ever was. An ordinary id stands in the source store's name as it is; any other is
+    found by the writers' rule over the ids alone, in their order."""
+    from ouroboros import store
+    from ouroboros.delegate_custody_current import run
+
+    spelled = name.removeprefix(_STAGED_SOURCE_PREFIX).removesuffix(f"-{sha256}.json") if sha256 else ""
+    if spelled and (row := run(drive, spelled)) is not None:
+        yield row
+    with store.open_store(drive, write=False) as txn:  # the key's own index: no fact of a run is read
+        ids = [record["run_id"] for record in txn.conn.execute("SELECT run_id FROM custody_runs ORDER BY run_id")]
+    for run_id in ids:
+        if run_id != spelled and _staged_name(run_id, sha256) == name and (row := run(drive, run_id)) is not None:
+            yield row
+
+
 def _names_staged_source(drive: Any, entry: _RunCustody, resolved: pathlib.Path) -> bool:
     if not entry.output_source:
         return False
@@ -858,15 +886,16 @@ def _acknowledge_staged_output(ctx: ToolContext, read_view: Any, original: str,
 
         def _is(entry: _RunCustody) -> bool:
             if legacy:
-                return not entry.output_source and _safe_run_filename(entry.run_id) + ".json" == path.name
+                return not entry.output_source and _staged_name(entry.run_id) == path.name
             return _names_staged_source(drive, entry, resolved)
 
         def _match(candidates: Any) -> Optional[_RunCustody]:
             return next((c for c in candidates if _is(c)), None)
 
         # Memo first; a restarted worker (empty or unrelated memo) falls through to the
-        # durable replay, the same authority every other custody question consults.
-        entry = _match(list(custody._CUSTODY.values())) or _match(custody.replay(drive).values())
+        # durable rows, the same authority every other custody question consults.
+        entry = _match(list(custody._CUSTODY.values())) or _match(
+            _runs_named(drive, path.name) if legacy else _runs_named(drive, resolved.name, source_sha))
         if entry is None:
             return
         successor = entry.task_id != task_id
