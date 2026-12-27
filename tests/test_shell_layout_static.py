@@ -88,16 +88,16 @@ def test_a_finger_is_the_switchs_other_fact_and_opens_a_project_in_mains_place()
                             "web/modules/document_reader.js", "web/modules/interface_size.js"}, readers
 
 
-def test_mains_count_and_read_follow_one_predicate():
-    """While a Project is open Main is not the room on screen (owner 06.11; DESIGN "Unread"): its row counts its new
-    messages and nothing reads them until Main is back. The count, ☰'s dot and the read ask the same `mainOnScreen()`,
-    so a covered Main can neither hide its number nor be read behind the Project. The read is behaviour
-    (web/tests/main_unread_counter.test.js, project_history_ack.test.js); the count and the dot have no other home in
-    the default lane (the browser case, tests/test_shell_project_open_browser.py, is opt-in)."""
+def test_mains_count_follows_the_room_chosen_and_its_read_the_room_on_screen():
+    """While a Project is open Main is not the room chosen (owner 06.11; DESIGN "Unread"): its row and ☰'s dot count its new
+    messages by one answer, `awayMainUnread`. An open place covers Main and chooses no room: it adds no count, and earns no
+    read, which asks `mainOnScreen()`. The dot and the read are behaviour (web/tests/main_unread_counter.test.js,
+    project_history_ack.test.js); the count on the row has no other home in the default lane."""
     app = _read("web/app.js")
+    assert "const awayMainUnread = () => (navState.activeProjectId ? mainUnreadCount() : 0);" in app
     badge = app.split("function updateUnreadBadge()", 1)[1].split("\n}\n", 1)[0]
-    assert "mainOnScreen() ? 0 : mainUnreadCount()" in badge, badge
-    assert "(!mainOnScreen() && mainUnreadCount() > 0)" in app
+    assert "const count = awayMainUnread();" in badge, badge
+    assert "awayMainUnread() > 0" in app.split("function paintNavToggles()", 1)[1].split("\n}\n", 1)[0]
 
 
 SECTION_PAGE_ALONE = "@container sectionplace (max-width: calc(40rem - 0.02px)) {"
