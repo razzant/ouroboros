@@ -29,10 +29,12 @@ test('activation resolves an addressed Project independently of the sidebar and 
         openProject: (...args) => calls.push(['project', ...args]),
         openMain: () => calls.push(['main']),
         unavailable: () => calls.push(['unavailable']),
+        capture: () => { calls.push(['left']); return 'Settings, with its open level'; },
     });
     await activate({ chatId: -77, taskId: 'author', quizId: 'question' });
-    assert.deepEqual(calls, [['resolve', -77], ['project', project,
-        { openOnly: true, taskId: 'author', quizId: 'question' }]]);
+    assert.deepEqual(calls, [['left'], ['resolve', -77], ['project', project,
+        { openOnly: true, taskId: 'author', quizId: 'question', origin: 'Settings, with its open level' }]],
+    'what the click leaves is held before the lookup, however long that takes');
     calls.length = 0;
     await activate({ chatId: 1 });
     assert.deepEqual(calls, [['main']], 'only an explicitly Main-addressed notification opens Main');

@@ -1496,7 +1496,7 @@ test('Costs reads the allowance from the consciousness snapshot, /api/state when
     const door = state.querySelector('[data-open-task]');
     assert.equal(door.dataset.openTask, 'wake-1', 'the held wake\'s card in Main');
     const opened = [];
-    window.addEventListener('ouro:open-task', (event) => opened.push(event.detail));
+    window.addEventListener('ouro:open-task', ({ detail: { opener, ...task } }) => opened.push(task));
     const card = mount.querySelector('.costs-meters');
     await card.fire('click', { target: door });
     assert.deepEqual(opened, [{ task_id: 'wake-1', chat_id: 1 }]);
@@ -1552,7 +1552,7 @@ test('Costs rewords the whole Resume note and its focused task door without read
         assert.match(host.textContent, /Modèle local/, 'the read really changed the row beside the focused link');
         kept();
         const opened = [];
-        window.addEventListener('ouro:open-task', (event) => opened.push(event.detail));
+        window.addEventListener('ouro:open-task', ({ detail: { opener, ...task } }) => opened.push(task));
         await mount.querySelector('.costs-meters').fire('click', { target: door });
         assert.deepEqual(opened, [{ task_id: 'wake-1', chat_id: 1 }]);
     } finally { costs.destroy(); }
