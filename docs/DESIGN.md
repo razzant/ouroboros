@@ -3524,13 +3524,13 @@ awake”: nothing is written before Start.
 **Sign in** asks one thing at a time, each question on a face of its own. The first has the two big buttons, Continue with
 ChatGPT and Continue with Claude Code, and quieter an API key and a local model; one way is enough and it says so. The way
 pressed last is who thinks: a plan signed in afterwards for the helpers changes nothing, and no proposal of the host does.
-“You're in.” is said only when that way can really think: the sign-in ended, the account is there, a model is listed, the
-local model runs. Until then the moving dots; a failure is one sentence, Try again and Pick another way, and nothing typed
-is lost. A program that can only run helpers says so and offers the three ways that are left. Under “You're in.” the other
-plans can join as helpers, each a row with its own press; its sign-in opens under that row. A local model says its download
-and the memory it was measured with before Get, then its real progress with Stop; the other steps stay open meanwhile, and
-Start waits for it by itself. A file, a repository and a server of one's own stand folded beside it; such a server is asked
-for its address, its key and a model by name, and one that does not answer may still be used by a second press.
+“You're in.” is said only when that way can really think: a signed-in account offers the model (the saved one, the plan's
+default, or the person picks), the key answered, the local model runs. A key or server nobody could try is “saved”. A failure
+is one sentence with a way on, and nothing typed is lost. A program that only runs helpers says so and offers the three ways
+left. Under “You're in.” the other plans can join as helpers, each a row with its own press and its sign-in under it. A local
+model says its download and measured memory before Get, then its real progress with Stop; one that already runs can be used,
+and Start waits for the one asked for. A server of one's own has an address, its own key and a model by name: one that does
+not answer may be used by a second press, a refusal says what to do. A file or a repository stands folded beside it.
 
 **Skills** shows every skill at once («показать что есть много крутых скилов анимированным списком, но юзер может поснимать
 галочки», owner 21.11): names with their boxes in up to three columns, by category with built-ins first, and last those
