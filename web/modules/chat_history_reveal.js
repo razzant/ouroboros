@@ -117,8 +117,11 @@ export function protectedHistoryRows(feed, records, stamps = historyStamps(feed)
         }
         return historyNodeIsProtected(node, timelines.get(box), selection);
     };
+    // While a helper is read, the line its task's Details stood at and the words selected in it wait for its return (task_map_face.js).
+    const waiting = [...records.values()].filter(({ root, left }) => left && root?.dataset?.readingHelper && protectedNode(root))
+        .flatMap(({ left: { place, words } }) => [place?.child, words?.[0], words?.[2]]).filter(Boolean);
     for (const [id, node] of stamps) {
-        if (!protectedNode(node)) continue;
+        if (!protectedNode(node) && !waiting.some(held => node.contains(held))) continue;
         result.add(id);
         const key = node.dataset?.liveLineKey, record = key && records.get(contentTaskOf(node));
         if (!record) continue;

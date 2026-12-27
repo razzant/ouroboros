@@ -228,6 +228,17 @@ test('a task whose helper is read in its place holds its own rows while its card
         assert.deepEqual([...protectedHistoryRows(feed, records)], []);
         root.dataset.readingHelper = '1';
         assert.deepEqual([...protectedHistoryRows(feed, records)], ['progress:9']);
+        // What its reader left there waits for the return: the line its Details stood at, the row its selected words are in.
+        const line = env.el('div', { dataset: { historyId: 'progress:13' } }), words = env.el('b'), selected = env.el('div', { dataset: { historyId: 'progress:20' } }, words);
+        const other = env.el('div', { dataset: { historyId: 'progress:21' } });
+        const timeline = env.el('div', { dataset: { liveTimeline: '1' } }, line, selected, other);
+        for (const node of [timeline, line, selected, other]) Object.assign(node, { getBoundingClientRect: () => ({ top: 0, bottom: 0 }), getClientRects: () => [] });
+        root.append(timeline);
+        records.get('task').left = { place: { child: line }, words: [words, 0, words, 4] };
+        assert.deepEqual([...protectedHistoryRows(feed, records)].sort(), ['progress:13', 'progress:20', 'progress:9']);
+        delete root.dataset.readingHelper;
+        assert.deepEqual([...protectedHistoryRows(feed, records)], [], 'let go once they are back');
+        root.dataset.readingHelper = '1';
         boxed(root, 500, 700);
         assert.deepEqual([...protectedHistoryRows(feed, records)], [], 'off the screen it can retire');
     } finally { env.restore(); }
@@ -590,6 +601,27 @@ test('a landing among the words of a task whose helper is read asks its map for 
         assert.deepEqual([asked.splice(0), root.dataset.readingHelper], [[inner], '1'], 'the helper read stays');
         assert.equal(reveal.exact(address), line);
         assert.equal(asked[0], line);
+    } finally { env.restore(); }
+});
+
+test('Back to reading a line of a task whose helper is read brings the task\'s words back first', async () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div'), line = env.el('div', { className: 'chat-live-line', dataset: { liveLineKey: 'l1' } });
+        const timeline = env.el('div', { className: 'chat-live-timeline', dataset: { liveTimeline: '1' } }, line);
+        const kid = env.el('div', { className: 'chat-live-card subagent', dataset: { taskId: 'k' } });
+        const root = env.el('div', { className: 'chat-live-card', dataset: { taskId: 't', expanded: '1', readingHelper: '1' } },
+            timeline, env.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: 't' } }, kid));
+        env.doc.body.append(feed); feed.append(root);
+        const record = { groupId: 't', root, timelineEl: timeline, items: [{ lineKey: 'l1' }] }, asked = [];
+        const reveal = createHistoryReveal({ feed, records: new Map([['t', record]]), present: () => true, reading: {}, pager: {}, expand() {}, hydrate() {},
+            surface(node) { asked.push(node); delete root.dataset.readingHelper; return node; } });
+        const place = { anchor: { lineKey: 'l1', cardChain: [{ taskId: 't' }] } };
+        assert.equal(await reveal.prepareReturn(place, () => true), true);
+        assert.deepEqual([asked, root.dataset.readingHelper], [[timeline], undefined]);
+        root.dataset.readingHelper = '1';
+        assert.equal(await reveal.prepareReturn({ anchor: { cardChain: [{ taskId: 't' }] } }, () => true), true);
+        assert.equal(asked.length, 1, 'a place on the card itself leaves its helper read');
     } finally { env.restore(); }
 });
 
