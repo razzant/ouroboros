@@ -1312,14 +1312,14 @@ function summarizeChatLiveEventView(evt, known) {
         const reportLabel = resultText.full && terminal && rawEvent !== 'rejected'
             ? childReportLabel({ done: 'completed', warn: 'completed_warn' }[phase]) : '';
         // The child's own final. A frame's `report`: whose words they are (the attempt the frame states, the final a host's notice
-        // copies), its labelled parts and which of them the wire cut. What Show full reads belongs to it (chat_history_replay.js).
+        // copies), its labelled parts and whether the row calls each one cut, if it says so at all. What Show full reads belongs to it.
         const finalKey = (note.full || resultText.full) && evt.role === 'assistant' && evt.terminal_origin === 'model_final'
             && childFinalKey(evt, sid, evt.delivery_id);
         const report = { attempt: evt.task_attempt, copied: childFinalKey(evt, sid, evt.copied_final_delivery_id), preview: resultText.preview,
             result: resultText.full ? `${reportLabel ? `## ${reportLabel}` : '[RESULT]'}\n${resultText.full}` : '',  // a timeline label line
             trace: traceText.full ? `[TRACE]\n${traceText.full}` : '',
             error: errorText.full ? `[ERROR]\n${errorText.full}` : '',
-            resultCut: Boolean(evt.result_truncated), traceCut: Boolean(evt.trace_summary_truncated), errorCut: Boolean(evt.error_truncated) };
+            resultCut: evt.result_truncated, traceCut: evt.trace_summary_truncated, errorCut: evt.error_truncated };
         const fullOutput = [note.full, report.result, report.trace, report.error].filter(Boolean).join('\n\n');
         const terminalCause = terminal ? lead : '';
         // A child's own note carries the same voice fact (the progress branch below): a host

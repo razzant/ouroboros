@@ -418,11 +418,12 @@ def test_the_generation_stop_ends_many_services_in_shared_passes_and_reports_an_
 
 
 @pytest.mark.parametrize(("mode", "consumer"), [("same-exit", "quiesce"), ("separate-exit", "reaper")])
-def test_a_legacy_row_whose_leader_exited_keeps_its_old_group_stop_and_is_never_held_forever(
+def test_a_legacy_row_whose_leader_exited_signals_no_group_and_is_forgotten_once_that_group_is_empty(
         tmp_path, scripts, consumer, mode):
-    """A row without a launch identity (an older row's shape) keeps the stop it always had: a group that
-    outlived its leader is ended through that group, an emptied one is forgotten, and a sibling whose owner
-    still runs is kept by the reaper. What left the group unmarked was never traceable from such a row."""
+    """A row without a launch identity (an older row's shape) names a group by its number alone once its leader
+    exited: a program still in it is never signalled and holds every update by name until it ends by itself (#6007).
+    An emptied group is forgotten, and a sibling whose owner still runs is kept by the reaper. What left the group
+    unmarked was never traceable from such a row."""
     from ouroboros.process_custody import (
         ledger_path,
         quiesce_custodied_services,
@@ -441,12 +442,20 @@ def test_a_legacy_row_whose_leader_exited_keeps_its_old_group_stop_and_is_never_
         assert "scope_marker" not in ledger_path(tmp_path).read_text(encoding="utf-8").splitlines()[0]
 
         if consumer == "quiesce":
-            assert quiesce_custodied_services(tmp_path) == (True, [])
+            blocker = f"custody_service:{leader.pid} (service:legacy): not proven ours, so not stopped"
+            for _attempt in range(2):  # a retry learns nothing new: neither a signal nor a waiver
+                assert quiesce_custodied_services(tmp_path, timeout_sec=0) == (False, [blocker])
+                assert _same_process_alive(pid, birth) and _answers(port), "a number alone gives no right to signal"
+                assert '"service:legacy"' in ledger_path(tmp_path).read_text(encoding="utf-8")
+            _end(pid, birth)  # the program's own end, played by the test that started it
+            assert quiesce_custodied_services(tmp_path, timeout_sec=_PATIENCE) == (True, [])
+            events = tmp_path / "logs" / "supervisor.jsonl"
+            assert not events.exists() or "process_reaped_for_update" not in events.read_text(encoding="utf-8")
         else:
             reap_orphaned_processes(tmp_path, running_task_ids={"running"})
 
         assert '"service:legacy"' not in ledger_path(tmp_path).read_text(encoding="utf-8")
-        assert _answers(port) is (mode == "separate-exit"), "its group is its whole reach"
+        assert _answers(port) is (mode == "separate-exit"), "a server that left the group is out of the row's reach"
         if sibling is not None:
             assert _answers(sibling_port) and _same_process_alive(sibling_pid, sibling_birth)
             assert '"service:sibling"' in ledger_path(tmp_path).read_text(encoding="utf-8")

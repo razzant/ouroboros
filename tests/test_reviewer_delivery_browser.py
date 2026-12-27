@@ -39,6 +39,37 @@ def test_delivery_choice_saves_and_reloads(role_ui, width):
     assert roles.saved_catalog(ui)["items"][1]["delivery"] == "packet"
 
 
+@pytest.mark.parametrize("width", [1360, 390])
+def test_a_skill_too_large_for_its_packet_reviewer_leads_to_who_reviews(role_ui, width):
+    """Its card says why it stays off; Open Agents shows the reviewers, whose page holds the delivery, and Back returns."""
+    from playwright.sync_api import expect
+
+    ui = role_ui
+    roles.configure_mixed(ui)
+    roles.api_lane(ui, "openai")
+    page = ui["page"]
+    page.set_viewport_size({"width": width, "height": 900})
+    skill = {"name": "big_skill", "description": "A skill with many files.", "type": "script", "source": "external", "enabled": False,
+             "content_hash": "v2", "review_status": "pending", "executable_review": False, "review_gate": {"executable_review": False},
+             "skill_review": {"current": {"lifecycle_status": "failed", "content_hash": "v2",
+                                          "dispatch_refusal_code": "payload_too_large", "dispatch_refusal_settings": "agents"}}}
+    page.route("**/api/extensions", lambda route: route.fulfill(json={"skills": [skill], "live": {}}))
+    page.goto(ui["url"] + "/#skills")
+    page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {skill: 'big_skill'}}))")
+    card = page.locator('.skills-card[data-skill="big_skill"]')
+    expect(card).to_contain_text("Too large for the reviewer")
+    expect(card).to_contain_text("a reviewer set to “Packet” can’t open them itself")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    roles.capture(page, f"skill-too-large-for-packet-{width}")
+    card.locator('[data-skill-action="open_reviewers"]').click()
+    level = settings_page(page, "agents")
+    expect(level.locator('[data-agents-filter="reviewers"]')).to_have_attribute("aria-pressed", "true")
+    expect(level.locator('[data-entry-id="direct"]')).to_be_visible()
+    roles.capture(page, f"skill-too-large-reviewers-{width}")
+    page.go_back()
+    expect(card.locator('[data-skill-action="open_reviewers"]')).to_be_focused()
+
+
 @pytest.fixture
 def settings_gateway(tmp_path, monkeypatch):
     """Real settings read/write and the review-pool read, isolated from runtime startup.

@@ -1,4 +1,7 @@
-"""Crash detection and the terminal a host-side teardown publishes.
+"""Settles the task of a dead worker: takes its saved answer, repeats it once or ends it as
+worker_crash_retry_exhausted.
+
+Crash detection and the terminal a host-side teardown publishes.
 
 Distinguishes a worker that died from one that is merely slow, respects the spawn
 grace window so a booting pool is not read as dead, and publishes the task_done

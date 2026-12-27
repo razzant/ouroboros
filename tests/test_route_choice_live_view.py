@@ -810,7 +810,7 @@ def test_late_openai_api_save_refits_the_send_deciding_a_max_ask(monkeypatch, ra
         named = bound_for(capture)
         assert named[:2] == recipient[:2] and named[3] and named[3] != recipient[3]
         assert capture.physical_context.rendered_mode == "low" and live.owner._max_wish is None
-        assert "It stays Low, temporarily, for the window." in wire
+        assert "It stays Low for this window." in wire
         assert live.owner.context_fit_plan.route_api_surface == "responses"
 
 

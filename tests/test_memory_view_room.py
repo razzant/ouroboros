@@ -1435,7 +1435,7 @@ def test_my_humans_words_of_other_rooms_as_addresses_state_their_reader_once(tmp
     snapshot, whole = _view(root, MAIN_TASK)
     owners = forms.owner_items(snapshot.conversations)
     assert len(owners) == len(said) and forms.OWNER_ADDRESSES not in whole
-    addressed = mv.render_room(snapshot, mv.FloorLevel((("F7", tuple(owners)),)))
+    addressed = mv.render_room(snapshot, mv.FloorLevel((("F7", tuple("bare:" + ident for ident in owners)),)))
     block = addressed[addressed.index("## Other conversations"):]
     assert block.count(forms.OWNER_ADDRESSES) == 1 and "Read row addresses with memory_read(" in block
     for ident, word in owners.items():

@@ -86,11 +86,14 @@ def check_call(*, room_id: Any, node_id: Any, words: Any, members: bool, others:
     if given:
         raise ValueError(f"{'members=true' if members else 'words'} is its own mode; it takes room_id or node_id, words and "
                          f"start, not {', '.join(given)}")
+    from ouroboros.own_records import is_file_room
+
     room, node = room_id is not None and str(room_id).strip() != "", bool(str(node_id or "").strip())
     if room == node and (room or members):
         raise ValueError("members=true needs one address: room_id=<chat id as text> (or 'legacy') for a room, "
                          "or node_id=<record id> for a record")
-    if room and str(room_id).strip() != LEGACY_ROOM_ID and not str(room_id).strip().lstrip("-").isdigit():
+    if room and str(room_id).strip() != LEGACY_ROOM_ID and not str(room_id).strip().lstrip("-").isdigit() and not (
+            words is not None and not members and is_file_room(str(room_id).strip())):
         raise ValueError(f"room_id {str(room_id).strip()!r} is not a room address: members reads one room by its chat id "
                          "as text (or 'legacy')")
     if words is not None:  # the shared predicate's own rules (``dialogue_words.parse``) name a bad item

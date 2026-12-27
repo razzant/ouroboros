@@ -844,6 +844,8 @@ reaches the mind with the schemas or the first answer, so begin with the rule th
 - `title` names the server in Extensions (default `id`).
 - `task_session` and `browser_policy` control call lifetime (DEVELOPMENT §12).
   `browser_policy` requires `task_session: true`.
+- `window_preview_mcp_server` names the declared `task_session` server whose
+  window pictures the Window panel may show; others omit it.
 - On the service host, a skill-declared `task_session` can check immediate
   Stop before each independent effect. The host supplies the loopback
   `OUROBOROS_MCP_STEP_STOP` address and `OUROBOROS_MCP_STEP_STOP_TOKEN`.

@@ -61,6 +61,35 @@ test('a resize or rotation across the switch repaints and announces once', () =>
     assert.equal(s.events.length, 1);
 });
 
+test('the rows in front: of the open drawer, else of an open Project, else of the page shown', async (t) => {
+    const { barsEnd, topBars } = await import('../modules/layout.js');
+    // This document answers each query with the query itself: the places are told apart, how a row is found is not pinned.
+    const bars = (layout, ...classes) => topBars({ documentElement: { dataset: { layout } },
+        body: { classList: { contains: (name) => classes.includes(name) } }, querySelectorAll: (selector) => [selector] });
+    const page = bars('docked').shown, project = bars('docked', 'project-panel-open').shown;
+    const drawer = bars('stack', 'nav-drawer-open', 'project-panel-open').shown;
+    const places = new Set([...page, ...project, ...drawer]);
+    assert.equal(places.size, 3, 'each place has rows of its own');
+    assert.deepEqual(bars('stack', 'nav-drawer-open').shown, drawer, 'the drawer stands in front of a page and of a Project');
+    assert.deepEqual(bars('docked', 'nav-drawer-open').shown, page, 'a docked sidebar is no drawer');
+    assert.deepEqual(new Set(bars('docked').all), places, 'each is watched, shown or not');
+    assert.deepEqual(topBars(null), { shown: [], all: [] });
+
+    const styled = globalThis.getComputedStyle;
+    t.after(() => { globalThis.getComputedStyle = styled; });
+    globalThis.getComputedStyle = (el) => ({ position: el.position || 'static' });
+    const bar = (offsetTop, offsetHeight, offsetParent = null, position = '') => ({ offsetTop, offsetHeight, offsetParent, position });
+    const column = (scrollTop) => ({ offsetTop: 0, offsetParent: null, scrollTop });
+    assert.equal(barsEnd([bar(0, 56), bar(56, 48), bar(0, 0)]), '104px', 'the lowest row drawn');
+    // The drawer's first row: 44 px, 18 px into its head. Pinned, the head's own offset grows with the scroll.
+    for (const scrolled of [0, 40, 900]) {
+        assert.equal(barsEnd([bar(18, 44, bar(scrolled, 130, column(scrolled), 'sticky'))]), '62px', `a pinned head, ${scrolled}px read`);
+        assert.equal(barsEnd([bar(18, 44, column(scrolled))]), '62px', `a head that goes with the list, ${scrolled}px read`);
+    }
+    assert.equal(barsEnd([bar(0, 1)]), '', 'a clipped empty header is no bar');
+    assert.equal(barsEnd([]), '');
+});
+
 test('layout.js reads the painted attribute, falls back to the facts, and hears changes', async () => {
     const mod = await import('../modules/layout.js');
     const w = { ouroLayout: { dockedMinWidth: 720, layout: 'stack' }, listeners: new Map(),

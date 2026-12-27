@@ -1,4 +1,4 @@
-"""Ouroboros — model slot resolution.
+"""Tells which model, account, window and processing tier each role uses, and the order of fallbacks.
 
 The Main/Heavy/Light/Vision/Consciousness/deep-review slots and the ordered
 cross-model fallback chain, resolved from the environment with the shipped
