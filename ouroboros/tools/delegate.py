@@ -558,7 +558,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                                                                   resource_ref, payload=authority_source == "skill_payload", service=service,
                                                                   gateway=gateway) or (binding_fingerprint, run_binding)
             instructions += run_binding  # and the same text in a continuation's prompt, which a resumed session reads (#2513)
-            # The one workspace fact its preparation, claim, retry and readers share: the body's execution folder, else
+            # The one workspace fact its claim records and a retry repeats: the body's execution folder, else
             # the recorded execution root, else its thread's folder: a continued thread's own record, a new plan's
             # in-place scope root (body, access and route unchanged).
             thread_folder = ((continuation.folder or "") if continuation.custody.get("thread_id") else scope_root) if sticky else ""
@@ -571,8 +571,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 drive, gateway, scope_root, execution_root, authority.access,
                 minted=bool(readonly_root) or minted_root(scope_root, drive), thread=sticky,
                 persistent=bool(directory_options or is_in_place_run({"resource_ref": resource_ref})),
-                task_id=str(getattr(ctx, "task_id", "") or ""), invocation_id=invocation_id, preparation=registry_preparation,
-                used_workspace=used_workspace)
+                task_id=str(getattr(ctx, "task_id", "") or ""), invocation_id=invocation_id, preparation=registry_preparation)
             if authority.access == "full":  # a delegated run's own temporary scope is read, never granted
                 start_full_access(gateway, drive, continuation, authority, scope_root, readonly_root, root if snapshot else "")
             documents = attach_selected_documents(ctx, gateway, route.route_id, attachment_paths, _document_intent, _document_first_start)
@@ -597,8 +596,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             if not continuation.facts:
                 prepare_start_prompt(ctx, request_body, gateway, selection=memory, bindings=linked_sources)
             if sticky:  # typed checks under the project lock, released before the thread creation below
-                confirm_registration(drive, gateway, {"project_id": project_id, "request": request_body, "invocation_id": invocation_id,
-                                                      "registration_workspace": used_workspace}, registration_resolution)
+                confirm_registration(drive, gateway, {"project_id": project_id, "request": request_body, "invocation_id": invocation_id},
+                                     registration_resolution)
             # Once thread creation can be in flight, a lost reply keeps its cleanup with the sweep.
             project_persistent = project_persistent or sticky
             continuation = bind_start(gateway, request_body, route, invocation_id, continuation, authority,

@@ -721,8 +721,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             )
             project_id, owned_project_id, persistent, ephemeral, registration_resolution = resolve_for_start(
                 custody_drive, gateway, root, "", shape.access, minted=minted_root(root, custody_drive), thread=use_thread,
-                task_id=task_id, invocation_id=invocation_id, preparation=registry_preparation,
-                used_workspace=checking.get("custody", {}).get("execution_root", ""))
+                task_id=task_id, invocation_id=invocation_id, preparation=registry_preparation)
             # Thread creation can bind the project even if its response is lost.
             existing_project = project_id if use_thread or not owned_project_id else ""
             if use_thread:

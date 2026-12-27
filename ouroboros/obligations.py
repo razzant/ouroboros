@@ -33,6 +33,8 @@ BOOT_SETS = ("nonterminal", "synthesis", "terminal_projection", "delegated_runs"
 REST_SET = "duty_rest"  # the typed outcomes of ``DutyRest``: kept facts of a duty's pass, never debt
 COST_ARRIVALS = "cost_projection_arrivals"
 SAFETY_FLAGS = "safety_flags"  # a work's Safety flags its folders refused (``safety_records._keep``); rows that all leave
+# An earlier body's history of a registration's folder: nothing reads it, an export and an import leave it empty.
+RETIRED_SETS = ("custody_registration_uses", "historical_registration_windows")
 # A note saved before it is sent (its whole event, ``control_events.send_act``), and the letter a refused or unknown note
 # or start, or a skill's undelivered message, owes its sender (``supervisor.steering``); every row leaves: landed, or handed over.
 SENT_NOTES = "sent_notes"
@@ -143,6 +145,8 @@ def members_in(txn: store.Txn, name: str, *, explicit: dict[str, dict] | None = 
     flagged task keeps its own facts under the derived ones: the closing receipts of
     ``delegated_runs`` survive until the backfill acknowledges them). A caller comparing held
     rows separately can pass its explicit snapshot from this same transaction."""
+    if name in RETIRED_SETS:
+        return {}  # its rows wait for their remover (``subagent_metrics.RETIRED``)
     rows = dict(txn.set_rows(_check_name(name)) if explicit is None else explicit)
     columns = ",".join(_FACT_COLUMNS)
     if name in store.FLAG_COLUMNS:
