@@ -33,15 +33,15 @@
   "sal-phone": {"v": "3597729f", "en": ["chart"], "ru": ["chart"]},
   "set-desk": {"v": "449167b4", "en": ["accounts", "agents", "appearance", "calls", "computer", "home", "keys", "models", "notifications", "permissions", "rules"], "ru": ["accounts", "agents", "appearance", "calls", "computer", "home", "keys", "models", "notifications", "permissions", "rules"]},
   "set-phone": {"v": "bf886750", "en": ["accounts", "agents", "appearance", "calls", "computer", "home", "keys", "models", "notifications", "permissions", "rules"], "ru": ["accounts", "agents", "appearance", "calls", "computer", "home", "keys", "models", "notifications", "permissions", "rules"]},
-  "styles": {"v": "f6ebbbf4"},
+  "styles": {"v": "93fc8d56"},
   "swarm-desk": {"v": "d5341c75", "en": ["done", "panel", "team2", "team4", "team7", "typed"], "ru": ["done", "panel", "team2", "team4", "team7", "typed"]},
   "swarm-phone": {"v": "0932e9a5", "en": ["done", "panel", "team2", "team4", "team7", "typed"], "ru": ["done", "panel", "team2", "team4", "team7", "typed"]},
   "whr-desk": {"v": "591d88f4", "en": ["where"], "ru": ["where"]},
   "whr-phone": {"v": "31df01b9", "en": ["where"], "ru": ["where"]},
   "wid-desk": {"v": "e0470532", "en": ["board"], "ru": ["board"]},
   "wid-phone": {"v": "f24c3d1d", "en": ["board"], "ru": ["board"]},
-  "wizard-desk": {"v": "8e4765ce", "any": ["access", "accounts", "consciousness", "limits", "models", "qr", "review", "server", "signed", "skills", "token"]},
-  "wizard-phone": {"v": "0ebc9047", "any": ["access", "accounts", "consciousness", "limits", "models", "qr", "review", "server", "signed", "skills", "token"]},
+  "wizard-desk": {"v": "19db5d79", "any": ["accounts", "limits", "qr", "review", "signed", "skills", "token"], "en": ["server"], "ru": ["server"]},
+  "wizard-phone": {"v": "1acc15e3", "any": ["accounts", "limits", "qr", "review", "server", "signed", "skills", "token"]},
   "work-desk": {"v": "aaf5abc6", "en": ["done", "spend", "step1", "step2", "step3", "stop"], "ru": ["done", "spend", "step1", "step2", "step3", "stop"]},
   "work-phone": {"v": "880cfe37", "en": ["done", "spend", "step1", "step2", "step3", "stop"], "ru": ["done", "spend", "step1", "step2", "step3", "stop"]}
 }
