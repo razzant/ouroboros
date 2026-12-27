@@ -633,23 +633,24 @@ def _last_recorded_round(usage: dict) -> Optional[int]:
     return rows[-1].get("round") if rows else None
 
 
-def _acting_binding(ctx: Any, model: str, *, use_local: Optional[bool] = None) -> tuple:
-    from ouroboros.compatible_profiles import standing_carried_pin
-    from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.model_slots import kept_route_binding, task_model_binding
-    from ouroboros.route_choice import live_route_scope
-
-    overrides = getattr(model_wait.current_model_wait(), "overrides", None)
+def _acting_binding(ctx: Any, model: str, *, use_local: Optional[bool] = None, reconcile: bool = True) -> tuple:
+    from ouroboros.compatible_profiles import live_slot_unusable, standing_carried_pin
+    from ouroboros.llm_attempt import ConnectionUnavailable; from ouroboros.model_slots import kept_route_binding, task_model_binding, task_model_role
+    from ouroboros.model_wait import current_model_wait; from ouroboros.route_choice import live_route_scope
+    overrides = getattr(current_model_wait(), "overrides", None)
     local = bool(getattr(ctx, "active_use_local", False)) if use_local is None else use_local
     task, plan = {"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(ctx, "task_metadata", {})}, getattr(ctx, "context_fit_plan", None)
     with live_route_scope():
+        carried = None
         try: role, pin = task_model_binding(task, context_fit_plan=plan, overrides=overrides, send_route=(model, local))
         except ConnectionUnavailable:
             role = task_model_role(task, context_fit_plan=plan)
-            if role in (overrides or {}) or (pin := standing_carried_pin(ctx, role, (model, local))) is None: return ()
+            if role in (overrides or {}) or (carried := standing_carried_pin(ctx, role, (model, local), reconcile=reconcile)) is None: return ()
+            pin = carried
         else:
-            if role not in (overrides or {}) and (carried := standing_carried_pin(ctx, role, (model, local))) is not None: pin = carried
-        return kept_route_binding(model, local, role, overrides={role: {"model_account_override": pin}} if pin is not None else overrides)
+            if role not in (overrides or {}) and (carried := standing_carried_pin(ctx, role, (model, local), reconcile=reconcile)) is not None: pin = carried
+        binding = kept_route_binding(model, local, role, overrides={role: {"model_account_override": pin}} if pin is not None else overrides)
+        return () if (role not in (overrides or {}) and carried is None and live_slot_unusable(ctx, role, binding, reconcile=False)) else binding
 
 
 def _arm_redial(episode: TransportWaitEpisode, usage: dict, round_idx: Optional[int], route: tuple,

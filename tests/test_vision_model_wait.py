@@ -916,3 +916,367 @@ def test_child_cannot_label_open_or_unmatched_custody_an_unsent_media_refusal(co
         terminal["receipt_id"] = "theirs"
     with pytest.raises(ValueError, match="cannot have dispatched|another invocation"):
         vision_process._read_receipt(terminal, "ours", terminal=True)
+
+
+@pytest.mark.parametrize("tool", ["vlm_query", "analyze_screenshot"])
+@pytest.mark.parametrize("case", ["explicit-matches-slot-retry", "explicit-differs-passive", "implicit-follows-passive", "explicit-owner-switch"])
+def test_explicit_vision_image_model_is_never_silently_redirected_by_settings(tmp_path, monkeypatch, tool, case):
+    """Explicitly named image models in vlm_query and analyze_screenshot keep their model across Settings Vision
+    slot edits (both manual Retry when initially matching the slot and passive slot watches when differing), decoded
+    through the real vision_process child terminal boundary; implicit Vision-slot calls follow Settings and explicit
+    owner Switch moves the call."""
+    import queue as q_mod
+    from ouroboros import config, model_wait, route_choice as rc
+    from ouroboros.gateway import task_model_wait as wait_gateway
+    from ouroboros.task_results import write_task_result
+    from supervisor import queue as task_queue
+
+    explicit_model = "claudexor::fixture=explicit-vision-a"
+    other_slot = "claudexor::fixture=other-vision-b"
+    replacement = "claudexor::fixture=replacement-vision-c"
+    initial_slot = other_slot if case == "explicit-differs-passive" else explicit_model
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setenv("OUROBOROS_MODEL", initial_slot)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", initial_slot)
+    monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
+    monkeypatch.delenv("USE_LOCAL_VISION", raising=False)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0.0)
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    write_task_result(tmp_path, "image-task", "running", root_task_id="image-task")
+    task = {"id": "image-task", "_attempt": 1, "drive_root": str(tmp_path)}
+    monkeypatch.setattr(task_queue, "RUNNING", {"image-task": {"task": task, "attempt": 1}})
+    monkeypatch.setattr(task_queue, "DRIVE_ROOT", tmp_path)
+
+    sent_models = []
+    client = SimpleNamespace(
+        claudexor_model_sources=lambda **_kw: {"sources": [{"id": "fixture", "credentialHarness": "fixture"}]},
+        claudexor_model_catalog=lambda *_a, **_kw: {},
+    )
+    monkeypatch.setattr(vision, "_get_llm_client", lambda: client)
+
+    def fake_child(**kwargs):
+        sent_models.append(kwargs["model"])
+        if len(sent_models) == 1:
+            terminal = {
+                "receipt_id": "vlm-r1", "kind": "model", "text": "", "usage": {}, "ledger_attempt_ids": ["att-1"],
+                "error": "subscription_window_exhausted: controlled quota",
+                "problem": {"code": "subscription_window_exhausted", "message": "controlled quota",
+                            "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+                "operation_id": "op-vlm-1", "model_role": "vision",
+                "route": {"source": "fixture", "model": kwargs["model"].split("=", 1)[-1], "credentialProfileId": "acct-a"},
+                "unknown": False, "control_reason": "", "model_result": None, "custody": None,
+                "capture": asdict(ua.PhysicalAttemptCapture("att-1", kwargs["model"], "claudexor", "released", "opaque")),
+            }
+            vision_process._decode_terminal(terminal, "vlm-r1")
+        return "verified pixels", {"prompt_tokens": 5, "completion_tokens": 2}
+
+    monkeypatch.setattr(vision_process, "run_vision_child", fake_child)
+    ctx = _vlm_ctx()
+    events = q_mod.Queue()
+    acted = []
+    with model_wait.task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=events, worker_slot_held=True):
+        real_watch = rc.wait_watch_change
+
+        def drive_wait(w, state, **kw):
+            if not acted:
+                acted.append(1)
+                monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement)
+                if case == "explicit-matches-slot-retry":
+                    wait = next(ev for ev in reversed(list(events.queue)) if ev.get("type") == "task_model_wait")
+                    wait_gateway._decide(tmp_path, {"request_id": "retry-vlm",
+                                                    "decision_id": f"model_wait:image-task:{wait['wait_id']}",
+                                                    "revision": wait["revision"], "action": "retry"})
+                elif case == "explicit-owner-switch":
+                    wait = next(ev for ev in reversed(list(events.queue)) if ev.get("type") == "task_model_wait")
+                    wait_gateway._decide(tmp_path, {"request_id": "switch-vlm",
+                                                    "decision_id": f"model_wait:image-task:{wait['wait_id']}",
+                                                    "revision": wait["revision"], "action": "switch",
+                                                    "model": replacement, "credential_profile_id": "",
+                                                    "use_local": False, "persist_role": False})
+                return real_watch(w, state, **kw)
+            if case == "explicit-differs-passive" and len(acted) == 1:
+                acted.append(2)
+                wait = next(ev for ev in reversed(list(events.queue)) if ev.get("type") == "task_model_wait")
+                wait_gateway._decide(tmp_path, {"request_id": "retry-after-passive",
+                                                "decision_id": f"model_wait:image-task:{wait['wait_id']}",
+                                                "revision": wait["revision"], "action": "retry"})
+            return real_watch(w, state, **kw)
+
+        monkeypatch.setattr(rc, "wait_watch_change", drive_wait)
+        named = "" if case == "implicit-follows-passive" else explicit_model
+        if tool == "vlm_query":
+            out = vision._vlm_query(ctx, prompt="Describe", image_url="data:image/png;base64,AAAA", model=named)
+        else:
+            out = vision._analyze_screenshot(ctx, prompt="Describe", model=named)
+    assert "verified pixels" in out, (case, tool, out, sent_models)
+    expected_second = replacement if case in ("implicit-follows-passive", "explicit-owner-switch") else explicit_model
+    assert sent_models == [explicit_model, expected_second], (case, tool, sent_models)
+
+
+@pytest.mark.parametrize("tool", ["vlm_query", "analyze_screenshot"])
+def test_explicit_vision_retry_with_unconfirmed_switch_never_leaks_replacement_account(tmp_path, monkeypatch, tool):
+    """P1: After consecutive quota refusals carrying an unconfirmed Switch exclusion on explicit Vision model A,
+    changing Vision Settings to another model C with account-c before manual Retry must keep both model A and
+    account-a (never leaking account-c onto A)."""
+    import queue as q_mod
+    from ouroboros import config, model_wait
+    from ouroboros.gateway import task_model_wait as wait_gateway
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.task_results import write_task_result
+    from supervisor import queue as task_queue
+
+    explicit_model = "claudexor::fixture=explicit-vision-a"
+    excluded_b = "claudexor::fixture=unconfirmed-vision-b"
+    replacement_c = "claudexor::fixture=replacement-vision-c"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setenv("OUROBOROS_MODEL", explicit_model)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", explicit_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "vision": "account-a"}))
+    monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
+    monkeypatch.delenv("USE_LOCAL_VISION", raising=False)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0.0)
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    write_task_result(tmp_path, "image-task", "running", root_task_id="image-task")
+    task = {"id": "image-task", "_attempt": 1, "drive_root": str(tmp_path)}
+    monkeypatch.setattr(task_queue, "RUNNING", {"image-task": {"task": task, "attempt": 1}})
+    monkeypatch.setattr(task_queue, "DRIVE_ROOT", tmp_path)
+
+    sent, polls = [], []
+    client = SimpleNamespace(
+        claudexor_model_sources=lambda **_kw: {"sources": [{"id": "fixture", "credentialHarness": "fixture"}]},
+        claudexor_model_catalog=lambda source, profile=None, **_kw: (
+            polls.append(profile) or (
+                {"source": source, "credentialProfileId": profile or "", "models": [{"id": "explicit-vision-a"}]}
+                if len(sent) == 1 and profile == "account-a" else {}
+            )
+        ),
+    )
+    monkeypatch.setattr(vision, "_get_llm_client", lambda: client)
+
+    def fake_child(**kwargs):
+        from ouroboros.model_slots import model_role_option
+        acct = kwargs.get("model_account_override")
+        effective_acct = (str(acct) if acct is not None
+                          else str(model_role_option(MODEL_ACCOUNTS_KEY, "vision", model=kwargs["model"], use_local=False) or ""))
+        sent.append((kwargs["model"], effective_acct, acct is not None))
+        if len(sent) <= 2:
+            terminal = {
+                "receipt_id": f"vlm-r{len(sent)}", "kind": "model", "text": "", "usage": {},
+                "ledger_attempt_ids": [f"att-{len(sent)}"],
+                "error": "subscription_window_exhausted: controlled quota",
+                "problem": {"code": "subscription_window_exhausted", "message": "controlled quota",
+                            "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+                "operation_id": f"op-vlm-{len(sent)}", "model_role": "vision",
+                "route": {"source": "fixture", "model": kwargs["model"].split("=", 1)[-1], "credentialProfileId": effective_acct},
+                "unknown": False, "control_reason": "", "model_result": None, "custody": None,
+                "capture": asdict(ua.PhysicalAttemptCapture(f"att-{len(sent)}", kwargs["model"], "claudexor", "released", "opaque")),
+            }
+            vision_process._decode_terminal(terminal, f"vlm-r{len(sent)}")
+        return "verified pixels", {"prompt_tokens": 5, "completion_tokens": 2}
+
+    monkeypatch.setattr(vision_process, "run_vision_child", fake_child)
+    ctx = _vlm_ctx()
+    events = q_mod.Queue()
+    with model_wait.task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=events, worker_slot_held=True) as owner:
+        orig_publish = owner._publish
+        stage = [0]
+
+        def hook_publish(row, **kw):
+            res = orig_publish(row, **kw)
+            if not kw.get("resolution") and stage[0] == 0:
+                stage[0] = 1
+                # Wait 1: unconfirmed switch saves excluded_b / account-b; catalog recovers on account-a carrying exclusion.
+                monkeypatch.setenv("OUROBOROS_MODEL_VISION", excluded_b)
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "vision": "account-b"}))
+                owner.mutate_row(row["wait_id"], lambda prev: {
+                    **(prev or row), "saved_request_id": "req-sw-b", "_mail_write_unconfirmed": "req-sw-b",
+                    "pending_action": {"request_id": "req-sw-b", "action": "switch", "model": excluded_b,
+                                       "use_local": False, "credential_profile_id": "account-b"}})
+            elif not kw.get("resolution") and stage[0] == 1 and len(sent) == 2:
+                stage[0] = 2
+                # Wait 2: Settings moves Vision to replacement_c / account-c before manual Retry.
+                monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_c)
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "vision": "account-c"}))
+                dec = wait_gateway._decide(tmp_path, {"request_id": "retry-2",
+                                                      "decision_id": f"model_wait:image-task:{row['wait_id']}",
+                                                      "revision": row["revision"], "action": "retry"})
+                assert dec.status_code in (200, 202), (dec.status_code, dec.body)
+            return res
+
+        monkeypatch.setattr(owner, "_publish", hook_publish)
+        if tool == "vlm_query":
+            out = vision._vlm_query(ctx, prompt="Describe", image_url="data:image/png;base64,AAAA", model=explicit_model)
+        else:
+            out = vision._analyze_screenshot(ctx, prompt="Describe", model=explicit_model)
+    assert "verified pixels" in out, (tool, out, sent)
+    assert sent == [(explicit_model, "account-a", True)] * 3, (tool, sent, polls)
+
+
+@pytest.mark.parametrize("tool", ["vlm_query", "analyze_screenshot"])
+def test_explicit_vision_catalog_admission_preserves_account_across_child_dispatch(tmp_path, monkeypatch, tool):
+    """P1: Without any exclusion, when explicit Vision model A initially matches Vision A/account-a and exits its wait
+    via catalog admission on account-a, changing Settings to C/account-c before child dispatch must still pass
+    model_account_override='account-a' to the child (never None resolving account-c for A)."""
+    import queue as q_mod
+    from ouroboros import config, model_wait
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+    from ouroboros.task_results import write_task_result
+    from supervisor import queue as task_queue
+
+    explicit_model = "claudexor::fixture=explicit-vision-a"
+    replacement_c = "claudexor::fixture=replacement-vision-c"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setenv("OUROBOROS_MODEL", explicit_model)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", explicit_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "vision": "account-a"}))
+    monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
+    monkeypatch.delenv("USE_LOCAL_VISION", raising=False)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0.0)
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    write_task_result(tmp_path, "image-task", "running", root_task_id="image-task")
+    task = {"id": "image-task", "_attempt": 1, "drive_root": str(tmp_path)}
+    monkeypatch.setattr(task_queue, "RUNNING", {"image-task": {"task": task, "attempt": 1}})
+    monkeypatch.setattr(task_queue, "DRIVE_ROOT", tmp_path)
+
+    sent = []
+    client = SimpleNamespace(
+        claudexor_model_sources=lambda **_kw: {"sources": [{"id": "fixture", "credentialHarness": "fixture"}]},
+        claudexor_model_catalog=lambda source, profile=None, **_kw: (
+            {"source": source, "credentialProfileId": profile or "", "models": [{"id": "explicit-vision-a"}]}
+            if profile == "account-a" else {}
+        ),
+    )
+    monkeypatch.setattr(vision, "_get_llm_client", lambda: client)
+
+    def fake_child(**kwargs):
+        acct = kwargs.get("model_account_override")
+        effective_acct = (str(acct) if acct is not None
+                          else str(model_role_option(MODEL_ACCOUNTS_KEY, "vision", model=kwargs["model"], use_local=False) or ""))
+        sent.append((kwargs["model"], effective_acct, acct is not None))
+        if len(sent) == 1:
+            terminal = {
+                "receipt_id": "vlm-cat-1", "kind": "model", "text": "", "usage": {},
+                "ledger_attempt_ids": ["att-cat-1"],
+                "error": "subscription_window_exhausted: controlled quota",
+                "problem": {"code": "subscription_window_exhausted", "message": "controlled quota",
+                            "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+                "operation_id": "op-vlm-cat-1", "model_role": "vision",
+                "route": {"source": "fixture", "model": "explicit-vision-a", "credentialProfileId": effective_acct},
+                "unknown": False, "control_reason": "", "model_result": None, "custody": None,
+                "capture": asdict(ua.PhysicalAttemptCapture("att-cat-1", kwargs["model"], "claudexor", "released", "opaque")),
+            }
+            vision_process._decode_terminal(terminal, "vlm-cat-1")
+        return "verified pixels", {"prompt_tokens": 5, "completion_tokens": 2}
+
+    monkeypatch.setattr(vision_process, "run_vision_child", fake_child)
+    ctx = _vlm_ctx()
+    events = q_mod.Queue()
+    with model_wait.task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=events, worker_slot_held=True) as owner:
+        orig_wait = owner.wait
+
+        def wait_then_edit(*args, **kwargs):
+            resumed = orig_wait(*args, **kwargs)
+            # Change Settings to C/account-c right after catalog admission and before child dispatch!
+            monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_c)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "vision": "account-c"}))
+            return resumed
+
+        monkeypatch.setattr(owner, "wait", wait_then_edit)
+        if tool == "vlm_query":
+            out = vision._vlm_query(ctx, prompt="Describe", image_url="data:image/png;base64,AAAA", model=explicit_model)
+        else:
+            out = vision._analyze_screenshot(ctx, prompt="Describe", model=explicit_model)
+    assert "verified pixels" in out, (tool, out, sent)
+    assert sent == [(explicit_model, "account-a", True)] * 2, (tool, sent)
+
+
+@pytest.mark.parametrize("tool", ["vlm_query", "analyze_screenshot"])
+@pytest.mark.parametrize("foreign_account", ["", "account-c"], ids=["cross-engine-auto", "cross-engine-pinned"])
+def test_explicit_vision_recovers_on_own_account_when_settings_moves_cross_engine(tmp_path, monkeypatch, tool, foreign_account):
+    """P1/P2: When explicit Vision model A/account-a waits and Vision Settings moves to another engine
+    (with Auto '' or pinned account-c), automatic catalog recovery must keep polling and retrying A on account-a
+    without wiping to Auto or stalling with zero polls."""
+    import queue as q_mod
+    from ouroboros import config, model_wait
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+    from ouroboros.task_results import write_task_result
+    from supervisor import queue as task_queue
+
+    explicit_model = "claudexor::fixture=explicit-vision-a"
+    other_engine = "claudexor@other::fixture=third-model"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setenv("OUROBOROS_MODEL", explicit_model)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", explicit_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "vision": "account-a"}))
+    monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
+    monkeypatch.delenv("USE_LOCAL_VISION", raising=False)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0.0)
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    write_task_result(tmp_path, "image-task", "running", root_task_id="image-task")
+    task = {"id": "image-task", "_attempt": 1, "drive_root": str(tmp_path)}
+    monkeypatch.setattr(task_queue, "RUNNING", {"image-task": {"task": task, "attempt": 1}})
+    monkeypatch.setattr(task_queue, "DRIVE_ROOT", tmp_path)
+
+    sent, polls = [], []
+    client = SimpleNamespace(
+        claudexor_model_sources=lambda **_kw: {"sources": [{"id": "fixture", "credentialHarness": "fixture"}]},
+        claudexor_model_catalog=lambda source, profile=None, **_kw: (
+            polls.append(profile) or (
+                {"source": source, "credentialProfileId": profile or "", "models": [{"id": "explicit-vision-a"}]}
+                if profile == "account-a" else {}
+            )
+        ),
+    )
+    monkeypatch.setattr(vision, "_get_llm_client", lambda: client)
+
+    def fake_child(**kwargs):
+        acct = kwargs.get("model_account_override")
+        effective_acct = (str(acct) if acct is not None
+                          else str(model_role_option(MODEL_ACCOUNTS_KEY, "vision", model=kwargs["model"], use_local=False) or ""))
+        sent.append((kwargs["model"], effective_acct, acct is not None))
+        if len(sent) == 1:
+            terminal = {
+                "receipt_id": "vlm-xe-1", "kind": "model", "text": "", "usage": {},
+                "ledger_attempt_ids": ["att-xe-1"],
+                "error": "subscription_window_exhausted: controlled quota",
+                "problem": {"code": "subscription_window_exhausted", "message": "controlled quota",
+                            "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+                "operation_id": "op-vlm-xe-1", "model_role": "vision",
+                "route": {"source": "fixture", "model": "explicit-vision-a", "credentialProfileId": effective_acct},
+                "unknown": False, "control_reason": "", "model_result": None, "custody": None,
+                "capture": asdict(ua.PhysicalAttemptCapture("att-xe-1", kwargs["model"], "claudexor", "released", "opaque")),
+            }
+            vision_process._decode_terminal(terminal, "vlm-xe-1")
+        return "verified pixels", {"prompt_tokens": 5, "completion_tokens": 2}
+
+    monkeypatch.setattr(vision_process, "run_vision_child", fake_child)
+    ctx = _vlm_ctx()
+    events = q_mod.Queue()
+    with model_wait.task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=events, worker_slot_held=True) as owner:
+        orig_publish = owner._publish
+        moved = [False]
+
+        def move_cross_engine(row, **kw):
+            res = orig_publish(row, **kw)
+            if not kw.get("resolution") and not moved[0]:
+                moved[0] = True
+                monkeypatch.setenv("OUROBOROS_MODEL_VISION", other_engine)
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "vision": foreign_account}))
+            return res
+
+        monkeypatch.setattr(owner, "_publish", move_cross_engine)
+        if tool == "vlm_query":
+            out = vision._vlm_query(ctx, prompt="Describe", image_url="data:image/png;base64,AAAA", model=explicit_model)
+        else:
+            out = vision._analyze_screenshot(ctx, prompt="Describe", model=explicit_model)
+    assert "verified pixels" in out, (tool, foreign_account, out, sent, polls)
+    assert polls and all(p == "account-a" for p in polls), (tool, foreign_account, polls)
+    assert sent == [(explicit_model, "account-a", True)] * 2, (tool, foreign_account, sent)

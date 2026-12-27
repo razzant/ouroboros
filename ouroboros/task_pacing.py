@@ -979,7 +979,7 @@ def prospective_wrapup_attempt_request(
     return _merge_scope(_attempt_request(target, candidate))[0]
 
 
-def wrapup_model_options(ctx: Any, *, _bind: Any = None) -> Dict[str, Any]:
+def wrapup_model_options(ctx: Any, *, _bind: Any = None, _price_auto: bool = False) -> Dict[str, Any]:
     """The acting turn's model options shared by the budget probes and forced send."""
     from ouroboros.compatible_profiles import resolve_carried_wrapup_account, standing_carried_pin
     from ouroboros.loop_routes import catalogue_optional as leave
@@ -992,7 +992,8 @@ def wrapup_model_options(ctx: Any, *, _bind: Any = None) -> Dict[str, Any]:
     overrides = waiter.overrides if waiter else None
     with live_route_scope():
         role = task_model_role(task, context_fit_plan=plan)
-        if owner is not None and role not in (overrides or {}) and (carried := standing_carried_pin(owner, role, route)) is not None: account = carried
+        if _price_auto: account = ""
+        elif owner is not None and role not in (overrides or {}) and (carried := standing_carried_pin(owner, role, route)) is not None: account = carried
         else:
             role, account = (_bind or task_model_binding)(task, context_fit_plan=plan, overrides=overrides, send_route=route)
             account = resolve_carried_wrapup_account(owner, role, route, account, overrides)
@@ -1017,12 +1018,15 @@ def forced_fit_binding(tools_ctx: Any, ctx: Any, plan: Any) -> Tuple[str, Option
 
 def priced_wrapup_options(ctx: Any) -> Dict[str, Any]:
     """``wrapup_model_options`` for pricing and preparation: an unfit pin prices as Auto while the forced send refuses."""
-    from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.model_slots import kept_route_binding, prepared_model_binding
-    try:
-        options = wrapup_model_options(ctx)  # one arg: keeps test monkeypatches working
-    except ConnectionUnavailable:
-        return wrapup_model_options(ctx, _bind=prepared_model_binding)
+    from ouroboros.llm_attempt import ConnectionUnavailable; from ouroboros.model_slots import kept_route_binding, prepared_model_binding
+    from ouroboros.model_wait import ModelWaitInterrupted; from ouroboros.route_choice import ROUTE_MOVED_WAKE
+    try: options = wrapup_model_options(ctx)  # one arg: keeps test monkeypatches working
+    except (ConnectionUnavailable, ModelWaitInterrupted) as err:
+        if isinstance(err, ModelWaitInterrupted) and err.control_reason != ROUTE_MOVED_WAKE: raise
+        try: return wrapup_model_options(ctx, _bind=prepared_model_binding) if isinstance(err, ConnectionUnavailable) else wrapup_model_options(ctx, _price_auto=True)
+        except ModelWaitInterrupted as inner:
+            if inner.control_reason != ROUTE_MOVED_WAKE: raise
+            return wrapup_model_options(ctx, _price_auto=True)
     if options.get("model_account_override") is None and (role := str(options.get("model_role") or "")):
         binding = kept_route_binding(str(getattr(ctx, "active_model", "") or ""), bool(getattr(ctx, "active_use_local", False)), role)
         return {**options, "model_account_override": binding[2] if binding else ""}

@@ -1532,7 +1532,7 @@ def test_adopted_fallback_does_not_repeat_route_moved_when_configured_fallback_s
     from ouroboros import config
     monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
     owner.tool_context = SimpleNamespace(task_metadata={}, route_choice={"kind": "explicit", "source": "fallback"},
-                                         active_model=MODEL, active_use_local=False)
+                                         active_model=MODEL, active_use_local=False, _lead_role="fallback:0")
     polls = []
     monkeypatch.setattr(client, "claudexor_model_sources",
                         lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
@@ -1549,15 +1549,3575 @@ def test_adopted_fallback_does_not_repeat_route_moved_when_configured_fallback_s
     err.model_role_route = {"role": "fallback:0", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}
     err.requested_profile = "account-a"
     with owner.register_reprepare("fallback:0", lambda kw: kw, owner_model_wake=True):
-        owner.wait(client, err, {"model": MODEL, "model_role": "fallback:0", "use_local": False,
-                                 "model_account_override": settings_pin("account-a", (MODEL, False, "account-a"))},
-                   after_fallback_walk=True)
+        resumed = owner.wait(client, err, {"model": MODEL, "model_role": "fallback:0", "use_local": False,
+                                           "model_account_override": settings_pin("account-a", (MODEL, False, "account-a"))},
+                             after_fallback_walk=True)
     assert polls == ["account-a"]
     drained = []
     while not events.empty():
         drained.append(events.get_nowait())
     resolved = [ev for ev in drained if ev.get("type") == "task_model_wait" and ev.get("state") == "resolved"]
     assert resolved and resolved[-1]["resolution"] == "resource_available"
+    # Extend R4-3 through actual retry projection, dispatch pin resolution, and deferred account selection:
+    # an already-adopted explicit fallback must never falsely wake route_moved on unchanged Settings.
+    from ouroboros import failure_classification, llm_route_options
+    with model_wait.operation_wait_scope(owner):
+        proj_pin, _origin = llm_route_options.route_projection_pin(
+            owner, "fallback:0", MODEL, False, resumed["model_account_override"], round_wake=True)
+        assert str(proj_pin) == "account-a"
+        assert llm_route_options.send_account_pin("fallback:0", MODEL, resumed["model_account_override"]) == "account-a"
+        checked = llm_route_options.deferred_retry_account(
+            {"model_role": "fallback:0", "task_metadata": {}}, None, owner, resumed,
+            owner.tool_context, None, MODEL, False, "fallback:0", failure_classification.RecoveryRoutes({}, 1))
+        assert str(checked) == "account-a"
+
+
+def test_adopted_fallback_exemption_does_not_cover_sibling_fallback_slot(live_wait, monkeypatch):
+    """P1: With fallback:0 adopted (_lead_role='fallback:0') on MODEL, a sibling fallback:1 sharing MODEL on
+    another account is NOT exempted when Settings replaces fallback:1."""
+    from ouroboros import failure_classification, llm_route_options, route_choice
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement = "claudexor::codex=replacement-model"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{MODEL},{replacement}")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a", "account-e"]}))
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0")
+    fb1_pin = llm_route_options.settings_pin("account-b", (MODEL, False, "account-b"), restore_none=True)
+    with model_wait.operation_wait_scope(owner):
+        # Adopted fallback:0 stays exempted even if its slot moved; sibling fallback:1 MUST wake route_moved!
+        assert llm_route_options.send_account_pin("fallback:0", MODEL, "account-a") == "account-a"
+        for fn in (
+            lambda: llm_route_options.route_projection_pin(owner, "fallback:1", MODEL, False, fb1_pin, round_wake=True),
+            lambda: llm_route_options.send_account_pin("fallback:1", MODEL, fb1_pin),
+            lambda: llm_route_options.deferred_retry_account(
+                {"model_role": "fallback:1", "task_metadata": {}}, None, owner, {"model": MODEL, "use_local": False},
+                owner.tool_context, None, MODEL, False, "fallback:1", failure_classification.RecoveryRoutes({}, 1)),
+        ):
+            with pytest.raises(model_wait.ModelWaitInterrupted) as moved:
+                fn()
+            assert moved.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        # Switching to a claudexor model never exempts a fallback:0 trial (even with stale _lead_role='fallback:0').
+        owner.tool_context.route_choice = route_choice.explicit("switch_model")
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement)
+        with pytest.raises(model_wait.ModelWaitInterrupted) as moved_sw:
+            llm_route_options.send_account_pin("fallback:0", MODEL, fb1_pin)
+        assert moved_sw.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+
+@pytest.mark.parametrize("lead_role", ["fallback:0", None], ids=["with-lead-role", "without-lead-role"])
+def test_switch_model_from_adopted_fallback_to_api_model_does_not_wake_route_moved(live_wait, monkeypatch, lead_role):
+    """P1: An ordinary switch_model from an adopted fallback to an API model intentionally retains role='fallback:0'
+    and must never falsely wake route_moved on unchanged Settings."""
+    from ouroboros import failure_classification, llm_route_options, route_choice
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    api_model = "openai::eye-small"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+        active_model=api_model, active_use_local=False,
+        **({"_lead_role": lead_role} if lead_role is not None else {}))
+    with model_wait.operation_wait_scope(owner):
+        proj_pin, _origin = llm_route_options.route_projection_pin(owner, "fallback:0", api_model, False, None, round_wake=True)
+        assert proj_pin == ""
+        assert llm_route_options.send_account_pin("fallback:0", api_model, None) == ""
+        call = SimpleNamespace(tools=SimpleNamespace(_ctx=owner.tool_context), checked_account=None,
+                               active_model=api_model, active_use_local=False, accumulated_usage={}, round_idx=1,
+                               walk_recovery=failure_classification.RecoveryRoutes({}, 1))
+        assert failure_classification.replacement_account(call, "fallback:0", None, route=(api_model, False)) is None
+
+
+def test_unwrapped_fallback_retry_and_reprepare_never_pair_old_model_with_replacement_account(live_wait, monkeypatch):
+    """Unwrapped fallback retries (model_account_override=None) and reprepare after an intermediate
+    incompatible-engine edit must wake route_moved instead of pairing the old fallback model with a new account."""
+    from ouroboros import failure_classification, llm_route_options, route_choice
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement = "claudexor::codex=replacement-model"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+    owner.tool_context = SimpleNamespace(task_metadata={}, route_choice=route_choice.following("main"),
+                                         active_model="openrouter/primary", active_use_local=False)
+    with model_wait.operation_wait_scope(owner):
+        # 1. Projection wraps fallback provenance so a post-projection edit wakes route_moved at send_account_pin.
+        pin, origin = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, None, round_wake=True)
+        assert pin == "account-a" and origin == (MODEL, False, "account-a")
+        wrapped = llm_route_options.settings_pin(pin, origin, restore_none=True)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-b"]}))
+        with pytest.raises(model_wait.ModelWaitInterrupted) as moved_pin:
+            llm_route_options.send_account_pin("fallback:0", MODEL, wrapped)
+        assert moved_pin.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+        # 2. Unwrapped None after Settings replaced fallback:0 with another model wakes route_moved in both projection & send.
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-e"]}))
+        for fn in (
+            lambda: llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, None, round_wake=True),
+            lambda: llm_route_options.send_account_pin("fallback:0", MODEL, None),
+        ):
+            with pytest.raises(model_wait.ModelWaitInterrupted) as moved_none:
+                fn()
+            assert moved_none.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+        # 3. Registered round reprepare (replacement_account) during an intermediate incompatible-engine edit raises route_moved.
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "claudexor@other::codex=other-model")
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-e"]}))
+        call = SimpleNamespace(tools=SimpleNamespace(_ctx=owner.tool_context), checked_account=None,
+                               active_model=MODEL, active_use_local=False, accumulated_usage={}, round_idx=1,
+                               walk_recovery=failure_classification.RecoveryRoutes({}, 1))
+        with pytest.raises(model_wait.ModelWaitInterrupted) as moved_reprepare:
+            failure_classification.replacement_account(call, "fallback:0", None, route=(MODEL, False))
+        assert moved_reprepare.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+
+@pytest.mark.parametrize("role", ["main", "fallback:0-other-model", "fallback:0-same-model"])
+@pytest.mark.parametrize("exit_mode", ["catalog", "manual-retry"])
+def test_unconfirmed_switch_never_authorizes_unrelated_replacement_account(live_wait, monkeypatch, role, exit_mode):
+    """Consecutive quota refusals on (A, account-a) carrying unconfirmed Switch B: if Settings temporarily changes
+    to another destination C (account-c) — or another fallback account — and returns to B before reprepare, neither
+    catalog recovery nor manual Retry may carry C's account alongside B's exclusion."""
+    from ouroboros import config, llm_route_options, route_choice
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    other_model = "claudexor::codex=other-model"
+    is_fb = role.startswith("fallback:")
+    actual_role = "fallback:0" if is_fb else "main"
+    fb_model = MODEL if role == "fallback:0-same-model" else other_model
+    monkeypatch.setenv("OUROBOROS_MODEL", other_model if not is_fb else "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fb_model)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv("USE_LOCAL_FALLBACK", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c", "fallback": ["account-c"]}))
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    owner.tool_context = SimpleNamespace(
+        task_metadata={},
+        route_choice=route_choice.explicit("switch_model") if not is_fb else route_choice.following("main"),
+        active_model=MODEL if not is_fb else "openrouter/primary", active_use_local=False)
+    excluded_b = (actual_role, MODEL, False, "account-b")
+    prior_a = llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True,
+                                             restore_none=True, ignored_slot=excluded_b)
+    if is_fb:
+        if exit_mode == "manual-retry":
+            with pytest.raises(model_wait.ModelWaitInterrupted) as moved_fb:
+                llm_route_options.manual_retry_kwargs(
+                    owner, actual_role, actual_role, True,
+                    {"model": MODEL, "use_local": False, "model_account_override": prior_a},
+                    "account-a", excluded_b, {})
+            assert moved_fb.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        else:
+            passive, _rebind, _u, _ign, keep_v = llm_route_options.confirm_catalog_retry(
+                owner, "w-fb", actual_role, {"round_wake": True, "slot_entry": None, "fallback_entry": None},
+                actual_role, True, MODEL, False, "account-c", account_intent="account-a", ignored_slot=excluded_b)
+            assert passive == route_choice.ROUTE_MOVED_WAKE and keep_v is False
+        return
+    if exit_mode == "manual-retry":
+        resumed = llm_route_options.manual_retry_kwargs(
+            owner, "main", "main", True, {"model": MODEL, "use_local": False, "model_account_override": prior_a},
+            "account-a", excluded_b, {})
+        # Settings holds other_model on account-c: must keep original account-a across manual Retry, deferred_retry_account,
+        # bind_send, continuation_send_options, reprepare, refresh_retry_kwargs, projection, and wire send!
+        assert str(resumed["model_account_override"]) == "account-a"
+        from ouroboros import failure_classification, llm_substitution, window_learning
+        with model_wait.operation_wait_scope(owner):
+            rec = failure_classification.RecoveryRoutes({}, 1)
+            def_pin = llm_route_options.deferred_retry_account(
+                {"model_role": "main", "task_metadata": {}}, None, owner, resumed,
+                owner.tool_context, None, MODEL, False, "main", rec)
+            assert str(def_pin) == "account-a"
+            call = SimpleNamespace(model_role="main", tools=SimpleNamespace(_ctx=owner.tool_context),
+                                   checked_account=def_pin, active_model=MODEL, active_use_local=False,
+                                   accumulated_usage={}, round_idx=1, walk_recovery=rec, defer_resource_wait=False)
+            b_role, bound = window_learning.bind_send(call, None)
+            assert b_role == "main" and str(bound) == "account-a"
+            opts = failure_classification.continuation_send_options(call, b_role, bound, ordinary=False)
+            assert str(opts["model_account_override"]) == "account-a"
+            rep = failure_classification.replacement_account(call, "main", resumed["model_account_override"], route=(MODEL, False))
+            assert str(rep) == "account-a"
+            proj, _orig = llm_route_options.route_projection_pin(owner, "main", MODEL, False, resumed["model_account_override"], round_wake=True)
+            assert str(proj) == "account-a"
+            assert llm_route_options.send_account_pin("main", MODEL, resumed["model_account_override"]) == "account-a"
+            wire, _ = llm_substitution.send_account(
+                {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+                {"model_role": "main", "model_account_override": opts["model_account_override"]})
+            assert wire == {"mode": "pin", "profileId": "account-a"}
+            refreshed = llm_route_options.refresh_retry_kwargs(owner, "main", resumed)
+            assert str(refreshed["model_account_override"]) == "account-a"
+            # Return Settings to excluded B: outgoing account stays account-a (never account-c, never account-b).
+            monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+            assert llm_route_options.send_account_pin("main", MODEL, rep) == "account-a"
+    else:
+        assert llm_route_options.wait_poll_pin("main", True, MODEL, False, prior_a, "account-a", excluded_b) == ("account-a",)
+        passive, _rebind, _u, _ign, keep_v = llm_route_options.confirm_catalog_retry(
+            owner, "w-main", "main", {"round_wake": True, "slot_entry": None, "fallback_entry": None},
+            "main", True, MODEL, False, "account-c", account_intent="account-a", ignored_slot=excluded_b)
+        assert passive == "" and keep_v is False
+        passive_a, _rebind_a, _ua, ign_a, keep_va = llm_route_options.confirm_catalog_retry(
+            owner, "w-main", "main", {"round_wake": True, "slot_entry": None, "fallback_entry": None},
+            "main", True, MODEL, False, "account-a", account_intent="account-a", ignored_slot=excluded_b)
+        assert passive_a == "resource_available" and keep_va is False
+        from ouroboros import failure_classification, llm_substitution, window_learning
+        cat_resumed = llm_route_options.finish_wait_retry(
+            owner, "main", True, {"model": MODEL, "use_local": False, "model_account_override": prior_a},
+            "account-a", keep_va, ign_a, False, round_wake=True)
+        with model_wait.operation_wait_scope(owner):
+            rec = failure_classification.RecoveryRoutes({}, 1)
+            def_pin = llm_route_options.deferred_retry_account(
+                {"model_role": "main", "task_metadata": {}}, None, owner, cat_resumed,
+                owner.tool_context, None, MODEL, False, "main", rec)
+            assert str(def_pin) == "account-a"
+            call = SimpleNamespace(model_role="main", tools=SimpleNamespace(_ctx=owner.tool_context),
+                                   checked_account=def_pin, active_model=MODEL, active_use_local=False,
+                                   accumulated_usage={}, round_idx=1, walk_recovery=rec, defer_resource_wait=False)
+            b_role, bound = window_learning.bind_send(call, None)
+            opts = failure_classification.continuation_send_options(call, b_role, bound, ordinary=False)
+            wire, _ = llm_substitution.send_account(
+                {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+                {"model_role": "main", "model_account_override": opts["model_account_override"]})
+            assert wire == {"mode": "pin", "profileId": "account-a"}
+            rep = failure_classification.replacement_account(call, "main", cat_resumed["model_account_override"], route=None)
+            assert str(rep) == "account-a"
+            monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+            assert llm_route_options.send_account_pin("main", MODEL, rep) == "account-a"
+
+
+def test_legacy_checkpoint_without_lead_role_never_exempts_sibling_fallback(live_wait, monkeypatch):
+    """P1: A restored legacy checkpoint acting on fallback:0 without _lead_role (carrying _restored_context_model_role
+    or no role at all) must NEVER act as a wildcard exempting sibling fallback:1 when fallback:1 is replaced."""
+    from ouroboros import llm_route_options, route_choice
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement = "claudexor::codex=replacement-model"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{MODEL},{replacement}")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a", "account-e"]}))
+    legacy_choice = route_choice.restored_choice(SimpleNamespace(), {"context_model_role": "fallback:0", "route": {}})
+    assert legacy_choice == route_choice.explicit("fallback")
+    fb1_pin = llm_route_options.settings_pin("account-b", (MODEL, False, "account-b"), restore_none=True)
+
+    # 1. Restored legacy checkpoint carrying _restored_context_model_role='fallback:0' (no _lead_role):
+    # fallback:0 stays exempted, sibling fallback:1 wakes ROUTE_MOVED_WAKE across manual Retry, wait entry, and send!
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=legacy_choice, active_model=MODEL, active_use_local=False,
+        _restored_context_model_role="fallback:0")
+    with model_wait.operation_wait_scope(owner):
+        assert llm_route_options.send_account_pin("fallback:0", MODEL, "account-a") == "account-a"
+        for fn in (
+            lambda: llm_route_options.manual_retry_kwargs(
+                owner, "fallback:1", "fallback:1", True,
+                {"model": MODEL, "use_local": False, "model_account_override": fb1_pin}, "account-b", (), {}),
+            lambda: llm_route_options.send_account_pin("fallback:1", MODEL, fb1_pin),
+        ):
+            with pytest.raises(model_wait.ModelWaitInterrupted) as moved:
+                fn()
+            assert moved.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # 2. Bare explicit('fallback') with NO role fields at all never acts as a wildcard for sibling fallback:1.
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=legacy_choice, active_model=MODEL, active_use_local=False)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as moved_bare:
+            llm_route_options.manual_retry_kwargs(
+                owner, "fallback:1", "fallback:1", True,
+                {"model": MODEL, "use_local": False, "model_account_override": fb1_pin}, "account-b", (), {})
+        assert moved_bare.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+
+def test_reprepare_on_ongoing_fallback_trial_never_falsely_adopts_previous_lead_role(live_wait, monkeypatch):
+    """P1: After adopting fallback:0 on A, trying replacement B in an unadopted fallback trial (fallback_source set)
+    and running _reprepare_waiting_main must NOT overwrite tool_ctx.active_model with B or mark B adopted; replacing
+    fallback:0 with C/account-c before the second wait must wake ROUTE_MOVED_WAKE instead of sending B on account-c."""
+    from ouroboros import llm_route_options, loop_model_call, route_choice
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    model_a, model_b, model_c = MODEL, "claudexor::codex=trial-b", "claudexor::codex=replacement-c"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", model_b)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-b"]}))
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    tool_ctx = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=model_a, active_use_local=False, _lead_role="fallback:0",
+        drive_root=_root, task_id="t-trial")
+    owner.tool_context = tool_ctx
+    trial_call = SimpleNamespace(
+        tools=SimpleNamespace(_ctx=tool_ctx), messages=[{"role": "user", "content": "hi"}],
+        tool_schemas=[], context_fit_plan=None, active_context_mode="max",
+        active_model=model_b, active_use_local=False, model_role="fallback:0",
+        accumulated_usage={}, round_idx=1, task_id="t-trial", task_type="chat",
+        drive_root=_root, drive_logs=_root / "logs", event_queue=None, llm=client,
+        fallback_source=(None, [{"role": "user", "content": "hi"}], [], "max", model_a, {}),
+        fallback_is_primary=False, fallback_predecessor={}, checked_account=None)
+    monkeypatch.setattr(loop_model_call, "owner_switch", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "leave_max", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "revalidate_restored", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "_fallback_rows",
+                        lambda _s, _m, _c: (SimpleNamespace(model_role="fallback:0"), [{"role": "user", "content": "hi"}], [], "max"))
+    monkeypatch.setattr(loop_model_call, "tell_failed_attempt", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "tell_fallback_trial", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "_fit_route_tool_ceiling", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "_project_wake_input", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "asked_max", lambda *_a, **_k: False)
+    monkeypatch.setattr(loop_model_call, "within_preparation_limit", lambda _c, f: f)
+    from ouroboros import loop_llm_call, loop_messages
+    monkeypatch.setattr(loop_messages, "append_context_facts", lambda *_a, **_k: False)
+    monkeypatch.setattr(loop_messages, "seal_refused_retry", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "_physical_context_for_fit", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "_loop", lambda: SimpleNamespace(
+        _rebind_context_fit_plan=lambda p, *_a, **_k: (p, "max"),
+        _measure_round_main_fit=lambda *_a, **_k: None,
+        _retire_main_reasoning=lambda *_a, **_k: None,
+        _task_deadline_epoch=lambda *_a, **_k: None,
+        _server_web_allowed_by_task=lambda *_a, **_k: False,
+    ))
+    monkeypatch.setattr(loop_llm_call, "_prepare_main_messages", lambda msgs, **_k: msgs)
+    monkeypatch.setattr(loop_llm_call, "note_main_reprepare", lambda *_a, **_k: None)
+    with model_wait.operation_wait_scope(owner):
+        prepared = loop_model_call._reprepare_waiting_main(
+            trial_call, {"model": model_b, "use_local": False, "model_role": "fallback:0", "model_account_override": None})
+        assert tool_ctx.active_model == model_a and getattr(tool_ctx, "_in_fallback_trial", False) is True
+        # Now Settings replaces fallback:0 with C/account-c before the second wait/retry on trial B!
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", model_c)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+        assert llm_route_options.is_adopted_fallback(tool_ctx, "fallback:0", model_b, False) is False
+        with pytest.raises(model_wait.ModelWaitInterrupted) as moved_send:
+            llm_route_options.send_account_pin("fallback:0", model_b, prepared.kwargs["model_account_override"])
+        assert moved_send.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        err = ClaudexorModelError(
+            {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+            route={"source": "codex", "requestedModel": "trial-b", "credentialProfileId": "account-b"})
+        err.status_code, err.provider_response_received, err.requested_profile = 429, True, "account-b"
+        err.physical_attempt_capture = SimpleNamespace(state="released", model=model_b)
+        with pytest.raises(model_wait.ModelWaitInterrupted) as moved_wait:
+            owner.wait(client, err, prepared.kwargs)
+        assert moved_wait.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+
+def test_account_only_fallback_replacement_with_standing_exclusion_wakes_before_wait_entry(live_wait, monkeypatch):
+    """P2: Retrying fallback:0 (MODEL/account-a) while carrying excluded B, then changing fallback:0 to MODEL/account-c
+    immediately before a second quota wait must wake ROUTE_MOVED_WAKE at wait entry with 0 cards and 0 polls."""
+    from ouroboros import llm_route_options, route_choice
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+    polls, published = [], []
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    monkeypatch.setattr(client, "claudexor_model_catalog",
+                        lambda _s, profile=None, **_k: polls.append(profile) or {})
+    orig_pub = owner._publish
+    monkeypatch.setattr(owner, "_publish", lambda row, **kw: published.append(row) or orig_pub(row, **kw))
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.following("main"),
+        active_model="openrouter/primary", active_use_local=False)
+    excluded_b = ("fallback:0", MODEL, False, "account-b")
+    prior_a = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), restore_none=True, ignored_slot=excluded_b)
+    err = ClaudexorModelError(
+        {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+        route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": "account-a"})
+    err.status_code, err.provider_response_received, err.requested_profile = 429, True, "account-a"
+    err.physical_attempt_capture = SimpleNamespace(state="released", model=MODEL)
+    with pytest.raises(model_wait.ModelWaitInterrupted) as moved:
+        owner.wait(client, err, {"model": MODEL, "use_local": False, "model_role": "fallback:0",
+                                 "model_account_override": prior_a})
+    assert moved.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert published == [] and polls == []
+
+
+def test_adopted_fallback_deferred_retry_wakes_route_moved_when_exclusion_replaced_by_c(live_wait, monkeypatch):
+    """P1: An adopted fallback:0 carrying verified_retry/excluded B wakes ROUTE_MOVED_WAKE when fallback:0 is
+    replaced by C/account-c before deferred_retry_account; then across redial, repeated quota waits (no route_moved
+    loop), lost-answer recovery probes, forced finalization, and a failed trial of C replaced by D/account-d, the
+    adopted route A keeps account-a everywhere (never leaking account-c or account-d)."""
+    from ouroboros import (
+        compatible_profiles, config, failure_classification, llm_route_options, llm_substitution,
+        loop_transport, route_choice, task_pacing, window_learning,
+    )
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c, replacement_d = "claudexor::codex=replacement-c", "claudexor::codex=replacement-d"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement_c)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        context_fit_plan=SimpleNamespace(model_role="fallback:0"))
+    excluded_b = ("fallback:0", MODEL, False, "account-b")
+    resumed_a = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=excluded_b)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as moved:
+            llm_route_options.deferred_retry_account(
+                {"model_role": "fallback:0", "task_metadata": {}}, None, owner,
+                {"model": MODEL, "use_local": False, "model_account_override": resumed_a},
+                owner.tool_context, None, MODEL, False, "fallback:0", failure_classification.RecoveryRoutes({}, 1))
+        assert moved.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+        # 1. Ordinary redial keeps account-a across bind_send, continuation_send_options, projection, and wire.
+        redial = SimpleNamespace(
+            model_role="fallback:0", tools=SimpleNamespace(_ctx=owner.tool_context),
+            checked_account=None, active_model=MODEL, active_use_local=False,
+            accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+        b_role, bound = window_learning.bind_send(redial, None)
+        assert b_role == "fallback:0" and str(bound) == "account-a"
+        opts = failure_classification.continuation_send_options(redial, b_role, bound, ordinary=False)
+        proj, _orig = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, opts["model_account_override"], round_wake=True)
+        assert str(proj) == "account-a"
+        wire, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+            {"model_role": "fallback:0", "model_account_override": opts["model_account_override"]})
+        assert wire == {"mode": "pin", "profileId": "account-a"}
+
+        # 2. Repeated quota refusal while Settings stays C opens a card and polls/recovers on account-a (no route_moved loop).
+        polls, cards = [], []
+        orig_pub = owner._publish
+        monkeypatch.setattr(owner, "_publish", lambda row, **kw: (cards.append(row) if not kw.get("resolution") else None) or orig_pub(row, **kw))
+        monkeypatch.setattr(client, "claudexor_model_catalog", lambda src, profile=None, **_k: (
+            polls.append(profile) or {"source": src, "credentialProfileId": profile or "",
+                                      "models": [{"id": "exact-model"}] if profile == "account-a" else []}))
+        err = ClaudexorModelError(
+            {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+            route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": "account-a"})
+        err.status_code, err.provider_response_received, err.requested_profile = 429, True, "account-a"
+        err.physical_attempt_capture = SimpleNamespace(state="released", model=MODEL)
+        waited = owner.wait(client, err, {"model": MODEL, "use_local": False, "model_role": "fallback:0",
+                                          "model_account_override": opts["model_account_override"]})
+        monkeypatch.setattr(owner, "_publish", orig_pub)
+        assert len({c["wait_id"] for c in cards}) == 1 and polls == ["account-a"] and str(waited["model_account_override"]) == "account-a"
+        # 2b. Subsequent reprepare & deferred_retry_account after catalog/manual recovery proceed on account-a (no spurious route_moved!).
+        rep_after = failure_classification.replacement_account(redial, "fallback:0", waited["model_account_override"], (MODEL, False))
+        assert str(rep_after) == "account-a"
+        def_after = llm_route_options.deferred_retry_account(
+            {"model_role": "fallback:0", "task_metadata": {}}, None, owner, waited,
+            owner.tool_context, None, MODEL, False, "fallback:0", failure_classification.RecoveryRoutes({}, 1))
+        assert str(def_after) == "account-a"
+        man_after = llm_route_options.manual_retry_kwargs(
+            owner, "fallback:0", "fallback:0", True,
+            {"model": MODEL, "use_local": False, "model_account_override": opts["model_account_override"]},
+            "account-a", excluded_b, {})
+        assert str(failure_classification.replacement_account(redial, "fallback:0", man_after["model_account_override"], (MODEL, False))) == "account-a"
+
+        # 3. Lost-answer recovery probe and granted continuation both agree on account-a (never revoking on mismatch).
+        probe = llm_route_options.continuation_probe_binding(owner.tool_context, MODEL, False)
+        assert probe and probe[2] == "account-a"
+        episode = loop_transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", started_monotonic=0.0)
+        episode.continuation_granted, episode.probe_binding = True, probe
+        rec_call = SimpleNamespace(
+            model_role="fallback:0", tools=SimpleNamespace(_ctx=owner.tool_context),
+            checked_account=None, active_model=MODEL, active_use_local=False,
+            transport_continuation=episode, accumulated_usage={}, round_idx=1)
+        r_role, r_bound = window_learning.bind_send(rec_call, None)
+        assert r_role == "fallback:0" and str(r_bound) == "account-a"
+        rec_opts = failure_classification.continuation_send_options(rec_call, r_role, r_bound, ordinary=True)
+        assert episode.continuation_granted is True and str(rec_opts["model_account_override"]) == "account-a"
+
+        # 4. Forced finalization fit, wrapup, projection, and wire send all dispatch account-a (no stale verified_retry route_moved!).
+        limit_ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=owner.tool_context), active_model=MODEL, active_use_local=False, model_role="fallback:0")
+        with compatible_profiles.acting_forced_call_scope(ctx=limit_ctx):
+            f_role, f_acct = task_pacing.forced_fit_binding(owner.tool_context, limit_ctx, owner.tool_context.context_fit_plan)
+            assert f_role == "fallback:0" and str(f_acct) == "account-a" and getattr(f_acct, "verified_retry", False) is False
+            w_acct = compatible_profiles.resolve_carried_wrapup_account(owner.tool_context, "fallback:0", (MODEL, False), None, owner.overrides)
+            assert str(w_acct) == "account-a" and getattr(w_acct, "verified_retry", False) is False
+            f_proj, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, w_acct, round_wake=True)
+            assert str(f_proj) == "account-a"
+            f_wire, _ = llm_substitution.send_account(
+                {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+                {"model_role": "fallback:0", "model_account_override": w_acct})
+            assert f_wire == {"mode": "pin", "profileId": "account-a"}
+
+        # 5. Failed trial of C (including deferred wait after _in_fallback_trial cleared AND a new unconfirmed exclusion D)
+        # must keep A's carried account-a AND retain D's exclusion on A after restoring acting view!
+        snap = dict(getattr(owner.tool_context, "_carried_excluded_pins", None) or {})
+        owner.tool_context._in_fallback_trial = True
+        excluded_d = ("fallback:0", MODEL, False, "account-d")
+        pin_c_with_d = llm_route_options.settings_pin(
+            "account-c", (replacement_c, False, "account-c"), verified_retry=True, restore_none=True,
+            ignored_slot=compatible_profiles.merge_exclusions(excluded_b, excluded_d))
+        compatible_profiles.carry_excluded_pin(owner.tool_context, "fallback:0", (replacement_c, False), pin_c_with_d)
+        compatible_profiles.end_fallback_trial(owner.tool_context, snap, adopted=False)
+        # Simulate deferred wait on C running AFTER _in_fallback_trial was cleared while C is replaced by D/account-d:
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement_d)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+        compatible_profiles.carry_excluded_pin(owner.tool_context, "fallback:0", (replacement_c, False), pin_c_with_d)
+        after_role, after_bound = window_learning.bind_send(redial, None)
+        assert after_role == "fallback:0" and str(after_bound) == "account-a"
+        wire_after, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+            {"model_role": "fallback:0", "model_account_override": after_bound})
+        assert wire_after == {"mode": "pin", "profileId": "account-a"}
+        # Now set fallback:0 to unconfirmed excluded_d (MODEL / account-d): A must STILL reject account-d and send account-a!
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+        d_role, d_bound = window_learning.bind_send(redial, None)
+        assert d_role == "fallback:0" and str(d_bound) == "account-a"
+        wire_d, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+            {"model_role": "fallback:0", "model_account_override": d_bound})
+        assert wire_d == {"mode": "pin", "profileId": "account-a"}
+
+
+def test_cross_engine_auto_never_wipes_explicit_main_pin_with_standing_exclusion(live_wait, monkeypatch):
+    """P1: Moving Main Settings to another engine with Auto ('') must not drop an explicit Main pin account-a to Auto
+    after deferred catalog admission carrying an unconfirmed exclusion B."""
+    from ouroboros import failure_classification, llm_route_options, llm_substitution, route_choice, window_learning
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    other_engine_model = "claudexor@other::codex=third-model"
+    monkeypatch.setenv("OUROBOROS_MODEL", other_engine_model)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": ""}))
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+        active_model=MODEL, active_use_local=False)
+    excluded_b = ("main", MODEL, False, "account-b")
+    resumed_a = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=excluded_b)
+    with model_wait.operation_wait_scope(owner):
+        rec = failure_classification.RecoveryRoutes({}, 1)
+        def_pin = llm_route_options.deferred_retry_account(
+            {"model_role": "main", "task_metadata": {}}, None, owner,
+            {"model": MODEL, "use_local": False, "model_account_override": resumed_a},
+            owner.tool_context, None, MODEL, False, "main", rec)
+        assert str(def_pin) == "account-a"
+        call = SimpleNamespace(model_role="main", tools=SimpleNamespace(_ctx=owner.tool_context),
+                               checked_account=def_pin, active_model=MODEL, active_use_local=False,
+                               accumulated_usage={}, round_idx=1, walk_recovery=rec, defer_resource_wait=False)
+        b_role, bound = window_learning.bind_send(call, None)
+        assert b_role == "main" and str(bound) == "account-a"
+        opts = failure_classification.continuation_send_options(call, b_role, bound, ordinary=False)
+        wire, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+            {"model_role": "main", "model_account_override": opts["model_account_override"]})
+        assert wire == {"mode": "pin", "profileId": "account-a"}
+
+
+@pytest.mark.parametrize("case,active_m,slot_m,slot_local,slot_pin,expected_reason", [
+    ("remote-vs-local-pin", "claudexor@other::codex=exact-model", "local-model", "true", "stored-pin", "account_pinned_on_another_engine"),
+    ("claude-vs-api-legacy-pin", "claudexor::claude=exact-model", "openrouter/other", "false", "legacy-pin", "account_pinned_on_another_source"),
+])
+def test_incompatible_local_or_claude_legacy_pin_still_raises_connection_unavailable(
+        live_wait, monkeypatch, case, active_m, slot_m, slot_local, slot_pin, expected_reason):
+    """P1: Enabling USE_LOCAL_MAIN with a stored pin on an explicit remote retry, or moving Main to an API model with
+    a legacy stored pin on a Claude retry, must still raise ConnectionUnavailable (matching base)."""
+    from ouroboros import llm_attempt, llm_route_options, route_choice
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", slot_m)
+    monkeypatch.setenv("USE_LOCAL_MAIN", slot_local)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": slot_pin}))
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+        active_model=active_m, active_use_local=False)
+    excluded_b = ("main", active_m, False, "account-b")
+    stale_a = llm_route_options.settings_pin(
+        "account-a", (active_m, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=excluded_b)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(llm_attempt.ConnectionUnavailable) as err_proj:
+            llm_route_options.route_projection_pin(owner, "main", active_m, False, stale_a, round_wake=True)
+        assert err_proj.value.reason == expected_reason
+        with pytest.raises(llm_attempt.ConnectionUnavailable) as err_send:
+            llm_route_options.send_account_pin("main", active_m, stale_a)
+        assert err_send.value.reason == expected_reason
+
+
+@pytest.mark.parametrize("adopted", [False, True], ids=["trial-fallback", "adopted-fallback"])
+def test_invalidated_api_fallback_exclusion_connection_wakes_before_wait_entry(live_wait, monkeypatch, adopted):
+    """P2: When an unconfirmed API fallback switch exclusion's connection state changes (enabled -> disabled) before
+    the next quota wait on the original subscription route (trial OR adopted fallback), wait entry must wake
+    ROUTE_MOVED_WAKE with 0 cards and 0 polls."""
+    from ouroboros import llm_route_options, route_choice
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    api_fb = "openai::eye-small"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", api_fb)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [""]}))
+    # Simulate _fallback_watch_state observing api_fb with connection disabled ('conn-1', False),
+    # whereas the unconfirmed switch saved connection enabled ('conn-1', True)!
+    monkeypatch.setattr(route_choice, "_fallback_watch_state", lambda: [((api_fb, False, ""), ("conn-1", False))])
+    polls, published = [], []
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    monkeypatch.setattr(client, "claudexor_model_catalog",
+                        lambda _s, profile=None, **_k: polls.append(profile) or {})
+    orig_pub = owner._publish
+    monkeypatch.setattr(owner, "_publish", lambda row, **kw: published.append(row) or orig_pub(row, **kw))
+    owner.tool_context = SimpleNamespace(
+        task_metadata={},
+        route_choice=route_choice.explicit("fallback") if adopted else route_choice.following("main"),
+        active_model=MODEL if adopted else "openrouter/primary", active_use_local=False,
+        **({"_lead_role": "fallback:0"} if adopted else {}))
+    excluded_api = ("fallback:0", api_fb, False, "", ("conn-1", True))
+    prior_a = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), restore_none=True, ignored_slot=excluded_api)
+    err = ClaudexorModelError(
+        {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+        route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": "account-a"})
+    err.status_code, err.provider_response_received, err.requested_profile = 429, True, "account-a"
+    err.physical_attempt_capture = SimpleNamespace(state="released", model=MODEL)
+    with pytest.raises(model_wait.ModelWaitInterrupted) as moved:
+        owner.wait(client, err, {"model": MODEL, "use_local": False, "model_role": "fallback:0",
+                                 "model_account_override": prior_a})
+    assert moved.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert published == [] and polls == []
+    if adopted:
+        # P1-2: Invalidated API exclusion was retired, yet adopted A retains account-a across fresh bind_send,
+        # wire selection (both bound and None override), projection, and the next quota poll (never degrading to Auto!).
+        from ouroboros import llm_substitution, window_learning
+        assert llm_route_options.carried_excluded_pin(owner.tool_context, "fallback:0", (MODEL, False)) is None
+        with model_wait.operation_wait_scope(owner):
+            redial = SimpleNamespace(
+                model_role="fallback:0", tools=SimpleNamespace(_ctx=owner.tool_context),
+                checked_account=None, active_model=MODEL, active_use_local=False,
+                accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+            b_role, bound = window_learning.bind_send(redial, None)
+            assert b_role == "fallback:0" and bound is not None and str(bound) == "account-a"
+            wire_bound, _ = llm_substitution.send_account(
+                {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+                {"model_role": "fallback:0", "model_account_override": bound})
+            assert wire_bound == {"mode": "pin", "profileId": "account-a"}
+            wire_none, _ = llm_substitution.send_account(
+                {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+                {"model_role": "fallback:0", "model_account_override": None})
+            assert wire_none == {"mode": "pin", "profileId": "account-a"}
+            proj_none, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, None, round_wake=True)
+            assert str(proj_none) == "account-a"
+            monkeypatch.setattr(client, "claudexor_model_catalog", lambda src, profile=None, **_k: (
+                polls.append(profile) or {"source": src, "credentialProfileId": profile or "",
+                                          "models": [{"id": "exact-model"}] if profile == "account-a" else []}))
+            resumed = owner.wait(client, err, {"model": MODEL, "use_local": False, "model_role": "fallback:0",
+                                               "model_account_override": bound})
+            assert len({r["wait_id"] for r in published}) == 1 and polls == ["account-a"] and str(resumed["model_account_override"]) == "account-a"
+
+
+@pytest.mark.parametrize("pin_source", ["plan", "prior_bind", "none"])
+def test_failed_trial_without_prior_exclusion_never_exposes_unconfirmed_account_d(live_wait, monkeypatch, pin_source):
+    """P1-1: Starting from adopted A with NO prior exclusion, a deferred C trial that saves unconfirmed A/account-d,
+    recovers C, and fails its retry must never leave the exclusion attached to C, never loop route_moved on A when
+    A's account is known, and never select or project unconfirmed account-d during forced wrapup."""
+    from ouroboros import (
+        compatible_profiles, failure_classification, llm_route_options, llm_substitution,
+        route_choice, task_pacing, window_learning,
+    )
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+    plan = (SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="account-a")
+            if pin_source == "plan" else SimpleNamespace(model_role="fallback:0"))
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", context_fit_plan=plan)
+    with model_wait.operation_wait_scope(owner):
+        if pin_source == "prior_bind":
+            init_call = SimpleNamespace(
+                model_role="fallback:0", tools=SimpleNamespace(_ctx=owner.tool_context),
+                checked_account=None, active_model=MODEL, active_use_local=False,
+                accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+            assert window_learning.bind_send(init_call, None) == ("fallback:0", None)
+        # No prior exclusion on A; C's deferred quota wait saves unconfirmed A/account-d, recovers C, then fails C's retry.
+        assert not getattr(owner.tool_context, "_carried_excluded_pins", None)
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+        excluded_d = ("fallback:0", MODEL, False, "account-d")
+        pin_c = llm_route_options.settings_pin(
+            "account-c", (replacement_c, False, "account-c"), verified_retry=True, restore_none=True, ignored_slot=excluded_d)
+        snap = dict(getattr(owner.tool_context, "_carried_excluded_pins", None) or {})
+        owner.tool_context._in_fallback_trial = True
+        compatible_profiles.carry_excluded_pin(owner.tool_context, "fallback:0", (replacement_c, False), pin_c)
+        compatible_profiles.end_fallback_trial(owner.tool_context, snap, adopted=False)
+        # Also simulate deferred wait recovery on C AFTER _in_fallback_trial cleared, followed by failed retry cleanup.
+        compatible_profiles.carry_excluded_pin(owner.tool_context, "fallback:0", (replacement_c, False), pin_c)
+        compatible_profiles.end_fallback_trial(owner.tool_context, snap, adopted=False)
+        assert compatible_profiles.carried_excluded_pin(owner.tool_context, "fallback:0", (replacement_c, False)) is None
+
+        limit_ctx = SimpleNamespace(tools=SimpleNamespace(_ctx=owner.tool_context),
+                                    active_model=MODEL, active_use_local=False, model_role="fallback:0")
+        if pin_source in ("plan", "prior_bind"):
+            # Three consecutive fresh A redials keep account-a (0 route_moved, never account-d).
+            for _ in range(3):
+                redial = SimpleNamespace(
+                    model_role="fallback:0", tools=SimpleNamespace(_ctx=owner.tool_context),
+                    checked_account=None, active_model=MODEL, active_use_local=False,
+                    accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+                r_role, r_bound = window_learning.bind_send(redial, None)
+                assert r_role == "fallback:0" and str(r_bound) == "account-a"
+                opts = failure_classification.continuation_send_options(redial, r_role, r_bound, ordinary=False)
+                wire, _ = llm_substitution.send_account(
+                    {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+                    {"model_role": "fallback:0", "model_account_override": opts["model_account_override"]})
+                assert wire == {"mode": "pin", "profileId": "account-a"}
+            # Forced wrapup selects, projects, and sends account-a (never account-d).
+            with compatible_profiles.acting_forced_call_scope(ctx=limit_ctx):
+                f_role, f_acct = task_pacing.forced_fit_binding(owner.tool_context, limit_ctx, plan)
+                assert f_role == "fallback:0" and str(f_acct) == "account-a"
+                w_opts = task_pacing.wrapup_model_options(limit_ctx)
+                assert str(w_opts["model_account_override"]) == "account-a"
+                f_proj, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, w_opts["model_account_override"], round_wake=True)
+                assert str(f_proj) == "account-a"
+                f_wire, _ = llm_substitution.send_account(
+                    {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+                    {"model_role": "fallback:0", "model_account_override": w_opts["model_account_override"]})
+                assert f_wire == {"mode": "pin", "profileId": "account-a"}
+        else:
+            # Even with zero knowledge of account-a, forced wrapup and lost-answer recovery MUST refuse unconfirmed account-d.
+            assert llm_route_options.continuation_probe_binding(owner.tool_context, MODEL, False) == ()
+            with compatible_profiles.acting_forced_call_scope(ctx=limit_ctx):
+                with pytest.raises(model_wait.ModelWaitInterrupted) as moved:
+                    task_pacing.forced_fit_binding(owner.tool_context, limit_ctx, plan)
+                assert moved.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+                with pytest.raises(model_wait.ModelWaitInterrupted) as moved_w:
+                    task_pacing.wrapup_model_options(limit_ctx)
+                assert moved_w.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+
+def test_adopted_fallback_without_exclusion_keeps_own_account_when_settings_moves_to_c(live_wait, monkeypatch):
+    """P1-3: With no remaining exclusion, moving Settings from A/account-a to C/account-c while adopted A's request
+    is in flight must keep account-a across catalog recovery, manual Retry, reprepare, deferred retry, and wire send."""
+    from ouroboros import config, failure_classification, llm_route_options, llm_substitution, route_choice
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement_c)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    polls = []
+    monkeypatch.setattr(client, "claudexor_model_catalog", lambda src, profile=None, **_k: (
+        polls.append(profile) or {"source": src, "credentialProfileId": profile or "",
+                                  "models": [{"id": "exact-model"}] if profile == "account-a" else []}))
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        context_fit_plan=SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="account-a"))
+    err = ClaudexorModelError(
+        {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+        route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": "account-a"})
+    err.status_code, err.provider_response_received, err.requested_profile = 429, True, "account-a"
+    err.physical_attempt_capture = SimpleNamespace(state="released", model=MODEL)
+    with model_wait.operation_wait_scope(owner):
+        cat_resumed = owner.wait(client, err, {"model": MODEL, "use_local": False, "model_role": "fallback:0"})
+        assert polls == ["account-a"] and str(cat_resumed["model_account_override"]) == "account-a"
+        assert not getattr(cat_resumed["model_account_override"], "ignored_slot", ())
+        man_resumed = llm_route_options.manual_retry_kwargs(
+            owner, "fallback:0", "fallback:0", True,
+            {"model": MODEL, "use_local": False, "model_role": "fallback:0"}, "account-a", (), {})
+        assert str(man_resumed["model_account_override"]) == "account-a"
+        for resumed in (cat_resumed, man_resumed):
+            call = SimpleNamespace(
+                model_role="fallback:0", tools=SimpleNamespace(_ctx=owner.tool_context),
+                checked_account=None, active_model=MODEL, active_use_local=False,
+                accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+            rep = failure_classification.replacement_account(call, "fallback:0", resumed["model_account_override"], (MODEL, False))
+            assert str(rep) == "account-a"
+            wire_rep, _ = llm_substitution.send_account(
+                {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+                {"model_role": "fallback:0", "model_account_override": rep})
+            assert wire_rep == {"mode": "pin", "profileId": "account-a"}
+            def_pin = llm_route_options.deferred_retry_account(
+                {"model_role": "fallback:0", "task_metadata": {}}, None, owner, resumed,
+                owner.tool_context, None, MODEL, False, "fallback:0", failure_classification.RecoveryRoutes({}, 1))
+            assert str(def_pin) == "account-a"
+            wire_def, _ = llm_substitution.send_account(
+                {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+                {"model_role": "fallback:0", "model_account_override": def_pin})
+            assert wire_def == {"mode": "pin", "profileId": "account-a"}
+
+
+@pytest.mark.parametrize("adopted", [True, False], ids=["adopted-fallback", "non-adopted-fallback"])
+def test_historical_exclusion_after_returning_to_a_never_causes_spurious_wakes(live_wait, monkeypatch, adopted):
+    """P2-4: Retaining historical excluded B after Settings returns to A/account-a must NOT stamp verified_retry=True
+    on catalog or manual recovery, and consecutive reprepare/deferred retries must proceed on account-a with 0 wakes."""
+    from ouroboros import config, failure_classification, llm_route_options, llm_substitution, route_choice
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    monkeypatch.setattr(client, "claudexor_model_catalog", lambda src, profile=None, **_k: {
+        "source": src, "credentialProfileId": profile or "",
+        "models": [{"id": "exact-model"}] if profile == "account-a" else []})
+    owner.tool_context = SimpleNamespace(
+        task_metadata={},
+        route_choice=route_choice.explicit("fallback") if adopted else route_choice.following("main"),
+        active_model=MODEL if adopted else "openrouter/primary", active_use_local=False,
+        **({"_lead_role": "fallback:0", "context_fit_plan": SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="account-a")} if adopted else {}))
+    excluded_b = ("fallback:0", MODEL, False, "account-b")
+    prior_a = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), restore_none=True, ignored_slot=excluded_b)
+    err = ClaudexorModelError(
+        {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+        route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": "account-a"})
+    err.status_code, err.provider_response_received, err.requested_profile = 429, True, "account-a"
+    err.physical_attempt_capture = SimpleNamespace(state="released", model=MODEL)
+    with model_wait.operation_wait_scope(owner):
+        for _ in range(2):
+            cat_resumed = owner.wait(client, err, {"model": MODEL, "use_local": False, "model_role": "fallback:0",
+                                                   "model_account_override": prior_a})
+            assert str(cat_resumed["model_account_override"]) == "account-a"
+            assert getattr(cat_resumed["model_account_override"], "verified_retry", False) is False
+            man_resumed = llm_route_options.manual_retry_kwargs(
+                owner, "fallback:0", "fallback:0", True,
+                {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": prior_a},
+                "account-a", excluded_b, {})
+            assert str(man_resumed["model_account_override"]) == "account-a"
+            assert getattr(man_resumed["model_account_override"], "verified_retry", False) is False
+            for resumed in (cat_resumed, man_resumed):
+                call = SimpleNamespace(
+                    model_role="fallback:0", tools=SimpleNamespace(_ctx=owner.tool_context),
+                    checked_account=None, active_model=MODEL, active_use_local=False,
+                    accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+                rep = failure_classification.replacement_account(call, "fallback:0", resumed["model_account_override"], (MODEL, False))
+                assert str(rep) == "account-a"
+                def_pin = llm_route_options.deferred_retry_account(
+                    {"model_role": "fallback:0", "task_metadata": {}}, None, owner, resumed,
+                    owner.tool_context, None, MODEL, False, "fallback:0", failure_classification.RecoveryRoutes({}, 1))
+                assert str(def_pin) == "account-a"
+                wire, _ = llm_substitution.send_account(
+                    {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+                    {"model_role": "fallback:0", "model_account_override": def_pin})
+                assert wire == {"mode": "pin", "profileId": "account-a"}
+        if adopted:
+            # P2-1: Bind while excluded B stands (retaining verified_retry=True on call.checked_account), return
+            # Settings to A/account-a mid-request, then reprepare after catalog & manual recovery -> 0 spurious wakes.
+            from ouroboros import window_learning
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-b"]}))
+            llm_route_options.carry_excluded_pin(owner.tool_context, "fallback:0", (MODEL, False), prior_a)
+            live_call = SimpleNamespace(
+                model_role="fallback:0", tools=SimpleNamespace(_ctx=owner.tool_context),
+                checked_account=None, active_model=MODEL, active_use_local=False,
+                accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+            _, bound_b = window_learning.bind_send(live_call, None)
+            assert getattr(bound_b, "verified_retry", False) is True and live_call.checked_account is bound_b
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+            cat2 = owner.wait(client, err, {"model": MODEL, "use_local": False, "model_role": "fallback:0",
+                                            "model_account_override": bound_b})
+            assert getattr(cat2["model_account_override"], "verified_retry", False) is False
+            rep2 = failure_classification.replacement_account(live_call, "fallback:0", cat2["model_account_override"], (MODEL, False))
+            assert str(rep2) == "account-a"
+            live_call.checked_account = bound_b
+            man2 = llm_route_options.manual_retry_kwargs(
+                owner, "fallback:0", "fallback:0", True,
+                {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": bound_b},
+                "account-a", excluded_b, {})
+            rep3 = failure_classification.replacement_account(live_call, "fallback:0", man2["model_account_override"], (MODEL, False))
+            assert str(rep3) == "account-a"
+
+
+def test_storebusy_recovery_on_deferred_c_trial_never_exposes_unconfirmed_account_d(live_wait, monkeypatch):
+    """P1-1 (R10): After adopting A/account-a, pausing with StoreBusy on deferred C's unconfirmed switch to
+    A/account-d, serializing/restoring, and keeping reads StoreBusy through bind_send before restoring readability
+    at dispatch must keep A's remembered pin and dispatch account-a (never account-d)."""
+    from ouroboros import compatible_profiles, llm_route_options, llm_substitution, route_choice, window_learning
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    row_c = {
+        "wait_id": "w-c-busy", "state": "waiting", "role": "fallback:0",
+        "saved_request_id": "req-unconf-d", "_mail_write_unconfirmed": "req-unconf-d",
+        "pending_action": {"request_id": "req-unconf-d", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-d"},
+    }
+    busy_now = [True]
+    orig_read = owner.read_rows
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy_now[0] else {"w-c-busy": dict(row_c)})
+    ctx1 = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        model_wait_context=owner,
+        context_fit_plan=SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="account-a"))
+    compatible_profiles.remember_adopted_fallback_pin(ctx1, "fallback:0", (MODEL, False), "account-a")
+    ctx1._unsettled_wait_exits = {
+        "w-c-busy": {"wait_id": "w-c-busy", "role": "fallback:0", "route": [replacement_c, False],
+                     "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True},
+    }
+    saved = compatible_profiles.serialize_carried_excluded_pins(ctx1)
+    ctx2 = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        model_wait_context=owner,
+        context_fit_plan=SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="account-a"))
+    owner.tool_context = ctx2
+    compatible_profiles.restore_carried_excluded_pins(ctx2, saved)
+    with model_wait.operation_wait_scope(owner):
+        call = SimpleNamespace(
+            model_role="fallback:0", tools=SimpleNamespace(_ctx=ctx2),
+            checked_account=None, active_model=MODEL, active_use_local=False,
+            accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+        role, bound = window_learning.bind_send(call, None)
+        assert role == "fallback:0" and str(bound) == "account-a" and getattr(bound, "unsettled_provisional", False) is True
+        assert compatible_profiles.adopted_fallback_pin(ctx2, "fallback:0", (MODEL, False)) == "account-a"
+        # Restore readability before dispatch -> reconcile reads C's unconfirmed switch to D and dispatches account-a!
+        busy_now[0] = False
+        proj, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, bound, round_wake=True)
+        assert str(proj) == "account-a"
+        wire, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+            {"model_role": "fallback:0", "model_account_override": bound})
+        assert wire == {"mode": "pin", "profileId": "account-a"}
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+
+@pytest.mark.parametrize("adopted_pin", ["account-a", ""], ids=["pinned", "auto"])
+def test_unbound_dispatch_and_forced_wrapup_respect_standing_exclusion(live_wait, monkeypatch, adopted_pin):
+    """P1-2 (R10): With a standing carried exclusion of A/account-d on adopted A (pinned or Auto ''), direct
+    route_projection_pin(..., None) and send_account(..., None) — even without register_reprepare — must never
+    bypass _carried_excluded_pins and select account-d."""
+    from ouroboros import compatible_profiles, llm_route_options, llm_substitution, route_choice
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    plan = SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin=adopted_pin)
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", context_fit_plan=plan)
+    excluded_d = ("fallback:0", MODEL, False, "account-d")
+    pin_c = llm_route_options.settings_pin(
+        "account-c", (replacement_c, False, "account-c"), verified_retry=True, restore_none=True, ignored_slot=excluded_d)
+    compatible_profiles.carry_excluded_pin(owner.tool_context, "fallback:0", (replacement_c, False), pin_c)
+    compatible_profiles.end_fallback_trial(owner.tool_context, {}, adopted=False)
+    with model_wait.operation_wait_scope(owner):
+        proj, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, None, round_wake=True)
+        assert str(proj) == adopted_pin
+        wire, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+            {"model_role": "fallback:0", "model_account_override": None})
+        expected_wire = {"mode": "pin", "profileId": adopted_pin} if adopted_pin else {"mode": "auto"}
+        assert wire == expected_wire
+
+
+@pytest.mark.parametrize("adopted_pin", ["account-a", ""], ids=["pinned", "auto"])
+def test_retry_after_callbacks_keep_adopted_fallback_account_when_settings_moves_to_c(live_wait, monkeypatch, adopted_pin):
+    """P1-3 (R10): With an unrelated model B's Retry-After active and no exclusions on adopted A (pinned or Auto),
+    obtaining wrapup_model_options while Settings is A and then moving Settings to C/account-c before invoking
+    forced_acting_account_fn or acting_account must keep A's account (never C's account-c)."""
+    import time
+    from ouroboros import (
+        compatible_profiles, failure_classification, llm_route_options, llm_substitution, route_choice, task_pacing,
+    )
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [adopted_pin]}))
+    owner.tool_context = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        context_fit_plan=SimpleNamespace(model=MODEL, model_role="fallback:0"))
+    from ouroboros.transport_custody import round_call_tail
+    usage = {"execution_id": "exec-ra", "llm_call_refs": [{
+        "round_id": "exec-ra:round:1", "model": "claudexor::codex=other-b", "use_local": False,
+        "failure_code": "rate_limit", "retry_after_until_ts": time.time() + 120.0,
+    }]}
+    assert any(map(failure_classification.retry_after_remaining, round_call_tail(usage, 1)))
+    limit_ctx = SimpleNamespace(
+        tools=SimpleNamespace(_ctx=owner.tool_context), active_model=MODEL, active_use_local=False,
+        model_role="fallback:0", accumulated_usage=usage, round_idx=1)
+    with model_wait.operation_wait_scope(owner):
+        with compatible_profiles.acting_forced_call_scope(ctx=limit_ctx):
+            w_opts = task_pacing.wrapup_model_options(limit_ctx)
+            assert w_opts["model_account_override"] is None
+            # Now move fallback:0 to C/account-c BEFORE forced_acting_account_fn runs!
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement_c)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+            checked = compatible_profiles.forced_acting_account_fn(limit_ctx)(MODEL, False, "fallback:0", None)
+            assert str(checked) == adopted_pin
+            proj, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, checked, round_wake=True)
+            assert str(proj) == adopted_pin
+            wire, _ = llm_substitution.send_account(
+                {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+                {"model_role": "fallback:0", "model_account_override": checked})
+            expected_wire = {"mode": "pin", "profileId": adopted_pin} if adopted_pin else {"mode": "auto"}
+            assert wire == expected_wire
+            assert compatible_profiles.adopted_fallback_pin(owner.tool_context, "fallback:0", (MODEL, False)) == adopted_pin
+        # Ordinary acting_account also keeps A's pin coherently inside live_route_scope.
+        act_call = SimpleNamespace(
+            tools=SimpleNamespace(_ctx=owner.tool_context), accumulated_usage=usage, round_idx=1, checked_account=None)
+        act_pin = failure_classification.acting_account(act_call, MODEL, False, "fallback:0", None)
+        assert str(act_pin) == adopted_pin
+
+
+def test_ask_kept_accepts_canonical_claudexor_default_alias(live_wait, monkeypatch):
+    """P2-3 (R10): Replacing claudexor::codex=exact-model with its canonical alias claudexor@default::codex=exact-model
+    on the same account must not trigger slot_replaced or suppress deferred wait cards in ask_kept."""
+    from ouroboros import loop_routes
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "claudexor@default::codex=exact-model")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+    asked = []
+    deferred = SimpleNamespace(
+        role="fallback:0", fact={"role": "fallback:0", "model": MODEL},
+        _retained=(None, None, {}), ask_owner=lambda _w: asked.append(True) or {"model": MODEL, "use_local": False})
+    pair = (deferred, None, (MODEL, False, "account-a"))
+    assert loop_routes.slot_replaced(pair, owner) is False
+    resumed = loop_routes.ask_kept(deferred, [pair], owner, {}, 1)
+    assert asked == [True] and resumed["model"] == MODEL
+
+
+def test_r11_all_six_adversarial_regressions(live_wait, monkeypatch):
+    """R11 P1-1..P1-5 + P2-1:
+    (1) Unbound send_account_pin/route_projection_pin reconcile and read Settings inside one coherent live_route_scope;
+    (2) Cold StoreBusy recovery serializes context_fit_plan.account_pin so preview never promotes unconfirmed D;
+    (3) StoreBusy busy branch in reconcile_dispatch_pin never overrides unresolved_hold or by-value explicit accounts;
+    (4) Foreign same-engine excluded destination D/account-d is refused for A across bind, wrapup, Retry-After, and probe;
+    (5) Ordinary acting_account refuses role-only excluded A/account-d inside live_route_scope;
+    (6) Lost-answer continuation_probe_binding returns () during unresolved StoreBusy when A's pin is unknown."""
+    import time
+    from ouroboros import (
+        compatible_profiles, failure_classification, llm_route_options, llm_substitution,
+        owner_wait, route_choice, task_pacing, window_learning,
+    )
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_c, foreign_d = "claudexor::codex=replacement-c", "claudexor::codex=foreign-d"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+
+    # P1-1: Single coherent Settings snapshot across reconcile_dispatch_pin and model_role_option in send_account_pin.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+    ctx1 = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        context_fit_plan=SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="account-a"))
+    excluded_d = ("fallback:0", MODEL, False, "account-d")
+    compatible_profiles.carry_excluded_pin(
+        ctx1, "fallback:0", (MODEL, False),
+        llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True, ignored_slot=excluded_d))
+    owner.tool_context = ctx1
+    orig_reconcile = llm_route_options.reconcile_dispatch_pin
+    flipped = [False]
+
+    def flip_after_reconcile(*a, **kw):
+        res = orig_reconcile(*a, **kw)
+        if not flipped[0]:
+            flipped[0] = True
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+        return res
+
+    monkeypatch.setattr(llm_route_options, "reconcile_dispatch_pin", flip_after_reconcile)
+    with model_wait.operation_wait_scope(owner):
+        assert llm_route_options.send_account_pin("fallback:0", MODEL, None) == "account-a"
+    monkeypatch.setattr(llm_route_options, "reconcile_dispatch_pin", orig_reconcile)
+
+    # P1-2: Cold StoreBusy recovery with account-a known ONLY on context_fit_plan (not _adopted_fallback_pin)
+    # serializes __adopted_pin__ so _continuation_fit_route preview and bind_send stay on account-a, never D.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    row_c = {
+        "wait_id": "w-r11-p12", "state": "waiting", "role": "fallback:0",
+        "saved_request_id": "req-r11-d", "_mail_write_unconfirmed": "req-r11-d",
+        "pending_action": {"request_id": "req-r11-d", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-d"},
+    }
+    busy_flag = [True]
+    orig_read = owner.read_rows
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy_flag[0] else {"w-r11-p12": dict(row_c)})
+    ctx2 = SimpleNamespace(
+        task_id="t-r11-p12", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, active_effort="medium", _lead_role="fallback:0",
+        model_wait_context=owner,
+        context_fit_plan=SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="account-a"))
+    ctx2._unsettled_wait_exits = {
+        "w-r11-p12": {"wait_id": "w-r11-p12", "role": "fallback:0", "route": [replacement_c, False],
+                      "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True},
+    }
+    state2 = json.loads(json.dumps({"task_id": "t-r11-p12", "context_model_role": "fallback:0",
+                                    "route": {"active_model": MODEL, "active_use_local": False, "_lead_role": "fallback:0",
+                                              "route_choice": route_choice.explicit("fallback")},
+                                    "messages": [{"role": "user", "content": "hi"}],
+                                    "carried_excluded_pins": compatible_profiles.serialize_carried_excluded_pins(ctx2)}))
+    assert state2["carried_excluded_pins"].get("__adopted_pin__") == ["fallback:0", MODEL, False, "account-a"]
+    restored2 = SimpleNamespace(
+        task_id="t-r11-p12", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, active_effort="medium", _lead_role="fallback:0",
+        model_wait_context=owner, context_fit_plan=None)
+    owner.tool_context = restored2
+    compatible_profiles.restore_route_exclusions(restored2, state2)
+    fit2, _ = owner_wait._continuation_fit_route(restored2, state2, state2["messages"], initial_effort="medium")
+    assert str(fit2["credential_profile_id"]) == "account-a"
+    with model_wait.operation_wait_scope(owner):
+        _, bound2 = window_learning.bind_send(SimpleNamespace(
+            model_role="fallback:0", tools=SimpleNamespace(_ctx=restored2), checked_account=None,
+            active_model=MODEL, active_use_local=False, accumulated_usage={}, round_idx=1, defer_resource_wait=False), None)
+        assert str(bound2) == "account-a" and getattr(bound2, "unsettled_provisional", False) is True
+        busy_flag[0] = False
+        wire2, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+            {"model_role": "fallback:0", "model_account_override": bound2})
+        assert wire2 == {"mode": "pin", "profileId": "account-a"}
+
+    # P1-3: StoreBusy must NOT overwrite unresolved_hold=True or by-value explicit accounts in reconcile_dispatch_pin.
+    busy_flag[0] = True
+    restored2._unsettled_wait_exits = dict(ctx2._unsettled_wait_exits)
+    restored2._carried_excluded_pins = {}
+    with model_wait.operation_wait_scope(owner):
+        hold_pin = llm_route_options.settings_pin(
+            "account-a", (MODEL, False, "account-a"), verified_retry=False, restore_none=True,
+            ignored_slot=("fallback:0", "claudexor::gemini=gem", False, "gem-1"), unresolved_hold=True)
+        with pytest.raises(model_wait.ModelWaitInterrupted) as moved3:
+            llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, hold_pin, round_wake=True)
+        assert moved3.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        explicit_proj, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, "account-letter", round_wake=True)
+        assert explicit_proj == "account-letter"
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # P1-4 + P1-5 + P2-1: Foreign same-engine excluded D/account-d, ordinary acting_account on A/account-d,
+    # and lost-answer probe under unresolved StoreBusy with pin_source="none".
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", foreign_d)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    ctx4 = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        context_fit_plan=SimpleNamespace(model_role="fallback:0"))
+    owner.tool_context = ctx4
+    pin_c_foreign_d = llm_route_options.settings_pin(
+        "account-c", (replacement_c, False, "account-c"), verified_retry=True, restore_none=True,
+        ignored_slot=("fallback:0", foreign_d, False, "account-d"))
+    compatible_profiles.carry_excluded_pin(ctx4, "fallback:0", (replacement_c, False), pin_c_foreign_d)
+    compatible_profiles.end_fallback_trial(ctx4, {}, adopted=False)
+    usage4 = {"execution_id": "exec-r11", "llm_call_refs": [{
+        "round_id": "exec-r11:round:1", "model": "claudexor::codex=other-b", "use_local": False,
+        "failure_code": "rate_limit", "retry_after_until_ts": time.time() + 120.0,
+    }]}
+    limit4 = SimpleNamespace(tools=SimpleNamespace(_ctx=ctx4), active_model=MODEL, active_use_local=False,
+                             model_role="fallback:0", accumulated_usage=usage4, round_idx=1)
+    with model_wait.operation_wait_scope(owner):
+        assert llm_route_options.continuation_probe_binding(ctx4, MODEL, False) == ()
+        logs4 = _root / "r11-logs4"; logs4.mkdir(exist_ok=True)
+        call4_r11 = SimpleNamespace(
+            task_id="t-r11-4", task_type="task", drive_logs=logs4, event_queue=None,
+            model_role="fallback:0", tools=SimpleNamespace(_ctx=ctx4), checked_account=None,
+            active_model=MODEL, active_use_local=False, accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+        assert window_learning.bind_send(call4_r11, None) is None
+        assert call4_r11.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            failure_classification.acting_account(
+                SimpleNamespace(tools=SimpleNamespace(_ctx=ctx4), accumulated_usage=usage4, round_idx=1, checked_account=None),
+                MODEL, False, "fallback:0", None)
+        with compatible_profiles.acting_forced_call_scope(ctx=limit4):
+            with pytest.raises(model_wait.ModelWaitInterrupted):
+                task_pacing.forced_fit_binding(ctx4, limit4, ctx4.context_fit_plan)
+            with pytest.raises(model_wait.ModelWaitInterrupted):
+                task_pacing.wrapup_model_options(limit4)
+            with pytest.raises(model_wait.ModelWaitInterrupted):
+                compatible_profiles.forced_acting_account_fn(limit4)(MODEL, False, "fallback:0", None)
+        # P1-5: Same-model role-only exclusion A/account-d refused by ordinary acting_account too.
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+        ctx5 = SimpleNamespace(
+            task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+            context_fit_plan=SimpleNamespace(model_role="fallback:0"),
+            _carried_role_exclusions={"fallback:0": ("fallback:0", MODEL, False, "account-d")})
+        owner.tool_context = ctx5
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            failure_classification.acting_account(
+                SimpleNamespace(tools=SimpleNamespace(_ctx=ctx5), accumulated_usage=usage4, round_idx=1, checked_account=None),
+                MODEL, False, "fallback:0", None)
+        # P2-1: Unresolved StoreBusy with unknown pin returns () from continuation_probe_binding (never probes D).
+        monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+        ctx6 = SimpleNamespace(
+            task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+            model_wait_context=owner, context_fit_plan=SimpleNamespace(model_role="fallback:0"),
+            _unsettled_wait_exits=dict(ctx2._unsettled_wait_exits))
+        owner.tool_context = ctx6
+        assert llm_route_options.continuation_probe_binding(ctx6, MODEL, False) == ()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+
+def test_r12_all_five_adversarial_regressions(live_wait, monkeypatch):
+    """R12 P1-1..P1-4 + P2-1:
+    (1) Cold StoreBusy recovery with unknown A pin and unconfirmed foreign D/account-d refuses live slot during preview
+        so _bound_context_route marks account_pin_unverified=True and never promotes D;
+    (2) Cold StoreBusy recovery with unknown A pin and A/Auto or A/account-d marks account_pin_unverified=True so
+        adopted_fallback_pin never treats preview '' as authorized Auto;
+    (3) Older inactive exclusion A/account-b never bypasses StoreBusy guard in bind_send or resolve_carried_wrapup_account;
+    (4) Verified by-value helper retry (settings_binding=None, non-empty ignored_slot) is never overridden by StoreBusy;
+    (5) Explicit Vision (follow_settings_slot=False) preserves follow_settings=False across StoreBusy provisional pin."""
+    from ouroboros import (
+        compatible_profiles, config, context_fit, llm_attempt, llm_route_options, llm_substitution,
+        owner_wait, route_choice, task_pacing, window_learning,
+    )
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c, foreign_d = "claudexor::codex=replacement-c", "claudexor::codex=foreign-d"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+
+    orig_read = owner.read_rows
+    busy_now = [True]
+
+    # P1-1 & P1-2 (R12 + R13): Unknown A pin + StoreBusy on C across foreign D/account-d, incompatible Gemini, A/Auto '', and A/account-d.
+    for fb_model, fb_acct in ((foreign_d, "account-d"), ("claudexor::gemini=gem", "account-d"), (MODEL, ""), (MODEL, "account-d")):
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fb_model)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [fb_acct]}))
+        row_c = {
+            "wait_id": "w-r12-c", "state": "waiting", "role": "fallback:0",
+            "saved_request_id": "req-r12", "_mail_write_unconfirmed": "req-r12",
+            "pending_action": {"request_id": "req-r12", "action": "switch", "model": fb_model,
+                               "use_local": False, "credential_profile_id": fb_acct},
+        }
+        busy_now[0] = True
+        monkeypatch.setattr(owner, "read_rows", lambda r=row_c: (_ for _ in ()).throw(StoreBusy("busy")) if busy_now[0] else {"w-r12-c": dict(r)})
+        state = {"task_id": "t-r12", "context_model_role": "fallback:0",
+                 "route": {"active_model": MODEL, "active_use_local": False, "_lead_role": "fallback:0",
+                           "route_choice": route_choice.explicit("fallback")},
+                 "messages": [{"role": "user", "content": "hi"}],
+                 "carried_excluded_pins": {"__unsettled_waits__": [{
+                     "wait_id": "w-r12-c", "role": "fallback:0", "route": [replacement_c, False],
+                     "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True,
+                 }]}}
+        ctx = SimpleNamespace(
+            task_id="t-r12", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, active_effort="medium", _lead_role="fallback:0",
+            model_wait_context=owner, context_fit_plan=None)
+        owner.tool_context = ctx
+        compatible_profiles.restore_route_exclusions(ctx, state)
+        fit_fields, _ = owner_wait._continuation_fit_route(ctx, state, state["messages"], initial_effort="medium")
+        assert getattr(fit_fields["credential_profile_id"], "unresolved_hold", False) is True
+        bound_route, _ = context_fit._bound_context_route(fit_fields)
+        assert bound_route["account_pin_unverified"] is True
+        ctx.context_fit_plan = SimpleNamespace(
+            model=MODEL, model_role="fallback:0", account_pin=bound_route["account_pin"],
+            account_pin_unverified=bound_route["account_pin_unverified"])
+        assert compatible_profiles.adopted_fallback_pin(ctx, "fallback:0", (MODEL, False)) is None
+        with model_wait.operation_wait_scope(owner):
+            assert llm_route_options.continuation_probe_binding(ctx, MODEL, False) == ()
+            with pytest.raises(model_wait.ModelWaitInterrupted):
+                window_learning.bind_send(SimpleNamespace(
+                    model_role="fallback:0", tools=SimpleNamespace(_ctx=ctx), checked_account=None,
+                    active_model=MODEL, active_use_local=False, accumulated_usage={}, round_idx=1, defer_resource_wait=False), ctx.context_fit_plan)
+            busy_now[0] = False
+            with pytest.raises((model_wait.ModelWaitInterrupted, llm_attempt.ConnectionUnavailable)):
+                llm_route_options.send_account_pin("fallback:0", MODEL, None)
+
+    # P1-3: Older inactive exclusion A/account-b must NOT bypass StoreBusy guard in bind_send or forced wrapup.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    row_d = {
+        "wait_id": "w-r12-p13", "state": "waiting", "role": "fallback:0",
+        "saved_request_id": "req-r12-d", "_mail_write_unconfirmed": "req-r12-d",
+        "pending_action": {"request_id": "req-r12-d", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-d"},
+    }
+    busy_now[0] = True
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy_now[0] else {"w-r12-p13": dict(row_d)})
+    ctx3 = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        model_wait_context=owner, context_fit_plan=SimpleNamespace(model_role="fallback:0"),
+        _carried_role_exclusions={"fallback:0": ("fallback:0", MODEL, False, "account-b")},
+        _unsettled_wait_exits={"w-r12-p13": {
+            "wait_id": "w-r12-p13", "role": "fallback:0", "route": [replacement_c, False],
+            "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True,
+        }})
+    owner.tool_context = ctx3
+    limit3 = SimpleNamespace(tools=SimpleNamespace(_ctx=ctx3), active_model=MODEL, active_use_local=False, model_role="fallback:0")
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            window_learning.bind_send(SimpleNamespace(
+                model_role="fallback:0", tools=SimpleNamespace(_ctx=ctx3), checked_account=None,
+                active_model=MODEL, active_use_local=False, accumulated_usage={}, round_idx=1, defer_resource_wait=False), None)
+        with compatible_profiles.acting_forced_call_scope(ctx=limit3):
+            with pytest.raises(model_wait.ModelWaitInterrupted):
+                task_pacing.forced_fit_binding(ctx3, limit3, ctx3.context_fit_plan)
+        busy_now[0] = False
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.send_account_pin("fallback:0", MODEL, None)
+
+    # P1-4: Verified by-value Light retry (settings_binding=None, non-empty ignored_slot) must NOT be overridden by StoreBusy.
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"light": "account-b"}))
+    busy_now[0] = True
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    ctx4 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx4
+    owner._unsettled_wait_exits = {"w-light-busy": {
+        "wait_id": "w-light-busy", "role": "light", "route": [MODEL, False],
+        "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": False,
+    }}
+    verified_letter = llm_route_options.verified_retry_kwargs(
+        {"model": MODEL, "use_local": False, "model_role": "light", "model_account_override": "account-letter"},
+        "account-letter", True, from_settings=False, ignored_slot=("light", MODEL, False, "account-b"))["model_account_override"]
+    assert getattr(verified_letter, "settings_binding", None) is None and getattr(verified_letter, "ignored_slot", ())
+    with model_wait.operation_wait_scope(owner):
+        proj4, _ = llm_route_options.route_projection_pin(owner, "light", MODEL, False, verified_letter, round_wake=False)
+        assert str(proj4) == "account-letter"
+        wire4, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+            {"model_role": "light", "model_account_override": verified_letter})
+        assert wire4 == {"mode": "pin", "profileId": "account-letter"}
+    owner._unsettled_wait_exits.clear()
+
+    # P2-1: Explicit Vision (follow_settings_slot=False) keeps follow_settings=False across StoreBusy provisional pin
+    # so restoring readability + moving Vision Settings to D/account-d retries A/account-a immediately without stalling!
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    busy_now[0] = True
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy_now[0] else {})
+    ctx5 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx5
+    owner._unsettled_wait_exits = {"w-vis-busy": {
+        "wait_id": "w-vis-busy", "role": "vision", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": False,
+    }}
+    polls = []
+    monkeypatch.setattr(client, "claudexor_model_catalog", lambda src, profile=None, **_k: (
+        polls.append(profile) or {"source": src, "credentialProfileId": profile or "",
+                                  "models": [{"id": "exact-model"}] if profile == "account-a" else []}))
+    attempts = [0]
+
+    @model_wait.model_waitable()
+    def vision_send(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+                    follow_settings_slot=False, model_poll_control=None, wait_for_resources=True):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            assert getattr(model_account_override, "follow_settings", True) is False
+            busy_now[0] = False
+            monkeypatch.setenv("OUROBOROS_MODEL_VISION", foreign_d)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+            err = ClaudexorModelError(
+                {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+                route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": "account-a"})
+            err.status_code, err.provider_response_received, err.requested_profile = 429, True, "account-a"
+            err.physical_attempt_capture = SimpleNamespace(state="released", model=MODEL)
+            raise err
+        wire, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": model, "resolved_model": "exact-model"}, [],
+            {"model_role": model_role, "model_account_override": model_account_override})
+        return {"wire": wire}, {"claudexor": {"requested_profile": wire.get("profileId", "")}}
+
+    with model_wait.operation_wait_scope(owner):
+        res5, _ = vision_send(client, model=MODEL, use_local=False, model_role="vision", follow_settings_slot=False)
+    assert attempts[0] == 2 and polls == ["account-a"] and res5["wire"] == {"mode": "pin", "profileId": "account-a"}
+    owner._unsettled_wait_exits.clear()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+
+def test_r13_p12_to_p15_adversarial_regressions(live_wait, monkeypatch):
+    """R13 P1-2..P1-5 (P1-1 covered in R12 loop):
+    (2) Stale Settings pin carrying only old account-b exclusion is rejected when StoreBusy reconciles account-d;
+    (3) deferred_retry_account merges carried exclusions so a recovered A/account-d exclusion is never erased;
+    (4) Cold rebind/forced fit on adopted A with role-level account-b exclusion keeps account-a when Settings moves to D/account-d;
+    (5) Explicit Vision (follow_settings_slot=False) rejects an unconfirmed same-model A/account-d switch recovered from StoreBusy."""
+    from ouroboros import (
+        compatible_profiles, config, failure_classification, llm_route_options, llm_substitution,
+        owner_wait, route_choice, task_pacing, window_learning,
+    )
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c, foreign_d = "claudexor::codex=replacement-c", "claudexor::codex=foreign-d"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    orig_read = owner.read_rows
+
+    # P1-2: Stale pin for account-d carrying only old account-b exclusion is rejected once StoreBusy reconciles account-d.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    row_d = {
+        "wait_id": "w-r13-d", "state": "waiting", "role": "fallback:0",
+        "saved_request_id": "req-r13-d", "_mail_write_unconfirmed": "req-r13-d",
+        "pending_action": {"request_id": "req-r13-d", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-d"},
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r13-d": dict(row_d)})
+    ctx2 = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        model_wait_context=owner, context_fit_plan=SimpleNamespace(model_role="fallback:0"),
+        _carried_role_exclusions={"fallback:0": ("fallback:0", MODEL, False, "account-b")},
+        _unsettled_wait_exits={"w-r13-d": {
+            "wait_id": "w-r13-d", "role": "fallback:0", "route": [replacement_c, False],
+            "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True,
+        }})
+    owner.tool_context = ctx2
+    stale_d_with_b = llm_route_options.settings_pin(
+        "account-d", (MODEL, False, "account-d"), restore_none=True, ignored_slot=("fallback:0", MODEL, False, "account-b"))
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, stale_d_with_b, round_wake=True)
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.send_account_pin("fallback:0", MODEL, stale_d_with_b)
+
+    # P1-3: deferred_retry_account merges carried account-d exclusion instead of selecting live account-d & self-excluding it.
+    ctx3 = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        model_wait_context=owner, context_fit_plan=SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="account-a"))
+    owner.tool_context = ctx3
+    resumed_a = llm_route_options.finish_wait_retry(
+        owner, "fallback:0", True, {"model": MODEL, "use_local": False, "model_role": "fallback:0"},
+        "account-a", False, ("fallback:0", MODEL, False, "account-b"), False, round_wake=True)
+    ctx3._unsettled_wait_exits = {"w-r13-d": {
+        "wait_id": "w-r13-d", "role": "fallback:0", "route": [replacement_c, False],
+        "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    with model_wait.operation_wait_scope(owner):
+        def_pin = llm_route_options.deferred_retry_account(
+            {"model_role": "fallback:0", "task_metadata": {}}, ctx3.context_fit_plan, owner, resumed_a,
+            ctx3, None, MODEL, False, "fallback:0", failure_classification.RecoveryRoutes({}, 1))
+        assert str(def_pin) == "account-a"
+        call3 = SimpleNamespace(
+            model_role="fallback:0", tools=SimpleNamespace(_ctx=ctx3), checked_account=def_pin,
+            active_model=MODEL, active_use_local=False, accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+        _, bound3 = window_learning.bind_send(call3, ctx3.context_fit_plan)
+        assert str(bound3) == "account-a"
+        wire3, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+            {"model_role": "fallback:0", "model_account_override": bound3})
+        assert wire3 == {"mode": "pin", "profileId": "account-a"}
+        assert compatible_profiles.serialize_carried_excluded_pins(ctx3)["__adopted_pin__"][3] == "account-a"
+
+    # P1-4: Cold rebind & forced fit on adopted A with role-level account-b exclusion keep account-a when Settings moves to D/account-d.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+    ctx4 = SimpleNamespace(
+        task_id="t-r13-p14", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, active_effort="medium", _lead_role="fallback:0",
+        model_wait_context=owner, context_fit_plan=None,
+        _carried_role_exclusions={"fallback:0": ("fallback:0", MODEL, False, "account-b")})
+    owner.tool_context = ctx4
+    state4 = {"task_id": "t-r13-p14", "context_model_role": "fallback:0",
+              "route": {"active_model": MODEL, "active_use_local": False, "_lead_role": "fallback:0",
+                        "route_choice": route_choice.explicit("fallback")},
+              "messages": [{"role": "user", "content": "hi"}],
+              "carried_excluded_pins": compatible_profiles.serialize_carried_excluded_pins(ctx4)}
+    fit4a, _ = owner_wait._continuation_fit_route(ctx4, state4, state4["messages"], initial_effort="medium")
+    assert str(fit4a["credential_profile_id"]) == "account-a"
+    ctx4.context_fit_plan = SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="account-a")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", foreign_d)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    fit4b, _ = owner_wait._continuation_fit_route(ctx4, state4, state4["messages"], initial_effort="medium")
+    assert str(fit4b["credential_profile_id"]) == "account-a"
+    limit4 = SimpleNamespace(tools=SimpleNamespace(_ctx=ctx4), active_model=MODEL, active_use_local=False, model_role="fallback:0")
+    with model_wait.operation_wait_scope(owner):
+        with compatible_profiles.acting_forced_call_scope(ctx=limit4):
+            _, f_acct = task_pacing.forced_fit_binding(ctx4, limit4, ctx4.context_fit_plan)
+            assert str(f_acct) == "account-a"
+            assert str(task_pacing.wrapup_model_options(limit4)["model_account_override"]) == "account-a"
+        assert llm_route_options.continuation_probe_binding(ctx4, MODEL, False)[2] == "account-a"
+
+    # P1-5: Explicit Vision (follow_settings_slot=False) rejects unconfirmed same-model A/account-d switch recovered from StoreBusy.
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    row_vis = {
+        "wait_id": "w-vis-r13", "state": "waiting", "role": "vision",
+        "saved_request_id": "req-vis-d", "_mail_write_unconfirmed": "req-vis-d",
+        "pending_action": {"request_id": "req-vis-d", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-d"},
+    }
+    vis_busy = [True]
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if vis_busy[0] else {"w-vis-r13": dict(row_vis)})
+    ctx5 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx5
+    owner._unsettled_wait_exits = {"w-vis-r13": {
+        "wait_id": "w-vis-r13", "role": "vision", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": False,
+    }}
+    vis_polls, vis_sends = [], []
+    monkeypatch.setattr(client, "claudexor_model_catalog", lambda src, profile=None, **_k: (
+        vis_polls.append(profile) or {"source": src, "credentialProfileId": profile or "", "models": [{"id": "exact-model"}]}))
+
+    @model_wait.model_waitable()
+    def vision_same_model(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+                          follow_settings_slot=False, model_poll_control=None, wait_for_resources=True):
+        wire, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": model, "resolved_model": "exact-model"}, [],
+            {"model_role": model_role, "model_account_override": model_account_override})
+        pin = wire.get("profileId", "")
+        vis_sends.append(pin)
+        if len(vis_sends) == 1:
+            vis_busy[0] = False
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+            err = ClaudexorModelError(
+                {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+                route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": "account-a"})
+            err.status_code, err.provider_response_received, err.requested_profile = 429, True, "account-a"
+            err.physical_attempt_capture = SimpleNamespace(state="released", model=MODEL)
+            raise err
+        return {"wire": wire}, {"claudexor": {"requested_profile": pin}}
+
+    with model_wait.operation_wait_scope(owner):
+        res5, _ = vision_same_model(client, model=MODEL, use_local=False, model_role="vision", follow_settings_slot=False)
+    assert vis_polls == ["account-a"] and vis_sends == ["account-a", "account-a"] and res5["wire"] == {"mode": "pin", "profileId": "account-a"}
+
+    # Extra hardening: (a) cold adopted A with NO known a_pin refuses foreign same-source D/account-d instead of stealing it;
+    # (b) Vision StoreBusy still active defers watch_guard_slot/_effective_ignored_slot, and manual Retry after recovery stays on account-a.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", foreign_d)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    ctx_unk = SimpleNamespace(
+        task_id="t-r13-unk", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, active_effort="medium", _lead_role="fallback:0",
+        model_wait_context=owner, context_fit_plan=SimpleNamespace(model_role="fallback:0"))
+    owner.tool_context = ctx_unk
+    state_unk = {"task_id": "t-r13-unk", "context_model_role": "fallback:0",
+                 "route": {"active_model": MODEL, "active_use_local": False, "_lead_role": "fallback:0",
+                           "route_choice": route_choice.explicit("fallback")},
+                 "messages": [{"role": "user", "content": "hi"}]}
+    fit_unk, _ = owner_wait._continuation_fit_route(ctx_unk, state_unk, state_unk["messages"], initial_effort="medium")
+    assert getattr(fit_unk["credential_profile_id"], "unresolved_hold", False) is True
+    with model_wait.operation_wait_scope(owner):
+        from ouroboros import llm_attempt
+        logs_unk = _root / "r13-logs-unk"; logs_unk.mkdir(exist_ok=True)
+        call_unk = SimpleNamespace(
+            task_id="t-r13-unk", task_type="task", drive_logs=logs_unk, event_queue=None,
+            model_role="fallback:0", tools=SimpleNamespace(_ctx=ctx_unk), checked_account=None,
+            active_model=MODEL, active_use_local=False, accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+        assert window_learning.bind_send(call_unk, ctx_unk.context_fit_plan) is None
+        assert call_unk.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+        with pytest.raises(llm_attempt.ConnectionUnavailable):
+            llm_route_options.send_account_pin("fallback:0", MODEL, None)
+        with pytest.raises(llm_attempt.ConnectionUnavailable):
+            llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, None, round_wake=True)
+
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    ctx5b = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx5b
+    owner._unsettled_wait_exits = {"w-vis-r13": {
+        "wait_id": "w-vis-r13", "role": "vision", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": False,
+    }}
+    vis_busy[0] = True
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-cur": {"wait_id": "w-cur", "state": "waiting"}} if False else (_ for _ in ()).throw(StoreBusy("busy")) if vis_busy[0] else {"w-vis-r13": dict(row_vis)})
+    assert compatible_profiles.carried_wait_exclusions(owner, "vision") == ((), True)
+    vis_busy[0] = False
+    manual_kw = llm_route_options.manual_retry_kwargs(
+        owner, "vision", "vision", True,
+        {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False},
+        "account-a", (), {"wait_id": "w-cur"}, slot_followed=False)
+    assert str(manual_kw["model_account_override"]) == "account-a"
+    owner._unsettled_wait_exits.clear()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+
+def test_r14_all_eight_and_guard_adversarial_regressions(live_wait, monkeypatch):
+    """R14 P1-1..P1-8 + R13 guard ordering:
+    (1) Cold preview on adopted A pins live account-a so moving Settings to D/account-d before _bound_context_route never steals account-d;
+    (2) Legacy checkpoint with context_model_role='fallback:0' (no _lead_role/plan) enforces adopted fallback guard in preview;
+    (3) Incompatible pinned Gemini after StoreBusy clears keeps sizing fallback account_pin_unverified=True (never promotes unknown Auto);
+    (4) Deferred retry raising route_moved via check_fallback_slot never self-excludes a recovered D exclusion (keeps {D, B});
+    (5) Ordinary reprepare (replacement_account) reconciles recovered exclusions and stays on account-a with {B, D};
+    (6) StoreBusy never crosses the acting/helper Light boundary in either direction;
+    (7) Two-thread concurrent _reconcile_staged_unsettled never exposes unconfirmed account-d while thread 1 reads canonical rows;
+    (8) Sibling Vision call completing on C/account-c (or concurrently) never clears another Vision call's helper:vision exclusion;
+    (9) reconcile_dispatch_pin rejects an excluded incoming Settings pin even when its ignored_slot matches a safe carried pin."""
+    import threading
+    from ouroboros import (
+        compatible_profiles, config, context_fit, failure_classification, llm_route_options, llm_substitution,
+        owner_wait, route_choice,
+    )
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c, foreign_d, gem_m = "claudexor::codex=replacement-c", "claudexor::codex=foreign-d", "claudexor::gemini=gem"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    orig_read = owner.read_rows
+
+    # P1-1: Cold preview on adopted A pins account-a so a Settings move to D/account-d before _bound_context_route keeps account-a.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+    ctx1 = SimpleNamespace(
+        task_id="t-r14-1", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, active_effort="medium", _lead_role="fallback:0",
+        model_wait_context=owner, context_fit_plan=None)
+    owner.tool_context = ctx1
+    state1 = {"task_id": "t-r14-1", "context_model_role": "fallback:0",
+              "route": {"active_model": MODEL, "active_use_local": False, "_lead_role": "fallback:0",
+                        "route_choice": route_choice.explicit("fallback")},
+              "messages": [{"role": "user", "content": "hi"}]}
+    fit1, _ = owner_wait._continuation_fit_route(ctx1, state1, state1["messages"], initial_effort="medium")
+    assert str(fit1["credential_profile_id"]) == "account-a"
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", foreign_d)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    route1, _ = context_fit._context_route(fit1)
+    assert route1["account_pin"] == "account-a" and route1["account_pin_unverified"] is False
+
+    # P1-2: Legacy checkpoint with context_model_role='fallback:0' and NO _lead_role or context_fit_plan refuses D/account-d.
+    ctx2 = SimpleNamespace(
+        task_id="t-r14-2", task_metadata={}, active_model=MODEL, active_use_local=False,
+        active_effort="medium", model_wait_context=owner, context_fit_plan=None)
+    owner.tool_context = ctx2
+    state2 = {"task_id": "t-r14-2", "context_model_role": "fallback:0",
+              "route": {"active_model": MODEL, "active_use_local": False, "route_choice": route_choice.explicit("fallback")},
+              "messages": [{"role": "user", "content": "hi"}]}
+    fit2, _ = owner_wait._continuation_fit_route(ctx2, state2, state2["messages"], initial_effort="medium")
+    assert getattr(fit2["credential_profile_id"], "unresolved_hold", False) is True
+    route2, _ = context_fit._context_route(fit2)
+    assert route2["account_pin_unverified"] is True
+
+    # P1-3: Incompatible pinned Gemini after StoreBusy clears keeps sizing fallback account_pin_unverified=True.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", gem_m)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["gem-only"]}))
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r14-c": {"wait_id": "w-r14-c", "state": "resolved"}})
+    ctx3 = SimpleNamespace(
+        task_id="t-r14-3", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, active_effort="medium", _lead_role="fallback:0",
+        model_wait_context=owner, context_fit_plan=None,
+        _unsettled_wait_exits={"w-r14-c": {
+            "wait_id": "w-r14-c", "role": "fallback:0", "route": [replacement_c, False],
+            "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True,
+        }})
+    owner.tool_context = ctx3
+    fit3, _ = owner_wait._continuation_fit_route(ctx3, state1, state1["messages"], initial_effort="medium")
+    route3, _ = context_fit._context_route(fit3)
+    assert route3["account_pin"] == "" and route3["account_pin_unverified"] is True
+    ctx3.context_fit_plan = SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="", account_pin_unverified=True)
+    assert compatible_profiles.adopted_fallback_pin(ctx3, "fallback:0", (MODEL, False)) is None
+
+    # P1-4: Non-adopted fallback deferred_retry_account raising route_moved preserves BOTH recovered D and older B.
+    row_d = {
+        "wait_id": "w-r14-d", "state": "waiting", "role": "fallback:0",
+        "saved_request_id": "req-r14-d", "_mail_write_unconfirmed": "req-r14-d",
+        "pending_action": {"request_id": "req-r14-d", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-d"},
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r14-d": dict(row_d)})
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement_c)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+    ctx4 = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.following("main"),
+        active_model="openrouter/primary", active_use_local=False, model_wait_context=owner,
+        _unsettled_wait_exits={"w-r14-d": {
+            "wait_id": "w-r14-d", "role": "fallback:0", "route": [MODEL, False],
+            "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+        }})
+    owner.tool_context = ctx4
+    resumed_d = {"model": MODEL, "use_local": False, "model_account_override": llm_route_options.settings_pin(
+        "account-d", (MODEL, False, "account-d"), restore_none=True, ignored_slot=("fallback:0", MODEL, False, "account-b"))}
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.deferred_retry_account(
+                {"model_role": "fallback:0", "task_metadata": {}}, None, owner, resumed_d,
+                ctx4, None, MODEL, False, "fallback:0", failure_classification.RecoveryRoutes({}, 1))
+    slots4 = compatible_profiles.exclusion_slots(compatible_profiles.carried_ignored_slot(ctx4, "fallback:0"))
+    assert {s[3] for s in slots4} == {"account-b", "account-d"}
+
+    # P1-5: Ordinary reprepare (replacement_account) reconciles recovered D exclusion and keeps account-a + {B, D}.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    ctx5 = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner,
+        context_fit_plan=SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="account-a"),
+        _unsettled_wait_exits={"w-r14-d": {
+            "wait_id": "w-r14-d", "role": "fallback:0", "route": [replacement_c, False],
+            "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True,
+        }})
+    owner.tool_context = ctx5
+    pin_a_b = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), restore_none=True, ignored_slot=("fallback:0", MODEL, False, "account-b"))
+    call5 = SimpleNamespace(active_model=MODEL, active_use_local=False, tools=SimpleNamespace(_ctx=ctx5),
+                            checked_account=pin_a_b, accumulated_usage={}, round_idx=1)
+    with model_wait.operation_wait_scope(owner):
+        rep5 = failure_classification.replacement_account(call5, "fallback:0", pin_a_b, route=(MODEL, False))
+        assert str(rep5) == "account-a"
+        assert {s[3] for s in compatible_profiles.exclusion_slots(rep5.ignored_slot)} == {"account-b", "account-d"}
+        wire5, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+            {"model_role": "fallback:0", "model_account_override": rep5})
+        assert wire5 == {"mode": "pin", "profileId": "account-a"}
+
+    # P1-6: StoreBusy never crosses the acting/helper Light boundary in either direction.
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", MODEL)
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"light": "light-b"}))
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    ctx6 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx6
+    compatible_profiles.carry_excluded_pin(
+        ctx6, "light", (MODEL, False),
+        llm_route_options.settings_pin("acting-private", (MODEL, False, "acting-private"), restore_none=True,
+                                       ignored_slot=("light", MODEL, False, "light-b")),
+        acting=True)
+    owner._unsettled_wait_exits = {"w-hlp-light": {
+        "wait_id": "w-hlp-light", "role": "light", "route": [MODEL, False],
+        "account_intent": "helper-safe", "from_settings": True, "restore_none": True, "round_wake": False,
+    }}
+    with model_wait.operation_wait_scope(owner):
+        proj6, _ = llm_route_options.route_projection_pin(owner, "light", MODEL, False, None, round_wake=False)
+        assert str(proj6) == "helper-safe" and getattr(proj6, "acting_pin", None) is False
+        assert llm_route_options.send_account_pin("light", MODEL, proj6) == "helper-safe"
+    # Reverse: acting busy entry must NOT bleed into helper carrying its own older exclusion!
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"light": "helper-c"}))
+    owner._unsettled_wait_exits = {"w-act-light": {
+        "wait_id": "w-act-light", "role": "light", "route": [MODEL, False],
+        "account_intent": "acting-private", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    helper_old = llm_route_options.settings_pin(
+        "helper-c", (MODEL, False, "helper-c"), restore_none=True,
+        ignored_slot=("light", MODEL, False, "helper-x"), acting_pin=False)
+    with model_wait.operation_wait_scope(owner):
+        proj6b, _ = llm_route_options.route_projection_pin(owner, "light", MODEL, False, helper_old, round_wake=False)
+        assert str(proj6b) == "helper-c"
+        assert llm_route_options.send_account_pin("light", MODEL, helper_old) == "helper-c"
+
+    # P1-7: Concurrent _reconcile_staged_unsettled blocks thread 2 until thread 1 finishes reading canonical rows.
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    row_vis = {
+        "wait_id": "w-vis-r14", "state": "waiting", "role": "vision",
+        "saved_request_id": "req-vis-r14", "_mail_write_unconfirmed": "req-vis-r14",
+        "pending_action": {"request_id": "req-vis-r14", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-d"},
+    }
+    entered, release = threading.Event(), threading.Event()
+    def blocking_read():
+        entered.set()
+        release.wait(timeout=5.0)
+        return {"w-vis-r14": dict(row_vis)}
+    monkeypatch.setattr(owner, "read_rows", blocking_read)
+    ctx7 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx7
+    owner._unsettled_wait_exits = {"w-vis-r14": {
+        "wait_id": "w-vis-r14", "role": "vision", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": False,
+    }}
+    t1_out, t2_out = [], []
+    def worker(out):
+        with model_wait.operation_wait_scope(owner):
+            pin, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+            out.append(str(pin))
+    th1 = threading.Thread(target=worker, args=(t1_out,))
+    th2 = threading.Thread(target=worker, args=(t2_out,))
+    th1.start()
+    assert entered.wait(timeout=5.0)
+    th2.start()
+    threading.Event().wait(0.05)
+    assert t2_out == []  # thread 2 must wait instead of seeing empty busy map and selecting account-d!
+    release.set()
+    th1.join(timeout=5.0); th2.join(timeout=5.0)
+    assert t1_out == ["account-a"] and t2_out == ["account-a"]
+
+    # P1-8: Sibling Vision completing on C/account-c must NOT clear original Vision's helper:vision exclusion.
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-vis-r14": dict(row_vis)})
+    ctx8 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx8
+    owner._unsettled_wait_exits = {"w-vis-r14": {
+        "wait_id": "w-vis-r14", "role": "vision", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": False,
+    }}
+    with model_wait.operation_wait_scope(owner):
+        prov8 = llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True,
+                                               unsettled_provisional=True, follow_settings=False, acting_pin=False)
+        # Sibling reconciles and completes on replacement_c/account-c
+        compatible_profiles._reconcile_staged_unsettled(ctx8, waiter=owner)
+        llm_route_options.finish_chat_route(
+            owner, {"model": replacement_c, "use_local": False, "model_role": "vision", "model_account_override": None},
+            {"model": replacement_c, "credential_profile_id": "account-c"}, {})
+        # Original Vision still sees helper:vision exclusion!
+        assert compatible_profiles.carried_excluded_pin(ctx8, "vision", (MODEL, False), acting=False) is not None
+        assert str(compatible_profiles.reconcile_dispatch_pin(owner, "vision", (MODEL, False), prov8, round_wake=False, drain=False, follow_settings=False)) == "account-a"
+
+    # Guard ordering: reconcile_dispatch_pin rejects excluded incoming pin even if its ignored_slot equals safe carried pin.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    ctx9 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx9
+    owner._unsettled_wait_exits.clear()
+    ex_d = ("fallback:0", MODEL, False, "account-d")
+    compatible_profiles.carry_excluded_pin(
+        ctx9, "fallback:0", (MODEL, False),
+        llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True, ignored_slot=ex_d),
+        acting=True)
+    incoming_excl = llm_route_options.settings_pin("account-d", (MODEL, False, "account-d"), restore_none=True, ignored_slot=ex_d)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            compatible_profiles.reconcile_dispatch_pin(owner, "fallback:0", (MODEL, False), incoming_excl, round_wake=True, drain=False)
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, incoming_excl, round_wake=True)
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.send_account_pin("fallback:0", MODEL, incoming_excl)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+
+def test_r15_all_eight_adversarial_regressions(live_wait, monkeypatch):
+    """R15 P1-1..P1-8:
+    (1) Cold preview with historical role exclusion & incompatible Gemini refuses instead of returning None;
+    (2) Ordinary reprepare keeps explicit Main Auto ('') instead of dropping falsy '' to Settings C/account-c;
+    (3) _merge_carried_ignored preserves acting_pin=False so helper Light never reads acting Light under StoreBusy;
+    (4) Deferred StoreBusy settlement publishes exclusion BEFORE popping _unsettled_wait_exits under _reconcile_lock;
+    (5) helper_call_scope spans context.wait/reprepare so sibling Vision Y on same A/account-a cannot clear X's exclusion;
+    (6) Different Vision destinations (A and C) do not overwrite each other's recovered exclusions;
+    (7) Multiple unreadable Vision StoreBusy waits preserve each call's own provisional account (never overwrite A with C);
+    (8) replacement_account re-checks Retry-After hold on substituted adopted account-a."""
+    import threading, time
+    from ouroboros import (
+        compatible_profiles, config, context_fit, custody_owed, failure_classification, llm_route_options,
+        llm_substitution, owner_wait, route_choice,
+    )
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c, foreign_d, gem_m = "claudexor::codex=replacement-c", "claudexor::codex=foreign-d", "claudexor::gemini=gem"
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    orig_read, orig_pub = owner.read_rows, owner._publish
+
+    # P1-1: Cold preview with historical role exclusion + incompatible Gemini refuses instead of leaking D/account-d.
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", gem_m)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["gem-only"]}))
+    ctx1 = SimpleNamespace(
+        task_id="t-r15-1", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, active_effort="medium", _lead_role="fallback:0",
+        model_wait_context=owner, context_fit_plan=None,
+        _carried_role_exclusions={"fallback:0": ("fallback:0", MODEL, False, "account-b")})
+    owner.tool_context = ctx1
+    state1 = {"task_id": "t-r15-1", "context_model_role": "fallback:0",
+              "route": {"active_model": MODEL, "active_use_local": False, "_lead_role": "fallback:0",
+                        "route_choice": route_choice.explicit("fallback")},
+              "messages": [{"role": "user", "content": "hi"}],
+              "carried_excluded_pins": compatible_profiles.serialize_carried_excluded_pins(ctx1)}
+    fit1, _ = owner_wait._continuation_fit_route(ctx1, state1, state1["messages"], initial_effort="medium")
+    assert getattr(fit1["credential_profile_id"], "unresolved_hold", False) is True
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", foreign_d)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    route1, _ = context_fit._context_route(fit1)
+    assert route1["account_pin"] == "" and route1["account_pin_unverified"] is True
+
+    # P1-2: Explicit Main Auto ('') with unapplied exclusion survives ordinary reprepare when Settings moves to C/account-c.
+    monkeypatch.setenv("OUROBOROS_MODEL", replacement_c)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    ctx2 = SimpleNamespace(task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+                           active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx2
+    auto_pin = llm_route_options.settings_pin("", (MODEL, False, ""), restore_none=True,
+                                              ignored_slot=("main", MODEL, False, "account-b"))
+    call2 = SimpleNamespace(active_model=MODEL, active_use_local=False, tools=SimpleNamespace(_ctx=ctx2),
+                            checked_account=auto_pin, accumulated_usage={}, round_idx=1)
+    with model_wait.operation_wait_scope(owner):
+        rep2 = failure_classification.replacement_account(call2, "main", auto_pin, route=(MODEL, False))
+        assert str(rep2) == ""
+        wire2, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"}, [],
+            {"model_role": "main", "model_account_override": rep2})
+        assert wire2 == {"mode": "auto"}
+
+    # P1-3: Merging helper Light exclusions preserves acting_pin=False across StoreBusy acting Light exit.
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", MODEL)
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"light": "light-b"}))
+    ctx3 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx3
+    compatible_profiles.carry_excluded_pin(
+        ctx3, "light", (MODEL, False),
+        llm_route_options.settings_pin("acting-private", (MODEL, False, "acting-private"), restore_none=True,
+                                       ignored_slot=("light", MODEL, False, "light-b")), acting=True)
+    compatible_profiles.carry_excluded_pin(
+        ctx3, "light", (MODEL, False),
+        llm_route_options.settings_pin("helper-safe", (MODEL, False, "helper-safe"), restore_none=True,
+                                       ignored_slot=("light", MODEL, False, "light-b")), acting=False)
+    compatible_profiles.carry_excluded_pin(
+        ctx3, "light", (MODEL, False),
+        llm_route_options.settings_pin("light-b", (MODEL, False, "light-b"), restore_none=True,
+                                       ignored_slot=("light", MODEL, False, "light-x")), acting=False)
+    with model_wait.operation_wait_scope(owner):
+        proj3, _ = llm_route_options.route_projection_pin(owner, "light", MODEL, False, None, round_wake=False)
+        assert str(proj3) == "helper-safe" and getattr(proj3, "acting_pin", None) is False
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"light": "helper-safe"}))
+        monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+        owner._unsettled_wait_exits = {"w-act-r15": {
+            "wait_id": "w-act-r15", "role": "light", "route": [MODEL, False],
+            "account_intent": "acting-private", "from_settings": True, "restore_none": True, "round_wake": True,
+        }}
+        assert llm_route_options.send_account_pin("light", MODEL, proj3) == "helper-safe"
+    owner._unsettled_wait_exits.clear()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # P1-4: Deferred StoreBusy settlement publishes exclusion BEFORE popping _unsettled_wait_exits under _reconcile_lock.
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    ctx4 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx4
+    row_vis_4 = {
+        "wait_id": "w-r15-4", "task_attempt": owner.attempt, "state": "waiting", "role": "vision",
+        "saved_request_id": "req-r15-4", "_mail_write_unconfirmed": "req-r15-4",
+        "pending_action": {"request_id": "req-r15-4", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-d"},
+    }
+    orig_mutate = owner.mutate_row
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: fn(dict(row_vis_4)))
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    compatible_profiles.resolve_wait_exit(
+        owner, "w-r15-4", dict(row_vis_4), "vision", True,
+        {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False},
+        "account-a", (), "task_cancelled", round_wake=False)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r15-4": dict(row_vis_4)})
+    carried_before_pop = []
+    orig_carry_wait = llm_route_options.carry_wait_exclusion
+    def spy_carry_wait(w, *a, **kw):
+        res = orig_carry_wait(w, *a, **kw)
+        carried_before_pop.append("w-r15-4" in (getattr(w, "_unsettled_wait_exits", None) or {}))
+        return res
+    monkeypatch.setattr(llm_route_options, "carry_wait_exclusion", spy_carry_wait)
+    custody_owed.drain()
+    assert carried_before_pop == [True] and "w-r15-4" not in (getattr(owner, "_unsettled_wait_exits", None) or {})
+    assert compatible_profiles.carried_excluded_pin(ctx4, "vision", (MODEL, False), acting=False) is not None
+    monkeypatch.setattr(owner, "mutate_row", orig_mutate)
+    monkeypatch.setattr(llm_route_options, "carry_wait_exclusion", orig_carry_wait)
+
+    # P1-5: Sibling Vision Y completing on same A/account-a while X is inside context.wait never clears X's exclusion.
+    ctx5 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx5
+    owner._unsettled_wait_exits = {"w-r15-5": {
+        "wait_id": "w-r15-5", "role": "vision", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": False,
+    }}
+    vis_busy5 = [True]
+    row_vis_5 = {**row_vis_4, "wait_id": "w-r15-5"}
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if vis_busy5[0] else {"w-r15-5": dict(row_vis_5)})
+    x_waiting, y_done = threading.Event(), threading.Event()
+    x_sends, x_polls, y_sends = [], [], []
+    def cat5(src, profile=None, **_k):
+        x_polls.append(profile)
+        x_waiting.set()
+        y_done.wait(timeout=5.0)
+        return {"source": src, "credentialProfileId": profile or "", "models": [{"id": "exact-model"}]}
+    monkeypatch.setattr(client, "claudexor_model_catalog", cat5)
+    @model_wait.model_waitable()
+    def vis_call5(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+                  follow_settings_slot=False, tag="X", model_poll_control=None, wait_for_resources=True):
+        wire, _ = llm_substitution.send_account(
+            {"source": "codex", "usage_model": model, "resolved_model": "exact-model"}, [],
+            {"model_role": model_role, "model_account_override": model_account_override})
+        pin = wire.get("profileId", "")
+        if tag == "Y":
+            y_sends.append(pin)
+            return {"wire": wire}, {"claudexor": {"requested_profile": pin}}
+        x_sends.append(pin)
+        if len(x_sends) == 1:
+            vis_busy5[0] = False
+            err = ClaudexorModelError(
+                {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+                route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": "account-a"})
+            err.status_code, err.provider_response_received, err.requested_profile = 429, True, "account-a"
+            err.physical_attempt_capture = SimpleNamespace(state="released", model=MODEL)
+            raise err
+        return {"wire": wire}, {"claudexor": {"requested_profile": pin}}
+    def run_y():
+        assert x_waiting.wait(timeout=5.0)
+        with model_wait.operation_wait_scope(owner):
+            vis_call5(client, model=MODEL, use_local=False, model_role="vision", follow_settings_slot=False, tag="Y")
+        y_done.set()
+    ty = threading.Thread(target=run_y)
+    ty.start()
+    with model_wait.operation_wait_scope(owner):
+        vis_call5(client, model=MODEL, use_local=False, model_role="vision", follow_settings_slot=False, tag="X")
+    ty.join(timeout=5.0)
+    assert x_sends == ["account-a", "account-a"] and y_sends == ["account-a"] and all(p == "account-a" for p in x_polls)
+
+    # P1-6: Two Vision exclusions on different destinations (A and C) coexist without overwriting each other.
+    ctx6 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx6
+    row_a = {**row_vis_4, "wait_id": "w-a"}
+    row_c = {"wait_id": "w-c", "state": "waiting", "role": "vision",
+             "saved_request_id": "req-c", "_mail_write_unconfirmed": "req-c",
+             "pending_action": {"request_id": "req-c", "action": "switch", "model": replacement_c,
+                                "use_local": False, "credential_profile_id": "account-b"}}
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-a": dict(row_a), "w-c": dict(row_c)})
+    owner._unsettled_wait_exits = {
+        "w-a": {"wait_id": "w-a", "role": "vision", "route": [MODEL, False], "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": False},
+        "w-c": {"wait_id": "w-c", "role": "vision", "route": [replacement_c, False], "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": False},
+    }
+    with model_wait.operation_wait_scope(owner):
+        p6a, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+        assert str(p6a) == "account-a" and llm_route_options.send_account_pin("vision", MODEL, p6a) == "account-a"
+        monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_c)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-b"}))
+        p6c, _ = llm_route_options.route_projection_pin(owner, "vision", replacement_c, False, None, round_wake=False, follow_settings=False)
+        assert str(p6c) == "account-c" and llm_route_options.send_account_pin("vision", replacement_c, p6c) == "account-c"
+
+    # P1-7: Multiple unreadable StoreBusy Vision waits block conflicting intents until readable, then keep each pin intact.
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    ctx7 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx7
+    owner._unsettled_wait_exits = {
+        "w-b1": {"wait_id": "w-b1", "role": "vision", "route": [MODEL, False], "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": False},
+    }
+    with model_wait.operation_wait_scope(owner):
+        prov7a, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+        assert str(prov7a) == "account-a" and getattr(prov7a, "unsettled_provisional", False)
+        owner._unsettled_wait_exits["w-b2"] = {"wait_id": "w-b2", "role": "vision", "route": [MODEL, False], "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": False}
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err7a:
+            llm_route_options.send_account_pin("vision", MODEL, prov7a)
+        assert err7a.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+        monkeypatch.setattr(owner, "read_rows", lambda: {
+            "w-b1": {"wait_id": "w-b1", "role": "vision", "state": "resolved", "_unapplied_exclusion": [["vision", MODEL, False, "account-b"]]},
+            "w-b2": {"wait_id": "w-b2", "role": "vision", "state": "resolved", "_unapplied_exclusion": [["vision", MODEL, False, "account-d"]]},
+        })
+        assert llm_route_options.send_account_pin("vision", MODEL, prov7a) == "account-a"
+    owner._unsettled_wait_exits.clear()
+
+    # P1-8: replacement_account re-checks Retry-After hold when substituting adopted account-a!
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r15-8": {
+        "wait_id": "w-r15-8", "state": "waiting", "role": "fallback:0",
+        "saved_request_id": "req-r15-8", "_mail_write_unconfirmed": "req-r15-8",
+        "pending_action": {"request_id": "req-r15-8", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-d"},
+    }})
+    ctx8 = SimpleNamespace(
+        task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner,
+        context_fit_plan=SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin="account-a"),
+        _unsettled_wait_exits={"w-r15-8": {
+            "wait_id": "w-r15-8", "role": "fallback:0", "route": [replacement_c, False],
+            "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True,
+        }})
+    owner.tool_context = ctx8
+    usage8 = {"execution_id": "exec-r15", "llm_call_refs": [{
+        "round_id": "exec-r15:round:1", "model": MODEL, "use_local": False,
+        "requested_profile": "account-a",
+        "failure_code": "rate_limit", "retry_after_until_ts": time.time() + 120.0,
+    }]}
+    call8 = SimpleNamespace(active_model=MODEL, active_use_local=False, tools=SimpleNamespace(_ctx=ctx8),
+                            checked_account=None, accumulated_usage=usage8, round_idx=1)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as exc8:
+            failure_classification.replacement_account(call8, "fallback:0", None, route=(MODEL, False))
+        assert exc8.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+
+def test_r16_all_eight_regressions(live_wait, monkeypatch):
+    """R16 regressions:
+    (1) _reconcile_lock unifies onto TaskModelWait.lock (zero deadlock between _settle_canonical & continuation_state);
+    (2) Same-model sibling Vision waits (A excl B, C excl D) keep A on A when both become readable, never switch A->C;
+    (3) Busy provisional wait matching an already-excluded account (D) and mutually-excluding Vision waits ({D, A}) refuse;
+    (4) Nested Vision caption inside forced Main acting_forced_call_scope stays helper-scoped and avoids excluded D;
+    (5) Ordinary/reprepare/manual-retry sends never switch onto a busy wait account with an active Retry-After hold;
+    (6) Concurrent carry_excluded_pin calls serialize atomically without losing either exclusion;
+    (7) Sibling Vision wait-card Switch never clears waiting sibling X's exclusion or causes X to poll/send excluded D;
+    (8) resolve_wait_exit protects concurrent callers before _publish retries, and deferred helper clears retire cleanly."""
+    import contextvars, copy, threading, time
+    from ouroboros import (
+        compatible_profiles, config, custody_owed, failure_classification, llm_route_options, llm_substitution,
+        route_choice, window_learning,
+    )
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    orig_read, orig_pub, orig_mutate = owner.read_rows, owner._publish, owner.mutate_row
+
+    def item(wid, acct, m=MODEL, role="vision", act=False):
+        return {"wait_id": wid, "role": role, "route": [m, False], "account_intent": acct,
+                "from_settings": True, "restore_none": True, "round_wake": act}
+
+    def resolved_row(acct, m=MODEL, role="vision"):
+        return {"state": "resolved", "_unapplied_exclusion": [[role, m, False, acct]]}
+
+    def send_wire(pin, model=MODEL, role="vision"):
+        return llm_substitution.send_account(
+            {"source": "codex", "usage_model": model, "resolved_model": model.split("=")[-1]}, [],
+            {"model_role": role, "model_account_override": pin})[0]
+
+    # 1. Unified RLock: _settle_canonical and continuation_state run concurrently with zero lock inversion.
+    assert compatible_profiles._reconcile_lock(owner) is owner.lock
+    ctx1 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx1
+    assert compatible_profiles._reconcile_lock(ctx1) is owner.lock
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    row1 = {"wait_id": "w-r16-1", "state": "waiting", "role": "vision", "task_attempt": owner.attempt,
+            "saved_request_id": "req-1", "pending_action": {"request_id": "req-1", "action": "switch",
+            "model": MODEL, "use_local": False, "credential_profile_id": "account-d"}}
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: fn(dict(row1)))
+    compatible_profiles.resolve_wait_exit(
+        owner, "w-r16-1", dict(row1), "vision", True,
+        {"model": MODEL, "use_local": False, "model_role": "vision"}, "account-a", (), "task_cancelled", round_wake=False)
+    th1 = threading.Thread(target=custody_owed.drain)
+    th1.start()
+    snap1 = owner.continuation_state()
+    th1.join(timeout=5.0)
+    assert not th1.is_alive() and isinstance(snap1, dict)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "mutate_row", orig_mutate)
+
+    # 2. Same-model sibling Vision waits (A excl B, C excl D) keep Call 1 on A when both rows become readable.
+    ctx2 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx2
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    with model_wait.operation_wait_scope(owner):
+        owner._unsettled_wait_exits = {"w1": item("w1", "account-a")}
+        a_prov, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+        assert str(a_prov) == "account-a" and getattr(a_prov, "unsettled_provisional", False)
+        owner._unsettled_wait_exits["w2"] = item("w2", "account-c")
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err2_busy:
+            send_wire(a_prov)
+        assert err2_busy.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        monkeypatch.setattr(owner, "read_rows", lambda: {"w1": resolved_row("account-b"), "w2": resolved_row("account-d")})
+        assert send_wire(a_prov) == {"mode": "pin", "profileId": "account-a"}
+        # 3a. Subsequent busy wait with already-excluded account-d is rejected rather than dispatched.
+        owner._unsettled_wait_exits = {"w3": item("w3", "account-d")}
+        monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-e"}))
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+        # 3b. Mutual exclusions (w1: A excl D; w2: D excl A) preserve BOTH {D, A} and reject excluded Settings A.
+        ctx3 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+        owner.tool_context = ctx3
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+        owner._unsettled_wait_exits = {"w1": item("w1", "account-a"), "w2": item("w2", "account-d")}
+        monkeypatch.setattr(owner, "read_rows", lambda: {"w1": resolved_row("account-d"), "w2": resolved_row("account-a")})
+        slots3 = {s[3] for s in compatible_profiles.exclusion_slots(compatible_profiles.carried_ignored_slot(ctx3, "vision", acting=False))}
+        assert slots3 == {"account-a", "account-d"}
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            send_wire(None)
+
+    # 4. Nested Vision caption inside forced Main acting_forced_call_scope stays helper-scoped and avoids excluded D.
+    ctx4 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx4
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    owner._unsettled_wait_exits = {"w4": item("w4", "account-a")}
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w4": resolved_row("account-d")})
+    with model_wait.operation_wait_scope(owner):
+        forced_main = SimpleNamespace(model_role="main", active_model="openrouter/primary", tools=SimpleNamespace(_ctx=ctx4), accumulated_usage={}, round_idx=1)
+        with compatible_profiles.acting_forced_call_scope(ctx=forced_main):
+            def nested_vision():
+                assert compatible_profiles.is_acting_round_call("vision") is False
+                assert compatible_profiles.is_acting_round_call("main") is True
+                p4, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=compatible_profiles.is_acting_round_call("vision"))
+                return str(p4), send_wire(p4)
+            assert contextvars.copy_context().run(nested_vision) == ("account-a", {"mode": "pin", "profileId": "account-a"})
+
+    # 5. Ordinary send / replacement_account / manual_retry never switch to busy account-c under active Retry-After hold.
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+    ctx5 = SimpleNamespace(task_metadata={}, active_model=MODEL, active_use_local=False,
+                           route_choice=route_choice.explicit("switch_model"), model_wait_context=owner)
+    owner.tool_context = ctx5
+    usage5 = {"execution_id": "exec-r16-5", "llm_call_refs": [{
+        "round_id": "exec-r16-5:round:1", "model": MODEL, "use_local": False, "requested_profile": "account-c",
+        "failure_code": "rate_limit", "retry_after_until_ts": time.time() + 120.0,
+    }]}
+    call5 = SimpleNamespace(tools=SimpleNamespace(_ctx=ctx5), model_role="main", active_model=MODEL,
+                            active_use_local=False, accumulated_usage=usage5, round_idx=1,
+                            checked_account=None, defer_resource_wait=None)
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    owner._unsettled_wait_exits = {"w5": item("w5", "account-c", role="main", act=True)}
+    with model_wait.operation_wait_scope(owner), owner.register_reprepare("main", lambda k: k, owner_model_wake=True):
+        # 5a. Unreadable busy wait on held C takes precedence over older carried A at bind_send (never sending held C);
+        #     and if busy wait appears after bind_send + Settings moves D->E, send_wire also wakes (never sending held C)!
+        compatible_profiles.carry_excluded_pin(
+            ctx5, "main", (MODEL, False),
+            llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True,
+                                           ignored_slot=("main", MODEL, False, "account-d")), acting=True)
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err5a_busy:
+            window_learning.bind_send(call5, None)
+        assert err5a_busy.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        owner._unsettled_wait_exits.clear(); owner._unsettled_busy_entries = {}; ctx5._unsettled_busy_entries = {}
+        r5, a5 = window_learning.bind_send(call5, None)
+        opts5 = failure_classification.continuation_send_options(call5, r5, a5, ordinary=True)
+        pin5 = opts5["acting_account"](MODEL, False, r5, opts5["model_account_override"])
+        owner._unsettled_wait_exits = {"w5": item("w5", "account-c", role="main", act=True)}
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-e"}))
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            send_wire(pin5, role="main")
+        # 5b. manual_retry_kwargs provisional A -> replacement_account -> route_projection_pin must wake, NEVER send held C!
+        compatible_profiles.clear_carried_excluded_pin(ctx5, reconcile=False)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+        m_pin = llm_route_options.manual_retry_kwargs(
+            owner, "main", "main", True, {"model": MODEL, "model_role": "main", "use_local": False},
+            "account-a", (), {})["model_account_override"]
+        rep5 = failure_classification.replacement_account(call5, "main", m_pin, route=(MODEL, False))
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.route_projection_pin(owner, "main", MODEL, False, rep5, round_wake=True, follow_settings=True)
+    owner._unsettled_wait_exits.clear()
+
+    # 6. Concurrent carry_excluded_pin calls serialize atomically without losing either exclusion.
+    ctx6 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx6
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    start6 = threading.Barrier(2, timeout=5.0)
+    def carry_worker(acct):
+        start6.wait()
+        with model_wait.operation_wait_scope(owner), compatible_profiles.helper_call_scope(owner, {"model_role": "vision"}):
+            llm_route_options.carry_wait_exclusion(
+                owner, "vision", True, {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False},
+                "account-a", ("vision", MODEL, False, acct), round_wake=False)
+    ths6 = [threading.Thread(target=carry_worker, args=(acct,)) for acct in ("account-d", "account-b")]
+    for t in ths6: t.start()
+    for t in ths6: t.join(timeout=5.0)
+    assert {s[3] for s in compatible_profiles.exclusion_slots(compatible_profiles.carried_ignored_slot(ctx6, "vision", acting=False))} == {"account-b", "account-d"}
+
+    # 7. Sibling Vision Switch to C/account-c never clears waiting sibling X's exclusion or lets X poll/send excluded D.
+    ctx7 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx7
+    owner.overrides.clear(); owner.waits.clear()
+    owner._unsettled_wait_exits = {"w7": item("w7", "account-a")}
+    db7 = {"w7": resolved_row("account-d")}
+    monkeypatch.setattr(owner, "read_rows", lambda: copy.deepcopy(db7))
+    monkeypatch.setattr(owner, "_publish", lambda row, **kw: None)
+    kw7 = {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False}
+    with model_wait.operation_wait_scope(owner), compatible_profiles.helper_call_scope(owner, kw7):
+        x7, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+        kw7["model_account_override"] = x7
+        assert llm_route_options.select_poll_pin(owner, "X", "vision", "vision", True, MODEL, False, x7, "account-a", {}, ())[2] == ("account-a",)
+        with compatible_profiles.helper_call_scope(owner, kw7):
+            act7 = {"request_id": "req-y", "action": "switch", "model": replacement_c, "use_local": False, "credential_profile_id": "account-c", "persist_role": False}
+            llm_route_options.apply_wait_action(owner, {"_action": act7}, "vision", "vision", True, {**kw7, "model": replacement_c}, "account-c", (), Exception())
+        watch7 = route_choice.wait_watch_entry(owner, "vision", MODEL, False, round_wake=False, follow_settings=False)
+        _, ig7, live7 = llm_route_options.select_poll_pin(owner, "X", "vision", "vision", True, MODEL, False, x7, "account-a", {}, ())
+        assert live7 == ("account-a",)
+        passive7, _, _, kig7, keep7 = llm_route_options.confirm_catalog_retry(owner, "X", "vision", watch7, "vision", True, MODEL, False, live7[0], account_intent="account-a", ignored_slot=ig7)
+        assert passive7 == "resource_available" and keep7 is True
+        out7 = llm_route_options.finish_wait_retry(owner, "vision", True, kw7, live7[0], keep7, kig7, False, round_wake=False)
+        assert send_wire(out7["model_account_override"]) == {"mode": "pin", "profileId": "account-a"}
+    owner.overrides.clear()
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+
+    # 8. resolve_wait_exit protects concurrent callers before _publish retries; deferred helper clears retire cleanly.
+    ctx8 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx8
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    paused8, rel8 = threading.Event(), threading.Event()
+    def slow_pub(*_a, **_k):
+        if not paused8.is_set(): paused8.set(); rel8.wait(timeout=5.0)
+        raise StoreBusy("busy")
+    monkeypatch.setattr(owner, "_publish", slow_pub)
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: fn(dict(row1)))
+    th8 = threading.Thread(target=lambda: compatible_profiles.resolve_wait_exit(
+        owner, "w-r16-8", dict(row1, wait_id="w-r16-8"), "vision", True,
+        {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False},
+        "account-a", ("vision", MODEL, False, "account-d"), "task_cancelled", round_wake=False))
+    th8.start(); assert paused8.wait(timeout=5.0)
+    with model_wait.operation_wait_scope(owner):
+        try:
+            p8, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+            assert str(p8) == "account-a" and send_wire(None) == {"mode": "pin", "profileId": "account-a"}
+        finally:
+            rel8.set()
+        th8.join(timeout=5.0)
+        custody_owed.drain()
+    # Deferred helper clears: Call 1 on M finishes while Call 2 on C is active; after Call 2 finishes, no stale M exclusion remains!
+    ctx8b = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx8b
+    owner._unsettled_wait_exits.clear()
+    with model_wait.operation_wait_scope(owner):
+        with compatible_profiles.helper_call_scope(owner, {"model_role": "vision", "model": replacement_c}):
+            with compatible_profiles.helper_call_scope(owner, {"model_role": "vision", "model": MODEL}):
+                llm_route_options.carry_wait_exclusion(owner, "vision", True, {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False}, "account-a", ("vision", MODEL, False, "account-d"), round_wake=False)
+                llm_route_options.finish_chat_route(owner, {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": compatible_profiles.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True, acting_pin=False)}, {"model": MODEL, "role": "vision", "credential_profile_id": "account-a"}, {})
+            monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_c)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-b"}))
+            llm_route_options.carry_wait_exclusion(owner, "vision", True, {"model": replacement_c, "use_local": False, "model_role": "vision", "follow_settings_slot": False}, "account-c", ("vision", replacement_c, False, "account-b"), round_wake=False)
+            llm_route_options.finish_chat_route(owner, {"model": replacement_c, "use_local": False, "model_role": "vision", "model_account_override": compatible_profiles.settings_pin("account-c", (replacement_c, False, "account-c"), restore_none=True, acting_pin=False)}, {"model": replacement_c, "role": "vision", "credential_profile_id": "account-c"}, {})
+        assert compatible_profiles.carried_ignored_slot(ctx8b, "vision", acting=False) == ()
+        monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+        assert send_wire(None) == {"mode": "pin", "profileId": "account-d"}
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "mutate_row", orig_mutate)
+
+
+def test_r17_all_five_regressions(live_wait, monkeypatch):
+    """R17 regressions:
+    (1) Logical helper call rebinding A->A(excl D)->C retires its original A exclusion on completion so fresh D works;
+    (2) Unrelated busy wait never substitutes C for probe-approved PrimaryContinuationRetry A or Settings-derived Vision A;
+    (3) Successful _publish stamps _unapplied_exclusion atomically so concurrent callers during event_queue.put stay on A;
+    (4) Sibling Switch landing between prepare() and route_projection_pin(account=None) never bypasses X's exclusion;
+    (5) owner_wait.continuation_state serializes carried pins under the shared RLock cleanly during concurrent drain()."""
+    import copy, queue as queue_mod, threading
+    from ouroboros import (
+        compatible_profiles, config, custody_owed, failure_classification, llm_route_options, llm_substitution,
+        loop_transport, owner_wait, route_choice, window_learning,
+    )
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    orig_read, orig_pub, orig_mutate = owner.read_rows, owner._publish, owner.mutate_row
+
+    def send_wire(pin, model=MODEL, role="vision"):
+        return llm_substitution.send_account(
+            {"source": "codex", "usage_model": model, "resolved_model": model.split("=")[-1]}, [],
+            {"model_role": role, "model_account_override": pin})[0]
+
+    # 1. Logical helper call rebinding A -> A (excl D) -> C retires A's exclusion on completion; fresh call on D sends D.
+    ctx1 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx1
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    sends1 = []
+    planted1 = [False]
+
+    def pub1(row, **kw):
+        res = orig_pub(row, **kw)
+        if not kw.get("resolution") and not planted1[0]:
+            planted1[0] = True
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+            owner.mutate_row(row["wait_id"], lambda prev: {
+                **(prev or row), "saved_request_id": "req-r17-1", "_mail_write_unconfirmed": "req-r17-1",
+                "pending_action": {"request_id": "req-r17-1", "action": "switch", "model": MODEL,
+                                   "use_local": False, "credential_profile_id": "account-d"}})
+        return res
+
+    monkeypatch.setattr(owner, "_publish", pub1)
+    monkeypatch.setattr(client, "claudexor_model_catalog",
+                        lambda src, profile=None, **_k: {"source": src, "credentialProfileId": profile or "", "models": [{"id": "exact-model"}]})
+
+    @model_wait.model_waitable()
+    def vis1(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+             follow_settings_slot=True, model_poll_control=None, wait_for_resources=True):
+        pin = send_wire(model_account_override, model)["profileId"]
+        sends1.append(pin)
+        if len(sends1) <= 2:
+            if len(sends1) == 2:
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+            err = ClaudexorModelError(
+                {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+                route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": pin})
+            err.status_code, err.provider_response_received, err.requested_profile = 429, True, pin
+            err.physical_attempt_capture = SimpleNamespace(state="released", model=model)
+            raise err
+        return {"ok": True}, {"claudexor": {"requested_profile": pin}}
+
+    with model_wait.operation_wait_scope(owner):
+        vis1(client, model=MODEL)
+        assert not getattr(owner, "_active_helper_calls", {})
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+        vis1(client, model=MODEL)
+    assert sends1 == ["account-a", "account-a", "account-c", "account-d"]
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+
+    # 2a. Probe-approved PrimaryContinuationRetry account A is never replaced by unrelated busy Main wait C.
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    ctx2 = SimpleNamespace(task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+                           active_model=MODEL, active_use_local=False,
+                           primary_route={"role": "main", "model": MODEL, "use_local": False},
+                           model_wait_context=owner)
+    owner.tool_context = ctx2
+    owner._unsettled_wait_exits = {"w-r17-2c": {
+        "wait_id": "w-r17-2c", "role": "main", "route": [MODEL, False], "account_intent": "account-c",
+        "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r17-2c": {"state": "waiting", "role": "main"}})
+    with model_wait.operation_wait_scope(owner):
+        probe2 = failure_classification.live_retry_binding((MODEL, False, "account-a"))
+        ep2 = loop_transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", started_monotonic=0.0,
+                                                  continuation_granted=True, probe_binding=probe2)
+        call2 = SimpleNamespace(model_role="main", active_model=MODEL, active_use_local=False,
+                                tools=SimpleNamespace(_ctx=ctx2), checked_account=None,
+                                transport_continuation=ep2, accumulated_usage={}, round_idx=1)
+        r2, a2 = window_learning.bind_send(call2, None)
+        opts2 = failure_classification.continuation_send_options(call2, r2, a2, ordinary=True)
+        checked2 = opts2["continuation_retry"].attempt_account(MODEL, False, r2, None)
+        assert str(checked2) == "account-a"
+        monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            send_wire(checked2, role="main")
+        # 2b. Settings-derived Vision pin A is never replaced by unrelated busy Vision wait C either.
+        owner._unsettled_wait_exits = {"w-r17-2v": {
+            "wait_id": "w-r17-2v", "role": "vision", "route": [MODEL, False], "account_intent": "account-c",
+            "from_settings": True, "restore_none": True, "round_wake": False,
+        }}
+        vis_pin_a = compatible_profiles.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True, acting_pin=False)
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            send_wire(vis_pin_a, role="vision")
+    owner._unsettled_wait_exits.clear()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # 3. Successful _publish stamps _unapplied_exclusion atomically so concurrent callers during event_queue.put stay on A.
+    ctx3 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx3
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    db3 = {"w-r17-3": {
+        "wait_id": "w-r17-3", "task_attempt": owner.attempt, "model_wait_owner_id": owner.owner_id,
+        "state": "waiting", "role": "vision", "model": MODEL, "source": "codex", "auto_continue": True,
+        "reason": "quota", "saved_request_id": "req-r17-3", "_mail_write_unconfirmed": "req-r17-3",
+        "pending_action": {"request_id": "req-r17-3", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-d"},
+    }}
+    def mut3(wid, fn):
+        val = fn(copy.deepcopy(db3.get(wid)))
+        if val is not None: db3[wid] = val
+        return copy.deepcopy(db3.get(wid))
+    entered_q3, release_q3 = threading.Event(), threading.Event()
+    class GateQ(queue_mod.Queue):
+        def put(self, item, *a, **kw):
+            entered_q3.set(); release_q3.wait(timeout=5.0); super().put(item, *a, **kw)
+    orig_q = owner.event_queue
+    owner.event_queue = GateQ()
+    monkeypatch.setattr(owner, "mutate_row", mut3)
+    monkeypatch.setattr(owner, "read_rows", lambda: copy.deepcopy(db3))
+    local_row3 = {"wait_id": "w-r17-3", "task_attempt": owner.attempt, "model_wait_owner_id": owner.owner_id,
+                  "state": "waiting", "role": "vision", "model": MODEL, "source": "codex", "auto_continue": True, "reason": "quota"}
+    th3 = threading.Thread(target=lambda: compatible_profiles.resolve_wait_exit(
+        owner, "w-r17-3", local_row3, "vision", True,
+        {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False},
+        "account-a", (), "deadline", round_wake=False))
+    th3.start(); assert entered_q3.wait(timeout=5.0)
+    with model_wait.operation_wait_scope(owner):
+        try:
+            p3_during, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+            assert str(p3_during) == "account-a" and send_wire(p3_during) == {"mode": "pin", "profileId": "account-a"}
+        finally:
+            release_q3.set()
+        th3.join(timeout=5.0)
+        p3_after, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+        assert str(p3_after) == "account-a" and send_wire(p3_after) == {"mode": "pin", "profileId": "account-a"}
+    owner.event_queue = orig_q
+    monkeypatch.setattr(owner, "mutate_row", orig_mutate)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # 4. Sibling Switch landing between prepare() and route_projection_pin(account=None) never bypasses X's exclusion.
+    ctx4 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx4
+    owner.overrides.clear(); owner.waits.clear()
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    compatible_profiles.carry_excluded_pin(
+        ctx4, "vision", (MODEL, False),
+        compatible_profiles.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True,
+                                         ignored_slot=("vision", MODEL, False, "account-d")), acting=False)
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: None)
+    kw4 = {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False}
+    with model_wait.operation_wait_scope(owner), compatible_profiles.helper_call_scope(owner, kw4):
+        with compatible_profiles.helper_call_scope(owner, kw4):
+            act4 = {"request_id": "req-r17-4", "action": "switch", "model": replacement_c,
+                    "use_local": False, "credential_profile_id": "account-c", "persist_role": False}
+            llm_route_options.apply_wait_action(owner, {"_action": act4}, "vision", "vision", True, {**kw4, "model": replacement_c}, "account-c", (), Exception())
+        p4, origin4 = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+        assert str(p4) == "account-a" and origin4 == (MODEL, False, "account-a")
+        assert send_wire(p4) == {"mode": "pin", "profileId": "account-a"}
+    owner.overrides.clear()
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+
+    # 5. owner_wait.continuation_state serializes carried pins under shared RLock cleanly during concurrent drain().
+    ctx5 = SimpleNamespace(task_id="t-r17-5", task_metadata={}, active_model=MODEL, active_use_local=False,
+                           active_effort="medium", active_context_mode="max", model_wait_context=owner,
+                           route_choice=route_choice.explicit("switch_model"))
+    owner.tool_context = ctx5
+    compatible_profiles.carry_excluded_pin(
+        ctx5, "main", (MODEL, False),
+        compatible_profiles.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True,
+                                         ignored_slot=("main", MODEL, False, "account-b")), acting=True)
+    row5 = {"wait_id": "w-r17-5", "state": "waiting", "role": "vision", "task_attempt": owner.attempt,
+            "model_wait_owner_id": owner.owner_id, "saved_request_id": "req-r17-5",
+            "pending_action": {"request_id": "req-r17-5", "action": "switch", "model": MODEL,
+                               "use_local": False, "credential_profile_id": "account-d"}}
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: fn(dict(row5)))
+    compatible_profiles.resolve_wait_exit(
+        owner, "w-r17-5", dict(row5), "vision", True,
+        {"model": MODEL, "use_local": False, "model_role": "vision"}, "account-a", (), "task_cancelled", round_wake=False)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r17-5": dict(row5)})
+    ser_calls, orig_ser = [0], compatible_profiles._serialize_slot_list
+    drain_started = threading.Event()
+    drain_err = []
+    def drain_worker():
+        try: custody_owed.drain()
+        except Exception as e: drain_err.append(e)
+    drain_th = threading.Thread(target=drain_worker)
+    def spy_ser(slot):
+        ser_calls[0] += 1
+        if ser_calls[0] == 2 and not drain_started.is_set():
+            drain_started.set(); drain_th.start(); threading.Event().wait(0.05)
+        return orig_ser(slot)
+    monkeypatch.setattr(compatible_profiles, "_serialize_slot_list", spy_ser)
+    snap5 = owner_wait.continuation_state(ctx5, [], {}, {}, 1, [], set())
+    drain_th.join(timeout=5.0)
+    assert not drain_err and "main" in snap5.get("carried_excluded_pins", {})
+    monkeypatch.setattr(compatible_profiles, "_serialize_slot_list", orig_ser)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+    monkeypatch.setattr(owner, "mutate_row", orig_mutate)
+
+
+def test_r18_all_seven_regressions(live_wait, monkeypatch, tmp_path):
+    """R18 regressions:
+    (1) Probe-approved provisional continuation A never switches to conflicting carried account C when Settings moves to D;
+    (2) Deferred settlement drained by Vision Y on model N never assigns Vision X's M/A exclusion to Y;
+    (3) Earlier successful sibling Y's deferred clear (max_gen) never deletes X's newer M/A exclusion;
+    (4) helper_call_scope wraps prepare() so a sibling Switch right after prepare() sees active count == 2;
+    (5) Passive wait resolution stages unsettled metadata before _publish so concurrent callers during reconcile_exclusion stay on A;
+    (6) apply_wait_action installs overrides/recipients and inspects waits under waiter.lock without RuntimeError;
+    (7) Mutually-excluding acting Main waits (A excl D, D excl A) preserve BOTH {A, D} in memory and serialized state."""
+    import threading
+    from ouroboros import (
+        compatible_profiles, config, failure_classification, llm_route_options, llm_substitution,
+        loop_transport, route_choice, window_learning,
+    )
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    orig_read, orig_pub, orig_mutate = owner.read_rows, owner._publish, owner.mutate_row
+
+    def send_wire(pin, model=MODEL, role="vision"):
+        return llm_substitution.send_account(
+            {"source": "codex", "usage_model": model, "resolved_model": model.split("=")[-1]}, [],
+            {"model_role": role, "model_account_override": pin})[0]
+
+    # 1. Probe-approved provisional continuation A never switches to conflicting carried C when Settings moves to D.
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    ctx1 = SimpleNamespace(task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+                           active_model=MODEL, active_use_local=False,
+                           primary_route={"role": "main", "model": MODEL, "use_local": False},
+                           model_wait_context=owner)
+    owner.tool_context = ctx1
+    compatible_profiles.carry_excluded_pin(
+        ctx1, "main", (MODEL, False),
+        compatible_profiles.settings_pin("account-c", (MODEL, False, "account-c"), restore_none=True,
+                                         ignored_slot=("main", MODEL, False, "account-d")), acting=True)
+    owner._unsettled_wait_exits = {"w-r18-1": {
+        "wait_id": "w-r18-1", "role": "main", "route": [MODEL, False], "account_intent": "account-a",
+        "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    with model_wait.operation_wait_scope(owner):
+        probe1 = failure_classification.live_retry_binding((MODEL, False, "account-a"))
+        ep1 = loop_transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", started_monotonic=0.0,
+                                                  continuation_granted=True, probe_binding=probe1)
+        call1 = SimpleNamespace(model_role="main", active_model=MODEL, active_use_local=False,
+                                tools=SimpleNamespace(_ctx=ctx1), checked_account=None,
+                                transport_continuation=ep1, accumulated_usage={}, round_idx=1)
+        r1, a1 = window_learning.bind_send(call1, None)
+        opts1 = failure_classification.continuation_send_options(call1, r1, a1, ordinary=True)
+        checked1 = opts1["continuation_retry"].attempt_account(MODEL, False, r1, None)
+        assert str(checked1) == "account-a"
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+        p1, _ = llm_route_options.route_projection_pin(owner, "main", MODEL, False, checked1, round_wake=True)
+        assert str(p1) == "account-a" and send_wire(p1, role="main") == {"mode": "pin", "profileId": "account-a"}
+    owner._unsettled_wait_exits.clear()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # 2. Deferred settlement drained by Vision Y on model N never transfers Vision X's M/A exclusion ownership to Y.
+    ctx2 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx2
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    row2 = {"wait_id": "w-r18-2", "state": "waiting", "role": "vision", "task_attempt": owner.attempt,
+            "model_wait_owner_id": owner.owner_id, "saved_request_id": "req-r18-2",
+            "pending_action": {"request_id": "req-r18-2", "action": "switch", "model": MODEL,
+                               "use_local": False, "credential_profile_id": "account-d"}}
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: fn(dict(row2)))
+    compatible_profiles.resolve_wait_exit(
+        owner, "w-r18-2", dict(row2), "vision", True,
+        {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False},
+        "account-a", (), "deadline", round_wake=False)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r18-2": dict(row2)})
+    with model_wait.operation_wait_scope(owner):
+        with compatible_profiles.helper_call_scope(owner, {"model_role": "vision", "model": replacement_c}):
+            pin_y = compatible_profiles.settings_pin("account-c", (replacement_c, False, "account-c"), restore_none=True, acting_pin=False)
+            llm_route_options.route_projection_pin(owner, "vision", replacement_c, False, pin_y, round_wake=False, follow_settings=False)
+            llm_route_options.finish_chat_route(
+                owner, {"model": replacement_c, "use_local": False, "model_role": "vision", "model_account_override": pin_y},
+                {"model": replacement_c, "role": "vision", "credential_profile_id": "account-c"}, {})
+        # X's M/A exclusion must still stand after Y finished!
+        assert send_wire(None, model=MODEL, role="vision") == {"mode": "pin", "profileId": "account-a"}
+    monkeypatch.setattr(owner, "mutate_row", orig_mutate)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # 3. Earlier successful sibling Y's deferred clear (max_gen) never deletes X's newer M/A exclusion.
+    ctx3 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx3
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: None)
+    with model_wait.operation_wait_scope(owner):
+        with compatible_profiles.helper_call_scope(owner, {"model_role": "vision", "model": MODEL}):
+            with compatible_profiles.helper_call_scope(owner, {"model_role": "vision", "model": MODEL}):
+                pin_ya = compatible_profiles.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True, acting_pin=False)
+                llm_route_options.finish_chat_route(
+                    owner, {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": pin_ya},
+                    {"model": MODEL, "role": "vision", "credential_profile_id": "account-a"}, {})
+            # X now creates a newer M/A exclusion AFTER Y finished!
+            row3 = {"wait_id": "w-r18-3", "state": "waiting", "role": "vision", "task_attempt": owner.attempt,
+                    "model_wait_owner_id": owner.owner_id, "saved_request_id": "req-r18-3",
+                    "_mail_write_unconfirmed": "req-r18-3",
+                    "pending_action": {"request_id": "req-r18-3", "action": "switch", "model": MODEL,
+                                       "use_local": False, "credential_profile_id": "account-d"}}
+            compatible_profiles.resolve_wait_exit(
+                owner, "w-r18-3", dict(row3), "vision", True,
+                {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False},
+                "account-a", ("vision", MODEL, False, "account-d"), "deadline", round_wake=False)
+            assert send_wire(None, model=MODEL, role="vision") == {"mode": "pin", "profileId": "account-a"}
+        # Even after X's scope exits and replays Y's deferred clear, X's newer exclusion survives!
+        assert send_wire(None, model=MODEL, role="vision") == {"mode": "pin", "profileId": "account-a"}
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+
+    # 4. helper_call_scope wraps prepare() so sibling Y's Switch right after X's prepare() sees active count == 2.
+    ctx4 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx4
+    owner.overrides.clear(); owner.waits.clear()
+    compatible_profiles.carry_excluded_pin(
+        ctx4, "vision", (MODEL, False),
+        compatible_profiles.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True,
+                                         ignored_slot=("vision", MODEL, False, "account-d")), acting=False)
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: None)
+    x_prepared, y_switched = threading.Event(), threading.Event()
+    x_sent = []
+    @model_wait.model_waitable()
+    def vis4(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+             follow_settings_slot=False, model_poll_control=None, wait_for_resources=True):
+        x_sent.append(send_wire(model_account_override, model)["profileId"])
+        return {"ok": True}, {"claudexor": {"requested_profile": x_sent[-1]}}
+    orig_rpp = llm_route_options.route_projection_pin
+    def spy_rpp(ctx_w, role_w, m_w, l_w, acct_w, **kw):
+        if role_w == "vision" and m_w == MODEL and not x_prepared.is_set():
+            x_prepared.set(); y_switched.wait(timeout=5.0)
+        return orig_rpp(ctx_w, role_w, m_w, l_w, acct_w, **kw)
+    monkeypatch.setattr(llm_route_options, "route_projection_pin", spy_rpp)
+    def run_y4():
+        with model_wait.operation_wait_scope(owner), compatible_profiles.helper_call_scope(owner, {"model_role": "vision", "model": MODEL}):
+            assert x_prepared.wait(timeout=5.0)
+            act4 = {"request_id": "req-r18-4", "action": "switch", "model": replacement_c,
+                    "use_local": False, "credential_profile_id": "account-c", "persist_role": False}
+            llm_route_options.apply_wait_action(owner, {"_action": act4}, "vision", "vision", True,
+                                                {"model": replacement_c, "use_local": False, "model_role": "vision"}, "account-c", (), Exception())
+            y_switched.set()
+    ty4 = threading.Thread(target=run_y4); ty4.start()
+    with model_wait.operation_wait_scope(owner):
+        vis4(client, model=MODEL)
+    ty4.join(timeout=5.0)
+    monkeypatch.setattr(llm_route_options, "route_projection_pin", orig_rpp)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    assert x_sent == ["account-a"]
+    owner.overrides.clear()
+
+    # 5. Passive wait resolution stages unsettled metadata before _publish so concurrent callers at reconcile_exclusion stay on A.
+    ctx5 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx5
+    owner.waits.clear(); owner.overrides.clear()
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    planted5 = [False]
+    def pub5(row, **kw):
+        res = orig_pub(row, **kw)
+        if not kw.get("resolution") and not planted5[0]:
+            planted5[0] = True
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+            owner.mutate_row(row["wait_id"], lambda prev: {
+                **(prev or row), "saved_request_id": "req-r18-5", "_mail_write_unconfirmed": "req-r18-5",
+                "pending_action": {"request_id": "req-r18-5", "action": "switch", "model": MODEL,
+                                   "use_local": False, "credential_profile_id": "account-d"}})
+        return res
+    monkeypatch.setattr(owner, "_publish", pub5)
+    monkeypatch.setattr(client, "claudexor_model_catalog",
+                        lambda src, profile=None, **_k: {"source": src, "credentialProfileId": profile or "", "models": [{"id": "exact-model"}]})
+    paused5, release5 = threading.Event(), threading.Event()
+    orig_rec_ex = llm_route_options.reconcile_exclusion
+    def spy_rec_ex(*a, **kw):
+        if not paused5.is_set(): paused5.set(); release5.wait(timeout=5.0)
+        return orig_rec_ex(*a, **kw)
+    monkeypatch.setattr(llm_route_options, "reconcile_exclusion", spy_rec_ex)
+    err5 = ClaudexorModelError(
+        {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+        route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": "account-a"})
+    err5.status_code, err5.provider_response_received, err5.requested_profile = 429, True, "account-a"
+    err5.physical_attempt_capture = SimpleNamespace(state="released", model=MODEL)
+    wait5_out = []
+    def run_wait5():
+        with model_wait.operation_wait_scope(owner), compatible_profiles.helper_call_scope(owner, {"model_role": "vision", "model": MODEL}):
+            wait5_out.append(owner.wait(client, err5, {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False}))
+    tw5 = threading.Thread(target=run_wait5); tw5.start()
+    assert paused5.wait(timeout=5.0)
+    try:
+        with model_wait.operation_wait_scope(owner):
+            p5_mid, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False, follow_settings=False)
+            assert str(p5_mid) == "account-a" and send_wire(p5_mid) == {"mode": "pin", "profileId": "account-a"}
+    finally:
+        release5.set()
+    tw5.join(timeout=5.0)
+    monkeypatch.setattr(llm_route_options, "reconcile_exclusion", orig_rec_ex)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    assert wait5_out and str(wait5_out[0]["model_account_override"]) == "account-a"
+
+    # 6. apply_wait_action locks waiter.lock when installing overrides & iterating waiter.waits (no RuntimeError on concurrent insert).
+    owner.waits = {"w-r18-6": {"role": "vision", "state": "waiting"}}
+    owner.overrides.clear()
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: None)
+    act6 = {"request_id": "req-r18-6", "action": "switch", "model": replacement_c,
+            "use_local": False, "credential_profile_id": "account-c", "persist_role": False}
+    errs6 = []
+    def mutator6():
+        for i in range(50):
+            with owner.lock: owner.waits[f"w-ins-{i}"] = {"role": "light", "state": "waiting"}
+    tm6 = threading.Thread(target=mutator6); tm6.start()
+    try:
+        llm_route_options.apply_wait_action(owner, {"_action": act6}, "vision", "vision", True,
+                                            {"model": MODEL, "use_local": False, "model_role": "vision"}, "account-a", (), Exception())
+    except Exception as exc:
+        errs6.append(exc)
+    tm6.join(timeout=5.0)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    assert not errs6 and owner.overrides.get("vision", {}).get("model") == replacement_c
+    owner.overrides.clear(); owner.waits.clear()
+
+    # 7. Mutually excluding acting Main waits (A excl D, D excl A) preserve BOTH {A, D} in memory and serialized state.
+    ctx7 = SimpleNamespace(task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+                           active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx7
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+    owner._unsettled_wait_exits = {
+        "w-r18-7a": {"wait_id": "w-r18-7a", "role": "main", "route": [MODEL, False], "account_intent": "account-a",
+                     "from_settings": True, "restore_none": True, "round_wake": True},
+        "w-r18-7b": {"wait_id": "w-r18-7b", "role": "main", "route": [MODEL, False], "account_intent": "account-d",
+                     "from_settings": True, "restore_none": True, "round_wake": True},
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: {
+        "w-r18-7a": {"state": "resolved", "_unapplied_exclusion": [["main", MODEL, False, "account-d"]]},
+        "w-r18-7b": {"state": "resolved", "_unapplied_exclusion": [["main", MODEL, False, "account-a"]]},
+    })
+    slots7 = {s[3] for s in compatible_profiles.exclusion_slots(compatible_profiles.carried_ignored_slot(ctx7, "main", acting=True))}
+    assert slots7 == {"account-a", "account-d"}
+    ser7 = compatible_profiles.serialize_carried_excluded_pins(ctx7)
+    ser_slots7 = {s[3] for s in ser7.get("__role_exclusions__", {}).get("main", [])}
+    assert ser_slots7 == {"account-a", "account-d"}
+    with model_wait.operation_wait_scope(owner):
+        call7 = SimpleNamespace(task_id="t-r18-7", task_type="task", drive_logs=tmp_path, event_queue=None,
+                                model_role="main", active_model=MODEL, active_use_local=False,
+                                tools=SimpleNamespace(_ctx=ctx7), checked_account=None, accumulated_usage={}, round_idx=1)
+        assert window_learning.bind_send(call7, None) is None
+        assert call7.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            send_wire(None, model=MODEL, role="main")
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+
+def test_r19_all_six_regressions(live_wait, monkeypatch, tmp_path):
+    """R19 regressions:
+    (1) Single-snapshot reconciliation in reconcile_dispatch_pin never selects an account excluded mid-dispatch;
+    (2) Older in-flight helper completing after a newer sibling exclusion never erases the newer exclusion;
+    (3) Passive helper rebind M/A->N/C retires both N/C and staged M/A so fresh M/D sends D (A->C->D);
+    (4) _reconcile_lock unifies onto TaskModelWait.lock even when tool_context lacks ctx.model_wait_context;
+    (5) Switch publication installs override/recipient atomically before event_queue.put and orders by revision;
+    (6) Restoring unsettled acting waits on different destinations preserves both exclusions in both orders."""
+    import queue as queue_mod, threading
+    from ouroboros import (
+        compatible_profiles, config, failure_classification, lead_fact, llm_route_options, llm_substitution,
+        loop_routes, loop_transport, window_learning,
+    )
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    third_k = "claudexor::codex=third-k"
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    orig_read, orig_pub, orig_eq = owner.read_rows, owner._publish, owner.event_queue
+
+    def send_wire(pin, model=MODEL, role="vision"):
+        return llm_substitution.send_account(
+            {"source": "codex", "usage_model": model, "resolved_model": model.split("=")[-1]}, [],
+            {"model_role": role, "model_account_override": pin})[0]
+
+    # 1. Dispatch never selects an account that reconciliation just excluded (both Vision and acting Main).
+    for role1, acting1 in (("vision", False), ("main", True)):
+        ctx1 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+        owner.tool_context = ctx1
+        owner.overrides.clear()
+        if role1 == "vision":
+            monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+        else:
+            monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+            monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({role1: "account-d"}))
+        owner._unsettled_wait_exits = {
+            "wx": {"wait_id": "wx", "role": role1, "route": [MODEL, False], "account_intent": "account-a",
+                   "from_settings": True, "restore_none": True, "round_wake": acting1},
+        }
+        reads1 = [0]
+        def read1():
+            reads1[0] += 1
+            if reads1[0] <= 1:
+                raise StoreBusy("busy")
+            return {
+                "wx": {"state": "resolved", "_unapplied_exclusion": [[role1, MODEL, False, "account-d"]]},
+                "wy": {"state": "resolved", "_unapplied_exclusion": [[role1, MODEL, False, "account-a"]]},
+            }
+        monkeypatch.setattr(owner, "read_rows", read1)
+        with model_wait.operation_wait_scope(owner):
+            prov1 = compatible_profiles.unsettled_provisional_pin(ctx1, role1, (MODEL, False), acting=acting1)
+            assert prov1 is not None and str(prov1) == "account-a"
+            owner._unsettled_wait_exits["wy"] = {
+                "wait_id": "wy", "role": role1, "route": [MODEL, False], "account_intent": "account-c",
+                "from_settings": True, "restore_none": True, "round_wake": acting1,
+            }
+            with pytest.raises(model_wait.ModelWaitInterrupted):
+                send_wire(prov1, model=MODEL, role=role1)
+            assert reads1[0] == 2  # single canonical reconciliation per dispatch (no recursive re-reads)
+    owner._unsettled_wait_exits.clear()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # 2. Older in-flight helper Y completing after newer sibling X's exclusion never erases X's exclusion (deferred & immediate).
+    for x_exits_first in (False, True):
+        ctx2 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+        owner.tool_context = ctx2
+        owner.overrides.clear()
+        monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+        monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: None)
+        y_dispatched, x_excluded, y_done = threading.Event(), threading.Event(), threading.Event()
+        y_errs = []
+        def run_y2():
+            try:
+                with model_wait.operation_wait_scope(owner), compatible_profiles.helper_call_scope(owner, {"model_role": "vision", "model": MODEL}):
+                    pin_y = compatible_profiles.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True, acting_pin=False)
+                    llm_route_options.route_projection_pin(owner, "vision", MODEL, False, pin_y, round_wake=False, follow_settings=False)
+                    y_dispatched.set()
+                    assert x_excluded.wait(timeout=5.0)
+                    llm_route_options.finish_chat_route(
+                        owner, {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": pin_y},
+                        {"model": MODEL, "role": "vision", "credential_profile_id": "account-a"}, {})
+            except Exception as exc:
+                y_errs.append(exc)
+            finally:
+                y_done.set()
+        ty2 = threading.Thread(target=run_y2); ty2.start()
+        assert y_dispatched.wait(timeout=5.0)
+        with model_wait.operation_wait_scope(owner):
+            with compatible_profiles.helper_call_scope(owner, {"model_role": "vision", "model": MODEL}):
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+                row2 = {"wait_id": f"w-r19-2-{x_exits_first}", "state": "waiting", "role": "vision", "task_attempt": owner.attempt,
+                        "model_wait_owner_id": owner.owner_id, "saved_request_id": "req-r19-2", "_mail_write_unconfirmed": "req-r19-2",
+                        "pending_action": {"request_id": "req-r19-2", "action": "switch", "model": MODEL,
+                                           "use_local": False, "credential_profile_id": "account-d"}}
+                compatible_profiles.resolve_wait_exit(
+                    owner, row2["wait_id"], dict(row2), "vision", True,
+                    {"model": MODEL, "use_local": False, "model_role": "vision", "follow_settings_slot": False},
+                    "account-a", ("vision", MODEL, False, "account-d"), "deadline", round_wake=False)
+                if not x_exits_first:
+                    x_excluded.set()
+                    assert y_done.wait(timeout=5.0)
+            if x_exits_first:
+                x_excluded.set()
+                assert y_done.wait(timeout=5.0)
+            ty2.join(timeout=5.0)
+            assert not y_errs
+            assert send_wire(None, model=MODEL, role="vision") == {"mode": "pin", "profileId": "account-a"}
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+
+    # 3. Passive helper rebind M/A -> N/C retires both N/C and staged M/A (even if reconciled concurrently) so fresh M/D sends D.
+    ctx3 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx3
+    owner.waits.clear(); owner.overrides.clear()
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    sends3, pub_stage3 = [], [0]
+    def pub3(row, **kw):
+        res = orig_pub(row, **kw)
+        if not kw.get("resolution") and pub_stage3[0] == 0:
+            pub_stage3[0] = 1
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+            owner.mutate_row(row["wait_id"], lambda prev: {
+                **(prev or row), "saved_request_id": "req-r19-3", "_mail_write_unconfirmed": "req-r19-3",
+                "pending_action": {"request_id": "req-r19-3", "action": "switch", "model": MODEL,
+                                   "use_local": False, "credential_profile_id": "account-d"}})
+        elif kw.get("resolution") and res is not None and pub_stage3[0] == 1:
+            pub_stage3[0] = 2
+            # First passive close refused because canonical claim is pending; Settings now moves to N/C.
+            monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_c)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+        elif kw.get("resolution") and res is None and pub_stage3[0] == 2:
+            pub_stage3[0] = 3
+            # Simulate a concurrent sibling reconciling the staged passive exit right after _publish.
+            compatible_profiles._reconcile_staged_unsettled(ctx3, waiter=owner)
+        return res
+    monkeypatch.setattr(owner, "_publish", pub3)
+    monkeypatch.setattr(client, "claudexor_model_catalog",
+                        lambda src, profile=None, **_k: {"source": src, "credentialProfileId": profile or "", "models": [{"id": "exact-model"}]})
+    @model_wait.model_waitable()
+    def vis3(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+             follow_settings_slot=True, model_poll_control=None, wait_for_resources=True):
+        pin = send_wire(model_account_override, model)["profileId"]
+        sends3.append(pin)
+        if len(sends3) == 1:
+            err = ClaudexorModelError(
+                {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+                route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": pin})
+            err.status_code, err.provider_response_received, err.requested_profile = 429, True, pin
+            err.physical_attempt_capture = SimpleNamespace(state="released", model=model)
+            raise err
+        return {"ok": True}, {"claudexor": {"requested_profile": pin}}
+    with model_wait.operation_wait_scope(owner):
+        vis3(client, model=MODEL)
+        monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+        vis3(client, model=MODEL)
+    assert sends3 == ["account-a", "account-c", "account-d"]
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+
+    # 4. No lock inversion when owner.tool_context = ctx lacks ctx.model_wait_context.
+    ctx4 = SimpleNamespace(task_metadata={})  # intentionally no model_wait_context backlink
+    owner.tool_context = ctx4
+    assert compatible_profiles._reconcile_lock(ctx4) is owner.lock
+    owner._unsettled_wait_exits = {
+        "w-r19-4": {"wait_id": "w-r19-4", "role": "vision", "route": [MODEL, False], "account_intent": "account-a",
+                    "from_settings": True, "restore_none": True, "round_wake": False},
+    }
+    a_entered, a_release = threading.Event(), threading.Event()
+    def slow_read4():
+        a_entered.set(); a_release.wait(timeout=5.0)
+        return {}
+    monkeypatch.setattr(owner, "read_rows", slow_read4)
+    errs4, snap4 = [], []
+    def thread_a4():
+        try:
+            with model_wait.operation_wait_scope(owner):
+                compatible_profiles.carried_ignored_slot(ctx4, "vision", acting=False)
+        except Exception as exc: errs4.append(exc)
+    def thread_b4():
+        try:
+            assert a_entered.wait(timeout=5.0)
+            snap4.append(owner.continuation_state())
+        except Exception as exc: errs4.append(exc)
+    ta4, tb4 = threading.Thread(target=thread_a4), threading.Thread(target=thread_b4)
+    ta4.start(); tb4.start()
+    assert a_entered.wait(timeout=5.0)
+    a_release.set()
+    ta4.join(timeout=5.0); tb4.join(timeout=5.0)
+    assert not ta4.is_alive() and not tb4.is_alive() and not errs4 and len(snap4) == 1
+    owner._unsettled_wait_exits.clear()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # 5. Switch publication installs override/recipient atomically before event_queue.put and orders by revision.
+    ctx5 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx5
+    owner.waits.clear(); owner.overrides.clear(); owner.recipients.clear()
+    owner._override_revisions.clear(); owner.revision = 0
+    row5x = {"wait_id": "w-r19-5x", "task_attempt": owner.attempt, "model_wait_owner_id": owner.owner_id,
+             "role": "vision", "state": "waiting", "model": MODEL, "source": "codex",
+             "pending_action": {"request_id": "req-5x", "action": "switch", "model": MODEL, "use_local": False,
+                                "credential_profile_id": "account-b", "recipient": {"id": "recip-x"}}}
+    row5y = {"wait_id": "w-r19-5y", "task_attempt": owner.attempt, "model_wait_owner_id": owner.owner_id,
+             "role": "vision", "state": "waiting", "model": MODEL, "source": "codex",
+             "pending_action": {"request_id": "req-5y", "action": "switch", "model": replacement_c, "use_local": False,
+                                "credential_profile_id": "account-c", "recipient": {"id": "recip-y"}}}
+    owner.waits = {"w-r19-5x": dict(row5x), "w-r19-5y": dict(row5y)}
+    owner.mutate_row("w-r19-5x", lambda _p: dict(row5x))
+    owner.mutate_row("w-r19-5y", lambda _p: dict(row5y))
+    x_in_put, x_release = threading.Event(), threading.Event()
+    class _PauseQueue(queue_mod.Queue):
+        def put(self, item, *a, **kw):
+            if item.get("wait_id") == "w-r19-5x" and item.get("resolution") == "model_switched":
+                x_in_put.set(); x_release.wait(timeout=5.0)
+            return super().put(item, *a, **kw)
+    owner.event_queue = _PauseQueue()
+    act5x = dict(row5x["pending_action"])
+    act5y = dict(row5y["pending_action"])
+    owner.waits["w-r19-5x"]["_action"] = act5x
+    owner.waits["w-r19-5y"]["_action"] = act5y
+    errs5 = []
+    def run_x5():
+        try:
+            llm_route_options.apply_wait_action(owner, owner.waits["w-r19-5x"], "vision", "vision", True,
+                                                {"model": MODEL, "use_local": False, "model_role": "vision"}, "account-a", (), Exception())
+        except Exception as exc: errs5.append(exc)
+    tx5 = threading.Thread(target=run_x5); tx5.start()
+    assert x_in_put.wait(timeout=5.0)
+    try:
+        mid_snap = owner.continuation_state()
+        assert mid_snap["quota_clock"]["revision"] == 1
+        assert mid_snap["overrides"]["vision"]["model_account_override"] == "account-b"
+        assert mid_snap["recipients"]["vision"] == {"id": "recip-x"}
+        llm_route_options.apply_wait_action(owner, owner.waits["w-r19-5y"], "vision", "vision", True,
+                                            {"model": MODEL, "use_local": False, "model_role": "vision"}, "account-a", (), Exception())
+    finally:
+        x_release.set()
+    tx5.join(timeout=5.0)
+    owner.event_queue = orig_eq
+    assert not errs5
+    final_snap = owner.continuation_state()
+    assert final_snap["quota_clock"]["revision"] == 2
+    assert final_snap["overrides"]["vision"]["model_account_override"] == "account-c"
+    assert final_snap["recipients"]["vision"] == {"id": "recip-y"}
+    owner.waits.clear(); owner.overrides.clear(); owner.recipients.clear()
+
+    # 6. Restoring unsettled acting waits on different destinations preserves BOTH exclusions in BOTH restoration orders.
+    w6_m = {"wait_id": "w-r19-6m", "role": "fallback:0", "route": [MODEL, False], "account_intent": "account-a",
+            "from_settings": True, "restore_none": True, "round_wake": True}
+    w6_n = {"wait_id": "w-r19-6n", "role": "fallback:0", "route": [replacement_c, False], "account_intent": "account-c",
+            "from_settings": True, "restore_none": True, "round_wake": True}
+    rows6 = {
+        "w-r19-6m": {"state": "resolved", "_unapplied_exclusion": [["fallback:0", MODEL, False, "account-d"]]},
+        "w-r19-6n": {"state": "resolved", "_unapplied_exclusion": [["fallback:0", replacement_c, False, "account-e"]]},
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: rows6)
+    monkeypatch.setenv("OUROBOROS_MODEL", third_k)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    for order in ([w6_m, w6_n], [w6_n, w6_m]):
+        ctx6 = SimpleNamespace(task_metadata={}, active_model=third_k, active_use_local=False,
+                               primary_route={"model": third_k, "use_local": False, "role": "main"},
+                               model_wait_context=owner)
+        owner.tool_context = ctx6
+        compatible_profiles.restore_carried_excluded_pins(ctx6, {"__unsettled_waits__": order})
+        ser6 = compatible_profiles.serialize_carried_excluded_pins(ctx6)
+        ctx6b = SimpleNamespace(task_metadata={}, active_model=third_k, active_use_local=False,
+                                primary_route={"model": third_k, "use_local": False, "role": "main"},
+                                model_wait_context=owner)
+        owner.tool_context = ctx6b
+        compatible_profiles.restore_carried_excluded_pins(ctx6b, ser6)
+        ig6 = {(s[1], s[3]) for s in compatible_profiles.exclusion_slots(compatible_profiles.carried_ignored_slot(ctx6b, "fallback:0"))}
+        assert (MODEL, "account-d") in ig6 and (replacement_c, "account-e") in ig6
+        for fb_model, excl_acct in ((MODEL, "account-d"), (replacement_c, "account-e")):
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fb_model)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-k", "fallback": [excl_acct]}))
+            with model_wait.operation_wait_scope(owner):
+                nb = lead_fact.named_route_binding(fb_model, False, "fallback:0", tool_ctx=ctx6b)
+                assert str(nb[2]) != excl_acct
+                call6 = SimpleNamespace(task_id="t-r19-6", task_type="task", drive_logs=tmp_path, event_queue=None,
+                                        model_role="fallback:0", active_model=fb_model, active_use_local=False,
+                                        tools=SimpleNamespace(_ctx=ctx6b), checked_account=None,
+                                        accumulated_usage={}, round_idx=1)
+                ep6 = loop_transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", started_monotonic=0.0, continuation_granted=True)
+                call6.transport_continuation = ep6
+                if nb[2] is None:
+                    assert not loop_routes._route_follows([(fb_model, "fallback:0", False, False)], tool_ctx=ctx6b)
+                    assert window_learning.bind_send(call6, None) is None
+                    assert call6.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+                    with pytest.raises(model_wait.ModelWaitInterrupted):
+                        failure_classification.continuation_send_options(call6, "fallback:0", None, ordinary=True)
+                    with pytest.raises(model_wait.ModelWaitInterrupted):
+                        llm_route_options.route_projection_pin(owner, "fallback:0", fb_model, False, None, round_wake=True)
+                    with pytest.raises(model_wait.ModelWaitInterrupted):
+                        send_wire(None, model=fb_model, role="fallback:0")
+                else:
+                    r6, a6 = window_learning.bind_send(call6, None)
+                    assert str(a6) != excl_acct
+                    opts6 = failure_classification.continuation_send_options(call6, r6, None, ordinary=True)
+                    assert str(opts6.get("model_account_override") or "") != excl_acct
+                    p6, _ = llm_route_options.route_projection_pin(owner, "fallback:0", fb_model, False, None, round_wake=True)
+                    assert str(p6) != excl_acct and send_wire(None, model=fb_model, role="fallback:0")["profileId"] != excl_acct
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+
+def test_r20_all_four_regressions(live_wait, monkeypatch):
+    """R20 regressions:
+    (1) Withdrawn Switch X never installs its override/recipient via a concurrent Auto-continue publication Y;
+    (2) send_account_pin and route_projection_pin never perform a nested canonical reread via followed_route_moved;
+    (3) StoreBusy manual-retry provisional recovery preserves _SettingsBindingPin provenance and retires owned helper keys;
+    (4) Cross-destination acting restoration (M/A excl M/D then N/C excl M/A) invalidates M/A and preserves {A, D}."""
+    import threading
+    from ouroboros import (
+        compatible_profiles, config, failure_classification, llm_route_options, llm_substitution,
+        loop_transport, owner_mailbox, route_choice, window_learning,
+    )
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    orig_read, orig_pub = owner.read_rows, owner._publish
+
+    def send_wire(pin, model=MODEL, role="vision"):
+        return llm_substitution.send_account(
+            {"source": "codex", "usage_model": model, "resolved_model": model.split("=")[-1]}, [],
+            {"model_role": role, "model_account_override": pin})[0]
+
+    # 1. Withdrawn Switch X cannot be installed by a concurrent Auto-continue publication Y copying the shared wait row.
+    ctx1 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx1
+    owner.waits.clear(); owner.overrides.clear(); owner.recipients.clear(); owner._override_revisions.clear()
+    act1_x = {"request_id": "req-r20-sw-x", "action": "switch", "model": replacement_c, "use_local": False,
+              "credential_profile_id": "account-c", "recipient": {"id": "recip-x"}}
+    act1_y = {"request_id": "req-r20-ac-y", "action": "auto_continue", "auto_continue": False}
+    row1 = {"wait_id": "w-r20-1", "task_attempt": owner.attempt, "model_wait_owner_id": owner.owner_id,
+            "role": "vision", "state": "waiting", "model": MODEL, "source": "codex", "auto_continue": True,
+            "pending_action": dict(act1_x), "_action": dict(act1_x)}
+    owner.waits["w-r20-1"] = row1
+    owner.mutate_row("w-r20-1", lambda _p: {k: v for k, v in row1.items() if not k.startswith("_")})
+    x_before_lock, y_done = threading.Event(), threading.Event()
+    def hook_pub1(r, **kw):
+        if kw.get("applied_request_id") == "req-r20-sw-x":
+            x_before_lock.set()
+            assert y_done.wait(timeout=5.0)
+        return orig_pub(r, **kw)
+    monkeypatch.setattr(owner, "_publish", hook_pub1)
+    x_res, x_errs = [], []
+    def run_x1():
+        try:
+            x_res.append(llm_route_options.apply_wait_action(
+                owner, row1, "vision", "vision", True,
+                {"model": MODEL, "use_local": False, "model_role": "vision"}, "account-a", (), Exception()))
+        except Exception as exc: x_errs.append(exc)
+    tx1 = threading.Thread(target=run_x1); tx1.start()
+    assert x_before_lock.wait(timeout=5.0)
+    try:
+        # Withdraw Switch X and accept Auto-continue Y in canonical storage + mailbox, then drain controls.
+        owner.mutate_row("w-r20-1", lambda prev: {**(prev or {}), "pending_action": dict(act1_y)})
+        orig_read_letters = owner_mailbox.read_model_wait_letters
+        monkeypatch.setattr(owner_mailbox, "read_model_wait_letters",
+                            lambda *_a, **_k: ([{"wait_id": "w-r20-1", "task_attempt": owner.attempt, **act1_y}], None))
+        try:
+            owner._drain_controls()
+        finally:
+            monkeypatch.setattr(owner_mailbox, "read_model_wait_letters", orig_read_letters)
+    finally:
+        y_done.set()
+    tx1.join(timeout=5.0)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    assert not x_errs and x_res and x_res[0] == ("", None, False)
+    stored1 = owner.read_rows().get("w-r20-1") or {}
+    assert stored1.get("state") == "waiting" and stored1.get("applied_request_id") == "req-r20-ac-y"
+    assert "vision" not in owner.overrides and "vision" not in owner.recipients
+    owner.waits.clear(); owner.auto_continue.clear()
+
+    # 2. Neither send_account_pin, route_projection_pin, continuation_probe_binding, continuation_send_options, nor acting_account performs a nested canonical reread.
+    for path_kind in ("send_account_pin", "route_projection_pin", "continuation_probe_binding", "continuation_send_options", "acting_account"):
+        ctx2 = SimpleNamespace(task_metadata={}, route_choice=route_choice.following("main"),
+                               active_model=MODEL, active_use_local=False,
+                               primary_route={"model": MODEL, "use_local": False, "role": "main"},
+                               model_wait_context=owner)
+        owner.tool_context = ctx2
+        owner.overrides.clear()
+        monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+        monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+        owner._unsettled_wait_exits = {
+            "w-r20-2": {"wait_id": "w-r20-2", "role": "main", "route": [MODEL, False], "account_intent": "account-c",
+                        "from_settings": True, "restore_none": True, "round_wake": True},
+        }
+        reads2 = [0]
+        def read2():
+            reads2[0] += 1
+            if reads2[0] == 1:
+                return {"w-r20-2": {"state": "waiting", "role": "main"}}
+            return {"w-r20-2": {"state": "resolved", "role": "main",
+                                "_unapplied_exclusion": [["main", MODEL, False, "account-a"]]}}
+        monkeypatch.setattr(owner, "read_rows", read2)
+        pin2 = compatible_profiles.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True, acting_pin=True)
+        call2 = SimpleNamespace(model_role="main", active_model=MODEL, active_use_local=False,
+                                tools=SimpleNamespace(_ctx=ctx2), checked_account=None,
+                                accumulated_usage={}, round_idx=1,
+                                transport_continuation=loop_transport.TransportWaitEpisode(
+                                    wait_cause="provider_outcome_unknown", started_monotonic=0.0, continuation_granted=True))
+        with model_wait.operation_wait_scope(owner):
+            if path_kind == "send_account_pin":
+                assert send_wire(pin2, model=MODEL, role="main") == {"mode": "pin", "profileId": "account-a"}
+                assert reads2[0] == 1 and not compatible_profiles.carried_ignored_slot(ctx2, "main", reconcile=False)
+                with pytest.raises(model_wait.ModelWaitInterrupted):
+                    send_wire(pin2, model=MODEL, role="main")
+            elif path_kind == "route_projection_pin":
+                p2, _ = llm_route_options.route_projection_pin(owner, "main", MODEL, False, pin2, round_wake=True)
+                assert str(p2) == "account-a" and getattr(p2, "settings_binding", None) is not None
+                assert reads2[0] == 1 and not compatible_profiles.carried_ignored_slot(ctx2, "main", reconcile=False)
+                with pytest.raises(model_wait.ModelWaitInterrupted):
+                    llm_route_options.route_projection_pin(owner, "main", MODEL, False, pin2, round_wake=True)
+            elif path_kind == "continuation_probe_binding":
+                pb2 = llm_route_options.continuation_probe_binding(ctx2, MODEL, False)
+                assert pb2 and pb2[2] == "account-a" and reads2[0] == 1 and not compatible_profiles.carried_ignored_slot(ctx2, "main", reconcile=False)
+                pb2_next = llm_route_options.continuation_probe_binding(ctx2, MODEL, False)
+                assert not pb2_next or pb2_next[2] != "account-a"
+            elif path_kind == "continuation_send_options":
+                opts2 = failure_classification.continuation_send_options(call2, "main", None, ordinary=True)
+                assert opts2 and reads2[0] == 1 and not compatible_profiles.carried_ignored_slot(ctx2, "main", reconcile=False)
+                call2.transport_continuation = loop_transport.TransportWaitEpisode(
+                    wait_cause="provider_outcome_unknown", started_monotonic=0.0, continuation_granted=True)
+                opts2_next = failure_classification.continuation_send_options(call2, "main", None, ordinary=True)
+                assert str((opts2_next["continuation_retry"].attempt_account(MODEL, False, "main", None) if opts2_next.get("continuation_retry") else opts2_next.get("model_account_override")) or "") == "account-c"
+            else:
+                ap2 = failure_classification.acting_account(call2, MODEL, False, "main", None)
+                assert str(ap2) == "account-a" and reads2[0] == 1 and not compatible_profiles.carried_ignored_slot(ctx2, "main", reconcile=False)
+                ap2_next = failure_classification.acting_account(call2, MODEL, False, "main", None)
+                assert str(ap2_next) == "account-c"
+    owner._unsettled_wait_exits.clear()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # 3. StoreBusy recovery in manual_retry_kwargs preserves _SettingsBindingPin provenance & retires owned helper keys.
+    ctx3 = SimpleNamespace(task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx3
+    owner.waits.clear(); owner.overrides.clear()
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    sends3, stage3, busy_once3 = [], [0], [True]
+    def read3():
+        if stage3[0] == 2 and busy_once3[0]:
+            busy_once3[0] = False
+            raise StoreBusy("busy-manual-retry")
+        return orig_read()
+    def pub3(row, **kw):
+        res = orig_pub(row, **kw)
+        if not kw.get("resolution") and not row.get("credential_harness") and len(sends3) == 1 and stage3[0] == 0:
+            stage3[0] = 1
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+            owner.mutate_row(row["wait_id"], lambda prev: {
+                **(prev or row), "saved_request_id": "req-r20-3a", "_mail_write_unconfirmed": "req-r20-3a",
+                "pending_action": {"request_id": "req-r20-3a", "action": "switch", "model": MODEL,
+                                   "use_local": False, "credential_profile_id": "account-d"}})
+        elif not kw.get("resolution") and not row.get("credential_harness") and len(sends3) == 2 and stage3[0] == 1:
+            stage3[0] = 2
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+            owner._unsettled_wait_exits["w-r20-3-other"] = {
+                "wait_id": "w-r20-3-other", "role": "vision", "route": [replacement_c, False],
+                "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": False,
+            }
+            act3 = {"request_id": "req-r20-3-retry", "action": "retry"}
+            owner.mutate_row(row["wait_id"], lambda prev: {**(prev or row), "pending_action": dict(act3)})
+            row["_action"] = dict(act3)
+        return res
+    monkeypatch.setattr(owner, "read_rows", read3)
+    monkeypatch.setattr(owner, "_publish", pub3)
+    monkeypatch.setattr(client, "claudexor_model_catalog",
+                        lambda src, profile=None, **_k: {"source": src, "credentialProfileId": profile or "", "models": [{"id": "exact-model"}]})
+    @model_wait.model_waitable()
+    def vis3(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+             follow_settings_slot=True, model_poll_control=None, wait_for_resources=True):
+        pin = send_wire(model_account_override, model)["profileId"]
+        sends3.append(pin)
+        if len(sends3) <= 2:
+            err = ClaudexorModelError(
+                {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2099-01-01T00:00:00Z"}},
+                route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": pin})
+            err.status_code, err.provider_response_received, err.requested_profile = 429, True, pin
+            err.physical_attempt_capture = SimpleNamespace(state="released", model=model)
+            raise err
+        return {"ok": True}, {"claudexor": {"requested_profile": pin}}
+    with model_wait.operation_wait_scope(owner):
+        vis3(client, model=MODEL)
+        assert compatible_profiles.carried_ignored_slot(ctx3, "vision", acting=False) == ()
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+        vis3(client, model=MODEL)
+    assert sends3 == ["account-a", "account-a", "account-a", "account-d"]
+    owner._unsettled_wait_exits.clear()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+
+    # 4. Cross-destination acting restoration (M/A excl M/D then N/C excl M/A) invalidates M/A and preserves {A, D} in both orders.
+    for role4 in ("main", "fallback:0"):
+        w4_m = {"wait_id": f"w-r20-4m-{role4}", "role": role4, "route": [MODEL, False], "account_intent": "account-a",
+                "from_settings": True, "restore_none": True, "round_wake": True}
+        w4_n = {"wait_id": f"w-r20-4n-{role4}", "role": role4, "route": [replacement_c, False], "account_intent": "account-c",
+                "from_settings": True, "restore_none": True, "round_wake": True}
+        rows4 = {
+            w4_m["wait_id"]: {"state": "resolved", "_unapplied_exclusion": [[role4, MODEL, False, "account-d"]]},
+            w4_n["wait_id"]: {"state": "resolved", "_unapplied_exclusion": [[role4, MODEL, False, "account-a"]]},
+        }
+        monkeypatch.setattr(owner, "read_rows", lambda r=rows4: r)
+        for order in ([w4_m, w4_n], [w4_n, w4_m]):
+            ctx4 = SimpleNamespace(task_metadata={}, active_model=MODEL, active_use_local=False,
+                                   route_choice=route_choice.explicit("fallback" if role4.startswith("fallback:") else "switch_model"),
+                                   _lead_role=role4, model_wait_context=owner)
+            owner.tool_context = ctx4
+            compatible_profiles.restore_carried_excluded_pins(ctx4, {"__unsettled_waits__": order})
+            ser4 = compatible_profiles.serialize_carried_excluded_pins(ctx4)
+            ctx4b = SimpleNamespace(task_metadata={}, active_model=MODEL, active_use_local=False,
+                                    route_choice=route_choice.explicit("fallback" if role4.startswith("fallback:") else "switch_model"),
+                                    _lead_role=role4, model_wait_context=owner)
+            owner.tool_context = ctx4b
+            compatible_profiles.restore_carried_excluded_pins(ctx4b, ser4)
+            ig4 = {s[3] for s in compatible_profiles.exclusion_slots(compatible_profiles.carried_ignored_slot(ctx4b, role4))}
+            assert ig4 == {"account-a", "account-d"}
+            for acct4 in ("account-a", "account-d"):
+                if role4 == "main":
+                    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+                    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+                    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": acct4}))
+                else:
+                    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+                    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [acct4]}))
+                with model_wait.operation_wait_scope(owner):
+                    logs4_20 = _root / f"r20-logs4-{role4.replace(':', '_')}-{acct4}"; logs4_20.mkdir(exist_ok=True)
+                    call4 = SimpleNamespace(task_id=f"t-r20-{role4}", task_type="task", drive_logs=logs4_20, event_queue=None,
+                                            model_role=role4, active_model=MODEL, active_use_local=False,
+                                            tools=SimpleNamespace(_ctx=ctx4b), checked_account=None,
+                                            accumulated_usage={}, round_idx=1,
+                                            transport_continuation=loop_transport.TransportWaitEpisode(
+                                                wait_cause="provider_outcome_unknown", started_monotonic=0.0, continuation_granted=True))
+                    assert window_learning.bind_send(call4, None) is None
+                    assert call4.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+                    with pytest.raises(model_wait.ModelWaitInterrupted):
+                        failure_classification.continuation_send_options(call4, role4, None, ordinary=True)
+                    with pytest.raises(model_wait.ModelWaitInterrupted):
+                        send_wire(None, model=MODEL, role=role4)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+
+def test_r22_all_three_regressions(live_wait, monkeypatch):
+    """R22 regressions:
+    (1) round_route and rebind_forced_on_wake reconcile once under _reconcile_lock so cleanup never discards new exclusions;
+    (2) end_fallback_trial(adopted=True) merges displaced/trial/role exclusions, rejects conflicting pins, and survives restore in both orders;
+    (3) unresolved_hold + verified_retry Settings pins enforce newly reconciled role exclusions in reconcile_dispatch_pin and bind_send."""
+    from ouroboros import (
+        compatible_profiles, failure_classification, llm_substitution,
+        route_choice, window_learning,
+    )
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    orig_read = owner.read_rows
+
+    def send_wire(pin, model=MODEL, role="main"):
+        return llm_substitution.send_account(
+            {"source": "codex", "usage_model": model, "resolved_model": model.split("=")[-1]}, [],
+            {"model_role": role, "model_account_override": pin})[0]
+
+    # 1. round_route and rebind_forced_on_wake use one canonical snapshot; clear_followed_exclusion never wipes a new exclusion.
+    for mode1 in ("round_route", "rebind_forced"):
+        ctx1 = SimpleNamespace(
+            task_metadata={}, route_choice=route_choice.following("main"),
+            active_model=MODEL, active_use_local=False,
+            primary_route={"model": MODEL, "use_local": False, "role": "main"},
+            model_wait_context=owner,
+        )
+        owner.tool_context = ctx1
+        owner.overrides.clear()
+        compatible_profiles.carry_excluded_pin(
+            ctx1, "main", (MODEL, False),
+            compatible_profiles.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True,
+                                             ignored_slot=("main", MODEL, False, "account-d")), acting=True)
+        owner._unsettled_wait_exits = {
+            "w-r22-1": {"wait_id": "w-r22-1", "role": "main", "route": [MODEL, False], "account_intent": "account-a",
+                        "from_settings": True, "restore_none": True, "round_wake": True},
+        }
+        reads1 = [0]
+        def read1():
+            reads1[0] += 1
+            if reads1[0] == 1:
+                return {"w-r22-1": {"state": "waiting", "role": "main"}}
+            return {"w-r22-1": {"state": "resolved", "role": "main",
+                                "_unapplied_exclusion": [["main", replacement_n, False, "account-b"]]}}
+        monkeypatch.setattr(owner, "read_rows", read1)
+        monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+        monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+        with model_wait.operation_wait_scope(owner):
+            if mode1 == "round_route":
+                moved1 = route_choice.round_route(ctx1, None, (MODEL, False))
+                assert moved1 == (replacement_n, False) and reads1[0] == 1
+                assert "w-r22-1" in owner._unsettled_wait_exits
+                logs1_22 = _root / "r22-logs1"; logs1_22.mkdir(exist_ok=True)
+                call1 = SimpleNamespace(task_id="t-r22-1", task_type="task", drive_logs=logs1_22, event_queue=None,
+                                        model_role="main", active_model=replacement_n, active_use_local=False,
+                                        tools=SimpleNamespace(_ctx=ctx1), checked_account=None, accumulated_usage={}, round_idx=1)
+                assert window_learning.bind_send(call1, None) is None
+                assert call1.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+                with pytest.raises(model_wait.ModelWaitInterrupted):
+                    send_wire(None, model=replacement_n, role="main")
+            else:
+                fctx1 = SimpleNamespace(active_model=MODEL, active_use_local=False, model_role="main",
+                                        llm=None, messages=[], drive_root=None, task_id="t-r22")
+                err1 = model_wait.ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role="main")
+                assert compatible_profiles.rebind_forced_on_wake(fctx1, ctx1, err1, rebind_route_fn=lambda _c: None)
+                assert reads1[0] == 1 and "w-r22-1" in owner._unsettled_wait_exits
+                with pytest.raises(model_wait.ModelWaitInterrupted):
+                    send_wire(None, model=replacement_n, role="main")
+            ser1 = compatible_profiles.serialize_carried_excluded_pins(ctx1)
+            all_ser1 = {(s[1], s[3]) for s in (ser1.get("__role_exclusions__", {}).get("main", []) + (ser1.get("main", {}).get("ignored_slot") or []))}
+            assert (MODEL, "account-d") in all_ser1 and (replacement_n, "account-b") in all_ser1
+    owner._unsettled_wait_exits.clear()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # 2. end_fallback_trial(adopted=True) merges displaced + trial + role exclusions and rejects conflicting promoted pin C in both orders.
+    w2_n = {"wait_id": "w-r22-2n", "role": "fallback:0", "route": [replacement_n, False], "account_intent": "account-c",
+            "from_settings": True, "restore_none": True, "round_wake": True}
+    w2_m = {"wait_id": "w-r22-2m", "role": "fallback:0", "route": [MODEL, False], "account_intent": "account-a",
+            "from_settings": True, "restore_none": True, "round_wake": True}
+    rows2 = {
+        "w-r22-2n": {"state": "resolved", "_unapplied_exclusion": [["fallback:0", replacement_n, False, "account-d"]]},
+        "w-r22-2m": {"state": "resolved", "_unapplied_exclusion": [["fallback:0", replacement_n, False, "account-c"]]},
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: rows2)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+    for order in ([w2_n, w2_m], [w2_m, w2_n]):
+        ctx2 = SimpleNamespace(
+            task_metadata={}, active_model=MODEL, active_use_local=False,
+            route_choice=route_choice.explicit("fallback"), _lead_role="fallback:0",
+            _adopted_fallback_pin=("fallback:0", (MODEL, False), "account-a"),
+            _in_fallback_trial=True, model_wait_context=owner,
+        )
+        owner.tool_context = ctx2
+        compatible_profiles.restore_carried_excluded_pins(ctx2, {"__unsettled_waits__": order})
+        # Adopt trial N/C (e.g. output-exhaustion adoption without accepted reply)
+        ctx2.active_model, ctx2.active_use_local = replacement_n, False
+        ctx2.context_fit_plan = SimpleNamespace(model_role="fallback:0", model=replacement_n, account_pin="account-c", account_pin_unverified=False)
+        compatible_profiles.end_fallback_trial(ctx2, adopted=True)
+        assert compatible_profiles.adopted_fallback_pin(ctx2, "fallback:0", (replacement_n, False), allow_trial=True) is None
+        ser2 = compatible_profiles.serialize_carried_excluded_pins(ctx2)
+        assert ser2.get("__adopted_pin__") is None
+        ctx2b = SimpleNamespace(
+            task_metadata={}, active_model=replacement_n, active_use_local=False,
+            route_choice=route_choice.explicit("fallback"), _lead_role="fallback:0",
+            model_wait_context=owner,
+        )
+        owner.tool_context = ctx2b
+        compatible_profiles.restore_carried_excluded_pins(ctx2b, ser2)
+        ig2 = {s[3] for s in compatible_profiles.exclusion_slots(compatible_profiles.carried_ignored_slot(ctx2b, "fallback:0"))}
+        assert ig2 == {"account-c", "account-d"}
+        with model_wait.operation_wait_scope(owner):
+            logs2b = _root / "r22-logs2b"; logs2b.mkdir(exist_ok=True)
+            call2 = SimpleNamespace(task_id="t-r22-2b", task_type="task", drive_logs=logs2b, event_queue=None,
+                                    model_role="fallback:0", active_model=replacement_n, active_use_local=False,
+                                    tools=SimpleNamespace(_ctx=ctx2b), checked_account=None, accumulated_usage={}, round_idx=1)
+            assert window_learning.bind_send(call2, None) is None
+            assert call2.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+            with pytest.raises(model_wait.ModelWaitInterrupted):
+                send_wire(None, model=replacement_n, role="fallback:0")
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # 3. Recovered exclusion for M/A blocks an unresolved_hold + verified_retry Settings pin M/A (excl M/B) from replacement_account.
+    ctx3 = SimpleNamespace(task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+                           active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx3
+    owner.overrides.clear()
+    ver_pin3 = compatible_profiles.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+        ignored_slot=("main", MODEL, False, "account-b"), acting_pin=True)
+    compatible_profiles.carry_excluded_pin(ctx3, "main", (MODEL, False), ver_pin3, acting=True)
+    owner._unsettled_wait_exits = {
+        "w-r22-3": {"wait_id": "w-r22-3", "role": "main", "route": [MODEL, False], "account_intent": "account-c",
+                    "from_settings": True, "restore_none": True, "round_wake": True},
+    }
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    from ouroboros import llm_attempt, model_slots
+    orig_tmb = model_slots.task_model_binding
+    monkeypatch.setattr(model_slots, "task_model_binding",
+                        lambda *_a, **_k: (_ for _ in ()).throw(llm_attempt.ConnectionUnavailable("claudexor", "account_pinned_on_another_source")))
+    rec3 = SimpleNamespace(
+        has_route_hold=lambda _r: True,
+        holds=lambda b: (bool(b) and str(b[2]) == "account-c", 60.0 if (bool(b) and str(b[2]) == "account-c") else 0.0),
+    )
+    call3 = SimpleNamespace(model_role="main", active_model=MODEL, active_use_local=False,
+                            tools=SimpleNamespace(_ctx=ctx3), checked_account=ver_pin3,
+                            accumulated_usage={}, walk_recovery=rec3, round_idx=1)
+    with model_wait.operation_wait_scope(owner):
+        guarded3 = failure_classification.replacement_account(call3, "main", ver_pin3)
+    monkeypatch.setattr(model_slots, "task_model_binding", orig_tmb)
+    assert getattr(guarded3, "unresolved_hold", False) and getattr(guarded3, "verified_retry", False) and str(guarded3) == "account-a"
+    # Restore Settings to M/B and resolve staged exit with exclusion for M/A.
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    monkeypatch.setattr(owner, "read_rows", lambda: {
+        "w-r22-3": {"state": "resolved", "_unapplied_exclusion": [["main", MODEL, False, "account-a"]]},
+    })
+    sent3 = []
+    @model_wait.model_waitable()
+    def call_main3(self, *, model, use_local=False, model_role="main", model_account_override=None,
+                   follow_settings_slot=True, model_poll_control=None, wait_for_resources=True):
+        sent3.append(send_wire(model_account_override, model, role="main")["profileId"])
+        return {"ok": True}, {}
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            call_main3(client, model=MODEL, model_account_override=guarded3)
+        assert not sent3
+        call3.checked_account = guarded3
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            window_learning.bind_send(call3, None)
+    owner._unsettled_wait_exits.clear()
+    monkeypatch.setattr(owner, "read_rows", orig_read)
 
 
 def test_unmanaged_safety_revalidates_slot_watch_after_catalog_admission(live_wait, monkeypatch):
@@ -7362,3 +10922,6475 @@ def test_r24_deferred_inherited_supervisor_stale_auto_wakes_when_main_becomes_pi
             llm_substitution.send_account(
                 {"source": "codex", "usage_model": MODEL, "resolved_model": "exact-model"},
                 [], {"model_role": role, "model_account_override": opts_inc["model_account_override"]})
+
+
+def test_r23_all_three_regressions(live_wait, monkeypatch, tmp_path):
+    """R23: (1) fallback connection-change cleanup reconciles once and preserves newly reconciled
+    exclusions (D); (2) inline input binding preserves Settings-derived pin provenance and revalidates
+    against exclusions/mismatch before dispatch; (3) conflicting fallback adoption returns controlled
+    forced_route_moved without uncaught route_moved in both reconciliation orders."""
+    import base64
+    from ouroboros import (
+        compatible_profiles, llm_claudexor, llm_claudexor_inputs as inputs,
+        llm_route_options, loop_forced_finalization, route_choice, task_pacing,
+    )
+    from ouroboros.loop_round_limits import _RoundLimitContext
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+
+    # --- P1-1: Fallback cleanup preserves newly reconciled exclusion for subscription account D ---
+    api_model = "openrouter/api-replacement"
+    old_conn = ("https://old.example/v1", "key-old")
+    new_conn = ("https://new.example/v1", "key-new")
+    conn_state = [old_conn]
+    monkeypatch.setattr(route_choice, "api_connection_watch_state",
+                        lambda m, u=False: conn_state[0] if m == api_model and not u else None)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", api_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [""]}))
+
+    ex_api = ("fallback:0", api_model, False, "", old_conn)
+    ex_d = ("fallback:0", MODEL, False, "account-d")
+    ctx1 = SimpleNamespace(
+        task_id="t-r23-1", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx1
+    pin_a = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex_api)
+    compatible_profiles.carry_excluded_pin(ctx1, "fallback:0", (MODEL, False), pin_a, acting=True)
+
+    # Stage an unsettled wait exit that resolves to an exclusion for subscription account D.
+    row_d = {
+        "wait_id": "w-r23-d", "state": "resolved", "role": "fallback:0",
+        "_unapplied_exclusion": [["fallback:0", MODEL, False, "account-d"]],
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r23-d": dict(row_d)})
+    owner._unsettled_wait_exits = {"w-r23-d": {
+        "wait_id": "w-r23-d", "role": "fallback:0", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    # Change API connection state and enter wait-entry fallback validation on A.
+    conn_state[0] = new_conn
+    watch_state = {"fallback_entry": [((api_model, False, ""), new_conn)]}
+    kwargs1 = {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": pin_a}
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as w1:
+            llm_route_options.validate_wait_entry_fallback(
+                owner, "fallback:0", "fallback:0", kwargs1, watch_state, True, "account-a",
+                ex_api, RuntimeError("quota"), round_wake=True)
+        assert w1.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        # API exclusion dropped; D exclusion preserved in ctx and checkpoint!
+        cur_ig = compatible_profiles.carried_ignored_slot(ctx1, "fallback:0", reconcile=False)
+        assert compatible_profiles.slot_is_excluded("fallback:0", (MODEL, False, "account-d"), cur_ig)
+        assert not compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), cur_ig)
+        saved1 = compatible_profiles.serialize_carried_excluded_pins(ctx1, waiter=owner)
+        restored1 = SimpleNamespace(
+            task_id="t-r23-1", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+        compatible_profiles.restore_carried_excluded_pins(restored1, saved1, waiter=owner)
+        owner.tool_context = restored1
+        # Restore Settings to D -> next send MUST keep account-a (NOT select D) and refuse any Settings-derived D pin!
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-d"]}))
+        assert llm_route_options.send_account_pin("fallback:0", MODEL, None) == "account-a"
+        with pytest.raises(model_wait.ModelWaitInterrupted) as w1_d:
+            llm_route_options.send_account_pin(
+                "fallback:0", MODEL, llm_route_options.settings_pin("account-d", (MODEL, False, "account-d")))
+        assert w1_d.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # Also verify direct carry_wait_exclusion preserves newly reconciled D when pruning API exclusion.
+    owner._unsettled_wait_exits.clear()
+    conn_state[0] = old_conn
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", api_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [""]}))
+    ctx1b = SimpleNamespace(
+        task_id="t-r23-1b", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx1b
+    compatible_profiles.carry_excluded_pin(ctx1b, "fallback:0", (MODEL, False), pin_a, acting=True)
+    owner._unsettled_wait_exits["w-r23-d2"] = {
+        "wait_id": "w-r23-d2", "role": "fallback:0", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r23-d2": dict(row_d, wait_id="w-r23-d2")})
+    conn_state[0] = new_conn
+    with model_wait.operation_wait_scope(owner):
+        llm_route_options.carry_wait_exclusion(owner, "fallback:0", True, kwargs1, "account-a", ex_api, round_wake=True)
+        cur_ig_b = compatible_profiles.carried_ignored_slot(ctx1b, "fallback:0", reconcile=False)
+        assert compatible_profiles.slot_is_excluded("fallback:0", (MODEL, False, "account-d"), cur_ig_b)
+        assert not compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), cur_ig_b)
+
+    # --- P1-2: Inline input binding preserves verified-retry provenance & enforces newly resolved exclusion ---
+    owner._unsettled_wait_exits.clear()
+    owner.overrides.clear()
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    ctx2 = SimpleNamespace(
+        task_id="t-r23-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx2
+    pin_unresolved_a = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, unresolved_hold=True,
+        ignored_slot=("main", MODEL, False, "account-b"))
+    audio_route = inputs.input_route(MODEL, model_role="main", model_account_override=pin_unresolved_a)
+    assert audio_route.account == "account-a"
+    audio_class = inputs.InputClass("file", ("audio/wav",), 1024 * 1024, 4, "base64_inline", ("user", "tool"))
+    audio_binding = inputs.ModelInputBinding(
+        audio_route, ("audio",), ("", "store-1"), (audio_class,), "account-a", "fp-a", "2026-12-28T00:00:00Z")
+    audio_block = {"type": "input_audio", "input_audio": {"format": "wav", "data": base64.b64encode(b"RIFF1234").decode()}}
+    base_target = {"provider": "claudexor", "connection": "", "source": "codex", "resolved_model": "exact-model", "usage_model": MODEL}
+    audio_target = {**base_target, inputs.INPUT_BINDING_KEY: audio_binding}
+    text_msgs = [{"role": "user", "content": "hello"}]
+    audio_msgs = [{"role": "user", "content": [{"type": "text", "text": "listen"}, audio_block]}]
+
+    with model_wait.operation_wait_scope(owner):
+        # Before A is excluded: both text-only and inline-audio resolve to account-a, preserving _SettingsBindingPin provenance.
+        params_before = {"model_role": "main", "model_account_override": pin_unresolved_a}
+        built_before = llm_claudexor._request(dict(audio_target), audio_msgs, None, params_before)
+        assert built_before["account"] == {"mode": "pin", "profileId": "account-a"}
+        assert isinstance(params_before["model_account_override"], compatible_profiles._SettingsBindingPin)
+
+        # Mismatch between resolved pin (account-a) and witnessed binding (account-c) must wake ROUTE_MOVED_WAKE.
+        wrong_binding = inputs.ModelInputBinding(
+            inputs.InputRoute("", "codex", "exact-model", "account-c"),
+            ("audio",), ("", "store-1"), (audio_class,), "account-c", "fp-c", "2026-12-28T00:00:00Z")
+        with pytest.raises(model_wait.ModelWaitInterrupted) as w_mis:
+            llm_claudexor._request({**base_target, inputs.INPUT_BINDING_KEY: wrong_binding},
+                                   audio_msgs, None, {"model_role": "main", "model_account_override": pin_unresolved_a})
+        assert w_mis.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+        # Now reconcile a newly resolved exclusion for A -> BOTH text-only AND inline-audio MUST raise route_moved!
+        row_a = {
+            "wait_id": "w-r23-a", "state": "resolved", "role": "main",
+            "_unapplied_exclusion": [["main", MODEL, False, "account-a"]],
+        }
+        monkeypatch.setattr(owner, "read_rows", lambda: {"w-r23-a": dict(row_a)})
+        owner._unsettled_wait_exits["w-r23-a"] = {
+            "wait_id": "w-r23-a", "role": "main", "route": [MODEL, False],
+            "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True,
+        }
+        # Pre-upload revalidation on an already-constructed payload also refuses once A is excluded!
+        with pytest.raises(model_wait.ModelWaitInterrupted) as w_pre:
+            inputs.revalidate_input_account(audio_target, built_before, "main", params_before["model_account_override"])
+        assert w_pre.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+        for target_case, msgs_case in ((dict(base_target), text_msgs), (dict(audio_target), audio_msgs)):
+            with pytest.raises(model_wait.ModelWaitInterrupted) as w2:
+                llm_claudexor._request(target_case, msgs_case, None,
+                                       {"model_role": "main", "model_account_override": pin_unresolved_a})
+            assert w2.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # --- P1-3: Conflicting fallback adoption returns controlled forced_route_moved in both orders ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+    for order in ("c_then_d", "d_then_c"):
+        owner._unsettled_wait_exits.clear()
+        owner.overrides.clear()
+        plan_c = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-c",
+            account_pin_unverified=False, first_contact_normal=None,
+            request_fit_effort="medium", active_api="claudexor")
+        ctx3 = SimpleNamespace(
+            task_id=f"t-r23-3-{order}", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+            model_wait_context=owner, context_fit_plan=plan_c, active_context_mode="max",
+            _in_fallback_trial=True)
+        owner.tool_context = ctx3
+        ex_c = ("fallback:0", MODEL, False, "account-c")
+        if order == "c_then_d":
+            p_d = llm_route_options.settings_pin("account-d", (MODEL, False, "account-d"), verified_retry=True, restore_none=True, ignored_slot=ex_c)
+            p_c = llm_route_options.settings_pin("account-c", (MODEL, False, "account-c"), verified_retry=True, restore_none=True, ignored_slot=ex_d)
+            compatible_profiles.carry_excluded_pin(ctx3, "fallback:0", (MODEL, False), p_d, acting=True)
+            ctx3._carried_excluded_pins["trial:fallback:0"] = ((MODEL, False), p_c)
+        else:
+            p_c = llm_route_options.settings_pin("account-c", (MODEL, False, "account-c"), verified_retry=True, restore_none=True, ignored_slot=ex_d)
+            p_d = llm_route_options.settings_pin("account-d", (MODEL, False, "account-d"), verified_retry=True, restore_none=True, ignored_slot=ex_c)
+            compatible_profiles.carry_excluded_pin(ctx3, "fallback:0", (MODEL, False), p_c, acting=True)
+            ctx3._carried_excluded_pins["trial:fallback:0"] = ((MODEL, False), p_d)
+        compatible_profiles.end_fallback_trial(ctx3, adopted=True)
+
+        usage3: dict = {}
+        tools3 = SimpleNamespace(_ctx=ctx3)
+        limit_ctx = _RoundLimitContext(
+            llm=SimpleNamespace(chat=lambda **_kw: pytest.fail("excluded forced route must not dispatch")),
+            messages=[{"role": "user", "content": "hi"}],
+            active_model=MODEL, active_use_local=False, active_effort="medium",
+            max_retries=1, drive_logs=tmp_path / "logs", task_id=f"t-r23-3-{order}",
+            round_idx=1, event_queue=None, accumulated_usage=usage3, task_type="task",
+            max_rounds=10, drive_root=tmp_path, tools=tools3,
+        )
+        with model_wait.operation_wait_scope(owner):
+            # 1. Plan check & _bind_forced_route do not raise uncaught route_moved
+            assert compatible_profiles.forced_plan_account_matches(plan_c, ctx3, limit_ctx) is False
+            assert loop_forced_finalization._bind_forced_route(limit_ctx) is False
+            # 2. rebind_forced_on_wake with real _bind_forced_route returns False cleanly
+            wake_err = model_wait.ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role="fallback:0")
+            assert compatible_profiles.rebind_forced_on_wake(
+                limit_ctx, ctx3, wake_err, rebind_route_fn=loop_forced_finalization._bind_forced_route) is False
+            # 3. priced_wrapup_options prices as Auto cleanly while wrapup_model_options still refuses
+            assert task_pacing.priced_wrapup_options(limit_ctx)["model_account_override"] == ""
+            with pytest.raises(model_wait.ModelWaitInterrupted) as w_wrap:
+                task_pacing.wrapup_model_options(limit_ctx)
+            assert w_wrap.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            # 4. Full _forced_final_answer returns controlled forced_route_moved fallback and preserves C + D exclusions
+            text_out, out_usage, _trace = loop_forced_finalization._forced_final_answer(
+                limit_ctx, prompt="Wrap up.", fallback_text="controlled fallback", reason_code="round_limit")
+            assert text_out == "controlled fallback"
+            assert out_usage["execution_status"] == "failed" and out_usage["reason_code"] == "round_limit"
+            ig_after = compatible_profiles.carried_ignored_slot(ctx3, "fallback:0", reconcile=False)
+            assert compatible_profiles.slot_is_excluded("fallback:0", (MODEL, False, "account-c"), ig_after)
+            assert compatible_profiles.slot_is_excluded("fallback:0", (MODEL, False, "account-d"), ig_after)
+            ser3 = compatible_profiles.serialize_carried_excluded_pins(ctx3, waiter=owner)
+            assert ser3.get("__role_exclusions__", {}).get("fallback:0")
+
+
+def test_r24_all_six_regressions(live_wait, monkeypatch, tmp_path):
+    """R24: (1) inline revalidation never advances helper cleanup gen to erase a sibling's exclusion;
+    (2) bind_send revalidates provisional pin against fit account (including Auto transitions);
+    (3) pre-upload ModelWaitInterrupted survives physical-attempt accounting with released capture & helper_rebind;
+    (4) passive wake prunes invalidated API exclusion even with empty call-local exclusions;
+    (5) failed trial rollback never resurrects an invalidated API exclusion;
+    (6) checkpoint serialization/restoration with still-waiting canonical row never reimports a pruned API exclusion."""
+    import base64
+    from ouroboros import (
+        compatible_profiles, failure_classification, llm_claudexor, llm_claudexor_inputs as inputs,
+        llm_route_options, loop_routes, primary_route_observation, route_choice, usage_accounting, window_learning,
+    )
+    from ouroboros.store import StoreBusy
+    from tests._claudexor_input_fixtures import serve
+    from tests._usage_store_testing import ledger_rows
+
+    root, gateway, client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    audio_class = inputs.InputClass("file", ("audio/wav",), 1024 * 1024, 4, "base64_inline", ("user", "tool"))
+    audio_block = {"type": "input_audio", "input_audio": {"format": "wav", "data": base64.b64encode(b"RIFF1234").decode()}}
+    base_target = {"provider": "claudexor", "connection": "", "source": "codex", "resolved_model": "exact-model", "usage_model": MODEL}
+
+    # --- P1-1: Inline revalidation must not advance helper Y's gen to erase sibling X's exclusion ---
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv("USE_LOCAL_VISION", "false")
+    for deferred_case in (False, True):
+        owner.overrides.clear()
+        owner._unsettled_wait_exits = {}
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+        ctx1 = SimpleNamespace(task_id=f"t-r24-1-{deferred_case}", task_metadata={}, model_wait_context=owner)
+        owner.tool_context = ctx1
+        audio_binding = inputs.ModelInputBinding(
+            inputs.InputRoute("", "codex", "exact-model", "account-a"),
+            ("audio",), ("", "store-1"), (audio_class,), "account-a", "fp-a", "2026-12-28T00:00:00Z")
+        audio_target = {**base_target, inputs.INPUT_BINDING_KEY: audio_binding}
+        audio_msgs = [{"role": "user", "content": [{"type": "text", "text": "listen"}, audio_block]}]
+        with model_wait.operation_wait_scope(owner):
+            with compatible_profiles.helper_call_scope(owner, {"model_role": "vision"}):
+                # Y starts on A and constructs its inline request
+                y_pin, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False)
+                assert y_pin == "account-a"
+                y_params = {"model_role": "vision", "model_account_override": None}
+                y_payload = llm_claudexor._request(dict(audio_target), audio_msgs, None, y_params)
+                assert y_payload["account"] == {"mode": "pin", "profileId": "account-a"}
+
+                # Sibling X resolves a wait with unconfirmed switch to D, carrying A with D excluded
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+                x_done = []
+
+                def run_sibling_x():
+                    with compatible_profiles.helper_call_scope(owner, {"model_role": "vision"}):
+                        pin_x = llm_route_options.settings_pin(
+                            "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+                            ignored_slot=("vision", MODEL, False, "account-d"), acting_pin=False)
+                        compatible_profiles.carry_excluded_pin(ctx1, "vision", (MODEL, False), pin_x, acting=False)
+                        if deferred_case:
+                            # Keep X's scope open while Y revalidates and completes (deferred cleanup path)
+                            x_done.append("carry_ready")
+                            while len(x_done) < 2:
+                                time.sleep(0.005)
+
+                import threading, time
+                if deferred_case:
+                    tx = threading.Thread(target=run_sibling_x)
+                    tx.start()
+                    while not x_done:
+                        time.sleep(0.005)
+                else:
+                    tx = threading.Thread(target=run_sibling_x)
+                    tx.start()
+                    tx.join(timeout=5)
+                # Y runs pre-upload revalidate_input_account() and completes successfully
+                inputs.revalidate_input_account(audio_target, y_payload, "vision", y_params["model_account_override"])
+                llm_route_options.finish_chat_route(
+                    owner, {"model_role": "vision", "model": MODEL, "use_local": False, "model_account_override": None},
+                    {"role": "vision", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}, {})
+                if deferred_case:
+                    x_done.append("y_finished")
+                    tx.join(timeout=5)
+            # Next Vision send without explicit override MUST still select A (NOT D)!
+            assert llm_route_options.send_account_pin("vision", MODEL, None) == "account-a"
+
+    # --- P1-2: bind_send revalidates provisional pin against fit account (including Auto transitions) ---
+    owner.overrides.clear()
+    owner._unsettled_wait_exits = {}
+    for prov_acct, live_acct, expect_wake in (
+        ("account-a", "account-c", True),
+        ("", "account-c", True),
+        ("account-a", "", True),
+        ("account-a", "account-a", False),
+    ):
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [live_acct]}))
+        busy_flag = [True]
+        row_d2 = {
+            "wait_id": "w-r24-2", "state": "resolved", "role": "fallback:0",
+            "_unapplied_exclusion": [["fallback:0", MODEL, False, "account-d"]],
+        }
+        monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy_flag[0] else {"w-r24-2": dict(row_d2)})
+        ctx2 = SimpleNamespace(
+            task_id="t-r24-2", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+        owner.tool_context = ctx2
+        owner._unsettled_wait_exits = {"w-r24-2": {
+            "wait_id": "w-r24-2", "role": "fallback:0", "route": [MODEL, False],
+            "account_intent": prov_acct, "from_settings": True, "restore_none": True, "round_wake": True,
+        }}
+        with model_wait.operation_wait_scope(owner):
+            prep = primary_route_observation._prepared_binding(ctx2, MODEL, False, "fallback:0", owner)
+            assert str(prep[2]) == prov_acct and getattr(prep[2], "unsettled_provisional", False) is True
+            busy_flag[0] = False
+            call2 = SimpleNamespace(
+                model_role="fallback:0", active_model=MODEL, active_use_local=False,
+                tools=SimpleNamespace(_ctx=ctx2), checked_account=prep[2],
+                accumulated_usage={}, round_idx=1, defer_resource_wait=False)
+            if expect_wake:
+                with pytest.raises(model_wait.ModelWaitInterrupted) as w2:
+                    window_learning.bind_send(call2, None)
+                assert w2.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+                assert call2.checked_account is None
+                # D exclusion preserved and live_acct was NOT wrongly adopted
+                assert compatible_profiles.slot_is_excluded(
+                    "fallback:0", (MODEL, False, "account-d"),
+                    compatible_profiles.carried_ignored_slot(ctx2, "fallback:0", reconcile=False))
+            else:
+                r2, b2 = window_learning.bind_send(call2, None)
+                assert r2 == "fallback:0" and str(b2) == prov_acct
+
+    # --- P2-3: Pre-upload ModelWaitInterrupted survives real execute_physical_attempt & propagate_model_control ---
+    owner.overrides.clear()
+    owner._unsettled_wait_exits = {}
+    serve(gateway)
+    monkeypatch.setattr(llm_claudexor, "ensure_owned_gateway", lambda **_kw: gateway)
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    ctx3 = SimpleNamespace(
+        task_id="t-r24-3", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx3
+    pin_a3 = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, unresolved_hold=True,
+        ignored_slot=("main", MODEL, False, "account-b"))
+    target3 = client._resolve_remote_target(MODEL)
+    target3[inputs.INPUT_BINDING_KEY] = inputs.ModelInputBinding(
+        inputs.InputRoute("", "codex", "exact-model", "account-a"),
+        ("audio",), ("", str(getattr(gateway, "store_identity", "") or "")),
+        (audio_class,), "account-a", "fingerprint-a", "2026-12-28T00:00:00Z")
+    audio_msgs3 = [{"role": "user", "content": [{"type": "text", "text": "listen"}, audio_block]}]
+    gateway.uploads.clear()
+    gateway.creates.clear()
+    orig_admit = llm_claudexor.admit_inline_originals
+
+    def stage_exclusion_before_upload(invocation):
+        orig_admit(invocation)
+        ctx3._carried_role_exclusions = {"main": ("main", MODEL, False, "account-a")}
+
+    monkeypatch.setattr(llm_claudexor, "admit_inline_originals", stage_exclusion_before_upload)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as w3:
+            llm_claudexor.chat_claudexor(dict(target3), audio_msgs3, None, model_role="main", model_account_override=pin_a3)
+        assert w3.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        assert getattr(getattr(w3.value, "physical_attempt_capture", None), "state", None) == "released"
+    assert not gateway.uploads and not gateway.creates
+    assert ledger_rows(root)[-1]["state"] == "released"
+    # Verify helper_rebind & capture also survive propagate_model_control if wrapped in PhysicalAttemptPreparationFailed
+    inner_wake = model_wait.ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role="vision")
+    inner_wake.helper_rebind = (MODEL, False, "account-b")
+    wrapped_prep = usage_accounting.PhysicalAttemptPreparationFailed("wrapped", attempt_id="att-1")
+    wrapped_prep.physical_attempt_capture = SimpleNamespace(state="released")
+    wrapped_prep.__cause__ = inner_wake
+    with pytest.raises(model_wait.ModelWaitInterrupted) as w3b:
+        model_wait.propagate_model_control(wrapped_prep)
+    assert w3b.value is inner_wake and w3b.value.helper_rebind == (MODEL, False, "account-b")
+    assert w3b.value.physical_attempt_capture.state == "released"
+
+    # --- P2-4, P2-5, P2-6: Fallback API connection invalidation across passive wake, trial rollback, and waiting checkpoint ---
+    api_model = "openrouter/api-replacement"
+    old_conn, new_conn = ("https://old.example/v1", "key-old"), ("https://new.example/v1", "key-new")
+    conn_state = [old_conn]
+    monkeypatch.setattr(route_choice, "api_connection_watch_state",
+                        lambda m, u=False: conn_state[0] if m == api_model and not u else None)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", api_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [""]}))
+
+    # P2-4: Passive wake with empty call-local exclusions still prunes reconciled old API exclusion
+    owner._unsettled_wait_exits = {}
+    ctx4 = SimpleNamespace(
+        task_id="t-r24-4", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx4
+    row_api_d = {
+        "wait_id": "w-r24-4", "state": "resolved", "role": "fallback:0",
+        "_unapplied_exclusion": [["fallback:0", api_model, False, "", list(old_conn)], ["fallback:0", MODEL, False, "account-d"]],
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r24-4": dict(row_api_d)})
+    owner._unsettled_wait_exits = {"w-r24-4": {
+        "wait_id": "w-r24-4", "role": "fallback:0", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    conn_state[0] = new_conn
+    with model_wait.operation_wait_scope(owner):
+        llm_route_options.carry_wait_exclusion(
+            owner, "fallback:0", True, {"model": MODEL, "use_local": False, "model_role": "fallback:0"},
+            "account-a", (), round_wake=True)
+        ig4 = compatible_profiles.carried_ignored_slot(ctx4, "fallback:0", reconcile=False)
+        assert compatible_profiles.slot_is_excluded("fallback:0", (MODEL, False, "account-d"), ig4)
+        assert not compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), ig4)
+        assert loop_routes.sendable_routes(
+            {}, [(api_model, "fallback:0", False, False)], owner, 1,
+            failure_classification.RecoveryRoutes({}, 1), tool_ctx=ctx4) == [(api_model, "fallback:0", False, False)]
+
+    # P2-5: Failed trial rollback must not resurrect an API exclusion removed during the trial
+    owner._unsettled_wait_exits = {}
+    conn_state[0] = old_conn
+    ctx5 = SimpleNamespace(
+        task_id="t-r24-5", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx5
+    ex_api = ("fallback:0", api_model, False, "", old_conn)
+    pin_a_api = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex_api)
+    compatible_profiles.carry_excluded_pin(ctx5, "fallback:0", (MODEL, False), pin_a_api, acting=True)
+    snap5 = dict(ctx5._carried_excluded_pins)
+    ctx5._in_fallback_trial = True
+    conn_state[0] = new_conn
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.validate_wait_entry_fallback(
+                owner, "fallback:0", "fallback:0",
+                {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": pin_a_api},
+                {"fallback_entry": [((api_model, False, ""), new_conn)]}, True, "account-a",
+                ex_api, RuntimeError("quota"), round_wake=True)
+        compatible_profiles.end_fallback_trial(ctx5, snap5, adopted=False)
+        assert compatible_profiles.carried_ignored_slot(ctx5, "fallback:0", reconcile=False) == ()
+        assert not compatible_profiles.serialize_carried_excluded_pins(ctx5, waiter=owner).get("fallback:0")
+        assert loop_routes.sendable_routes(
+            {}, [(api_model, "fallback:0", False, False)], owner, 1,
+            failure_classification.RecoveryRoutes({}, 1), tool_ctx=ctx5) == [(api_model, "fallback:0", False, False)]
+
+    # P2-6: Still-waiting canonical row with old _saved_fallback_connection must not reintroduce API exclusion on serialize/restore
+    owner._unsettled_wait_exits = {}
+    conn_state[0] = new_conn
+    ctx6 = SimpleNamespace(
+        task_id="t-r24-6", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx6
+    waiting_row = {
+        "wait_id": "w-r24-6", "state": "waiting", "role": "fallback:0",
+        "saved_request_id": "req-r24-6", "_mail_write_unconfirmed": "req-r24-6",
+        "_saved_fallback_connection": list(old_conn),
+        "_unapplied_exclusion": [["fallback:0", MODEL, False, "account-d"]],
+        "pending_action": {"request_id": "req-r24-6", "action": "switch", "model": api_model,
+                           "use_local": False, "credential_profile_id": ""},
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r24-6": dict(waiting_row)})
+    owner._unsettled_wait_exits = {"w-r24-6": {
+        "wait_id": "w-r24-6", "role": "fallback:0", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.validate_wait_entry_fallback(
+                owner, "fallback:0", "fallback:0",
+                {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": pin_a_api},
+                {"fallback_entry": [((api_model, False, ""), new_conn)]}, True, "account-a",
+                ex_api, RuntimeError("quota"), round_wake=True)
+        # Waiting row remains staged for settlement, yet serialize/restore MUST NOT reimport old_conn API exclusion!
+        assert "w-r24-6" in owner._unsettled_wait_exits
+        saved6 = compatible_profiles.serialize_carried_excluded_pins(ctx6, waiter=owner)
+        assert any(u.get("wait_id") == "w-r24-6" for u in saved6.get("__unsettled_waits__", ()))
+        restored6 = SimpleNamespace(
+            task_id="t-r24-6", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+        compatible_profiles.restore_carried_excluded_pins(restored6, saved6, waiter=owner)
+        ig6 = compatible_profiles.carried_ignored_slot(restored6, "fallback:0", reconcile=False)
+        assert compatible_profiles.slot_is_excluded("fallback:0", (MODEL, False, "account-d"), ig6)
+        assert not compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), ig6)
+        assert loop_routes.sendable_routes(
+            {}, [(api_model, "fallback:0", False, False)], owner, 1,
+            failure_classification.RecoveryRoutes({}, 1), tool_ctx=restored6) == [(api_model, "fallback:0", False, False)]
+
+
+def test_r25_all_five_regressions(live_wait, monkeypatch):
+    """Regression suite for all 5 R25 findings (helper retry ownership, provisional pin survival,
+    fresh waiter waiting-row checkpointing, invalidated API exclusion scrubbing, and direct accounting propagation)."""
+    import threading
+    from ouroboros import (
+        compatible_profiles, failure_classification, llm_route_options, llm_substitution,
+        loop_routes, model_wait, route_choice, usage_accounting, window_learning,
+    )
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, client, owner, _events, _decide = live_wait
+
+    def send_wire(pin, model=MODEL, role="vision"):
+        return llm_substitution.send_account(
+            {"source": "codex", "usage_model": model, "resolved_model": model.split("=")[-1]}, [],
+            {"model_role": role, "model_account_override": pin})[0]
+
+    # --- P1-1: Helper retry inheriting sibling exclusion must not erase sibling's exclusion (immediate & deferred),
+    #           while independently contributed exclusions on the same (route, pin) clear independently ---
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    ex_d = ("vision", MODEL, False, "account-d")
+    ex_e = ("vision", MODEL, False, "account-e")
+    for deferred in (False, True):
+        ctx1 = SimpleNamespace(task_id=f"t-r25-1-{deferred}", task_metadata={}, model_wait_context=owner)
+        owner.tool_context = ctx1
+        owner.waits.clear(); owner.overrides.clear()
+        owner._active_helper_calls = {}; owner._deferred_helper_clears = {}
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+        y_started, x_carried, y_done = threading.Event(), threading.Event(), threading.Event()
+        y_err = []
+
+        def run_y():
+            try:
+                with model_wait.operation_wait_scope(owner), compatible_profiles.helper_call_scope(owner, {"model_role": "vision"}):
+                    y_started.set()
+                    assert x_carried.wait(timeout=5.0)
+                    # Y retries manually with empty local exclusions -> inherits sibling X's D
+                    retried = llm_route_options.manual_retry_kwargs(
+                        owner, "vision", "vision", True,
+                        {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": None},
+                        "account-a", (), {"wait_id": "w-y", "state": "waiting"}, slot_followed=True)
+                    assert compatible_profiles.slot_is_excluded("vision", (MODEL, False, "account-d"), getattr(retried["model_account_override"], "ignored_slot", ()))
+                    pin_sent = send_wire(retried["model_account_override"])["profileId"]
+                    assert pin_sent == "account-a"
+                    llm_route_options.finish_chat_route(
+                        owner, {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": retried["model_account_override"]},
+                        {"role": "vision", "model": MODEL, "use_local": False, "credential_profile_id": pin_sent},
+                        {"claudexor": {"requested_profile": pin_sent}})
+            except BaseException as exc:
+                y_err.append(exc)
+            finally:
+                y_done.set()
+
+        ty = threading.Thread(target=run_y, daemon=True)
+        ty.start()
+        assert y_started.wait(timeout=5.0)
+        with model_wait.operation_wait_scope(owner):
+            with compatible_profiles.helper_call_scope(owner, {"model_role": "vision"}):
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+                pin_x = llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex_d, acting_pin=False)
+                compatible_profiles.carry_excluded_pin(ctx1, "vision", (MODEL, False), pin_x, acting=False)
+                if deferred:
+                    x_carried.set()
+                    assert y_done.wait(timeout=5.0)
+            if not deferred:
+                x_carried.set()
+                assert y_done.wait(timeout=5.0)
+        ty.join(timeout=5.0)
+        assert not y_err
+        with model_wait.operation_wait_scope(owner):
+            assert send_wire(None)["profileId"] == "account-a"
+
+    # Independent exclusions on same (MODEL, account-a): Y starts at gen 0, X carries D at gen 1,
+    # Y contributes E (gen 2) + inherits D -> Y finishing clears E only while preserving X's D!
+    ctx1b = SimpleNamespace(task_id="t-r25-1b", task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx1b
+    owner._active_helper_calls = {}; owner._deferred_helper_clears = {}
+    y1b_started, x1b_carried, y1b_done = threading.Event(), threading.Event(), threading.Event()
+    y1b_err = []
+
+    def run_y1b():
+        try:
+            with model_wait.operation_wait_scope(owner), compatible_profiles.helper_call_scope(owner, {"model_role": "vision"}):
+                y1b_started.set()
+                assert x1b_carried.wait(timeout=5.0)
+                pin_y = llm_route_options.settings_pin(
+                    "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+                    ignored_slot=compatible_profiles.merge_exclusions(ex_d, ex_e), acting_pin=False)
+                compatible_profiles.carry_excluded_pin(ctx1b, "vision", (MODEL, False), pin_y, acting=False)
+                llm_route_options.finish_chat_route(
+                    owner, {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": pin_y},
+                    {"role": "vision", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"},
+                    {"claudexor": {"requested_profile": "account-a"}})
+        except BaseException as exc:
+            y1b_err.append(exc)
+        finally:
+            y1b_done.set()
+
+    ty1b = threading.Thread(target=run_y1b, daemon=True)
+    ty1b.start()
+    assert y1b_started.wait(timeout=5.0)
+    with model_wait.operation_wait_scope(owner):
+        with compatible_profiles.helper_call_scope(owner, {"model_role": "vision"}):
+            pin_x = llm_route_options.settings_pin(
+                "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+                ignored_slot=ex_d, acting_pin=False)
+            compatible_profiles.carry_excluded_pin(ctx1b, "vision", (MODEL, False), pin_x, acting=False)
+        x1b_carried.set()
+        assert y1b_done.wait(timeout=5.0)
+        ty1b.join(timeout=5.0)
+        assert not y1b_err
+        # E is cleared, while X's D stays excluded!
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-e"}))
+        assert send_wire(None)["profileId"] == "account-e"
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+        assert send_wire(None)["profileId"] == "account-a"
+
+    # --- P1-2: Provisional account protection survives bind_send across A->C, ""->C, and A->"" ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    for initial_pin, drifted_pin in (("account-a", "account-c"), ("", "account-c"), ("account-a", "")):
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [initial_pin]}))
+        busy_flag = [True]
+        monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy_flag[0] else {
+            "w-r25-2": {"wait_id": "w-r25-2", "state": "resolved", "role": "fallback:0"}})
+        owner._unsettled_wait_exits = {"w-r25-2": {
+            "wait_id": "w-r25-2", "role": "fallback:0", "route": [MODEL, False],
+            "account_intent": initial_pin, "from_settings": True, "restore_none": True, "round_wake": True,
+        }}
+        tctx2 = SimpleNamespace(
+            task_id="t-r25-2", task_metadata={}, route_choice=route_choice.following("main"),
+            active_model="openrouter/primary", active_use_local=False,
+            _in_fallback_trial=True, model_wait_context=owner)
+        owner.tool_context = tctx2
+        plan2 = SimpleNamespace(model=MODEL, model_role="fallback:0", account_pin=initial_pin)
+        with model_wait.operation_wait_scope(owner):
+            prov2 = compatible_profiles.unsettled_provisional_pin(tctx2, "fallback:0", (MODEL, False))
+            assert prov2 is not None and getattr(prov2, "unsettled_provisional", False)
+            call2 = SimpleNamespace(
+                active_model=MODEL, active_use_local=False, model_role="fallback:0",
+                tools=SimpleNamespace(_ctx=tctx2), accumulated_usage={}, round_idx=1,
+                checked_account=prov2, transport_continuation=None, defer_resource_wait=True)
+            # Canonical readability returns with no exclusions while Settings still matches initial_pin
+            busy_flag[0] = False
+            bound_role, bound_acct = window_learning.bind_send(call2, plan2)
+            assert bound_role == "fallback:0"
+            assert bound_acct is not None and str(bound_acct) == initial_pin
+            assert not getattr(bound_acct, "unsettled_provisional", False)
+            assert getattr(bound_acct, "settings_binding", None) == (MODEL, False, initial_pin)
+            # Now edit only the configured fallback account -> continuation_send_options, route_projection_pin, send_account_pin all refuse!
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [drifted_pin]}))
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e_cont:
+                failure_classification.continuation_send_options(call2, "fallback:0", bound_acct, ordinary=False)
+            assert e_cont.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e_proj:
+                llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, bound_acct, round_wake=True)
+            assert e_proj.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e_send:
+                llm_route_options.send_account_pin("fallback:0", MODEL, bound_acct)
+            assert e_send.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # --- P1-3: Fresh TaskModelWait checkpoint restoration preserves still-waiting rows across a second checkpoint ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    row_state3 = [{"wait_id": "w-r25-3", "state": "waiting", "role": "main"}]
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r25-3": dict(row_state3[0])})
+    ctx3 = SimpleNamespace(
+        task_id="t-r25-3", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx3
+    owner._unsettled_wait_exits = {"w-r25-3": {
+        "wait_id": "w-r25-3", "role": "main", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    saved3_first = json.loads(json.dumps(owner.continuation_state()))
+    assert [u["wait_id"] for u in saved3_first["carried_excluded_pins"]["__unsettled_waits__"]] == ["w-r25-3"]
+    # Restore into a FRESH TaskModelWait + fresh tool_context and checkpoint a SECOND time while still waiting
+    owner_fresh = model_wait.TaskModelWait(
+        task={"id": "t-r25-3", "_attempt": 1}, drive_root=root, event_queue=None, worker_slot_held=False,
+        rows_reader=lambda: {"w-r25-3": dict(row_state3[0])})
+    ctx3_fresh = SimpleNamespace(
+        task_id="t-r25-3", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner_fresh)
+    owner_fresh.tool_context = ctx3_fresh
+    owner_fresh.restore_continuation(saved3_first, started_at=0.0)
+    saved3_second = json.loads(json.dumps(owner_fresh.continuation_state()))
+    assert [u["wait_id"] for u in saved3_second["carried_excluded_pins"]["__unsettled_waits__"]] == ["w-r25-3"]
+    # Also verify fresh TaskModelWait restored BEFORE tool_context is attached preserves __unsettled_waits__ across checkpoint
+    owner_no_ctx = model_wait.TaskModelWait(
+        task={"id": "t-r25-3", "_attempt": 1}, drive_root=root, event_queue=None, worker_slot_held=False,
+        rows_reader=lambda: {"w-r25-3": dict(row_state3[0])})
+    owner_no_ctx.restore_continuation(saved3_first, started_at=0.0)
+    saved3_no_ctx = json.loads(json.dumps(owner_no_ctx.continuation_state()))
+    assert [u["wait_id"] for u in saved3_no_ctx["carried_excluded_pins"]["__unsettled_waits__"]] == ["w-r25-3"]
+    # Now resolve canonical row with _unapplied_exclusion for D and make D live in Settings
+    row_state3[0] = {"wait_id": "w-r25-3", "state": "resolved", "role": "main",
+                     "_unapplied_exclusion": [["main", MODEL, False, "account-d"]]}
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+    with model_wait.operation_wait_scope(owner_fresh):
+        pin_fresh, _ = llm_route_options.route_projection_pin(owner_fresh, "main", MODEL, False, None, round_wake=True)
+        assert str(pin_fresh) == "account-a"
+        assert llm_route_options.send_account_pin("main", MODEL, None) == "account-a"
+
+    # --- P2-4: Invalidated API exclusions are scrubbed across serialize, sendable_routes, both trial outcomes, and send_account_pin ---
+    api_model = "openrouter/api-r25"
+    rev1, rev2 = ("https://api-r25.example/v1", "key-rev1"), ("https://api-r25.example/v1", "key-rev2")
+    conn_r25 = [rev1]
+    monkeypatch.setattr(route_choice, "api_connection_watch_state",
+                        lambda m, u=False: conn_r25[0] if m == api_model and not u else None)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", api_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [""]}))
+    ex_api1 = ("fallback:0", api_model, False, "", rev1)
+    ex_fb_d = ("fallback:0", MODEL, False, "account-d")
+    pin_both = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+        ignored_slot=compatible_profiles.merge_exclusions(ex_api1, ex_fb_d))
+    for adopted_outcome in (False, True):
+        conn_r25[0] = rev1
+        owner._unsettled_wait_exits = {"w-r25-4": {
+            "wait_id": "w-r25-4", "role": "fallback:0", "route": [MODEL, False],
+            "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+        }}
+        monkeypatch.setattr(owner, "read_rows", lambda: {"w-r25-4": {"wait_id": "w-r25-4", "state": "waiting", "role": "fallback:0"}})
+        ctx4 = SimpleNamespace(
+            task_id="t-r25-4", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+        owner.tool_context = ctx4
+        compatible_profiles.carry_excluded_pin(ctx4, "fallback:0", (MODEL, False), pin_both, acting=True)
+        snap4 = dict(ctx4._carried_excluded_pins)
+        ctx4._in_fallback_trial = True
+        with model_wait.operation_wait_scope(owner):
+            ser_rev1 = compatible_profiles.serialize_carried_excluded_pins(ctx4, waiter=owner)
+            assert len(ser_rev1["fallback:0"]["ignored_slot"]) == 2
+            conn_r25[0] = rev2
+            ser_rev2 = compatible_profiles.serialize_carried_excluded_pins(ctx4, waiter=owner)
+            ig_rev2 = compatible_profiles._deserialize_slot_list(ser_rev2["fallback:0"]["ignored_slot"])
+            pruned_rev2 = compatible_profiles._deserialize_slot_list(ser_rev2.get("__pruned_exclusions__"))
+            assert compatible_profiles.slot_is_excluded("fallback:0", (MODEL, False, "account-d"), ig_rev2)
+            assert not compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), ig_rev2)
+            assert compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), pruned_rev2)
+            assert loop_routes.sendable_routes(
+                {}, [(api_model, "fallback:0", False, False)], owner, 1,
+                failure_classification.RecoveryRoutes({}, 1), tool_ctx=ctx4) == [(api_model, "fallback:0", False, False)]
+            compatible_profiles.end_fallback_trial(ctx4, snap4, adopted=adopted_outcome)
+            ig_after = compatible_profiles.carried_ignored_slot(ctx4, "fallback:0", reconcile=False)
+            assert compatible_profiles.slot_is_excluded("fallback:0", (MODEL, False, "account-d"), ig_after)
+            assert not compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), ig_after)
+            # Passing the old verified pin containing pruned ex_api1 into send_account_pin must wake without reintroducing ex_api1
+            pin_old_api_only = llm_route_options.settings_pin(
+                "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex_api1)
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e_old:
+                llm_route_options.send_account_pin("fallback:0", MODEL, pin_old_api_only)
+            assert e_old.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            ig_post_send = compatible_profiles.carried_ignored_slot(ctx4, "fallback:0", reconcile=False)
+            assert not compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), ig_post_send)
+            assert compatible_profiles.slot_is_excluded("fallback:0", (MODEL, False, "account-d"), ig_post_send)
+
+    # --- P2-5: execute_physical_attempt preserves exact ModelWaitInterrupted identity and metadata ---
+    wake_err = model_wait.ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role="vision")
+    wake_err.helper_rebind = (MODEL, False, "account-b")
+    sent_count = [0]
+    req = usage_accounting.AttemptRequest(
+        model=MODEL, provider="claudexor", drive_root=root, task_id="t-r25-5",
+        category="task", source="codex")
+    with pytest.raises(model_wait.ModelWaitInterrupted) as exc_info:
+        usage_accounting.execute_physical_attempt(
+            req, lambda: (sent_count.__setitem__(0, sent_count[0] + 1), ({}, {}))[1],
+            before_dispatch=lambda _res: (_ for _ in ()).throw(wake_err))
+    assert exc_info.value is wake_err
+    assert exc_info.value.helper_rebind == (MODEL, False, "account-b")
+    assert getattr(getattr(exc_info.value, "physical_attempt_capture", None), "state", None) == "released"
+    assert sent_count[0] == 0
+    assert ledger_rows(root)[-1]["state"] == "released"
+
+
+def test_r26_all_seven_regressions(live_wait, monkeypatch):
+    """Regression suite for all 7 R26 findings."""
+    import threading
+    from ouroboros import (
+        compatible_profiles, context_fit, custody_owed, failure_classification, llm_route_options,
+        llm_substitution, loop_routes, model_wait, route_choice, usage_accounting, window_learning,
+    )
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+
+    def send_wire(pin, model=MODEL, role="vision"):
+        return llm_substitution.send_account(
+            {"source": "codex", "usage_model": model, "resolved_model": model.split("=")[-1]}, [],
+            {"model_role": role, "model_account_override": pin})[0]
+
+    # --- P1-1: Later-starting helper Y overlapping active X must not erase X's exclusion (immediate & deferred) ---
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    ex_d = ("vision", MODEL, False, "account-d")
+    for deferred in (True, False):
+        ctx1 = SimpleNamespace(task_id=f"t-r26-1-{deferred}", task_metadata={}, model_wait_context=owner)
+        owner.tool_context = ctx1
+        owner.waits.clear(); owner.overrides.clear()
+        owner._active_helper_calls = {}; owner._active_helper_ids = {}; owner._deferred_helper_clears = {}
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+        x_carried, y_entered, x_exited, y_done = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+        y_err = []
+
+        def run_y():
+            try:
+                assert x_carried.wait(timeout=5.0)
+                with model_wait.operation_wait_scope(owner), compatible_profiles.helper_call_scope(owner, {"model_role": "vision"}):
+                    y_entered.set()
+                    if not deferred:
+                        assert x_exited.wait(timeout=5.0)
+                    retried = llm_route_options.manual_retry_kwargs(
+                        owner, "vision", "vision", True,
+                        {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": None},
+                        "account-a", (), {"wait_id": "w-y26", "state": "waiting"}, slot_followed=True)
+                    pin_sent = send_wire(retried["model_account_override"])["profileId"]
+                    assert pin_sent == "account-a"
+                    llm_route_options.finish_chat_route(
+                        owner, {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": retried["model_account_override"]},
+                        {"role": "vision", "model": MODEL, "use_local": False, "credential_profile_id": pin_sent},
+                        {"claudexor": {"requested_profile": pin_sent}})
+            except BaseException as exc:
+                y_err.append(exc)
+            finally:
+                y_done.set()
+
+        ty = threading.Thread(target=run_y, daemon=True)
+        ty.start()
+        with model_wait.operation_wait_scope(owner):
+            with compatible_profiles.helper_call_scope(owner, {"model_role": "vision"}):
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+                pin_x = llm_route_options.settings_pin(
+                    "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+                    ignored_slot=ex_d, acting_pin=False)
+                compatible_profiles.carry_excluded_pin(ctx1, "vision", (MODEL, False), pin_x, acting=False)
+                x_carried.set()
+                assert y_entered.wait(timeout=5.0)
+                if deferred:
+                    assert y_done.wait(timeout=5.0)
+            x_exited.set()
+            if not deferred:
+                assert y_done.wait(timeout=5.0)
+        ty.join(timeout=5.0)
+        assert not y_err
+        with model_wait.operation_wait_scope(owner):
+            assert send_wire(None)["profileId"] == "account-a"
+            # Once X has exited, a fresh non-overlapping helper Z succeeding on A retires the orphaned exclusion.
+            with compatible_profiles.helper_call_scope(owner, {"model_role": "vision"}):
+                llm_route_options.finish_chat_route(
+                    owner, {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": None},
+                    {"role": "vision", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"},
+                    {"claudexor": {"requested_profile": "account-a"}})
+            assert send_wire(None)["profileId"] == "account-d"
+
+    # --- P1-2: Provisional protection across fitted->StoreBusy (A->C) and cold preview (A->C, ""->C, A->"") ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    # 2A: Main fitted for A encounters StoreBusy with unsettled wait intent C -> bind_send refuses!
+    ctx2a = SimpleNamespace(
+        task_id="t-r26-2a", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx2a
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    owner._unsettled_wait_exits = {"w-r26-2a": {
+        "wait_id": "w-r26-2a", "role": "main", "route": [MODEL, False],
+        "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    plan2a = SimpleNamespace(model=MODEL, provider="claudexor", model_role="main", account_pin="account-a", account_pin_unverified=False, account_pin_provisional=False)
+    call2a = SimpleNamespace(
+        active_model=MODEL, active_use_local=False, model_role="main",
+        tools=SimpleNamespace(_ctx=ctx2a), accumulated_usage={}, round_idx=1,
+        checked_account=None, transport_continuation=None)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e2a:
+            window_learning.bind_send(call2a, plan2a)
+        assert e2a.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # 2B: Cold checkpoint preview keeps account_pin_provisional=True on route & plan; drift before or after bind_send wakes!
+    owner._unsettled_wait_exits = {}
+    monkeypatch.setattr(owner, "read_rows", lambda: {})
+    for init_pin, drift_pin in (("account-a", "account-c"), ("", "account-c"), ("account-a", "")):
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": init_pin}))
+        prov_pin = llm_route_options.settings_pin(
+            init_pin, (MODEL, False, init_pin), restore_none=True, unsettled_provisional=True, acting_pin=True)
+        route2b, _ = context_fit._bound_context_route(
+            {"model": MODEL, "use_local_model": False, "model_role": "main", "task_metadata": {}, "credential_profile_id": prov_pin})
+        assert route2b["account_pin"] == init_pin and route2b["account_pin_provisional"] is True
+        plan2b = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="main",
+            account_pin=route2b["account_pin"], account_pin_unverified=False,
+            account_pin_provisional=route2b["account_pin_provisional"])
+        ctx2b = SimpleNamespace(
+            task_id="t-r26-2b", task_metadata={}, route_choice=route_choice.following("main"),
+            active_model=MODEL, active_use_local=False, model_wait_context=owner)
+        owner.tool_context = ctx2b
+        call2b = SimpleNamespace(
+            active_model=MODEL, active_use_local=False, model_role="main",
+            tools=SimpleNamespace(_ctx=ctx2b), accumulated_usage={}, round_idx=1,
+            checked_account=None, transport_continuation=None)
+        with model_wait.operation_wait_scope(owner):
+            # Case i: drift BEFORE ordinary bind_send -> wakes immediately
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": drift_pin}))
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e2bi:
+                window_learning.bind_send(call2b, plan2b)
+            assert e2bi.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            # Case ii: matches during bind_send -> wrapped non-provisional pin; drift AFTER bind_send wakes projection & send
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": init_pin}))
+            r2b, a2b = window_learning.bind_send(call2b, plan2b)
+            assert r2b == "main" and a2b is not None and str(a2b) == init_pin and not getattr(a2b, "unsettled_provisional", False)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": drift_pin}))
+            with pytest.raises(model_wait.ModelWaitInterrupted):
+                llm_route_options.route_projection_pin(owner, "main", MODEL, False, a2b, round_wake=True)
+            with pytest.raises(model_wait.ModelWaitInterrupted):
+                llm_route_options.send_account_pin("main", MODEL, a2b)
+
+    # --- P1-3: Inactive historical exclusion and inherited subagent:nanny account still enforce late drift checks ---
+    # 3A: Provisional Main A settles with inactive historical B excluded; Settings moves to C -> wakes!
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    ctx3a = SimpleNamespace(
+        task_id="t-r26-3a", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx3a
+    pin_hist_b = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+        ignored_slot=("main", MODEL, False, "account-b"), acting_pin=True)
+    compatible_profiles.carry_excluded_pin(ctx3a, "main", (MODEL, False), pin_hist_b, acting=True)
+    prov3a = llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True, unsettled_provisional=True, acting_pin=True)
+    call3a = SimpleNamespace(
+        active_model=MODEL, active_use_local=False, model_role="main",
+        tools=SimpleNamespace(_ctx=ctx3a), accumulated_usage={}, round_idx=1,
+        checked_account=prov3a, transport_continuation=None)
+    with model_wait.operation_wait_scope(owner):
+        _, bound3a = window_learning.bind_send(call3a, SimpleNamespace(model=MODEL, provider="claudexor", model_role="main", account_pin="account-a"))
+        assert str(bound3a) == "account-a"
+        # Settings == B (excluded) -> keeps A
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+        p3a_b, _ = llm_route_options.route_projection_pin(owner, "main", MODEL, False, bound3a, round_wake=True)
+        assert str(p3a_b) == "account-a" and llm_route_options.send_account_pin("main", MODEL, bound3a) == "account-a"
+        # Settings == C (unrelated to inactive B) -> wakes!
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e3ap:
+            llm_route_options.route_projection_pin(owner, "main", MODEL, False, bound3a, round_wake=True)
+        assert e3ap.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e3as:
+            llm_route_options.send_account_pin("main", MODEL, bound3a)
+        assert e3as.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # 3B: Inherited subagent:nanny following main retains binding provenance after provisional validation
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    nanny_meta = {
+        "delegation_role": "subagent",
+        "configured_subagent": {"selected_subagent_id": "nanny", "route": {"kind": "agent_session"}},
+        "parent_cognitive_route": {
+            "schema": 2, "model": MODEL, "effort": "medium", "use_local_model": False, "source_role": "main",
+            "follows_role": "main", "chosen_by": "inherited", "credential_profile_id": "", "processing_preference": "",
+        },
+    }
+    ctx3b = SimpleNamespace(
+        task_id="t-r26-3b", task_metadata=nanny_meta, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx3b
+    prov3b = llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=False, unsettled_provisional=True, acting_pin=True)
+    call3b = SimpleNamespace(
+        active_model=MODEL, active_use_local=False, model_role="subagent:nanny",
+        tools=SimpleNamespace(_ctx=ctx3b), accumulated_usage={}, round_idx=1,
+        checked_account=prov3b, transport_continuation=None)
+    with model_wait.operation_wait_scope(owner):
+        r3b, bound3b = window_learning.bind_send(call3b, SimpleNamespace(model=MODEL, provider="claudexor", model_role="subagent:nanny", account_pin="account-a"))
+        assert r3b == "subagent:nanny" and str(bound3b) == "account-a" and getattr(bound3b, "settings_binding", None) == (MODEL, False, "account-a")
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e3bp:
+            llm_route_options.route_projection_pin(owner, "subagent:nanny", MODEL, False, bound3b, round_wake=True)
+        assert e3bp.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e3bs:
+            llm_route_options.send_account_pin("subagent:nanny", MODEL, bound3b)
+        assert e3bs.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # --- P1-4: Pruned API exclusion from w1 must not suppress a brand-new switch from distinct wait w2 ---
+    api_model = "openrouter/api-r26"
+    conn_ok = ("https://api-r26.example/v1", "key-r26")
+    conn_now = [conn_ok]
+    monkeypatch.setattr(route_choice, "api_connection_watch_state",
+                        lambda m, u=False: conn_now[0] if m == api_model and not u else None)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", api_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [""]}))
+    ctx4 = SimpleNamespace(
+        task_id="t-r26-4", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx4
+    rows4 = {"w1": {
+        "wait_id": "w1", "state": "waiting", "role": "fallback:0",
+        "saved_request_id": "req-1", "_mail_write_unconfirmed": "req-1",
+        "_saved_fallback_connection": list(conn_ok),
+        "pending_action": {"request_id": "req-1", "action": "switch", "model": api_model, "use_local": False, "credential_profile_id": ""},
+    }}
+    monkeypatch.setattr(owner, "read_rows", lambda: {k: dict(v) for k, v in rows4.items()})
+    owner._unsettled_wait_exits = {"w1": {
+        "wait_id": "w1", "role": "fallback:0", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    with model_wait.operation_wait_scope(owner):
+        # 1. Reconcile w1 while connection is usable -> excluded
+        ig4_1 = compatible_profiles.carried_ignored_slot(ctx4, "fallback:0")
+        assert compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), ig4_1)
+        # 2. Connection becomes unavailable -> w1's exclusion pruned
+        conn_now[0] = None
+        ig4_2 = compatible_profiles.carried_ignored_slot(ctx4, "fallback:0")
+        assert ig4_2 == ()
+        # 3. Connection becomes usable again; w1 remains pruned, but new wait w2 establishes fresh exclusion!
+        conn_now[0] = conn_ok
+        assert compatible_profiles.carried_ignored_slot(ctx4, "fallback:0") == ()
+        rows4["w2"] = {
+            "wait_id": "w2", "state": "waiting", "role": "fallback:0",
+            "saved_request_id": "req-2", "_mail_write_unconfirmed": "req-2",
+            "_saved_fallback_connection": list(conn_ok),
+            "pending_action": {"request_id": "req-2", "action": "switch", "model": api_model, "use_local": False, "credential_profile_id": ""},
+        }
+        owner._unsettled_wait_exits["w2"] = {
+            "wait_id": "w2", "role": "fallback:0", "route": [MODEL, False],
+            "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+        }
+        ig4_3 = compatible_profiles.carried_ignored_slot(ctx4, "fallback:0")
+        assert compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), ig4_3)
+        pin4_proj, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, None, round_wake=True)
+        assert str(pin4_proj) == "account-a"
+        # Survives serialize/restore too!
+        saved4 = compatible_profiles.serialize_carried_excluded_pins(ctx4, waiter=owner)
+        ctx4_r = SimpleNamespace(
+            task_id="t-r26-4", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+        compatible_profiles.restore_carried_excluded_pins(ctx4_r, saved4, waiter=owner)
+        assert compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), compatible_profiles.carried_ignored_slot(ctx4_r, "fallback:0"))
+
+    # --- P2-5: Deferred settlement clears stale _unsettled_busy_entries without manual reconciliation ---
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    ctx5 = SimpleNamespace(task_id="t-r26-5", task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx5
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    orig_pub, orig_mut = owner._publish, owner.mutate_row
+    busy5 = [True]
+    row5 = {"wait_id": "w-r26-5", "role": "vision", "state": "waiting", "task_id": owner.task_id,
+            "task_attempt": owner.attempt, "owner_pid": os.getpid(), "revision": 1}
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy5[0] else {"w-r26-5": dict(row5)})
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: (row5.update(res) or dict(row5)) if (res := fn(dict(row5))) else dict(row5))
+    with model_wait.operation_wait_scope(owner):
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r26-5", dict(row5), "vision", True,
+            {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=False)
+        # Populate _unsettled_busy_entries while still busy
+        assert compatible_profiles._reconcile_staged_unsettled(ctx5, waiter=owner).get("helper:vision")
+        # Now store recovers and deferred custody drains cleanly with no exclusions
+        busy5[0] = False
+        custody_owed.drain()
+        assert row5["state"] == "resolved"
+        assert not getattr(ctx5, "_unsettled_busy_entries", {}) and not getattr(owner, "_unsettled_busy_entries", {})
+        for _ in range(3):
+            p5, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False)
+            assert str(p5) == "account-a"
+            assert llm_route_options.send_account_pin("vision", MODEL, None) == "account-a"
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut)
+
+    # --- P2-6: Armed 4-field API exclusion upgrades cleanly to witnessed 5-field exclusion and prunes on connection change ---
+    rev6_1, rev6_2 = ("https://api-r26-6.example/v1", "k1"), ("https://api-r26-6.example/v1", "k2")
+    conn_now[0] = rev6_1
+    ctx6 = SimpleNamespace(
+        task_id="t-r26-6", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx6
+    row6 = {
+        "wait_id": "w-r26-6", "state": "waiting", "role": "fallback:0",
+        "pending_action": {"request_id": "req-6", "action": "switch", "persist_role": True,
+                           "model": api_model, "use_local": False, "credential_profile_id": ""},
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r26-6": dict(row6)})
+    owner._unsettled_wait_exits = {"w-r26-6": {
+        "wait_id": "w-r26-6", "role": "fallback:0", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    with model_wait.operation_wait_scope(owner):
+        # Armed phase: produces 4-field exclusion
+        ig6_armed = compatible_profiles.carried_ignored_slot(ctx6, "fallback:0")
+        assert len(compatible_profiles.exclusion_slots(ig6_armed)) == 1 and len(compatible_profiles.exclusion_slots(ig6_armed)[0]) == 4
+        # Receipt arrives: upgrades in place to single 5-field exclusion
+        row6["saved_request_id"] = "req-6"; row6["_saved_fallback_connection"] = list(rev6_1)
+        ig6_wit = compatible_profiles.carried_ignored_slot(ctx6, "fallback:0")
+        slots6 = compatible_profiles.exclusion_slots(ig6_wit)
+        assert len(slots6) == 1 and len(slots6[0]) == 5 and slots6[0][4] == rev6_1
+        saved6 = compatible_profiles.serialize_carried_excluded_pins(ctx6, waiter=owner)
+        assert len(saved6["fallback:0"]["ignored_slot"]) == 1 and len(saved6["fallback:0"]["ignored_slot"][0]) == 5
+        # Connection changes to rev2 -> single 5-field exclusion pruned completely; rev2 API route admitted!
+        conn_now[0] = rev6_2
+        assert compatible_profiles.carried_ignored_slot(ctx6, "fallback:0") == ()
+        assert loop_routes.sendable_routes(
+            {}, [(api_model, "fallback:0", False, False)], owner, 1,
+            failure_classification.RecoveryRoutes({}, 1), tool_ctx=ctx6) == [(api_model, "fallback:0", False, False)]
+        # Also verify the race where conn changes to rev2 BEFORE receipt is reconciled: old 4-field is still pruned!
+        conn_now[0] = rev6_1
+        ctx6b = SimpleNamespace(
+            task_id="t-r26-6b", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+        owner.tool_context = ctx6b
+        row6b = {
+            "wait_id": "w-r26-6b", "state": "waiting", "role": "fallback:0",
+            "pending_action": {"request_id": "req-6b", "action": "switch", "persist_role": True,
+                               "model": api_model, "use_local": False, "credential_profile_id": ""},
+        }
+        monkeypatch.setattr(owner, "read_rows", lambda: {"w-r26-6b": dict(row6b)})
+        owner._unsettled_wait_exits = {"w-r26-6b": {
+            "wait_id": "w-r26-6b", "role": "fallback:0", "route": [MODEL, False],
+            "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+        }}
+        assert len(compatible_profiles.exclusion_slots(compatible_profiles.carried_ignored_slot(ctx6b, "fallback:0"))) == 1
+        row6b["saved_request_id"] = "req-6b"; row6b["_saved_fallback_connection"] = list(rev6_1)
+        conn_now[0] = rev6_2
+        assert compatible_profiles.carried_ignored_slot(ctx6b, "fallback:0") == ()
+
+    # --- P2-7: Automatic helper_rebind preserves released attempt IDs in usage["ledger_attempt_ids"] ---
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx7 = SimpleNamespace(task_id="t-r26-7", task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx7
+    call_n = [0]
+    attempt_ids_seen = []
+
+    @model_wait.model_waitable()
+    def vis_rebind(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+                   follow_settings_slot=True, model_poll_control=None, wait_for_resources=True):
+        call_n[0] += 1
+        req7 = usage_accounting.AttemptRequest(
+            model=model, provider="claudexor", drive_root=root, task_id="t-r26-7", category="task", source="codex")
+        if call_n[0] == 1:
+            def _fail_rebind(res):
+                attempt_ids_seen.append(res.attempt_id)
+                err = model_wait.ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role="vision")
+                err.helper_rebind = (replacement_c, False, "account-b")
+                raise err
+            usage_accounting.execute_physical_attempt(req7, lambda: ({}, {}), before_dispatch=_fail_rebind)
+        def _record_ok(res):
+            attempt_ids_seen.append(res.attempt_id)
+            return None
+        res_ok, cap_ok = usage_accounting.execute_physical_attempt(
+            req7, lambda: ({"ok": True}, {"claudexor": {"requested_profile": "account-b"}}),
+            before_dispatch=_record_ok,
+            extractor=lambda resp: ({"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.0}, 0.0, True)), None
+        del cap_ok
+        res_ok[1]["ledger_attempt_ids"] = [attempt_ids_seen[-1]]
+        return res_ok
+
+    with model_wait.operation_wait_scope(owner):
+        _ans7, usage7 = vis_rebind(client, model=MODEL)
+    assert len(attempt_ids_seen) == 2
+    assert usage7["ledger_attempt_ids"] == attempt_ids_seen
+    rows7 = [r for r in ledger_rows(root) if r["attempt_id"] in set(attempt_ids_seen)]
+    assert [r["state"] for r in rows7] == ["released", "settled"]
+    # Abandoned receiver on helper_rebind preserves receiver-abandonment rules (no abandoned attempt ID merged)
+    call_ab = [0]
+    @model_wait.model_waitable()
+    def vis_rebind_abandoned(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+                             follow_settings_slot=True, model_poll_control=None, wait_for_resources=True):
+        call_ab[0] += 1
+        if call_ab[0] == 1:
+            err = model_wait.ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role="vision")
+            err.helper_rebind = (replacement_c, False, "account-b")
+            err.receiver_abandoned = True
+            err.ledger_attempt_ids = ["att-abandoned"]
+            raise err
+        return {"ok": True}, {"claudexor": {"requested_profile": "account-b"}, "ledger_attempt_ids": ["att-fresh"]}
+    with model_wait.operation_wait_scope(owner):
+        _, usage_ab = vis_rebind_abandoned(client, model=MODEL)
+    assert usage_ab["ledger_attempt_ids"] == ["att-fresh"]
+
+
+def test_r27_all_nine_regressions(live_wait, monkeypatch):
+    """R27: late StoreBusy vs fitted plan, multi-owner helper exclusions, per-wait armed 4-field survival,
+    role-exclusion checkpoint provenance, replacement_account gen preservation, busy checkpoint wait keys,
+    manual Retry non-resurrection, inherited supervisor provisional recovery, and failed reprepare accounting."""
+    import threading
+    from ouroboros import (
+        compatible_profiles, failure_classification, lead_fact, llm_route_options, loop_routes,
+        model_wait, route_choice, usage_accounting, window_learning,
+    )
+    from ouroboros.context_budget import SummarizerContextOverflow
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    replacement_c = "claudexor::codex=replacement-c"
+
+    # --- P1-1: Late StoreBusy after readable bind_send must not swap fitted account (A->C, Auto->C, A->Auto) ---
+    for fitted_pin, unsettled_intent in [("account-a", "account-c"), ("", "account-c"), ("account-a", "")]:
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": fitted_pin}))
+        busy1 = [False]
+        row1 = {"wait_id": "w-r27-1", "role": "main", "state": "waiting", "task_id": owner.task_id, "task_attempt": owner.attempt}
+        monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy1[0] else {"w-r27-1": dict(row1)})
+        plan1 = SimpleNamespace(model=MODEL, provider="claudexor", model_role="main", account_pin=fitted_pin, account_pin_provisional=False, account_pin_unverified=False)
+        ctx1 = SimpleNamespace(
+            task_id="t-r27-1", task_metadata={}, route_choice=route_choice.following("main"),
+            active_model=MODEL, active_use_local=False, context_fit_plan=plan1, model_wait_context=owner)
+        owner.tool_context = ctx1
+        owner._unsettled_wait_exits = {"w-r27-1": {
+            "wait_id": "w-r27-1", "role": "main", "route": [MODEL, False],
+            "account_intent": unsettled_intent, "from_settings": True, "restore_none": True, "round_wake": True,
+        }}
+        owner._unsettled_busy_entries = {}
+        call1 = SimpleNamespace(
+            active_model=MODEL, active_use_local=False, model_role="main",
+            tools=SimpleNamespace(_ctx=ctx1), accumulated_usage={}, round_idx=1,
+            checked_account=None, transport_continuation=None)
+        with model_wait.operation_wait_scope(owner):
+            _r1, bound1 = window_learning.bind_send(call1, plan1)
+            assert bound1 is not None and str(bound1) == fitted_pin
+            busy1[0] = True
+            for candidate in (bound1, None):
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e1p:
+                    llm_route_options.route_projection_pin(owner, "main", MODEL, False, candidate, round_wake=True)
+                assert e1p.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e1s:
+                    llm_route_options.send_account_pin("main", MODEL, candidate)
+                assert e1s.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    # Same-account unsettled wait still proceeds cleanly under late StoreBusy
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    busy1_ok = [False]
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy1_ok[0] else {"w-r27-1ok": {"wait_id": "w-r27-1ok", "role": "main", "state": "waiting"}})
+    plan1_ok = SimpleNamespace(model=MODEL, provider="claudexor", model_role="main", account_pin="account-a", account_pin_provisional=False, account_pin_unverified=False)
+    ctx1_ok = SimpleNamespace(
+        task_id="t-r27-1ok", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, context_fit_plan=plan1_ok, model_wait_context=owner)
+    owner.tool_context = ctx1_ok
+    owner._unsettled_wait_exits = {"w-r27-1ok": {
+        "wait_id": "w-r27-1ok", "role": "main", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    owner._unsettled_busy_entries = {}
+    call1_ok = SimpleNamespace(active_model=MODEL, active_use_local=False, model_role="main", tools=SimpleNamespace(_ctx=ctx1_ok), accumulated_usage={}, round_idx=1, checked_account=None, transport_continuation=None)
+    with model_wait.operation_wait_scope(owner):
+        _, bound1_ok = window_learning.bind_send(call1_ok, plan1_ok)
+        busy1_ok[0] = True
+        p1_ok, _ = llm_route_options.route_projection_pin(owner, "main", MODEL, False, bound1_ok, round_wake=True)
+        assert str(p1_ok) == "account-a"
+        assert llm_route_options.send_account_pin("main", MODEL, bound1_ok) == "account-a"
+
+    # --- P1-2: Two helpers independently excluding D keep separate owners; helper 1 success preserves helper 2's D exclusion ---
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx2 = SimpleNamespace(task_id="t-r27-2", task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx2
+    rows2 = {
+        "w-r27-2a": {"wait_id": "w-r27-2a", "role": "vision", "state": "resolved", "saved_request_id": "req-2a",
+                     "_unapplied_exclusion": [["vision", MODEL, False, "account-d"]], "_unapplied_exclusion_prov": [[["w-r27-2a", "req-2a"], 0]]},
+        "w-r27-2b": {"wait_id": "w-r27-2b", "role": "vision", "state": "resolved", "saved_request_id": "req-2b",
+                     "_unapplied_exclusion": [["vision", MODEL, False, "account-d"]], "_unapplied_exclusion_prov": [[["w-r27-2b", "req-2b"], 0]]},
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: {k: dict(v) for k, v in rows2.items()})
+    h1_done, h2_ready, h2_release = threading.Event(), threading.Event(), threading.Event()
+    err_box2 = []
+
+    def _helper1():
+        try:
+            with model_wait.operation_wait_scope(owner), llm_route_options.helper_call_scope(owner, {"model_role": "vision"}):
+                ex1 = compatible_profiles._row_unapplied_exclusion("vision", rows2["w-r27-2a"])
+                pin1 = llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex1, acting_pin=False)
+                compatible_profiles.carry_excluded_pin(ctx2, "vision", (MODEL, False), pin1, acting=False)
+                h2_ready.wait(5)
+                llm_route_options.finish_chat_route(owner, {"model_role": "vision", "model": MODEL, "use_local": False, "model_account_override": pin1}, {"role": "vision", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}, {})
+                h1_done.set()
+        except BaseException as exc:
+            err_box2.append(exc); h1_done.set()
+
+    def _helper2():
+        try:
+            with model_wait.operation_wait_scope(owner), llm_route_options.helper_call_scope(owner, {"model_role": "vision"}):
+                ex2 = compatible_profiles._row_unapplied_exclusion("vision", rows2["w-r27-2b"])
+                pin2 = llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex2, acting_pin=False)
+                compatible_profiles.carry_excluded_pin(ctx2, "vision", (MODEL, False), pin2, acting=False)
+                h2_ready.set()
+                h1_done.wait(5)
+                h2_release.wait(5)
+                # Helper 2 exits WITHOUT calling finish_chat_route (failure/cancel)
+        except BaseException as exc:
+            err_box2.append(exc); h2_ready.set()
+
+    t1, t2 = threading.Thread(target=_helper1), threading.Thread(target=_helper2)
+    t1.start(); t2.start()
+    assert h1_done.wait(5)
+    h2_release.set()
+    t1.join(5); t2.join(5)
+    assert not err_box2
+    with model_wait.operation_wait_scope(owner):
+        assert compatible_profiles.slot_is_excluded("vision", (MODEL, False, "account-d"), compatible_profiles.carried_ignored_slot(ctx2, "vision", acting=False))
+        p2_proj, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False)
+        assert str(p2_proj) == "account-a"
+        assert llm_route_options.send_account_pin("vision", MODEL, None) == "account-a"
+
+    # --- P1-3: Pruning W1's witnessed rev-1 switch must not remove W2's independent armed 4-field exclusion ---
+    api_model = "openrouter/api-r27"
+    rev1, rev2 = ("https://api-r27.example/v1", "key-1"), ("https://api-r27.example/v1", "key-2")
+    conn_now = [rev1]
+    monkeypatch.setattr(route_choice, "api_connection_watch_state", lambda m, u=False: conn_now[0] if m == api_model and not u else None)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", api_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [""]}))
+    ctx3 = SimpleNamespace(
+        task_id="t-r27-3", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx3
+    rows3 = {
+        "w3-1": {"wait_id": "w3-1", "state": "waiting", "role": "fallback:0", "saved_request_id": "req-31", "_saved_fallback_connection": list(rev1),
+                 "pending_action": {"request_id": "req-31", "action": "switch", "model": api_model, "use_local": False, "credential_profile_id": ""}},
+        "w3-2": {"wait_id": "w3-2", "state": "waiting", "role": "fallback:0",
+                 "pending_action": {"request_id": "req-32", "action": "switch", "persist_role": True, "model": api_model, "use_local": False, "credential_profile_id": ""}},
+    }
+    monkeypatch.setattr(owner, "read_rows", lambda: {k: dict(v) for k, v in rows3.items()})
+    owner._unsettled_wait_exits = {
+        "w3-1": {"wait_id": "w3-1", "role": "fallback:0", "route": [MODEL, False], "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True},
+        "w3-2": {"wait_id": "w3-2", "role": "fallback:0", "route": [MODEL, False], "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True},
+    }
+    owner._unsettled_busy_entries = {}
+    with model_wait.operation_wait_scope(owner):
+        ig3_before = compatible_profiles.carried_ignored_slot(ctx3, "fallback:0")
+        assert len(compatible_profiles.exclusion_slots(ig3_before)) == 2
+        # Checkpoint round-trip before pruning preserves BOTH slots
+        ser3 = json.loads(json.dumps(compatible_profiles.serialize_carried_excluded_pins(ctx3, waiter=owner)))
+        ctx3_rt = SimpleNamespace(task_id="t-r27-3", task_metadata={}, route_choice=route_choice.explicit("fallback"), active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+        compatible_profiles.restore_carried_excluded_pins(ctx3_rt, ser3, reconcile=False, waiter=owner)
+        assert len(compatible_profiles.exclusion_slots(compatible_profiles.carried_ignored_slot(ctx3_rt, "fallback:0", reconcile=False))) == 2
+        # Connection changes to rev2 -> W1 pruned, W2's armed 4-field exclusion SURVIVES!
+        conn_now[0] = rev2
+        ig3_after = compatible_profiles.carried_ignored_slot(ctx3, "fallback:0")
+        slots3_after = compatible_profiles.exclusion_slots(ig3_after)
+        assert len(slots3_after) == 1 and len(slots3_after[0]) == 4 and getattr(slots3_after[0], "wait_key", None) == ("w3-2", "req-32")
+        assert lead_fact.named_route_binding(api_model, False, "fallback:0", tool_ctx=ctx3)[:2] == (MODEL, False)
+        owner._unsettled_wait_exits.clear()
+        ctx3._carried_excluded_pins.pop("fallback:0", None)
+        ctx3._carried_role_exclusions = {"fallback:0": ig3_after}
+        assert loop_routes.sendable_routes({}, [(api_model, "fallback:0", False, False)], owner, 1, failure_classification.RecoveryRoutes({}, 1), tool_ctx=ctx3) == []
+
+    # --- P1-4: Checkpoint restoration preserves fresh displaced role-level exclusions after historical prune ---
+    conn_now[0] = rev1
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx4 = SimpleNamespace(
+        task_id="t-r27-4", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx4
+    with model_wait.operation_wait_scope(owner):
+        ex4_w1 = compatible_profiles._tag_slot(("fallback:0", api_model, False, "", rev1), wait_key=("w4-1", "req-41"))
+        compatible_profiles.carry_excluded_pin(ctx4, "fallback:0", (MODEL, False), llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex4_w1), acting=True)
+        conn_now[0] = None
+        assert compatible_profiles.carried_ignored_slot(ctx4, "fallback:0") == ()
+        # Connection recovers to rev1; W2 establishes fresh exclusion on SAME rev1 key (gen > prune_gen!)
+        conn_now[0] = rev1
+        ex4_w2 = compatible_profiles._tag_slot(("fallback:0", api_model, False, "", rev1), wait_key=("w4-2", "req-42"))
+        compatible_profiles.carry_excluded_pin(ctx4, "fallback:0", (MODEL, False), llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex4_w2), acting=True)
+        # Different active destination displaces W2's exclusion into _carried_role_exclusions["fallback:0"]
+        ctx4.active_model = replacement_c
+        compatible_profiles.carry_excluded_pin(ctx4, "fallback:0", (replacement_c, False), llm_route_options.settings_pin("account-b", (replacement_c, False, "account-b"), verified_retry=True, restore_none=True, ignored_slot=("fallback:0", replacement_c, False, "account-d")), acting=True)
+        assert ctx4._carried_role_exclusions.get("fallback:0")
+        assert loop_routes.sendable_routes({}, [(api_model, "fallback:0", False, False)], owner, 1, failure_classification.RecoveryRoutes({}, 1), tool_ctx=ctx4) == []
+        saved4 = json.loads(json.dumps(compatible_profiles.serialize_carried_excluded_pins(ctx4, waiter=owner)))
+        ctx4_restored = SimpleNamespace(
+            task_id="t-r27-4", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=replacement_c, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+        owner.tool_context = ctx4_restored
+        compatible_profiles.restore_carried_excluded_pins(ctx4_restored, saved4, waiter=owner)
+        assert loop_routes.sendable_routes({}, [(api_model, "fallback:0", False, False)], owner, 1, failure_classification.RecoveryRoutes({}, 1), tool_ctx=ctx4_restored) == []
+        # Also verify unattributed fresh role-level exclusion (origin_gen > prune_gen, wait_key=None) survives checkpoint restore!
+        ctx4._carried_role_exclusions["fallback:0"] = compatible_profiles._tag_slot(("fallback:0", api_model, False, "", rev1), origin_gen=ctx4._carried_gen + 1)
+        saved4_u = json.loads(json.dumps(compatible_profiles.serialize_carried_excluded_pins(ctx4, waiter=owner)))
+        ctx4_u = SimpleNamespace(
+            task_id="t-r27-4u", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=replacement_c, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+        owner.tool_context = ctx4_u
+        compatible_profiles.restore_carried_excluded_pins(ctx4_u, saved4_u, waiter=owner)
+        assert loop_routes.sendable_routes({}, [(api_model, "fallback:0", False, False)], owner, 1, failure_classification.RecoveryRoutes({}, 1), tool_ctx=ctx4_u) == []
+
+    # --- P2-5: replacement_account preserves fresh exclusion generation (no spurious route_moved on unchanged Settings) ---
+    conn_now[0] = rev1
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx5 = SimpleNamespace(
+        task_id="t-r27-5", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx5
+    with model_wait.operation_wait_scope(owner):
+        # W1 excluded (gen 1), pruned (gen 2)
+        ex5_w1 = compatible_profiles._tag_slot(("fallback:0", api_model, False, "", rev1), wait_key=("w5-1", "req-51"))
+        compatible_profiles.carry_excluded_pin(ctx5, "fallback:0", (MODEL, False), llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex5_w1), acting=True)
+        conn_now[0] = None
+        assert compatible_profiles.carried_ignored_slot(ctx5, "fallback:0") == ()
+        # Connection recovers to rev1; W2 establishes fresh exclusion at gen 3 via finish_wait_retry
+        conn_now[0] = rev1
+        ex5_w2 = compatible_profiles._tag_slot(("fallback:0", api_model, False, "", rev1), wait_key=("w5-2", "req-52"))
+        retry5 = llm_route_options.finish_wait_retry(owner, "fallback:0", True, {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": None}, "account-a", True, ex5_w2, False, round_wake=True)
+        pin5_retry = retry5["model_account_override"]
+        assert getattr(compatible_profiles.exclusion_slots(pin5_retry.ignored_slot)[0], "origin_gen", 0) > 2
+        call5 = SimpleNamespace(
+            active_model=MODEL, active_use_local=False, model_role="fallback:0",
+            tools=SimpleNamespace(_ctx=ctx5), accumulated_usage={}, round_idx=1,
+            checked_account=pin5_retry, transport_continuation=None)
+        _r5, bound5 = window_learning.bind_send(call5, SimpleNamespace(model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a"))
+        repl5 = failure_classification.replacement_account(call5, "fallback:0", bound5)
+        assert getattr(compatible_profiles.exclusion_slots(repl5.ignored_slot)[0], "origin_gen", 0) > 2
+        p5_proj, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, repl5, round_wake=True)
+        assert str(p5_proj) == "account-a"
+        assert llm_route_options.send_account_pin("fallback:0", MODEL, repl5) == "account-a"
+        # Also verify unattributed gen-3 exclusion preserves origin_gen across replacement_account -> route_projection_pin!
+        ex5_unattr = compatible_profiles._tag_slot(("fallback:0", api_model, False, "", rev1), origin_gen=ctx5._carried_gen + 1)
+        pin5_u = llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex5_unattr, acting_pin=True)
+        call5_u = SimpleNamespace(active_model=MODEL, active_use_local=False, model_role="fallback:0", tools=SimpleNamespace(_ctx=ctx5), accumulated_usage={}, round_idx=1, checked_account=pin5_u, transport_continuation=None)
+        repl5_u = failure_classification.replacement_account(call5_u, "fallback:0", pin5_u)
+        assert getattr(compatible_profiles.exclusion_slots(repl5_u.ignored_slot)[0], "origin_gen", 0) > 2
+        assert str(llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, repl5_u, round_wake=True)[0]) == "account-a"
+
+    # --- P2-6: Busy checkpoint restoration preserves active wait-to-slot associations across prune & recovery ---
+    conn_now[0] = rev1
+    rows6 = {"w6-1": {
+        "wait_id": "w6-1", "state": "waiting", "role": "fallback:0",
+        "saved_request_id": "req-61", "_saved_fallback_connection": list(rev1),
+        "pending_action": {"request_id": "req-61", "action": "switch", "model": api_model, "use_local": False, "credential_profile_id": ""},
+    }}
+    busy6 = [False]
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy6[0] else {k: dict(v) for k, v in rows6.items()})
+    owner._unsettled_wait_exits = {"w6-1": {"wait_id": "w6-1", "role": "fallback:0", "route": [MODEL, False], "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True}}
+    owner._unsettled_busy_entries = {}
+    ctx6 = SimpleNamespace(task_id="t-r27-6", task_metadata={}, route_choice=route_choice.explicit("fallback"), active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx6
+    with model_wait.operation_wait_scope(owner):
+        assert compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), compatible_profiles.carried_ignored_slot(ctx6, "fallback:0"))
+        saved6 = json.loads(json.dumps(compatible_profiles.serialize_carried_excluded_pins(ctx6, waiter=owner)))
+        # Restore under StoreBusy (canonical rows unreadable)
+        busy6[0] = True
+        ctx6_r = SimpleNamespace(task_id="t-r27-6", task_metadata={}, route_choice=route_choice.explicit("fallback"), active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+        owner.tool_context = ctx6_r
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        compatible_profiles.restore_carried_excluded_pins(ctx6_r, saved6, waiter=owner)
+        # Connection becomes unavailable while still StoreBusy -> prunes w6-1 with its serialized wait_key!
+        conn_now[0] = None
+        assert compatible_profiles.carried_ignored_slot(ctx6_r, "fallback:0") == ()
+        assert any(wk == ("w6-1", "req-61") for wk, _ in getattr(ctx6_r, "_pruned_wait_keys", set()))
+        # Connection AND canonical store recover -> w6-1 remains suppressed!
+        conn_now[0] = rev1; busy6[0] = False
+        assert compatible_profiles.carried_ignored_slot(ctx6_r, "fallback:0") == ()
+        assert loop_routes.sendable_routes({}, [(api_model, "fallback:0", False, False)], owner, 1, failure_classification.RecoveryRoutes({}, 1), tool_ctx=ctx6_r) == [(api_model, "fallback:0", False, False)]
+
+    # --- P2-7: Manual Retry on W2 must not resurrect pruned inherited W1 exclusion ---
+    conn_now[0] = rev1
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx7 = SimpleNamespace(task_id="t-r27-7", task_metadata={}, route_choice=route_choice.explicit("fallback"), active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx7
+    with model_wait.operation_wait_scope(owner):
+        ex7_w1 = compatible_profiles._tag_slot(("fallback:0", api_model, False, "", rev1), wait_key=("w7-1", "req-71"))
+        pin7_w1 = compatible_profiles.carry_excluded_pin(ctx7, "fallback:0", (MODEL, False), llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex7_w1), acting=True)
+        # Connection invalidates -> W1 pruned; then recovers to rev1
+        conn_now[0] = None
+        assert compatible_profiles.carried_ignored_slot(ctx7, "fallback:0") == ()
+        conn_now[0] = rev1
+        # W2 carried W1's stale pin/exclusion; manual Retry on W2 (no new Switch) must NOT resurrect W1's exclusion!
+        row7_w2 = {"wait_id": "w7-2", "role": "fallback:0", "state": "waiting"}
+        out7 = llm_route_options.manual_retry_kwargs(
+            owner, "fallback:0", "fallback:0", True,
+            {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": pin7_w1},
+            "account-a", pin7_w1.ignored_slot, row7_w2)
+        assert not getattr(out7.get("model_account_override"), "ignored_slot", ())
+        assert compatible_profiles.carried_ignored_slot(ctx7, "fallback:0") == ()
+        assert lead_fact.named_route_binding(api_model, False, "fallback:0", tool_ctx=ctx7) == (api_model, False, "")
+        assert loop_routes.sendable_routes({}, [(api_model, "fallback:0", False, False)], owner, 1, failure_classification.RecoveryRoutes({}, 1), tool_ctx=ctx7) == [(api_model, "fallback:0", False, False)]
+        # And outside adopted fallback (e.g. trial), manual Retry wakes cleanly without resurrecting W1's exclusion!
+        ctx7._in_fallback_trial = True
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e7:
+            llm_route_options.manual_retry_kwargs(
+                owner, "fallback:0", "fallback:0", True,
+                {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": pin7_w1},
+                "account-a", pin7_w1.ignored_slot, row7_w2)
+        assert e7.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        assert compatible_profiles.carried_ignored_slot(ctx7, "fallback:0") == ()
+
+    # --- P2-8: Inherited supervisor (subagent:nanny) provisional recovery does not wake on unchanged Main A ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w8": {"wait_id": "w8", "role": "subagent:nanny", "state": "resolved"}})
+    nanny_meta8 = {
+        "delegation_role": "subagent",
+        "configured_subagent": {"selected_subagent_id": "nanny", "route": {"kind": "agent_session"}},
+        "parent_cognitive_route": {
+            "schema": 2, "model": MODEL, "effort": "medium", "use_local_model": False, "source_role": "main",
+            "follows_role": "main", "chosen_by": "inherited", "credential_profile_id": "", "processing_preference": "",
+        },
+    }
+    ctx8 = SimpleNamespace(
+        task_id="t-r27-8", task_metadata=nanny_meta8, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx8
+    prov8 = llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=False, unsettled_provisional=True, acting_pin=True)
+    with model_wait.operation_wait_scope(owner):
+        p8_proj, _ = llm_route_options.route_projection_pin(owner, "subagent:nanny", MODEL, False, prov8, round_wake=True)
+        assert str(p8_proj) == "account-a" and not getattr(p8_proj, "unsettled_provisional", False)
+        assert llm_route_options.send_account_pin("subagent:nanny", MODEL, prov8) == "account-a"
+
+    # --- P2-9: Failed helper reprepare propagates released attempt attribution (and respects receiver_abandoned) ---
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx9 = SimpleNamespace(task_id="t-r27-9", task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx9
+    orig_reprepare = owner.reprepare
+    monkeypatch.setattr(owner, "reprepare", lambda *_a, **_k: (_ for _ in ()).throw(SummarizerContextOverflow("too big")))
+    captured_ids9 = []
+
+    @model_wait.model_waitable()
+    def vis_reprepare_fail(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+                           follow_settings_slot=True, model_poll_control=None, wait_for_resources=True):
+        req9 = usage_accounting.AttemptRequest(
+            model=model, provider="claudexor", drive_root=root, task_id="t-r27-9", category="task", source="codex")
+        def _fail(res):
+            captured_ids9.append(res.attempt_id)
+            err = model_wait.ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role="vision")
+            err.helper_rebind = (replacement_c, False, "account-b")
+            raise err
+        usage_accounting.execute_physical_attempt(req9, lambda: ({}, {}), before_dispatch=_fail)
+
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(SummarizerContextOverflow) as e9:
+            vis_reprepare_fail(client, model=MODEL)
+    assert len(captured_ids9) == 1
+    assert getattr(e9.value, "ledger_attempt_ids", None) == captured_ids9
+    assert getattr(getattr(e9.value, "physical_attempt_capture", None), "attempt_id", None) == captured_ids9[0]
+    # Abandoned receiver on helper_rebind -> reprepare failure must NOT attach abandoned attempt ID or capture
+    @model_wait.model_waitable()
+    def vis_reprepare_fail_abandoned(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+                                     follow_settings_slot=True, model_poll_control=None, wait_for_resources=True):
+        err = model_wait.ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role="vision")
+        err.helper_rebind = (replacement_c, False, "account-b")
+        err.receiver_abandoned = True
+        err.ledger_attempt_ids = ["att-abandoned-9"]
+        err.physical_attempt_capture = SimpleNamespace(attempt_id="att-abandoned-9")
+        raise err
+
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(SummarizerContextOverflow) as e9_ab:
+            vis_reprepare_fail_abandoned(client, model=MODEL)
+    assert getattr(e9_ab.value, "ledger_attempt_ids", None) is None
+    assert getattr(e9_ab.value, "physical_attempt_capture", None) is None
+    monkeypatch.setattr(owner, "reprepare", orig_reprepare)
+
+
+def test_r28_all_nine_regressions(live_wait, monkeypatch):
+    """R28: readable settlement vs fitted plan, independent helper role reconciliation, helper checkpoint parity
+    + cleanup, concurrent pruning thread-safety, accepted-round prune preservation, empty preview isolation,
+    same-round fallback redial after consumed verified_retry, passive wait reprepare accounting, and JSON key-order invariance."""
+    import threading
+    from ouroboros import (
+        compatible_profiles, failure_classification, lead_fact, llm_route_options,
+        model_wait, route_choice, usage_accounting, window_learning,
+    )
+    from ouroboros.context_budget import SummarizerContextOverflow
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", MODEL)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+
+    # --- P1-1: Readable settlement with unapplied switch cannot replace a fitted account (A->C, Auto->C, A->Auto) ---
+    for fitted_pin, unsettled_intent in [("account-a", "account-c"), ("", "account-c"), ("account-a", "")]:
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+        row1 = {
+            "wait_id": "w-r28-1", "role": "main", "state": "waiting", "saved_request_id": "req-28-1",
+            "pending_action": {"request_id": "req-28-1", "action": "switch", "model": MODEL, "use_local": False, "credential_profile_id": "account-d"},
+        }
+        monkeypatch.setattr(owner, "read_rows", lambda: {"w-r28-1": dict(row1)})
+        plan1 = SimpleNamespace(model=MODEL, provider="claudexor", model_role="main", account_pin=fitted_pin, account_pin_provisional=False, account_pin_unverified=False)
+        ctx1 = SimpleNamespace(
+            task_id="t-r28-1", task_metadata={}, route_choice=route_choice.following("main"),
+            active_model=MODEL, active_use_local=False, context_fit_plan=plan1, model_wait_context=owner)
+        owner.tool_context = ctx1
+        owner._unsettled_wait_exits = {"w-r28-1": {
+            "wait_id": "w-r28-1", "role": "main", "route": [MODEL, False],
+            "account_intent": unsettled_intent, "from_settings": True, "restore_none": True, "round_wake": True,
+        }}
+        owner._unsettled_busy_entries = {}
+        call1 = SimpleNamespace(
+            active_model=MODEL, active_use_local=False, model_role="main",
+            tools=SimpleNamespace(_ctx=ctx1), accumulated_usage={}, round_idx=1,
+            checked_account=None, transport_continuation=None)
+        with model_wait.operation_wait_scope(owner):
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e1b:
+                window_learning.bind_send(call1, plan1)
+            assert e1b.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            carried1 = compatible_profiles.carried_excluded_pin(ctx1, "main", (MODEL, False))
+            assert carried1 is not None and str(carried1) == unsettled_intent
+            for cand in (None, carried1):
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e1p:
+                    llm_route_options.route_projection_pin(owner, "main", MODEL, False, cand, round_wake=True)
+                assert e1p.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e1s:
+                    llm_route_options.send_account_pin("main", MODEL, cand)
+                assert e1s.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # --- P1-2: Independent Light helper inside a Main-following task reconciles against Light, NOT Main ---
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r28-2": {"wait_id": "w-r28-2", "role": "light", "state": "resolved"}})
+    ctx2 = SimpleNamespace(
+        task_id="t-r28-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx2
+    prov_light_b = llm_route_options.settings_pin("account-b", (MODEL, False, "account-b"), restore_none=True, unsettled_provisional=True, acting_pin=False)
+    with model_wait.operation_wait_scope(owner):
+        # Direction 1: Main=A, Light=B, provisional B -> succeeds on B without false wake
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "light": "account-b"}))
+        p2a, _ = llm_route_options.route_projection_pin(owner, "light", MODEL, False, prov_light_b, round_wake=False)
+        assert str(p2a) == "account-b" and not getattr(p2a, "unsettled_provisional", False)
+        assert llm_route_options.send_account_pin("light", MODEL, prov_light_b) == "account-b"
+        # Direction 2: Main=B, Light=C, provisional B -> MUST wake because Light moved to C!
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b", "light": "account-c"}))
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e2p:
+            llm_route_options.route_projection_pin(owner, "light", MODEL, False, prov_light_b, round_wake=False)
+        assert e2p.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e2s:
+            llm_route_options.send_account_pin("light", MODEL, prov_light_b)
+        assert e2s.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        # Direction 3: Historical helper exclusion on D with Main=D, Light=B -> Light proceeds cleanly on B!
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d", "light": "account-b"}))
+        ex2_d = compatible_profiles._tag_slot(("light", MODEL, False, "account-d"), wait_key=("w-r28-2d", "req-2d"))
+        compatible_profiles.carry_excluded_pin(ctx2, "light", (MODEL, False), llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex2_d, acting_pin=False), acting=False)
+        p2c, _ = llm_route_options.route_projection_pin(owner, "light", MODEL, False, None, round_wake=False)
+        assert str(p2c) == "account-b"
+        assert llm_route_options.send_account_pin("light", MODEL, None) == "account-b"
+
+    # --- P1-3: Checkpointing preserves failed helper exclusion whether taken while busy OR after recovery (+ cleanup on next success) ---
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "vision": "account-d"}))
+    row3 = {"wait_id": "w-r28-3", "role": "vision", "state": "resolved", "saved_request_id": "req-28-3",
+            "_unapplied_exclusion": [["vision", MODEL, False, "account-d"]], "_unapplied_exclusion_prov": [[["w-r28-3", "req-28-3"], 0]]}
+    busy3 = [True]
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy3[0] else {"w-r28-3": dict(row3)})
+    ctx3 = SimpleNamespace(task_id="t-r28-3", task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx3
+    owner._unsettled_wait_exits = {"w-r28-3": {
+        "wait_id": "w-r28-3", "role": "vision", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": False,
+    }}
+    owner._unsettled_busy_entries = {}
+    with model_wait.operation_wait_scope(owner):
+        # Checkpoint 1: taken while store is busy
+        saved3_busy = json.loads(json.dumps(compatible_profiles.serialize_carried_excluded_pins(ctx3, waiter=owner)))
+        # Store recovers -> checkpoint 2 reconciles resolved row into helper exclusion and drops unsettled entry
+        busy3[0] = False
+        saved3_recovered = json.loads(json.dumps(compatible_profiles.serialize_carried_excluded_pins(ctx3, waiter=owner)))
+        assert "__unsettled_waits__" not in saved3_recovered and saved3_recovered.get("__helper_pins__")
+        for label, ckpt in [("busy", saved3_busy), ("recovered", saved3_recovered)]:
+            ctx3_r = SimpleNamespace(task_id=f"t-r28-3-{label}", task_metadata={}, model_wait_context=owner)
+            owner.tool_context = ctx3_r
+            owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+            compatible_profiles.restore_carried_excluded_pins(ctx3_r, ckpt, waiter=owner)
+            p3, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False)
+            assert str(p3) == "account-a", label
+            assert llm_route_options.send_account_pin("vision", MODEL, None) == "account-a", label
+        # Cleanup policy: after a succeeding helper call on (MODEL, account-a), restored ownerless exclusion clears!
+        ctx3_clean = SimpleNamespace(task_id="t-r28-3-clean", task_metadata={}, model_wait_context=owner)
+        owner.tool_context = ctx3_clean
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        compatible_profiles.restore_carried_excluded_pins(ctx3_clean, saved3_recovered, waiter=owner)
+        with llm_route_options.helper_call_scope(owner, {"model_role": "vision"}):
+            pin3_c = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False)[0]
+            assert str(pin3_c) == "account-a"
+            llm_route_options.finish_chat_route(owner, {"model_role": "vision", "model": MODEL, "use_local": False, "model_account_override": pin3_c}, {"role": "vision", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}, {})
+        assert compatible_profiles.carried_ignored_slot(ctx3_clean, "vision", acting=False) == ()
+        # Also verify lazy restore via _pending_carried_excluded_pins inside helper_call_scope cleans up cleanly on success!
+        owner.tool_context = None
+        compatible_profiles.restore_waiter_exclusions(owner, saved3_recovered)
+        ctx3_lazy = SimpleNamespace(task_id="t-r28-3-lazy", task_metadata={}, model_wait_context=owner)
+        owner.tool_context = ctx3_lazy
+        with llm_route_options.helper_call_scope(owner, {"model_role": "vision"}):
+            pin3_l = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False)[0]
+            assert str(pin3_l) == "account-a"
+            llm_route_options.finish_chat_route(owner, {"model_role": "vision", "model": MODEL, "use_local": False, "model_account_override": pin3_l}, {"role": "vision", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}, {})
+        assert compatible_profiles.carried_ignored_slot(ctx3_lazy, "vision", acting=False) == ()
+
+    # --- P2-4: Concurrent pruning while manual Retry filters exclusions must never raise RuntimeError ---
+    api_model = "openrouter/api-r28"
+    rev1, rev2 = ("https://api-r28.example/v1", "key-1"), ("https://api-r28.example/v1", "key-2")
+    conn_now = [rev1]
+    monkeypatch.setattr(route_choice, "api_connection_watch_state", lambda m, u=False: conn_now[0] if m == api_model and not u else None)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", api_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [""]}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx4 = SimpleNamespace(task_id="t-r28-4", task_metadata={}, route_choice=route_choice.explicit("fallback"), active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx4
+    errs4, stop4 = [], threading.Event()
+
+    def _mutator4():
+        try:
+            i = 0
+            while not stop4.is_set() and i < 200:
+                s = compatible_profiles._tag_slot(("fallback:0", f"openrouter/m-{i}", False, "", ("https://x", f"k-{i}")), wait_key=(f"w-{i}", f"r-{i}"))
+                compatible_profiles._record_pruned_exclusions(ctx4, (s,))
+                i += 1
+        except BaseException as exc:
+            errs4.append(exc)
+
+    def _reader4():
+        try:
+            probe_slot = compatible_profiles._tag_slot(("fallback:0", api_model, False, "", rev1), wait_key=("w-probe", "r-probe"))
+            for _ in range(200):
+                compatible_profiles._filter_invalidated_exclusions(ctx4, (probe_slot,), check_live=False)
+        except BaseException as exc:
+            errs4.append(exc)
+
+    t4a, t4b = threading.Thread(target=_mutator4), threading.Thread(target=_reader4)
+    t4a.start(); t4b.start()
+    t4b.join(5); stop4.set(); t4a.join(5)
+    assert not errs4
+
+    # --- P2-5: Clearing an accepted round does not resurrect a previously pruned unsettled wait ---
+    conn_now[0] = rev1
+    rows5 = {"w-r28-5": {
+        "wait_id": "w-r28-5", "state": "waiting", "role": "fallback:0",
+        "saved_request_id": "req-28-5", "_saved_fallback_connection": list(rev1),
+        "pending_action": {"request_id": "req-28-5", "action": "switch", "model": api_model, "use_local": False, "credential_profile_id": ""},
+    }}
+    monkeypatch.setattr(owner, "read_rows", lambda: {k: dict(v) for k, v in rows5.items()})
+    owner._unsettled_wait_exits = {"w-r28-5": {"wait_id": "w-r28-5", "role": "fallback:0", "route": [MODEL, False], "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True}}
+    owner._unsettled_busy_entries = {}
+    ctx5 = SimpleNamespace(task_id="t-r28-5", task_metadata={}, route_choice=route_choice.explicit("fallback"), active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx5
+    with model_wait.operation_wait_scope(owner):
+        assert compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), compatible_profiles.carried_ignored_slot(ctx5, "fallback:0"))
+        conn_now[0] = None
+        assert compatible_profiles.carried_ignored_slot(ctx5, "fallback:0") == ()
+        conn_now[0] = rev1
+        assert compatible_profiles.carried_ignored_slot(ctx5, "fallback:0") == ()
+        # Accepted round global clear while w-r28-5 is still staged MUST NOT resurrect w-r28-5!
+        compatible_profiles.clear_carried_excluded_pin(ctx5)
+        assert compatible_profiles.carried_ignored_slot(ctx5, "fallback:0") == ()
+        assert lead_fact.named_route_binding(api_model, False, "fallback:0", tool_ctx=ctx5) == (api_model, False, "")
+
+    # --- P2-6: Continuation preview isolates empty pruning containers from live ctx ---
+    conn_now[0] = rev1
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx6 = SimpleNamespace(
+        task_id="t-r28-6", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner,
+        _pruned_fallback_exclusions={}, _pruned_wait_keys=set())
+    owner.tool_context = ctx6
+    ex6 = compatible_profiles._tag_slot(("fallback:0", api_model, False, "", rev1), wait_key=("w-r28-6", "req-6"))
+    compatible_profiles.carry_excluded_pin(ctx6, "fallback:0", (MODEL, False), llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex6), acting=True)
+    preview6 = SimpleNamespace(**vars(ctx6))
+    compatible_profiles.isolate_preview_exclusions(preview6, ctx6, {})
+    assert preview6._pruned_fallback_exclusions is not ctx6._pruned_fallback_exclusions
+    assert preview6._pruned_wait_keys is not ctx6._pruned_wait_keys
+    conn_now[0] = rev2
+    assert compatible_profiles.carried_ignored_slot(preview6, "fallback:0") == ()
+    assert preview6._pruned_fallback_exclusions and preview6._pruned_wait_keys
+    conn_now[0] = rev1
+    assert not ctx6._pruned_fallback_exclusions and not ctx6._pruned_wait_keys
+    assert compatible_profiles.slot_is_excluded("fallback:0", (api_model, False, ""), compatible_profiles.carried_ignored_slot(ctx6, "fallback:0"))
+
+    # --- P2-7: Same-round non-adopted fallback redial after consumed verified_retry succeeds on unchanged Settings, wakes on genuinely new destination ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-m", "fallback": ["account-b"]}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan7 = SimpleNamespace(model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a", account_pin_provisional=False, account_pin_unverified=False)
+    ctx7 = SimpleNamespace(
+        task_id="t-r28-7", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, _in_fallback_trial=True, context_fit_plan=plan7, model_wait_context=owner)
+    owner.tool_context = ctx7
+    call7 = SimpleNamespace(
+        active_model=MODEL, active_use_local=False, model_role="fallback:0",
+        tools=SimpleNamespace(_ctx=ctx7), accumulated_usage={}, round_idx=1,
+        checked_account="account-a", transport_continuation=None, defer_resource_wait=False)
+    with model_wait.operation_wait_scope(owner), owner.register_reprepare("fallback:0", lambda x: x, owner_model_wake=True):
+        ex7 = compatible_profiles._tag_slot(("fallback:0", MODEL, False, "account-b", None), wait_key=("w-r28-7", "req-7"))
+        p7 = llm_route_options.finish_wait_retry(owner, "fallback:0", True, {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": None}, "account-a", True, ex7, False, round_wake=True)["model_account_override"]
+        pin7_1 = failure_classification.replacement_account(call7, "fallback:0", p7, (MODEL, False))
+        assert pin7_1.verified_retry and not call7.checked_account.verified_retry
+        assert str(llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, pin7_1, round_wake=True)[0]) == "account-a"
+        assert llm_route_options.send_account_pin("fallback:0", MODEL, pin7_1) == "account-a"
+        # Same-round redial (consumed verified_retry=False, Settings still on excluded account-b) -> MUST succeed on account-a!
+        role7, p7_2 = window_learning.bind_send(call7, plan7)
+        if p7_2 is not None: call7.checked_account = p7_2
+        pin7_2 = failure_classification.continuation_send_options(call7, role7, p7_2, ordinary=False)["model_account_override"]
+        assert not pin7_2.verified_retry
+        assert str(llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, pin7_2, round_wake=True)[0]) == "account-a"
+        assert llm_route_options.send_account_pin("fallback:0", MODEL, pin7_2) == "account-a"
+        # Genuinely new Settings destination (account-c) -> MUST still wake ROUTE_MOVED_WAKE!
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-m", "fallback": ["account-c"]}))
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e7p:
+            llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, pin7_2, round_wake=True)
+        assert e7p.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e7s:
+            llm_route_options.send_account_pin("fallback:0", MODEL, pin7_2)
+        assert e7s.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # --- P2-8: Passive wait -> rebind -> SummarizerContextOverflow in reprepare preserves released attempt attribution ---
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx8 = SimpleNamespace(task_id="t-r28-8", task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx8
+    orig_wait8, orig_reprepare8 = owner.wait, owner.reprepare
+    monkeypatch.setattr(owner, "wait", lambda _r, _e, vals: {**vals, "model": replacement_c, "model_account_override": "account-b"})
+    monkeypatch.setattr(owner, "reprepare", lambda *_a, **_k: (_ for _ in ()).throw(SummarizerContextOverflow("passive overflow")))
+    cap_ids8 = []
+
+    @model_wait.model_waitable()
+    def vis_passive_reprepare_fail(self, *, model, use_local=False, model_role="vision", model_account_override=None,
+                                   follow_settings_slot=True, model_poll_control=None, wait_for_resources=True):
+        req8 = usage_accounting.AttemptRequest(model=model, provider="claudexor", drive_root=root, task_id="t-r28-8", category="task", source="codex")
+        def _record8(res): cap_ids8.append(res.attempt_id)
+        def _quota_fail():
+            err = RuntimeError("quota")
+            err.task_resource_wait_reason = "quota"
+            err.claudexor_refusal_confirmed = True
+            raise err
+        usage_accounting.execute_physical_attempt(req8, _quota_fail, before_dispatch=_record8)
+
+    with model_wait.operation_wait_scope(owner):
+        monkeypatch.setattr(failure_classification, "confirmed_subscription_refusal", lambda err, **_k: bool(getattr(err, "claudexor_refusal_confirmed", False)))
+        with pytest.raises(SummarizerContextOverflow) as e8:
+            vis_passive_reprepare_fail(client, model=MODEL)
+    assert len(cap_ids8) == 1
+    assert getattr(e8.value, "ledger_attempt_ids", None) == cap_ids8
+    assert getattr(getattr(e8.value, "physical_attempt_capture", None), "attempt_id", None) == cap_ids8[0]
+    monkeypatch.setattr(owner, "wait", orig_wait8)
+    monkeypatch.setattr(owner, "reprepare", orig_reprepare8)
+
+    # --- P2-9: Checkpoint restoration is invariant to JSON key order (insertion order vs sort_keys=True) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+    row9 = {"wait_id": "w-r28-9", "role": "main", "state": "resolved", "saved_request_id": "req-28-9",
+            "_unapplied_exclusion": [["main", MODEL, False, "account-d"]], "_unapplied_exclusion_prov": [[["w-r28-9", "req-28-9"], 0]]}
+    busy9 = [True]
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy9[0] else {"w-r28-9": dict(row9)})
+    ctx9 = SimpleNamespace(task_id="t-r28-9", task_metadata={}, route_choice=route_choice.following("main"), active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx9
+    ex9_b = compatible_profiles._tag_slot(("main", MODEL, False, "account-b"), wait_key=("w-r28-9a", "req-9a"))
+    compatible_profiles.carry_excluded_pin(ctx9, "main", (MODEL, False), llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=ex9_b), acting=True)
+    owner._unsettled_wait_exits = {"w-r28-9": {
+        "wait_id": "w-r28-9", "role": "main", "route": [MODEL, False],
+        "account_intent": "account-c", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    owner._unsettled_busy_entries = {}
+    with model_wait.operation_wait_scope(owner):
+        raw9 = compatible_profiles.serialize_carried_excluded_pins(ctx9, waiter=owner)
+        ckpt_orig = json.loads(json.dumps(raw9, sort_keys=False))
+        ckpt_sorted = json.loads(json.dumps(raw9, sort_keys=True))
+        busy9[0] = False
+        results9 = []
+        for label, ckpt in [("orig", ckpt_orig), ("sorted", ckpt_sorted)]:
+            ctx9_r = SimpleNamespace(task_id=f"t-r28-9-{label}", task_metadata={}, route_choice=route_choice.following("main"), active_model=MODEL, active_use_local=False, model_wait_context=owner)
+            owner.tool_context = ctx9_r
+            owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+            compatible_profiles.restore_carried_excluded_pins(ctx9_r, ckpt, waiter=owner)
+            ig9 = compatible_profiles.carried_ignored_slot(ctx9_r, "main")
+            assert compatible_profiles.slot_is_excluded("main", (MODEL, False, "account-b"), ig9)
+            assert compatible_profiles.slot_is_excluded("main", (MODEL, False, "account-d"), ig9)
+            p9_proj, _ = llm_route_options.route_projection_pin(owner, "main", MODEL, False, None, round_wake=True)
+            p9_send = llm_route_options.send_account_pin("main", MODEL, None)
+            results9.append((str(p9_proj), p9_send))
+        assert results9 == [("account-c", "account-c"), ("account-c", "account-c")]
+
+
+def test_r29_all_six_regressions(live_wait, monkeypatch):
+    """R29: provisional recovery vs fitted plan, adopted fallback validated account + same-model edit drift,
+    busy checkpoint helper cleanup after recovery, deferred settlement vs accepted-round cleanup race,
+    concurrent _has_unsettled_wait locking, and manual Retry route_moved attempt attribution."""
+    import threading
+    from ouroboros import (
+        compatible_profiles, custody_owed, failure_classification, lead_fact, llm_route_options,
+        model_wait, route_choice, usage_accounting, window_learning,
+    )
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+
+    # --- P1-1: Provisional recovery under standing exclusion must validate fitted plan (A->B, A->Auto, Auto->B) ---
+    for fitted_pin, prov_acct in [("account-a", "account-b"), ("account-a", ""), ("", "account-b")]:
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        monkeypatch.setattr(owner, "read_rows", lambda: {"w-r29-1": {"wait_id": "w-r29-1", "role": "main", "state": "resolved"}})
+        plan1 = SimpleNamespace(model=MODEL, provider="claudexor", model_role="main", account_pin=fitted_pin, account_pin_provisional=False, account_pin_unverified=False)
+        ctx1 = SimpleNamespace(
+            task_id="t-r29-1", task_metadata={}, route_choice=route_choice.following("main"),
+            active_model=MODEL, active_use_local=False, context_fit_plan=plan1, model_wait_context=owner)
+        owner.tool_context = ctx1
+        ex1 = compatible_profiles._tag_slot(("main", MODEL, False, "account-d"), wait_key=("w-r29-1", "req-1"))
+        compatible_profiles.carry_excluded_pin(ctx1, "main", (MODEL, False), llm_route_options.settings_pin("account-c", (MODEL, False, "account-c"), verified_retry=True, restore_none=True, ignored_slot=ex1), acting=True)
+        prov1 = llm_route_options.settings_pin(prov_acct, (MODEL, False, prov_acct), restore_none=True, unsettled_provisional=True, acting_pin=True)
+        with model_wait.operation_wait_scope(owner):
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e1p:
+                llm_route_options.route_projection_pin(owner, "main", MODEL, False, prov1, round_wake=True)
+            assert e1p.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e1s:
+                llm_route_options.send_account_pin("main", MODEL, prov1)
+            assert e1s.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # --- P1-2: Adopted fallback carries validated pin and rejects same-model Settings edits (A->C, A->Auto, Auto->C) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    for fitted_pin, edited_pin in [("account-a", "account-c"), ("account-a", ""), ("", "account-c")]:
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [fitted_pin]}))
+        plan2 = SimpleNamespace(model=MODEL, provider="claudexor", model_role="fallback:0", account_pin=fitted_pin, account_pin_provisional=False, account_pin_unverified=False)
+        ctx2 = SimpleNamespace(
+            task_id="t-r29-2", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0", context_fit_plan=plan2, model_wait_context=owner)
+        owner.tool_context = ctx2
+        call2 = SimpleNamespace(
+            active_model=MODEL, active_use_local=False, model_role="fallback:0",
+            tools=SimpleNamespace(_ctx=ctx2), accumulated_usage={}, round_idx=1,
+            checked_account=None, transport_continuation=None)
+        with model_wait.operation_wait_scope(owner):
+            _r2, bound2 = window_learning.bind_send(call2, plan2)
+            assert bound2 is not None and str(bound2) == fitted_pin
+            p2_ok, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, bound2, round_wake=True)
+            assert str(p2_ok) == fitted_pin
+            # Same-model Settings edit between projection and dispatch -> MUST wake ROUTE_MOVED_WAKE!
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [edited_pin]}))
+            for cand in (bound2, None):
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e2p:
+                    llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, cand, round_wake=True)
+                assert e2p.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e2s:
+                    llm_route_options.send_account_pin("fallback:0", MODEL, cand)
+                assert e2s.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            # Moving fallback:0 to a DIFFERENT model keeps adopted account cleanly!
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement_c)
+            assert str(llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, bound2, round_wake=True)[0]) == fitted_pin
+            assert llm_route_options.send_account_pin("fallback:0", MODEL, bound2) == fitted_pin
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+
+    # --- P2-3: Busy checkpoint helper restoration (eager AND lazy) clears cleanly on first succeeding Vision call ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "vision": "account-d"}))
+    row3 = {"wait_id": "w-r29-3", "role": "vision", "state": "resolved", "saved_request_id": "req-29-3",
+            "_unapplied_exclusion": [["vision", MODEL, False, "account-d"]], "_unapplied_exclusion_prov": [[["w-r29-3", "req-29-3"], 0]]}
+    busy3 = [True]
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy3[0] else {"w-r29-3": dict(row3)})
+    ctx3 = SimpleNamespace(task_id="t-r29-3", task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx3
+    owner._unsettled_wait_exits = {"w-r29-3": {
+        "wait_id": "w-r29-3", "role": "vision", "route": [MODEL, False], "helper_call_id": "dead-helper-uuid",
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": False,
+    }}
+    owner._unsettled_busy_entries = {}
+    with model_wait.operation_wait_scope(owner):
+        saved3_busy = json.loads(json.dumps(compatible_profiles.serialize_carried_excluded_pins(ctx3, waiter=owner)))
+        for mode in ("eager", "lazy"):
+            busy3[0] = True
+            owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}; owner._pending_carried_excluded_pins = None
+            ctx3_r = SimpleNamespace(task_id=f"t-r29-3-{mode}", task_metadata={}, model_wait_context=owner)
+            if mode == "eager":
+                owner.tool_context = ctx3_r
+                compatible_profiles.restore_carried_excluded_pins(ctx3_r, saved3_busy, waiter=owner)
+            else:
+                owner.tool_context = None
+                compatible_profiles.restore_waiter_exclusions(owner, saved3_busy)
+                owner.tool_context = ctx3_r
+            with llm_route_options.helper_call_scope(owner, {"model_role": "vision"}):
+                busy3[0] = False  # store recovers AFTER helper_call_scope captured init_gen!
+                pin3 = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False)[0]
+                assert str(pin3) == "account-a", mode
+                assert llm_route_options.send_account_pin("vision", MODEL, pin3) == "account-a", mode
+                llm_route_options.finish_chat_route(owner, {"model_role": "vision", "model": MODEL, "use_local": False, "model_account_override": pin3}, {"role": "vision", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}, {})
+            # Restored exclusion cleared -> next call sees live D!
+            assert compatible_profiles.carried_ignored_slot(ctx3_r, "vision", acting=False) == (), mode
+            assert llm_route_options.send_account_pin("vision", MODEL, None) == "account-d", mode
+
+    # --- P2-4: Accepted-round cleanup racing deferred settlement cannot resurrect a pruned API fallback ---
+    api_model = "openrouter/api-r29"
+    rev1 = ("https://api-r29.example/v1", "key-1")
+    conn_now = [rev1]
+    monkeypatch.setattr(route_choice, "api_connection_watch_state", lambda m, u=False: conn_now[0] if m == api_model and not u else None)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", api_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [""]}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx4 = SimpleNamespace(task_id="t-r29-4", task_metadata={}, route_choice=route_choice.explicit("fallback"), active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx4
+    row4 = {
+        "wait_id": "w-r29-4", "role": "fallback:0", "state": "waiting", "task_id": owner.task_id, "task_attempt": owner.attempt,
+        "owner_pid": os.getpid(), "revision": 1, "saved_request_id": "req-29-4", "_saved_fallback_connection": list(rev1),
+        "pending_action": {"request_id": "req-29-4", "action": "switch", "model": api_model, "use_local": False, "credential_profile_id": ""},
+    }
+    orig_pub4, orig_mut4 = owner._publish, owner.mutate_row
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r29-4": dict(row4)})
+
+    def _racy_mutate(wid, fn):
+        updated = fn(dict(row4))
+        if updated: row4.update(updated)
+        # Interleave accepted-round clear RIGHT AFTER canonical write, BEFORE _settle_canonical re-acquires lock!
+        compatible_profiles.clear_carried_excluded_pin(ctx4)
+        return dict(row4)
+
+    monkeypatch.setattr(owner, "mutate_row", _racy_mutate)
+    with model_wait.operation_wait_scope(owner):
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r29-4", dict(row4), "fallback:0", True,
+            {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=True)
+        # Prune while connection unavailable, then recover connection
+        conn_now[0] = None
+        assert compatible_profiles.carried_ignored_slot(ctx4, "fallback:0") == ()
+        conn_now[0] = rev1
+        custody_owed.drain()
+        assert row4["state"] == "resolved"
+        assert compatible_profiles.carried_ignored_slot(ctx4, "fallback:0") == ()
+        assert lead_fact.named_route_binding(api_model, False, "fallback:0", tool_ctx=ctx4) == (api_model, False, "")
+    monkeypatch.setattr(owner, "_publish", orig_pub4)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut4)
+
+    # --- P2-5: Concurrent _has_unsettled_wait inspection while staging exits never raises RuntimeError ---
+    errs5, stop5 = [], threading.Event()
+    owner._unsettled_wait_exits = {}
+    ctx5 = SimpleNamespace(task_id="t-r29-5", task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx5
+
+    def _stage5():
+        try:
+            for i in range(250):
+                with owner.lock:
+                    owner._unsettled_wait_exits[f"w-{i}"] = {"wait_id": f"w-{i}", "role": "vision", "from_settings": True, "round_wake": False}
+                    if i > 5: owner._unsettled_wait_exits.pop(f"w-{i - 5}", None)
+        except BaseException as exc: errs5.append(exc)
+        finally: stop5.set()
+
+    def _inspect5():
+        try:
+            while not stop5.is_set():
+                compatible_profiles._has_unsettled_wait(ctx5, "main")
+        except BaseException as exc: errs5.append(exc)
+
+    t5a, t5b = threading.Thread(target=_stage5), threading.Thread(target=_inspect5)
+    t5a.start(); t5b.start(); t5a.join(5); t5b.join(5)
+    assert not errs5
+
+    # --- P2-6: Manual Retry detecting replaced fallback preserves ledger_attempt_ids, physical_attempt_capture, and previous_error ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx6 = SimpleNamespace(task_id="t-r29-6", task_metadata={}, route_choice=route_choice.following("main"), active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx6
+    orig_wait6 = owner.wait
+    cap_ids6 = []
+
+    def _wait_manual_retry_replaced(_rec, err, vals):
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement_c)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+        return llm_route_options.manual_retry_kwargs(
+            owner, "fallback:0", "fallback:0", True, vals, "account-a", (), {"wait_id": "w-r29-6", "state": "waiting"},
+            watch_state={"fallback_entry": [((MODEL, False, "account-a"), None)]})
+
+    monkeypatch.setattr(owner, "wait", _wait_manual_retry_replaced)
+
+    @model_wait.model_waitable()
+    def fb_manual_retry_moved(self, *, model, use_local=False, model_role="fallback:0", model_account_override=None,
+                              follow_settings_slot=True, model_poll_control=None, wait_for_resources=True):
+        req6 = usage_accounting.AttemptRequest(model=model, provider="claudexor", drive_root=root, task_id="t-r29-6", category="task", source="codex")
+        def _rec6(res): cap_ids6.append(res.attempt_id)
+        def _q6():
+            err = RuntimeError("quota")
+            err.task_resource_wait_reason = "quota"
+            err.claudexor_refusal_confirmed = True
+            raise err
+        usage_accounting.execute_physical_attempt(req6, _q6, before_dispatch=_rec6)
+
+    with model_wait.operation_wait_scope(owner):
+        monkeypatch.setattr(failure_classification, "confirmed_subscription_refusal", lambda err, **_k: bool(getattr(err, "claudexor_refusal_confirmed", False)))
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e6:
+            fb_manual_retry_moved(client, model=MODEL)
+    assert e6.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert len(cap_ids6) == 1
+    assert getattr(e6.value, "ledger_attempt_ids", None) == cap_ids6
+    assert getattr(getattr(e6.value, "physical_attempt_capture", None), "attempt_id", None) == cap_ids6[0]
+    assert getattr(e6.value, "previous_error", None) is not None
+    monkeypatch.setattr(owner, "wait", orig_wait6)
+
+
+def test_r30_all_seven_regressions(live_wait, monkeypatch):
+    """R30: (1) same-model account edit redial rebinds adopted fallback fit cleanly; (2) recovered provisional pin
+    validates fitted plan in bind_send; (3) output exhaustion refusal rebind & adopt_fallback preserve trial account
+    and never cache unverified sizing; (4) forced finalization, wrapup pricing, and foreign-slot remembered-pin paths
+    enforce fitted plan; (5) adopted fallback recovers in TaskModelWait.wait() after pinned cross-engine edit;
+    (6) deferred settlement never resurrects ordinary exclusions after cleanup on Main or Vision; (7) failed
+    notification retry delivers saved event without resurrecting pruned API exclusion."""
+    import threading
+    import time
+    from ouroboros import (
+        compatible_profiles, config, context_fit, custody_owed, failure_classification, lead_fact,
+        llm_claudexor_inputs, llm_route_options, loop_routes, model_wait, route_choice, task_pacing, window_learning,
+    )
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    monkeypatch.setattr(model_wait.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(config, "NETWORK_WAIT_BACKOFF_START_SEC", 0)
+
+    # --- P1-1: Same-model Settings edits (A->C, A->Auto, Auto->C) on adopted fallback rebind fit cleanly (0 loop) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    orig_loop = loop_routes._loop
+    for fitted_pin, edited_pin in [("account-a", "account-c"), ("account-a", ""), ("", "account-c")]:
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [fitted_pin]}))
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        plan1 = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="fallback:0", account_pin=fitted_pin,
+            account_pin_provisional=False, account_pin_unverified=False, core_sha256="core-1",
+            route_api_surface="", start_reasoning_effort="medium", model_route={"credentialProfileId": fitted_pin})
+        ctx1 = SimpleNamespace(
+            task_id="t-r30-1", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+            context_fit_plan=plan1, model_wait_context=owner)
+        owner.tool_context = ctx1
+        compatible_profiles.remember_adopted_fallback_pin(ctx1, "fallback:0", (MODEL, False), fitted_pin)
+        rebound1 = []
+        fake_loop1 = SimpleNamespace(
+            _apply_runtime_overrides=lambda _c, m, l, e: (m, l, e),
+            _rebind_context_fit_plan=lambda p, _t, _m, **kw: (
+                rebound1.append(kw) or (SimpleNamespace(
+                    model=kw["model"], provider="claudexor", model_role=kw.get("model_role") or p.model_role,
+                    account_pin=str(kw.get("credential_profile_id") if kw.get("credential_profile_id") is not None else ""),
+                    account_pin_provisional=False, account_pin_unverified=False, core_sha256="core-1",
+                    route_api_surface="", start_reasoning_effort="medium", model_route=kw.get("model_route") or {}), "max")))
+        monkeypatch.setattr(loop_routes, "_loop", lambda: fake_loop1)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [edited_pin]}))
+        with model_wait.operation_wait_scope(owner):
+            call1 = SimpleNamespace(
+                active_model=MODEL, active_use_local=False, model_role="fallback:0",
+                tools=SimpleNamespace(_ctx=ctx1), accumulated_usage={}, round_idx=1,
+                checked_account=None, transport_continuation=None)
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e1:
+                window_learning.bind_send(call1, plan1)
+            assert e1.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            _m1, _l1, _ef1, new_plan1, _md1 = loop_routes._apply_round_route_overrides(
+                ctx1, SimpleNamespace(_ctx=ctx1), [], (MODEL, False, "medium"), plan1, "max", "max", [])
+            assert len(rebound1) == 1 and rebound1[0]["model_role"] == "fallback:0"
+            assert rebound1[0]["model_route"] == {} and rebound1[0]["credential_profile_id"] == edited_pin
+            assert new_plan1.account_pin == edited_pin
+            ctx1.context_fit_plan = new_plan1
+            call1_next = SimpleNamespace(
+                active_model=MODEL, active_use_local=False, model_role="fallback:0",
+                tools=SimpleNamespace(_ctx=ctx1), accumulated_usage={}, round_idx=1,
+                checked_account=None, transport_continuation=None)
+            r1_ok, b1_ok = window_learning.bind_send(call1_next, new_plan1)
+            assert r1_ok == "fallback:0" and str(b1_ok) == edited_pin
+            assert str(llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, b1_ok, round_wake=True)[0]) == edited_pin
+            assert llm_route_options.send_account_pin("fallback:0", MODEL, b1_ok) == edited_pin
+    monkeypatch.setattr(loop_routes, "_loop", orig_loop)
+
+    # --- P1-2: Recovered provisional checked_account must validate fitted plan in bind_send (A/C, Auto/C, A/Auto) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    for prov_acct, fitted_pin in [("account-a", "account-c"), ("", "account-c"), ("account-a", "")]:
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": prov_acct}))
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        plan2 = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="main", account_pin=fitted_pin,
+            account_pin_provisional=False, account_pin_unverified=False, core_sha256="core-2",
+            route_api_surface="", start_reasoning_effort="medium")
+        ctx2 = SimpleNamespace(
+            task_id="t-r30-2", task_metadata={}, route_choice=route_choice.following("main"),
+            active_model=MODEL, active_use_local=False, context_fit_plan=plan2, model_wait_context=owner)
+        owner.tool_context = ctx2
+        prov2 = llm_route_options.settings_pin(prov_acct, (MODEL, False, prov_acct), restore_none=True, unsettled_provisional=True, acting_pin=True)
+        call2 = SimpleNamespace(
+            active_model=MODEL, active_use_local=False, model_role="main",
+            tools=SimpleNamespace(_ctx=ctx2), accumulated_usage={}, round_idx=1,
+            checked_account=prov2, transport_continuation=None)
+        with model_wait.operation_wait_scope(owner):
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e2:
+                window_learning.bind_send(call2, plan2)
+            assert e2.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            assert call2.checked_account is None and getattr(ctx2, "_account_fit_drifted", False) is True
+            rebind2 = llm_claudexor_inputs.round_rebind_account_kwargs(
+                ctx2, plan2, MODEL, False, (MODEL, False), None, None, None, owner)
+            assert rebind2 == {"model_role": "main", "model_route": {}, "credential_profile_id": prov_acct}
+
+    # --- P1-3: Output exhaustion preserves trial account across refusal rebind & adopt_fallback ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    for repl_model, repl_acct in [(replacement_c, "account-c"), ("claudexor::gemini=gemini-g", "gemini-g")]:
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", repl_model)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [repl_acct]}))
+        plan3 = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a",
+            account_pin_provisional=False, account_pin_unverified=False)
+        ctx3 = SimpleNamespace(
+            task_id="t-r30-3", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, context_fit_plan=plan3, model_wait_context=owner)
+        owner.tool_context = ctx3
+        call3 = SimpleNamespace(
+            active_model=MODEL, active_use_local=False, model_role="fallback:0", round_idx=1,
+            tools=SimpleNamespace(_ctx=ctx3), checked_account="account-a",
+            accumulated_usage={"_last_llm_failure": {"round": 1, "model": MODEL, "use_local": False, "model_role": "fallback:0", "requested_profile": "account-a"}})
+        rebind_acct3 = window_learning.refusal_rebind_account(call3, "fallback:0", plan3, "account-a", {"model_account_override": "account-a"}, owner)
+        assert rebind_acct3 == "account-a"
+        route3, _s3 = context_fit._context_route({"model": MODEL, "use_local_model": False, "model_role": "fallback:0", "credential_profile_id": rebind_acct3, "model_route": {}})
+        assert route3["account_pin"] == "account-a" and route3["account_pin_unverified"] is False
+        ctx3.context_fit_plan = SimpleNamespace(model=MODEL, provider="claudexor", model_role="fallback:0", account_pin=route3["account_pin"], account_pin_unverified=route3["account_pin_unverified"], account_pin_provisional=False)
+        lead_fact.adopt_fallback(ctx3, False, {"failure_code": "rate_limit"}, "fallback:0")
+        assert compatible_profiles.adopted_fallback_pin(ctx3, "fallback:0", (MODEL, False)) == "account-a"
+    # Direct adopt_fallback must NEVER promote unverified or provisional plan pins!
+    for bad_flags in ({"account_pin_unverified": True, "account_pin_provisional": False}, {"account_pin_unverified": False, "account_pin_provisional": True}):
+        ctx3_bad = SimpleNamespace(
+            task_id="t-r30-3b", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False,
+            context_fit_plan=SimpleNamespace(model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="", **bad_flags))
+        lead_fact.adopt_fallback(ctx3_bad, False, {"failure_code": "rate_limit"}, "fallback:0")
+        assert getattr(ctx3_bad, "_adopted_fallback_pin", None) is None
+
+    # --- P1-4: Forced finalization, wrapup pricing, and foreign-slot remembered-pin paths enforce fitted plan ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan4 = SimpleNamespace(model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a", account_pin_provisional=False, account_pin_unverified=False)
+    ctx4 = SimpleNamespace(
+        task_id="t-r30-4", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        context_fit_plan=plan4, model_turn_state=None, model_wait_context=owner)
+    owner.tool_context = ctx4
+    compatible_profiles.remember_adopted_fallback_pin(ctx4, "fallback:0", (MODEL, False), "account-a")
+    unrelated_hold = {"round_id": "ex-r30:round:1", "model": "claudexor::codex=other-model", "use_local": False, "requested_profile": "other-acct",
+                      "failure_code": "rate_limit", "retry_after_until_ts": time.time() + 120.0}
+    lctx4 = SimpleNamespace(
+        tools=SimpleNamespace(_ctx=ctx4), active_model=MODEL, active_use_local=False, model_role="fallback:0",
+        accumulated_usage={"execution_id": "ex-r30", "llm_call_refs": [unrelated_hold]}, round_idx=1)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+    with model_wait.operation_wait_scope(owner):
+        task_pacing.priced_wrapup_options(lctx4)
+        # Pricing read must NOT overwrite remembered adopted pin from A to C!
+        assert compatible_profiles.adopted_fallback_pin(ctx4, "fallback:0", (MODEL, False)) == "account-a"
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e4f:
+            llm_claudexor_inputs.forced_acting_account(lctx4, MODEL, False, "fallback:0", None)
+        assert e4f.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        wrapped_c4 = llm_route_options.settings_pin("account-c", (MODEL, False, "account-c"), restore_none=True, acting_pin=True)
+        with compatible_profiles.acting_forced_call_scope(ctx=lctx4):
+            for cand4 in (wrapped_c4, None):
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e4p:
+                    llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, cand4, round_wake=True)
+                assert e4p.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e4s:
+                    llm_route_options.send_account_pin("fallback:0", MODEL, cand4)
+                assert e4s.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        # Foreign-slot remembered-pin guard: even if _adopted_fallback_pin diverged to C while plan is fitted on A
+        ctx4._adopted_fallback_pin = ("fallback:0", (MODEL, False), "account-c")
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement_c)
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e4fp:
+            llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, None, round_wake=True)
+        assert e4fp.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e4fs:
+            llm_route_options.send_account_pin("fallback:0", MODEL, None)
+        assert e4fs.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # --- P2-5: Adopted Codex fallback recovers in TaskModelWait.wait() after pinned cross-engine Settings edit ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setattr(client, "claudexor_model_sources",
+                        lambda **_k: {"sources": [{"id": "codex", "credentialHarness": "codex"}]})
+    for cross_model, cross_acct in [("claudexor::claude=claude-sonnet", "claude-c"), ("claudexor::gemini=gemini-g", "gemini-g")]:
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", cross_model)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [cross_acct]}))
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        plan5 = SimpleNamespace(model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a", account_pin_provisional=False, account_pin_unverified=False)
+        ctx5 = SimpleNamespace(
+            task_id="t-r30-5", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+            context_fit_plan=plan5, model_wait_context=owner)
+        owner.tool_context = ctx5
+        compatible_profiles.remember_adopted_fallback_pin(ctx5, "fallback:0", (MODEL, False), "account-a")
+        polls5 = []
+        monkeypatch.setattr(client, "claudexor_model_catalog", lambda source, profile=None, **_k: (
+            polls5.append(profile) or {"source": source, "credentialProfileId": profile or "",
+                                       "models": [{"id": "exact-model"}] if profile == "account-a" else []}))
+        err5 = ClaudexorModelError(
+            {"code": "subscription_window_exhausted", "message": "quota", "context": {"resetsAt": "2026-12-26T15:00:00Z"}},
+            route={"source": "codex", "requestedModel": "exact-model", "credentialProfileId": "account-a"})
+        err5.status_code, err5.provider_response_received, err5.requested_profile = 429, True, "account-a"
+        err5.physical_attempt_capture = SimpleNamespace(state="released", model=MODEL)
+        err5.model_role_route = {"role": "fallback:0", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}
+        with model_wait.operation_wait_scope(owner), owner.register_reprepare("fallback:0", lambda kw: kw, owner_model_wake=True):
+            out5 = owner.wait(client, err5, {"model": MODEL, "model_role": "fallback:0", "use_local": False, "model_account_override": None})
+            assert polls5 == ["account-a"] and str(out5["model_account_override"]) == "account-a"
+            call5 = SimpleNamespace(
+                active_model=MODEL, active_use_local=False, model_role="fallback:0",
+                tools=SimpleNamespace(_ctx=ctx5), checked_account=out5["model_account_override"],
+                accumulated_usage={}, round_idx=1)
+            rep5 = failure_classification.replacement_account(call5, "fallback:0", out5["model_account_override"], (MODEL, False))
+            assert str(rep5) == "account-a"
+
+    # --- P2-6: Deferred settlement never resurrects ordinary exclusions after cleanup (Main AND Vision, 2 threads) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d", "vision": "account-d"}))
+    orig_pub6, orig_mut6, orig_read6 = owner._publish, owner.mutate_row, owner.read_rows
+    for role6, acting6 in [("main", True), ("vision", False)]:
+        wid6 = f"w-r30-6-{role6}"
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        ctx6 = SimpleNamespace(
+            task_id=f"t-r30-6-{role6}", task_metadata={},
+            route_choice=route_choice.following("main"), active_model=MODEL, active_use_local=False, model_wait_context=owner)
+        owner.tool_context = ctx6
+        row6 = {
+            "wait_id": wid6, "role": role6, "state": "waiting", "task_id": owner.task_id, "task_attempt": owner.attempt,
+            "owner_pid": os.getpid(), "revision": 1, "saved_request_id": f"req-30-6-{role6}",
+            "pending_action": {"request_id": f"req-30-6-{role6}", "action": "switch", "model": MODEL,
+                               "use_local": False, "credential_profile_id": "account-d"},
+        }
+        cleanup_done6 = threading.Event()
+        cleanup_err6 = []
+        monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+        monkeypatch.setattr(owner, "read_rows", lambda r=row6, w=wid6: {w: dict(r)})
+
+        def _mut6(wid, fn, r=row6, ctx_local=ctx6, r_local=role6, act_local=acting6, ev=cleanup_done6, errs=cleanup_err6):
+            updated = fn(dict(r))
+            if updated: r.update(updated)
+            def _bg_cleanup():
+                try: compatible_profiles.clear_carried_excluded_pin(ctx_local, r_local, helper=not act_local)
+                except BaseException as exc: errs.append(exc)
+                finally: ev.set()
+            t = threading.Thread(target=_bg_cleanup)
+            t.start(); assert ev.wait(5); t.join(5)
+            return dict(r)
+
+        monkeypatch.setattr(owner, "mutate_row", _mut6)
+        with model_wait.operation_wait_scope(owner):
+            compatible_profiles.resolve_wait_exit(
+                owner, wid6, dict(row6), role6, True,
+                {"model": MODEL, "use_local": False, "model_role": role6, "model_account_override": None},
+                "account-a", (), "resource_available", round_wake=acting6)
+            custody_owed.drain()
+            assert not cleanup_err6
+            assert row6["state"] == "resolved"
+            assert compatible_profiles.carried_ignored_slot(ctx6, role6, acting=acting6) == ()
+            assert llm_route_options.send_account_pin(role6, MODEL, None) == "account-d"
+    monkeypatch.setattr(owner, "_publish", orig_pub6)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut6)
+    monkeypatch.setattr(owner, "read_rows", orig_read6)
+
+    # --- P2-7: Failed notification retry delivers saved event without resurrecting pruned API exclusion ---
+    api_model7 = "openrouter/api-r30-7"
+    rev7 = ("https://api-r30-7.example/v1", "key-7")
+    conn7 = [rev7]
+    monkeypatch.setattr(route_choice, "api_connection_watch_state", lambda m, u=False: conn7[0] if m == api_model7 and not u else None)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", api_model7)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [""]}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx7 = SimpleNamespace(
+        task_id="t-r30-7", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", model_wait_context=owner)
+    owner.tool_context = ctx7
+    row7 = {
+        "wait_id": "w-r30-7", "role": "fallback:0", "state": "waiting", "task_id": owner.task_id, "task_attempt": owner.attempt,
+        "owner_pid": os.getpid(), "revision": 1, "saved_request_id": "req-30-7", "_saved_fallback_connection": list(rev7),
+        "pending_action": {"request_id": "req-30-7", "action": "switch", "model": api_model7, "use_local": False, "credential_profile_id": ""},
+    }
+    put_calls7, delivered7 = [0], []
+    class _FlakyQueue:
+        def put(self, item):
+            put_calls7[0] += 1
+            if put_calls7[0] == 1: raise RuntimeError("queue temporarily unavailable")
+            delivered7.append(item)
+    orig_eq7 = owner.event_queue
+    owner.event_queue = _FlakyQueue()
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r30-7": dict(row7)})
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: (row7.update(u) or dict(row7)) if (u := fn(dict(row7))) else dict(row7))
+    with model_wait.operation_wait_scope(owner):
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r30-7", dict(row7), "fallback:0", True,
+            {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=True)
+        conn7[0] = None
+        assert compatible_profiles.carried_ignored_slot(ctx7, "fallback:0") == ()
+        conn7[0] = rev7
+        # First drain: canonical write + settlement succeed, notification fails -> remains owed!
+        custody_owed.drain()
+        assert row7["state"] == "resolved" and put_calls7[0] == 1 and delivered7 == []
+        # Accepted-round cleanup clears pruning history while only notification retry remains owed
+        compatible_profiles.clear_carried_excluded_pin(ctx7)
+        # Second drain: delivers saved event AND does NOT resurrect pruned API exclusion!
+        custody_owed.drain()
+        assert put_calls7[0] == 2 and len(delivered7) == 1
+        assert delivered7[0]["wait_id"] == "w-r30-7" and delivered7[0]["state"] == "resolved"
+        assert compatible_profiles.carried_ignored_slot(ctx7, "fallback:0") == ()
+        assert lead_fact.named_route_binding(api_model7, False, "fallback:0", tool_ctx=ctx7) == (api_model7, False, "")
+    owner.event_queue = orig_eq7
+    monkeypatch.setattr(owner, "_publish", orig_pub6)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut6)
+    monkeypatch.setattr(owner, "read_rows", orig_read6)
+
+
+def test_r31_all_seven_regressions(live_wait, monkeypatch, tmp_path):
+    """R31: (1) Main provisional recovery mismatch before wire prep marks fit drifted and rebinds on free redial;
+    (2) adopted provisional fallback with foreign-slot edit terminates cleanly instead of spinning ROUTE_MOVED_WAKE;
+    (3) forced finalization validates inherited supervisor accounts with and without Retry-After; (4) reprepared
+    non-deferred fallback retry syncs tools._ctx.context_fit_plan so projection/send accept it; (5) cross-engine edit
+    preserves Retry-After pacing and continuation probe when historical exclusion remains; (6) deferred settlement
+    never resurrects exclusions consumed by pre-write cleanup on Main or Vision; (7) output recovery records failed
+    trial's actual requested account in tried."""
+    import time
+    from ouroboros import (
+        compatible_profiles, custody_owed, failure_classification, lead_fact, llm_attempt,
+        llm_claudexor_inputs, llm_route_options, loop_model_call, loop_output_exhaustion,
+        loop_transport, model_wait, primary_route_observation, route_choice, task_pacing, window_learning,
+    )
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_c = "claudexor::codex=replacement-c"
+    orig_pub, orig_mut, orig_read = owner._publish, owner.mutate_row, owner.read_rows
+
+    # --- P1-1: Main provisional recovery mismatch before wire prep invalidates fit for free redial (A->C, A->Auto, Auto->C) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    for fitted_pin, edited_pin in [("account-a", "account-c"), ("account-a", ""), ("", "account-c")]:
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": fitted_pin}))
+        busy1 = [True]
+        monkeypatch.setattr(owner, "read_rows", lambda b=busy1: (_ for _ in ()).throw(StoreBusy("busy")) if b[0] else {"w-r31-1": {"wait_id": "w-r31-1", "role": "main", "state": "resolved"}})
+        owner._unsettled_wait_exits = {"w-r31-1": {
+            "wait_id": "w-r31-1", "role": "main", "route": [MODEL, False],
+            "account_intent": fitted_pin, "from_settings": True, "restore_none": True, "round_wake": True,
+        }}
+        owner._unsettled_busy_entries = {}
+        plan1 = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="main", account_pin=fitted_pin,
+            account_pin_provisional=False, account_pin_unverified=False, core_sha256="core-r31-1")
+        ctx1 = SimpleNamespace(
+            task_id="t-r31-1", task_metadata={}, route_choice=route_choice.following("main"),
+            active_model=MODEL, active_use_local=False, context_fit_plan=plan1, model_wait_context=owner)
+        owner.tool_context = ctx1
+        call1 = SimpleNamespace(
+            active_model=MODEL, active_use_local=False, model_role="main",
+            tools=SimpleNamespace(_ctx=ctx1), accumulated_usage={}, round_idx=1,
+            checked_account=None, transport_continuation=None)
+        with model_wait.operation_wait_scope(owner):
+            _r1, b1 = window_learning.bind_send(call1, plan1)
+            assert getattr(b1, "unsettled_provisional", False) is True and str(b1) == fitted_pin
+            p1, _ = llm_route_options.route_projection_pin(owner, "main", MODEL, False, b1, round_wake=True)
+            assert getattr(p1, "unsettled_provisional", False) is True and str(p1) == fitted_pin
+            busy1[0] = False
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": edited_pin}))
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e1:
+                llm_route_options.send_account_pin("main", MODEL, p1)
+            assert e1.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            assert getattr(ctx1, "_account_fit_drifted", False) is True
+            rebind1 = llm_claudexor_inputs.round_rebind_account_kwargs(
+                ctx1, plan1, MODEL, False, (MODEL, False), None, None, None, owner)
+            assert rebind1 == {"model_role": "main", "model_route": {}, "credential_profile_id": edited_pin}
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # --- P1-2: Adopted provisional fallback + foreign pinned Gemini terminates cleanly (zero ROUTE_MOVED_WAKE spin) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "claudexor::gemini=gemini-g")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["gemini-g"]}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan2 = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a",
+        account_pin_provisional=True, account_pin_unverified=False)
+    ctx2 = SimpleNamespace(
+        task_id="t-r31-2", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        context_fit_plan=plan2, model_wait_context=owner)
+    owner.tool_context = ctx2
+    lead_fact.adopt_fallback(ctx2, False, {"failure_code": "rate_limit"}, "fallback:0")
+    assert getattr(ctx2, "_adopted_fallback_pin", None) is None
+    logs2 = tmp_path / "r31-p12-logs"; logs2.mkdir()
+    call2 = SimpleNamespace(
+        task_id="t-r31-2", task_type="task", drive_logs=logs2, event_queue=None,
+        active_model=MODEL, active_use_local=False, model_role="fallback:0",
+        tools=SimpleNamespace(_ctx=ctx2), accumulated_usage={}, round_idx=1,
+        checked_account=None, transport_continuation=None)
+    with model_wait.operation_wait_scope(owner):
+        assert window_learning.bind_send(call2, plan2) is None
+        assert call2.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+        with pytest.raises(llm_attempt.ConnectionUnavailable):
+            llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, None, round_wake=True)
+        with pytest.raises(llm_attempt.ConnectionUnavailable):
+            llm_route_options.send_account_pin("fallback:0", MODEL, None)
+
+    # --- P1-3: Forced finalization validates inherited supervisor (subagent:nanny) with and without Retry-After ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    sup_meta = {
+        "delegation_role": "subagent",
+        "configured_subagent": {"selected_subagent_id": "nanny", "route": {"kind": "agent_session"}},
+        "parent_cognitive_route": {
+            "schema": 2, "model": MODEL, "effort": "medium", "use_local_model": False,
+            "source_role": "main", "follows_role": "main", "chosen_by": "inherited",
+            "credential_profile_id": "", "processing_preference": "",
+        },
+    }
+    plan3 = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="subagent:nanny", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False)
+    for with_retry_after in (False, True):
+        ctx3 = SimpleNamespace(
+            task_id="t-r31-3", task_metadata=dict(sup_meta), route_choice=route_choice.following("main"),
+            active_model=MODEL, active_use_local=False, context_fit_plan=plan3,
+            model_turn_state=None, model_wait_context=owner)
+        owner.tool_context = ctx3
+        usage3 = ({"execution_id": "ex-r31-3", "llm_call_refs": [{
+            "round_id": "ex-r31-3:round:1", "model": "claudexor::codex=other", "use_local": False,
+            "requested_profile": "other-acct", "failure_code": "rate_limit", "retry_after_until_ts": time.time() + 120.0,
+        }]} if with_retry_after else {})
+        lctx3 = SimpleNamespace(
+            tools=SimpleNamespace(_ctx=ctx3), active_model=MODEL, active_use_local=False,
+            model_role="subagent:nanny", accumulated_usage=usage3, round_idx=1)
+        with model_wait.operation_wait_scope(owner):
+            opts3 = task_pacing.wrapup_model_options(lctx3)
+            acct3 = opts3["model_account_override"]
+            assert str(acct3) == "account-c" and getattr(acct3, "settings_binding", None) is not None
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e3f:
+                llm_claudexor_inputs.forced_acting_account(lctx3, MODEL, False, "subagent:nanny", acct3)
+            assert e3f.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            with compatible_profiles.acting_forced_call_scope(ctx=lctx3):
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e3p:
+                    llm_route_options.route_projection_pin(owner, "subagent:nanny", MODEL, False, acct3, round_wake=True)
+                assert e3p.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e3s:
+                    llm_route_options.send_account_pin("subagent:nanny", MODEL, acct3)
+                assert e3s.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            rebind3 = llm_claudexor_inputs.round_rebind_account_kwargs(
+                ctx3, plan3, MODEL, False, (MODEL, False), None, None, None, owner)
+            assert rebind3 == {"model_role": "subagent:nanny", "model_route": {}, "credential_profile_id": "account-c"}
+
+    # --- P2-4: Reprepared non-deferred fallback trial syncs tools._ctx.context_fit_plan so projection/send succeed ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan4_a = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False)
+    plan4_c = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-c",
+        account_pin_provisional=False, account_pin_unverified=False)
+    ctx4 = SimpleNamespace(
+        task_id="t-r31-4", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model="openrouter/primary", active_use_local=False, context_fit_plan=plan4_a,
+        active_context_mode="max", _in_fallback_trial=True, model_wait_context=owner)
+    owner.tool_context = ctx4
+    call4 = SimpleNamespace(
+        task_id="t-r31-4", active_model=MODEL, active_use_local=False, active_effort="medium", model_role="fallback:0",
+        context_fit_plan=plan4_a, active_context_mode="max", messages=[{"role": "user", "content": "hi"}],
+        tool_schemas=[], tools=SimpleNamespace(_ctx=ctx4), accumulated_usage={}, round_idx=1, llm=None,
+        drive_root=tmp_path, drive_logs=logs2, event_queue=None,
+        fallback_source=(plan4_a, [{"role": "user", "content": "hi"}], [], "max", "openrouter/primary"),
+        fallback_predecessor=None, fallback_is_primary=False, fallback_trial=None, checked_account=None)
+    orig_loop_mc = loop_model_call._loop
+    monkeypatch.setattr(loop_model_call, "_loop", lambda: SimpleNamespace(
+        _rebind_context_fit_plan=lambda *_a, **_k: (plan4_c, "max"),
+        _measure_round_main_fit=lambda *_a, **_k: SimpleNamespace(automatic_pass_used=False, measurement=None),
+        _retire_main_reasoning=lambda *_a, **_k: None,
+        _task_deadline_epoch=lambda *_a, **_k: None,
+        _server_web_allowed_by_task=lambda *_a, **_k: False))
+    monkeypatch.setattr(loop_model_call, "leave_max", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "revalidate_restored", lambda *_a, **_k: False)
+    monkeypatch.setattr(loop_model_call, "tell_failed_attempt", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "tell_fallback_trial", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "_fit_route_tool_ceiling", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "_project_wake_input", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "_physical_context_for_fit", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_model_call, "within_preparation_limit", lambda _c, f: f)
+    try:
+        with model_wait.operation_wait_scope(owner):
+            prep4 = loop_model_call._reprepare_waiting_main(
+                call4, {"model": MODEL, "use_local": False, "model_role": "fallback:0",
+                        "model_account_override": llm_route_options.settings_pin("account-c", (MODEL, False, "account-c"), restore_none=True)})
+            assert ctx4.context_fit_plan is plan4_c
+            p4_proj, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, prep4.kwargs["model_account_override"], round_wake=True)
+            assert str(p4_proj) == "account-c"
+            assert llm_route_options.send_account_pin("fallback:0", MODEL, prep4.kwargs["model_account_override"]) == "account-c"
+    finally:
+        monkeypatch.setattr(loop_model_call, "_loop", orig_loop_mc)
+
+    # --- P2-5: Adopted Codex A with historical exclusion B keeps Retry-After pacing & probe across cross-engine edits ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    for cross_model, cross_acct in [("claudexor::gemini=gemini-g", "gemini-g"), ("claudexor@build::codex=other", "account-e")]:
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", cross_model)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [cross_acct]}))
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        plan5 = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a",
+            account_pin_provisional=False, account_pin_unverified=False)
+        ctx5 = SimpleNamespace(
+            task_id="t-r31-5", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+            context_fit_plan=plan5, model_wait_context=owner)
+        owner.tool_context = ctx5
+        pin5 = llm_route_options.settings_pin(
+            "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+            ignored_slot=("fallback:0", MODEL, False, "account-b", None))
+        compatible_profiles.carry_excluded_pin(ctx5, "fallback:0", (MODEL, False), pin5, acting=True)
+        usage5 = {"execution_id": "ex-r31-5", "llm_call_refs": [{
+            "round_id": "ex-r31-5:round:1", "model": MODEL, "use_local": False,
+            "requested_profile": "account-a", "failure_code": "rate_limit",
+            "retry_after_until_ts": time.time() + 120.0,
+        }]}
+        with model_wait.operation_wait_scope(owner):
+            act5 = loop_transport._acting_binding(ctx5, MODEL, use_local=False)
+            assert act5 == (MODEL, False, "account-a")
+            probe5 = llm_route_options.continuation_probe_binding(ctx5, MODEL, False)
+            assert probe5 and probe5[:3] == (MODEL, False, "account-a")
+            delay5 = failure_classification.binding_retry_after(usage5, 1, failure_classification.live_retry_binding(act5))
+            assert delay5 > 60.0
+
+    # --- P2-6: Pre-write cleanup on Main and Vision prevents deferred settlement from resurrecting exclusion ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c", "vision": "account-c"}))
+    for role6, acting6 in [("main", True), ("vision", False)]:
+        wid6 = f"w-r31-6-{role6}"
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        ctx6 = SimpleNamespace(
+            task_id=f"t-r31-6-{role6}", task_metadata={},
+            route_choice=route_choice.following("main"), active_model=MODEL, active_use_local=False, model_wait_context=owner)
+        owner.tool_context = ctx6
+        row6 = {
+            "wait_id": wid6, "role": role6, "state": "waiting", "task_id": owner.task_id, "task_attempt": owner.attempt,
+            "owner_pid": os.getpid(), "revision": 1, "saved_request_id": f"req-31-6-{role6}",
+            "pending_action": {"request_id": f"req-31-6-{role6}", "action": "switch", "model": MODEL,
+                               "use_local": False, "credential_profile_id": "account-c"},
+        }
+        monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+        monkeypatch.setattr(owner, "read_rows", lambda r=row6, w=wid6: {w: dict(r)})
+
+        def _pre_write_cleanup_mut(wid, fn, r=row6, ctx_local=ctx6, r_local=role6, act_local=acting6):
+            # Cleanup runs BEFORE mutate_row writes state="resolved" (row is still "waiting" on disk)!
+            if act_local:
+                call_acc = SimpleNamespace(
+                    active_model=MODEL, active_use_local=False, model_role="main",
+                    tools=SimpleNamespace(_ctx=ctx_local), accumulated_usage={}, round_idx=1)
+                primary_route_observation.record_round_route_result(call_acc, "main", accepted=True)
+            else:
+                with llm_route_options.helper_call_scope(owner, {"model_role": "vision"}):
+                    llm_route_options.finish_chat_route(
+                        owner, {"model_role": "vision", "model": MODEL, "use_local": False, "model_account_override": None},
+                        {"role": "vision", "model": MODEL, "use_local": False, "credential_profile_id": "account-c"}, {})
+            updated = fn(dict(r))
+            if updated: r.update(updated)
+            return dict(r)
+
+        monkeypatch.setattr(owner, "mutate_row", _pre_write_cleanup_mut)
+        with model_wait.operation_wait_scope(owner):
+            compatible_profiles.resolve_wait_exit(
+                owner, wid6, dict(row6), role6, True,
+                {"model": MODEL, "use_local": False, "model_role": role6, "model_account_override": None},
+                "account-a", (), "resource_available", round_wake=acting6)
+            custody_owed.drain()
+            assert row6["state"] == "resolved"
+            assert compatible_profiles.carried_ignored_slot(ctx6, role6, acting=acting6) == ()
+            assert llm_route_options.send_account_pin(role6, MODEL, None) == "account-c"
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # --- P2-7: Output recovery records failed physical trial's account A (not replacement slot's C) in tried ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{replacement_c},{MODEL}")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c", "account-c"]}))
+    plan7 = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False)
+    ctx7 = SimpleNamespace(
+        task_id="t-r31-7", task_metadata={}, active_model=MODEL, active_use_local=False,
+        context_fit_plan=plan7, model_wait_context=owner)
+    owner.tool_context = ctx7
+    failure7 = {"round": 1, "model": MODEL, "use_local": False, "model_role": "fallback:0", "requested_profile": "account-a"}
+    call7 = SimpleNamespace(
+        active_model=MODEL, active_use_local=False, model_role="fallback:0",
+        context_fit_plan=plan7, tools=SimpleNamespace(_ctx=ctx7), checked_account="account-a",
+        accumulated_usage={"_last_llm_failure": failure7})
+    with model_wait.operation_wait_scope(owner):
+        tried7 = [loop_output_exhaustion.binding(call7, failed_call=failure7)]
+        assert tried7 == [[MODEL, False, "account-a"]]
+        usage7 = {loop_output_exhaustion.KEY: {"stage": "informed", "tried": tried7}}
+        assert loop_output_exhaustion.fallback_untried(usage7, (MODEL, False, "account-a")) is False
+        assert loop_output_exhaustion.fallback_untried(usage7, (MODEL, False, "account-c")) is True
+
+
+def test_r32_all_five_regressions(live_wait, monkeypatch, tmp_path):
+    """R32: (1) route handover carry_followed_move_exclusion preserves unsettled waits; (2) continuation preview
+    deep-copies unsettled wait metadata without mutating live _consumed; (3) adopted fallback with irreconcilable
+    same-destination exclusions terminates cleanly via bind_send instead of looping ROUTE_MOVED_WAKE; (4) Vision
+    deferred exclusion keeps staged generation across StoreBusy recovery so current helper cleanup clears it;
+    (5) output recovery prospective binding() reads live Settings while failed_call records actual account."""
+    from ouroboros import (
+        compatible_profiles, custody_owed, llm_route_options, loop_output_exhaustion, model_wait,
+        owner_wait, route_choice, window_learning,
+    )
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    orig_pub, orig_mut, orig_read = owner._publish, owner.mutate_row, owner.read_rows
+
+    # --- P1-2: Continuation preview isolates _unsettled_wait_exits dicts so live wait is never marked _consumed ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx2 = SimpleNamespace(
+        task_id="t-r32-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, active_effort="medium", model_wait_context=owner)
+    owner.tool_context = ctx2
+    row2 = {
+        "wait_id": "w-r32-2", "role": "main", "state": "waiting", "task_id": owner.task_id, "task_attempt": owner.attempt,
+        "owner_pid": os.getpid(), "revision": 1, "saved_request_id": "req-32-2",
+        "pending_action": {"request_id": "req-32-2", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-b"},
+    }
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r32-2": dict(row2)})
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: (row2.update(u) or dict(row2)) if (u := fn(dict(row2))) else dict(row2))
+    with model_wait.operation_wait_scope(owner):
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r32-2", dict(row2), "main", True,
+            {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=True)
+        # Temporarily move Settings to N/C and run continuation preview (which clears preview exclusions on model move!)
+        monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+        state2 = {"task_id": "t-r32-2", "route": {"active_model": MODEL, "active_use_local": False, "route_choice": route_choice.following("main")},
+                  "messages": [{"role": "user", "content": "hi"}]}
+        owner_wait._continuation_fit_route(ctx2, state2, state2["messages"], initial_effort="medium")
+        assert not owner._unsettled_wait_exits["w-r32-2"].get("_consumed")
+        # Restore Settings to M/B and drain deferred settlement -> exclusion MUST hold and select A (never B)!
+        monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+        custody_owed.drain()
+        assert llm_route_options.send_account_pin("main", MODEL, None) == "account-a"
+
+    # --- P1-3: Adopted fallback with irreconcilable same-destination exclusions terminates cleanly via bind_send ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx3 = SimpleNamespace(
+        task_id="t-r32-3", task_metadata={}, active_model=replacement_n, active_use_local=False,
+        route_choice=route_choice.explicit("fallback"), _lead_role="fallback:0",
+        _carried_role_exclusions={"fallback:0": (("fallback:0", replacement_n, False, "account-c"),
+                                                 ("fallback:0", replacement_n, False, "account-d"))},
+        context_fit_plan=SimpleNamespace(model=replacement_n, provider="claudexor", model_role="fallback:0", account_pin="account-c", account_pin_unverified=False),
+        model_wait_context=owner)
+    owner.tool_context = ctx3
+    logs3 = tmp_path / "r32-p13-logs"; logs3.mkdir()
+    call3 = SimpleNamespace(
+        task_id="t-r32-3", task_type="task", drive_logs=logs3, event_queue=None,
+        model_role="fallback:0", active_model=replacement_n, active_use_local=False,
+        tools=SimpleNamespace(_ctx=ctx3), checked_account=None, accumulated_usage={}, round_idx=1)
+    with model_wait.operation_wait_scope(owner):
+        assert window_learning.bind_send(call3, ctx3.context_fit_plan) is None
+        assert call3.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+
+    # --- P2-1: Vision deferred exclusion preserves staged generation so next helper cleanup clears it ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "vision": "account-c"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx4 = SimpleNamespace(task_id="t-r32-4", task_metadata={}, model_wait_context=owner)
+    owner.tool_context = ctx4
+    row4 = {
+        "wait_id": "w-r32-4", "role": "vision", "state": "resolved", "saved_request_id": "req-32-4",
+        "_unapplied_exclusion": [["vision", MODEL, False, "account-c"]],
+        "_unapplied_exclusion_prov": [[["w-r32-4", "req-32-4"], 0]],
+    }
+    busy4 = [True]
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy4[0] else {"w-r32-4": dict(row4)})
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: dict(row4))
+    with model_wait.operation_wait_scope(owner):
+        # Vision call #1 fails under StoreBusy (stamps staged gen before call #2 starts!)
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r32-4", dict(row4, state="waiting"), "vision", True,
+            {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=False)
+        # Vision call #2 starts BEFORE store recovers; store recovers during projection -> carries with staged gen -> succeeds & cleans up!
+        with llm_route_options.helper_call_scope(owner, {"model_role": "vision"}):
+            busy4[0] = False
+            proj4, _ = llm_route_options.route_projection_pin(owner, "vision", MODEL, False, None, round_wake=False)
+            assert str(proj4) == "account-a"
+            assert llm_route_options.send_account_pin("vision", MODEL, proj4) == "account-a"
+            llm_route_options.finish_chat_route(
+                owner, {"model_role": "vision", "model": MODEL, "use_local": False, "model_account_override": proj4},
+                {"role": "vision", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}, {})
+        # Next Vision send MUST see live account-c (NOT retain account-a)!
+        assert compatible_profiles.carried_ignored_slot(ctx4, "vision", acting=False) == ()
+        assert llm_route_options.send_account_pin("vision", MODEL, None) == "account-c"
+        custody_owed.drain()
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # --- P2-2: Prospective output_recovery.binding(ctx) reads live Settings even when checked_account differs ---
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b", "fallback": ["account-b"]}))
+    ctx5 = SimpleNamespace(task_id="t-r32-5", task_metadata={}, model_wait_context=owner)
+    call5 = SimpleNamespace(
+        active_model=MODEL, active_use_local=False, model_role="fallback:0",
+        context_fit_plan=None, tools=SimpleNamespace(_ctx=ctx5), checked_account="account-a")
+    with model_wait.operation_wait_scope(owner):
+        assert loop_output_exhaustion.binding(call5) == [MODEL, False, "account-b"]
+        assert loop_output_exhaustion.binding(call5, failed_call={"model": MODEL, "use_local": False, "requested_profile": "account-a"}) == [MODEL, False, "account-a"]
+
+
+def test_r33_all_three_regressions(live_wait, monkeypatch, tmp_path):
+    """R33: (1) Main handover M/A -> N/C -> M/B settlement preserves N/C (or terminates cleanly without free-redial loop);
+    (2) forced finalization preserves a valid fitted adopted fallback across pinned cross-engine edits without stale
+    verified_retry failure; (3) foreign-slot adopted fallback honors pending unsettled waits before terminal refusal."""
+    from ouroboros import (
+        compatible_profiles, custody_owed, llm_route_options, loop_routes, model_wait, route_choice, task_pacing, window_learning,
+    )
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    orig_pub, orig_mut, orig_read = owner._publish, owner.mutate_row, owner.read_rows
+    orig_loop = loop_routes._loop
+
+    # --- P1: Main handover M/A -> N/C -> M/B deferred settlement preserves N/C with zero redial loop ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan1_m = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False, core_sha256="core-r33-1",
+        route_api_surface="", start_reasoning_effort="medium")
+    ctx1 = SimpleNamespace(
+        task_id="t-r33-1", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, active_effort="medium",
+        context_fit_plan=plan1_m, model_wait_context=owner)
+    owner.tool_context = ctx1
+    row1 = {
+        "wait_id": "w-r33-1", "role": "main", "state": "waiting", "task_id": owner.task_id, "task_attempt": owner.attempt,
+        "owner_pid": os.getpid(), "revision": 1, "saved_request_id": "req-33-1",
+        "pending_action": {"request_id": "req-33-1", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-b"},
+    }
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r33-1": dict(row1)})
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: (row1.update(u) or dict(row1)) if (u := fn(dict(row1))) else dict(row1))
+    fake_loop1 = SimpleNamespace(
+        _apply_runtime_overrides=lambda c, m, l, e: (
+            getattr(c, "active_model_override", None) or m,
+            getattr(c, "active_use_local_override", l) if getattr(c, "active_model_override", None) else l, e),
+        _rebind_context_fit_plan=lambda p, _t, _m, **kw: (SimpleNamespace(
+            model=kw["model"], provider="claudexor", model_role=kw.get("model_role") or p.model_role,
+            account_pin="account-c" if kw["model"] == replacement_n else "account-a",
+            account_pin_provisional=False, account_pin_unverified=False, core_sha256="core-r33-1",
+            route_api_surface="", start_reasoning_effort="medium"), "max"))
+    monkeypatch.setattr(loop_routes, "_loop", lambda: fake_loop1)
+    monkeypatch.setattr(loop_routes, "working_messages_on_model_switch", lambda msgs, *_a, **_k: list(msgs))
+    with model_wait.operation_wait_scope(owner):
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r33-1", dict(row1), "main", True,
+            {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=True)
+        # Step 2: Settings moves to N/C -> bind_round_route hands over to N/C
+        monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+        tools1 = SimpleNamespace(_ctx=ctx1)
+        m1, l1, _e1, plan1_n, _md1 = loop_routes.bind_round_route(tools1, [], (MODEL, False, "medium"), plan1_m, "max", "max", [])
+        assert (m1, l1) == (replacement_n, False) and plan1_n.account_pin == "account-c"
+        # Step 3: Restore Settings to M/B and drain deferred settlement
+        monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+        custody_owed.drain()
+        # Step 4: Next round binding + bind_send + projection + send select N/C cleanly (zero loop)!
+        m1b, l1b, _e1b, plan1_nb, _ = loop_routes.bind_round_route(tools1, [], (m1, l1, "medium"), plan1_n, "max", "max", [])
+        assert (m1b, l1b) == (replacement_n, False)
+        call1 = SimpleNamespace(
+            task_id="t-r33-1", task_type="task", drive_logs=tmp_path, event_queue=None,
+            model_role="main", active_model=replacement_n, active_use_local=False,
+            tools=tools1, checked_account=None, accumulated_usage={}, round_idx=1)
+        r1, b1 = window_learning.bind_send(call1, plan1_nb)
+        assert r1 == "main" and str(b1) == "account-c"
+        assert str(llm_route_options.route_projection_pin(owner, "main", replacement_n, False, b1, round_wake=True)[0]) == "account-c"
+        assert llm_route_options.send_account_pin("main", replacement_n, b1) == "account-c"
+    monkeypatch.setattr(loop_routes, "_loop", orig_loop)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # --- P2-1: Forced finalization preserves valid fitted adopted fallback across pinned cross-engine edits ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    for cross_model, cross_acct in [("claudexor::gemini=gemini-g", "gemini-g"), ("claudexor@build::codex=other", "account-e")]:
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", cross_model)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [cross_acct]}))
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        plan2 = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a",
+            account_pin_provisional=False, account_pin_unverified=False)
+        ctx2 = SimpleNamespace(
+            task_id="t-r33-2", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+            context_fit_plan=plan2, model_turn_state=None, model_wait_context=owner)
+        owner.tool_context = ctx2
+        pin2 = llm_route_options.settings_pin(
+            "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+            ignored_slot=("fallback:0", MODEL, False, "account-b", None))
+        compatible_profiles.carry_excluded_pin(ctx2, "fallback:0", (MODEL, False), pin2, acting=True)
+        lctx2 = SimpleNamespace(
+            tools=SimpleNamespace(_ctx=ctx2), active_model=MODEL, active_use_local=False,
+            model_role="fallback:0", accumulated_usage={}, round_idx=1)
+        with model_wait.operation_wait_scope(owner), compatible_profiles.acting_forced_call_scope(ctx=lctx2):
+            opts2 = task_pacing.wrapup_model_options(lctx2)
+            acct2 = opts2["model_account_override"]
+            assert str(acct2) == "account-a" and not getattr(acct2, "verified_retry", False)
+            proj2, _ = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, acct2, round_wake=True)
+            assert str(proj2) == "account-a"
+            assert llm_route_options.send_account_pin("fallback:0", MODEL, proj2) == "account-a"
+
+    # --- P2-2: Foreign-slot adopted fallback honors pending unsettled wait before terminal refusal ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "claudexor::gemini=gemini-g")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["gemini-g"]}))
+    row3 = {"wait_id": "w-r33-3", "role": "fallback:0", "state": "waiting"}
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r33-3": dict(row3)})
+    owner._unsettled_wait_exits = {"w-r33-3": {
+        "wait_id": "w-r33-3", "role": "fallback:0", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True,
+    }}
+    owner._unsettled_busy_entries = {}
+    plan3 = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-c",
+        account_pin_provisional=False, account_pin_unverified=False)
+    ctx3 = SimpleNamespace(
+        task_id="t-r33-3", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+        _carried_role_exclusions={"fallback:0": (("fallback:0", MODEL, False, "account-c"),
+                                                 ("fallback:0", MODEL, False, "account-d"))},
+        context_fit_plan=plan3, model_wait_context=owner)
+    owner.tool_context = ctx3
+    logs3 = tmp_path / "r33-p22-logs"; logs3.mkdir()
+    call3 = SimpleNamespace(
+        task_id="t-r33-3", task_type="task", drive_logs=logs3, event_queue=None,
+        model_role="fallback:0", active_model=MODEL, active_use_local=False,
+        tools=SimpleNamespace(_ctx=ctx3), checked_account=None, accumulated_usage={}, round_idx=1)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e3:
+            window_learning.bind_send(call3, plan3)
+        assert e3.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        assert call3.accumulated_usage.get("_last_llm_error_kind") != "provider_policy_refusal"
+        # Once canonical row resolves with M/B exclusion, reconciliation recovers account-a cleanly!
+        row3.update(state="resolved", _unapplied_exclusion=[["fallback:0", MODEL, False, "account-b"]])
+        ctx3.context_fit_plan = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a",
+            account_pin_provisional=False, account_pin_unverified=False)
+        r3, b3 = window_learning.bind_send(call3, ctx3.context_fit_plan)
+        assert r3 == "fallback:0" and str(b3) == "account-a"
+        assert str(llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, b3, round_wake=True)[0]) == "account-a"
+        assert llm_route_options.send_account_pin("fallback:0", MODEL, b3) == "account-a"
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+
+def test_r34_handover_provisional_and_race_regressions(live_wait, monkeypatch, tmp_path):
+    """R34: (1) Handover reconciliation preserves displaced exclusions (wait_key + origin_gen) and never authorizes M/D;
+    (2) Explicit Main settled provisional recovery refits N/C and terminates cleanly on pinned Gemini G (zero loop);
+    (3) Ordinary forward handover M/A excl N/B -> N/C -> N/B installs N/C on main (never trial:main);
+    (4) Forced finalization survives cross-engine Gemini edit arriving AFTER wrapup_model_options before projection/send;
+    (5) Concurrent settlement race at bind_send, route_projection_pin, and send_account_pin never triggers premature refusal."""
+    import threading
+    from ouroboros import (
+        compatible_profiles, custody_owed, llm_route_options, loop_forced_finalization, loop_round_limits,
+        loop_routes, model_wait, route_choice, window_learning,
+    )
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    _root, gateway, client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    orig_pub, orig_mut, orig_read = owner._publish, owner.mutate_row, owner.read_rows
+    orig_loop = loop_routes._loop
+
+    # --- P1-1: Displaced earlier exclusion M/D survives handover N/C + settling old wait M/B ---
+    monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan1 = SimpleNamespace(
+        model=replacement_n, provider="claudexor", model_role="main", account_pin="account-c",
+        account_pin_provisional=False, account_pin_unverified=False)
+    ctx1 = SimpleNamespace(
+        task_id="t-r34a-1", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=replacement_n, active_use_local=False, context_fit_plan=plan1, model_wait_context=owner)
+    owner.tool_context = ctx1
+    slot_d = compatible_profiles._tag_slot(("main", MODEL, False, "account-d"), wait_key=("w-d", "req-d"), origin_gen=1)
+    ctx1._carried_excluded_pins = {
+        "main": ((MODEL, False), llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True, ignored_slot=slot_d, acting_pin=True))
+    }
+    row1b = {"wait_id": "w-r34a-1b", "role": "main", "state": "resolved",
+             "_unapplied_exclusion": [["main", MODEL, False, "account-b"]],
+             "_unapplied_exclusion_prov": [[["w-r34a-1b", "req-b"], 2]]}
+    owner._unsettled_wait_exits = {"w-r34a-1b": {
+        "wait_id": "w-r34a-1b", "role": "main", "route": [MODEL, False],
+        "account_intent": "account-a", "from_settings": True, "restore_none": True, "round_wake": True, "gen": 2,
+    }}
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r34a-1b": dict(row1b)})
+    with model_wait.operation_wait_scope(owner):
+        ig1 = compatible_profiles.carried_ignored_slot(ctx1, "main")
+        excl_accts1 = {s[3] for s in compatible_profiles.exclusion_slots(ig1)}
+        assert excl_accts1 == {"account-b", "account-d"}
+        by_acct1 = {s[3]: (getattr(s, "wait_key", None), getattr(s, "origin_gen", 0)) for s in compatible_profiles.exclusion_slots(ig1)}
+        assert by_acct1["account-d"] == (("w-d", "req-d"), 1)
+        assert by_acct1["account-b"][0] == ("w-r34a-1b", "req-b")
+        # Return Settings to M/D -> NEVER authorize account-d; N/C remains selected!
+        monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+        call1 = SimpleNamespace(
+            task_id="t-r34a-1", task_type="task", drive_logs=tmp_path, event_queue=None,
+            model_role="main", active_model=replacement_n, active_use_local=False,
+            tools=SimpleNamespace(_ctx=ctx1), checked_account=None, accumulated_usage={}, round_idx=1)
+        r1, b1 = window_learning.bind_send(call1, plan1)
+        assert r1 == "main" and str(b1) == "account-c"
+        assert llm_route_options.send_account_pin("main", replacement_n, b1) == "account-c"
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # --- P1-2: Explicit Main settled provisional recovery -> refit on N/C, terminal refusal on pinned Gemini G ---
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    rebound_pins2 = []
+    fake_loop2 = SimpleNamespace(
+        _apply_runtime_overrides=lambda c, m, l, e: (
+            getattr(c, "active_model_override", None) or m,
+            getattr(c, "active_use_local_override", l) if getattr(c, "active_model_override", None) else l, e),
+        _rebind_context_fit_plan=lambda p, _t, _m, **kw: (
+            rebound_pins2.append(kw.get("credential_profile_id")) or SimpleNamespace(
+                model=kw["model"], provider="claudexor", model_role=kw.get("model_role") or p.model_role,
+                account_pin=str(kw.get("credential_profile_id") or ""),
+                account_pin_provisional=False, account_pin_unverified=False, core_sha256="core-r34-2",
+                route_api_surface="", start_reasoning_effort="medium"), "max"))
+    monkeypatch.setattr(loop_routes, "_loop", lambda: fake_loop2)
+    monkeypatch.setattr(loop_routes, "working_messages_on_model_switch", lambda msgs, *_a, **_k: list(msgs))
+    # (2a) Settled provisional M/A + Settings Main moved to another Codex model N/C -> refits to C, succeeds immediately!
+    monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    plan2a = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main", account_pin="account-a",
+        account_pin_provisional=True, account_pin_unverified=False, core_sha256="core-r34-2",
+        route_api_surface="", start_reasoning_effort="medium")
+    ctx2a = SimpleNamespace(
+        task_id="t-r34a-2a", task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+        active_model=MODEL, active_use_local=False, active_effort="medium",
+        context_fit_plan=plan2a, model_wait_context=owner)
+    owner.tool_context = ctx2a
+    tools2a = SimpleNamespace(_ctx=ctx2a)
+    with model_wait.operation_wait_scope(owner):
+        m2a, l2a, _e2a, p2a, _ = loop_routes.bind_round_route(tools2a, [], (MODEL, False, "medium"), plan2a, "max", "max", [])
+        assert (m2a, l2a) == (MODEL, False) and p2a.account_pin == "account-c" and not p2a.account_pin_provisional
+        call2a = SimpleNamespace(
+            task_id="t-r34a-2a", task_type="task", drive_logs=tmp_path, event_queue=None,
+            model_role="main", active_model=MODEL, active_use_local=False,
+            tools=tools2a, checked_account=None, accumulated_usage={}, round_idx=1)
+        r2a, b2a = window_learning.bind_send(call2a, p2a)
+        assert r2a == "main" and b2a is None
+        assert llm_route_options.send_account_pin("main", MODEL, b2a) == "account-c"
+    # (2b) Settled provisional M/A + Settings Main moved to pinned Gemini G -> terminal provider_policy_refusal, zero spin!
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::gemini=gemini-g")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "gemini-g"}))
+    plan2b = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main", account_pin="account-a",
+        account_pin_provisional=True, account_pin_unverified=False, core_sha256="core-r34-2",
+        route_api_surface="", start_reasoning_effort="medium")
+    ctx2b = SimpleNamespace(
+        task_id="t-r34a-2b", task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+        active_model=MODEL, active_use_local=False, active_effort="medium",
+        context_fit_plan=plan2b, model_wait_context=owner)
+    owner.tool_context = ctx2b
+    tools2b = SimpleNamespace(_ctx=ctx2b)
+    with model_wait.operation_wait_scope(owner):
+        m2b, l2b, _e2b, p2b, _ = loop_routes.bind_round_route(tools2b, [], (MODEL, False, "medium"), plan2b, "max", "max", [])
+        assert (m2b, l2b) == (MODEL, False)
+        call2b = SimpleNamespace(
+            task_id="t-r34a-2b", task_type="task", drive_logs=tmp_path, event_queue=None,
+            model_role="main", active_model=MODEL, active_use_local=False,
+            tools=tools2b, checked_account=None, accumulated_usage={}, round_idx=1)
+        assert window_learning.bind_send(call2b, p2b) is None
+        assert call2b.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+    monkeypatch.setattr(loop_routes, "_loop", orig_loop)
+
+    # --- P2-2: Full forced finalization survives cross-engine Gemini edit AFTER option selection before projection ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv("USE_LOCAL_FALLBACK", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-b"]}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan4 = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False,
+        route_api_surface="", start_reasoning_effort="medium", first_contact_normal=None)
+    ctx4 = SimpleNamespace(
+        task_id="t-r34a-4", task_metadata={"model_role": "fallback:0"}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", active_context_mode="max",
+        context_fit_plan=plan4, primary_route={"model": "openrouter/primary", "use_local": False, "role": "main"},
+        model_wait_context=owner, _owner_directives=[], drive_root=tmp_path)
+    owner.tool_context = ctx4
+    pin4 = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+        ignored_slot=("fallback:0", MODEL, False, "account-b", None))
+    compatible_profiles.carry_excluded_pin(ctx4, "fallback:0", (MODEL, False), pin4, acting=True)
+    orig_proj4 = llm_route_options.route_projection_pin
+    orig_fpc4 = loop_forced_finalization._forced_physical_context
+    flipped4 = [False]
+
+    def flip_before_proj(*args, **kw):
+        if not flipped4[0]:
+            flipped4[0] = True
+            monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "claudexor::gemini=gemini-g")
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["gemini-g"]}))
+        return orig_proj4(*args, **kw)
+
+    monkeypatch.setattr(llm_route_options, "route_projection_pin", flip_before_proj)
+    monkeypatch.setattr(loop_forced_finalization, "_forced_physical_context", lambda *_a, **_k: None)
+    gateway.uploads.clear(); gateway.creates.clear()
+    gateway.results = [result()]; gateway.dispatch = ["response_received"]
+    lctx4 = loop_round_limits._RoundLimitContext(
+        messages=[{"role": "user", "content": "hi"}], llm=client, active_model=MODEL, active_effort="medium",
+        max_retries=0, drive_logs=tmp_path, task_id="t-r34a-4", round_idx=1, event_queue=None,
+        accumulated_usage={}, task_type="task", active_use_local=False, max_rounds=5,
+        drive_root=tmp_path, tools=SimpleNamespace(_ctx=ctx4))
+    with model_wait.operation_wait_scope(owner):
+        text4, _usage4, trace4 = loop_forced_finalization._forced_final_answer(
+            lctx4, prompt="wrap up", fallback_text="fb4", reason_code="round_limit", _prompt_prepared=True)
+    monkeypatch.setattr(llm_route_options, "route_projection_pin", orig_proj4)
+    monkeypatch.setattr(loop_forced_finalization, "_forced_physical_context", orig_fpc4)
+    assert flipped4[0] and text4 and text4 != "fb4" and len(gateway.uploads) == 1
+    assert gateway.uploads[0][0]["account"] == {"mode": "pin", "profileId": "account-a"}
+    assert trace4.get("forced_finalization", {}).get("source") != "forced_route_moved"
+
+    # --- P2-3: True mid-call concurrent settlement race at bind_send, route_projection_pin, and send_account_pin ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "claudexor::gemini=gemini-g")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["gemini-g"]}))
+    for boundary in ("bind_send", "route_projection_pin", "send_account_pin"):
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        row5 = {
+            "wait_id": f"w-r34a-5-{boundary}", "role": "fallback:0", "state": "waiting",
+            "task_id": owner.task_id, "task_attempt": owner.attempt, "owner_pid": os.getpid(),
+            "revision": 1,
+        }
+        allow_settle5 = [False]
+        plan5 = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-c",
+            account_pin_provisional=False, account_pin_unverified=False)
+        ctx5 = SimpleNamespace(
+            task_id=f"t-r34a-5-{boundary}", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+            context_fit_plan=plan5, model_wait_context=owner)
+        owner.tool_context = ctx5
+        monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+        monkeypatch.setattr(owner, "read_rows", lambda r=row5: {r["wait_id"]: dict(r)})
+        def _mut5(wid, fn, r=row5, allow=allow_settle5):
+            if not allow[0]: raise StoreBusy("still busy")
+            return (r.update(u) or dict(r)) if (u := fn(dict(r))) else dict(r)
+        monkeypatch.setattr(owner, "mutate_row", _mut5)
+        with model_wait.operation_wait_scope(owner):
+            compatible_profiles.resolve_wait_exit(
+                owner, row5["wait_id"], dict(row5), "fallback:0", True,
+                {"model": MODEL, "use_local": False, "model_role": "fallback:0", "model_account_override": None},
+                "account-a", (), "resource_available", round_wake=True)
+            # Subsequent waits exclude C and D while the older M/A wait settlement is still queued (unapplied M/B).
+            ctx5._carried_role_exclusions = {"fallback:0": (("fallback:0", MODEL, False, "account-c"),
+                                                            ("fallback:0", MODEL, False, "account-d"))}
+            assert compatible_profiles.carried_excluded_pin(ctx5, "fallback:0", (MODEL, False), reconcile=False) is None
+            assert compatible_profiles.standing_carried_pin(ctx5, "fallback:0", (MODEL, False), reconcile=False) is None
+            assert custody_owed.pending()
+            # Trigger concurrent settlement mid-call (after initial lookup returns None, right before refusal decision)!
+            orig_sfa = llm_route_options.slot_foreign_account
+            raced = [False]; worker_errs = []
+            def _race_sfa(*a, _orig=orig_sfa, _flag=raced, _r=row5, _allow=allow_settle5, _errs=worker_errs, **kw):
+                res_sfa = _orig(*a, **kw)
+                if res_sfa and not _flag[0]:
+                    _flag[0] = True
+                    assert compatible_profiles.carried_excluded_pin(ctx5, "fallback:0", (MODEL, False), reconcile=False) is None
+                    assert custody_owed.pending()
+                    _r["saved_request_id"] = f"req-5-{boundary}"
+                    _r["pending_action"] = {"request_id": f"req-5-{boundary}", "action": "switch", "model": MODEL,
+                                            "use_local": False, "credential_profile_id": "account-b"}
+                    _allow[0] = True
+                    done = threading.Event()
+                    def _run_drain():
+                        try: custody_owed.drain()
+                        except Exception as exc: _errs.append(exc)
+                        finally: done.set()
+                    th = threading.Thread(target=_run_drain, daemon=True)
+                    th.start()
+                    assert done.wait(timeout=5.0)
+                    th.join(timeout=5.0)
+                    assert not th.is_alive() and not _errs
+                    assert str(compatible_profiles.carried_excluded_pin(ctx5, "fallback:0", (MODEL, False), reconcile=False)) == "account-a"
+                    assert not compatible_profiles._has_unsettled_wait(ctx5, "fallback:0")
+                return res_sfa
+            monkeypatch.setattr(llm_route_options, "slot_foreign_account", _race_sfa)
+            if boundary == "bind_send":
+                call5 = SimpleNamespace(
+                    task_id=ctx5.task_id, task_type="task", drive_logs=tmp_path, event_queue=None,
+                    model_role="fallback:0", active_model=MODEL, active_use_local=False,
+                    tools=SimpleNamespace(_ctx=ctx5), checked_account=None, accumulated_usage={}, round_idx=1)
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e5:
+                    window_learning.bind_send(call5, plan5)
+                assert raced[0] and e5.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+                assert call5.accumulated_usage.get("_last_llm_error_kind") != "provider_policy_refusal"
+            elif boundary == "route_projection_pin":
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e5:
+                    llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, None, round_wake=True)
+                assert raced[0] and e5.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            else:
+                with pytest.raises(model_wait.ModelWaitInterrupted) as e5:
+                    llm_route_options.send_account_pin("fallback:0", MODEL, None)
+                assert raced[0] and e5.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            monkeypatch.setattr(llm_route_options, "slot_foreign_account", orig_sfa)
+            # And once plan fits A, all three select account-a cleanly!
+            ctx5.context_fit_plan = SimpleNamespace(
+                model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a",
+                account_pin_provisional=False, account_pin_unverified=False)
+            assert llm_route_options.send_account_pin("fallback:0", MODEL, None) == "account-a"
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+
+def test_r35_auto_handover_and_forced_regressions(live_wait, monkeypatch, tmp_path):
+    """R35: (1) Adopted fallback on Auto ('') survives destination edits (N/C and pinned Gemini G) without free-redial loop;
+    (2) Deferred settlement drained mid-handover while ctx.active_model is still M preserves N/C and merges both exclusions;
+    (3) Explicit Main with historical exclusion and pending deferred wait wakes (never prematurely refuses) under Gemini G;
+    (4) Forced finalization survives Settings returning to exact fitted fallback M/A before projection OR before send."""
+    import threading
+    from ouroboros import (
+        compatible_profiles, custody_owed, llm_route_options, loop_forced_finalization, loop_round_limits,
+        loop_routes, model_wait, route_choice, window_learning,
+    )
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    _root, gateway, client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    orig_pub, orig_mut, orig_read = owner._publish, owner.mutate_row, owner.read_rows
+    orig_loop = loop_routes._loop
+
+    # --- P1-1: Adopted fallback on Auto ('') survives N/account-c and pinned Gemini G across all boundaries ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    for edit_model, edit_acct in [(replacement_n, "account-c"), ("claudexor::gemini=gemini-g", "gemini-g")]:
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", edit_model)
+        monkeypatch.setenv("USE_LOCAL_FALLBACK", "false")
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [edit_acct]}))
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        plan1 = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="",
+            account_pin_provisional=False, account_pin_unverified=False)
+        ctx1 = SimpleNamespace(
+            task_id="t-r35a-1", task_metadata={"model_role": "fallback:0"}, route_choice=route_choice.explicit("fallback"),
+            active_model=MODEL, active_use_local=False, _lead_role="fallback:0",
+            context_fit_plan=plan1, model_wait_context=owner)
+        owner.tool_context = ctx1
+        with model_wait.operation_wait_scope(owner):
+            assert compatible_profiles.round_rebind_account_kwargs(ctx1, plan1, MODEL, False, (MODEL, False), None, None, None, owner) is None
+            call1 = SimpleNamespace(
+                task_id="t-r35a-1", task_type="task", drive_logs=tmp_path, event_queue=None,
+                model_role="fallback:0", active_model=MODEL, active_use_local=False,
+                tools=SimpleNamespace(_ctx=ctx1), checked_account=None, accumulated_usage={}, round_idx=1)
+            r1, b1 = window_learning.bind_send(call1, plan1)
+            assert r1 == "fallback:0" and b1 is not None and str(b1) == ""
+            p1, orig1 = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, b1, round_wake=True)
+            assert str(p1) == "" and orig1 == (MODEL, False, "")
+            assert llm_route_options.send_account_pin("fallback:0", MODEL, p1) == ""
+            p1_none, orig1_none = llm_route_options.route_projection_pin(owner, "fallback:0", MODEL, False, None, round_wake=True)
+            assert str(p1_none) == "" and orig1_none == (MODEL, False, "")
+            assert llm_route_options.send_account_pin("fallback:0", MODEL, None) == ""
+
+    # --- P2-1: Deferred settlement drained mid-handover while ctx.active_model is still M preserves N/C + {N/B, M/D} ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan2_m = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False, core_sha256="core-r35-2",
+        route_api_surface="", start_reasoning_effort="medium")
+    ctx2 = SimpleNamespace(
+        task_id="t-r35a-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, active_effort="medium", _route_binding=(MODEL, False),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        context_fit_plan=plan2_m, model_wait_context=owner)
+    owner.tool_context = ctx2
+    pin2_excl_nb = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+        ignored_slot=("main", replacement_n, False, "account-b"))
+    compatible_profiles.carry_excluded_pin(ctx2, "main", (MODEL, False), pin2_excl_nb, acting=True)
+    row2 = {
+        "wait_id": "w-r35a-2", "role": "main", "state": "waiting", "task_id": owner.task_id, "task_attempt": owner.attempt,
+        "owner_pid": os.getpid(), "revision": 1, "saved_request_id": "req-r35-2",
+        "pending_action": {"request_id": "req-r35-2", "action": "switch", "model": MODEL,
+                           "use_local": False, "credential_profile_id": "account-d"},
+    }
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r35a-2": dict(row2)})
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: (row2.update(u) or dict(row2)) if (u := fn(dict(row2))) else dict(row2))
+    drained_mid_fit = [False]; mid_errs = []
+
+    def _rebind_mid_drain(p, _t, _m, **kw):
+        assert ctx2.active_model == MODEL  # still naming M during fitting!
+        done = threading.Event()
+        def _bg():
+            try: custody_owed.drain()
+            except Exception as exc: mid_errs.append(exc)
+            finally: done.set()
+        th = threading.Thread(target=_bg, daemon=True)
+        th.start(); assert done.wait(timeout=5.0); th.join(timeout=5.0)
+        assert not th.is_alive() and not mid_errs
+        drained_mid_fit[0] = True
+        return SimpleNamespace(
+            model=kw["model"], provider="claudexor", model_role=kw.get("model_role") or p.model_role,
+            account_pin="account-c", account_pin_provisional=False, account_pin_unverified=False,
+            core_sha256="core-r35-2", route_api_surface="", start_reasoning_effort="medium"), "max"
+
+    fake_loop2 = SimpleNamespace(
+        _apply_runtime_overrides=lambda c, m, l, e: (
+            getattr(c, "active_model_override", None) or m,
+            getattr(c, "active_use_local_override", l) if getattr(c, "active_model_override", None) else l, e),
+        _rebind_context_fit_plan=_rebind_mid_drain)
+    monkeypatch.setattr(loop_routes, "_loop", lambda: fake_loop2)
+    monkeypatch.setattr(loop_routes, "working_messages_on_model_switch", lambda msgs, *_a, **_k: list(msgs))
+    with model_wait.operation_wait_scope(owner):
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r35a-2", dict(row2), "main", True,
+            {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=True)
+        monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+        tools2 = SimpleNamespace(_ctx=ctx2)
+        m2, l2, _e2, plan2_n, _ = loop_routes.bind_round_route(tools2, [], (MODEL, False, "medium"), plan2_m, "max", "max", [])
+        assert drained_mid_fit[0] and (m2, l2) == (replacement_n, False)
+        # Settings flips to excluded N/B before bind_send -> N/C pin and BOTH {N/B, M/D} exclusions survive!
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+        slots2 = {(s[1], s[3]) for s in compatible_profiles.exclusion_slots(compatible_profiles.carried_ignored_slot(ctx2, "main"))}
+        assert (replacement_n, "account-b") in slots2 and (MODEL, "account-d") in slots2
+        call2 = SimpleNamespace(
+            task_id="t-r35a-2", task_type="task", drive_logs=tmp_path, event_queue=None,
+            model_role="main", active_model=replacement_n, active_use_local=False,
+            tools=tools2, checked_account=None, accumulated_usage={}, round_idx=1)
+        r2, b2 = window_learning.bind_send(call2, plan2_n)
+        assert r2 == "main" and str(b2) == "account-c"
+        assert str(llm_route_options.route_projection_pin(owner, "main", replacement_n, False, b2, round_wake=True)[0]) == "account-c"
+        assert llm_route_options.send_account_pin("main", replacement_n, b2) == "account-c"
+    monkeypatch.setattr(loop_routes, "_loop", orig_loop)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # --- P2-2: Explicit Main provisional M/A with historical M/D + pending wait under pinned Gemini G wakes (never refuses) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::gemini=gemini-g")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "gemini-g"}))
+    for race_mode in ("pending", "concurrent"):
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        row3 = {
+            "wait_id": f"w-r35a-3-{race_mode}", "role": "main", "state": "waiting",
+            "task_id": owner.task_id, "task_attempt": owner.attempt, "owner_pid": os.getpid(), "revision": 1,
+        }
+        allow3 = [False]
+        plan3 = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="main", account_pin="account-a",
+            account_pin_provisional=True, account_pin_unverified=False)
+        ctx3 = SimpleNamespace(
+            task_id=f"t-r35a-3-{race_mode}", task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+            active_model=MODEL, active_use_local=False, context_fit_plan=plan3,
+            _carried_role_exclusions={"main": (("main", MODEL, False, "account-d"),)},
+            model_wait_context=owner)
+        owner.tool_context = ctx3
+        monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+        monkeypatch.setattr(owner, "read_rows", lambda r=row3: {r["wait_id"]: dict(r)})
+        def _mut3(wid, fn, r=row3, allow=allow3):
+            if not allow[0]: raise StoreBusy("still busy")
+            return (r.update(u) or dict(r)) if (u := fn(dict(r))) else dict(r)
+        monkeypatch.setattr(owner, "mutate_row", _mut3)
+        with model_wait.operation_wait_scope(owner):
+            compatible_profiles.resolve_wait_exit(
+                owner, row3["wait_id"], dict(row3), "main", True,
+                {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None},
+                "account-a", (), "resource_available", round_wake=True)
+            orig_sfa3 = llm_route_options.slot_foreign_account
+            raced3 = [False]; errs3 = []
+            if race_mode == "concurrent":
+                def _race_sfa3(*a, _orig=orig_sfa3, _flag=raced3, _r=row3, _al=allow3, _er=errs3, **kw):
+                    res3 = _orig(*a, **kw)
+                    if not _flag[0]:
+                        _flag[0] = True
+                        _r["saved_request_id"] = "req-r35-3"
+                        _r["pending_action"] = {"request_id": "req-r35-3", "action": "switch",
+                                                "model": "claudexor::gemini=gemini-g", "use_local": False,
+                                                "credential_profile_id": "gemini-g"}
+                        _al[0] = True
+                        done = threading.Event()
+                        def _bg3():
+                            try: custody_owed.drain()
+                            except Exception as exc: _er.append(exc)
+                            finally: done.set()
+                        th = threading.Thread(target=_bg3, daemon=True)
+                        th.start(); assert done.wait(timeout=5.0); th.join(timeout=5.0)
+                        assert not th.is_alive() and not _er
+                    return res3
+                monkeypatch.setattr(llm_route_options, "slot_foreign_account", _race_sfa3)
+            call3 = SimpleNamespace(
+                task_id=ctx3.task_id, task_type="task", drive_logs=tmp_path, event_queue=None,
+                model_role="main", active_model=MODEL, active_use_local=False,
+                tools=SimpleNamespace(_ctx=ctx3), checked_account=None, accumulated_usage={}, round_idx=1)
+            with pytest.raises(model_wait.ModelWaitInterrupted) as e3:
+                window_learning.bind_send(call3, plan3)
+            assert e3.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            assert call3.accumulated_usage.get("_last_llm_error_kind") != "provider_policy_refusal"
+            monkeypatch.setattr(llm_route_options, "slot_foreign_account", orig_sfa3)
+            if race_mode == "pending":
+                row3["saved_request_id"] = "req-r35-3p"
+                row3["pending_action"] = {"request_id": "req-r35-3p", "action": "switch",
+                                          "model": "claudexor::gemini=gemini-g", "use_local": False,
+                                          "credential_profile_id": "gemini-g"}
+                allow3[0] = True; custody_owed.drain()
+            else:
+                assert raced3[0]
+            # Once settled with unapplied Gemini switch, M/A binds cleanly!
+            r3, b3 = window_learning.bind_send(call3, plan3)
+            assert r3 == "main" and str(b3) == "account-a"
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # --- P2-3: Forced finalization succeeds when Settings returns to exact fitted M/A before projection OR before send ---
+    orig_fpc4 = loop_forced_finalization._forced_physical_context
+    monkeypatch.setattr(loop_forced_finalization, "_forced_physical_context", lambda *_a, **_k: None)
+    gateway.uploads.clear(); gateway.creates.clear()
+    gateway.results = [result(), result()]; gateway.dispatch = ["response_received", "response_received"]
+    for idx4, timing in enumerate(("before_proj", "before_send")):
+        monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+        monkeypatch.setenv("USE_LOCAL_FALLBACK", "false")
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-b"]}))
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        plan4 = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a",
+            account_pin_provisional=False, account_pin_unverified=False,
+            route_api_surface="", start_reasoning_effort="medium", first_contact_normal=None)
+        ctx4 = SimpleNamespace(
+            task_id=f"t-r35a-4-{timing}", task_metadata={"model_role": "fallback:0"},
+            route_choice=route_choice.explicit("fallback"), active_model=MODEL, active_use_local=False,
+            _lead_role="fallback:0", active_context_mode="max", context_fit_plan=plan4,
+            primary_route={"model": "openrouter/primary", "use_local": False, "role": "main"},
+            model_wait_context=owner, _owner_directives=[], drive_root=tmp_path)
+        owner.tool_context = ctx4
+        pin4 = llm_route_options.settings_pin(
+            "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+            ignored_slot=("fallback:0", MODEL, False, "account-b", None))
+        compatible_profiles.carry_excluded_pin(ctx4, "fallback:0", (MODEL, False), pin4, acting=True)
+        hook_name = "route_projection_pin" if timing == "before_proj" else "send_account_pin"
+        orig_hook = getattr(llm_route_options, hook_name)
+        flipped4 = [False]
+        def _flip_to_ma(*a, _orig=orig_hook, _fl=flipped4, **kw):
+            if not _fl[0]:
+                _fl[0] = True
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+            return _orig(*a, **kw)
+        monkeypatch.setattr(llm_route_options, hook_name, _flip_to_ma)
+        lctx4 = loop_round_limits._RoundLimitContext(
+            messages=[{"role": "user", "content": "hi"}], llm=client, active_model=MODEL, active_effort="medium",
+            max_retries=0, drive_logs=tmp_path, task_id=ctx4.task_id, round_idx=1, event_queue=None,
+            accumulated_usage={}, task_type="task", active_use_local=False, max_rounds=5,
+            drive_root=tmp_path, tools=SimpleNamespace(_ctx=ctx4))
+        with model_wait.operation_wait_scope(owner):
+            text4, _u4, trace4 = loop_forced_finalization._forced_final_answer(
+                lctx4, prompt="wrap up", fallback_text="fb4", reason_code="round_limit", _prompt_prepared=True)
+        monkeypatch.setattr(llm_route_options, hook_name, orig_hook)
+        assert flipped4[0] and text4 and text4 != "fb4" and len(gateway.uploads) == idx4 + 1
+        assert gateway.uploads[-1][0]["account"] == {"mode": "pin", "profileId": "account-a"}
+        assert trace4.get("forced_finalization", {}).get("source") != "forced_route_moved"
+    monkeypatch.setattr(loop_forced_finalization, "_forced_physical_context", orig_fpc4)
+
+
+def test_r36_settlement_handover_and_forced_drift_regressions(live_wait, monkeypatch, tmp_path):
+    """R36: (1) Explicit Main with historical carried M/A (excl M/D) under pinned Gemini G terminates immediately (zero loop);
+    (2) Mid-handover settlement supplying the first exclusion (N/B) while exclusion set was initially empty preserves N/C;
+    (3) Forced finalization with two Settings edits (M/B -> M/A before projection -> M/C before send) wakes and rebinds to C;
+    (4) Continuation route preview isolates _handover_dest without mutating live handover state."""
+    import threading
+    from ouroboros import (
+        compatible_profiles, custody_owed, llm_route_options, loop_forced_finalization, loop_round_limits,
+        loop_routes, model_slots, model_wait, owner_wait, route_choice, window_learning,
+    )
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    _root, gateway, client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    orig_pub, orig_mut, orig_read = owner._publish, owner.mutate_row, owner.read_rows
+    orig_loop = loop_routes._loop
+
+    # --- P1-1: Explicit Main with settled historical M/A (excl M/D) under unrelated pinned Gemini G/g -> terminal refusal ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::gemini=gemini-g")
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "gemini-g"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan1 = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False)
+    ctx1 = SimpleNamespace(
+        task_id="t-r36a-1", task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+        active_model=MODEL, active_use_local=False, context_fit_plan=plan1, model_wait_context=owner)
+    owner.tool_context = ctx1
+    pin1 = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+        ignored_slot=("main", MODEL, False, "account-d"))
+    compatible_profiles.carry_excluded_pin(ctx1, "main", (MODEL, False), pin1, acting=True)
+    with model_wait.operation_wait_scope(owner):
+        assert compatible_profiles.standing_carried_pin(ctx1, "main", (MODEL, False)) is None
+        call1 = SimpleNamespace(
+            task_id="t-r36a-1", task_type="task", drive_logs=tmp_path, event_queue=None,
+            model_role="main", active_model=MODEL, active_use_local=False,
+            tools=SimpleNamespace(_ctx=ctx1), checked_account=None, accumulated_usage={}, round_idx=1)
+        assert window_learning.bind_send(call1, plan1) is None
+        assert call1.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+
+    # --- P2-1: Mid-handover settlement supplies FIRST exclusion (N/B) when exclusion set was initially empty -> N/C preserved ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan2_m = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False, core_sha256="core-r36-2",
+        route_api_surface="", start_reasoning_effort="medium")
+    ctx2 = SimpleNamespace(
+        task_id="t-r36a-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, active_effort="medium", _route_binding=(MODEL, False),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        context_fit_plan=plan2_m, model_wait_context=owner)
+    owner.tool_context = ctx2
+    row2 = {
+        "wait_id": "w-r36a-2", "role": "main", "state": "waiting", "task_id": owner.task_id, "task_attempt": owner.attempt,
+        "owner_pid": os.getpid(), "revision": 1,
+    }
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r36a-2": dict(row2)})
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: (row2.update(u) or dict(row2)) if (u := fn(dict(row2))) else dict(row2))
+    drained2 = [False]; errs2 = []
+
+    def _rebind2(p, _t, _m, **kw):
+        assert ctx2.active_model == MODEL
+        # Expose late unapplied N/B switch, move Settings to N/B, and drain on worker thread during fitting!
+        row2["saved_request_id"] = "req-r36-2"
+        row2["pending_action"] = {"request_id": "req-r36-2", "action": "switch", "model": replacement_n,
+                                  "use_local": False, "credential_profile_id": "account-b"}
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+        done = threading.Event()
+        def _bg():
+            try: custody_owed.drain()
+            except Exception as exc: errs2.append(exc)
+            finally: done.set()
+        th = threading.Thread(target=_bg, daemon=True)
+        th.start(); assert done.wait(timeout=5.0); th.join(timeout=5.0)
+        assert not th.is_alive() and not errs2
+        drained2[0] = True
+        return SimpleNamespace(
+            model=kw["model"], provider="claudexor", model_role=kw.get("model_role") or p.model_role,
+            account_pin=(str(kw["credential_profile_id"]) if kw.get("credential_profile_id") is not None
+                         else (model_slots.kept_route_binding(kw["model"], False, kw.get("model_role") or "main")[2:] or ("",))[0]),
+            account_pin_provisional=False, account_pin_unverified=False,
+            core_sha256="core-r36-2", route_api_surface="", start_reasoning_effort="medium"), "max"
+
+    fake_loop2 = SimpleNamespace(
+        _apply_runtime_overrides=lambda c, m, l, e: (
+            getattr(c, "active_model_override", None) or m,
+            getattr(c, "active_use_local_override", l) if getattr(c, "active_model_override", None) else l, e),
+        _rebind_context_fit_plan=_rebind2)
+    monkeypatch.setattr(loop_routes, "_loop", lambda: fake_loop2)
+    monkeypatch.setattr(loop_routes, "working_messages_on_model_switch", lambda msgs, *_a, **_k: list(msgs))
+    with model_wait.operation_wait_scope(owner):
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r36a-2", dict(row2), "main", True,
+            {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=True)
+        assert compatible_profiles.carried_ignored_slot(ctx2, "main", reconcile=False) == ()
+        monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+        tools2 = SimpleNamespace(_ctx=ctx2)
+        m2, l2, _e2, plan2_n, _ = loop_routes.bind_round_route(tools2, [], (MODEL, False, "medium"), plan2_m, "max", "max", [])
+        assert drained2[0] and (m2, l2) == (replacement_n, False)
+        call2 = SimpleNamespace(
+            task_id="t-r36a-2", task_type="task", drive_logs=tmp_path, event_queue=None,
+            model_role="main", active_model=replacement_n, active_use_local=False,
+            tools=tools2, checked_account=None, accumulated_usage={}, round_idx=1)
+        r2, b2 = window_learning.bind_send(call2, plan2_n)
+        assert r2 == "main" and str(b2) == "account-c"
+        assert llm_route_options.send_account_pin("main", replacement_n, b2) == "account-c"
+    monkeypatch.setattr(loop_routes, "_loop", orig_loop)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # --- P2-2: Two-step Settings edit during forced finalization (M/B -> M/A before projection -> M/C before send) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "openrouter/primary")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv("USE_LOCAL_FALLBACK", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-b"]}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan3 = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False,
+        route_api_surface="", start_reasoning_effort="medium", first_contact_normal=None)
+    ctx3 = SimpleNamespace(
+        task_id="t-r36a-3", task_metadata={"model_role": "fallback:0"}, route_choice=route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _lead_role="fallback:0", active_context_mode="max",
+        context_fit_plan=plan3, primary_route={"model": "openrouter/primary", "use_local": False, "role": "main"},
+        model_wait_context=owner, _owner_directives=[], drive_root=tmp_path)
+    owner.tool_context = ctx3
+    pin3 = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+        ignored_slot=("fallback:0", MODEL, False, "account-b", None))
+    compatible_profiles.carry_excluded_pin(ctx3, "fallback:0", (MODEL, False), pin3, acting=True)
+    orig_proj3 = llm_route_options.route_projection_pin
+    orig_send3 = llm_route_options.send_account_pin
+    orig_fpc3 = loop_forced_finalization._forced_physical_context
+    orig_bind3 = loop_forced_finalization._bind_forced_route
+    edits3 = []
+
+    def _proj3(*a, **kw):
+        if not edits3:
+            edits3.append("to_a")
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a"]}))
+        return orig_proj3(*a, **kw)
+
+    def _send3(*a, **kw):
+        if edits3 == ["to_a"]:
+            edits3.append("to_c")
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-c"]}))
+        return orig_send3(*a, **kw)
+
+    def _rebind_forced3(lctx):
+        ctx3.context_fit_plan = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="fallback:0", account_pin="account-c",
+            account_pin_provisional=False, account_pin_unverified=False, preferred_mode="nano",
+            route_api_surface="", start_reasoning_effort="medium", first_contact_normal=None)
+        return orig_bind3(lctx)
+
+    monkeypatch.setattr(llm_route_options, "route_projection_pin", _proj3)
+    monkeypatch.setattr(llm_route_options, "send_account_pin", _send3)
+    monkeypatch.setattr(loop_forced_finalization, "_forced_physical_context", lambda *_a, **_k: None)
+    monkeypatch.setattr(loop_forced_finalization, "_bind_forced_route", _rebind_forced3)
+    gateway.uploads.clear(); gateway.creates.clear()
+    gateway.results = [result()]; gateway.dispatch = ["response_received"]
+    lctx3 = loop_round_limits._RoundLimitContext(
+        messages=[{"role": "user", "content": "hi"}], llm=client, active_model=MODEL, active_effort="medium",
+        max_retries=0, drive_logs=tmp_path, task_id="t-r36a-3", round_idx=1, event_queue=None,
+        accumulated_usage={}, task_type="task", active_use_local=False, max_rounds=5,
+        drive_root=tmp_path, tools=SimpleNamespace(_ctx=ctx3))
+    with model_wait.operation_wait_scope(owner):
+        text3, _u3, _t3 = loop_forced_finalization._forced_final_answer(
+            lctx3, prompt="wrap up", fallback_text="fb3", reason_code="round_limit", _prompt_prepared=True)
+    monkeypatch.setattr(llm_route_options, "route_projection_pin", orig_proj3)
+    monkeypatch.setattr(llm_route_options, "send_account_pin", orig_send3)
+    monkeypatch.setattr(loop_forced_finalization, "_forced_physical_context", orig_fpc3)
+    monkeypatch.setattr(loop_forced_finalization, "_bind_forced_route", orig_bind3)
+    assert edits3 == ["to_a", "to_c"] and text3 and text3 != "fb3" and len(gateway.uploads) == 1
+    assert gateway.uploads[0][0]["account"] == {"mode": "pin", "profileId": "account-c"}
+
+    # --- P3-1: Continuation route preview isolates _handover_dest without mutating live handover state ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    ctx4 = SimpleNamespace(
+        task_id="t-r36a-4", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=replacement_n, active_use_local=False, _route_binding=(replacement_n, False),
+        primary_route={"model": replacement_n, "use_local": False, "role": "main"},
+        _handover_dest={"main": ((MODEL, False), (replacement_n, False))},
+        _carried_excluded_pins={"main": ((replacement_n, False), llm_route_options.settings_pin(
+            "account-c", (replacement_n, False, "account-c"), verified_retry=True, restore_none=True,
+            ignored_slot=("main", replacement_n, False, "account-b"), acting_pin=True))},
+        model_wait_context=owner, drive_root=tmp_path)
+    owner.tool_context = ctx4
+    before_hd = dict(ctx4._handover_dest)
+    state4 = {"task_id": "t-r36a-4", "active_model": replacement_n, "active_use_local": False,
+              "messages": [{"role": "user", "content": "hi"}], "route_choice": route_choice.following("main")}
+    fit4, _ = owner_wait._continuation_fit_route(ctx4, state4, state4["messages"], initial_effort="medium")
+    assert fit4["model"] == MODEL
+    assert ctx4._handover_dest == before_hd
+
+
+def test_r37_cold_restore_upload_pair_and_drift_regressions(live_wait, monkeypatch, tmp_path):
+    """R37: (1) Cold-restored orphaned waiting row never causes infinite free-redial loop under Gemini G;
+    (2) Ordinary text-only request revalidates Settings-derived pin before upload while preserving explicit pins;
+    (3) Ordinary following Main never pairs old model M with replacement model N's account C;
+    (4) First-exclusion handover preserves captured C even when Settings flips to N/B before fitting reads account,
+        and forced handover preserves C when settlement runs after active_model update before refitting;
+    (5) Forced account drift interrupts for following Main (B->A->C) and inherited subagent:nanny (A->C);
+    (6) Deferred settlement closure holds no strong references to prompt messages or TaskModelWait."""
+    import gc, weakref
+    from ouroboros import (
+        compatible_profiles, custody_owed, llm_claudexor_inputs, llm_route_options,
+        loop_routes, model_slots, model_wait, route_choice, window_learning,
+    )
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, gateway, client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    orig_pub, orig_mut, orig_read = owner._publish, owner.mutate_row, owner.read_rows
+    orig_loop = loop_routes._loop
+
+    # --- P1-1: Cold-restored orphaned waiting row -> immediate terminal refusal under pinned Gemini G (zero loop) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::gemini=gemini-g")
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "gemini-g"}))
+    row1 = {"wait_id": "w-r37-1", "role": "main", "state": "waiting", "task_id": "t-r37-1", "task_attempt": 1}
+    fresh_w1 = model_wait.TaskModelWait(
+        task={"id": "t-r37-1", "_attempt": 2}, drive_root=root, event_queue=None, worker_slot_held=False,
+        rows_reader=lambda: {"w-r37-1": dict(row1)})
+    plan1 = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False)
+    ctx1 = SimpleNamespace(
+        task_id="t-r37-1", task_metadata={}, route_choice=route_choice.explicit("switch_model"),
+        active_model=MODEL, active_use_local=False, context_fit_plan=plan1, model_wait_context=fresh_w1)
+    fresh_w1.tool_context = ctx1
+    saved1 = {
+        "main": {"route": [MODEL, False], "pin": "account-a", "settings_binding": [MODEL, False, "account-a"],
+                 "restore_none": True, "ignored_slot": [["main", MODEL, False, "account-d"]]},
+        "__unsettled_waits__": [{
+            "wait_id": "w-r37-1", "role": "main", "route": [MODEL, False], "account_intent": "account-a",
+            "from_settings": True, "restore_none": True, "round_wake": True,
+        }],
+    }
+    compatible_profiles.restore_carried_excluded_pins(ctx1, saved1, waiter=fresh_w1)
+    assert not compatible_profiles._has_unsettled_wait(ctx1, "main", waiter=fresh_w1)
+    with model_wait.operation_wait_scope(fresh_w1):
+        call1 = SimpleNamespace(
+            task_id="t-r37-1", task_type="task", drive_logs=tmp_path, event_queue=None,
+            model_role="main", active_model=MODEL, active_use_local=False,
+            tools=SimpleNamespace(_ctx=ctx1), checked_account=None, accumulated_usage={}, round_idx=1)
+        assert window_learning.bind_send(call1, plan1) is None
+        assert call1.accumulated_usage.get("_last_llm_error_kind") == "provider_policy_refusal"
+
+    # --- P1-2: Ordinary text-only request revalidates before upload (late exclusion blocks upload; explicit pin kept) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx2 = SimpleNamespace(
+        task_id="t-r37-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner)
+    owner.tool_context = ctx2
+    target2 = {"usage_model": MODEL, "source": "codex", "resolved_model": "exact-model"}
+    payload2 = {"account": {"mode": "pin", "profileId": "account-a"}, "messages": [{"role": "user", "content": "hi"}]}
+    with model_wait.operation_wait_scope(owner):
+        # Before exclusion: passes cleanly
+        llm_claudexor_inputs.revalidate_input_account(target2, payload2, "main", None)
+        # Late settlement excludes M/A -> ordinary Settings-derived request MUST interrupt before upload!
+        compatible_profiles.carry_excluded_pin(
+            ctx2, "main", (replacement_n, False),
+            llm_route_options.settings_pin("account-b", (replacement_n, False, "account-b"), verified_retry=True,
+                                           restore_none=True, ignored_slot=("main", MODEL, False, "account-a")), acting=True)
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e2:
+            llm_claudexor_inputs.revalidate_input_account(target2, payload2, "main", None)
+        assert e2.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        # Explicit owner-selected pin (plain str) is preserved
+        llm_claudexor_inputs.revalidate_input_account(target2, payload2, "main", "account-a")
+
+    # --- P1-3: Ordinary following Main never pairs old model M with replacement model N's account C ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx3 = SimpleNamespace(
+        task_id="t-r37-3", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, _route_binding=(MODEL, False), model_wait_context=owner)
+    owner.tool_context = ctx3
+    with model_wait.operation_wait_scope(owner):
+        # Same-model account edit M/A -> M/C is still permitted
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+        assert llm_route_options.send_account_pin("main", MODEL, None) == "account-c"
+        # Destination move M -> N/C MUST wake, never pair old M with C!
+        monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e3s:
+            llm_route_options.send_account_pin("main", MODEL, None)
+        assert e3s.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e3p:
+            llm_route_options.route_projection_pin(owner, "main", MODEL, False, None, round_wake=True)
+        assert e3p.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # --- P2-1: First-exclusion handover with Settings flipping to N/B BEFORE fit reads account + forced path ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan4_m = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False, core_sha256="core-r37-4",
+        route_api_surface="", start_reasoning_effort="medium")
+    ctx4 = SimpleNamespace(
+        task_id="t-r37-4", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, active_effort="medium", _route_binding=(MODEL, False),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        context_fit_plan=plan4_m, model_wait_context=owner)
+    owner.tool_context = ctx4
+    row4 = {"wait_id": "w-r37-4", "role": "main", "state": "waiting", "task_id": owner.task_id,
+            "task_attempt": owner.attempt, "model_wait_owner_id": owner.owner_id, "revision": 1}
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r37-4": dict(row4)})
+    monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: (row4.update(u) or dict(row4)) if (u := fn(dict(row4))) else dict(row4))
+    seen_fit_pins4 = []
+
+    def _rebind4(p, _t, _m, **kw):
+        # Flip Settings to N/B right before reading destination account (proving production passes captured C)!
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+        eff_pin = (str(kw["credential_profile_id"]) if kw.get("credential_profile_id") is not None
+                   else (model_slots.kept_route_binding(kw["model"], False, "main")[2:] or ("",))[0])
+        seen_fit_pins4.append(eff_pin)
+        return SimpleNamespace(
+            model=kw["model"], provider="claudexor", model_role=kw.get("model_role") or p.model_role,
+            account_pin=eff_pin, account_pin_provisional=False, account_pin_unverified=False,
+            core_sha256="core-r37-4", route_api_surface="", start_reasoning_effort="medium"), "max"
+
+    fake_loop4 = SimpleNamespace(
+        _apply_runtime_overrides=lambda c, m, l, e: (
+            getattr(c, "active_model_override", None) or m,
+            getattr(c, "active_use_local_override", l) if getattr(c, "active_model_override", None) else l, e),
+        _rebind_context_fit_plan=_rebind4)
+    monkeypatch.setattr(loop_routes, "_loop", lambda: fake_loop4)
+    monkeypatch.setattr(loop_routes, "working_messages_on_model_switch", lambda msgs, *_a, **_k: list(msgs))
+    with model_wait.operation_wait_scope(owner):
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r37-4", dict(row4), "main", True,
+            {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=True)
+        monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+        tools4 = SimpleNamespace(_ctx=ctx4)
+        m4, l4, _e4, plan4_n, _ = loop_routes.bind_round_route(tools4, [], (MODEL, False, "medium"), plan4_m, "max", "max", [])
+        assert (m4, l4) == (replacement_n, False) and seen_fit_pins4 == ["account-c"] and plan4_n.account_pin == "account-c"
+        # Now expose late unapplied N/B switch and settle AFTER ctx4.active_model became N!
+        row4["saved_request_id"] = "req-r37-4"
+        row4["pending_action"] = {"request_id": "req-r37-4", "action": "switch", "model": replacement_n,
+                                  "use_local": False, "credential_profile_id": "account-b"}
+        custody_owed.drain()
+        call4 = SimpleNamespace(
+            task_id="t-r37-4", task_type="task", drive_logs=tmp_path, event_queue=None,
+            model_role="main", active_model=replacement_n, active_use_local=False,
+            tools=tools4, checked_account=None, accumulated_usage={}, round_idx=1)
+        r4, b4 = window_learning.bind_send(call4, plan4_n)
+        assert r4 == "main" and str(b4) == "account-c"
+        # Forced handover path: rebind_forced_on_wake updates active_model to N, settlement runs BEFORE refitting -> C survives!
+        monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+        owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+        ctx4f = SimpleNamespace(
+            task_id="t-r37-4f", task_metadata={}, route_choice=route_choice.following("main"),
+            active_model=MODEL, active_use_local=False, _route_binding=(MODEL, False),
+            primary_route={"model": MODEL, "use_local": False, "role": "main"},
+            context_fit_plan=plan4_m, model_wait_context=owner)
+        owner.tool_context = ctx4f
+        row4f = {"wait_id": "w-r37-4f", "role": "main", "state": "waiting", "task_id": owner.task_id,
+                 "task_attempt": owner.attempt, "model_wait_owner_id": owner.owner_id, "revision": 1}
+        monkeypatch.setattr(owner, "read_rows", lambda: {"w-r37-4f": dict(row4f)})
+        monkeypatch.setattr(owner, "mutate_row", lambda wid, fn: (row4f.update(u) or dict(row4f)) if (u := fn(dict(row4f))) else dict(row4f))
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r37-4f", dict(row4f), "main", True,
+            {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=True)
+        monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+        lctx4f = SimpleNamespace(active_model=MODEL, active_use_local=False, model_role="main", messages=[], drive_root=tmp_path, task_id="t-r37-4f", llm=client)
+        def _forced_rebind_drain(lc):
+            assert lc.active_model == replacement_n and ctx4f.active_model == replacement_n
+            row4f["saved_request_id"] = "req-r37-4f"
+            row4f["pending_action"] = {"request_id": "req-r37-4f", "action": "switch", "model": replacement_n,
+                                       "use_local": False, "credential_profile_id": "account-b"}
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+            custody_owed.drain()
+            recovered = compatible_profiles.standing_carried_pin(ctx4f, "main", (replacement_n, False))
+            assert str(recovered) == "account-c"
+            ctx4f.context_fit_plan = SimpleNamespace(model=replacement_n, provider="claudexor", model_role="main", account_pin=str(recovered))
+        assert compatible_profiles.rebind_forced_on_wake(
+            lctx4f, ctx4f, model_wait.ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role="main"),
+            rebind_route_fn=_forced_rebind_drain)
+        assert ctx4f.context_fit_plan.account_pin == "account-c"
+    monkeypatch.setattr(loop_routes, "_loop", orig_loop)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setattr(owner, "mutate_row", orig_mut)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+
+    # --- P2-2: Forced drift interrupts for following Main (B->A->C) and inherited subagent:nanny (A->C) ---
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx5m = SimpleNamespace(
+        task_id="t-r37-5m", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False,
+        context_fit_plan=SimpleNamespace(model=MODEL, provider="claudexor", model_role="main", account_pin="account-a"),
+        model_wait_context=owner)
+    owner.tool_context = ctx5m
+    pin5m = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+        ignored_slot=("main", MODEL, False, "account-b"))
+    compatible_profiles.carry_excluded_pin(ctx5m, "main", (MODEL, False), pin5m, acting=True)
+    lctx5m = SimpleNamespace(tools=SimpleNamespace(_ctx=ctx5m), active_model=MODEL, active_use_local=False, model_role="main")
+    with model_wait.operation_wait_scope(owner), compatible_profiles.acting_forced_call_scope(ctx=lctx5m):
+        proj5m, _ = llm_route_options.route_projection_pin(owner, "main", MODEL, False, pin5m, round_wake=True)
+        assert str(proj5m) == "account-a" and getattr(proj5m, "settings_binding", None) is not None
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e5m:
+            llm_route_options.send_account_pin("main", MODEL, proj5m)
+        assert e5m.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # Inherited subagent:nanny following Main (single A->C edit after projection)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    nanny_meta = {
+        "configured_subagent": {"selected_subagent_id": "nanny", "route": {"kind": "agent_session"}},
+        "parent_cognitive_route": {
+            "schema": 2, "model": MODEL, "use_local_model": False, "effort": "medium",
+            "source_role": "main", "credential_profile_id": "", "processing_preference": "",
+            "chosen_by": "inherited", "follows_role": "main",
+        },
+    }
+    ctx5n = SimpleNamespace(
+        task_id="t-r37-5n", task_metadata=nanny_meta, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False,
+        context_fit_plan=SimpleNamespace(model=MODEL, provider="claudexor", model_role="subagent:nanny", account_pin="account-a"),
+        model_wait_context=owner)
+    owner.tool_context = ctx5n
+    lctx5n = SimpleNamespace(tools=SimpleNamespace(_ctx=ctx5n), active_model=MODEL, active_use_local=False, model_role="subagent:nanny")
+    with model_wait.operation_wait_scope(owner), compatible_profiles.acting_forced_call_scope(ctx=lctx5n):
+        role5n, pin5n = model_slots.task_model_binding({"model_role": "subagent:nanny", "task_metadata": nanny_meta}, send_route=(MODEL, False))
+        proj5n, _ = llm_route_options.route_projection_pin(owner, role5n, MODEL, False, pin5n, round_wake=True)
+        assert str(proj5n) == "account-a"
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+        with pytest.raises(model_wait.ModelWaitInterrupted) as e5n:
+            llm_route_options.send_account_pin(role5n, MODEL, proj5n)
+        assert e5n.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+    # --- P3-1: Deferred settlement closure retains neither prompt messages nor TaskModelWait AND settles cleanly after GC ---
+    write_task_result(root, "t-r37-6", STATUS_RUNNING, root_task_id="t-r37-6")
+
+    class _MsgBox(list):
+        pass
+
+    def _stage_and_drop():
+        msgs_box = _MsgBox([{"role": "user", "content": "large prompt"}])
+        w_tmp = model_wait.TaskModelWait(
+            task={"id": "t-r37-6", "_attempt": 1}, drive_root=root, event_queue=None, worker_slot_held=False)
+        row6 = {
+            "wait_id": "w-r37-6", "role": "main", "state": "waiting", "task_id": "t-r37-6",
+            "task_attempt": 1, "model_wait_owner_id": w_tmp.owner_id, "revision": 1,
+            "saved_request_id": "req-r37-6",
+            "pending_action": {"request_id": "req-r37-6", "action": "switch", "model": replacement_n,
+                               "use_local": False, "credential_profile_id": "account-b"},
+        }
+        model_wait.mutate_wait(root, "t-r37-6", "w-r37-6", lambda _prev: dict(row6))
+        w_tmp._publish = lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy"))
+        compatible_profiles.resolve_wait_exit(
+            w_tmp, "w-r37-6", dict(row6), "main", True,
+            {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None, "messages": msgs_box},
+            "account-a", (), "resource_available", round_wake=True)
+        return weakref.ref(w_tmp), weakref.ref(msgs_box)
+
+    w_ref6, m_ref6 = _stage_and_drop()
+    gc.collect()
+    assert w_ref6() is None and m_ref6() is None
+    assert "model_wait_exit:w-r37-6" in custody_owed.labels()
+    custody_owed.drain(only=lambda k: isinstance(k, tuple) and len(k) == 4 and k[3] == "w-r37-6")
+    assert "model_wait_exit:w-r37-6" not in custody_owed.labels()
+    settled6 = model_wait.read_waits(root, "t-r37-6")["w-r37-6"]
+    assert settled6["state"] == "resolved" and settled6["resolution"] == "resource_available"
+    assert settled6.get("_unapplied_exclusion") and settled6["_unapplied_exclusion"][0][:4] == ["main", replacement_n, False, "account-b"]
+
+
+def test_r38_primary_return_from_adopted_fallback_never_pairs_stale_model_with_replacement_account(live_wait, monkeypatch):
+    """Returning to a Settings-following primary from an adopted fallback must refresh or wake before fitting/dispatch,
+    never pairing stale Main model M with replacement same-source Main account C."""
+    from ouroboros import (
+        compatible_profiles, lead_fact, llm_claudexor_inputs, llm_route_options, loop_routes, route_choice, window_learning,
+    )
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    fallback_f = "claudexor::codex=fallback-f"
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fallback_f)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-f"]}))
+    ctx = SimpleNamespace(
+        task_id="t-r38-p1-1", task_metadata={},
+        route_choice=route_choice.explicit("fallback"),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        active_model=fallback_f, active_use_local=False, _lead_role="fallback:0",
+        model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    # While fallback F is running, Main moves to same-source N/C.
+    monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c", "fallback": ["account-f"]}))
+    # 1. named_route_binding refuses to pair stale M with replacement N's account C.
+    assert lead_fact.named_route_binding(MODEL, False, "main", tool_ctx=ctx) == (MODEL, False, None)
+    # 2. fallback_candidates refreshes the following primary to N (not stale M).
+    cands = loop_routes.fallback_candidates(ctx, fallback_f, False, "fallback:0", owner)
+    assert cands[0] == (replacement_n, "main", False, True)
+    assert ctx.primary_route["model"] == replacement_n
+    # 3. prepare_primary_trial rejects a stale M target before fitting.
+    with pytest.raises(model_wait.ModelWaitInterrupted) as err_pre:
+        lead_fact.prepare_primary_trial(ctx, "main", MODEL, False, True, "account-a", owner)
+    assert err_pre.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    # 4. Mid-trial move after primary trial prepared on N/C -> N2/D interrupts projection, send, upload, and bind_send.
+    checked, ptf = lead_fact.prepare_primary_trial(ctx, "main", replacement_n, False, True, "account-c", owner)
+    assert getattr(checked, "settings_binding", None) == (replacement_n, False, "account-c")
+    ctx._in_fallback_trial, ctx._primary_trial_follows = True, ptf
+    replacement_n2 = "claudexor::codex=replacement-n2"
+    monkeypatch.setenv("OUROBOROS_MODEL", replacement_n2)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d", "fallback": ["account-f"]}))
+    with model_wait.operation_wait_scope(owner):
+        for fn in (
+            lambda: llm_route_options.route_projection_pin(owner, "main", replacement_n, False, checked, round_wake=True),
+            lambda: llm_route_options.send_account_pin("main", replacement_n, checked),
+            lambda: llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": replacement_n}, {"account": {"mode": "pin", "profileId": "account-c"}}, "main", checked),
+            lambda: window_learning.bind_send(SimpleNamespace(
+                task_id="t-r38-p1-1", task_type="task", drive_logs=_root / "logs", event_queue=None,
+                model_role="main", active_model=replacement_n, active_use_local=False,
+                tools=SimpleNamespace(_ctx=ctx), checked_account=checked, accumulated_usage={}, round_idx=1), None),
+        ):
+            with pytest.raises(model_wait.ModelWaitInterrupted) as err_mid:
+                fn()
+            assert err_mid.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    compatible_profiles.end_fallback_trial(ctx, adopted=False)
+    assert ctx._primary_trial_follows is None
+
+
+def test_r38_vision_subprocess_boundary_enforces_late_parent_exclusions(live_wait, monkeypatch):
+    """Settings-derived Vision child dispatch must enforce late parent exclusions both pre-launch and right before
+    upload across the vision_process JSON IPC boundary, while preserving explicit owner-selected pins."""
+    import io
+    import sys
+    from ouroboros import compatible_profiles, llm_claudexor_inputs, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision_process
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-b"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r38-p1-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    projected_b = llm_route_options.settings_pin(
+        "account-b", (MODEL, False, "account-b"), restore_none=True, follow_settings=True, acting_pin=False)
+    uploads: list[str] = []
+    handshake_seen: list[dict] = []
+    child_runs: list[str] = []
+
+    def _run_child_in_process(cmd, **_kw):
+        child_runs.append(cmd[-1])
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        req_file = pathlib.Path(cmd[-1]).with_name("admit_req.json")
+        if req_file.exists():
+            handshake_seen.append(json.loads(req_file.read_text(encoding="utf-8")))
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _FakeVisionLLM:
+        def __init__(self, *, trigger_late_exclusion: bool):
+            self._trigger = trigger_late_exclusion
+
+        def vision_query(self, **kw):
+            pin = str(kw.get("model_account_override") or "")
+            if self._trigger:
+                compatible_profiles.carry_excluded_pin(
+                    ctx, "vision", (MODEL, False),
+                    llm_route_options.settings_pin(
+                        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+                        ignored_slot=("vision", MODEL, False, "account-b"), acting_pin=False),
+                    acting=False)
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": kw["model"]},
+                {"account": {"mode": "pin", "profileId": pin} if pin else {"mode": "auto"}},
+                kw.get("model_role", "vision"), kw.get("model_account_override"),
+            )
+            uploads.append(pin)
+            return "ok", {}
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    import ouroboros.llm as llm_mod
+    # Case 1: Late exclusion settles AFTER child launch, right before upload -> child IPC rejects upload!
+    monkeypatch.setattr(llm_mod, "LLMClient", lambda: _FakeVisionLLM(trigger_late_exclusion=True))
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_mid:
+            vision_process.run_vision_child(
+                child_timeout=10.0, subscription=True, model=MODEL, use_local=False,
+                model_role="vision", model_account_override=projected_b,
+            )
+    assert err_mid.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert len(child_runs) == 1 and len(handshake_seen) == 1 and handshake_seen[0]["account"] == "account-b"
+    assert uploads == []
+    # Case 2: Exclusion already active -> parent pre-launch gate rejects BEFORE launching child!
+    launched = []
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", lambda *a, **k: launched.append(a) or _run_child_in_process(*a, **k))
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_pre:
+            vision_process.run_vision_child(
+                child_timeout=10.0, subscription=True, model=MODEL, use_local=False,
+                model_role="vision", model_account_override=projected_b,
+            )
+    assert err_pre.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert launched == [] and uploads == []
+    # Case 3: Explicit owner-selected pin (plain str) is preserved and uploads cleanly!
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", lambda: _FakeVisionLLM(trigger_late_exclusion=False))
+    with model_wait.operation_wait_scope(owner):
+        text, _usage = vision_process.run_vision_child(
+            child_timeout=10.0, subscription=True, model=MODEL, use_local=False,
+            model_role="vision", model_account_override="account-b",
+        )
+    assert text == "ok" and uploads == ["account-b"]
+
+
+def test_r38_unreadable_newer_helper_wait_beats_older_carried_pin(live_wait, monkeypatch):
+    """An older standing helper carried pin must not override a newer unreadable unsettled wait whose canonical row
+    excludes that older account; both during StoreBusy and after recovery, the newer wait's account wins."""
+    from ouroboros import compatible_profiles, llm_claudexor_inputs, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", MODEL)
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"light": "account-b"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r38-p1-3", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    # Step 1: Light carries older M/A excluding B.
+    compatible_profiles.carry_excluded_pin(
+        ctx, "light", (MODEL, False),
+        llm_route_options.settings_pin(
+            "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+            ignored_slot=("light", MODEL, False, "account-b"), acting_pin=False),
+        acting=False)
+    # Step 2: Newer Light wait on M/C exits under StoreBusy (canonical reads busy) and is checkpointed.
+    owner._unsettled_wait_exits["w-r38-c"] = {
+        "wait_id": "w-r38-c", "role": "light", "route": [MODEL, False], "account_intent": "account-c",
+        "from_settings": True, "restore_none": True, "resolution": "resource_available",
+        "round_wake": False, "helper_call_id": "", "gen": 5, "drive_root": str(root), "task_id": "t-r38-p1-3",
+    }
+    orig_read_p13 = owner.read_rows
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("busy")))
+    saved = compatible_profiles.serialize_carried_excluded_pins(ctx, waiter=owner)
+    monkeypatch.setattr(owner, "read_rows", orig_read_p13)
+    assert any(it.get("wait_id") == "w-r38-c" for it in saved.get("__unsettled_waits__", ()))
+    # Step 3: Canonical row settled with unapplied switch excluding A; Settings returns to B.
+    canonical_row = {
+        "wait_id": "w-r38-c", "role": "light", "state": "resolved",
+        "_unapplied_exclusion": [["light", MODEL, False, "account-a"]],
+    }
+    busy_flag = [True]
+
+    def _read_rows():
+        if busy_flag[0]:
+            raise StoreBusy("busy")
+        return {"w-r38-c": dict(canonical_row)}
+
+    fresh_w = model_wait.TaskModelWait(
+        task={"id": "t-r38-p1-3", "_attempt": 2}, drive_root=root, event_queue=None,
+        worker_slot_held=False, rows_reader=_read_rows)
+    fresh_ctx = SimpleNamespace(
+        task_id="t-r38-p1-3", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=fresh_w,
+    )
+    fresh_w.tool_context = fresh_ctx
+    compatible_profiles.restore_carried_excluded_pins(fresh_ctx, saved, waiter=fresh_w)
+    # Step 4: While StoreBusy persists, dispatch selects C (provisional) and rejects A (even at upload revalidation)!
+    stale_a = llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True, acting_pin=False)
+    with model_wait.operation_wait_scope(fresh_w):
+        proj_busy, _ = llm_route_options.route_projection_pin(fresh_w, "light", MODEL, False, None, round_wake=False)
+        assert str(proj_busy) == "account-c" and getattr(proj_busy, "unsettled_provisional", False) is True
+        assert llm_route_options.send_account_pin("light", MODEL, None) == "account-c"
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_a:
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": MODEL}, {"account": {"mode": "pin", "profileId": "account-a"}}, "light", stale_a)
+        assert err_a.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        # Step 5: Once canonical reads recover, identical dispatch STILL resolves to C and rejects A!
+        busy_flag[0] = False
+        proj_ok, _ = llm_route_options.route_projection_pin(fresh_w, "light", MODEL, False, None, round_wake=False)
+        assert str(proj_ok) == "account-c"
+        assert llm_route_options.send_account_pin("light", MODEL, None) == "account-c"
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_a2:
+            llm_route_options.send_account_pin("light", MODEL, stale_a)
+        assert err_a2.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+
+def test_r38_cross_source_edit_before_upload_preserves_route_moved_wake(live_wait, monkeypatch):
+    """Cross-source and cross-engine Main edits immediately before upload must raise ModelWaitInterrupted(ROUTE_MOVED_WAKE)
+    with a released capture instead of being wrapped into PhysicalAttemptPreparationFailed."""
+    from ouroboros import llm_attempt, llm_claudexor_inputs, route_choice, usage_accounting
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r38-p2-1", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, _route_binding=(MODEL, False), model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    target = {"usage_model": MODEL, "source": "codex", "resolved_model": "exact-model"}
+    payload = {"account": {"mode": "pin", "profileId": "account-a"}, "messages": [{"role": "user", "content": "hi"}]}
+    for dest_model, dest_pin in (
+        ("claudexor::gemini=gemini-g", "gemini-g"),
+        ("claudexor@other::codex=exact-model", "other-pin"),
+    ):
+        monkeypatch.setenv("OUROBOROS_MODEL", dest_model)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": dest_pin}))
+        sent = []
+        req = usage_accounting.AttemptRequest(
+            model=MODEL, provider="claudexor", drive_root=root, task_id="t-r38-p2-1", category="task", source="codex")
+        with model_wait.operation_wait_scope(owner):
+            with pytest.raises(model_wait.ModelWaitInterrupted) as err:
+                usage_accounting.execute_physical_attempt(
+                    req, lambda: sent.append(True),
+                    before_dispatch=lambda _r: llm_claudexor_inputs.revalidate_input_account(target, payload, "main", None),
+                )
+        assert err.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        assert sent == []
+        cap = getattr(err.value, "physical_attempt_capture", None)
+        assert cap is not None and cap.state == "released"
+    # Control: explicit (non-following) Main still keeps ConnectionUnavailable, NOT ROUTE_MOVED_WAKE.
+    ctx.route_choice = route_choice.explicit("switch_model")
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(llm_attempt.ConnectionUnavailable):
+            llm_claudexor_inputs.revalidate_input_account(target, payload, "main", None)
+
+
+def test_r38_first_exclusion_handover_survives_cold_checkpoint_and_retires(live_wait, monkeypatch):
+    """A captured first-exclusion handover destination must persist across checkpoints, recover N/C after the
+    unsettled wait settles with an unapplied N/B switch, and retire once consumed."""
+    from ouroboros import compatible_profiles, custody_owed, owner_wait, route_choice, window_learning
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r38-p2-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, _route_binding=(MODEL, False),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"}, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    row = {
+        "wait_id": "w-r38-p2-2", "role": "main", "state": "waiting", "task_id": "t-r38-p2-2",
+        "task_attempt": owner.attempt, "model_wait_owner_id": owner.owner_id, "revision": 1,
+    }
+    orig_pub, orig_read = owner._publish, owner.read_rows
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r38-p2-2": dict(row)})
+    with model_wait.operation_wait_scope(owner):
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r38-p2-2", dict(row), "main", True,
+            {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=True)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    # Follow Settings to N/C -> captures handover destination ((M, False), (N, False), "account-c").
+    monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    assert route_choice.round_route(ctx, None, (MODEL, False)) == (replacement_n, False)
+    ctx.active_model = replacement_n
+    # Checkpoint BEFORE the unsettled wait settles.
+    saved = compatible_profiles.serialize_carried_excluded_pins(ctx, waiter=owner)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+    assert "__handover_dest__" in saved and saved["__handover_dest__"]["main"] == [[MODEL, False], [replacement_n, False], "account-c"]
+    # Old wait settles on disk with unapplied N/B switch, and Settings makes N/B live!
+    settled_row = {
+        **row, "state": "resolved", "resolution": "resource_available",
+        "_unapplied_exclusion": [["main", replacement_n, False, "account-b"]],
+    }
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    # Cold restore into a fresh waiter and context.
+    fresh_w = model_wait.TaskModelWait(
+        task={"id": "t-r38-p2-2", "_attempt": 2}, drive_root=root, event_queue=None,
+        worker_slot_held=False, rows_reader=lambda: {"w-r38-p2-2": dict(settled_row)})
+    fresh_ctx = SimpleNamespace(
+        task_id="t-r38-p2-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=replacement_n, active_use_local=False,
+        primary_route={"model": replacement_n, "use_local": False, "role": "main"},
+        model_wait_context=fresh_w,
+    )
+    fresh_w.tool_context = fresh_ctx
+    compatible_profiles.restore_carried_excluded_pins(fresh_ctx, saved, waiter=fresh_w)
+    # Captured N/C is recovered excluding N/B, and _handover_dest is retired once consumed!
+    assert "main" not in (getattr(fresh_ctx, "_handover_dest", None) or {})
+    recovered = compatible_profiles.standing_carried_pin(fresh_ctx, "main", (replacement_n, False))
+    assert str(recovered) == "account-c"
+    state = {
+        "task_id": "t-r38-p2-2", "context_model_role": "main", "carried_excluded_pins": saved,
+        "route": {"active_model": replacement_n, "active_use_local": False,
+                  "route_choice": route_choice.following("main"),
+                  "primary_route": {"model": replacement_n, "use_local": False, "role": "main"}},
+    }
+    preview_route, _ = owner_wait._continuation_fit_route(fresh_ctx, state, [], initial_effort="medium")
+    assert str(preview_route["credential_profile_id"]) == "account-c"
+    plan_n = SimpleNamespace(
+        model=replacement_n, provider="claudexor", model_role="main", account_pin="account-c",
+        account_pin_provisional=False, account_pin_unverified=False)
+    fresh_ctx.context_fit_plan = plan_n
+    with model_wait.operation_wait_scope(fresh_w):
+        call = SimpleNamespace(
+            task_id="t-r38-p2-2", task_type="task", drive_logs=root / "logs", event_queue=None,
+            model_role="main", active_model=replacement_n, active_use_local=False,
+            tools=SimpleNamespace(_ctx=fresh_ctx), checked_account=None, accumulated_usage={}, round_idx=1)
+        b_role, b_pin = window_learning.bind_send(call, plan_n)
+        assert b_role == "main" and str(b_pin) == "account-c"
+    custody_owed.drain(only=lambda k: isinstance(k, tuple) and len(k) == 4 and k[3] == "w-r38-p2-2")
+
+
+def test_r39_primary_adoption_refreshes_route_binding_baseline(live_wait, monkeypatch):
+    """Adopting a returning Settings-following primary N/C must refresh _route_binding from M to N so a subsequent
+    Settings move back to M/B is detected instead of pairing N with B."""
+    from ouroboros import lead_fact, llm_claudexor_inputs, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    plan_n = SimpleNamespace(
+        model=replacement_n, provider="claudexor", model_role="main", account_pin="account-c",
+        account_pin_provisional=False, account_pin_unverified=False)
+    ctx = SimpleNamespace(
+        task_id="t-r39-1", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        _route_binding=(MODEL, False), primary_route={"model": replacement_n, "use_local": False, "role": "main"},
+        active_model=replacement_n, active_use_local=False, context_fit_plan=plan_n, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    lead_fact.adopt_fallback(ctx, True, {}, "main")
+    assert ctx.route_choice == route_choice.following("main")
+    assert ctx._route_binding == (replacement_n, False)
+    # Settings returns to M/B: next round moves cleanly to M, and mid-round send/upload rejects stale N/B!
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    assert route_choice.following_moved(ctx) is True
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_send:
+            llm_route_options.send_account_pin("main", replacement_n, None)
+        assert err_send.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_up:
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": replacement_n}, {"account": {"mode": "pin", "profileId": "account-b"}}, "main", None)
+        assert err_up.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert route_choice.round_route(ctx, None, (replacement_n, False)) == (MODEL, False)
+
+
+def test_r39_conflicting_unreadable_waits_block_dispatch_until_settled(live_wait, monkeypatch):
+    """Two unsettled StoreBusy Light waits for M/A and M/C (where M/C excludes A) must block upload admission for A
+    during StoreBusy rather than matching the older busy item."""
+    from ouroboros import llm_claudexor_inputs, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", MODEL)
+    monkeypatch.setenv("USE_LOCAL_LIGHT", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"light": "account-a"}))
+    busy_flag = [True]
+    rows = {
+        "w-a": {"wait_id": "w-a", "role": "light", "state": "resolved"},
+        "w-c": {"wait_id": "w-c", "role": "light", "state": "resolved",
+                "_unapplied_exclusion": [["light", MODEL, False, "account-a"]]},
+    }
+    fresh_w = model_wait.TaskModelWait(
+        task={"id": "t-r39-2", "_attempt": 2}, drive_root=root, event_queue=None, worker_slot_held=False,
+        rows_reader=lambda: (_ for _ in ()).throw(StoreBusy("busy")) if busy_flag[0] else dict(rows))
+    ctx = SimpleNamespace(
+        task_id="t-r39-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=fresh_w,
+    )
+    fresh_w.tool_context = ctx
+    fresh_w._unsettled_wait_exits = {
+        "w-a": {"wait_id": "w-a", "role": "light", "route": [MODEL, False], "account_intent": "account-a",
+                "from_settings": True, "restore_none": True, "round_wake": False, "helper_call_id": ""},
+        "w-c": {"wait_id": "w-c", "role": "light", "route": [MODEL, False], "account_intent": "account-c",
+                "from_settings": True, "restore_none": True, "round_wake": False, "helper_call_id": ""},
+    }
+    pin_a = llm_route_options.settings_pin("account-a", (MODEL, False, "account-a"), restore_none=True, acting_pin=False)
+    with model_wait.operation_wait_scope(fresh_w):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_busy:
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": MODEL}, {"account": {"mode": "pin", "profileId": "account-a"}}, "light", pin_a)
+        assert err_busy.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_none:
+            llm_route_options.route_projection_pin(fresh_w, "light", MODEL, False, None, round_wake=False)
+        assert err_none.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        # After canonical reads recover, A stays rejected and C is selected.
+        busy_flag[0] = False
+        assert llm_route_options.send_account_pin("light", MODEL, None) == "account-c"
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.send_account_pin("light", MODEL, pin_a)
+
+
+@pytest.mark.parametrize("initial_pin", ["", "account-b"], ids=["auto-to-c", "b-to-c"])
+def test_r39_implicit_vision_rejects_account_only_edits_after_child_launch(live_wait, monkeypatch, initial_pin):
+    """Settings-following Vision calls must reject same-model account-only edits (Auto->C and B->C) across the child
+    IPC boundary, while keeping standing exclusions and explicit owner pins intact."""
+    import io
+    import sys
+    from ouroboros import compatible_profiles, llm_claudexor_inputs, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision_process
+    import ouroboros.llm as llm_mod
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": initial_pin}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r39-3", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    projected = llm_route_options.settings_pin(
+        initial_pin, (MODEL, False, initial_pin), restore_none=True, follow_settings=True, acting_pin=False)
+    uploads: list[str] = []
+    handshakes: list[dict] = []
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        req_file = pathlib.Path(cmd[-1]).with_name("admit_req.json")
+        if req_file.exists():
+            handshakes.append(json.loads(req_file.read_text(encoding="utf-8")))
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _AccountEditVisionLLM:
+        def vision_query(self, **kw):
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+            pin = str(kw.get("model_account_override") or "")
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": kw["model"]},
+                {"account": {"mode": "pin", "profileId": pin} if pin else {"mode": "auto"}},
+                kw.get("model_role", "vision"), kw.get("model_account_override"),
+            )
+            uploads.append(pin)
+            return "ok", {}
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _AccountEditVisionLLM)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err:
+            vision_process.run_vision_child(
+                child_timeout=10.0, subscription=True, model=MODEL, use_local=False,
+                model_role="vision", model_account_override=projected,
+            )
+    assert err.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert getattr(err.value, "helper_rebind", None) == (MODEL, False, "account-c")
+    assert len(handshakes) == 1 and handshakes[0]["account"] == initial_pin
+    assert uploads == []
+    # Standing exclusion on C preserves projected pin instead of waking to excluded C.
+    compatible_profiles.carry_excluded_pin(
+        ctx, "vision", (MODEL, False),
+        llm_route_options.settings_pin(
+            initial_pin, (MODEL, False, initial_pin), verified_retry=True, restore_none=True,
+            ignored_slot=("vision", MODEL, False, "account-c"), acting_pin=False),
+        acting=False)
+    with model_wait.operation_wait_scope(owner):
+        assert llm_route_options.send_account_pin("vision", MODEL, projected) == initial_pin
+
+
+def test_r39_primary_recovery_wait_wakes_on_same_and_cross_source_main_edits(live_wait, monkeypatch):
+    """During a primary recovery trial from an adopted fallback, wait watches and catalog confirmation must observe
+    subsequent same-source and cross-source Main edits."""
+    from ouroboros import llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    ctx = SimpleNamespace(
+        task_id="t-r39-4", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        active_model="claudexor::codex=fallback-f", active_use_local=False,
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        _in_fallback_trial=True, _primary_trial_follows=("main", (MODEL, False)),
+        model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    watch = route_choice.wait_watch_entry(owner, "main", MODEL, False, round_wake=True)
+    assert watch["slot_entry"] == ("main", (MODEL, False, "account-a"))
+    # Same-source Main edit M/A -> N/C wakes wait watcher and catalog confirmation.
+    monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    assert route_choice.wait_watch_change(owner, watch) == (route_choice.ROUTE_MOVED_WAKE, None)
+    status_same, *_ = llm_route_options.confirm_catalog_retry(
+        owner, "w-r39-4", "main", watch, "main", True, MODEL, False, "account-a", account_intent="account-a")
+    assert status_same == route_choice.ROUTE_MOVED_WAKE
+    # Cross-source Main edit M/A -> Gemini G/g also wakes wait watcher.
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::gemini=gemini-g")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "gemini-g"}))
+    assert route_choice.wait_watch_change(owner, watch) == (route_choice.ROUTE_MOVED_WAKE, None)
+
+
+def test_r39_vision_repair_rejection_preserves_released_capture_and_route_wake(live_wait, monkeypatch):
+    """After attempt 1 publishes custody, a second repair attempt rejected by parent admission must preserve
+    ROUTE_MOVED_WAKE, attempt 2's released capture, and both attempt IDs instead of failing receipt validation."""
+    import io
+    import sys
+    from ouroboros import compatible_profiles, llm_claudexor_inputs, llm_route_options, route_choice, usage_accounting
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision_process
+    import ouroboros.llm as llm_mod
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-b"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r39-5", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    projected_b = llm_route_options.settings_pin(
+        "account-b", (MODEL, False, "account-b"), restore_none=True, follow_settings=True, acting_pin=False)
+    attempt_ids: list[str] = []
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _RepairVisionLLM:
+        def vision_query(self, **kw):
+            observe = kw["model_operation_observer"]
+            pin = str(kw.get("model_account_override") or "")
+            payload = {"account": {"mode": "pin", "profileId": pin}}
+            req1 = usage_accounting.AttemptRequest(
+                model=MODEL, provider="claudexor", drive_root=root, task_id="t-r39-5", category="task", source="codex")
+            usage_accounting.execute_physical_attempt(
+                req1,
+                lambda: observe({
+                    "operation_id": "op-r39-1", "invocation_id": attempt_ids[0],
+                    "request_ref": {"sha256": "a" * 64}, "request_manifest_ref": {"manifest_ref": "m1"},
+                }),
+                before_dispatch=lambda r: (
+                    attempt_ids.append(r.attempt_id),
+                    llm_claudexor_inputs.revalidate_input_account({"usage_model": MODEL}, payload, "vision", pin),
+                ) and None,
+            )
+            # Before repair attempt 2, parent settles an exclusion on B!
+            compatible_profiles.carry_excluded_pin(
+                ctx, "vision", (MODEL, False),
+                llm_route_options.settings_pin(
+                    "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+                    ignored_slot=("vision", MODEL, False, "account-b"), acting_pin=False),
+                acting=False)
+            req2 = usage_accounting.AttemptRequest(
+                model=MODEL, provider="claudexor", drive_root=root, task_id="t-r39-5", category="task", source="codex")
+            usage_accounting.execute_physical_attempt(
+                req2,
+                lambda: (_ for _ in ()).throw(AssertionError("repair attempt 2 must not dispatch")),
+                before_dispatch=lambda r: (
+                    attempt_ids.append(r.attempt_id),
+                    llm_claudexor_inputs.revalidate_input_account({"usage_model": MODEL}, payload, "vision", pin),
+                ) and None,
+            )
+            return "unreachable", {}
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _RepairVisionLLM)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err:
+            vision_process.run_vision_child(
+                child_timeout=10.0, subscription=True, model=MODEL, use_local=False,
+                model_role="vision", model_account_override=projected_b,
+            )
+    assert err.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert len(attempt_ids) == 2
+    cap = getattr(err.value, "physical_attempt_capture", None)
+    assert cap is not None and cap.attempt_id == attempt_ids[1] and cap.state == "released"
+    assert set(getattr(err.value, "ledger_attempt_ids", ())) == set(attempt_ids)
+
+
+def test_r39_cold_restore_retains_handover_dest_while_canonical_wait_still_waiting(live_wait, monkeypatch):
+    """Restoring an unsettled M/A->N/C handover while the canonical row still says 'waiting' must retain
+    _handover_dest until canonical settlement lands, then recover N/C and retire _handover_dest."""
+    from ouroboros import compatible_profiles, custody_owed, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r39-6", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, _route_binding=(MODEL, False),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"}, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    row = {
+        "wait_id": "w-r39-6", "role": "main", "state": "waiting", "task_id": "t-r39-6",
+        "task_attempt": owner.attempt, "model_wait_owner_id": owner.owner_id, "revision": 1,
+    }
+    orig_pub, orig_read = owner._publish, owner.read_rows
+    monkeypatch.setattr(owner, "_publish", lambda *_a, **_k: (_ for _ in ()).throw(StoreBusy("busy")))
+    monkeypatch.setattr(owner, "read_rows", lambda: {"w-r39-6": dict(row)})
+    with model_wait.operation_wait_scope(owner):
+        compatible_profiles.resolve_wait_exit(
+            owner, "w-r39-6", dict(row), "main", True,
+            {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None},
+            "account-a", (), "resource_available", round_wake=True)
+    monkeypatch.setattr(owner, "_publish", orig_pub)
+    monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    assert route_choice.round_route(ctx, None, (MODEL, False)) == (replacement_n, False)
+    ctx.active_model = replacement_n
+    saved = compatible_profiles.serialize_carried_excluded_pins(ctx, waiter=owner)
+    monkeypatch.setattr(owner, "read_rows", orig_read)
+    # Cold restore in a fresh process (no local custody_owed entry) while canonical row STILL says 'waiting'.
+    canonical = [dict(row)]
+    orig_labels = custody_owed.labels
+    monkeypatch.setattr(custody_owed, "labels", lambda: [])
+    fresh_w = model_wait.TaskModelWait(
+        task={"id": "t-r39-6", "_attempt": 2}, drive_root=root, event_queue=None,
+        worker_slot_held=False, rows_reader=lambda: {"w-r39-6": dict(canonical[0])})
+    fresh_ctx = SimpleNamespace(
+        task_id="t-r39-6", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=replacement_n, active_use_local=False,
+        primary_route={"model": replacement_n, "use_local": False, "role": "main"}, model_wait_context=fresh_w,
+    )
+    fresh_w.tool_context = fresh_ctx
+    compatible_profiles.restore_carried_excluded_pins(fresh_ctx, saved, waiter=fresh_w)
+    # Must retain _handover_dest while row is still waiting (even though _has_unsettled_wait is False for orphan retry!).
+    assert "main" in (getattr(fresh_ctx, "_handover_dest", None) or {})
+    assert not compatible_profiles._has_unsettled_wait(fresh_ctx, "main", waiter=fresh_w)
+    # Now canonical row settles excluding N/B, and Settings makes N/B live -> recovers N/C and retires _handover_dest!
+    canonical[0] = {**row, "state": "resolved", "resolution": "resource_available",
+                    "_unapplied_exclusion": [["main", replacement_n, False, "account-b"]]}
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    recovered = compatible_profiles.standing_carried_pin(fresh_ctx, "main", (replacement_n, False))
+    assert str(recovered) == "account-c"
+    assert "main" not in (getattr(fresh_ctx, "_handover_dest", None) or {})
+    monkeypatch.setattr(custody_owed, "labels", orig_labels)
+    custody_owed.drain(only=lambda k: isinstance(k, tuple) and len(k) == 4 and k[3] == "w-r39-6")
+
+
+@pytest.mark.parametrize("initial_pin", ["", "account-b"], ids=["auto-to-c", "b-to-c"])
+def test_r40_vision_attempt_end_to_end_rebinds_on_post_launch_account_edit(live_wait, monkeypatch, initial_pin):
+    """Real _vision_query_attempt (@model_waitable) starting without a pre-prepared pin must project, reject a
+    post-launch account-only Settings edit across vision_process IPC, and auto-rebind to the new account cleanly;
+    an excluded pin must also stay rejected even if Settings moves to another excluded model."""
+    import io
+    import sys
+    from ouroboros import compatible_profiles, llm_claudexor_inputs, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision as vision_mod, vision_process
+    import ouroboros.llm as llm_mod
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": initial_pin}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r40-1", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    uploads: list[str] = []
+    handshakes: list[dict] = []
+    calls = [0]
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        req_file = pathlib.Path(cmd[-1]).with_name("admit_req.json")
+        if req_file.exists():
+            handshakes.append(json.loads(req_file.read_text(encoding="utf-8")))
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _EndToEndVisionLLM:
+        def vision_query(self, **kw):
+            calls[0] += 1
+            if calls[0] == 1:
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+            pin = str(kw.get("model_account_override") or "")
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": kw["model"]},
+                {"account": {"mode": "pin", "profileId": pin} if pin else {"mode": "auto"}},
+                kw.get("model_role", "vision"), kw.get("model_account_override"),
+            )
+            uploads.append(pin)
+            return f"ok:{pin}", {}
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _EndToEndVisionLLM)
+    with model_wait.operation_wait_scope(owner):
+        text, _usage = vision_mod._vision_query_attempt(
+            client, prompt="hi", images=[], model=MODEL, use_local=False, model_role="vision",
+        )
+    assert text == "ok:account-c"
+    assert uploads == ["account-c"]
+    assert [h["account"] for h in handshakes] == [initial_pin, "account-c"]
+    # Also verify excluded override is never dispatched even when Settings points at another excluded model.
+    other_model = "claudexor::codex=other-model"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", other_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    compatible_profiles.carry_excluded_pin(
+        ctx, "vision", (MODEL, False),
+        llm_route_options.settings_pin(
+            "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+            ignored_slot=(("vision", MODEL, False, "account-b"), ("vision", other_model, False, "account-d")),
+            acting_pin=False),
+        acting=False)
+    stale_b = llm_route_options.settings_pin(
+        "account-b", (MODEL, False, "account-b"), restore_none=True, follow_settings=True, acting_pin=False)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_ex:
+            llm_route_options.send_account_pin("vision", MODEL, stale_b)
+        assert err_ex.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_ex_p:
+            llm_route_options.route_projection_pin(owner, "vision", MODEL, False, stale_b, round_wake=False)
+        assert err_ex_p.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+
+def test_r40_ask_kept_returning_primary_observes_main_edits_after_trial_restore(live_wait, monkeypatch):
+    """Real loop_routes.ask_kept for a deferred returning primary must reject pre-wait Main moves, arm
+    _primary_trial_follows during deferred.ask_owner even after restore_acting_view cleared it, and
+    prepare_primary_trial must also reject stale same-model accounts before fitting."""
+    from ouroboros import lead_fact, llm_route_options, loop_routes, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    ctx = SimpleNamespace(
+        task_id="t-r40-2", task_metadata={},
+        route_choice=route_choice.explicit("fallback"),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        active_model="claudexor::codex=fallback-f", active_use_local=False,
+        _primary_trial_follows=None, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    cand = SimpleNamespace(
+        model_role="main", active_model=MODEL, active_use_local=False,
+        fallback_is_primary=True, tools=SimpleNamespace(_ctx=ctx),
+    )
+    observed: dict = {}
+
+    class _FakeDeferred:
+        role = "main"
+        fact = {"role": "main", "model": MODEL}
+        _retained = (None, RuntimeError("quota"), {"model": MODEL, "use_local": False, "model_role": "main"}, True)
+
+        def ask_owner(self, waiter):
+            observed["ptf_during_wait"] = getattr(ctx, "_primary_trial_follows", None)
+            watch = route_choice.wait_watch_entry(waiter, "main", MODEL, False, round_wake=True)
+            observed["slot_entry"] = watch["slot_entry"]
+            monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+            observed["same_source_wake"] = route_choice.wait_watch_change(waiter, watch)
+            observed["confirm_same"] = llm_route_options.confirm_catalog_retry(
+                waiter, "w-r40-2", "main", watch, "main", True, MODEL, False, "account-a", account_intent="account-a")[0]
+            monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::gemini=gemini-g")
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "gemini-g"}))
+            observed["cross_source_wake"] = route_choice.wait_watch_change(waiter, watch)
+            # Restore M/A for post-wait check control and return empty resumed.
+            monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+            return {}
+
+    deferred = _FakeDeferred()
+    held = [(deferred, cand, (MODEL, False, "account-a"))]
+    # Case 1: While ask_owner runs after restore_acting_view cleared _primary_trial_follows, watches work!
+    assert loop_routes.ask_kept(deferred, held, owner, {}, 1) == {}
+    assert observed["ptf_during_wait"] == ("main", (MODEL, False))
+    assert observed["slot_entry"] == ("main", (MODEL, False, "account-a"))
+    assert observed["same_source_wake"] == (route_choice.ROUTE_MOVED_WAKE, None)
+    assert observed["confirm_same"] == route_choice.ROUTE_MOVED_WAKE
+    assert observed["cross_source_wake"] == (route_choice.ROUTE_MOVED_WAKE, None)
+    assert ctx._primary_trial_follows is None
+    # Case 2: Main moved before ask_kept -> rejects BEFORE calling ask_owner!
+    called = []
+    deferred.ask_owner = lambda _w: called.append(True) or {}
+    monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    with pytest.raises(model_wait.ModelWaitInterrupted) as err_pre:
+        loop_routes.ask_kept(deferred, held, owner, {}, 1)
+    assert err_pre.value.control_reason == route_choice.ROUTE_MOVED_WAKE and called == []
+    # Case 3: prepare_primary_trial also rejects stale same-model account before fitting!
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+    with pytest.raises(model_wait.ModelWaitInterrupted) as err_acct:
+        lead_fact.prepare_primary_trial(ctx, "main", replacement_n, False, True, "account-c", owner)
+    assert err_acct.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+
+def test_r40_p1_1_vision_selection_captures_slot_binding_before_projection(live_wait, monkeypatch):
+    """If Settings changes M/A -> N/C on the same subscription source between Vision model selection and
+    route_projection_pin, the captured slot binding forces rebind to N/C instead of pairing obsolete M with C,
+    while independently selected alternatives keep follow_settings_slot=False."""
+    import io
+    import sys
+    from ouroboros import llm_claudexor_inputs, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision as vision_mod, vision_media_recipient, vision_process
+    import ouroboros.llm as llm_mod
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=new-primary"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r40-p1-1", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    monkeypatch.setattr(vision_mod, "_resolve_vlm_model", lambda *_a, **_k: MODEL)
+    with model_wait.operation_wait_scope(owner):
+        selected_model, route_opts = vision_mod._select_vlm_route(client, "", ctx=ctx, images=[])
+    assert selected_model == MODEL
+    assert getattr(route_opts.get("model_account_override"), "settings_binding", None) == (MODEL, False, "account-a")
+    # Settings moves Vision from M/A -> N/C on the same subscription source BEFORE projection runs!
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+    uploads: list[tuple[str, str]] = []
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _RebindCheckLLM:
+        def vision_query(self, **kw):
+            pin = str(kw.get("model_account_override") or "")
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": kw["model"]},
+                {"account": {"mode": "pin", "profileId": pin} if pin else {"mode": "auto"}},
+                kw.get("model_role", "vision"), kw.get("model_account_override"),
+            )
+            uploads.append((kw["model"], pin))
+            return f"ok:{kw['model']}:{pin}", {}
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _RebindCheckLLM)
+    with model_wait.operation_wait_scope(owner):
+        text, _usage = vision_mod._vision_query_attempt(
+            client, prompt="hi", images=[], model=selected_model, use_local=False, model_role="vision", **route_opts,
+        )
+    assert text == f"ok:{replacement_n}:account-c"
+    assert uploads == [(replacement_n, "account-c")]
+    # Control: independently selected alternative (Vision slot is N/C, resolver picked MODEL) stays non-following
+    # and preserves its selection-time account even if Vision later moves to another account.
+    with model_wait.operation_wait_scope(owner):
+        alt_model, alt_opts = vision_mod._select_vlm_route(client, "", ctx=ctx, images=[])
+    assert alt_model == MODEL and alt_opts.get("follow_settings_slot") is False
+    alt_pin = alt_opts.get("model_account_override")
+    assert str(alt_pin or "") == "account-c" and getattr(alt_pin, "follow_settings", True) is False
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-d"}))
+    uploads.clear()
+    with model_wait.operation_wait_scope(owner):
+        alt_text, _alt_usage = vision_mod._vision_query_attempt(
+            client, prompt="hi", images=[], model=alt_model, use_local=False, model_role="vision", **alt_opts,
+        )
+    assert alt_text == f"ok:{MODEL}:account-c"
+    assert uploads == [(MODEL, "account-c")]
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+    # Media recipient selection also captures Settings provenance when selecting the Vision slot.
+    monkeypatch.setattr(
+        "ouroboros.tools.vision_media.media_route",
+        lambda *_a, **_k: (replacement_n, "Vision model", ""),
+    )
+    monkeypatch.setattr(vision_media_recipient, "media_route_key", lambda m, **_k: f"key:{m}")
+    with model_wait.operation_wait_scope(owner):
+        chosen, why = vision_media_recipient.chosen_vision_recipient(ctx, "", kind="pdf", mime="application/pdf")
+    assert why == "" and getattr(chosen.get("account"), "settings_binding", None) == (replacement_n, False, "account-c")
+
+
+def test_r40_p1_2_ordinary_main_account_edit_refits_on_round_entry_and_blocks_stale_dispatch(live_wait, monkeypatch):
+    """An account-only Main edit A -> C on an ordinary Settings-following round must trigger refit at round entry
+    and reject stale A-fitted dispatch across bind_send, route_projection_pin, send_account_pin, and upload."""
+    from ouroboros import llm_claudexor_inputs, llm_route_options, route_choice, window_learning
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    plan_a = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main", account_pin="account-a",
+        account_pin_provisional=False, account_pin_unverified=False, window_witness_bound=True,
+    )
+    ctx = SimpleNamespace(
+        task_id="t-r40-p1-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, _route_binding=(MODEL, False),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        context_fit_plan=plan_a, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    # Control: when Settings is still A, no refit is requested.
+    assert llm_claudexor_inputs.round_rebind_account_kwargs(ctx, plan_a, MODEL, False, (MODEL, False), None, None, None, owner) is None
+    # Account-only edit A -> C (no drift flag, non-provisional plan).
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    rebind = llm_claudexor_inputs.round_rebind_account_kwargs(ctx, plan_a, MODEL, False, (MODEL, False), None, None, None, owner)
+    assert rebind == {"model_role": "main", "model_route": {}, "credential_profile_id": "account-c"}
+    call = SimpleNamespace(
+        task_id="t-r40-p1-2", task_type="task", drive_logs=root / "logs", event_queue=None,
+        model_role="main", active_model=MODEL, active_use_local=False,
+        tools=SimpleNamespace(_ctx=ctx), checked_account=None, accumulated_usage={}, round_idx=1,
+    )
+    with model_wait.operation_wait_scope(owner):
+        for fn in (
+            lambda: window_learning.bind_send(call, plan_a),
+            lambda: llm_route_options.route_projection_pin(owner, "main", MODEL, False, None, round_wake=True),
+            lambda: llm_route_options.send_account_pin("main", MODEL, None),
+            lambda: llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": MODEL}, {"account": {"mode": "pin", "profileId": "account-c"}}, "main", None),
+        ):
+            ctx._account_fit_drifted = False
+            with pytest.raises(model_wait.ModelWaitInterrupted) as err:
+                fn()
+            assert err.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            assert ctx._account_fit_drifted is True
+
+
+@pytest.mark.parametrize("dest_model,dest_acct", [
+    (MODEL, "account-c"),
+    ("claudexor::gemini=gemini-g", "account-c"),
+], ids=["same-source-account-change", "cross-source-move"])
+def test_r40_p2_1_returning_primary_refusal_uses_refused_binding_and_publishes_zero_stale_cards(live_wait, monkeypatch, dest_model, dest_acct):
+    """When Settings moves during a failed returning-primary trial, refused_call_binding must preserve the refused
+    request's actual binding (not reread live Settings) and ask_kept / wait entry must publish zero wait cards."""
+    from ouroboros import lead_fact, loop_routes, route_choice
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    ctx = SimpleNamespace(
+        task_id="t-r40-p2-1", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        active_model="claudexor::codex=fallback-f", active_use_local=False,
+        _primary_trial_follows=None, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    err_quota = ClaudexorModelError({"code": "subscription_window_exhausted", "message": "quota"}, model_role="main")
+    err_quota.model_role_route = {"role": "main", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}
+    deferral = model_wait.ResourceDeferral("main")
+    with owner.register_reprepare("main", lambda kw: kw, owner_model_wake=True):
+        deferral.retain(client, err_quota, {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None})
+    cand = SimpleNamespace(
+        model_role="main", active_model=MODEL, active_use_local=False,
+        fallback_is_primary=True, checked_account="account-a", tools=SimpleNamespace(_ctx=ctx),
+    )
+    # Settings moves DURING the failed call, BEFORE refused_call_binding and ask_kept run!
+    monkeypatch.setenv("OUROBOROS_MODEL", dest_model)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": dest_acct}))
+    captured_binding = lead_fact.refused_call_binding(deferral, cand, "main", owner)
+    assert captured_binding == (MODEL, False, "account-a")
+    published = []
+    orig_pub = owner._publish
+    monkeypatch.setattr(owner, "_publish", lambda row, **kw: published.append(dict(row)) or orig_pub(row, **kw))
+    held = [(deferral, cand, captured_binding)]
+    with pytest.raises(model_wait.ModelWaitInterrupted) as err_wake:
+        loop_routes.ask_kept(deferral, held, owner, {}, 1)
+    assert err_wake.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert published == []
+    # Also verify pre-publish guard inside TaskModelWait.wait when Settings moves after ask_kept pre-check!
+    ctx._primary_trial_follows = ("main", (MODEL, False))
+    with pytest.raises(model_wait.ModelWaitInterrupted) as err_wait_entry:
+        deferral.ask_owner(owner)
+    assert err_wait_entry.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert published == []
+    ctx._primary_trial_follows = None
+
+
+def test_r40_p2_2_vision_media_reprepare_with_live_execution_ctx_never_pickles_lock(live_wait, monkeypatch):
+    """A Vision media call passing live _execution_ctx (carrying TaskModelWait with an RLock) must survive
+    context.reprepare on a post-launch account edit without TypeError: cannot pickle '_thread.lock' object."""
+    import io
+    import sys
+    from ouroboros import llm_claudexor_inputs, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision as vision_mod, vision_process
+    import ouroboros.llm as llm_mod
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-b"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r40-p2-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    calls = [0]
+    seen_pins: list[str] = []
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _MediaVisionLLM:
+        def vision_query(self, **kw):
+            calls[0] += 1
+            if calls[0] == 1:
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+            pin = str(kw.get("model_account_override") or "")
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": kw["model"]},
+                {"account": {"mode": "pin", "profileId": pin} if pin else {"mode": "auto"}},
+                kw.get("model_role", "vision"), kw.get("model_account_override"),
+            )
+            seen_pins.append(pin)
+            return f"ok:{pin}", {}
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _MediaVisionLLM)
+    media_part = {"type": "file", "file": {"filename": "doc.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}}
+    with model_wait.operation_wait_scope(owner):
+        text, _usage = vision_mod._vision_query_with_timeout(
+            client, prompt="inspect", images=[], media=[media_part], model=MODEL, use_local=False,
+            model_role="vision", _execution_ctx=ctx, _turn_stop=lambda: False,
+        )
+    assert text == "ok:account-c" and seen_pins == ["account-c"]
+
+
+def test_r40_p2_3_verified_vision_retry_auto_rebinds_on_account_only_edit(live_wait, monkeypatch):
+    """When a verified Vision retry pin A (excluding B) loses its exclusion via an account-only Settings edit to C,
+    parent admission must attach helper_rebind=(M, False, C) so @model_waitable automatically retries on C."""
+    import io
+    import sys
+    from ouroboros import llm_claudexor_inputs, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision as vision_mod, vision_process
+    import ouroboros.llm as llm_mod
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-b"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r40-p2-3", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    verified_a = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+        ignored_slot=("vision", MODEL, False, "account-b"), follow_settings=True, acting_pin=False,
+    )
+    calls = [0]
+    uploads: list[str] = []
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _VerifiedVisionLLM:
+        def vision_query(self, **kw):
+            calls[0] += 1
+            if calls[0] == 1:
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+            pin = str(kw.get("model_account_override") or "")
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": kw["model"]},
+                {"account": {"mode": "pin", "profileId": pin} if pin else {"mode": "auto"}},
+                kw.get("model_role", "vision"), kw.get("model_account_override"),
+            )
+            uploads.append(pin)
+            return f"ok:{pin}", {}
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _VerifiedVisionLLM)
+    with model_wait.operation_wait_scope(owner):
+        text, _usage = vision_mod._vision_query_attempt(
+            client, prompt="hi", images=[], model=MODEL, use_local=False, model_role="vision",
+            model_account_override=verified_a,
+        )
+    assert text == "ok:account-c" and uploads == ["account-c"]
+
+
+def test_r40_p2_4_historical_exclusion_does_not_bypass_primary_prefit_account_check(live_wait, monkeypatch):
+    """prepare_primary_trial must reject stale M/A carrying a historical exclusion of M/B once Settings moves to M/C,
+    while still allowing M/A while M/B remains live and excluded."""
+    from ouroboros import compatible_profiles, lead_fact, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r40-p2-4", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        active_model="claudexor::codex=fallback-f", active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    # Seed historical exclusion of M/B on Main while M/A is live; named_route_binding returns M/A carrying ignored_slot.
+    ctx._carried_role_exclusions = {"main": ("main", MODEL, False, "account-b")}
+    _, _, checked_a = lead_fact.named_route_binding(MODEL, False, "main", tool_ctx=ctx)
+    assert str(checked_a) == "account-a" and getattr(checked_a, "ignored_slot", ())
+    assert not getattr(checked_a, "verified_retry", False)
+    out_pin, ptf = lead_fact.prepare_primary_trial(ctx, "main", MODEL, False, True, checked_a, owner)
+    assert str(out_pin) == "account-a" and ptf == ("main", (MODEL, False))
+    # While Settings points to the excluded M/B, prepare_primary_trial still allows M/A.
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    out_pin_b, _ = lead_fact.prepare_primary_trial(ctx, "main", MODEL, False, True, checked_a, owner)
+    assert str(out_pin_b) == "account-a"
+    # Once Settings moves to M/C (invalidating the historical M/B exclusion), prepare_primary_trial rejects M/A!
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    assert not compatible_profiles.exclusion_stands(checked_a, "main")
+    with pytest.raises(model_wait.ModelWaitInterrupted) as err_hist:
+        lead_fact.prepare_primary_trial(ctx, "main", MODEL, False, True, checked_a, owner)
+    assert err_hist.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+
+
+def test_r41_p1_1_caption_captures_slot_binding_and_never_pairs_obsolete_model_with_replacement_account(live_wait, monkeypatch):
+    """Send-time caption generation must capture Vision's Settings slot provenance at selection time so a subsequent
+    M/A -> N/C move on the same subscription source rebinds to N/C instead of pairing obsolete M with C."""
+    from ouroboros import llm_route_options, route_choice, vision_image_limits, vision_routing
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    _root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=new-caption"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r41-p1-1", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model="local/blind", active_use_local=True, deadline_ts=None, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    seen_calls: list[dict] = []
+
+    def _fake_prepare_caption(block, _ctx, _llm, _usage):
+        return MODEL, "data:image/png;base64,AAAA", "digest-1", "", ""
+
+    class _FakeCaptionLLM:
+        def vision_query(self, prompt, images, **kw):
+            # Settings moves from M/A -> N/C right after caption selection, before route_projection / send!
+            monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+            seen_calls.append(dict(kw))
+            ov = kw.get("model_account_override")
+            with pytest.raises(model_wait.ModelWaitInterrupted) as err_proj:
+                llm_route_options.route_projection_pin(owner, "vision", kw["model"], False, ov, round_wake=False)
+            assert err_proj.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            assert getattr(err_proj.value, "helper_rebind", None) == (replacement_n, False, "account-c")
+            with pytest.raises(model_wait.ModelWaitInterrupted) as err_send:
+                llm_route_options.send_account_pin("vision", kw["model"], ov)
+            assert err_send.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            assert getattr(err_send.value, "helper_rebind", None) == (replacement_n, False, "account-c")
+            return "captioned", {"_vision_query_receipt": {"model": replacement_n, "digests": ["digest-1"]}}
+
+    monkeypatch.setattr(vision_image_limits, "prepare_caption_image", _fake_prepare_caption)
+    monkeypatch.setattr(vision_routing, "prepare_caption_image", _fake_prepare_caption)
+    block = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    with model_wait.operation_wait_scope(owner):
+        caption, failure = vision_routing._caption_for_block(
+            block, ctx=ctx, llm=_FakeCaptionLLM(), accumulated_usage={}, task_id="t-r41-p1-1",
+        )
+    assert failure == "" and caption == "captioned" and len(seen_calls) == 1
+    assert getattr(seen_calls[0].get("model_account_override"), "settings_binding", None) == (MODEL, False, "account-a")
+
+
+def test_r41_p1_2_explicit_vision_captures_original_account_and_keeps_explicit_model(live_wait, monkeypatch):
+    """Explicit Vision model selection must capture the original account policy with follow_settings_slot=False so a
+    subsequent Settings move to N/C preserves explicit M/A instead of pairing M with replacement account C."""
+    import io
+    import sys
+    from ouroboros import llm_claudexor_inputs, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision as vision_mod, vision_process
+    import ouroboros.llm as llm_mod
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=new-vision"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r41-p1-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    monkeypatch.setattr(vision_mod, "_resolve_vlm_model", lambda *_a, **_k: MODEL)
+    with model_wait.operation_wait_scope(owner):
+        selected, opts = vision_mod._select_vlm_route(client, MODEL, ctx=ctx, images=[])
+    assert selected == MODEL and opts.get("follow_settings_slot") is False
+    assert getattr(opts.get("model_account_override"), "settings_binding", None) == (MODEL, False, "account-a")
+    assert getattr(opts.get("model_account_override"), "follow_settings", True) is False
+    # Settings changes Vision to N/C on the same subscription source before projection runs!
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+    uploads: list[tuple[str, str]] = []
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _ExplicitCheckLLM:
+        def vision_query(self, **kw):
+            pin = str(kw.get("model_account_override") or "")
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": kw["model"]},
+                {"account": {"mode": "pin", "profileId": pin} if pin else {"mode": "auto"}},
+                kw.get("model_role", "vision"), kw.get("model_account_override"),
+            )
+            uploads.append((kw["model"], pin))
+            return f"ok:{kw['model']}:{pin}", {}
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _ExplicitCheckLLM)
+    with model_wait.operation_wait_scope(owner):
+        text, _usage = vision_mod._vision_query_attempt(
+            client, prompt="hi", images=[], model=selected, use_local=False, model_role="vision", **opts,
+        )
+    assert text == f"ok:{MODEL}:account-a"
+    assert uploads == [(MODEL, "account-a")]
+
+
+@pytest.mark.parametrize("dest_model,dest_acct", [
+    ("claudexor::codex=new-vision", "account-c"),
+    (MODEL, "account-c"),
+], ids=["model-move-to-n-c", "account-only-move-to-m-c"])
+def test_r41_p1_3_implicit_vision_normalizes_carried_explicit_pin_to_follow_settings(live_wait, monkeypatch, dest_model, dest_acct):
+    """An implicit Vision call inheriting a carried exclusion from a prior explicit (follow_settings=False) helper call
+    must normalize follow_settings=True so post-launch moves to N/C or M/C reject M/A and auto-rebind."""
+    import io
+    import sys
+    from ouroboros import compatible_profiles, llm_claudexor_inputs, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision as vision_mod, vision_process
+    import ouroboros.llm as llm_mod
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-b"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r41-p1-3", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    # Prior explicit helper call carried A excluding B with follow_settings=False.
+    compatible_profiles.carry_excluded_pin(
+        ctx, "vision", (MODEL, False),
+        llm_route_options.settings_pin(
+            "account-a", (MODEL, False, "account-a"), verified_retry=True, restore_none=True,
+            ignored_slot=("vision", MODEL, False, "account-b"), follow_settings=False, acting_pin=False),
+        acting=False)
+    monkeypatch.setattr(vision_mod, "_resolve_vlm_model", lambda *_a, **_k: MODEL)
+    with model_wait.operation_wait_scope(owner):
+        selected, opts = vision_mod._select_vlm_route(client, "", ctx=ctx, images=[])
+    assert selected == MODEL and str(opts["model_account_override"]) == "account-a"
+    assert getattr(opts["model_account_override"], "follow_settings", False) is True
+    calls = [0]
+    uploads: list[tuple[str, str]] = []
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _NormalizedFollowLLM:
+        def vision_query(self, **kw):
+            calls[0] += 1
+            if calls[0] == 1:
+                monkeypatch.setenv("OUROBOROS_MODEL_VISION", dest_model)
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": dest_acct}))
+            pin = str(kw.get("model_account_override") or "")
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": kw["model"]},
+                {"account": {"mode": "pin", "profileId": pin} if pin else {"mode": "auto"}},
+                kw.get("model_role", "vision"), kw.get("model_account_override"),
+            )
+            uploads.append((kw["model"], pin))
+            return f"ok:{kw['model']}:{pin}", {}
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _NormalizedFollowLLM)
+    with model_wait.operation_wait_scope(owner):
+        text, _usage = vision_mod._vision_query_attempt(
+            client, prompt="hi", images=[], model=selected, use_local=False, model_role="vision", **opts,
+        )
+    assert text == f"ok:{dest_model}:{dest_acct}"
+    assert uploads == [(dest_model, dest_acct)]
+
+
+def test_r41_p1_4_cold_unverified_auto_fit_refits_after_store_recovery_and_blocks_stale_dispatch(live_wait, monkeypatch):
+    """After StoreBusy cold restoration yields an unverified plan (account_pin_unverified=True), storage recovery
+    must require a fresh fit at round entry and reject dispatching account C under the unverified plan."""
+    from ouroboros import llm_claudexor_inputs, llm_route_options, route_choice, window_learning
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    unverified_plan = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main",
+        account_pin="", account_pin_provisional=False, account_pin_unverified=True,
+        model_route={"credentialProfileId": "account-a"}, window_witness_bound=True,
+    )
+    ctx = SimpleNamespace(
+        task_id="t-r41-p1-4", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, _route_binding=(MODEL, False),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        context_fit_plan=unverified_plan, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    # Round entry forces a fresh fit on authoritative account-c!
+    rebind = llm_claudexor_inputs.round_rebind_account_kwargs(
+        ctx, unverified_plan, MODEL, False, (MODEL, False), None, None, None, owner)
+    assert rebind == {"model_role": "main", "model_route": {}, "credential_profile_id": "account-c"}
+    # Dispatch paths reject dispatching C under the unverified plan!
+    call = SimpleNamespace(
+        task_id="t-r41-p1-4", task_type="task", drive_logs=root / "logs", event_queue=None,
+        model_role="main", active_model=MODEL, active_use_local=False,
+        tools=SimpleNamespace(_ctx=ctx), checked_account=None, accumulated_usage={}, round_idx=1,
+    )
+    with model_wait.operation_wait_scope(owner):
+        for fn in (
+            lambda: window_learning.bind_send(call, unverified_plan),
+            lambda: llm_route_options.route_projection_pin(owner, "main", MODEL, False, None, round_wake=True),
+            lambda: llm_route_options.send_account_pin("main", MODEL, None),
+        ):
+            ctx._account_fit_drifted = False
+            with pytest.raises(model_wait.ModelWaitInterrupted) as err:
+                fn()
+            assert err.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+            assert ctx._account_fit_drifted is True
+
+
+def test_r41_p1_5_returning_api_primary_aborts_across_providers_when_main_moves(live_wait, monkeypatch):
+    """Returning API primaries from an adopted fallback must enforce destination validation when Main moves to a
+    subscription model across prepare_primary_trial, bind_send, route_projection_pin, send_account_pin, and ask_kept."""
+    from ouroboros import lead_fact, llm_route_options, loop_routes, route_choice, window_learning
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    api_primary = "openai::gpt-4o"
+    monkeypatch.setenv("OUROBOROS_MODEL", api_primary)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": ""}))
+    ctx = SimpleNamespace(
+        task_id="t-r41-p1-5", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        primary_route={"model": api_primary, "use_local": False, "role": "main"},
+        active_model="claudexor::codex=fallback-f", active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    # Prepare returning API primary while Main is still api_primary.
+    checked, ptf = lead_fact.prepare_primary_trial(ctx, "main", api_primary, False, True, "", owner)
+    assert ptf == ("main", (api_primary, False))
+    ctx._in_fallback_trial, ctx._primary_trial_follows = True, ptf
+    # Now Main changes to subscription MODEL!
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    # 1. prepare_primary_trial rejects stale API primary immediately.
+    with pytest.raises(model_wait.ModelWaitInterrupted) as err_pre:
+        lead_fact.prepare_primary_trial(ctx, "main", api_primary, False, True, "", owner)
+    assert err_pre.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    # 2. bind_send, route_projection_pin, send_account_pin all abort before adapter dispatch!
+    call = SimpleNamespace(
+        task_id="t-r41-p1-5", task_type="task", drive_logs=root / "logs", event_queue=None,
+        model_role="main", active_model=api_primary, active_use_local=False,
+        tools=SimpleNamespace(_ctx=ctx), checked_account=None, accumulated_usage={}, round_idx=1,
+    )
+    with model_wait.operation_wait_scope(owner):
+        for fn in (
+            lambda: window_learning.bind_send(call, None),
+            lambda: llm_route_options.route_projection_pin(owner, "main", api_primary, False, None, round_wake=True),
+            lambda: llm_route_options.send_account_pin("main", api_primary, None),
+        ):
+            with pytest.raises(model_wait.ModelWaitInterrupted) as err_mid:
+                fn()
+            assert err_mid.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    # 3. ask_kept also rejects a deferred returning API primary refusal without opening a wait card!
+    ctx._primary_trial_follows = None
+    cand = SimpleNamespace(
+        model_role="main", active_model=api_primary, active_use_local=False,
+        fallback_is_primary=True, tools=SimpleNamespace(_ctx=ctx),
+    )
+    called = []
+    fake_def = SimpleNamespace(
+        role="main", fact={"role": "main", "model": api_primary},
+        _retained=(None, RuntimeError("api"), {"model": api_primary, "use_local": False, "model_role": "main"}, True),
+        ask_owner=lambda _w: called.append(True) or {},
+    )
+    with pytest.raises(model_wait.ModelWaitInterrupted) as err_kept:
+        loop_routes.ask_kept(fake_def, [(fake_def, cand, (api_primary, False, ""))], owner, {}, 1)
+    assert err_kept.value.control_reason == route_choice.ROUTE_MOVED_WAKE and called == []
+
+
+def test_r41_p2_1_store_busy_publish_retry_revalidates_watched_binding_before_publishing(live_wait, monkeypatch):
+    """If the first wait-card publish hits StoreBusy and Main moves to N/C before retry, publish_wait_entry must
+    revalidate the watched binding, raise ROUTE_MOVED_WAKE, and publish zero waiting cards."""
+    from ouroboros import route_choice
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    _root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    ctx = SimpleNamespace(
+        task_id="t-r41-p2-1", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        active_model="claudexor::codex=fallback-f", active_use_local=False,
+        _primary_trial_follows=("main", (MODEL, False)), model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    err_quota = ClaudexorModelError({"code": "subscription_window_exhausted", "message": "quota"}, model_role="main")
+    err_quota.model_role_route = {"role": "main", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}
+    deferral = model_wait.ResourceDeferral("main")
+    with owner.register_reprepare("main", lambda kw: kw, owner_model_wake=True):
+        deferral.retain(client, err_quota, {"model": MODEL, "use_local": False, "model_role": "main", "model_account_override": None})
+    published = []
+    attempts = [0]
+
+    def _busy_then_move(row, **kw):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+            raise StoreBusy("busy-first-write")
+        published.append((dict(row), dict(kw)))
+        return None
+
+    monkeypatch.setattr(owner, "_publish", _busy_then_move)
+    with pytest.raises(model_wait.ModelWaitInterrupted) as err_wake:
+        deferral.ask_owner(owner)
+    assert err_wake.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert attempts[0] == 1 and published == []
+    assert owner.quota_clock_snapshot().get("active") is False
+    ctx._primary_trial_follows = None
+
+
+def test_r41_p2_2_vision_admission_ipc_retries_transient_error_and_never_masquerades_as_route_moved(live_wait, monkeypatch):
+    """A transient OSError writing admit_resp.json must retry and succeed without disrupting Vision; persistent
+    IPC failure must raise typed ClaudexorModelNotDispatched(vision_admit_unavailable), never route_moved."""
+    import io
+    import sys
+    from ouroboros import llm_claudexor, llm_claudexor_inputs, llm_route_options, route_choice, usage_accounting
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision_process
+    import ouroboros.llm as llm_mod
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-b"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r41-p2-2", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    projected_b = llm_route_options.settings_pin(
+        "account-b", (MODEL, False, "account-b"), restore_none=True, follow_settings=True, acting_pin=False)
+    monkeypatch.setattr(vision_process, "_ADMIT_TIMEOUT_SEC", 0.25)
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _IpcVisionLLM:
+        def vision_query(self, **kw):
+            pin = str(kw.get("model_account_override") or "")
+            payload = {"account": {"mode": "pin", "profileId": pin}}
+            req = usage_accounting.AttemptRequest(
+                model=MODEL, provider="claudexor", drive_root=root, task_id="t-r41-p2-2", category="task", source="codex")
+            try:
+                usage_accounting.execute_physical_attempt(
+                    req, lambda: None,
+                    before_dispatch=lambda _r: llm_claudexor_inputs.revalidate_input_account(
+                        {"usage_model": MODEL}, payload, "vision", pin),
+                )
+            except usage_accounting.PhysicalAttemptPreparationFailed as prep_err:
+                cause = prep_err.__cause__
+                if isinstance(cause, llm_claudexor.ClaudexorModelError):
+                    if getattr(cause, "physical_attempt_capture", None) is None:
+                        cause.physical_attempt_capture = getattr(prep_err, "physical_attempt_capture", None)
+                    raise cause from None
+                raise
+            return "ok", {}
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _IpcVisionLLM)
+    orig_write = vision_process._private_json
+    fail_budget = [1]
+
+    def _flaky_write(path, value):
+        if path.name == "admit_resp.json" and fail_budget[0] > 0:
+            fail_budget[0] -= 1
+            raise OSError("transient-ipc-write-error")
+        return orig_write(path, value)
+
+    monkeypatch.setattr(vision_process, "_private_json", _flaky_write)
+    # Case 1: Transient OSError on first admit_resp.json write recovers cleanly on retry!
+    with model_wait.operation_wait_scope(owner):
+        text, _usage = vision_process.run_vision_child(
+            child_timeout=10.0, subscription=True, model=MODEL, use_local=False,
+            model_role="vision", model_account_override=projected_b,
+        )
+    assert text == "ok" and fail_budget[0] == 0
+    # Case 2: Persistent OSError fails with typed ClaudexorModelNotDispatched (NOT route_moved!).
+    fail_budget[0] = 99
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(llm_claudexor.ClaudexorModelNotDispatched) as err_ipc:
+            vision_process.run_vision_child(
+                child_timeout=10.0, subscription=True, model=MODEL, use_local=False,
+                model_role="vision", model_account_override=projected_b,
+            )
+    assert err_ipc.value.code == "vision_admit_unavailable"
+    assert getattr(err_ipc.value, "unknown", False) is False
+    cap = getattr(err_ipc.value, "physical_attempt_capture", None)
+    assert cap is not None and cap.state == "released"
+
+
+def test_r42_p1_1_returning_api_primary_aborts_at_physical_dispatch_admission(live_wait, monkeypatch):
+    """If Main moves after route projection (during candidate persistence or before SDK dispatch), a returning
+    API primary must abort at physical admission with route_moved and release its attempt without calling the SDK."""
+    from ouroboros import lead_fact, llm_attempt, route_choice, usage_accounting
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    api_primary = "openai::gpt-4o"
+    monkeypatch.setenv("OUROBOROS_MODEL", api_primary)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": ""}))
+    ctx = SimpleNamespace(
+        task_id="t-r42-p1-1", task_metadata={}, route_choice=route_choice.explicit("fallback"),
+        primary_route={"model": api_primary, "use_local": False, "role": "main"},
+        active_model="claudexor::codex=fallback-f", active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    _checked, ptf = lead_fact.prepare_primary_trial(ctx, "main", api_primary, False, True, "", owner)
+    ctx._in_fallback_trial, ctx._primary_trial_follows = True, ptf
+    sdk_called = []
+
+    def _persist_then_move(_reservation):
+        monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+        return None
+
+    req = usage_accounting.AttemptRequest(
+        model=api_primary, provider="openai", drive_root=root, task_id="t-r42-p1-1", category="task")
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(llm_attempt.PhysicalDispatchInterrupted) as exc_info:
+            llm_attempt._execute_candidate(req, lambda: sdk_called.append("sent"), _persist_then_move)
+    assert exc_info.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert sdk_called == []
+    cap = getattr(exc_info.value, "physical_attempt_capture", None)
+    assert cap is not None and cap.state == "released"
+
+
+@pytest.mark.parametrize("mode", ["main", "adopted_fallback"])
+def test_r42_p1_2_incompatible_subscription_pin_refuses_without_free_redial_loop(live_wait, monkeypatch, mode):
+    """A Codex route with a Gemini-bound account produces an unverified preview fit, but dispatch must record
+    the typed ConnectionUnavailable refusal instead of spinning on route_moved free redials."""
+    from ouroboros import context_fit, llm_claudexor_inputs, route_choice, window_learning
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    gemini_model = "claudexor::gemini=gemini-2.5-pro"
+    monkeypatch.setenv("OUROBOROS_MODEL", gemini_model if mode == "main" else MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", gemini_model if mode == "adopted_fallback" else MODEL)
+    role = "main" if mode == "main" else "fallback:0"
+    monkeypatch.setenv(
+        MODEL_ACCOUNTS_KEY,
+        json.dumps({"main": "gemini-account"} if mode == "main" else {"fallback": ["gemini-account"]}),
+    )
+    route, _settings = context_fit._context_route({"model": MODEL, "use_local_model": False, "model_role": role})
+    assert route["account_pin"] == "" and route["account_pin_unverified"] is True
+    plan = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role=role,
+        account_pin="", account_pin_provisional=False, account_pin_unverified=True,
+        model_route={}, window_witness_bound=False,
+    )
+    ctx = SimpleNamespace(
+        task_id=f"t-r42-p1-2-{mode}", task_metadata={},
+        route_choice=route_choice.explicit("owner") if mode == "main" else route_choice.explicit("fallback"),
+        active_model=MODEL, active_use_local=False, _route_binding=(MODEL, False),
+        _lead_role=role if mode == "adopted_fallback" else "",
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        context_fit_plan=plan, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    assert llm_claudexor_inputs.round_rebind_account_kwargs(
+        ctx, plan, MODEL, False, (MODEL, False), None, None, None, owner) is None
+    usage: dict = {}
+    call = SimpleNamespace(
+        task_id=ctx.task_id, task_type="task", drive_logs=root / "logs", event_queue=None,
+        model_role=role, active_model=MODEL, active_use_local=False,
+        tools=SimpleNamespace(_ctx=ctx), checked_account=None, accumulated_usage=usage, round_idx=1,
+    )
+    with model_wait.operation_wait_scope(owner):
+        bound = window_learning.bind_send(call, plan)
+    assert bound is None
+    failure = usage.get("_last_llm_failure") or {}
+    assert failure.get("resource_refusal") == "connection_unavailable"
+    assert "account pinned on another" in str(failure.get("error") or "")
+
+
+def test_r42_p1_3_vision_ipc_retry_revalidates_before_republishing_allow(live_wait, monkeypatch):
+    """When the first admit_resp.json write fails and Vision moves M/A -> N/C before the retry write, the retry
+    must revalidate admission instead of publishing the stale allow=True authorization."""
+    import io
+    import sys
+    from ouroboros import llm as llm_mod, llm_claudexor_inputs, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision_process
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r42-p1-3", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    projected_a = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), restore_none=True, follow_settings=True, acting_pin=False)
+    uploads = []
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _CheckLLM:
+        def vision_query(self, **kw):
+            pin = str(kw.get("model_account_override") or "")
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": kw["model"]}, {"account": {"mode": "pin", "profileId": pin}}, "vision", pin)
+            uploads.append((kw["model"], pin))
+            return "ok", {}
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _CheckLLM)
+    orig_write = vision_process._private_json
+    failed_once = [False]
+
+    def _fail_and_move(path, value):
+        if path.name == "admit_resp.json" and not failed_once[0]:
+            failed_once[0] = True
+            monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+            monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+            raise OSError("first-write-failed")
+        return orig_write(path, value)
+
+    monkeypatch.setattr(vision_process, "_private_json", _fail_and_move)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err:
+            vision_process.run_vision_child(
+                child_timeout=10.0, subscription=True, model=MODEL, use_local=False,
+                model_role="vision", model_account_override=projected_a,
+            )
+    assert err.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert getattr(err.value, "helper_rebind", None) == (replacement_n, False, "account-c")
+    assert uploads == []
+
+
+def test_r42_p1_4_vision_ipc_error_never_conceals_dispatched_operation(live_wait, monkeypatch, tmp_path):
+    """_private_json chmods before atomic replace, and run_vision_child must preserve an unresolved dispatched
+    child operation (operation_id + unknown=True) even if the parent experienced an IPC write error."""
+    import io
+    import os
+    import sys
+    from ouroboros import llm as llm_mod, llm_claudexor, llm_claudexor_inputs, llm_route_options, route_choice, usage_accounting
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision_process
+
+    # Part 1: _private_json applies chmod before os.replace so a chmod error never publishes the target file.
+    if os.name != "nt":
+        target_file = tmp_path / "admit_resp.json"
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "chmod", lambda *_a, **_k: (_ for _ in ()).throw(OSError("chmod-failed")))
+            with pytest.raises(OSError, match="chmod-failed"):
+                vision_process._private_json(target_file, {"allow": True})
+        assert not target_file.exists()
+
+    # Part 2: Even if an injected IPC helper publishes allow=True and then raises OSError, an actually
+    # dispatched unresolved operation from the child must NOT be replaced with ClaudexorModelNotDispatched.
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-b"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-r42-p1-4", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    projected_b = llm_route_options.settings_pin(
+        "account-b", (MODEL, False, "account-b"), restore_none=True, follow_settings=True, acting_pin=False)
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _DispatchedUnknownLLM:
+        def vision_query(self, **kw):
+            pin = str(kw.get("model_account_override") or "")
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": MODEL}, {"account": {"mode": "pin", "profileId": pin}}, "vision", pin)
+            err = llm_claudexor.ClaudexorModelError(
+                {"code": "model_outcome_unknown", "message": "lost response"},
+                model_role="vision", operation_id="op-dispatched-42", unknown=True,
+            )
+            err.physical_attempt_capture = usage_accounting.PhysicalAttemptCapture(
+                attempt_id="att-42", model=MODEL, provider="claudexor", state="unresolved",
+                candidate_measurement_kind="canonical_json_v1",
+            )
+            raise err
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _DispatchedUnknownLLM)
+    orig_write = vision_process._private_json
+
+    def _publish_then_fail(path, value):
+        orig_write(path, value)
+        if path.name == "admit_resp.json":
+            raise OSError("post-publish-error")
+
+    monkeypatch.setattr(vision_process, "_private_json", _publish_then_fail)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(llm_claudexor.ClaudexorModelError) as caught:
+            vision_process.run_vision_child(
+                child_timeout=10.0, subscription=True, model=MODEL, use_local=False,
+                model_role="vision", model_account_override=projected_b,
+            )
+    assert not isinstance(caught.value, llm_claudexor.ClaudexorModelNotDispatched)
+    assert caught.value.operation_id == "op-dispatched-42" and caught.value.code == "model_outcome_unknown"
+    cap = getattr(caught.value, "physical_attempt_capture", None)
+    assert cap is not None and cap.state == "unresolved"
+
+
+def test_r42_p1_5_forced_finalization_rejects_unverified_auto_fit(live_wait, monkeypatch):
+    """Forced finalization must reject an unverified Auto fit, block carried verified Auto pins under it, and
+    recognize unverified->verified Auto refits in rebind_forced_on_wake."""
+    from ouroboros import compatible_profiles, llm_claudexor_inputs, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    unverified_auto = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main",
+        account_pin="", account_pin_provisional=False, account_pin_unverified=True,
+        model_route={}, window_witness_bound=True,
+    )
+    ctx = SimpleNamespace(
+        task_id="t-r42-p1-5", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, _route_binding=(MODEL, False),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"},
+        context_fit_plan=unverified_auto, model_wait_context=owner, messages=[],
+    )
+    owner.tool_context = ctx
+    verified_auto = llm_route_options.settings_pin(
+        "", (MODEL, False, ""), verified_retry=True, restore_none=True,
+        ignored_slot=(("main", MODEL, False, "account-b"),), acting_pin=True,
+    )
+    compatible_profiles.carry_excluded_pin(ctx, "main", (MODEL, False), verified_auto, acting=True)
+    # 1. forced_plan_account_matches rejects unverified Auto fit even when carried Auto string matches "".
+    assert llm_claudexor_inputs.forced_plan_account_matches(unverified_auto, ctx, ctx) is False
+    # 2. route_projection_pin and send_account_pin reject verified Auto retry under the unverified plan.
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_rp:
+            llm_route_options.route_projection_pin(owner, "main", MODEL, False, verified_auto, round_wake=True)
+        assert err_rp.value.control_reason == route_choice.ROUTE_MOVED_WAKE and ctx._account_fit_drifted is True
+        ctx._account_fit_drifted = False
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_sp:
+            llm_route_options.send_account_pin("main", MODEL, verified_auto)
+        assert err_sp.value.control_reason == route_choice.ROUTE_MOVED_WAKE and ctx._account_fit_drifted is True
+    # 3. rebind_forced_on_wake succeeds when Auto refit clears account_pin_unverified ("" -> "").
+    def _refit(call_ctx):
+        ctx.context_fit_plan = SimpleNamespace(
+            model=MODEL, provider="claudexor", model_role="main",
+            account_pin="", account_pin_provisional=False, account_pin_unverified=False,
+        )
+
+    wake = model_wait.ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role="main")
+    assert llm_claudexor_inputs.rebind_forced_on_wake(ctx, ctx, wake, rebind_route_fn=_refit) is True
+
+
+def test_r42_p1_6_explicit_vision_preserves_incompatible_pin_across_settings_move(live_wait, monkeypatch):
+    """Explicit Codex Vision selected while Vision holds a Gemini-bound pin must preserve that incompatibility
+    even if Settings changes to Codex N/C before projection/send."""
+    from ouroboros import llm_attempt, llm_helper_window, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", "claudexor::gemini=gemini-2.5-pro")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "gemini-account"}))
+    with route_choice.live_route_scope():
+        opts = llm_helper_window.capture_vision_slot_options(MODEL, requested_model=MODEL, waiter=owner)
+    assert opts.get("follow_settings_slot") is False
+    pin = opts.get("model_account_override")
+    assert getattr(pin, "incompatible_reason", "")
+    # Change Vision Settings to Codex N/C before projection/send!
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(llm_attempt.ConnectionUnavailable):
+            llm_route_options.route_projection_pin(owner, "vision", MODEL, False, pin, round_wake=False, follow_settings=False)
+        with pytest.raises(llm_attempt.ConnectionUnavailable):
+            llm_route_options.send_account_pin("vision", MODEL, pin)
+
+
+def test_r42_p2_7_caption_retry_preserves_independent_non_following_route(live_wait, monkeypatch):
+    """An independent caption route chosen after Vision M refused an image must keep follow_settings_slot=False
+    through vision_query -> chat -> wait recovery instead of snapping back to refused Vision M."""
+    from ouroboros import llm_claudexor, route_choice, usage_accounting, vision_routing
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    root, _gateway, client, owner, _events, _decide = live_wait
+    alt_n = "claudexor::codex=alt-n"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    ctx = SimpleNamespace(
+        task_id="t-r42-p2-7", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner, deadline_ts=None,
+    )
+    owner.tool_context = ctx
+    # Force prepare_caption_image to select independent alternate N (as happens after Vision M refused the image).
+    monkeypatch.setattr(
+        vision_routing, "prepare_caption_image",
+        lambda *_a, **_k: (alt_n, "data:image/png;base64,iVBORw0KGgo=", "sha-img", "", ""),
+    )
+    monkeypatch.setattr(vision_routing, "prepare_messages_for_send", lambda msgs, **_k: msgs)
+    monkeypatch.setattr(client, "claudexor_model_catalog", lambda *_a, **_k: {
+        "source": "codex", "credentialProfileId": "account-a", "models": [{"id": "alt-n"}]})
+    seen_models = []
+
+    def _fake_chat_remote(target, messages, *args, **kwargs):
+        seen_models.append(target["usage_model"])
+        if len(seen_models) == 1:
+            quota_err = llm_claudexor.ClaudexorModelNotDispatched(
+                {"code": "subscription_window_exhausted", "retryable": False, "message": "quota",
+                 "context": {"source": "codex", "poolCause": "quota", "resetsAt": "2099-01-01T00:00:00Z"}},
+                model_role="vision", route={"source": "codex", "credentialProfileId": "account-a"},
+            )
+            quota_err.physical_attempt_capture = usage_accounting.PhysicalAttemptCapture(
+                attempt_id="att-caption-quota", model=alt_n, provider="claudexor", state="released",
+                candidate_measurement_kind="canonical_json_v1",
+            )
+            raise quota_err
+        return {"role": "assistant", "content": "caption on alt-n"}, {}
+
+    monkeypatch.setattr(client, "_chat_remote", _fake_chat_remote)
+    monkeypatch.setattr(
+        client, "_resolve_remote_target",
+        lambda m: {"provider": "claudexor", "usage_model": m, "source": "codex", "resolved_model": m.split("=")[-1]},
+    )
+    with model_wait.operation_wait_scope(owner):
+        caption, failure = vision_routing._caption_for_block(
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            ctx=ctx, llm=client, accumulated_usage={}, task_id="t-r42-p2-7",
+        )
+    assert failure == "" and caption == "caption on alt-n"
+    assert seen_models == [alt_n, alt_n]
+
+
+@pytest.mark.parametrize("case", ["main_move", "vision_move", "fallback_account", "cancel_busy"])
+def test_r42_p2_8_and_p3_11_store_busy_publish_revalidates_all_roles_and_cancel_leaves_no_phantom_row(
+    live_wait, monkeypatch, case,
+):
+    """During initial StoreBusy publish retries: (1) ordinary Main move, (2) Vision move, and (3) fallback
+    account-only move with empty ignored_slot must abort before publishing a stale waiting card; (4) cancellation
+    before initial publish must not emit a phantom resolved row."""
+    from ouroboros import llm_claudexor, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, client, owner, events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "vision": "account-a", "fallback": ["account-a"]}))
+    ctx = SimpleNamespace(
+        task_id=f"t-r42-p2-8-{case}", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, _route_binding=(MODEL, False),
+        primary_route={"model": MODEL, "use_local": False, "role": "main"}, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    role = "vision" if case == "vision_move" else ("fallback:0" if case == "fallback_account" else "main")
+    orig_publish = owner._publish
+    published_states = []
+    injected = [False]
+    cancelled = [False]
+
+    def _busy_then_mutate(row, **kw):
+        if not injected[0]:
+            injected[0] = True
+            if case == "main_move":
+                monkeypatch.setenv("OUROBOROS_MODEL", replacement_n)
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-c"}))
+            elif case == "vision_move":
+                monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+            elif case == "fallback_account":
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-c"]}))
+            else:
+                cancelled[0] = True
+            raise StoreBusy("busy-initial-publish")
+        published_states.append(kw.get("resolution") or row.get("state"))
+        return orig_publish(row, **kw)
+
+    monkeypatch.setattr(owner, "_publish", _busy_then_mutate)
+    err = llm_claudexor.ClaudexorModelError(
+        {"code": "subscription_window_exhausted", "message": "quota"},
+        model_role=role, route={"source": "codex", "credentialProfileId": "account-a"},
+    )
+    err.model_role_route = {"role": role, "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}
+    kw = {"model": MODEL, "use_local": False, "model_role": role,
+          "model_poll_control": (lambda: "cancelled" if cancelled[0] else None)}
+    import contextlib
+    with (model_wait.operation_wait_scope(owner),
+          owner.register_reprepare(role, lambda k: k, owner_model_wake=True) if role in {"main", "fallback:0"} else contextlib.nullcontext()):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as raised:
+            owner.wait(client, err, kw)
+    assert published_states == []
+    wait_events = []
+    while not events.empty():
+        ev = events.get_nowait()
+        if ev.get("type") == "task_model_wait":
+            wait_events.append(ev)
+    assert wait_events == []
+    if case == "cancel_busy":
+        assert raised.value.control_reason == "cancelled"
+    else:
+        assert raised.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        if case == "vision_move":
+            assert getattr(raised.value, "helper_rebind", None) == (replacement_n, False, "account-c")
+
+
+def test_r42_p2_9_implicit_api_vision_captures_and_rebinds_across_providers(live_wait, monkeypatch):
+    """Implicit API Vision (openai::gpt-4o) must capture selection-time binding and abort with helper_rebind
+    at both route_projection_pin and run_vision_child if Vision moves to Claudexor N/C before launch."""
+    from ouroboros import llm_helper_window, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import vision_process
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    api_vision = "openai::gpt-4o"
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", api_vision)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": ""}))
+    with route_choice.live_route_scope():
+        opts = llm_helper_window.capture_vision_slot_options(api_vision, requested_model="", waiter=owner)
+    pin = opts.get("model_account_override")
+    assert getattr(pin, "settings_binding", None) == (api_vision, False, "")
+    assert getattr(pin, "follow_settings", False) is True
+    # Now move Vision slot to Claudexor N/C before projection and before child launch!
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_proj:
+            llm_route_options.route_projection_pin(owner, "vision", api_vision, False, pin, round_wake=False, follow_settings=True)
+        assert err_proj.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        assert getattr(err_proj.value, "helper_rebind", None) == (replacement_n, False, "account-c")
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err_child:
+            vision_process.run_vision_child(
+                child_timeout=10.0, subscription=False, model=api_vision, use_local=False,
+                model_role="vision", model_account_override=pin,
+            )
+        assert err_child.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        assert getattr(err_child.value, "helper_rebind", None) == (replacement_n, False, "account-c")
+
+
+def test_vision_ipc_revalidates_before_replace_retry(live_wait, monkeypatch):
+    """If os.replace raises PermissionError on admit_resp.json and Vision moves before replace_atomic retries,
+    the retry must revalidate inside publication and never publish stale allow=True."""
+    import io
+    import os
+    from pathlib import Path
+    import sys
+    from ouroboros import llm as llm_mod, llm_claudexor_inputs, llm_route_options, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision_process
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-ipc-recheck", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    projected_a = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), restore_none=True, follow_settings=True, acting_pin=False)
+    uploads: list[tuple[str, str]] = []
+    published_allows: list[bool] = []
+    orig_replace = os.replace
+    failed_once = [False]
+
+    def _contended_replace(src, dst):
+        if Path(dst).name == "admit_resp.json":
+            body = json.loads(Path(src).read_text(encoding="utf-8"))
+            if body.get("allow") is True and not failed_once[0]:
+                failed_once[0] = True
+                monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+                raise PermissionError("simulated sharing violation")
+            published_allows.append(bool(body.get("allow")))
+        return orig_replace(src, dst)
+
+    def _run_child_in_process(cmd, **_kw):
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            vision_process.child_main(cmd[-1])
+        finally:
+            sys.stdout = orig_stdout
+        return SimpleNamespace(stdout=buf.getvalue(), stderr="", returncode=0)
+
+    class _CheckingLLM:
+        def vision_query(self, **kw):
+            pin = str(kw.get("model_account_override") or "")
+            llm_claudexor_inputs.revalidate_input_account(
+                {"usage_model": MODEL}, {"account": {"mode": "pin", "profileId": pin}}, "vision", pin)
+            uploads.append((MODEL, pin))
+            return "bad-answer", {}
+
+    monkeypatch.setattr(os, "replace", _contended_replace)
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", _run_child_in_process)
+    monkeypatch.setattr(llm_mod, "LLMClient", _CheckingLLM)
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted) as err:
+            vision_process.run_vision_child(
+                child_timeout=10.0, subscription=True, model=MODEL, use_local=False,
+                model_role="vision", model_account_override=projected_a,
+            )
+    assert err.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+    assert getattr(err.value, "helper_rebind", None) == (replacement_n, False, "account-c")
+    assert failed_once[0] is True
+    assert uploads == []
+    assert published_allows == [False]
+
+
+def test_blank_main_returning_primary_keeps_watch(live_wait, monkeypatch):
+    """When OUROBOROS_MODEL is blank, Main resolves to SETTINGS_DEFAULTS['OUROBOROS_MODEL']; a returning trial
+    for that default API primary must arm _primary_trial_follows and abort if Main moves to Claudexor."""
+    from ouroboros import lead_fact, llm_route_options, route_choice
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.delenv("OUROBOROS_MODEL", raising=False)
+    monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
+    default_model = str(SETTINGS_DEFAULTS["OUROBOROS_MODEL"])
+    ctx = SimpleNamespace(
+        task_id="t-blank-main-watch", task_metadata={},
+        route_choice=route_choice.explicit("fallback"),
+        _opening_route_choice=route_choice.following("main"),
+        active_model="openrouter/spare", active_use_local=False,
+        model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    # 1. Returning shipped-default API primary arms the watch even when OUROBOROS_MODEL is blank.
+    checked, ptf = lead_fact.prepare_primary_trial(ctx, "main", default_model, False, True, None, owner)
+    assert checked is None and ptf == ("main", (default_model, False))
+    ctx._primary_trial_follows = ptf
+    assert llm_route_options.returning_primary_moved(owner) is False
+    # Moving Main to Claudexor during candidate persistence now trips returning_primary_moved!
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    assert llm_route_options.returning_primary_moved(owner) is True
+    # 2. Control: synthetic unset-env tests whose primary differs from the default still omit the watch.
+    monkeypatch.delenv("OUROBOROS_MODEL", raising=False)
+    _, ptf_synth = lead_fact.prepare_primary_trial(ctx, "main", "openrouter/synthetic-primary", False, True, None, owner)
+    assert ptf_synth is None
+
+
+def test_forced_refit_preserves_provisional_auto_wrapper(live_wait, monkeypatch):
+    """_bind_forced_route must keep _SettingsBindingPin(unsettled_provisional=True) intact through fitting,
+    rebind_forced_on_wake must reject still-provisional refits, and Auto must not pass projection/send."""
+    from ouroboros import context_fit, llm_claudexor_inputs, llm_route_options, loop_forced_finalization, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv("USE_LOCAL_MAIN", "false")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-b"}))
+    owner._unsettled_wait_exits = {
+        "w-prov-auto": {
+            "wait_id": "w-prov-auto", "role": "main", "route": [MODEL, False], "account_intent": "",
+            "from_settings": True, "restore_none": True, "resolution": "route_moved", "updated_at": "",
+            "round_wake": True, "helper_call_id": "", "gen": 1, "drive_root": str(root), "task_id": owner.task_id,
+        }
+    }
+    owner._unsettled_busy_entries = {}
+    monkeypatch.setattr(owner, "read_rows", lambda: (_ for _ in ()).throw(StoreBusy("still-busy")))
+    unverified_auto = SimpleNamespace(
+        model=MODEL, provider="claudexor", model_role="main",
+        account_pin="", account_pin_provisional=False, account_pin_unverified=True,
+        model_route={}, window_witness_bound=True, first_contact_normal=None,
+    )
+    tools_ctx = SimpleNamespace(
+        task_id="t-forced-prov", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, active_context_mode="max",
+        context_fit_plan=unverified_auto, model_wait_context=owner,
+    )
+    owner.tool_context = tools_ctx
+    call_ctx = SimpleNamespace(
+        active_model=MODEL, active_use_local=False, active_effort="medium", model_role="main",
+        tools=SimpleNamespace(_ctx=tools_ctx), messages=[], tool_schemas=[],
+    )
+    seen_creds: list = []
+
+    def _fake_rebind(plan, tools, messages, *, model, use_local, model_role, credential_profile_id=None, **_kw):
+        seen_creds.append(credential_profile_id)
+        route, _ = context_fit._bound_context_route({
+            "model": model, "use_local_model": use_local, "model_role": model_role,
+            "task_metadata": {}, "credential_profile_id": credential_profile_id,
+        })
+        tools._ctx.context_fit_plan = SimpleNamespace(
+            model=model, provider="claudexor", model_role=model_role,
+            account_pin=route["account_pin"],
+            account_pin_unverified=route["account_pin_unverified"],
+            account_pin_provisional=route["account_pin_provisional"],
+            model_route={}, window_witness_bound=True, first_contact_normal=None,
+        )
+        return tools._ctx.context_fit_plan, "max"
+
+    monkeypatch.setattr(loop_forced_finalization, "_loop", lambda: SimpleNamespace(_rebind_context_fit_plan=_fake_rebind))
+    with model_wait.operation_wait_scope(owner):
+        wake = model_wait.ModelWaitInterrupted(route_choice.ROUTE_MOVED_WAKE, role="main")
+        wake.model_role_route = {"role": "main", "model": MODEL, "use_local": False, "credential_profile_id": ""}
+        ok = llm_claudexor_inputs.rebind_forced_on_wake(
+            call_ctx, tools_ctx, wake, rebind_route_fn=loop_forced_finalization._bind_forced_route)
+    assert ok is False
+    assert len(seen_creds) == 1 and getattr(seen_creds[0], "unsettled_provisional", False) is True
+    assert tools_ctx.context_fit_plan.account_pin == ""
+    assert tools_ctx.context_fit_plan.account_pin_provisional is True
+    # Non-provisional verified Auto must still be rejected under the provisional plan.
+    verified_auto = llm_route_options.settings_pin(
+        "", (MODEL, False, ""), verified_retry=True, restore_none=True,
+        ignored_slot=(("main", MODEL, False, "account-b"),), acting_pin=True,
+    )
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.route_projection_pin(owner, "main", MODEL, False, verified_auto, round_wake=True)
+        with pytest.raises(model_wait.ModelWaitInterrupted):
+            llm_route_options.send_account_pin("main", MODEL, verified_auto)
+
+
+def test_explicit_vision_incompatible_pin_rejected_without_waiter(monkeypatch):
+    """Explicit Codex Vision captured against a Gemini pin must be rejected even when current_model_wait() is None,
+    both in @model_waitable and at run_vision_child entry before IPC serialization."""
+    from ouroboros import llm_attempt, llm_helper_window, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision_process
+
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", "claudexor::gemini=gemini-2.5-pro")
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "gemini-account"}))
+    assert model_wait.current_model_wait() is None
+    with route_choice.live_route_scope():
+        opts = llm_helper_window.capture_vision_slot_options(MODEL, requested_model=MODEL, waiter=None)
+    pin = opts.get("model_account_override")
+    assert getattr(pin, "incompatible_reason", "")
+    # Move Vision Settings to Codex N/C before dispatch.
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+    called = []
+
+    @model_wait.model_waitable
+    def _dummy_call(self, model="", use_local=False, model_role="vision", model_account_override=None):
+        called.append(model_account_override)
+        return "bad", {}
+
+    with pytest.raises(llm_attempt.ConnectionUnavailable):
+        _dummy_call(object(), model=MODEL, use_local=False, model_role="vision", model_account_override=pin)
+    assert called == []
+
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", lambda *_a, **_k: called.append("spawn"))
+    with pytest.raises(llm_attempt.ConnectionUnavailable):
+        vision_process.run_vision_child(
+            child_timeout=10.0, subscription=True, model=MODEL, use_local=False,
+            model_role="vision", model_account_override=pin,
+        )
+    assert called == []
+
+
+def test_implicit_api_vision_rechecks_slot_at_launch_and_without_waiter(live_wait, monkeypatch):
+    """Implicit API Vision must recheck Vision Settings immediately before subprocess launch (catching moves
+    during payload.json publication) and also enforce the check when current_model_wait() is None."""
+    from ouroboros import llm_helper_window, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.tools import shell as shell_mod, vision_process
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    api_vision = "openai::gpt-4o"
+    replacement_n = "claudexor::codex=replacement-n"
+    spawned = []
+    monkeypatch.setattr(shell_mod, "_tracked_subprocess_run", lambda *_a, **_k: spawned.append("spawn"))
+
+    for use_waiter in (True, False):
+        monkeypatch.setenv("OUROBOROS_MODEL_VISION", api_vision)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": ""}))
+        with route_choice.live_route_scope():
+            opts = llm_helper_window.capture_vision_slot_options(
+                api_vision, requested_model="", waiter=owner if use_waiter else None)
+        pin = opts.get("model_account_override")
+        orig_write = vision_process._private_json
+
+        def _move_during_payload(path, value, _orig=orig_write):
+            _orig(path, value)
+            if path.name == "payload.json":
+                monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+                monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+
+        with monkeypatch.context() as mp:
+            mp.setattr(vision_process, "_private_json", _move_during_payload)
+            with model_wait.operation_wait_scope(owner if use_waiter else None):
+                assert (model_wait.current_model_wait() is owner) if use_waiter else (model_wait.current_model_wait() is None)
+                with pytest.raises(model_wait.ModelWaitInterrupted) as err:
+                    vision_process.run_vision_child(
+                        child_timeout=10.0, subscription=False, model=api_vision, use_local=False,
+                        model_role="vision", model_account_override=pin,
+                    )
+        assert err.value.control_reason == route_choice.ROUTE_MOVED_WAKE
+        assert getattr(err.value, "helper_rebind", None) == (replacement_n, False, "account-c")
+    assert spawned == []
+
+
+def test_independent_caption_repair_preserves_non_following_provenance(live_wait, monkeypatch):
+    """follow_settings_slot=False must flow from LLMClient.chat -> _chat_remote -> chat_claudexor, and retry
+    reconstruction (reprepare, refresh_retry_kwargs, verified_retry_kwargs) must honor pin.follow_settings=False."""
+    from ouroboros import llm as llm_mod, llm_claudexor, llm_route_options
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    root, _gateway, _client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+    pin = llm_route_options.settings_pin(
+        "account-a", (MODEL, False, "account-a"), restore_none=True, follow_settings=False, acting_pin=False)
+    # 1. LLMClient.chat -> _chat_remote -> chat_claudexor forwards follow_settings_slot=False.
+    seen_chat_kw: list[dict] = []
+    monkeypatch.setattr(llm_claudexor, "chat_claudexor", lambda _t, _m, _tools, **kw: (seen_chat_kw.append(kw) or ({"content": "ok"}, {})))
+    client = llm_mod.LLMClient()
+    monkeypatch.setattr(client, "_resolve_remote_target", lambda _m: {"provider": "claudexor", "source": "codex", "resolved_model": "m", "usage_model": MODEL, "connection": ""})
+    with model_wait.operation_wait_scope(owner):
+        client.chat(
+            [{"role": "user", "content": "hi"}], model=MODEL, use_local=False,
+            model_role="vision", model_account_override=pin, follow_settings_slot=False,
+        )
+    assert seen_chat_kw and seen_chat_kw[0].get("follow_settings_slot") is False
+    # 2. _retry_preparation stays on MODEL (never switches to replacement_n) even when follow_settings_slot is omitted.
+    err = llm_claudexor.ClaudexorModelNotDispatched(
+        {"code": "auth_changed", "message": "auth"}, model_role="vision", route={"credentialProfileId": "account-a"})
+    target = {"provider": "claudexor", "source": "codex", "resolved_model": "m", "usage_model": MODEL}
+    payload = {"messages": [{"role": "user", "content": "hi"}], "tools": []}
+    with model_wait.operation_wait_scope(owner):
+        prepared = llm_claudexor._retry_preparation(
+            target, payload, {"model_role": "vision", "model_account_override": pin}, err)
+    assert isinstance(prepared, dict) and prepared["model"] == MODEL
+    # 3. refresh_retry_kwargs and verified_retry_kwargs both preserve follow_settings=False without the separate flag.
+    refreshed = llm_route_options.refresh_retry_kwargs(
+        owner, "vision", {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": pin})
+    assert refreshed["model"] == MODEL
+    rebuilt = llm_route_options.verified_retry_kwargs(
+        {"model": MODEL, "use_local": False, "model_role": "vision", "model_account_override": pin},
+        "account-a", False, from_settings=True, role="vision")
+    assert getattr(rebuilt["model_account_override"], "follow_settings", True) is False
+
+
+def test_storebusy_vision_wait_rebind_retries_automatically(live_wait, monkeypatch):
+    """When a Vision call hits quota and Vision moves during StoreBusy initial wait-card publication,
+    @model_waitable must catch the helper_rebind from context.wait() and retry automatically on the new slot."""
+    from ouroboros import config as config_mod, llm_claudexor, route_choice, usage_accounting
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.store import StoreBusy
+
+    root, _gateway, client, owner, _events, _decide = live_wait
+    replacement_n = "claudexor::codex=replacement-n"
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-a"}))
+    owner._unsettled_wait_exits = {}; owner._unsettled_busy_entries = {}
+    ctx = SimpleNamespace(
+        task_id="t-storebusy-rebind", task_metadata={}, route_choice=route_choice.following("main"),
+        active_model=MODEL, active_use_local=False, model_wait_context=owner,
+    )
+    owner.tool_context = ctx
+    monkeypatch.setattr(config_mod, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.001)
+
+    def _busy_then_move(row, **_kw):
+        monkeypatch.setenv("OUROBOROS_MODEL_VISION", replacement_n)
+        monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"vision": "account-c"}))
+        raise StoreBusy("store busy during initial publish")
+
+    monkeypatch.setattr(owner, "_publish", _busy_then_move)
+    seen_calls: list[tuple[str, str]] = []
+
+    @model_wait.model_waitable
+    def _vision_call(self, model="", use_local=False, model_role="vision", model_account_override=None,
+                     model_poll_control=None, wait_for_resources=True, follow_settings_slot=True):
+        seen_calls.append((model, str(model_account_override or "")))
+        if len(seen_calls) == 1:
+            err = llm_claudexor.ClaudexorModelNotDispatched(
+                {"code": "subscription_window_exhausted", "retryable": False, "message": "quota",
+                 "context": {"source": "codex", "poolCause": "quota", "resetsAt": "2099-01-01T00:00:00Z"}},
+                model_role="vision", route={"source": "codex", "credentialProfileId": "account-a"},
+            )
+            err.physical_attempt_capture = usage_accounting.PhysicalAttemptCapture(
+                attempt_id="att-busy-rebind", model=MODEL, provider="claudexor", state="released",
+                candidate_measurement_kind="canonical_json_v1",
+            )
+            raise err
+        return "rebound-ok", {}
+
+    with model_wait.operation_wait_scope(owner):
+        text, _usage = _vision_call(client, model=MODEL, use_local=False, model_role="vision")
+    assert text == "rebound-ok"
+    assert seen_calls == [(MODEL, "account-a"), (replacement_n, "account-c")]
+
+
+def test_wait_entry_notification_failure_preserves_canonical_cleanup(live_wait, monkeypatch):
+    """If event_queue.put raises after _publish commits the durable waiting card, publish_wait_entry must NOT
+    mark local row['state']='resolved', so wait()'s finally resolves the canonical row and stops the quota clock."""
+    from ouroboros import llm_claudexor
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+
+    root, _gateway, client, owner, events, _decide = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL", MODEL)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    orig_put = events.put
+    failed_once = [False]
+
+    def _fail_first_waiting_event(ev):
+        if not failed_once[0] and ev.get("type") == "task_model_wait" and ev.get("state") == "waiting":
+            failed_once[0] = True
+            raise RuntimeError("event-queue-broken")
+        return orig_put(ev)
+
+    monkeypatch.setattr(events, "put", _fail_first_waiting_event)
+    err = llm_claudexor.ClaudexorModelError(
+        {"code": "subscription_window_exhausted", "message": "quota"},
+        model_role="main", route={"source": "codex", "credentialProfileId": "account-a"},
+    )
+    err.model_role_route = {"role": "main", "model": MODEL, "use_local": False, "credential_profile_id": "account-a"}
+    with model_wait.operation_wait_scope(owner):
+        with pytest.raises(RuntimeError, match="event-queue-broken"):
+            owner.wait(client, err, {"model": MODEL, "use_local": False, "model_role": "main"})
+    assert failed_once[0] is True
+    rows = owner.read_rows()
+    assert len(rows) == 1
+    canonical = next(iter(rows.values()))
+    assert canonical["state"] == "resolved"
+    assert next(iter(owner.waits.values()))["state"] == "resolved"
+    assert owner.quota_clock_snapshot()["active"] is False

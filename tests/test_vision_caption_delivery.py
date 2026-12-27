@@ -114,6 +114,7 @@ def test_only_a_switch_during_the_call_takes_its_cut_elsewhere(chat, monkeypatch
 def test_a_cut_pinned_to_an_account_goes_on_auto_only_by_the_owner_s_switch(chat, monkeypatch, tmp_path, switch):
     pinned, auto = (media_route_key(SUBSCRIPTION, role="vision", account=account) for account in ("account-a", ""))
     assert pinned and auto and pinned != auto
+    monkeypatch.setenv("OUROBOROS_MODEL_VISION", SUBSCRIPTION)
     resumed = []
     with _waiting(tmp_path) as wait:
         _wait_ends_on(monkeypatch, wait, (SUBSCRIPTION, False, ""), switch=switch,
@@ -121,7 +122,7 @@ def test_a_cut_pinned_to_an_account_goes_on_auto_only_by_the_owner_s_switch(chat
         LLMClient().vision_query("What is it?", [], model=SUBSCRIPTION, model_account_override="account-a",
                                  media=[_pinned(SUBSCRIPTION, "account-a")])
     [values] = resumed
-    assert values["model_account_override"] == ""
+    assert values["model"] == SUBSCRIPTION and values["model_account_override"] == ""
     assert values["messages"][0]["content"][-1][_WIRE_RECIPIENT] == (auto if switch else pinned)
 
 

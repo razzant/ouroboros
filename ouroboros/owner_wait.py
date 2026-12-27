@@ -1389,14 +1389,14 @@ def _continuation_fit_route(ctx: Any, state: dict, messages: list, *, initial_ef
     from ouroboros.compatible_profiles import isolate_preview_exclusions, resolve_carried_wrapup_account; from ouroboros.loop_routes import pending_runtime_route
     from ouroboros.model_slots import prepared_model_binding
 
-    preview = SimpleNamespace(**vars(ctx))
+    preview = SimpleNamespace(**vars(ctx), _route_preview=True)
     if initial_effort is not None:
         preview.__dict__.update(deepcopy(state.get("route") or {}))
     preview.task_metadata, preview.primary_route = deepcopy(getattr(ctx, "task_metadata", {}) or {}), deepcopy(getattr(preview, "primary_route", None))
     waiter = getattr(ctx, "model_wait_context", None)
     preview.model_wait_context = SimpleNamespace(overrides=deepcopy(getattr(waiter, "overrides", {}) or {}))
     if initial_effort is not None:
-        preview.route_choice, preview._route_binding = route_choice.restored_choice(preview, state), None
+        preview.route_choice, preview._route_binding, preview._restored_context_model_role = route_choice.restored_choice(preview, state), None, str(state.get("context_model_role") or "")
     isolate_preview_exclusions(preview, ctx, state); owner_model.restore_current(preview)
     acting = preview.active_model, preview.active_use_local
     if current := route_choice.round_route(preview, None, acting):
