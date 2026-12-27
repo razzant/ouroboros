@@ -122,6 +122,7 @@ def test_knowledge_and_registry_argument_refusals_leave_files_untouched(tmp_path
 
 
 def test_presence_contract_refusal_and_valid_completion_remain_distinct():
+    from tests._tool_result_delivery_shared import read_ceiling
     from tests.presence_legacy_helpers import _finish_presence
 
     ctx = SimpleNamespace(task_contract={})
@@ -129,7 +130,7 @@ def test_presence_contract_refusal_and_valid_completion_remain_distinct():
     assert result.status == "unavailable"
     assert not hasattr(ctx, "_presence_completion")
     assert not hasattr(ctx, "_presence_selection_seq")
-    ctx.task_contract = {"capability_ceiling": {}}
+    ctx.task_contract = {"capability_ceiling": read_ceiling(read_file=False, roots=())}
     assert json.loads(_finish_presence(ctx, "message", "hello")) == {
         "status": "completion_requested", "completion_control": True, "action": "finish",
     }

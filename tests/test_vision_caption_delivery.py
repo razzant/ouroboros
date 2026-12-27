@@ -7,7 +7,6 @@ stands only where the case names it. Every byte is an inert synthetic marker.
 from __future__ import annotations
 
 import json
-import os
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -186,7 +185,10 @@ def test_a_described_cut_leaves_with_the_answer_about_its_file(tools, chat, monk
     assert CAPTION in _next_copy(ctx, usage)
     [(occ, item)] = [(occ, item) for occ, item in usage["_media_seen"].items() if "aside" in item]
     assert item == {"aside": True, "source": {"source_path": ref["path"], "source_sha256": ref["sha256"]}}
-    assert occ in answered_occurrences(usage, [{"path": os.path.realpath(ref["path"]), "sha256": ref["sha256"]}])
+    fact = _note_pending(ctx, ref)
+    assert answered_occurrences(usage, [fact]) == {occ}
+    assert not answered_occurrences(usage, [{**fact, "sha256": "0" * 64}])
+    assert not answered_occurrences(usage, [{**fact, "path": str(Path(fact["path"]).with_name("another.pdf"))}])
     del item["source"]  # a checkpoint written before this record: the next request completes it
     assert CAPTION in _next_copy(ctx, usage) and "source" in usage["_media_seen"][occ]
 

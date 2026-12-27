@@ -74,7 +74,7 @@ def prune_unpinned_runtimes(*, now: Optional[float] = None) -> Dict[str, Any]:
         return shaped(skipped="nothing_installed", rested=True)
     lock = root / runtime._INSTALL_LOCK_FILENAME
     fd = acquire_exclusive_file_lock(lock, timeout_sec=0, stale_sec=runtime._INSTALL_LOCK_STALE_SEC,
-                                     metadata=f"pid={os.getpid()} retiring unpinned runtimes\n")
+                                     metadata=f"pid={os.getpid()} retiring unpinned runtimes\n", recover_released=True)
     if fd is None:
         return shaped(skipped="install_in_progress", rested=True)
     aside: List[Tuple[str, pathlib.Path]] = []

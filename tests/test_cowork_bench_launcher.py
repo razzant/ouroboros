@@ -451,13 +451,13 @@ def test_web_and_delegated_vision_mirrors_follow_the_actual_tool_catalog():
     from ouroboros.tools.vision import get_tools
 
     assert set(launcher.WEB_TOOLS) == set(_WEB_TOOLS)
-    # As in Terminal-Bench, local images stay available to the measured model;
-    # the vision module's other entries call a separate model.
-    assert {tool.name for tool in get_tools()} == set(launcher.DELEGATED_VISION_TOOLS) | {"view_image"}
+    # Both local readers prepare input for the measured model. Neither calls another model.
+    local_readers = {"view_image", "view_media"}
+    assert {tool.name for tool in get_tools()} == set(launcher.DELEGATED_VISION_TOOLS) | local_readers
     for allow_subagents in (False, True):
         disabled = set(launcher.disabled_tools(subagents=allow_subagents))
         assert set(_WEB_TOOLS) | set(launcher.DELEGATED_VISION_TOOLS) <= disabled
-        assert "view_image" not in disabled
+        assert local_readers.isdisjoint(disabled)
 
 
 def recovery_manifest(root, previous, config, *, selected, generation, settled):

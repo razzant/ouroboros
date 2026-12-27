@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Literal, Mapping, Optional, Tuple
 
-from ouroboros.tools.tool_result import TOOL_MEDIA_REFS_KEY
+from ouroboros.tool_capabilities import TOOL_MEDIA_REFS_KEY as TOOL_MEDIA_REFS_KEY
 
 # Canonical host-row classification; physical requests omit this top-level metadata.
 HOST_CONTEXT_KIND_KEY = "_host_context_kind"

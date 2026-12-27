@@ -1377,7 +1377,7 @@ def test_a_max_whose_engine_is_replaced_before_its_create_was_not_sent(auto_max,
 
 
 @pytest.mark.parametrize("case", ["same_build", "another_build", "known_operation"])
-def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_checked_on(auto_max, monkeypatch, case):
+def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_checked_on(auto_max, native_setup, monkeypatch, case):
     """The reply to an Auto Max's create is lost, so its operation may stand. The gateway opened in its place repeats
     that create, with its idempotency key, only once a normal handshake proves the same build there: a recovery-only
     daemon of that build is the same outage, asked nothing, and the next normal one returns the one operation. Another
@@ -1385,10 +1385,13 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
     instead of giving way to its Low, and the round starts no new generation over it. Once the operation's id is known,
     reading it carries no body and goes on through any build (control)."""
     from ouroboros import loop_llm_call, loop_transport
+    from ouroboros.task_results import write_task_result
+    from tests._task_controls import running
 
     f, transport, reopened = auto_max, native.transport, []
-    monkeypatch.setattr(transport, "current_model_wait", lambda: SimpleNamespace(
-        tool_context=SimpleNamespace(task_id="task-one", is_direct_chat=False), control_reason=lambda: None))
+    root, _, _ = native_setup
+    write_task_result(root, "task-one", "running")
+    owner = running(SimpleNamespace(task_id="task-one", is_direct_chat=False), root, "task-one")
     monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_START_SEC", 0.001)
     monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_MAX_SEC", 0.001)
     _handshaken(f.gateway, f.descriptor)
@@ -1405,7 +1408,7 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
 
     monkeypatch.setattr(transport, "read_owned_gateway", reopen)
     if case == "another_build":
-        with pytest.raises(transport.ClaudexorModelError) as caught:
+        with owner, pytest.raises(transport.ClaudexorModelError) as caught:
             f.send()
         error = caught.value
         assert (error.code, error.problem["code"]) == ("model_outcome_unknown", "model_engine_replaced")
@@ -1415,7 +1418,8 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
             "_pending_transport_outcome": {"same_operation_recoverable": error.same_operation_recoverable}})
         assert len(reopened) == 1 and reopened[0].creates == reopened[0].reads == [] and f.states() == ["unresolved"]
     else:
-        hint, answer = f.send()
+        with owner:
+            hint, answer = f.send()
         assert answer["content"] == native.result()["message"]["content"] and not hint.rebound
         assert reopened[0].creates == [] and f.states() == ["settled"]
         if case == "same_build":

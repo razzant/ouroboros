@@ -388,6 +388,7 @@ def test_claude_code_s_answer_under_the_full_name_is_told_of_the_picture_it_rece
 def test_a_clip_whose_frame_went_to_an_unconfirmed_model_is_not_called_unopened(main_call, tmp_path, monkeypatch, tool, confirmed):
     """The frame went, and the reply does not say who read it: the clip it was cut from is as uncertain as a photo."""
     from ouroboros import attachment_access, attachment_access_rows
+    from tests.test_media_cut_provenance import _note_pending
 
     ctx, gateway, _controller, _events, _decide, _observations = main_call
     monkeypatch.setattr(transport, "model_sources", lambda **_kw: SOURCES)
@@ -410,8 +411,8 @@ def test_a_clip_whose_frame_went_to_an_unconfirmed_model_is_not_called_unopened(
             "url": "data:image/png;base64," + base64.b64encode(frame).decode()}, "_source_path": str(path),
             "_source_sha256": hashlib.sha256(frame).hexdigest()}]}]
     ctx.messages.extend([*rows, {"role": "user", "content": "What passes behind the glass?"}])
-    slot = SimpleNamespace(task_id="task-one", drive_root=ctx.drive_root, _attachment_files={clip: {
-        "path": clip, "sha256": "0" * 64, "kind": "video", "name": "clip.mp4", "n": 1}})
+    slot = SimpleNamespace(task_id="task-one", drive_root=ctx.drive_root)
+    _note_pending(slot, {"path": clip, "sha256": "0" * 64, "mime": "video/mp4"})
     assert _main_round(ctx)[0]
     assert base64.b64encode(frame) in gateway.uploaded_bytes[0]
     slot._usable_main_capture = loop.last_physical_attempt_capture()

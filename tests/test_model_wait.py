@@ -1400,7 +1400,7 @@ def test_call_can_decline_resource_wait_without_losing_task_binding(live_wait, c
 
 def test_declining_resource_wait_still_honors_owner_control(live_wait, monkeypatch):
     _root, transport, client, controller, events, _decide = live_wait
-    monkeypatch.setattr(controller, "control_reason", lambda: "finalize_requested")
+    monkeypatch.setattr(controller, "control_reason", lambda *, strict_current=False: "finalize_requested")
     with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
         args = ([{"role": "user", "content": "Respect Stop"}], MODEL)
         client.chat(*args, model_role="light", wait_for_resources=False)

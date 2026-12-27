@@ -73,11 +73,13 @@ def test_supervisor_route_wrapup_and_reprepare(executor, model, override, expect
 
 
 @pytest.mark.parametrize("executor", list(EXECUTORS))
-def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch, executor):
+def test_supervisor_binding_is_the_account_passed_to_transport(tmp_path, monkeypatch, executor):
     from ouroboros.llm import LLMClient
     from ouroboros.llm_claudexor_inputs import RECIPIENT_TARGET_KEY, request_account
-    from ouroboros.model_wait import operation_wait_scope
+    from ouroboros.model_wait import task_model_wait_scope
     from ouroboros.provider_models import parse_claudexor_model
+    from ouroboros.task_results import write_task_result
+    from ouroboros.usage_accounting import UsageScope, usage_scope
 
     transport_accounts = []
 
@@ -101,8 +103,10 @@ def test_supervisor_binding_is_the_account_passed_to_transport(monkeypatch, exec
         return client.chat(messages=[{"role": "user", "content": "toy"}], model=model, model_role=role,
                            model_account_override=pin)
 
-    wait = SimpleNamespace(overrides={}, control_reason=lambda: None)
-    with route_choice.live_route_scope(read_only_settings=SETTINGS), operation_wait_scope(wait):
+    write_task_result(tmp_path, "leaf", "running")
+    with (route_choice.live_route_scope(read_only_settings=SETTINGS),
+          usage_scope(UsageScope(drive_root=tmp_path, task_id="leaf", root_task_id="leaf")),
+          task_model_wait_scope(task={**task, "id": "leaf"}, drive_root=tmp_path, event_queue=None, worker_slot_held=False)):
         _, usage = send(CODEX)
         assert usage["model_role_route"] == {"role": ROLE, "model": CODEX, "use_local": False,
                                               "credential_profile_id": account}

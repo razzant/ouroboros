@@ -107,7 +107,7 @@ _REVIEW_SUBSTRATE_PATHS = frozenset({
     "ouroboros/config.py", "ouroboros/capability_evidence.py",
     "ouroboros/code_intelligence.py", "ouroboros/context_budget.py", "ouroboros/deadline_utils.py",
     "ouroboros/llm.py", "ouroboros/openrouter_attribution.py", "ouroboros/outcomes.py",
-    "ouroboros/platform_layer.py", "ouroboros/pricing.py", "ouroboros/provider_models.py",
+    "ouroboros/platform_layer.py", "ouroboros/platform_lock_stamp.py", "ouroboros/pricing.py", "ouroboros/provider_models.py",
     "ouroboros/preflight_runner.py", "ouroboros/review_seat_outcome.py", "ouroboros/review_wave.py", "ouroboros/review_dispatch.py",
     "ouroboros/test_evidence.py", "ouroboros/safe_test_supervisor.py",
     "ouroboros/review_execution.py", "ouroboros/review_execution_projection.py", "ouroboros/review_native_episode.py",
