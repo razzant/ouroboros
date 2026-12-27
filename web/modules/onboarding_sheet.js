@@ -94,6 +94,7 @@ export function createSheet({ root, steps, press, language }) {
     const chip = bindLanguageChip(root.querySelector('.sheet-lang'), language);
     let disposeFades = [bindScrollFade(body, { region: 'Setup step' }), bindScrollFade(said, { region: 'Setup status' })];
     let current = '';
+    let awake = false;  // once awake it says nothing else, whatever read still comes in
 
     // The white pill under the current step travels to the next one; its first place and a resize move it at once.
     function placePill(slide) {
@@ -107,6 +108,8 @@ export function createSheet({ root, steps, press, language }) {
     resized.observe(rail);
 
     function drawSign(name) {
+        if (awake && name !== 'awake') return;
+        awake = name === 'awake';
         const [ink, words] = MOODS[name] || MOODS.home;
         sign?.style.setProperty('--ink-tail', String(ink - TAIL));
         sign?.style.setProperty('--ink-head', String(Math.max(0, ink - HEAD)));

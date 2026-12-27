@@ -19,7 +19,9 @@ test('the sign sleeps, and its ink goes round the ring with the steps', async (t
     assert.deepEqual(seen.map(([words]) => words), ['Still asleep.', 'I can think now.', 'Waking up.', 'Almost there.', 'One press left.']);
     assert.ok(seen.every(([, ink], index) => !index || ink > seen[index - 1][1]), 'each step has more of it');
     assert.ok(!page.root.querySelector('.wizard-shell').hasAttribute('data-awake'), 'nothing but the receipt wakes it');
-    assert.equal(MOODS.awake[1], 'I’m awake.');
+    await page.press('next-btn');
+    page.env.sync();  // a read that was out when Start succeeded
+    assert.deepEqual(drawn()[0], MOODS.awake[1], 'awake, it says nothing else');
 });
 
 test('a late read repaints the words around a step and touches neither the body, the scroll nor the focus', async (t) => {
