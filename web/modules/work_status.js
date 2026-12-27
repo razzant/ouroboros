@@ -13,9 +13,12 @@
  */
 import { paintCardModel } from './card_model.js';
 import { noteRouting } from './model_routing.js';
+import { noteRun } from './helper_facts.js';
 import { memberWords } from './helper_words.js';
 import { adoptCardAttempt, selectCardAttempt } from './settled_card.js';
+import { ownLiveActionsEl } from './chat_render_batch.js';
 import { syncStandardRetry } from './standard_retry.js';
+import { onFace } from './tool_steps.js';
 import { catalogChrome, fmt, tr, tx } from './i18n.js';
 import { isTerminalTaskDetail, taskPresentation, taskTerminalPhase } from './log_events.js';
 import { startingStatus } from './host_starting_status.js';
@@ -28,7 +31,7 @@ import {
     ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_EARLIER, ACTION_STOP_NOW, REUSABLE_TASK_IDS,
     TASK_CONTROL_TRIGGER_LABEL, createTaskResumeButton, createTaskCloseButton, closeExpiredOffer, deadlineExpiredWord,
     hurryTaskAction, isRootTaskRow, openTaskControlMenu, openTaskControls, requestStop, requestStopAll, resumePending, resumeTaskAction,
-    taskCloseLabel, taskControlActions, taskControlBusy, taskResumeLabel,
+    helperStopLabel, taskCloseLabel, taskControlActions, taskControlBusy, taskResumeLabel,
 } from './task_control_menu.js';
 
 // A known outcome keeps its word's tone, its dot beside it (status_mark.js): Done and Done with warnings succeed (the
@@ -695,6 +698,7 @@ export function applyCardWorkViews(records, state) {
             subject = displayedMember(state.memberStates.get(id)) || UNKNOWN_MEMBER;
             if (subject.confirmed && record.censusPhase === 'unknown') record.parkedPhase = record.censusPhase = '';
             record.livePhaseAt = 0;  // the member's state now speaks for the card
+            noteRun(record, subject);
         }
         const view = child && subject ? projectedCardView(subject, true) : cardWorkView(work);
         // Before the look stores this view: a requeue is read against the view it replaces (task_phase_chip.js).
@@ -709,7 +713,7 @@ export function applyCardWorkViews(records, state) {
             if (setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary) || startChanged || said) {
                 changed = true;
                 record.paintMeta?.();  // its line's clock reads the chip, the attempt and the words it moved (chat_activity.js clockLabel)
-            }
+            } else if (onFace(record)) record.paintMeta?.();  // the time, tokens and price at its head move with every body
         }
     }
     return changed;
@@ -923,15 +927,34 @@ export function cardControls(state, taskId, work = state?.episodes?.get(String(t
         ...(close ? { close } : {}) };
 }
 
+const HELPER_CONTROLS = new Set(['wrap_up', 'stop']);
+/**
+ * What a helper's own card offers: the Wrap up and Stop the server states for this very task, and the Close of a deadline
+ * that passed. Its member state is the only right to them: an older server states none, a control of another task counts for
+ * nothing, and a failed read or an outage leaves no member state behind. Shaped as `cardControls`, so the one menu, its guard
+ * and its request paths serve both cards.
+ */
+export function memberOffer(state, record) {
+    const id = String(record?.groupId || ''), member = record?.isSubagent && !record.finished ? memberState(state, id) : null;
+    const controls = member?.confirmed ? list(member.controls).filter((control) => control?.target === id && HELPER_CONTROLS.has(control.action)) : [];
+    const close = member?.close_expired?.target === id ? member.close_expired.close_expired : '';
+    return { ...(controls.length && { work: { episode: { task_id: id }, controls }, menu: true }), close };
+}
+
 /**
  * The cards whose work offer (`cardControls` menu or resume) differs between two bodies' states. Their Stop… and
- * Resume are re-synced: a finished card whose work has left the body drops the Stop… an earlier body gave it.
+ * Resume are re-synced: a finished card whose work has left the body drops the Stop… an earlier body gave it. A helper's
+ * offer is compared by what it says: every body is a new object, and most of them only move its tokens.
  */
 export function changedOffers(records, before, after) {
+    const said = (state, record) => {
+        const { work, close } = memberOffer(state, record);
+        return [close, ...list(work?.controls).map(({ action }) => action)].join();
+    };
     return [...(records?.values?.() || [])].filter((record) => record?.root
         && (cardControls(before, record.groupId).work !== cardControls(after, record.groupId).work
             || before.attempts?.get(record.groupId) !== after.attempts?.get(record.groupId)
-            || memberState(before, record.groupId)?.close_expired !== memberState(after, record.groupId)?.close_expired));
+            || record.isSubagent && said(before, record) !== said(after, record)));
 }
 
 // An ordinal from the state body owns projection and menu continuity, never the
@@ -1023,8 +1046,13 @@ function openCardControls(anchor, record, read, { stop, afterAction }) {
     const stopOne = (target, action) => target === record.groupId && !record.finished ? stop(action) : requestStop(target, action);
     if (!work) return legacy ? openTaskControls(anchor, record.groupId, { canAct, afterAction,
         stop: action => stopOne(record.groupId, action), actions: cardMenuActions(null, record, activity, work, stopOnly) }) : null;
-    return openWorkControls(anchor, work, { cancelPending, canAct, afterAction, stopOne });
+    return openWorkControls(anchor, work, { cancelPending, canAct, afterAction, stopOne, note: leadsWork(record) ? HELPERS_STOP_TOO : '' });
 }
+
+// A Stop takes the whole tree under its task; on a helper's card only the helper itself is in sight.
+const HELPERS_STOP_TOO = 'Its own subagents stop too.';
+const leadsWork = (record) => record.isSubagent
+    && [...(record.subagentsEl?.querySelectorAll?.('.chat-live-card') || [])].some((card) => card.dataset.finished !== '1');
 
 let cardNameSeq = 0;
 
@@ -1035,7 +1063,7 @@ export function resayWorkControls(record) {
         const words = label();
         if (button.textContent !== words) button.textContent = words;
     };
-    say(record?.cancelRunBtn, () => tx(TASK_CONTROL_TRIGGER_LABEL));
+    say(record?.cancelRunBtn, () => (record.isSubagent ? helperStopLabel() : tx(TASK_CONTROL_TRIGGER_LABEL)));
     say(record?.resumeRunBtn, taskResumeLabel);
     say(record?.closeRunBtn, taskCloseLabel);
 }
@@ -1072,7 +1100,8 @@ export function syncCardControls(record, { read, actionsOf, stop, afterAction })
     } else if (!resume && record.resumeRunBtn) {
         record.resumeRunBtn.remove(); record.resumeRunBtn = null; changed = true;
     }
-    const existing = record.root.querySelector('[data-cancel-run]');
+    // The card's own button: the cards of its helpers, theirs with them, lie inside it.
+    const existing = ownLiveActionsEl(record)?.querySelector('[data-cancel-run]');
     if (!menu && (offer.work || !legacy)) {
         if (existing) { existing.remove(); changed = true; }
         record.cancelRunBtn = null;
@@ -1111,7 +1140,7 @@ export function syncCardControls(record, { read, actionsOf, stop, afterAction })
  * Through that read the menu keeps its Stop enabled and offers no second Resume (`resumePending`).
  */
 export function openWorkControls(anchor, work, { cancelPending = false, canAct = () => true, stopOne = requestStop,
-    afterAction = null, withResume = false } = {}) {
+    afterAction = null, withResume = false, note = '' } = {}) {
     const grouped = workControls(work);
     const actions = workMenuActions(grouped, { cancelPending,
         resume: withResume && !resumePending(grouped.resume) });
@@ -1119,7 +1148,7 @@ export function openWorkControls(anchor, work, { cancelPending = false, canAct =
     const stopAll = (targets, action) => requestStopAll(targets, action, { stopOne });
     const reconcile = afterAction ? () => afterAction(ACTION_RESUME) : null;
     return openTaskControlMenu(anchor, {
-        actions, pauseTarget: grouped.pause, busy: taskControlBusy(grouped.pause || work?.episode?.task_id), canAct,
+        actions, note, pauseTarget: grouped.pause, busy: taskControlBusy(grouped.pause || work?.episode?.task_id), canAct,
         afterAction: afterAction && ((action) => (action === ACTION_RESUME ? undefined : afterAction(action))),
         onAction: (action) => {
             const target = actionTarget(grouped, action);

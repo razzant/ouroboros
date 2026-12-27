@@ -888,7 +888,7 @@ function onMenuKeydown(event) {
  * Dismissing (outside click / Escape) continues the run. Selecting an item
  * closes the menu and invokes `onAction(actionId)`. `actions` (a work's controls,
  * work_status.js) replaces the card-state set; `pauseTarget` names Pause's task
- * when the anchor does not; `afterAction` runs once an item's effect settled.
+ * when the anchor does not; `afterAction` runs once an item's effect settled; `note` is a line under the items.
  * On a trigger marked `data-task-control-direct` a single offered action opens no menu: it runs at once, a stop
  * after `askConfirm` (the shared dialog) says yes.
  * @param {HTMLElement} anchor trigger element
@@ -899,7 +899,7 @@ function onMenuKeydown(event) {
  */
 export function openTaskControlMenu(anchor, {
     cancelPending = false, budgetPaused = false, wholeTree = true, resume = false, busy = false, canAct = () => true, onAction,
-    actions = null, pauseTarget = '', afterAction = null, askConfirm = openConfirmDialog,
+    actions = null, pauseTarget = '', afterAction = null, askConfirm = openConfirmDialog, note = '',
 } = {}) {
     closeTaskControlMenu();
     if (!anchor?.isConnected || !document.body) return null;
@@ -948,6 +948,10 @@ export function openTaskControlMenu(anchor, {
         });
         body.appendChild(item);
     }
+    if (note) {
+        body.appendChild(Object.assign(document.createElement('p'), { id: 'task-control-note', className: 'ui-menu-note', textContent: tx(note) }));
+        menu.setAttribute('aria-describedby', 'task-control-note');
+    }
     document.body.appendChild(menu);
     openMenu = menu;
     openTrigger = anchor;
@@ -984,6 +988,8 @@ export function openTaskControls(anchor, taskId, { activity = null, cancelPendin
 // (escalation only); on a trigger that names its single action that action is the trigger itself and a stop asks
 // first (openTaskControlMenu).
 export const TASK_CONTROL_TRIGGER_LABEL = 'Stop…';
+/** On a helper's own card, where the task's `Stop…` is another button. */
+export const helperStopLabel = () => tr('task.control.stop_one', 'Stop this one…');
 
 /** What a direct trigger (`data-task-control-direct="1"`) says for the actions it will offer: the one action's own
  *  name, else the menu's `Stop…`. */
