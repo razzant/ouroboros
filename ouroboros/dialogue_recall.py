@@ -642,7 +642,7 @@ def _reader(room: Optional[int], row: Mapping[str, Any], address: str) -> str:
     from ouroboros.chat_chain import context_address
 
     if room is None:  # no room shows it: its identity reads it
-        return f"memory_read(source_ref={json.dumps(context_address(dict(row)), sort_keys=True)})"
+        return f"memory_read(source_ref={json.dumps(context_address(row), sort_keys=True)})"
     return f'memory_read(rows=true, room_id="{room}", from="{address}", to="{address}")'
 
 
@@ -829,7 +829,7 @@ def row_signature(row: Mapping[str, Any], author: Mapping[str, Any], rooms: List
     ``rooms`` is where ``Showing`` shows the row now, ``labels`` a ``RoomLabelResolver``."""
     from ouroboros.chat_chain import format_address, row_address
 
-    address = row_address(dict(row))
+    address = row_address(row)  # the row, never a copy: a copied projection loses the stored body its address names
     where = ", ".join(room_label(row, chat, labels) for chat in rooms) or "no confirmed room"
     if rooms and address["chat_id"] not in rooms:
         where += f" (written in chat {address['chat_id']})"

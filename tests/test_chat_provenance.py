@@ -88,6 +88,36 @@ def test_the_plain_page_signs_every_row_as_the_words_search_does(tmp_path):
     assert expected[1].split("\n", 1)[0] + " · matched text" in found
 
 
+def test_the_address_a_history_read_prints_opens_its_row(tmp_path, monkeypatch):
+    """Also where the row names itself as its recorded context: every reader is shown that reference widened to the
+    row's exact address, while the heading and the ``read:`` pointer still carry the address of the row as it is stored."""
+    import re
+
+    from ouroboros import chat_chain, dialogue_store
+    from ouroboros.dialogue_recall import Showing, words_history
+    from ouroboros.dialogue_words import parse
+
+    plain = {"chat_id": 1, "direction": "in", "ts": "2026-10-01T00:00:00Z", "text": "Compare the plain report.", "source": "web"}
+    arrived = {**plain, "ts": "2026-10-01T00:01:00Z", "text": "Compare the arrived report.", "source": "presence:slack",
+               "context_source_ref": dict(chat_chain.ROW_CONTEXT)}
+    for row in (plain, arrived):
+        dialogue_store.append(tmp_path, "chat", row)
+    memory = Memory(tmp_path)
+
+    def opened(address):
+        row, found = chat_chain.resolve_row(tmp_path, address)
+        return row["text"] if row else found
+
+    for page in (memory.chat_history(count=5), memory.chat_history(count=5, search="report"),
+                 words_history(memory, parse(["report"]), room=None, filters={}, order="oldest")):
+        printed = re.findall(r"^row:\S+", page, re.MULTILINE)
+        assert [opened(address) for address in printed] == [plain["text"], arrived["text"]], page
+    monkeypatch.setattr(Showing, "rooms", lambda _self, _row: [])  # found where no room shows it: its own address reads it
+    page = words_history(memory, parse(["report"]), room=None, filters={}, order="oldest")
+    read = [json.JSONDecoder().raw_decode(rest)[0] for rest in page.split("read: memory_read(source_ref=")[1:]]
+    assert [opened(address) for address in read] == [plain["text"], arrived["text"]], page
+
+
 def test_a_damaged_host_fact_costs_the_page_no_other_row(tmp_path):
     from ouroboros import dialogue_store
 
