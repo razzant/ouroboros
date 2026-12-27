@@ -1,4 +1,6 @@
-"""Renewal timing assembly behind the admitted host port and its existing journal."""
+"""Journals how long the renewals of a live call took and how long its offers to speak waited.
+
+Renewal timing assembly behind the admitted host port and its existing journal."""
 import time
 
 from ouroboros.contracts.realtime import canonical_json

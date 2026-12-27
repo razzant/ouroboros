@@ -871,12 +871,12 @@ A status names who or what ends it; needed facts stay in their owning view. News
 inexactly) is the one toast, never a chip or row of its own; a place's state (a gap, an upgrade in progress) stays
 there. A toast announces news once: its words are read and selected and ignore presses, its visible
 keyboard-reachable × only hides it, an action (Open, a way back) is its own button under the words, and its time runs
-only while it shows whole, without hover or focus. The page's stack stands at the room's top corner, top right in a
-left-to-right interface, clears a docked room's sidebar and ends above a composer it crosses, scrolling there; a
-blocking surface (the document reader, a file dialog, the Model sheet) shows its own notices; the page's wait, their
-time held, behind it or where a notice's close and first line cannot fit. A toast wears the shared float
-material without a rim; its tone is its words' ink; its × is small and plain, no plate, in its top corner, one line of
-words centred on it, and under a finger the ×'s reach and the action's never meet.
+only while it shows whole, without hover or focus. The page's stack stands `--space-2` under the bar in view or a
+row it would cover (`noticesBelow`), right in an LTR interface, clears a docked room's sidebar and ends above a composer
+it crosses, scrolling there; a blocking surface (the document reader, a file dialog, the Model sheet) shows its own
+notices; the page's wait, their time held, behind it or where a notice's close and first line cannot fit. A toast wears
+the shared float material without a rim; its tone is its words' ink; its × is small and plain, no plate, in its top
+corner, one line of words centred on it, and under a finger the ×'s reach and the action's never meet.
 The problem, needed restart or unconfirmed outcome stays in its authoritative view (a card, Updates record or
 in-feed history edge) until it changes or the owner resolves it. Dismissing a notice hides it per browser,
 never its record (the Update indicator). A plain acknowledgement in
@@ -2983,6 +2983,13 @@ a wait card) and **Keep** (the fallback becomes the work's own choice). Amber en
 never on a timer here; nothing about it is written to the Main chat; the amber line carries no money figure (one money
 line per card; per-route spend is in Details).
 
+**Window panel.** `Window` in a task's card opens two pictures, Live and the Guide: side by side, or one below the
+other at a phone's width. Live says `Live` only while the capture confirmed it within 3 s, else its age. The Guide is
+a dated snapshot with a mark and the words to it. Take control asks first and names the app. While the person holds
+it, the same place says that they can type and offers Give back. The closed button adds `you have control` only for a
+hold that a read has confirmed; while that is open it says `check control`. A command that got no answer is called
+unknown; nothing repeats itself. A browser tab shows a note instead of the pictures.
+
 The compact meta line (`--text-secondary`, `tabular-nums`, with tool errors in `--status-error-fg`) names
 executor/model (roots: observed solve model, else agent model; a Claudexor route by its model; omitted on live roots
 while the model fact names it), duration, cost, exceptions (tool errors only under a chip that warns or fails;
@@ -3339,6 +3346,19 @@ instead, and let the status text carry the claim.
 ## 7. Onboarding density
 
 Accounts is the common connection surface for subscriptions and API keys. An API key is a §6 row of its provider (the built-in Default, then keys added with Add key): name and status, a meta line naming its roles, Test, its on/off and Remove (on Default it clears the key); an OpenAI key's API strip (Chat Completions · Responses; new keys start on Responses) is what Test uses. A compatible key's consent is one `.ui-checkbox`, “Continue via the compatible API without confirmation that history is preserved”, on its page and in setup's rows alike, unticked until given (the unidentified-gateway fork the owner delegated to a multi-model council consensus, 18–19.11.2026). It is offered by the key's saved facts (a private server that named no program), by a Test refused for want of it, and while one stands — a withdrawal pending Save stays visible and reversible — to be withdrawn. Only Settings notes the dated address and key observations, risk and admission. A named program needs no consent; a public address shows neither note nor box. A fresh check withholds its request for old Ollama (give the minimum version) or no identity where Ollama was seen; consent lifts neither. Typing another address clears the box and says saved facts do not apply. Test checks the draft, saves no draft or readiness and reports its own result with any server reason (a withheld request or a pass on an unnamed server warns). A consent the launch environment holds shows as given and withdraws from here. In setup, Back keeps the box as last shown and Start saves exactly that choice (untouched, what is stored), changing no other setting. A key whose last check found Ollama, or named no program at an address where Ollama was seen, asks on its page how long the model stays loaded after a reply: a select that starts at the server's own setting, its line saying what Ollama does by default and that a longer time keeps the model's memory in use. A role names its key; keys never rotate. Open sign-in link hands off to the current desktop, browser or Telegram host, keeping the wizard; Copy is separate. An unavailable host opener reports a retryable failure; a copy fallback says it copied, never an open.
+ChatGPT alone signs in by either of two ways, each one press from the other: its ordinary page, which comes back to the computer where Ouroboros runs, or a one-time code. The desktop app starts with the page. A browser, Docker and a phone start with the code, since nothing there proves the page could come back; there the press to the page says where the page works, and so does its link. The other way is offered once the engine has said which way the sign-in goes. The press withdraws the steps of the sign-in it cancels before the other starts; they come back only if that one is known to go on. The engine cannot tell a refused code from an unused one, so a shown code that signed nobody in says only that, or that it ran out, and where ChatGPT turns codes on; its page left unfinished says so too. Try again and the other way stand beside either, the engine's words behind Details; a sign-in that ended before its link or code came keeps the engine's reason in view.
+
+**In setup a key is tried as soon as it is typed in** (owner 25.12): once its value is finished (pasted, its field
+left, its API, region or plan changed, Continue pressed), never letter by letter and never for a key the install
+already holds, its provider gets the one short request a Test sends. The line under the field says `Checking…`, then
+`Works` or one sentence that names the cause, with Try again; it stands from the key's first letter, so nothing moves
+under the press that leaves the field. Only a key the provider itself calls wrong frames its field in red and holds
+Continue, whose reason is the same sentence; a press of Continue waits for an answer still out and then goes on by
+itself, or returns the focus to the refused key. No network, no answer, a limit, no credits or a provider that is down
+is said and lets go on, and Summary says it again in place of “configured”. “Configured” stands for access that answered
+or was saved. Where the install sends a provider's key to an address of its own, or keeps that key switched off, setup asks
+nothing by itself: a Test in Settings does.
+
 Models and Agents edit assignments; connections widen choices. Wizard proposals replace only untouched roles in place; edits keep their input, focus and selection. Apply confirms Max output tokens for the displayed route. A route change keeps typed values for their original route until edited again. For an unconfirmed source, setup disables the maximum and Apply and points to Settings › Models after Start. Context window stays editable. Each role shows its choice and opens a compact Source / Model / Account row (§7 "Settings"). Setup names the role's job below it (contract note, Fallback order), never on hover. Only Settings shows `model_roles.MAIN_FOLLOW_NOTE` under Main before Save. A model suggestion and the line under a role show the catalog's
 published price per 1M tokens where it states a whole one the role pays (not on Fast or Flex), never sorting or
 filtering the list; an entry priced only for text off-peak says `Estimated for text, off-peak · USD only`, no
@@ -3478,7 +3498,8 @@ The seven wizard steps are Accounts, Models, Choose access, Consciousness, Skill
 Consciousness and Skills only where setup offers them. Codex is the
 recommended start without an API key; other connections name their capability.
 Signed in reports authentication, not execution, independently of model-source and suggestion reads. Accounts names pending, failed or partial reads and offers a
-contextual Retry that keeps the fields. Connected accounts the engine names as agents only read
+contextual Retry that keeps the fields. Accounts that could not be read are said once, above the rows, with Try again beside it;
+an engine nobody has started, or one still starting, failed no read and offers none. Connected accounts the engine names as agents only read
 what they can run and what Ouroboros itself still needs beside Continue, and a healthy read then has
 no Retry. A known model source allows
 Continue and manual model entry even when its inventory or automatic suggestions
@@ -3618,13 +3639,13 @@ mark of its source and `Source · how it pays`, and a chevron; one line under th
 running work. The source's mark is its one picture: no tile, globe or glyph of its own stands beside the value. A
 role of a list (Other work) is a row: its name over what it does, its value at the end.
 
-**No page-wide Save, no page draft.** Switches (even in lists), strips and choices write on press; text on blur.
-Show `Saved`, and for non-secrets the prior value and `Undo`. Repeat Remove's warning of a copy elsewhere even
-if a read replaces a lost reply. Name delays as the server does: next model call or wake, new tasks (and next
+**No page-wide Save, no page draft.** Switches (even in lists), strips and choices write on press; text on blur;
+Escape drops it. Show `Saved`, and for non-secrets the prior value and `Undo`. Repeat Remove's warning of a copy
+elsewhere even after a lost reply. Name delays as the server does: next model call or wake, new tasks (and next
 owned Claudexor start), app or local model restart. Pending restart shows both values. Refusal keeps text and
 says why. Ask before raising Access, lowering Safety, opening to the network, enabling automatic grants,
 updating the local runtime past the verified version or removing. Multi-field editors, whole lists (§5 “List
-editors”) and the owner's rules keep their own Save.
+editors”) and Your rules keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
 Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this
@@ -4219,12 +4240,11 @@ it; another page keeps it too (a return says whether the file changed meanwhile)
 In Telegram's fullscreen Telegram draws its own Back (or Close) and its ⌄ ··· in a row under the status bar. As on the
 Mac, where a room's bar stands level with the traffic lights, a room's bar is that row (owner 11.11 «шапка управления
 кривовата», 15.11 «просто передвинуть кнопки эти наверх», 17.11 1A): it starts under the status bar, takes the row's
-height, keeps clear of Telegram's two controls and centres its capsules on theirs, at the composer's height with the
-touch reach. Telegram reports the row's height but not its controls' widths, so the bar keeps a reserve for each
+height (a finger's if reported less or not at all), clears Telegram's two controls and centres its capsules on theirs,
+at the composer's height with the touch reach. Telegram reports no control widths: the bar keeps a reserve for each
 (`html[data-telegram-back]` says whether Telegram draws its Back or its Close, `web/modules/host_telegram.js`). The
-status word shows where it fits; Main's title shows whole or not at all, as the word does, so a narrow phone may
-show the status mark alone (from 360 px; at 320 px even the mark is cut). `Starting…`, with no mark, keeps its start
-before a Project's name. The consciousness chip
+status word and Main's title each show whole or not at all: a narrow phone may show the mark alone (from 360 px;
+at 320 px it is cut too). `Starting…`, with no mark, keeps its start before a Project's name. The consciousness chip
 becomes a row of the work list (below). The room's and the drawer's × give way to Telegram's Back, which closes them
 (both are layers). The work list and consciousness sheet hang below at page width. Typing keeps the same row.
 

@@ -101,6 +101,21 @@ function draw(rows, ctx = {}) {
             await settle();
         },
         async press(target) { await container.fire('click', { target }); await settle(); },
+        /** Words typed and not left yet. */
+        async write(input, text) { input.focus(); input.value = text; await container.fire('input', { target: input }); },
+        /** One press of Escape in a field; true: the row spent it, so nothing behind the row hears it (layers.js). */
+        async escape(input) {
+            let spent = false;
+            await container.fire('keydown', { target: input, key: 'Escape', preventDefault: () => { spent = true; } });
+            return spent;
+        },
+        /** The field is left for good. An engine may take the text put back for a change and say so first. */
+        async leave(input, { change = true } = {}) {
+            if (change) await container.fire('change', { target: input });
+            globalThis.document.activeElement = globalThis.document.body;
+            await container.fire('focusout', { target: input, relatedTarget: null });
+            await settle();
+        },
     };
 }
 
@@ -354,6 +369,115 @@ test('a refusal keeps the typed text and says the server\'s sentence; a value re
     await view.type(TOTAL, 'abc');
     assert.equal(view.line(TOTAL), 'Не сохранено. Введите число от 0.01.');
     assert.equal(sinceWords({ state: 'refused', message: 'quill refused it' }, true).text, 'Не сохранено. quill refused it. Новое ещё не сохранено.');
+});
+
+test('Escape puts the saved value back into the field being changed and sends nothing; the next Escape is the page’s', async (t) => {
+    const { server, view } = await start(t, [TOTAL, ROUNDS, CHECKER, SECRET]);
+    for (const [row, typed, saved] of [[TOTAL, '2500', '200'], [ROUNDS, '15', ''], [CHECKER, 'model-b', 'model-a'], [SECRET, 'sk-new', '']]) {
+        const input = view.field(row);
+        input.focus();
+        assert.equal(await view.escape(input), false, `${row.id}: a field nobody typed in leaves the press to the page`);
+        await view.write(input, typed);
+        assert.equal(await view.escape(input), true, row.id);
+        assert.deepEqual([input.value, input.dataset.settingDirty, view.line(row)], [saved, undefined, ''], row.id);
+        assert.equal(await view.escape(input), false, `${row.id}: spent once`);
+        await view.leave(input);
+        assert.deepEqual([input.value, view.line(row)], [saved, ''], `${row.id}: left as it stood`);
+    }
+    assert.equal(view.container.querySelector('[data-setting-no-limit]').getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(server.posts, []);
+    // A better value typed after it is saved on leaving, as ever; and what a save said is nothing to take back.
+    const total = view.field(TOTAL);
+    await view.write(total, '2500');
+    await view.escape(total);
+    await view.write(total, '250');
+    await view.leave(total);
+    assert.equal(await view.escape(total), false);
+    assert.deepEqual([server.posts, view.line(TOTAL)], [[{ TOTAL_BUDGET: 250 }], 'Saved · was 200 · Undo']);
+    await view.write(total, '2500');
+    await view.write(total, '250');
+    assert.equal(await view.escape(total), false, 'typed back by hand, nothing is left to take back');
+    // A word an input method is still composing is that method's Escape.
+    await view.write(total, '260');
+    await view.container.fire('keydown', { target: total, key: 'Escape', isComposing: true, preventDefault: () => assert.fail('spent') });
+    assert.equal(total.value, '260');
+    // The field left, a value filled in at once (a password manager says no more than `change`) is a change again.
+    await view.escape(total);
+    await view.leave(total);
+    total.value = '300';
+    await view.container.fire('change', { target: total });
+    await settle();
+    assert.deepEqual(server.posts.slice(1), [{ TOTAL_BUDGET: 300 }]);
+});
+
+test('Escape takes a refused text back with its reason, typed over or not', async (t) => {
+    let paints = 0;
+    const { server, view } = await start(t, [TOTAL], { ctx: { onPaint: () => { paints += 1; } } });
+    const input = view.field(TOTAL);
+    for (const over of [null, 'abcd']) {
+        await view.type(TOTAL, 'abc');
+        assert.deepEqual([input.value, view.line(TOTAL)], ['abc', 'Not saved. Enter a number, 0.01 or more.']);
+        if (over) await view.write(input, over);
+        paints = 0;
+        assert.equal(await view.escape(input), true);
+        assert.deepEqual([input.value, view.line(TOTAL), paints], ['200', '', 1], 'the saved value, never the text refused before; the row is painted once');
+        await view.leave(input);
+    }
+    await view.type(TOTAL, 'abc');
+    await view.escape(input);
+    view.bound.dispose();
+    const again = draw([TOTAL]);
+    assert.deepEqual([again.field(TOTAL).value, again.line(TOTAL), server.posts], ['200', '', []], 'nothing of it comes back with the page');
+});
+
+test('a text whose save got no answer may be saved: Escape leaves it and its words alone until it is typed over', async (t) => {
+    const { server, view } = await start(t, [TOTAL]);
+    const input = view.field(TOTAL);
+    server.answers.push(() => response({ error: 'The save did not answer in time.', saved: null }, 503));
+    await view.type(TOTAL, '250');
+    assert.deepEqual([await view.escape(input), input.value, view.line(TOTAL)], [false, '250', 'Not confirmed yet']);
+    await view.write(input, '2500');
+    assert.deepEqual([await view.escape(input), input.value, server.posts.length], [true, '200', 1], 'what the last read shows');
+});
+
+test('Escape in one bound of a pair keeps the other: its text and its reason, which nothing sends again, and its write on the way', async (t) => {
+    const { server, view } = await start(t, [WAKE]);
+    const [shortest, longest] = view.container.querySelectorAll('[data-setting-control]');
+    const shown = () => [shortest.value, longest.value, view.line(WAKE)];
+    const commit = async (input, text) => { await view.write(input, text); await view.container.fire('change', { target: input }); await settle(); };
+    await view.write(longest, '4000');
+    assert.equal(await view.escape(longest), true);
+    await view.leave(longest);
+    assert.deepEqual([shown(), server.posts], [['1800', '3600', ''], []]);
+
+    const above = () => response({ error: 'The shortest wait is above the longest.', saved: false }, 400);
+    server.answers.push(above);
+    await commit(shortest, '5000');
+    const refused = ['5000', '3600', 'Not saved. The shortest wait is above the longest.'];
+    longest.focus();
+    assert.deepEqual([await view.escape(longest), shown()], [false, refused], 'the refused text is not in this field');
+    await view.write(longest, '6000');
+    assert.equal(await view.escape(longest), true);
+    assert.deepEqual(shown(), refused, 'the refused bound says again why it is not saved');
+    assert.equal(await view.escape(longest), false, 'this field holds nothing more');
+    await view.leave(longest, { change: false });
+    assert.deepEqual([shown(), server.posts.length], [refused, 1], 'and leaving the row sends nothing');
+    shortest.focus();
+    assert.equal(await view.escape(shortest), true);
+    await view.leave(shortest);
+    assert.deepEqual([shown(), server.posts.length], [['1800', '3600', ''], 1], 'and is taken back in its own field');
+
+    const gate = deferred();
+    server.answers.push((body) => gate.promise.then(() => server.save(body)));
+    await commit(shortest, '2400');
+    await view.write(longest, '9');
+    await view.escape(longest);
+    await view.write(shortest, '24000');
+    assert.equal(await view.escape(shortest), true);
+    assert.deepEqual(shown().slice(0, 2), ['2400', '3600'], 'what is on its way to the server is no draft');
+    gate.resolve();
+    await view.leave(shortest);
+    assert.deepEqual([server.posts.at(-1), server.posts.length, shown().slice(0, 2)], [{ [WAKE_MIN]: 2400 }, 2, ['2400', '3600']]);
 });
 
 test('the model concurrency row refuses a fraction and accepts zero, negative and positive whole numbers, and a blank', async (t) => {

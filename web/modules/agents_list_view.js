@@ -15,6 +15,7 @@ import { DEFAULT_API_PROVIDER, connectionParts, routeModelFields } from './route
 import { outcomeLine, setButtonBusy } from './settings_controls.js';
 import { isRestoringFocus } from './scroll_fade.js';
 import { modelTariffText, rowIdentity, rowStatus } from './subagent_status_primitives.js';
+import { noticesBelow } from './toast.js';
 import { revealNewRow } from './ui_helpers.js';
 import { setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
@@ -573,8 +574,10 @@ export function createReviewersChoice({ state, host, paint, write, release = () 
         };
         const stop = observeLayout(bar.ownerDocument?.defaultView, [bar], measure);
         measure();
+        const releaseNotices = noticesBelow(bar, { flow: true });  // pinned under the page's bar, it keeps Cancel and Save clear of a notice
         sized = { bar, measure, stop: () => {
             stop();
+            releaseNotices();
             level.style.removeProperty('--agents-choice-h');
             // A redraw puts the scroll back before its new bar has the answer: until then the list stays as long as it was.
             if (!choice.open) level.style.removeProperty('--agents-choice-room');

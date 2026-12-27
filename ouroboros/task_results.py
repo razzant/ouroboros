@@ -1,4 +1,4 @@
-"""Helpers for durable task result/status files."""
+"""Writes a task's record: merges a status or result into it, keeps an ended task ended and finds its root and parent."""
 
 from __future__ import annotations
 

@@ -24,6 +24,7 @@ import pytest
 
 from ouroboros import delegate_activity, delegate_progress
 from ouroboros.gateway.history import make_chat_history_endpoint
+from ouroboros.gateways.claudexor_run_events import RunEvent, RunEventsRead
 from ouroboros.subagent_messages import delegated_activity_meta
 from ouroboros.utils import truncate_within_limit
 from supervisor import events_chat_delivery, message_bus
@@ -219,7 +220,7 @@ def test_an_abandon_read_after_its_draft_marks_it_from_the_later_record(tmp_path
     marked, = _read(ctx, daemon, gateway, 2, 4, after=2)
     assert draft["parts"][0]["speech"]["op"] == "fragment" and "speech_abandoned" not in draft
     assert marked["parts"] == [] and marked["speech_abandoned"] == [{"actor": "claude/a01", "key": K1, "seq": 3}]
-    assert delegate_activity._memo("child", "run-1").drafts["claude/a01"] == (K1, None, 2, None), "ended, nothing to skip"
+    assert delegate_activity._memo("child", "run-1").drafts["claude/a01"] == {K1: (None, 0, 0)}, "ended, nothing to skip"
 
 
 ANSWER = "Fixed the duplicate posts; all 15 import tests pass."
@@ -810,3 +811,333 @@ def test_the_engines_journal_through_the_wait_bus_and_history(subtests, tmp_path
             for rows in _delivered(tmp_path, monkeypatch, frames):
                 assert [row["delegated_activity"] for row in rows] == activities
             assert _retained(tmp_path, activities) == journal.raw
+
+
+# -- a text naming the drafts it joins (Claude's citations mode) -------------------------------
+
+def _joins(seq, text, names, *, actor=CLAUDE):
+    """The CLI's one frame for a run of text blocks that no key completes, as the engine names that run."""
+    event = _harness(seq, "message", text=text, actor=actor)
+    event["payload"]["payload"] = {"joined_speech_keys": names}
+    return event
+
+
+def named_journal():
+    """The recorded ``joined`` journal as the pinned adapter writes it: each joined frame also names the drafts since the
+    last one. Derived here (the recording predates the field) from the stream the adapter's own test normalizes."""
+    journal, run = engine_journal("joined"), []
+    for event in journal.events:
+        payload = event["payload"]
+        if payload.get("speech"):
+            run = list(dict.fromkeys([*run, payload["speech"]["key"]]))
+        elif payload.get("type") == "message" and not payload.get("final"):
+            payload["payload"], run = {"joined_speech_keys": run}, []
+    lines = [json.dumps(event, ensure_ascii=False, separators=(",", ":")) for event in journal.events]
+    return SimpleNamespace(events=journal.events, lines=lines, raw="".join(line + "\n" for line in lines).encode(),
+                           answer=journal.answer)
+
+
+def _read_in(tmp_path, steps, *, restart=None, **lost):
+    """Every record of a journal revealed in ``steps``, one read each; ``restart`` forgets the process before that step."""
+    delegate_activity.reset_process_memo()
+    daemon, records, after = Lossy(steps, **lost), [], 0
+    gateway, ctx = _gateway(daemon), _ctx(tmp_path, [])
+    for step, events in enumerate(steps, start=1):
+        if step == restart:
+            delegate_activity.reset_process_memo()
+        records += _read(ctx, daemon, gateway, step, events[-1]["seq"], after=after)
+        after = events[-1]["seq"]
+    assert all(delegated_activity_meta(record, task_id="child") == record for record in records)
+    return records
+
+
+def _printed(records):
+    """The executor's words in the order the frame log prints them, without the typed answer's own line."""
+    return "".join(line.partition(": ")[2] for record in records for line in _speech_lines(record) if "(answer)" not in line)
+
+
+def _joined_texts(records):
+    return [(part["text"], part["speech"]["joined"]) for record in records for part in record["parts"]
+            if "joined" in part.get("speech", {})]
+
+
+def _reads_once(journal, records):
+    """However the polls cut it: two utterances and the answer, each word printed once, every line retained."""
+    keys = [event["payload"]["speech"]["key"] for event in journal.events if event["payload"].get("speech")]
+    assert _joined_texts(records) == [("Part one. Part two.", keys[:2]), ("Done.", keys[2:3])]
+    assert _printed(records) == "Part one. Part two.Done."
+    parts = [part for record in records for part in record["parts"] if part["kind"] == "message"]
+    assert [part["text"] for part in parts if not part.get("speech")] == ["Done."] and parts[-1]["final"] is True, \
+        "only the typed answer is outside a keyed utterance"
+    for joined in (part for part in parts if "joined" in part.get("speech", {})):
+        earlier = "".join(part["text"] for part in parts if part.get("speech", {}).get("op") == "fragment"
+                          and part["speech"]["key"] in joined["speech"]["joined"])
+        assert earlier == joined["text"][:joined.get("carried", 0)], \
+            "a draft an earlier record read stays there; one read with its joined text gives it its place"
+    for record in records:
+        card = delegate_activity.card_text(record, 650)
+        assert max(card.count(words) for words in ("Part one.", " Part two.")) <= 1, card
+
+
+def test_a_named_joined_text_and_its_drafts_read_once_however_the_polls_cut_them(tmp_path):
+    journal = named_journal()
+    for cuts in _splits(len(journal.events)):
+        delegate_activity.reset_process_memo()
+        root, daemon, records, after = tmp_path / ("cut-" + "-".join(map(str, cuts))), Verbatim(journal, cuts), [], 0
+        gateway, ctx = _gateway(daemon), _ctx(root, [])
+        for step, bound in enumerate(daemon.bounds, start=1):
+            daemon.revealed = step
+            records += _records(ctx, gateway, bound, after=after, run_id=daemon.run_id)
+            after = bound
+        _reads_once(journal, records)
+        assert _retained(root, records) == journal.raw, "both forms of the words stay in the source, byte for byte"
+        assert all(delegated_activity_meta(record, task_id="child") == record for record in records)
+
+
+def test_the_named_journal_reads_once_live_on_the_bus_stored_and_from_history(tmp_path, monkeypatch):
+    journal = named_journal()
+    frames = _waited(tmp_path, monkeypatch, Verbatim(journal, (2, 3, 8)))      # the page's sequence, part by part
+    activities = [frame["progress_meta"]["delegated_activity"] for frame in frames]
+    _reads_once(journal, activities)
+    assert [frame["text"].count("(complete as streamed above)") for frame in frames] == [0, 0, 1, 1]
+    for rows in _delivered(tmp_path, monkeypatch, frames):
+        assert [row["delegated_activity"] for row in rows] == activities
+
+
+RUN = [_said(1, "Part one.", K1, "fragment"), _said(2, " Part two.", K2, "fragment")]
+WHOLE, OTHER = "Part one. Part two.", "claude:ses-2:1:0"
+
+
+@pytest.mark.parametrize("events", [
+    # In these three the words are right, so only the order of the keys refuses the text.
+    pytest.param([_said(1, "Again.", K1, "fragment"), _said(2, "Again.", K2, "fragment"), _joins(3, "Again.Again.", [K2, K1])],
+                 id="other-order"),
+    pytest.param([*RUN, _joins(3, "Part one.", [K1])], id="run-half-named"),
+    pytest.param([*RUN, _said(3, " Part three.", K3, "fragment"), _joins(4, "Part one. Part three.", [K1, K3])],
+                 id="one-inside-unnamed"),
+    pytest.param([*RUN, _joins(3, WHOLE, [OTHER, K1, K2])], id="key-never-seen"),
+    pytest.param([*RUN, _joins(3, "Part one. Part 2.", [K1, K2])], id="other-words"),
+    pytest.param([RUN[0], _harness(2, "message", text="A sub-agent's words."), _said(3, " Part two.", K2, "fragment"),
+                  _joins(4, WHOLE, [K1, K2])], id="unkeyed-words-inside"),
+    pytest.param([*RUN, _harness(3, "message", text="Other words."), _joins(4, WHOLE, [K1, K2])], id="unkeyed-words-after"),
+    pytest.param([RUN[0], _said(2, "Another session.", OTHER, "fragment"), _said(3, " Part two.", K2, "fragment"),
+                  _joins(4, WHOLE, [K1, K2])], id="sessions-interleaved"),
+    pytest.param([RUN[0], _said(2, " Part two.", K2, "fragment", actor=("claude", "a02")), _joins(3, WHOLE, [K1, K2])],
+                 id="other-actor"),
+    pytest.param([*RUN, _abandoned(3, K2), _joins(4, WHOLE, [K1, K2])], id="abandoned"),
+    pytest.param([_said(1, "Part one.", K1, "complete"), _said(2, " Part two.", K2, "fragment"), _joins(3, WHOLE, [K1, K2])],
+                 id="already-complete"),
+    *(pytest.param([*RUN, _joins(3, WHOLE, names)], id=f"names-{index}")
+      for index, names in enumerate(([], None, K1, {K1: 1}, 2, [K1, None], [[K1], K2]))),
+])
+def test_a_joined_text_without_whole_proof_leaves_every_word_as_it_was_read(tmp_path, events):
+    """One read or one per event: each message stays its own part with its own words, and none is called a repeat."""
+    said = [(event["payload"].get("speech"), event["payload"]["text"]) for event in events
+            if event["payload"]["type"] == "message"]
+    for index, steps in enumerate(([events], [[event] for event in events])):
+        parts = [part for record in _read_in(tmp_path / str(index), steps) for part in record["parts"]]
+        assert [(part.get("speech"), part["text"]) for part in parts] == said
+        assert not any({"joined", "carried", "updated"} & part.keys() for part in parts)
+
+
+@pytest.mark.parametrize("steps,lost", [
+    pytest.param([[RUN[0], _tool(2), _said(3, " Part two.", K2, "fragment"), _joins(4, WHOLE, [K1, K2])]], {"missing": [2]},
+                 id="gap-in-one-read"),
+    pytest.param([[RUN[0]], [_tool(2), _said(3, " Part two.", K2, "fragment")], [_joins(4, WHOLE, [K1, K2])]],
+                 {"unreadable": [2]}, id="gap-between-reads"),
+    pytest.param([[RUN[0]], [RUN[1]], [_joins(3, WHOLE, [K1, K2])]], {"restart": 3}, id="restart"),
+    pytest.param([[RUN[0]], [_said(2, " More.", K1, "fragment")], [_joins(3, " More.", [K1])]], {"restart": 3},
+                 id="restart-inside-a-draft"),
+])
+def test_a_joined_text_whose_drafts_did_not_all_pass_here_stays_beside_them(tmp_path, steps, lost):
+    records = _read_in(tmp_path, steps, **lost)
+    joined = steps[-1][-1]["payload"]["text"]
+    assert _joined_texts(records) == [] and records[-1]["parts"][-1]["text"] == joined
+    assert "speech" not in records[-1]["parts"][-1] and "carried" not in records[-1]["parts"][-1]
+    assert joined in delegate_activity.progress_text(records[-1]), "text readers keep every word too"
+
+
+def test_a_repeated_joined_frame_and_a_later_run_stay_their_own_utterances(tmp_path):
+    """The run is named once: its second copy joins nothing, whatever it names, and the next run starts afresh. A frame
+    naming only the latest drafts joins those and leaves the earlier one a draft; a delta after it has no key left and
+    stays its own words."""
+    events = [*RUN, _joins(3, WHOLE, [K1, K2]), _joins(4, WHOLE, [K1, K2]), _joins(5, " Part two.", [K2]),
+              _said(6, "Earlier.", K3, "fragment"), _said(7, "Later.", K4, "fragment"), _joins(8, "Later.", [K4]),
+              _harness(9, "message", text=" And more.", delta=True), _tool(10)]
+    for index, steps in enumerate(([events], [[event] for event in events])):
+        records = _read_in(tmp_path / str(index), steps)
+        assert _joined_texts(records) == [(WHOLE, [K1, K2]), ("Later.", [K4])]
+        unkeyed = [part["text"] for record in records for part in record["parts"] if "speech" not in part]
+        assert unkeyed == [WHOLE, " Part two.", " And more."]
+        assert _printed(records) == WHOLE + WHOLE + " Part two." + "Earlier.Later. And more."
+
+
+def test_a_joined_text_takes_its_drafts_place_in_their_own_read_and_moves_nothing_else(tmp_path):
+    """Read together with its drafts, the text stands where the first of them began. Another attempt's block of the same
+    key, the problem, the thinking, the counted call and equal words no key names keep their places and their seqs."""
+    events = [_harness(1, "message", text="Reading the feed."), _said(2, "Part one.", K1, "fragment"),
+              _said(3, "Another attempt.", K2, "fragment", actor=("claude", "a02")), _tool(4),
+              _harness(5, "tool_result", tool={"name": "Bash", "status": "error", "error_summary": "exit 1"}),
+              _harness(6, "thinking", text="The feed renamed it."), _said(7, " Part two.", K2, "fragment"),
+              _joins(8, WHOLE, [K1, K2]), _harness(9, "message", text=WHOLE)]
+    record, = _read_in(tmp_path, [events])
+    assert [(part["kind"], part["actor"], part["text"], part["seq"], part.get("last_seq")) for part in record["parts"]] == [
+        ("message", "claude/a01", "Reading the feed.", 1, 1), ("message", "claude/a01", WHOLE, 2, 8),
+        ("message", "claude/a02", "Another attempt.", 3, 3), ("problem", "claude/a01", "exit 1", 5, None),
+        ("thinking", "claude/a01", "The feed renamed it.", 6, 6), ("message", "claude/a01", WHOLE, 9, 9)]
+    assert _joined_texts([record]) == [(WHOLE, [K1, K2])] and not {"omitted", "speech_omitted"} & record.keys()
+    assert record["technical"]["seqs"] == [[4, 4]]
+    assert [json.loads(line) for line in _retained(tmp_path, [record]).decode().splitlines()] == events, \
+        "the drafts it stands for stay in the source"
+
+
+def test_a_streamed_block_is_remembered_by_digest_and_lengths_and_only_the_latest_of_a_run(tmp_path, monkeypatch):
+    """However long a run streams, none of its words stay here, and past the bound its earliest block goes: a text naming
+    that block is unproven and stays as it was read."""
+    _read_in(tmp_path / "held", [[RUN[0]], [_said(2, " Part", K2, "fragment")], [_said(3, " two.", K2, "fragment")]])
+    held = delegate_activity._memo("child", "run-1").drafts["claude/a01"]
+    assert {key: (digest.digest(), chars, shown) for key, (digest, chars, shown) in held.items()} == {
+        K1: (hashlib.sha256(b"Part one.").digest(), 9, 9), K2: (hashlib.sha256(b" Part two.").digest(), 10, 10)}
+    monkeypatch.setattr(delegate_activity, "_MAX_CUTS", 2)
+    run = [*RUN, _said(3, " Part three.", K3, "fragment")]
+    for names, proven in (([K1, K2, K3], False), ([K2, K3], True)):
+        text = "".join(event["payload"]["text"] for event in run[-len(names):])
+        records = _read_in(tmp_path / str(len(names)), [run, [_joins(4, text, names)]])
+        assert _joined_texts(records) == ([(text, names)] if proven else []) and records[-1]["parts"][0]["text"] == text
+
+
+@pytest.mark.parametrize("joined", [False, True], ids=["own-complete", "joined"])
+def test_the_frame_log_goes_on_from_the_first_words_it_did_not_show_whole(tmp_path, joined):
+    """The middle piece passes a line's bound, so the complete text is printed from there, after the words shown whole."""
+    middle = " " + "w" * 700
+    text = f"the{middle} cat"
+    end = _joins(4, text, [K1]) if joined else _said(4, text, K1, "complete")
+    records = _read_in(tmp_path, [[_said(1, "the", K1, "fragment")], [_said(2, middle, K1, "fragment")],
+                                  [_said(3, " cat", K1, "fragment"), end]])
+    part, = records[-1]["parts"]
+    assert (part["text"], part["speech"]["op"], part["carried"]) == (text, "complete", len("the"))
+    assert f"claude · a01 (continued, complete): {truncate_within_limit(text[len('the'):], 600)}" in \
+        delegate_activity.progress_text(records[-1])
+
+
+@pytest.mark.parametrize(("before", "drafts", "errors", "line"), [
+    pytest.param([], ["A", "B"], 39, "(complete as streamed above)", id="cut-below-them"),       # one error is left out
+    pytest.param(["n" * 550] * 3, ["A", "w" * 500], 0, f"(continued, complete): {'w' * 500}", id="cut-in-the-second"),
+    pytest.param([], ["A", " ", "B"], 0, "(complete as streamed above)", id="blank-between"),
+])
+def test_a_joined_text_prints_again_only_what_no_earlier_line_showed_whole(tmp_path, before, drafts, errors, line):
+    """A frame past its bound still showed the messages that stand whole above the cut; a blank draft has no line to show."""
+    first = [_harness(1 + index, "message", text=text) for index, text in enumerate(before)]
+    first += [_said(len(first) + 1 + index, text, key, "fragment") for index, (text, key) in enumerate(zip(drafts, (K1, K2, K3)))]
+    first += [_harness(len(first) + 1 + index, "tool_result", tool={"name": "Bash", "status": "error", "error_summary": "e" * 25})
+              for index in range(errors)]
+    streamed, done = _read_in(tmp_path, [first, [_joins(len(first) + 1, "".join(drafts), [K1, K2, K3][:len(drafts)])]])
+    frame, whole = delegate_activity.progress_text(streamed), delegate_activity.progress_text({**streamed, "omitted": {}})
+    assert ("OMISSION NOTE" in frame, "OMISSION NOTE" in whole) == (bool(before or errors), bool(before)), \
+        "the control: the note on the error left out is what takes the first of these frames past its bound"
+    assert _speech_lines(done) == [f"claude · a01 {line}"]
+
+
+def _cited(count, first=1):
+    """A cited report's shape: ``count`` short blocks from seq ``first``, 300 code points each, their keys and joined text."""
+    pieces = [f"[{index:03}] " + "w" * 294 for index in range(count)]
+    keys = [f"claude:ses-1:5:{index}" for index in range(count)]
+    return [_said(first + i, piece, key, "fragment") for i, (piece, key) in enumerate(zip(pieces, keys))], keys, "".join(pieces)
+
+
+def test_a_long_joined_text_is_shown_whole_beside_the_answer_streamed_or_read_at_once(tmp_path):
+    """Its 13 500 code points pass an ordinary preview, which would cut it and hide words of the drafts it stands for."""
+    drafts, keys, text = _cited(45)
+    ends = [_joins(46, text, keys), _final(47, text)]
+    for name, steps in (("streamed", [drafts[:20], drafts[20:40], [*drafts[40:], *ends]]), ("at-once", [[*drafts, *ends]])):
+        last = _read_in(tmp_path / name, steps)[-1]
+        joined, answer = last["parts"]
+        assert _joined_texts([last]) == [(text, keys)] and joined["chars"] == len(text) and "truncated" not in joined
+        assert answer["final"] is True and answer["truncated"] is True and "omitted" not in last
+        assert len(json.dumps(last, ensure_ascii=False)) <= delegate_activity._RECORD_CHARS
+
+
+def test_a_row_without_room_for_a_joined_text_leaves_out_that_copy_alone_and_names_it(tmp_path):
+    """The copy is shown whole or not at all. Left out, it is counted and named, and the drafts that hold its words, the
+    other messages and the answer keep their places."""
+    # A 6 000 note and the answer's preview leave 12 000: enough for 38 drafts, not for their joined text and its 38 keys.
+    drafts, keys, text = _cited(38, first=2)
+    crowded, = _read_in(tmp_path / "crowded", [[_harness(1, "message", text="n" * 6000), *drafts, _joins(40, text, keys),
+                                                _final(41, text)]])
+    *others, answer = crowded["parts"]
+    assert [part["text"] for part in others] == ["n" * 6000, *(event["payload"]["text"] for event in drafts)]
+    assert answer["final"] is True and _joined_texts([crowded]) == []
+    assert (crowded["omitted"], crowded["speech_omitted"]) == (
+        {"message": 1}, [{"actor": "claude/a01", "key": keys[0], "seq": 40, "last_seq": 40}])
+    assert delegate_activity.card_text(crowded, 650).endswith("Not in this card: 1 message")
+    beyond = [_said(1, "a" * 12_000, K1, "fragment"), _said(2, "b" * 12_001, K2, "fragment"),
+              _joins(3, "a" * 12_000 + "b" * 12_001, [K1, K2])]                                  # longer than any row
+    for index, steps in enumerate(([beyond], [[event] for event in beyond])):
+        records = _read_in(tmp_path / f"beyond-{index}", steps)
+        assert [(part["speech"], part["chars"]) for record in records for part in record["parts"]] == [
+            ({"key": K1, "op": "fragment"}, 12_000), ({"key": K2, "op": "fragment"}, 12_001)]
+        assert (records[-1]["omitted"], records[-1]["speech_omitted"]) == (
+            {"message": 1}, [{**LEFT_OUT, "seq": 3, "last_seq": 3}])
+    # The frame text says so too, and where the message is whole, however much else it had to cut.
+    for record in (crowded, records[-1]):
+        text = delegate_activity.progress_text(record)
+        assert text.endswith(f"\nnot shown here: 1 message (whole in the source)\nsource: artifact_store:{record['source']['ref']['path']}")
+        assert len(text) <= delegate_activity._PROGRESS_TEXT_CHARS
+
+
+@pytest.mark.parametrize(("problem", "where"), [
+    (None, "on the run's journal"), ({"code": "run_expired_by_retention", "retryable": False}, "they can no longer be read"),
+    ({"code": "store_busy", "retryable": True}, "not read yet"),
+], ids=["served", "refused-for-good", "refused-this-time"])
+def test_a_message_left_out_of_a_frame_without_a_source_is_promised_only_where_it_can_be_read(tmp_path, monkeypatch, problem, where):
+    """The source was not kept, so the frame says what Logs and the card say: the journal has it unless the engine refused it."""
+    monkeypatch.setattr(delegate_activity, "_persist", lambda *_a, **_kw: {})
+    delegate_activity.reset_process_memo()
+    values = [_harness(seq, "message", text=f"Note {seq}.") for seq in range(1, 42)]
+    read = RunEventsRead(events=[RunEvent(value["seq"], value["type"], json.dumps(value), value) for value in values],
+                         through_seq=41, problem=problem and {**problem, "required_actions": []})
+    (record, _commit), = delegate_activity.stream_observations(_ctx(tmp_path, []), "run-1", read, after=0)
+    assert record["omitted"] == {"message": 1} and record["source"].get("retryable") is (problem or {}).get("retryable")
+    assert delegate_activity.progress_text(record).endswith(f": Note 40.\nnot shown here: 1 message ({where})")
+
+
+def test_a_refusal_for_good_decides_where_left_out_words_are_in_whatever_order_it_stands():
+    """One record can name both a refusal for now and one for good: the journal is then gone, whichever comes first."""
+    def ending(source, *gaps):
+        rows = [{"after_seq": seq, "through_seq": seq + 1, "reason": "stream_error:x", "retryable": again}
+                for seq, again in enumerate(gaps, 7)]
+        return delegate_activity.progress_text({"run_id": "run-1", "through_seq": 9, "source": source, "gaps": rows,
+                                                "omitted": {"message": 1}}).rpartition("not shown here: ")[2]
+
+    now, gone = {"retryable": True}, {"retryable": False}
+    assert [ending(now, False), ending(gone, True), ending({}, True, False), ending({}, False, True)] == [
+        "1 message (they can no longer be read)"] * 4
+    assert ending(now, True) == "1 message (not read yet)"
+
+
+def test_placing_joined_texts_reads_each_part_a_fixed_number_of_times():
+    """A catch-up can bring a thousand of them in one read; twice the messages take twice the work."""
+    class Part(dict):
+        reads = 0
+
+        def __getitem__(self, key):
+            Part.reads += 1
+            return super().__getitem__(key)
+
+        def get(self, key, default=None):
+            Part.reads += 1
+            return super().get(key, default)
+
+    def reads(messages):
+        parts = []
+        for index in range(messages):
+            keys, seq = [f"claude:ses-1:{index}:0", f"claude:ses-1:{index}:1"], 3 * index + 1
+            for offset, (words, speech) in enumerate([("one", {"key": keys[0], "op": "fragment"}), (" two", {"key": keys[1], "op": "fragment"}),
+                                                      ("one two", {"key": keys[0], "op": "complete", "joined": keys})]):
+                parts.append(Part(kind="message", actor="claude/a01", text=words, seq=seq + offset, last_seq=seq + offset, speech=speech))
+        Part.reads = 0
+        kept, left = delegate_activity._bounded(parts)
+        assert [part["text"] for part in kept] == ["one two"] * min(messages, 40) and len(left) == 3 * max(0, messages - 40)
+        return Part.reads
+
+    assert reads(400) < 3 * reads(200)

@@ -22,7 +22,7 @@ from tests._review_session_route_shared import (  # noqa: F401 - transport fixtu
     _owned_gateway_uses_each_test_transport,
     fake_route,
 )
-from tests.test_review_session_rights import writable_engine  # noqa: F401
+from tests._writable_review_shared import writable_engine  # noqa: F401
 
 
 COPY_SURFACES = ["skill_review"]  # the one non-Git subject still copied: ordinary folders are read in place

@@ -523,6 +523,20 @@ def test_a_local_launch_is_one_row_under_its_declaration_id_on_the_windows_branc
         return real_gone(candidate)
 
     monkeypatch.setattr(platform_layer, "pid_provably_gone", gone_as_on_windows)
+
+    def end_tree(target, _birth, _spared=(), **_how):  # what Windows ends by handles; its own rules have their own tests
+        assert target == pid, "only this launch's own process is asked"
+        child, deadline = record.local_proc, time.monotonic() + 30
+        if not hasattr(child, "_ouroboros_group_held") and child.poll() is None:
+            platform_layer.kill_process_tree(child)  # a native Windows host: no group witness, the child's own handle
+        while getattr(child, "_ouroboros_group_held", False) and time.monotonic() < deadline:
+            platform_layer.kill_process_tree(child)
+            if not platform_layer.retained_child_group(child, release=True, wait=1.0):
+                time.sleep(0.02)
+        child.wait(timeout=30)
+        return True
+
+    monkeypatch.setattr(process_custody, "windows_end_tree", end_tree)
     try:
         assert not workspace_executor._recorded_launch(workspace_executor._load_process_record(record.durable_record_path))
         view = _kept_view(drive)

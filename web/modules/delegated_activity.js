@@ -17,7 +17,8 @@
 // (an engine without the stream) have no seq and stay as they are; a
 // provisional window (a failed exact read) folds once exact records cover its range, holes included.
 // An engine-keyed utterance (`speech.key` within its run and actor) is one utterance
-// in any record: once its complete text exists in the card, its first visible part
+// in any record: once its complete text exists in the card (its own, or one joining several
+// drafts, whose keys `speech.joined` names), its first visible part
 // shows it and every other part folds; until then its draft pieces, seq-projected and
 // never joined across unread or unshown events or by window rows, show in proven seq groups,
 // each keeping its preview note and source. An abandoned draft is marked; the typed final
@@ -56,6 +57,9 @@ function isExact(activity) {
     return activity.source?.kind === 'run_events' && Number.isInteger(activity.after_seq)
         && Number.isInteger(activity.source.read_through);
 }
+
+/** The last seq a record read, or a window's observed cursor. */
+const endOf = (activity) => activity.source?.read_through ?? activity.through_seq;
 
 function spanText(after, through) {
     return `seq ${Number(after || 0) + 1}–${through}`;
@@ -160,6 +164,11 @@ function speechScope(activity, part) {
     return typeof key === 'string' && key ? scopeOf(activity, part.actor, key) : null;
 }
 
+/** An unkeyed message's own event (its seq, a number, is never a key): another record may prove which drafts it joined. */
+function eventScope(activity, part) {
+    return isExact(activity) && Number.isInteger(part.last_seq) ? scopeOf(activity, part.actor, part.last_seq) : null;
+}
+
 const pieceStart = (piece) => piece.start ?? piece.part.seq;
 const pieceEnd = (piece) => piece.part.last_seq ?? piece.part.seq;
 const wholePiece = (piece) => !piece.repeats && !piece.beyondPreview && !piece.part.truncated && !piece.part.cuts_truncated;
@@ -193,6 +202,16 @@ function speechIndex(activities) {
     const utterances = new Map();
     const of = (scope) => utterances.get(scope)
         || utterances.set(scope, { complete: null, abandoned: false, pieces: [], groups: [] }).get(scope);
+    // Before any draft is read: one text that joined several is the complete text of each, so they are one utterance,
+    // with its own event, which a record that could not name them (a recovery's, beside the feed's) holds unkeyed.
+    for (const activity of activities) {
+        for (const part of partsOf(activity)) {
+            const scope = speechScope(activity, part);
+            for (const key of scope && Array.isArray(part.speech.joined) ? [...part.speech.joined, part.last_seq] : []) {
+                utterances.set(scopeOf(activity, part.actor, key), of(scope));
+            }
+        }
+    }
     const claimed = new Map();
     const unshown = new Map();
     const unproven = new Map();
@@ -201,9 +220,9 @@ function speechIndex(activities) {
         leftOut(activity, unshown, unproven);
         for (const part of partsOf(activity)) {
             const scope = speechScope(activity, part);
-            if (!scope) continue;
-            const utterance = of(scope);
-            if (part.speech.op === 'complete') {
+            const utterance = scope ? of(scope) : utterances.get(eventScope(activity, part));
+            if (!utterance) continue;
+            if (part.speech?.op === 'complete') {
                 // A window row's complete text is bounded: an exact record's takes its place.
                 if (!utterance.complete || (isExact(activity) && !isExact(utterance.complete.activity))) {
                     utterance.complete = { part, activity };
@@ -211,7 +230,8 @@ function speechIndex(activities) {
                 continue;
             }
             const piece = isExact(activity) && Number.isInteger(part.seq) && projectPart(part, claimed.get(run) || []);
-            if (piece) utterance.pieces.push({ ...piece, from: activity });
+            // A copy of a joined text's event keeps its record's source, though a row before it said the words.
+            if (piece || !scope) utterance.pieces.push({ ...piece, from: activity });
         }
         for (const mark of Array.isArray(activity.speech_abandoned) ? activity.speech_abandoned : []) {
             if (typeof mark?.key === 'string' && mark.key) of(scopeOf(activity, mark.actor, mark.key)).abandoned = true;
@@ -254,11 +274,10 @@ function joinedPieces(pieces) {
 function speak(activity, part, shown, speech) {
     const voice = scopeOf(activity, part.actor, '');
     if (part.final) return shown && { ...shown, answer: { folded: speech.spoke.has(voice) } };
-    const scope = speechScope(activity, part);
-    const utterance = scope ? speech.utterances.get(scope) : null;
+    const utterance = speech.utterances.get(speechScope(activity, part) || eventScope(activity, part));
     if (utterance?.complete) {
-        if (speech.owners.has(scope)) return null;
-        speech.owners.add(scope);
+        if (speech.owners.has(utterance)) return null;
+        speech.owners.add(utterance);
         speech.spoke.add(voice);
         const { part: complete, activity: from } = utterance.complete;
         return { part: complete, text: complete.text, from, updated: complete.updated === true,
@@ -269,8 +288,8 @@ function speak(activity, part, shown, speech) {
     // Only whitespace so far (the space between words, read alone): it joins the words around it, never a row.
     if (!view || (!view.beyondPreview && !view.text.trim())) return null;
     if (part.kind === 'message') speech.spoke.add(voice);
-    if (!utterance?.abandoned || speech.owners.has(scope)) return view;
-    speech.owners.add(scope);
+    if (!utterance?.abandoned || speech.owners.has(utterance)) return view;
+    speech.owners.add(utterance);
     return { ...view, abandoned: true };
 }
 
@@ -314,15 +333,17 @@ function project(activity, claimed, observed, coverage, speech = speechIndex([ac
             gaps.push(gap);
         }
     }
-    const parts = superseded ? [] : partsOf(activity)
-        .map((part) => speak(activity, part, exact ? projectPart(part, accounted) : { part, text: part.text }, speech))
-        .filter(Boolean);
+    const parts = superseded ? [] : partsOf(activity).map((part, at) => ({ at, ...speak(activity, part,
+        exact ? projectPart(part, accounted) : { part, text: part.text }, speech) })).filter((shown) => shown.part);
     const technical = superseded ? null : projectTechnical(activity, accounted);
     const omitted = Object.entries(activity.omitted || {}).filter(([, n]) => n);
     // An overlap proves only those earlier events were shown. A bounded reread
     // can omit a new tail, whose warning and source must remain visible.
     const fullyShown = exact && covers(claimed, Number(activity.after_seq) + 1, activity.source.read_through);
-    const view = { activity, parts, technical, gaps, omitted, superseded, fullyShown };
+    // Words shown here from other records (joined draft pieces; a complete text and the draft it
+    // replaced) keep those records' sources one click away, though their own rows folded.
+    const sources = [activity, ...parts.flatMap((shown) => [...(shown.sources || []), ...(shown.pieces || []).map((piece) => piece.from)])];
+    const view = { activity, parts, technical, gaps, omitted, superseded, fullyShown, sources };
     view.empty = !view.parts.length && !view.technical && !view.gaps.length && !superseded
         && !(omitted.length && !fullyShown) && !activity.source?.rows_omitted;
     view.silent = !view.empty && !view.parts.length && !view.gaps.length && !superseded && !omitted.length
@@ -337,6 +358,7 @@ function absorb(head, view) {
         recentOmitted: first.recentOmitted });
     const next = view.technical;
     stretch.members.push(view.activity);
+    head.sources.push(view.activity);
     stretch.count += next.count;
     for (const [label, n] of next.labels) stretch.labels.set(label, (stretch.labels.get(label) || 0) + n);
     stretch.otherKinds = Math.max(stretch.otherKinds, next.otherKinds);
@@ -358,28 +380,35 @@ function followsTechnical(head, view) {
 // pieces, named here, so a same-length correction or a new piece still re-renders the row.
 function signature(view) {
     const technical = view.stretch || view.technical;
-    const origin = (from) => from ? [from.after_seq, from.source?.read_through ?? from.through_seq,
-        from.source?.events, from.source?.ref?.path] : null;
+    const origin = (from) => from ? [from.after_seq, endOf(from), from.source?.events, from.source?.ref?.path] : null;
     return JSON.stringify([view.hidden, view.silent, view.superseded, view.fullyShown,
         typeof view.journalRetryable === 'boolean' ? view.journalRetryable : null,
         view.parts.map((shown) => [shown.part.seq ?? null, shown.text.length, Boolean(shown.continued || shown.repeats || shown.beyondPreview),
             origin(shown.from), Boolean(shown.updated), Boolean(shown.abandoned), shown.answer ? shown.answer.folded : null,
             (shown.pieces || []).map((piece) => [origin(piece.from), pieceStart(piece), pieceEnd(piece), piece.text.length,
-                Boolean(piece.repeats || piece.beyondPreview || piece.part.truncated)]),
-            (shown.sources || []).map(origin)]),
+                Boolean(piece.repeats || piece.beyondPreview || piece.part.truncated)])]),
         technical && [technical.count, technical.since ?? null, technical.recent.length, Boolean(technical.partial || technical.inexact),
-            [...(technical.labels || [])], view.stretch?.members.map(origin)],
+            [...(technical.labels || [])]], view.sources.map(origin),
         view.gaps.map((gap) => [gap.after_seq, gap.through_seq])]);
 }
 
 const heldProjections = new WeakMap();
-export const heldDelegatedRuns = record => heldProjections.get(record);
+
+/** Whether a row waits until the reader lets go: one held as drawn, or a new one that could show its words again. */
+export function heldDelegatedRow(record, item) {
+    return Boolean(heldProjections.get(record)?.has(item));
+}
+
+/** Whether a drawn row would still show each of its texts in its own place, grown or not, an open answer open, and count no fewer events. */
+const countOf = ({ stretch, technical }) => (stretch || technical)?.count || 0;
+const keeps = (shown, next) => shown.hidden || !next.hidden && countOf(next) >= countOf(shown) && shown.parts.every(({ at, text, answer }) =>
+    next.parts.some((now) => now.at === at && now.text.startsWith(text.trimEnd()) && (answer?.folded || !now.answer?.folded)));
 
 /**
- * Project every delegated row in timeline order: each (run_id, seq) once within
- * the disclosed identity budgets, provisional windows folded once covered, and silent rows of
- * one run shown as its first row. A paint may reconsider its held runs; model-only readers leave
- * the painted views (and their source links) in place until that paint can proceed.
+ * Project every delegated row in timeline order: each (run_id, seq) once within the disclosed identity budgets,
+ * provisional windows folded once covered, and silent rows of one run shown as its first row. A paint may reconsider
+ * its held rows; model-only readers leave their painted views (and source links) in place until that paint can proceed.
+ * `delegatedDrawn` is what a row's node shows: only drawing sets it, however often the row is projected before. Without it a row is undrawn.
  */
 export function reconcileDelegatedItems(record, interaction) {
     const observed = new Map();
@@ -433,27 +462,35 @@ export function reconcileDelegatedItems(record, interaction) {
         }
         views.push([item, view]);
     }
-    // Speech and technical observations move between lines of the same run. Hold the whole
-    // projection so its old and new owners cannot both show the same words. Raw items stay put.
-    let held = heldDelegatedRuns(record);
+    // What a failed save lost opens from another read that saved the same events, though its own row folded.
+    const saved = views.map(([{ activity }]) => activity).filter(({ source }) => source?.ref);
+    for (const [, view] of views) view.sources = view.sources.flatMap((from) => from.source?.retained !== false ? from
+        : [from, ...saved.filter((copy) => copy.run_id === from.run_id && copy.after_seq < endOf(from) && from.after_seq < endOf(copy))]);
+    // Speech and technical observations move between lines of the same run. When a line the reader holds would change
+    // (a plain frame may grow it, never take its words), every line the run has drawn stays as drawn, so old and new owners
+    // cannot both show the same words. An undrawn one waits where it could take some: above those (an older page), or starting
+    // before what they show ends (a repeated read, a page back). Lines drawn since go on until one is held too, or would show less.
     if (interaction !== undefined) {
-        held = null;
+        const before = heldProjections.get(record), held = new Set();
         if (interaction) for (const [item, view] of views) {
-            if (interaction.holds(item) && item.delegatedSignature !== signature(view)) {
-                (held ??= new Set()).add(view.activity.run_id);
-                interaction.defer(item);
-            }
+            if (!item.delegatedDrawn || !interaction.holds(item) || item.delegatedSignature === signature(view) && keeps(item.delegatedDrawn[0], view)) continue;
+            const rows = views.filter(([row]) => row.activity.run_id === item.activity.run_id);
+            const drawn = rows.filter(([row]) => row.delegatedDrawn);
+            const goesOn = before?.has(item) && drawn.every(([row, next]) => before.has(row) || keeps(row.delegatedDrawn[0], next));
+            const kept = goesOn ? drawn.filter(([row]) => before.has(row)) : drawn;
+            const last = rows.indexOf(kept.at(-1)), end = Math.max(...kept.flatMap(([row]) => row.delegatedDrawn[0].sources.map(endOf)));
+            rows.forEach(([row], index) => { if (index <= last || row.activity.after_seq < end) held.add(row); });
+            interaction.defer(item);
         }
-        if (held) heldProjections.set(record, held);
-        else heldProjections.delete(record);
+        heldProjections.set(record, held);
     }
     const changed = [];
     for (const [item, view] of views) {
-        if (held?.has(view.activity.run_id)) continue;
-        const shape = signature(view);
-        if (item.delegatedSignature !== shape) changed.push(item);
-        item.delegatedView = view;
-        item.delegatedSignature = shape;
+        const next = heldDelegatedRow(record, item) ? item.delegatedDrawn : [view, signature(view)];
+        if (!next) continue;
+        if (item.delegatedSignature !== next[1]) changed.push(item);
+        [item.delegatedView, item.delegatedSignature] = next;
+        if (interaction !== undefined) item.delegatedDrawn = next;
     }
     return changed;
 }
@@ -521,12 +558,17 @@ function sourceLink(activity, label) {
 }
 
 // Where an original this row cannot link stands: on the run's journal, unless the engine refused that journal.
-// Its own `retryable` rides the record's source or a gap: false for good, true this time.
+// Its own `retryable` rides the record's source or a gap: any false is for good, else true is this time.
 function unlinked(activity, onJournal, forGood, thisTime, journalRetryable) {
-    const refused = typeof journalRetryable === 'boolean' ? journalRetryable
-        : typeof activity.source?.retryable === 'boolean' ? activity.source.retryable
-        : (activity.gaps || []).find((gap) => typeof gap?.retryable === 'boolean')?.retryable;
-    return refused === false ? forGood : refused === true ? thisTime : onJournal;
+    const refused = typeof journalRetryable === 'boolean' ? [journalRetryable]
+        : [activity.source, ...(activity.gaps || [])].map((fact) => fact?.retryable);
+    return refused.includes(false) ? forGood : refused.includes(true) ? thisTime : onJournal;
+}
+
+/** What the preview left out, counted, and where it is whole: `source` for a retained original, else the run's journal. */
+function omittedLine({ activity, omitted, journalRetryable }, source) {
+    return `Not in this row: ${omitted.map(([kind, n]) => `${n} ${kind}`).join(', ')}${source || unlinked(activity,
+        " (on the run's journal)", ' (they can no longer be read)', ' (not read yet)', journalRetryable)}.`;
 }
 
 function sourceRange(activity) {
@@ -640,9 +682,7 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
     const counts = countsLine(technical);
     if (counts) html.push(`<div class="chat-delegated-technical">${escapeHtml(counts)}</div>`);
     if (view.omitted.length && !view.fullyShown) {
-        const omitted = view.omitted.map(([kind, n]) => `${n} ${kind}`).join(', ');
-        html.push(`<div class="chat-delegated-gap">Not in this row: ${escapeHtml(omitted)}${full ? ` — ${full}`
-            : escapeHtml(unlinked(activity, " (on the run's journal)", ' (they can no longer be read)', ' (not read yet)', view.journalRetryable))}.</div>`);
+        html.push(`<div class="chat-delegated-gap">${escapeHtml(omittedLine(view, full && ' — {source}')).replace('{source}', () => full)}</div>`);
     }
     // A window the engine's refusal left provisional says so in its gap line; the window itself is in Expand.
     if (activity.source?.provisional && !view.superseded && typeof activity.source.retryable !== 'boolean') {
@@ -659,9 +699,8 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
         if (recent.length) {
             html.push(`<ol class="chat-delegated-events">${recent.map((row) => `<li><span class="chat-delegated-seq">#${escapeHtml(String(row.seq ?? '?'))}</span> ${escapeHtml(row.label || '')}${row.detail ? ` — ${escapeHtml(row.detail)}` : ''}</li>`).join('')}</ol>`);
         }
-        const members = view.stretch?.members || [activity];
         if (technical?.recentOmitted) {
-            html.push(`<div class="chat-delegated-note">${escapeHtml(`${Number(technical.recentOmitted)} earlier technical events are listed in the full source${members.length > 1 ? 's' : ''}.`)}</div>`);
+            html.push(`<div class="chat-delegated-note">${escapeHtml(`${Number(technical.recentOmitted)} earlier technical events are listed in the full source${view.stretch?.members.length > 1 ? 's' : ''}.`)}</div>`);
         }
         // The range and code of a refused journal, quiet here beside the source (which may already name the code).
         for (const gap of view.gaps.filter((row) => typeof row.retryable === 'boolean')) {
@@ -669,11 +708,7 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
             html.push(`<div class="chat-delegated-note">${escapeHtml(fmt('Not read: {range}{code}.',
                 { range: spanText(gap.after_seq, gap.through_seq), code }))}</div>`);
         }
-        // Words shown here from later records (joined draft pieces; a complete text and the draft it
-        // replaced) keep those records' sources one click away, though their own rows folded.
-        const sources = [...new Set([...members, ...view.parts.flatMap((shown) => [...(shown.sources || []),
-            ...(shown.pieces || []).map((piece) => piece.from)])])];
-        html.push(`<div class="chat-delegated-note chat-delegated-sources">${sourcesHtml(sources, view.journalRetryable)}</div>`);
+        html.push(`<div class="chat-delegated-note chat-delegated-sources">${sourcesHtml(new Set(view.sources), view.journalRetryable)}</div>`);
     }
     return html.join('');
 }
@@ -708,14 +743,16 @@ export function delegatedActivityView(evt, { seq = true } = {}) {
     const technicalWords = technical === 1 ? tr('logs.delegated.one_technical', '1 technical event')
         : technical ? fmt('{count} technical events', { count: technical, n: technical }) : '';
     const said = messages.map((text) => plainActivityText(text));
+    const retained = taskSourceDownloadUrl(activity.task_id, activity.source?.ref);
+    const omitted = view.omitted.length ? omittedLine(view, retained && '. The record below names its full source') : '';
     const run = String(activity.run_id);
     return {
         phase: 'working',
         headline: delegatedHeadline(view),
         body: messages[0] || problems[0] || counts || gaps[0] || '',
         fullBody: [...messages, counts, ...gaps].filter(Boolean).join('\n\n'),
-        logBody: said[0] || problemMessage(problems[0]) || technicalWords || gaps[0] || '',
-        logFull: [...said, ...problems, counts, ...gaps].filter(Boolean).join('\n\n'),
+        logBody: said[0] || problemMessage(problems[0]) || omitted || technicalWords || gaps[0] || '',
+        logFull: [...said, ...problems, omitted, counts, ...gaps].filter(Boolean).join('\n\n'),
         activityPreview: '',
         visible: true,
         promote: false,
@@ -739,6 +776,12 @@ export function appendDelegatedItem(record, summary, { ts, rawTs, syntheticKey, 
         activity: summary.activity,
     };
     record.items.push(item);
+    // A text that joined drafts rewrites rows the reader may hold, and beside held rows any frame may take what a drawn one
+    // shows. Only the paint sees that: the rows stay as last drawn until the paint has regrouped them.
+    if (heldProjections.get(record)?.size
+        || record.items.some((row) => row.activity && !row.delegatedView && partsOf(row.activity).some((part) => part.speech?.joined))) {
+        return { timelineUpdate: 'render', patchIndex: -1 };
+    }
     const others = reconcileDelegatedItems(record).filter((changed) => changed !== item);
-    return { timelineUpdate: others.length || heldDelegatedRuns(record)?.has(item.activity.run_id) ? 'render' : 'append', patchIndex: -1 };
+    return { timelineUpdate: others.length ? 'render' : 'append', patchIndex: -1 };
 }

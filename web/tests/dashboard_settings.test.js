@@ -611,6 +611,55 @@ test('wake bounds keep refused and queued edits, but validate a clean bound agai
     rows.dispose();
 });
 
+test('a wake bound taken back with Escape leaves no draft behind: the row reads again in the unit its saved pair calls for', async (t) => {
+    const [MIN, MAX] = ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], range = rowById('OUROBOROS_BG_WAKEUP');
+    const server = settingsServer(t, { [MIN]: 300, [MAX]: 600 }), host = new NodeStub();
+    server.mount.appendChild(host);
+    host.innerHTML = settingsRow(range);
+    const rows = bindSettingRows(host);
+    await readSettings();
+    const [shortest, longest] = host.querySelectorAll('[data-setting-control]');
+    const shown = () => [shortest.value, longest.value, host.querySelector('[data-setting-unit]').textContent, result(host, range.id)];
+    shortest.focus();
+    shortest.value = '15';
+    await host.fire('input', { target: shortest });
+    await host.fire('change', { target: shortest });
+    await settle();
+    assert.match(shown().at(-1), /^Not saved\. .*shortest wait is above/);
+    let spent = 0;
+    await host.fire('keydown', { target: shortest, key: 'Escape', preventDefault: () => { spent += 1; } });
+    assert.deepEqual([spent, shown(), server.posts], [1, ['5', '10', 'min', ''], []]);
+    Object.assign(server.stored, { [MIN]: 90 });
+    await readSettings();
+    document.activeElement = document.body;
+    await host.fire('focusout', { target: shortest, relatedTarget: null });
+    await settle();
+    assert.deepEqual([shown(), server.posts], [['90', '600', 's', ''], []]);
+
+    // Both bounds refused, one taken back: the other would be taken by now, but only an edit sends it.
+    Object.assign(server.stored, { [MIN]: 300 });
+    await readSettings();
+    const enter = async (input, text) => {
+        input.focus();
+        input.value = text;
+        await host.fire('input', { target: input });
+        await host.fire('change', { target: input });
+        await settle();
+    };
+    await enter(shortest, '15');
+    await enter(longest, '9');
+    shortest.focus();
+    await host.fire('keydown', { target: shortest, key: 'Escape', preventDefault() {} });
+    document.activeElement = document.body;
+    await host.fire('focusout', { target: shortest, relatedTarget: null });
+    await settle();
+    assert.deepEqual([shown().slice(0, 3), server.posts], [['5', '9', 'min'], []]);
+    assert.match(shown().at(-1), /^Not saved\. /);
+    await enter(longest, '8');
+    assert.deepEqual([server.posts.length, server.stored[MIN], server.stored[MAX]], [1, 300, 480]);
+    rows.dispose();
+});
+
 test('Undo of the evolution choice restores a key that was absent by unsetting it', async (t) => {
     const [ON, CADENCE] = ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE'];
     const server = settingsServer(t, { [ON]: false });

@@ -24,7 +24,7 @@ const PACKET = { enabled: true, items: [{ subagent_id: 'packet', review_eligible
 const seatsOf = (catalog, computers) => new Map((catalog?.items || []).map((row) => [row.subagent_id, startSeat(row, computers)]));
 
 /** A Summary over a draft: by default a fresh Codex-only setup (no API key), as Review & start reaches it. */
-function summaryOf(draft = {}, read = {}, { offer = BOOTSTRAP.consciousnessOffer, local = [], computers } = {}) {
+function summaryOf(draft = {}, read = {}, { offer = BOOTSTRAP.consciousnessOffer, local = [], computers, answered = {} } = {}) {
     const state = { agentsConnected: ['codex'], runtimeMode: 'advanced', modelAccounts: {}, modelContextWindows: {},
         mainModel: CODEX, lightModel: CODEX, totalBudget: 10, perTaskCostUsd: 5, ...draft };
     const reads = () => {
@@ -36,7 +36,7 @@ function summaryOf(draft = {}, read = {}, { offer = BOOTSTRAP.consciousnessOffer
     };
     const step = createSummaryStep({ contract: BOOTSTRAP.contract, state, consciousness: createConsciousnessStep(offer),
         localSlot: (slot) => local.includes(slot), accessLabel: (mode) => ACCESS[mode] || 'Advanced',
-        keyWords: (key) => (key === 'openaiKey' ? ['Responses'] : []), reads });
+        keyWords: (key) => (key === 'openaiKey' ? ['Responses'] : []), keySaid: (key) => answered[key] || '', reads });
     return { step, state };
 }
 
@@ -89,6 +89,18 @@ test('Main among the choices names its source, its model and a pinned account; i
     assert.deepEqual(rows(api, 'choices').slice(0, 4), [['Connected access', 'OpenRouter'], ['OpenAI', 'configured · Responses'],
         ['OpenRouter', 'configured'], ['Main model', 'OpenRouter · google/gemini-3.8-flash']]);
     assert.deepEqual(rows(api, 'limits'), [['Total API budget', '$10.00'], ['Per-task API cap', '$5.00']]);
+    // A key its provider did not take is not "configured": the row says what was heard, beside what the key would use.
+    const unproven = summaryOf({ mainModel: 'zai::glm-5.3', zaiKey: 'zai-test', zaiPlan: 'coding', openaiKey: 'sk-test', anthropicKey: 'sk-ant-test' },
+        { api: true, subscription: false }, { answered: { zaiKey: 'This key has no credits', openaiKey: 'Could not reach OpenAI' } }).step.html();
+    assert.deepEqual(rows(unproven, 'choices').slice(1, 4), [['Anthropic', 'configured'], ['Z.ai (GLM)', 'This key has no credits · coding plan'],
+        ['OpenAI', 'Could not reach OpenAI · Responses']]);
+    // GigaChat has one row, for the way of signing in that is active; a user without a password is none.
+    const gigachat = { mainModel: 'gigachat::GigaChat-3-Ultra', gigachatUser: 'user' };
+    for (const [typed, said] of [[{}, null], [{ gigachatPassword: 'x' }, 'No access'], [{ gigachatPassword: 'x', gigachatCredentials: 'y' }, 'This key has no credits']]) {
+        const html = summaryOf({ ...gigachat, ...typed }, { api: true, subscription: false },
+            { answered: { gigachatPassword: 'No access', gigachatCredentials: 'This key has no credits' } }).step.html();
+        assert.deepEqual(rows(html, 'choices').filter(([label]) => label === 'GigaChat'), said ? [['GigaChat', said]] : []);
+    }
     // A blank budget is said as unknown, never $0.00.
     assert.deepEqual(rows(summaryOf({ totalBudget: '' }, { api: true }).step.html(), 'limits')[0], ['Total API budget', '—']);
 });

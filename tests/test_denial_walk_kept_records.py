@@ -177,7 +177,7 @@ def test_a_kept_quota_refusal_is_retried_on_its_own_account_after_an_edit_inside
 
     monkeypatch.setattr(route_choice, "wait_watch_change", watching)
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
-                         {A: [_BAD, _says("never")], B: [_QUOTA, _says("spare")], C: [_FILTERED]}, accounts=("account-b", "account-c"))
+                         {A: [_BAD, _says("never")], B: [_QUOTA, _says("spare")], C: [_BAD]}, accounts=("account-b", "account-c"))
     if not (run.cards == 1 and B in [model for model, _account in run.sent]):
         raise RuntimeError(f"card not reached: cards={run.cards}, sent={run.sent}, notes={run.notes}")
     uploads = [(payload["model"], payload["account"].get("profileId")) for payload, _key in run.uploads]

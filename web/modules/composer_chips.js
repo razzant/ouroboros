@@ -2,11 +2,12 @@
 // each `composer.chips` contribution is a neutral capsule after the host's capsules with the skill's label and the
 // value its `source` route answers (`{text, tone?, title?}`: the first 24 characters show, the rest and the title
 // describe it); a press does the chip's action on this room's draft. One feed for the page reads each source on its
-// own refresh (15 seconds at least), only while a room showing chips is on screen and the page is visible; after a
-// failed read it backs off and the chip shows a muted "—" with the reason in its description. A chip the owner hid is
-// never read. The row stays one line: the chips take the room the host capsules leave, and those that do not fit fold
-// into one "+N" chip whose list holds them. A chip's name translates with the page; what its source answered stays as
-// written, so its accessible name and its description are said here and the page's overlay reads neither.
+// own refresh (15 seconds at least), only while a room showing chips is on screen with nothing over it and the page is
+// visible; after a failed read it backs off and the chip shows a muted "—" with the reason in its description. A chip
+// the owner hid is never read. The row stays one line: the chips take the room the host capsules leave, and those that
+// do not fit fold into one "+N" chip whose list holds them. A chip's name translates with the page; what its source
+// answered stays as written, so its accessible name and its description are said here and the page's overlay reads
+// neither.
 import { fetchJson } from './api_client.js';
 import { fmt, tx, withPassiveLookups } from './i18n.js';
 import { draftPort, getContributions, runContributionAction } from './contributions.js';
@@ -198,6 +199,7 @@ export function bindComposerChips({ composer, menu, feed = getChipFeed(), notice
     const slot = composer?.chipsSlot;
     if (!slot) return () => {};
     const doc = slot.ownerDocument;
+    const roomRoot = slot.closest?.('.page, .chat-instance-panel');  // what covers the room says so there (room_retire.js `cover`)
     const draft = draftPort(() => ({ composer }));
     const buttons = new Map();  // contribution key -> chip button
     let entries = [];
@@ -317,10 +319,15 @@ export function bindComposerChips({ composer, menu, feed = getChipFeed(), notice
     const offFeed = feed.onChange(render);
     const page = doc.defaultView, resay = () => withPassiveLookups(render);  // what the chips said themselves is said again
     page?.addEventListener?.('ouro:language-changed', resay);
-    const stopSeeing = observe(slot, (visible) => {
-        if (visible && !release) release = feed.watch();
-        else if (!visible && release) { release(); release = null; }
-    });
+    // An observer sees the slot's box also behind what covers the room: a chip is on screen while neither hides it.
+    let seen = false;
+    const follow = () => {
+        const shown = seen && !roomRoot?.hasAttribute('data-covered');
+        if (shown && !release) release = feed.watch();
+        else if (!shown && release) { release(); release = null; }
+    };
+    const stopSeeing = observe(slot, (visible) => { seen = visible; follow(); });
+    roomRoot?.addEventListener('ouro:room-covered', follow);
     const stopSizing = resize(slot, fit);
     render();
 
@@ -328,6 +335,7 @@ export function bindComposerChips({ composer, menu, feed = getChipFeed(), notice
         offFeed();
         page?.removeEventListener?.('ouro:language-changed', resay);
         stopSeeing();
+        roomRoot?.removeEventListener('ouro:room-covered', follow);
         stopSizing();
         release?.();
         release = null;

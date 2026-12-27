@@ -1,4 +1,4 @@
-"""The authority switch of the current-facts store.
+"""Writes the current facts in the older form before a return to code that cannot read state/current.sqlite.
 
 A door that moves the checkout to a tree WITHOUT the store, or without the reader of a dialogue
 row held by reference (UI Rollback, the automatic boot-smoke rollback, an Update replace to an

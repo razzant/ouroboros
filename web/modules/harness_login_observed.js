@@ -16,7 +16,7 @@ const jobSegment = id => typeof id === 'string' && id && id !== '.' && id !== '.
 
 /**
  * The running sign-in a refused create names, as the fields of a card that follows it (or null). `requested` is the
- * start the owner asked for ({profile, transport, named}), kept for the sign-in offered once this one has ended.
+ * start the owner asked for ({profile, transport, named, loginFlow}), kept for the sign-in offered once this one has ended.
  */
 export function observedLogin(problem, harness, requested) {
     const seen = problem?.context?.active_login;
@@ -73,12 +73,12 @@ export function observedUncertain(active) {
  */
 export function observedEnded(active, verdict) {
     const { requested, job } = active.observed;
-    const { profile, transport, named } = requested;
+    const { profile, transport, named, loginFlow } = requested;
     const usableEnd = active.absent || ['success', 'recheck', 'reconciled'].includes(verdict.kind);
     const matchingJob = profile === job.profileId;
     const confirming = Boolean(profile && usableEnd && (job.profileId === null || matchingJob)
         && (requested.wasUnverified || (matchingJob && !active.absent && verdict.kind === 'success')));
-    Object.assign(active, { profile, transport, named, confirming, verdict: null,
+    Object.assign(active, { profile, transport, named, loginFlow, confirming, verdict: null,
         custodyStatus: '', envelope: withoutSteps(active.envelope) });
     return confirming;
 }

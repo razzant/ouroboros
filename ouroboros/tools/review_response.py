@@ -1,4 +1,6 @@
-"""Pure response-envelope projection for multi-model review rows."""
+"""Turns one reviewer's raw reply into the row a review round counts: verdict, error or pending, cost and run ids.
+
+Pure response-envelope projection for multi-model review rows."""
 
 from __future__ import annotations
 

@@ -85,7 +85,7 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
     def runs(job):
         return "\n".join(step.get("run", "") for step in jobs[job]["steps"])
 
-    assert "python scripts/context_gate.py" in runs("context") and "--workers 2" in runs("context")
+    assert "python scripts/context_gate.py" in runs("context") and "--workers 4" in runs("context")
     assert "nano_reference_capacity" not in runs("context") and "context_gate.py" not in runs("capacity")
     # The Nano capacity lane: pinned public tokenizer wheels by hash.
     assert "python scripts/nano_reference_capacity.py --cache" in runs("capacity") and "--fetch" in runs("capacity")

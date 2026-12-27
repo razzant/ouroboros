@@ -95,6 +95,9 @@ def _review_gate_sentence(skill: Any, drive_root: Path, gate: dict[str, Any]) ->
     if job.get("dispatch_refusal_code") == "connection_unavailable":
         page = "Claudexor engines" if job.get("dispatch_refusal_settings") == "engines" else "Accounts and keys"
         return f"Check the reviewer’s connection under Settings › {page}, then retry the review."
+    if job.get("dispatch_refusal_code") == "payload_too_large":
+        return ("Its files don’t fit in one request, and a reviewer set to “Packet” can’t open them itself. Under Settings › Agents "
+                "use only reviewers that read the work themselves and retry the review, or choose Skip review.")
     if gate.get("reviewed_content_hash") and gate.get("stale"):
         return "Its files changed since the last review. Review the current files before turning it on."
     if not gate.get("reviewed_content_hash") and not review.get("current") and not review.get("history"):

@@ -662,18 +662,19 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             onInput();
             input.dispatchEvent?.(new Event('change', { bubbles: true }));
         },
-        /** Insert words at the caret, replacing a selection, and leave the caret after them in the focused field, its
-         *  line in sight: words put in mid-draft push it down past the field's end, where no edit of the reader's
-         *  own would leave it. */
-        insertAtCursor(text) {
+        /** Insert words at the caret, or at the place the caller kept (`start`, `end`), replacing what is selected there,
+         *  and leave the caret after them in the focused field, its line in sight: words put in mid-draft push it down
+         *  past the field's end, where no edit of the reader's own would leave it. `focus: false` only adds them to the
+         *  draft: the cursor is in use elsewhere, and an older WebKit moves it here with any selection set in the field. */
+        insertAtCursor(text, { start = input.selectionStart ?? input.value.length, end = input.selectionEnd ?? start, focus = true } = {}) {
             const words = String(text ?? '');
-            const start = input.selectionStart ?? input.value.length;
-            const end = input.selectionEnd ?? start;
             input.value = input.value.slice(0, start) + words + input.value.slice(end);
-            input.focus({ preventScroll: true });
-            input.setSelectionRange(start + words.length, start + words.length);
+            if (focus) {
+                input.focus({ preventScroll: true });
+                input.setSelectionRange(start + words.length, start + words.length);
+            }
             onInput();
-            revealCaret(input);
+            if (focus) revealCaret(input);
             input.dispatchEvent?.(new Event('change', { bubbles: true }));
         },
         // After a send, once the feed shows it: the emptied field's height and the room's dock.
@@ -712,6 +713,9 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         refuseNewWork(id) { ownerControls.model?.newWork.refused(id); },
         /** The owner gave up that message's unconfirmed copy: the choice it named waits for a message again. */
         releaseNewWork(id) { ownerControls.model?.newWork.released(id); },
+        /** Stage files as Attach file does: shown as the draft's badges, uploaded on Send (a window's crop,
+         *  window_preview.js). */
+        stageFiles: (files) => attachments.stage(Array.from(files || [])),
         // Unsendable client-side state: staged File objects or an upload in flight.
         hasPendingWork: () => attachments.count > 0 || attachments.busy,
         destroy() {

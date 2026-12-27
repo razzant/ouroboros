@@ -434,6 +434,9 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
         for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):  # an empty first one hides the second
             _os.environ[name] = _os.environ.get(name) or _os.environ.get(other) or "localhost"
     write_bytecode_to_prefix_only(drive_root)  # before the agent's import graph
+    from ouroboros import platform_darwin_abi
+
+    platform_darwin_abi.go_before_ordinary_work(platform_darwin_abi.BEHIND_THE_SERVER)  # its turns are waited for
     # The birth's own receipt on ``worker_ready``: wall and thread CPU of its steps (``import``,
     # ``reload_all``, ``make_agent``) and the work they counted (``context_timing``).
     import contextlib

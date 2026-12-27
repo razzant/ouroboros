@@ -1,4 +1,4 @@
-"""Ouroboros — the settings vocabulary.
+"""Lists every setting with the value of a new installation, and the retired settings.
 
 What settings exist, the values a fresh install ships, which keys a release has
 retired, and which keys never travel between disk and the environment. Data and

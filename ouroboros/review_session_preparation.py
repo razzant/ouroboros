@@ -12,7 +12,7 @@ import logging
 import math
 import subprocess
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, Optional
 from ouroboros.deadline_utils import bounded_seconds
 from ouroboros.delegate_start_instructions import HOST_FACTS_INSTRUCTION, SHARED_ENVIRONMENT_INSTRUCTION
 from ouroboros.launch_roots import packaged_body
+from ouroboros.review_copy_write import TIME_OVER, CopyWatch
 from ouroboros.route_spec import is_model_context_selector
 from ouroboros.triad_review import default_output_contract, request_output_shape
 
@@ -291,15 +292,19 @@ SEAT_REGISTRATION_WAIT_SEC = 300.0
 def outwait_peers(state: Dict[str, Any]):
     """The seats of a wave start together and queue for the same registration locks, each held over a durable write:
     on a slow disk the last of them outlasts an ordinary start's wait and is sent nothing, while its peers answer for
-    minutes. So a seat waits longer, counted from its beginning, until its start is on record (``state``). A seat with
+    minutes. So a seat waits longer, counted from its first such lock (its own code copy, however long it took to
+    write, spends none of it), until its start is on record (``state``). A seat with
     a window of its own keeps the ordinary wait: its request's limit is set before the last of these locks."""
     import time
 
     from ouroboros.delegate_custody_usage import registration_wait
 
-    until = time.monotonic() + SEAT_REGISTRATION_WAIT_SEC
+    until: Optional[float] = None
 
     def left() -> float:
+        nonlocal until
+        if until is None:
+            until = time.monotonic() + SEAT_REGISTRATION_WAIT_SEC
         started = state.get("pending_invocation_id") or state.get("delegated_run_id")
         return 0.0 if started or first_start_remaining() is not None else until - time.monotonic()
     with registration_wait(left):
@@ -575,6 +580,29 @@ def _review_author_stop(source, *, replay=False, propagate_busy=False):
     return {"cancelled": "stopped", "unknown": "stop_unreadable"}.get(stopped, stopped)
 
 
+def _author_stop_now(source) -> str:
+    """``_review_author_stop``'s question for a wait that repeats it: this task's own Stop or Wrap up (both are listed
+    before anyone acts on them), Restart, a Stop above it and a settled cancellation. It opens no task document and
+    waits for no busy store; what it cannot read ends nothing, and the send asks again, strictly."""
+    from ouroboros.cancel_intents import active_intent
+    from ouroboros.cancel_stop_observation import live_stop_reason
+    from ouroboros.delegate_recovery import owner_restart_in_progress
+    from ouroboros.owner_pause import _member_coordinates
+    from ouroboros.store import acquisition_budget
+    from ouroboros.tool_access_paths import canonical_data_root
+
+    _, tree, task = _member_coordinates(source)
+    if not task:
+        return ""
+    root = canonical_data_root(source)
+    if active_intent(root, task) is not None:
+        return "stopped"
+    if owner_restart_in_progress(root):
+        return "owner_restart"
+    with acquisition_budget(0):
+        return "stopped" if live_stop_reason(root, task, tree_root_id=tree) in ("cancelled", "task_cancelled") else ""
+
+
 def require_replay_author(source, *, interrupted=False, propagate_busy=False):
     """Only this original author's confirmed Stop can explain a cancelled launch wait."""
     from ouroboros.review_execution import ReviewRouteUnavailable
@@ -587,18 +615,31 @@ def require_replay_author(source, *, interrupted=False, propagate_busy=False):
 
 def require_review_start_current(launch_source, *, continuing=False, replay_source=None, propagate_busy=False, interrupted=False):
     """At handoff or egress a selected successor uses its deciding task, a replay its original task."""
-    from ouroboros.review_execution import ReviewRouteUnavailable
-
     if replay_source is not None:
         return require_replay_author(replay_source, interrupted=interrupted, propagate_busy=propagate_busy)
     cause = _review_author_stop(launch_source, replay=interrupted, propagate_busy=propagate_busy)
     if interrupted and cause != "stopped":
         return
-    if cause and continuing:
-        raise ReviewRouteUnavailable("The deciding task no longer admits this continuation's send.",
-                                     code="review_continuation_author_fenced")
     if cause:
-        raise ReviewRouteUnavailable(f"The owning task does not admit this review start ({cause}).", code=cause)
+        raise _start_refused(cause, continuing)
+
+
+def _start_refused(cause: str, continuing: bool) -> Exception:
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    if continuing:
+        return ReviewRouteUnavailable("The deciding task no longer admits this continuation's send.",
+                                      code="review_continuation_author_fenced")
+    return ReviewRouteUnavailable(f"The owning task does not admit this review start ({cause}).", code=cause)
+
+
+def continuation_window_ended() -> Exception:
+    """Refuses the POST of a continuation start at or after its window's end: UNKNOWN, its key and bytes kept."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    return ReviewRouteUnavailable("this continuation's original review window ended before its recorded start was "
+                                  "sent; a POST now could begin new work, so its outcome stays unknown and it is "
+                                  "never re-posted", code="continuation_window_ended")
 
 
 def fresh_review_seconds(*, frozen: Optional[int] = None, remote: bool = False) -> Optional[int]:
@@ -620,6 +661,59 @@ def fresh_review_seconds(*, frozen: Optional[int] = None, remote: bool = False) 
     if frozen is not None and frozen > seconds:
         raise _deadline_exhausted_error("the recorded review start no longer fits the remaining window")
     return seconds
+
+
+def review_copy_watch(invocation: Any, launch_source: Any, data_root: Any, *, remote: bool = False,
+                      end: Optional[float] = None) -> CopyWatch:
+    """The code copy written for ``invocation``'s send ends with a Stop or Wrap up of the task that sends it, or with
+    the time of that send: a first send's task deadline and the seat's own window, a continuation's ``end``
+    (``time.monotonic()``). Each gives the answer it gives at the send."""
+    import time
+
+    from ouroboros.review_execution import ReviewRouteUnavailable, _deadline_exhausted_error
+    from ouroboros.review_session_custody import _review_start_clock, continuation_send
+
+    continuing = continuation_send(invocation)
+
+    def control() -> str:
+        with suppress(Exception):  # an unread Stop hides no ended time
+            if cause := _author_stop_now(launch_source):
+                return cause
+        if end is not None and end <= time.monotonic():
+            return "execution_deadline"
+        try:
+            if not continuing:
+                _review_start_clock(invocation)  # by the calendar: a window's clock stands while the machine sleeps
+            fresh_review_seconds(remote=remote)
+        except ReviewRouteUnavailable:
+            return "execution_deadline"
+        return ""
+
+    def refusal(watch: CopyWatch) -> Exception:
+        if watch.ended != TIME_OVER:
+            return _start_refused(watch.cause, continuing)
+        if end is not None and end <= time.monotonic():
+            return continuation_window_ended()
+        return _deadline_exhausted_error("the review's time ran out while the reviewer's code copy was being written; "
+                                         "its unfinished copy is kept, nothing was sent")
+
+    return CopyWatch(f"{getattr(invocation, 'reviewer', '') or 'The reviewer'}'s code copy", data_root=data_root,
+                     task_id=str(getattr(launch_source, "task_id", "") or ""), control=control,
+                     progress=getattr(invocation, "progress", None), refusal=refusal)
+
+
+def seat_checking(gateway: Any, invocation: Any, launch_source: Any, custody_drive: Any, *, root: str, route: Any,
+                  shape: Any, use_thread: bool, facts: Dict[str, Any], delivery_facts: Dict[str, Any]) -> Dict[str, Any]:
+    """The private copy and binding of one writable seat's first start (``review_checking.session_checking``), named by
+    its ``invocation``: a thread refreshes its own copy, a run gets a copy per operation."""
+    from ouroboros.review_checking import session_checking
+
+    remote = bool(getattr(gateway, "stages_workspace", False))
+    return session_checking(
+        gateway, custody_drive=custody_drive, task_id=invocation.task_id, operation_id=str(invocation.operation_id or ""),
+        root=root, source=invocation.checking_source, shape=shape, route_id=route.route_id, facts=facts,
+        thread_seat=f"{invocation.surface}:{invocation.slot_id}" if use_thread else "", thread_id=invocation.thread_id,
+        delivery_facts=delivery_facts, watch=review_copy_watch(invocation, launch_source, custody_drive, remote=remote))
 
 
 def review_poll_window(timeout_sec: Optional[float], generation_end: Optional[float], *, fresh_credit: bool) -> float:

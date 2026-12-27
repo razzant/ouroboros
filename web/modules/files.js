@@ -2,11 +2,13 @@ import { bindPageHeader, renderPageHeader, revealStripChoice } from './page_head
 import { PAGE_ICONS, SHELL_ICONS, fileIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml, keepLineBreaks } from './utils.js';
-import { fetchJson, jsonPost } from './api_client.js';
+import { fetchJson, jsonPost, withinRequestLifetime } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { downloadViaHostBridge, openListedFile, shellBridgeApi } from './ui_helpers.js';
 import { bindMenu } from './ui_interactions.js';
+import { noticesBelow, placeNoticesSoon } from './toast.js';
 import { FILE_CHANGED, bindFilesWords, markField, markNote, refreshFailed, requestFailed, say, sizeLine } from './files_say.js';
+import { whileWorking } from './state_snapshots.js';
 
 // A row is its folder or file glyph in the secondary ink (the folder is the Files page's own icon, the file the one
 // every attachment wears), the name, a file's size, and a folder's quiet chevron: what a row does is the row itself.
@@ -80,7 +82,7 @@ export function filesPageTemplate() {
     `;
 }
 
-export function initFiles({ state: appState, setBeforePageLeave, layers = null } = {}) {
+export function initFiles({ state: appState, setBeforePageLeave, layers = null, stateSnapshots = null } = {}) {
     const page = document.createElement('div');
     page.id = 'page-files';
     page.className = 'page app-page-glass';
@@ -117,7 +119,6 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     const newFileBtn = page.querySelector('#files-new-file');
     const newDirBtn = page.querySelector('#files-new-dir');
     const searchEl = page.querySelector('#files-search');
-    const refreshBtn = page.querySelector('#files-refresh');
     const sidebarEl = page.querySelector('.files-sidebar');
     const previewEl = page.querySelector('.files-preview');
     const header = page.querySelector('.app-page-header'), band = page.querySelector('.files-band');
@@ -128,10 +129,11 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     // band (owner decision 27.11.2026). The same nodes move, keeping listeners, words and focus; a location shows its end.
     disposers.push(bindPageHeader(header, { lead: breadcrumbEl, stack: [[folderFilters[0], breadcrumbEl.parentElement], [folderFilters[1], toolbar]] }));
     disposers.push(bindScrollFade(toolbar, { axis: 'x', sideways: true }));  // a drawer's drag leaves it only while it scrolls
-    const revealFolder = (crumb) => revealStripChoice(breadcrumbEl, crumb);
+    disposers.push(...[...folderFilters, page.querySelector('.files-preview-actions')].map((row) => noticesBelow(row, { flow: true })));  // the page's notices stand below them
     const revealCurrentFolder = () => {
         page.style.setProperty('--files-band-h', `${header.offsetHeight + band.offsetHeight}px`);
-        revealFolder(breadcrumbEl.lastElementChild);
+        placeNoticesSoon();  // the filter moves with the band at an unchanged size, which no watch of the notices sees
+        revealStripChoice(breadcrumbEl, breadcrumbEl.lastElementChild);
     };
     disposers.push(bindScrollFade(breadcrumbEl, { axis: 'x', sideways: true }));
     if (typeof ResizeObserver === 'function') {
@@ -139,7 +141,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         for (const node of [breadcrumbEl, header, band]) bandSize.observe(node);
     }
     listen(window, 'ouro:language-changed', revealCurrentFolder);  // another direction puts its end elsewhere
-    breadcrumbEl.addEventListener('focusin', (event) => revealFolder(event.target.closest?.('.files-crumb')));
+    breadcrumbEl.addEventListener('focusin', (event) => revealStripChoice(breadcrumbEl, event.target.closest?.('.files-crumb')));
 
     const state = {
         path: '.',
@@ -536,22 +538,37 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         syncLayer(false);
     }
     listen(window, 'ouro:page-shown', (event) => watchPanes(event?.detail?.page === 'files'));
-    listen(window, 'focus', () => { if (panesShown()) void noticeChangedElsewhere(); });
+    let checking = false, more = false;  // one look at the open file at a time, and one more for all that asked meanwhile
+    const lookAgain = () => { if (panesShown()) void noticeChangedElsewhere(); };
+    listen(window, 'focus', lookAgain);
+    if (stateSnapshots) disposers.push(whileWorking(stateSnapshots, lookAgain));
     if (appState?.activePage === 'files') watchPanes(true);
 
     // Shown again or back in front, Files reads the open file anew: another program may have saved it meanwhile (Open
-    // externally hands over the file itself). Its new text takes the old one's place, unless another view was asked for
-    // meanwhile; a draft kept (owner 2026-11-03) stays, and the page says that the file changed under it.
+    // externally hands over the file itself). So it does while something works, which may write it. Its new text takes
+    // the old one's place, unless another view was asked for meanwhile; a draft kept (owner 2026-11-03) stays, and the
+    // page says that the file changed under it.
     async function noticeChangedElsewhere() {
+        if (checking) { more = true; return; }
+        checking = true;
+        try {
+            do { more = false; await compareWithDisk(); } while (more);
+        } finally { checking = false; }
+    }
+    async function compareWithDisk() {
         const { editorPath: path, editorOriginal: original, editorWritable: writable } = state, request = viewRequest;
         if (state.editorSaving || !path) return;
-        const data = await fetchJson(`/api/files/read?${new URLSearchParams({ path })}`).catch(() => null);
+        const read = (from) => withinRequestLifetime((signal) => fetchJson(`/api/files/read?${new URLSearchParams({ path: from })}`, { signal }));
+        let data = await read(path).catch(() => null);
         if (!data || state.editorPath !== path || state.editorOriginal !== original) return;
         const content = data.content || '', why = readOnlyWhy(data);
         // A text that grew here past what the host returns: its beginning and its length are compared, all of it when it is saved.
         const grown = writable && why.includes('size') && content !== original && original.startsWith(content) && data.size === new Blob([original]).size;
         if (data.is_text && (grown || (content === original && writable === !why.length))) return;
-        if (!state.editorDirty && request === viewRequest) await loadFile(state.selectedPath, true).catch(showError);
+        const free = () => !state.editorDirty && request === viewRequest, { selectedPath } = state;
+        // A link may lead to another file by now.
+        if (free() && selectedPath !== path) data = await read(selectedPath).catch((error) => { if (free()) showError(error); });
+        if (data && free()) samePlace(() => showFile(data, selectedPath));
         if (state.editorDirty && state.editorPath === path) showStatus('{name} was changed elsewhere; your draft does not have those changes.', 'warn', { name: state.editorFilename });
     }
 
@@ -604,9 +621,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         }
     }
 
-    async function loadFile(path, again = false) {
+    async function loadFile(path) {
         // The file already in the editor, its draft as it was (on the list alone, its row reopens it).
-        if (!again && state.selectedPath === path && state.editorPath) {
+        if (state.selectedPath === path && state.editorPath) {
             showPane('file', previewEl);
             return;
         }
@@ -625,7 +642,27 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         state.selectedPath = path;  // the row pressed: a link's own, never the file it leads to
         state.selectedType = 'file';
         renderList();
-        // Every kind of file is shown the same way: alone on a narrow page, with Back to folder focused.
+        showFile(data, path);
+        showPane('file', previewEl);  // every kind of file is shown the same way: alone on a narrow page, with Back to folder focused
+    }
+
+    // The open file drawn again leaves its reader where they were: the scroll, and a caret beside the words it stood in,
+    // which lines written above them have moved.
+    function samePlace(draw) {
+        const box = () => previewContentEl.querySelector('.files-editor') || previewContentEl;
+        const was = box(), { scrollTop, value, selectionStart: from, selectionEnd: to } = was, held = was === document.activeElement;
+        draw();
+        const now = box();
+        if (held) {
+            const moved = now.value?.endsWith(value?.slice(from)) ? now.value.length - value.length : 0;
+            now.focus({ preventScroll: true });
+            now.setSelectionRange?.(from + moved, to + moved);
+        }
+        now.scrollTop = scrollTop;
+    }
+
+    // What one read answered, in the preview.
+    function showFile(data, path) {
         resetEditorState();
         const shown = { path: data.display_path || state.rootPath || 'Files', meta: sizeLine(data.size) };
         if (data.is_image && data.content_url) {
@@ -649,7 +686,6 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             shown.readOnly = why.length > 0;
         }
         setPreview(shown);
-        if (!again) showPane('file', previewEl);
     }
 
     async function downloadFile(path, { openExternal = false } = {}) {
@@ -956,7 +992,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         showContextMenu(undefined, undefined, '', 'dir', state.path || '.');
     });
 
-    refreshBtn.addEventListener('click', () => {
+    page.querySelector('#files-refresh').addEventListener('click', () => {
         const request = viewRequest + 1;  // a file or folder pressed before the list came is what the person wants now
         loadDirectory(state.path || '.').then(() => request === viewRequest && noticeChangedElsewhere()).catch(showError);
     });
