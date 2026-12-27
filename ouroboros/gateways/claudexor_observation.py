@@ -55,6 +55,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ouroboros.gateways.claudexor_metadata import ACCOUNT_CREDITS_DETAIL
+from ouroboros.transport_custody import CONNECT_PHASE
 
 log = logging.getLogger(__name__)
 
@@ -352,17 +353,24 @@ def tag_pre_admission_continuation_rejection(
     )
 
 
+# The errors after which a first, unclaimed create to the local engine began no run, because this computer did not
+# finish writing its request. The name of the direct cause is what counts: an error further down the chain belongs to
+# another request. The rule rests on two premises. Our blocking client writes one body of known length, once, and
+# raises ``WriteTimeout`` only while part of it is unsent. The engine's handlers of a run and of a turn await the whole
+# body before they act on it. A reset in the middle of the body reaches us as a read error and stays unknown.
+# Maintenance: when advancing ``claudexor_runtime_pin.json``, verify that both handlers still await the whole body.
+UNSENT_CREATE_ERRORS = (*CONNECT_PHASE, "WriteTimeout")
+
+
 def tag_unsent_create(gateway: Any, error: Any, invocation_id: str) -> None:
-    """Mark ``error`` as ``unsent``, with its typed proof, when the connection for this invocation's own create (a
-    run's, or a turn's in the thread made before it) was never made, so no byte of the request left this computer.
+    """Mark ``error`` as ``unsent``, with its typed proof, when this invocation's own create (a run's, or a turn's in
+    the thread made before it) failed by one of ``UNSENT_CREATE_ERRORS``.
 
-    A status, a Problem, a failure after the connection or one that is not this request's direct cause leaves the
-    outcome unknown. A gateway that stages a workspace proves its own phases (``remote_deadline.note_unsent``)."""
-    from ouroboros.transport_custody import connect_phase_failure
-
+    A status, a Problem or any other failure leaves the outcome unknown. A gateway that stages a workspace proves its
+    own phases (``remote_deadline.note_unsent``)."""
+    failure = type(error.__cause__).__name__
     if (not invocation_id or getattr(gateway, "stages_workspace", False)
-            or error.status_code or getattr(error, "problem", None) is not None
-            or not (failure := connect_phase_failure(error))):
+            or error.status_code or getattr(error, "problem", None) is not None or failure not in UNSENT_CREATE_ERRORS):
         return
     error.unsent, error.unsent_proof = True, {"transport": failure}
 

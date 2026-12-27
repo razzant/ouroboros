@@ -158,6 +158,20 @@ def test_the_lightest_start_keeps_the_rule_that_lets_my_telling_stand_by_its_fir
     assert not builtin_entries(plan.core.connections[1]) and "This window is small" not in plan.core.connections[1]
 
 
+def test_the_map_by_names_leads_to_one_description_not_to_the_whole_catalog(registry, monkeypatch):
+    """The texts that stepped aside for my memory would come back whole with one look at the built-in namespace, so the
+    map names the door that brings a single one, and that door keeps its word."""
+    from ouroboros.tools.tool_discovery import enable_tools, list_available_tools
+
+    plan = start(registry, monkeypatch, 190_000, month(told=False))
+    sent = [s for s in initial_tool_schemas(registry, context_mode="max") if s["function"]["name"] in sent_names(plan)]
+    whole = next(s["function"]["description"] for s in registry.schemas() if s["function"]["name"] == "web_search")
+    one = enable_tools(registry, registry._ctx, "web_search", sent, gateway=True)
+    every = list_available_tools(registry, registry._ctx, sent, "builtin")
+    assert 'enable_tools("<tool>") brings one tool\'s whole description back' in plan.core.connections[0]
+    assert "web_search" not in sent_names(plan) and whole in str(one) and len(str(one)) * 10 < len(every)
+
+
 def test_a_trial_that_the_window_refuses_or_takes_to_nano_never_replaces_a_start_that_fits(registry, monkeypatch):
     plan = start(registry, monkeypatch, 220_000, month(), rule=False)
     tools = initial_tool_schemas(registry, context_mode="max")

@@ -221,12 +221,6 @@ def _connect_phase_types() -> tuple:
     return tuple(getattr(httpx, name) for name in CONNECT_PHASE)
 
 
-def connect_phase_failure(exc: BaseException) -> str:
-    """The httpx error type that kept ``exc``'s own request from leaving, or ''. Only its direct explicit cause
-    counts: a connect failure further down the chain belongs to another leg and says nothing about this one."""
-    return type(exc.__cause__).__name__ if isinstance(exc.__cause__, _connect_phase_types()) else ""
-
-
 def is_pre_dispatch_transport_failure(exc: BaseException) -> bool:
     """Return true only for exceptions raised before request bytes can be sent."""
     if is_processing_refusal(exc):

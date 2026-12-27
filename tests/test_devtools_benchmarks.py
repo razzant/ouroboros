@@ -317,7 +317,7 @@ def test_swe_pro_e1v2_port_has_csv_option_a_heal_and_no_secrets():
     assert "view_image" in entrypoint
     # owner_chat_id must be seeded BEFORE the budget reset (else native
     # post-task evolution is dropped on fresh volumes -> E1v2 silently == E0).
-    assert entrypoint.index('printf \'{"owner_chat_id": 1}\'') < entrypoint.index('reset_per_task_budget("/obo-data"')
+    assert entrypoint.index("claim_data_root(Path('/obo-data'))") < entrypoint.index('reset_per_task_budget("/obo-data"')
     for name in ("settings_base.json", "_run_settings.example.json"):
         payload = json.loads((e1v2 / name).read_text(encoding="utf-8"))
         for key, value in payload.items():
@@ -325,7 +325,11 @@ def test_swe_pro_e1v2_port_has_csv_option_a_heal_and_no_secrets():
                 assert value in ("", None, False), (name, key)
         if name == "settings_base.json":
             assert payload["OUROBOROS_TASK_REVIEW_MODE"] == "required"
-            assert payload["OUROBOROS_POST_TASK_EVOLUTION"] == "false"
+            # The baseline is a launcher choice, not a copied product default in the template.
+            from devtools.benchmarks.swe_bench_pro.e1v2.run_settings import RunChoices, build_run_settings
+
+            choices = RunChoices(payload["OUROBOROS_MODEL"], 5.0, post_task_evolution=False)
+            assert build_run_settings(payload, choices, 10.0)[0]["OUROBOROS_POST_TASK_EVOLUTION"] == "false"
 
     from ouroboros.config import SETTINGS_DEFAULTS
 
@@ -393,7 +397,10 @@ def test_gaia_adapter_wires_settings_and_solver(tmp_path):
     run_gaia._augment_manifest(admitted, args, tmp_path, settings_path)
     manifest = json.loads((tmp_path / "run_manifest.json").read_text(encoding="utf-8"))
     assert manifest["official_command"] == argv
-    assert manifest["requested_count"] == 3
+    assert manifest["extra"]["limit"] == 3
+    assert manifest["requested_task_ids"] == []  # no dataset ids until Inspect selects them
+    run_gaia._record_selection(admitted, ["real-a", "real-b"])
+    assert admitted["requested_task_ids"] == ["real-a", "real-b"] and admitted["requested_count"] == 2
     # `model_slots` is settings-derived, so it exists only on the augmented (retained) dict --
     # the file itself is rewritten with it by the finalization seam in main().
     assert admitted["model_slots"]["OUROBOROS_MODEL"] == "google/gemini-2.5-pro"
@@ -626,9 +633,7 @@ def test_gaia_solver_disable_tools_before_prompt(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kwargs):
         seen["cmd"] = cmd
-        result_path = tmp_path / "samples" / "sample" / "result.json"
-        result_path.parent.mkdir(parents=True, exist_ok=True)
-        result_path.write_text(json.dumps({"final_answer": "ok"}), encoding="utf-8")
+        Path(cmd[cmd.index("--result-json-out") + 1]).write_text(json.dumps({"final_answer": "ok"}), encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setenv("GAIA_OUROBOROS_RUN_ROOT", str(tmp_path))
@@ -664,9 +669,7 @@ def test_gaia_solver_retries_transient_supervisor_startup(monkeypatch, tmp_path)
         calls["count"] += 1
         if calls["count"] == 1:
             return SimpleNamespace(returncode=2, stdout="", stderr="error: HTTP 503: supervisor is still starting")
-        result_path = tmp_path / "samples" / "sample" / "result.json"
-        result_path.parent.mkdir(parents=True, exist_ok=True)
-        result_path.write_text(json.dumps({"final_answer": "ok"}), encoding="utf-8")
+        Path(cmd[cmd.index("--result-json-out") + 1]).write_text(json.dumps({"final_answer": "ok"}), encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setenv("GAIA_OUROBOROS_RUN_ROOT", str(tmp_path))
@@ -900,7 +903,8 @@ def test_programbench_task_body_sets_executor_and_protected_policy(tmp_path):
     assert protected["allow"] == ["execute"]
     assert {"read_bytes", "hash", "static_introspection", "dynamic_trace", "debug"} <= set(protected["deny"])
     # House rule: benches measure the single-model Ouroboros harness.
-    assert body["disabled_tools"] == ["claude_code_edit", "schedule_subagent"]
+    from devtools.benchmarks.common.run_profile import NO_WEB_TOOLS
+    assert set(body["disabled_tools"]) == {"claude_code_edit", "schedule_subagent", *NO_WEB_TOOLS}
     # POST /api/tasks accepts no top-level task_contract field; the pacing block
     # rides in metadata.budget_profile and must already be in the normalized
     # contract shape so build_task_contract() adopts it verbatim.
@@ -1123,6 +1127,8 @@ def test_programbench_prepare_only_normalizes_raw_workspace(tmp_path, monkeypatc
     ])
     run_programbench.main()
 
+    assert json.loads(manifest.read_text(encoding="utf-8"))["extra"]["server_observation"] == {
+        "available": False, "reason": "prepare_only_no_server"}
     assert (workspace / "reference_executable").is_file()
     assert not (workspace / "executable").exists()
     with tarfile.open(next(tmp_path.rglob("submission.tar.gz")), "r:gz") as tar:
@@ -1287,7 +1293,7 @@ def test_programbench_client_poll_error_keeps_container_when_task_live(tmp_path,
     row3 = e2e._process_instance({"instance_id": "inst-c", "image_name": "img-c"}, cfg)
     assert row3["status"] == "failed"
     assert row3["reason_code"] == "RuntimeError"
-    assert stopped == [e2e.container_name_for_instance("inst-c")]
+    assert stopped == [e2e.container_name_for_instance("inst-c", tmp_path)]
 
 
 def test_programbench_resume_skipped_rows_are_successful():
@@ -1341,7 +1347,7 @@ def test_programbench_second_run_reattaches_without_cleanroom_reset(tmp_path, mo
     assert row["status"] == "completed"
     assert row["details"]["harness"]["reattached_task_id"] == "tsk-9"
     # settled result re-arms normal teardown
-    assert stopped == [e2e.container_name_for_instance("inst-a")]
+    assert stopped == [e2e.container_name_for_instance("inst-a", tmp_path)]
 
 
 def test_programbench_settled_failed_checkpoint_retries_fresh(tmp_path, monkeypatch):
@@ -1579,7 +1585,8 @@ def test_programbench_submit_and_wait_resumes_from_checkpoint_without_resubmit(m
     assert calls == [("GET", "/api/tasks/task-999")]
 
 
-def test_programbench_submit_and_wait_stale_checkpoint_falls_back_to_fresh_submit(monkeypatch, tmp_path):
+def test_programbench_submit_and_wait_leaves_an_absent_task_to_its_caller(monkeypatch, tmp_path):
+    """Only the caller can rebuild the work folder, so the checkpoint stays and nothing is sent again."""
     import devtools.benchmarks.programbench.programbench_adapter as adapter
 
     checkpoint = tmp_path / "checkpoint.json"
@@ -1588,24 +1595,19 @@ def test_programbench_submit_and_wait_stale_checkpoint_falls_back_to_fresh_submi
 
     def fake_api(base_url, method, path, body=None, **kwargs):
         calls.append((method, path))
-        if path.endswith("/api/tasks/task-gone"):
-            raise RuntimeError("Ouroboros API GET /api/tasks/task-gone failed (404): task not found")
-        if method == "POST":
-            return {"task_id": "task-new"}
-        return {"task_id": "task-new", "status": "completed"}
+        raise adapter.TaskNotFound(f"Ouroboros API {method} {path} failed (404): task not found")
 
     monkeypatch.setattr(adapter, "ouroboros_api_request", fake_api)
-    monkeypatch.setattr(adapter.time, "sleep", lambda *_args, **_kwargs: None)
-    result = submit_and_wait(
-        "http://127.0.0.1:8765",
-        {"description": "solve"},
-        timeout_sec=30,
-        poll_interval_sec=0,
-        checkpoint_path=checkpoint,
-    )
-    assert result["status"] == "completed"
-    assert ("POST", "/api/tasks") in calls
-    assert json.loads(checkpoint.read_text(encoding="utf-8"))["task_id"] == "task-new"
+    with pytest.raises(adapter.TaskNotFound):
+        submit_and_wait(
+            "http://127.0.0.1:8765",
+            {"description": "solve"},
+            timeout_sec=30,
+            poll_interval_sec=0,
+            checkpoint_path=checkpoint,
+        )
+    assert calls == [("GET", "/api/tasks/task-gone")]
+    assert json.loads(checkpoint.read_text(encoding="utf-8"))["task_id"] == "task-gone"
 
 
 # Registry-derived so a newly registered provider can never leak ambient routing.
@@ -1929,7 +1931,7 @@ def test_terminal_bench_openrouter_credit_preflight_uses_authoritative_limit_rem
     agent = tb_agent.OuroborosTerminalBenchAgent(logs_dir=tmp_path, openrouter_min_credit_usd=1.0)
 
     with pytest.raises(RuntimeError, match="remaining \\$0.25 below threshold \\$1.00"):
-        agent._openrouter_credit_preflight({})
+        agent._openrouter_credit_preflight({"OPENROUTER_API_KEY": "or-key"})
 
     assert calls == ["https://openrouter.ai/api/v1/key"]
     payload = json.loads((tmp_path / "openrouter-credit-preflight.json").read_text(encoding="utf-8"))
@@ -1957,7 +1959,7 @@ def test_terminal_bench_openrouter_preflight_admits_an_uncapped_key(tmp_path, mo
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
     agent = tb_agent.OuroborosTerminalBenchAgent(logs_dir=tmp_path, openrouter_min_credit_usd=1.0)
 
-    agent._openrouter_credit_preflight({})
+    agent._openrouter_credit_preflight({"OPENROUTER_API_KEY": "or-key"})
 
     payload = json.loads((tmp_path / "openrouter-credit-preflight.json").read_text(encoding="utf-8"))
     assert payload["ok"] is True and payload["uncapped"] is True and payload["remaining_usd"] is None
@@ -4299,11 +4301,17 @@ def test_bench_template_scaffold_defaults_v655(tmp_path):
     assert OuroborosTerminalBenchAgent._FINALIZATION_GRACE_SEC == 15
 
     bench_root = _pathlib.Path(__file__).resolve().parents[1] / "devtools" / "benchmarks"
-    gaia = _json.loads((bench_root / "gaia" / "settings_base.json").read_text(encoding="utf-8"))
-    assert gaia["OUROBOROS_MAX_WORKERS"] == 4
+    from devtools.benchmarks.common.run_profile import expected_view
+    from devtools.benchmarks.gaia import run_gaia
+    from devtools.benchmarks.swe_bench_pro.e1v2.run_settings import RunChoices, build_run_settings
+
+    template = _json.loads((bench_root / "gaia" / "settings_base.json").read_text(encoding="utf-8"))
+    gaia = expected_view(run_gaia._settings_profile(template, template["OUROBOROS_MODEL"], max_workers=4)[0])
+    assert int(gaia["OUROBOROS_MAX_WORKERS"]) == 4
     assert gaia["OUROBOROS_SAFETY_MODE"] == "light"
-    swepro = _json.loads((bench_root / "swe_bench_pro" / "e1v2" / "settings_base.json").read_text(encoding="utf-8"))
-    assert swepro["OUROBOROS_MAX_WORKERS"] == 4
+    template = _json.loads((bench_root / "swe_bench_pro" / "e1v2" / "settings_base.json").read_text(encoding="utf-8"))
+    swepro = expected_view(build_run_settings(template, RunChoices(template["OUROBOROS_MODEL"], 5), 10)[0])
+    assert int(swepro["OUROBOROS_MAX_WORKERS"]) == 4
     assert swepro["OUROBOROS_SAFETY_MODE"] == "light"
     assert swepro["OUROBOROS_RUNTIME_MODE"] == "pro"
 
@@ -4332,8 +4340,7 @@ def test_gaia_runner_default_workers_four_strict_baseline_ablation():
 
 
 def test_gaia_requested_task_ids_honors_sample_id_and_argv_lockstep():
-    # The manifest denominator must match what build_inspect_argv actually runs:
-    # --sample-id records those exact ids; otherwise the limit-derived level list.
+    # A limit cannot name actual samples. Only --sample-id names them before discovery.
     from devtools.benchmarks.gaia import run_gaia
 
     sel = SimpleNamespace(sample_id="A, B ,C", split="validation", level=2, limit=99)
@@ -4347,7 +4354,7 @@ def test_gaia_requested_task_ids_honors_sample_id_and_argv_lockstep():
     assert "--sample-id" in argv_sel and "--limit" not in argv_sel
 
     nolist = SimpleNamespace(sample_id="", split="validation", level=1, limit=2)
-    assert run_gaia._requested_task_ids(nolist) == ["validation:level1:1", "validation:level1:2"]
+    assert run_gaia._requested_task_ids(nolist) == []
     argv_lim = run_gaia.build_inspect_argv(
         SimpleNamespace(sample_id="", split="validation", level=1, limit=2,
                         max_samples=1, max_sandboxes=1, epochs=1),
@@ -4435,6 +4442,7 @@ def test_gaia_claude_code_solver_uses_stream_json_and_writes_trace(monkeypatch, 
         seen["cmd"] = cmd
         return SimpleNamespace(returncode=0, stdout=raw, stderr="")
 
+    monkeypatch.setenv("GAIA_BWRAP_ISOLATE", "0")  # this stub simulates CLI stdout without a filesystem wrapper
     monkeypatch.setattr(cc.subprocess, "run", fake_run)
     trace = tmp_path / "claude_code_trace.jsonl"
     result = cc.run_claude_code("q", sample_id="s", trace_path=trace)
@@ -4460,6 +4468,7 @@ def test_gaia_codex_solver_uses_json_and_writes_trace(monkeypatch, tmp_path):
         (work / ".codex_last_message.txt").write_text("FINAL ANSWER: 7", encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
 
+    monkeypatch.setenv("GAIA_BWRAP_ISOLATE", "0")  # this stub simulates CLI stdout without a filesystem wrapper
     monkeypatch.setattr(cx.subprocess, "run", fake_run)
     trace = tmp_path / "codex_trace.jsonl"
     result = cx.run_codex("q", sample_id="s", workdir=tmp_path / "wd", trace_path=trace)
@@ -4526,18 +4535,18 @@ def test_gaia_score_leakage_adjusted(tmp_path):
 
     run_dir = tmp_path / "run"
     (run_dir / "inspect_logs").mkdir(parents=True)
-    log = {"samples": [
+    log = {"eval": {"dataset": {"sample_ids": ["s1", "s2", "s3"]}, "config": {"epochs": 1}}, "samples": [
         {"id": "s1", "output": {"completion": "a"}, "scores": {"gaia_scorer": {"value": "C"}}},
         {"id": "s2", "output": {"completion": "b"}, "scores": {"gaia_scorer": {"value": "C"}}},
         {"id": "s3", "output": {"completion": "c"}, "scores": {"gaia_scorer": {"value": "I"}}},
     ]}
-    (run_dir / "inspect_logs" / "log.json").write_text(json.dumps(log), encoding="utf-8")
-    # s1 is a STRONG-flagged (cheated) sample
-    audit_rows = [
-        {"sample_id": "s1", "deterministic_flag": True},
-        {"sample_id": "s2", "deterministic_flag": False},
-        {"sample_id": "s3", "deterministic_flag": False},
-    ]
+    log_path = run_dir / "inspect_logs" / "log.json"
+    log_path.write_text(json.dumps(log), encoding="utf-8")
+    # s1 is a STRONG-flagged (cheated) sample. A row speaks of one answer: this log, this sample, this epoch.
+    audit_rows = [{"schema": score_gaia.AUDIT_SCHEMA, "log": str(log_path.resolve()),
+                   "log_sha256": score_gaia.log_digest(log_path), "epoch": 1, "evidence": "attributed",
+                   "sample_id": sample_id, "deterministic_flag": flagged}
+                  for sample_id, flagged in (("s1", True), ("s2", False), ("s3", False))]
     audit_path = run_dir / "leakage_audit.jsonl"
     audit_path.write_text("\n".join(json.dumps(r) for r in audit_rows), encoding="utf-8")
     summary = score_gaia.summarize(run_dir, leakage_audit=audit_path)
@@ -5048,10 +5057,7 @@ def test_runtime_attestation_is_wired_into_url_attaching_readiness_paths():
 
 
 def test_swe_pro_grade_reports_tri_state_verdicts(tmp_path, monkeypatch):
-    """Owner Q17=B: an instance the official evaluator never scored is `ungraded`, not a FAIL.
-    The official headline FORMULA is unchanged (pass over submitted); `ungraded=N/total` is
-    printed next to it and the shrunken-denominator percentage is explicitly labelled
-    diagnostic / not leaderboard-valid."""
+    """A missing evaluator result is ungraded. With only predictions the assigned count is unknown."""
     import devtools.benchmarks.swe_bench_pro.grade_pro as grade_pro
 
     eval_repo = tmp_path / "SWE-bench_Pro-os"
@@ -5073,16 +5079,25 @@ def test_swe_pro_grade_reports_tri_state_verdicts(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     out_dir = tmp_path / "out"
-    for iid, tests in (("won", [{"name": "t1", "status": "PASSED"}]), ("lost", [{"name": "t1", "status": "FAILED"}])):
-        (out_dir / iid).mkdir(parents=True)
-        (out_dir / iid / "ours_output.json").write_text(json.dumps({"tests": tests}), encoding="utf-8")
-    # "crashed" has no official output at all -> ungraded, not a model failure.
 
+    def fake_eval(cmd, **kwargs):
+        assert cmd[1] == "swe_bench_pro_eval.py"
+        attempt = Path(cmd[cmd.index("--output_dir") + 1])
+        assert attempt.parent == out_dir
+        for iid, status in (("won", "PASSED"), ("lost", "FAILED")):
+            (attempt / iid).mkdir(parents=True)
+            result = {"tests": [{"name": "t1", "status": status}]}
+            (attempt / iid / "ours_output.json").write_text(json.dumps(result), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(grade_pro.subprocess, "run", fake_eval)
     monkeypatch.setattr(
         sys, "argv",
         ["grade_pro.py", "--predictions", str(predictions), "--out-dir", str(out_dir),
-         "--eval-repo", str(eval_repo), "--skip-run"],
+         "--eval-repo", str(eval_repo)],
     )
+    assert grade_pro.main() == 0
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--skip-run"])
     assert grade_pro.main() == 0
 
     summary = json.loads((out_dir / "grade_summary.json").read_text(encoding="utf-8"))
@@ -5090,7 +5105,8 @@ def test_swe_pro_grade_reports_tri_state_verdicts(tmp_path, monkeypatch):
     assert summary["pass"] == 1
     assert summary["fail"] == 1
     assert summary["ungraded"] == 2
-    assert summary["headline_raw_pass_at_1_pct"] == 25.0          # UNCHANGED formula: 1/4
+    assert summary["pass_over_submitted_pct"] == 25.0  # 1/4
+    assert summary["headline_raw_pass_at_1_pct"] is None and summary["denominator"] == "unknown"
     assert summary["diagnostic_pass_over_graded_pct"] == 50.0     # 1/2, labelled diagnostic
     assert summary["diagnostic_not_leaderboard_valid"] is True
     by_id = {row["instance_id"]: row for row in summary["verdicts"]}
@@ -5147,6 +5163,7 @@ def test_programbench_e2e_ledger_is_append_only_and_manifest_is_written_first(tm
     monkeypatch.setattr(e2e, "_load_instances", lambda **_k: list(instances))
     monkeypatch.setattr(e2e, "runtime_attestation", lambda url, repo: {"ok": True, "runtime_version": "6.75.0"})
     monkeypatch.setattr(e2e, "ouroboros_api_request", lambda *_a, **_k: target_settings)
+    monkeypatch.setattr(e2e, "served_profile", lambda *_a, **_k: {"available": True, "refuse": []})
     monkeypatch.setattr(e2e, "run_root", lambda *_a, **_k: run_root)
 
     seen: list[str] = []
@@ -5230,6 +5247,7 @@ def test_harness_bench_fast_manifest_is_durable_and_records_the_final_outcome(tm
     manifest_path = out_root / "run_manifest.json"
     settings = tmp_path / "settings.json"
     settings.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(hbf.RunServer, "start", lambda self, profile, **_kw: setattr(self, "base_url", "http://127.0.0.1:1"))
     monkeypatch.setattr(hbf, "_read_task_ids", lambda root, ids, task_file="": ["task_1"])
 
     seen: dict = {}
@@ -5249,7 +5267,8 @@ def test_harness_bench_fast_manifest_is_durable_and_records_the_final_outcome(tm
     # Durable BEFORE the harness ran, and the seed gate's SHAPE is in it (never its verdict: `ok`
     # mirrors the ambient checkout and would flip between a dirty tree and clean CI).
     early = seen["manifest_before_spend"]
-    assert early["extra"]["outcome"] == "started"
+    assert early["extra"]["outcome"] == "running"
+    assert "--url http://127.0.0.1:1" in early["harness"]["cli_command"]
     assert set(early["seed_gate"]) >= {"ok", "reason", "require_clean", "allow_dirty_seed"}
     assert early["seed_gate"]["require_clean"] is False
 
@@ -5258,10 +5277,13 @@ def test_harness_bench_fast_manifest_is_durable_and_records_the_final_outcome(tm
     assert final["extra"]["exit_code"] == 7
     assert final["requested_task_ids"] == ["task_1"]
 
-    # A dry run records that it was a dry run rather than leaving `started` behind forever.
+    # A dry run records that it was a dry run rather than leaving `started` behind forever, and the
+    # finished launch in the same root keeps its own record.
     monkeypatch.setattr(sys, "argv", [*sys.argv, "--dry-run"])
     assert hbf.main() == 0
-    assert json.loads(manifest_path.read_text(encoding="utf-8"))["extra"]["outcome"] == "dry_run"
+    [again] = out_root.glob("attempt_*/run_manifest.json")
+    assert json.loads(again.read_text(encoding="utf-8"))["extra"]["outcome"] == "dry_run"
+    assert json.loads(manifest_path.read_text(encoding="utf-8")) == final
 
 
 def test_benchmark_admission_persists_the_refusal_before_enforcement_raises(tmp_path):
@@ -6331,6 +6353,7 @@ def test_programbench_e2e_records_a_typed_outcome_on_its_failure_paths(tmp_path,
                         lambda **_k: [{"instance_id": "inst-a", "image_name": "img-a"}])
     monkeypatch.setattr(e2e, "runtime_attestation", lambda url, repo: {"ok": True})
     monkeypatch.setattr(e2e, "ouroboros_api_request", lambda *_a, **_k: target_settings)
+    monkeypatch.setattr(e2e, "served_profile", lambda *_a, **_k: {"available": True, "refuse": []})
     monkeypatch.setattr(e2e, "run_root", lambda *_a, **_k: out_root)
     monkeypatch.setattr(e2e, "_process_instance", lambda instance, cfg: e2e.task_result_row(
         benchmark="programbench", instance_id="inst-a", status="failed",
@@ -6413,6 +6436,7 @@ def test_harness_bench_fast_records_a_crash_instead_of_leaving_started(tmp_path,
     out_root = tmp_path / "hbf-run"
     settings = tmp_path / "settings.json"
     settings.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(hbf.RunServer, "start", lambda self, profile, **_kw: setattr(self, "base_url", "http://127.0.0.1:1"))
     monkeypatch.setattr(hbf, "_read_task_ids", lambda root, ids, task_file="": ["task_1"])
 
     def _boom(cmd, **kwargs):
@@ -6450,6 +6474,7 @@ def test_programbench_e2e_persists_the_manifest_when_attestation_refuses(tmp_pat
                         lambda **_k: [{"instance_id": "inst-a", "image_name": "img-a"}])
     monkeypatch.setattr(e2e, "run_root", lambda *_a, **_k: out_root)
     monkeypatch.setattr(e2e, "ouroboros_api_request", lambda *_a, **_k: target_settings)
+    monkeypatch.setattr(e2e, "served_profile", lambda *_a, **_k: {"available": True, "refuse": []})
 
     from devtools.benchmarks.common.manifests import RuntimeAttestationRefused
 
@@ -6504,7 +6529,9 @@ def test_programbench_e2e_persists_the_manifest_when_attestation_refuses(tmp_pat
     monkeypatch.setattr(e2e, "runtime_attestation", _bare)
     assert e2e.main() == 3
     assert "no record" in capsys.readouterr().err
-    extra = json.loads((out_root / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
+    assert json.loads((out_root / "run_manifest.json").read_text(encoding="utf-8")) == manifest
+    [refused] = out_root.glob("run_manifest_*.json")
+    extra = json.loads(refused.read_text(encoding="utf-8"))["extra"]
     assert extra["refusal"]["reason"] == "runtime_attestation_failed"
     assert extra["runtime_attestation"] == {"pending": "not_attested_yet"}
 
@@ -6617,6 +6644,7 @@ def _refusal_case_harness_bench_fast(tmp_path, monkeypatch):
     out_root = tmp_path / "hbf-run"
     settings = tmp_path / "settings.json"
     settings.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(hbf.RunServer, "start", lambda self, profile, **_kw: setattr(self, "base_url", "http://127.0.0.1:1"))
     monkeypatch.setattr(hbf, "_read_task_ids", lambda root, ids, task_file="": ["task_1"])
     monkeypatch.setattr(hbf.subprocess, "run",
                         lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 7, stdout="", stderr=""))
@@ -6721,7 +6749,7 @@ def test_benchmark_launchers_refuse_invalid_template_roster(tmp_path, monkeypatc
         code = run_pro.main()
 
     assert code == (78 if launcher.startswith("pro") else 1)
-    assert {path.name for path in out.iterdir()} == {"run_manifest.json"}
+    assert {path.name for path in (*out.iterdir(), *out.glob("launches/*/*"))} - {"launches"} == {"run_manifest.json"}, "a refused launch leaves only its record; GAIA keeps a copy under launches/"
     extra = json.loads((out / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
     assert extra["outcome"] == "refused"
     assert extra["exit_code"] == code
@@ -7819,8 +7847,8 @@ def test_run_gaia_cannot_record_a_dead_inspect_eval_as_completed(tmp_path, monke
     The three outcomes are kept apart deliberately: an eval that raised, an eval that scored
     nothing, and an eval that scored genuine zeros are different facts, and only the last is a
     result. Hermetic by construction — purpose-built seed repo, tmp settings, tmp run roots, the
-    port picker and provider-key resolver stubbed, and the eval injected at the `subprocess.run`
-    seam, so nothing depends on OUROBOROS_* env, the cwd, or the ambient checkout.
+    port picker, provider-key resolver and own server stubbed, and the eval injected at the
+    `subprocess.run` seam, so nothing depends on OUROBOROS_* env, the cwd, or the ambient checkout.
     """
     import devtools.benchmarks.gaia.run_gaia as run_gaia
 
@@ -7831,13 +7859,19 @@ def test_run_gaia_cannot_record_a_dead_inspect_eval_as_completed(tmp_path, monke
     monkeypatch.setattr(run_gaia, "REPO", seed)
     monkeypatch.setattr(run_gaia, "_free_port", lambda: 19999)
     monkeypatch.setattr(run_gaia, "_resolve_provider_keys", lambda needed: {})
+    # The launch's own server is tested in test_gaia_run_sources.py; here only the eval's log matters.
+    monkeypatch.setattr(run_gaia, "own_server", lambda *_args, **_kwargs: contextlib.nullcontext())
     base_settings = tmp_path / "settings_base.json"
     base_settings.write_text("{}", encoding="utf-8")
+
+    real_run = subprocess.run
 
     def _run(name: str, log: dict | None) -> tuple[int, dict]:
         run_dir = tmp_path / name
 
-        def fake_run(cmd, **kwargs):
+        def fake_run(cmd, *args, **kwargs):
+            if "inspect_ai" not in cmd:
+                return real_run(cmd, *args, **kwargs)
             if log is not None:
                 log_dir = Path(cmd[cmd.index("--log-dir") + 1])
                 log_dir.mkdir(parents=True, exist_ok=True)
@@ -8024,8 +8058,9 @@ def test_run_tb_manifest_records_the_model_the_run_actually_resolved(tmp_path, m
 
 
 def test_gaia_and_tb_launchers_add_no_runtime_attestation(tmp_path):
-    """Owner Q10: TB and GAIA are structurally immune (each sample/trial starts its own server
-    from the checkout under test), so they get the seed gate and NOT attestation lines."""
+    """Owner Q10: TB and GAIA are structurally immune: the server that answers is started from the
+    checkout under test (TB one per trial, GAIA one per launch), so they get the seed gate and NOT
+    attestation lines."""
     tb_dir = REPO_ROOT / "devtools" / "benchmarks" / "terminal_bench"
     gaia_dir = REPO_ROOT / "devtools" / "benchmarks" / "gaia"
     for path in (tb_dir / "run_tb.py", tb_dir / "run_harbor_smoke.py", gaia_dir / "run_gaia.py",

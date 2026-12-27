@@ -352,3 +352,29 @@ engine, Docker image, restart/evolution flow, benchmark score and compatibility
 with current Ouroboros were not tested. The historical verification counts
 above remain the contributor's results; this smoke does not replace them or
 remove the reproducibility gaps described in this addendum.
+
+## Addendum (7.14.9 launcher, 2026-12-25)
+
+13. `clb_server_profile.v7149.patch`: the launcher's settings and withheld tools reach the
+    servers and are proven before the first task. `run_clb.py` starts no run without it.
+    Base: upstream `5f8c50eb` with `adapter_official_submission.v681.patch`, applied with
+    `git apply` from the checkout root, before or after `adapter_luna_ablation.v6870.patch`.
+    On both engines each server starts on the file named by `CLBENCH_RUN_SETTINGS`, every task
+    carries `CLBENCH_SOLVE_DISABLED_TOOLS`, and `run_profile observe` of the Ouroboros clone
+    reads the server back before the primer and the first task. A difference, an open web route
+    or a failed read closes the engine and stops the run. Each engine root keeps
+    `planned_settings.json` (no key) and `server_observation.json`. The file's `TOTAL_BUDGET`
+    is the server's budget on both engines. Supply credentials in the environment. Both engines
+    drop the file's provider keys and blank connection fields. A conflicting endpoint stops
+    startup before the server receives the key. The runner's Python needs
+    `httpx`, and the clone should be of the launcher's version. The image recipe now copies
+    `requirements-runtime.lock`, which `requirements.txt` has pointed to since v6.97.0.
+
+    `run_clb.py` exports both variables. A direct `run-all` is checked the same way once they
+    are exported by hand (a dry run renders the file as `_run_settings.json`; set the budget
+    there with `--total-budget`, since `OUROBOROS_TOTAL_BUDGET` does not change a named file).
+    Without `CLBENCH_RUN_SETTINGS` nothing is checked and the engines choose settings as
+    before: `OUROBOROS_TOTAL_BUDGET`, or 25 without it.
+
+    Verified by applying it to the saved source and by synthetic tests of the applied
+    modules. No server, image build or benchmark has run with it yet.

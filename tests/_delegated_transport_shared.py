@@ -482,7 +482,7 @@ class Engine:
         self.creates, self.lookups, self.paths, self.cancels = [], [], [], []
         self.lose, self.queue_runs, self.health, self.answer = 0, False, "ok", None
         self.replace_at_post, self.on_accept = "", None  # the store a POST lands in; a reader inside the POST
-        self.unreached = None  # the httpx error that ends the next creating POST before this engine receives anything
+        self.unreached = None  # the httpx error that ends the next creating POST before this engine has it whole
         self.create_refusal = None  # a ControlProblem every creating POST answers with, as the engine's own validation
 
     def accept(self, key, request, *, run=True, state="running", spend=0.25, failure=None, problem=None):
@@ -601,12 +601,12 @@ class Engine:
         return gateway
 
 
-def never_connected():
-    """The gateway's own error for a first create whose connection was never made."""
+def never_connected(failure=httpx.ConnectTimeout):
+    """The gateway's own error for a first create our client could not send: by default it never connected."""
     from ouroboros.gateways.claudexor_observation import tag_unsent_create
 
     error = cx.ClaudexorUnavailable("daemon_unreachable", "no connection")
-    error.__cause__ = httpx.ConnectTimeout("no connection")
+    error.__cause__ = failure("no connection")
     tag_unsent_create(None, error, "the start's own key")
     return error
 

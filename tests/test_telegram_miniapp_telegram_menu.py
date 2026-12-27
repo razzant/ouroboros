@@ -5,6 +5,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -16,10 +17,11 @@ SCRIPTS = Path(__file__).parents[1] / "skills" / "telegram" / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from telegram_menu import (
+from telegram_menu import (  # noqa: E402  (the bundled scripts directory must be on sys.path)
     TelegramMenuError,
     TelegramMenuManager,
     TelegramMenuRejectedError,
+    TelegramMenuTransportError,
     normalize_public_url,
     snapshot_owner_chat_id,
 )
@@ -72,6 +74,89 @@ def test_install_rotate_and_restore_exact_original(tmp_path: Path) -> None:
 
     asyncio.run(run())
     assert len(remote.set_calls) == 3
+
+
+@pytest.mark.parametrize(("during", "change", "expected"), [
+    ("getChatMenuButton", "off", "DISABLED"),
+    ("getChatMenuButton", "owner", "OWNER_CHANGED"),
+    ("getChatMenuButton", "unreadable", "SETTINGS_BLOCKED"),
+    ("getChatMenuButton", "withdrawn", "RECONNECT"),
+    ("getChatMenuButton", "tunnel_exit", "RECONNECT"),
+    ("getChatMenuButton", "sidecar_exit", "SidecarStoppedError"),
+    ("getMe", "off", "DISABLED"),
+])
+def test_menu_read_cannot_authorize_a_retired_generation(tmp_path, during, change, expected):
+    import companion
+
+    async def scenario():
+        settings = tmp_path / "settings.json"
+        saved = '{"TELEGRAM_CHAT_ID":"12345"}'
+        settings.write_text(saved, encoding="utf-8")
+        remote = FakeTelegram()
+        previous = manager(tmp_path, remote)
+        await previous.install(OLD_URL)
+        await previous._client.aclose()
+        ledger = previous.snapshot_path.read_bytes()
+        sidecar = companion.TelegramProxySidecar("fixture", 12345, 8765)
+        sidecar.set_public_url(NEW_URL)
+        tunnel = SimpleNamespace(returncode=None)
+        server = asyncio.create_task(asyncio.Event().wait())
+
+        async def respond(request):
+            response = remote.handler(request)
+            if request.url.path.endswith("/" + during):
+                if change == "tunnel_exit":
+                    tunnel.returncode = 1
+                elif change == "sidecar_exit":
+                    server.cancel()
+                    await asyncio.wait({server})
+                elif change == "withdrawn":
+                    sidecar.clear_public_url()
+                else:
+                    settings.write_text({"off": '{"TELEGRAM_MINIAPP_ENABLED":"off"}',
+                                         "owner": '{"TELEGRAM_CHAT_ID":"456"}',
+                                         "unreadable": "{"}[change], encoding="utf-8")
+            return response
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            menu = TelegramMenuManager("secret-token", 12345, tmp_path, client=client, api_root="https://api.test",
+                                       bot="" if during == "getMe" else previous.bot)
+            observer = companion.TelegramSettingsObserver(tmp_path, 8765)
+            context = companion._GenerationContext(menu, observer, 12345, "Ouroboros", 8765, object(),
+                                                   asyncio.Event(), server, sidecar)
+            install = companion._sync_menu_until_confirmed(NEW_URL, tunnel, context)
+            if change == "sidecar_exit":
+                with pytest.raises(companion.SidecarStoppedError):
+                    await install
+            else:
+                assert await install is companion._GenerationResult[expected]
+            assert remote.set_calls == [web_app(OLD_URL)] and menu.snapshot_path.read_bytes() == ledger
+            assert await menu.restore()
+            assert remote.button == {"type": "default"} and not menu.snapshot_path.exists()
+        server.cancel()
+        await asyncio.gather(server, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_install_retries_if_the_saved_bot_api_server_changed_during_a_read(tmp_path):
+    remote = FakeTelegram()
+
+    def respond(request):
+        response = remote.handler(request)
+        if request.url.path.endswith("/getChatMenuButton"):
+            (tmp_path / "settings.json").write_text('{"TELEGRAM_API_BASE":"https://new.test"}', encoding="utf-8")
+        return response
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            menu = TelegramMenuManager("fixture", 12345, tmp_path, client=client, bot="99")
+            with pytest.raises(TelegramMenuTransportError):
+                await menu.install(NEW_URL)
+            assert not remote.set_calls and not menu.snapshot_path.exists()
+            assert await menu.install(NEW_URL) and remote.set_calls == [web_app(NEW_URL)]
+
+    asyncio.run(scenario())
 
 
 def test_shutdown_restore_bounds_every_telegram_request(tmp_path: Path) -> None:

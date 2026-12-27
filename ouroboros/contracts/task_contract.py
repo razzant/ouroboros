@@ -299,16 +299,14 @@ def _opt_cost_hard_stop_pct(value: Any) -> Any:
 
 
 def normalize_budget_profile(value: Any) -> Dict[str, Any]:
-    """The typed improvement-pacing block (v6.54.4) — how the acceptance-review
-    improvement loop spends the task's remaining time budget. Lives INSIDE the
-    task contract (no new top-level gateway field); subagents inherit via the
+    """The typed pacing block of a task contract (v6.54.4). Lives INSIDE the
+    contract (no new top-level gateway field); subagents inherit via the
     parent-contract spread. Absent input -> None fields, meaning the config
-    defaults apply — which reproduce today's behavior exactly (one bounded
-    improvement pass, finalization reserve = the grace window).
+    defaults apply (finalization reserve = the grace window).
 
-    ``improvement_policy``: fixed (default; the configured/max pass cap decides) |
-    adaptive (passes stop early when the remaining window can no longer fit a
-    review comfortably).
+    ``improvement_policy`` (fixed | adaptive) and ``max_improvement_passes``
+    belong to the automatic improvement loop, which no longer exists. They are
+    still normalized and recorded for older callers; nothing is paced by them.
 
     ``cost_hard_stop_pct`` (v6.56.0, additive): an EXPLICIT experiment's
     in-task cost stop as a percentage of the budget remaining at task start.

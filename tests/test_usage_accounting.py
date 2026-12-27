@@ -252,15 +252,17 @@ def test_external_unmetered_dispatch_is_idempotent_and_conflict_checked(data_roo
         )
 
 
-def test_provider_failure_remains_unresolved(data_root):
+@pytest.mark.parametrize("failure", [TimeoutError, httpx.WriteTimeout])
+def test_provider_failure_remains_unresolved(data_root, failure):
+    """A request cut while it was being sent keeps its reservation too: only our own engine is known to drop one."""
     sends = 0
 
     def fail():
         nonlocal sends
         sends += 1
-        raise TimeoutError("transport timeout")
+        raise failure("transport timeout")
 
-    with pytest.raises(TimeoutError):
+    with pytest.raises(failure):
         ua.execute_physical_attempt(_request(data_root), fail)
     assert sends == 1
     projection = ua.usage_projection(data_root)

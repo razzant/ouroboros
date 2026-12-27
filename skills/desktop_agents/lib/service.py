@@ -90,7 +90,7 @@ class Service(Notices, Authority):
                  notify: Optional[Callable[[Optional[str], str, str, str], tuple[int, dict]]] = None,
                  stop_state: Optional[Callable] = None, panic: Optional[Callable[[], bool]] = None,
                  late_result: Optional[Callable[[dict], tuple[int, dict]]] = None,
-                 origin: Optional[Callable[[dict], str]] = None, room: Optional[Callable[[str], dict]] = None,
+                 origin: Optional[Callable[..., str]] = None, room: Optional[Callable[[str], dict]] = None,
                  panic_quiet: Optional[Callable[[], bool]] = None, log: Optional[Callable] = None,
                  admitted: Optional[Callable[[], bool]] = None, installation: str = "") -> None:
         self.state_dir = pathlib.Path(state_dir)
@@ -100,7 +100,7 @@ class Service(Notices, Authority):
         self.stop_state = stop_state  # the Stop of the tool call running here; a watcher thread reads ``unbound``
         self.panic = panic  # the installation's Panic, readable anywhere in this server
         self.late_result = late_result  # the host's POST /late_result: (http status, body)
-        self.origin = origin  # the host's reading of a letter's sending work: '' may go, 'held' or 'gone'
+        self.origin = origin  # the sending work: '' may go, 'held' or 'busy' waits, 'gone' withdraws
         self.room = room  # the host's placement of a task: {chat_id, project_id, incarnation}, {} for none
         self.panic_quiet = panic_quiet  # a stat-only look: True while Panic's input is certainly absent
         self.admitted = admitted  # the host's reading at an effect: is this skill still the one switched on here?
@@ -564,26 +564,24 @@ class Service(Notices, Authority):
         return row, refusal, reason
 
     def _source_state(self, record: dict) -> str:
-        """The host's reading of the work that wrote ``record``: '' (its answer would still be taken), 'held' or
-        'gone'; a reading that fails is 'held', so its letter is neither handed over nor dropped. A letter with the
-        host's reference is read there together with its room. One a Project or Main sent without a reference has
-        that room only in our record, so the host's current placement of its work (``room``, one lookup) is compared
-        with it here: closed, reopened or moved is 'gone'. A letter kept in a bucket of work without a local room is
-        that work's only while it still has none (the same lookup): an earlier version put the letters of a closed or
-        unreadable Project there too, so a Project, Main or closed placement now is 'gone'."""
+        """A reference includes its room. Otherwise compare the recorded address inside the host's
+        verified read. A task bucket is valid only while the work has no local room. A closed
+        Project is never such a bucket. Busy or unreadable controls keep the letter for later."""
         if not self.origin:
             return ""
         try:
-            state, where = str(self.origin(record) or ""), record.get("return_to") or {}
-            task_id = str(record.get("origin_task_id") or "")
-            if state or record.get("call_ref") or not where or not self.room or "local" in where and not task_id:
-                return state
-            place = self.room(task_id)
-            if "local" in where:
-                if not isinstance(place, dict):
-                    return "held"
-                return "gone" if _where(place) or place.get("unavailable") else ""
-            return "" if _where(place) == where else "gone"
+            where = record.get("return_to") or {}
+            if record.get("call_ref") or not where or not self.room:
+                return self.origin(record)
+            if not record.get("origin_task_id"):
+                return self.origin(record) if "local" in where else "held"
+
+            def matches(place):
+                if "local" in where:
+                    return not (_where(place) or place.get("unavailable"))
+                return _where(place) == where
+
+            return self.origin(record, room_matches=matches)
         except Exception:
             return "held"
 

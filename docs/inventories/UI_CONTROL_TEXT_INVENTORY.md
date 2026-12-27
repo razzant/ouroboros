@@ -5,7 +5,7 @@ it: `docs/DESIGN.md` "References and actions". Rows are sorted by text so that t
 the same thing sit together: when your diff adds a row, read its neighbours.
 
 403 controls with fixed text in 371 rows, 247 distinct texts;
-386 more controls build their text at run time and are not listed.
+387 more controls build their text at run time and are not listed.
 
 ## Fixed control text
 
@@ -115,7 +115,7 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | Details | `(no class)` | modules/consciousness_dashboard.js | 2 |
 | Details | `(no class)` | modules/costs.js | 1 |
 | Details | `(no class)` | modules/harness_login_steps.js | 1 |
-| Details | `(no class)` | modules/mcp_settings.js | 1 |
+| Details | `(no class)` | modules/mcp_mend.js | 1 |
 | Details | `(no class)` | modules/onboarding_wizard.js | 1 |
 | Details | `(no class)` | modules/own_ouroboroses.js | 1 |
 | Details | `(no class)` | modules/project_folder.js | 1 |

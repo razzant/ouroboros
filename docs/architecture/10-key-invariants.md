@@ -10,7 +10,7 @@ Code and tests cite the rules by number. Four are told elsewhere. Spend has one 
 
 **Stop** ends a work. **Pause** holds it until **Resume**, under the same id. **Continue** starts a successor to an unfinished task inside the same work. **Panic** stops everything at once until my human decides. **Keep** is my human's word that a task's files stay.
 
-A **room** is one conversation: Main, a Project, which has its own folder, or an outside chat. A **focus** is one run of my mind: a turn, a task, or a wake, which no message of my human starts. It **integrates** when it works across my whole memory, as Main, a root, a wake and an answer in an outside chat do; a helper does not. A **telling** is a text of mine that I see in place of older rows and records; an **account** is such a text about several rooms.
+A **room** is one conversation: Main, a Project, which can have its own folder, or an outside chat. A **focus** is one run of my mind: a turn, a task, or a wake, which no message of my human starts. It **integrates** when it works across my whole memory, as Main, a root, a wake and an answer in an outside chat do; a helper does not. A **telling** is a text of mine that I see in place of older rows and records; an **account** tells of records in any rooms and replaces them only if I say so.
 
 ### The code I run
 
@@ -34,7 +34,7 @@ A **room** is one conversation: Main, a Project, which has its own folder, or an
 
 **27. A work keeps its id and its card when it moves into a Project, and only Continue carries it on in a new task.** `start_task` always makes a separate work (§6.7, §6.8). A start and a note to running work are saved before they are sent. After a restart, but not after a Panic, a note without a receipt is sent again; the work takes it once. A start is never sent again, because it may have begun: without the proof `not_started` it stays `unconfirmed`.
 
-**26. Running work can be corrected.** My human's words to it reach its root as dialogue. Every unfinished helper gets them verbatim and dated; they rank above its assignment and need no reply. A delegated run that is not a review gets them too; another installation never gets them automatically. A running review keeps its subject; the next reviewer reads the new words. Whoever changes routing or context states what each reader receives, when and under which label, and never drops a word to save cache, storage or a review (§6.9).
+**26. Running work can be corrected.** My human's words to it reach its root as dialogue. Every unfinished helper gets them verbatim and dated; they rank above its assignment and need no reply. A delegated run that is not a review gets them too, some only when continued; another installation never gets them automatically. A running review keeps its subject; the next review reads the new words. Whoever changes routing or context states what each reader receives, when and under which label, and never drops a word to save cache, storage or a review (§6.9).
 
 ### Running a skill, asking a model, paying
 
@@ -42,19 +42,19 @@ A **room** is one conversation: Main, a Project, which has its own folder, or an
 
 **13. A repaired request stays on its route, and only a repair that worked is remembered.** When a provider refuses the shape of a request, the host may change its fields or values, never the provider, the endpoint, the API or the model. A repair is reused only after it brought back a finished, usable reply. A guess, or a step down made for one answer, is never reused (§6.2).
 
-**28. Money is counted in one place, and neither a page nor a paid call adds up history.** `state/usage.sqlite` holds every attempt and the totals; amounts elsewhere are copies that may lag. Calls in flight can still exceed a limit. An unknown price is never zero and by itself refuses nothing. A spent limit of a task or a work refuses every call. A spent global one still passes free calls and calls on a subscription or a local model, until the model called has once charged money (§6.2).
+**28. Money is counted in one place, and neither a page nor a paid call adds up history.** `state/usage.sqlite` holds every attempt and the totals; amounts elsewhere are copies that may lag. Calls in flight can still exceed a limit. An unknown price is never zero and by itself refuses nothing. A spent limit of a tree or a work refuses every call. A spent global one still passes free calls and calls through Claudexor or on a local model, until that model has once charged money (§6.2).
 
 ### Checks and independent review
 
 **16. One key decides whether two checks are the same check.** The key is the criterion, else the command with its folder and files, else the paths. As a rule only a later `pass` or `observed` with an equal key clears a failure, or one passing command could clear two criteria (exceptions: `_outcome_receipts.py`).
 
-**17. One setting limits how often a work may buy a review.** `OUROBOROS_REVIEW_MAX_CYCLES` gives code, result and skill review an allowance each. The one for code covers the work with its helpers, copies and Continues. After the last round the author may still finish or commit, saying what was not reviewed. A spent allowance is never an approval (§6.4).
+**17. One setting limits how often a work may buy a review.** `OUROBOROS_REVIEW_MAX_CYCLES` gives code, result and skill review an allowance each. The one for code covers the work with its helpers, copies and Continues, the others a single root. After the last round the author may finish or commit, saying what was not reviewed. A spent allowance is never an approval (§6.4).
 
 **30. A review of a change judges one frozen subject by the rules of the installed body.** The change is captured once with its base. Only a staged change of my own body may be read in place, and the commit is refused if it has changed since. A separate copy cannot rewrite the rules it is judged by. An edit in place, as in Cyber Pro or an update's merge, changes the installed body itself, so the edited rules judge it (§6.4).
 
-**23. A reviewer's tool call has a time limit, and a record speaks only for the answers it holds.** A review I stop waiting for settles later at no charge. Repeating its call may still ask, and pay for, a reviewer not asked before. A reviewer without a saved answer is unknown, never PASS (§6.10).
+**23. A reviewer's tool call has a time limit, and a record speaks only for the answers it holds.** A review I stop waiting for runs on at its cost. Reading saved answers is free; repeating its call may pay for a reviewer not asked before. A reviewer without a saved answer is unknown, never PASS (§6.10).
 
-**22. Waiting for a review never keeps from me a turn the host owes me.** As a rule a message gives me one, and so does an unread notice of the host or a wait restored in another process. If I answer a message only in plain text, I go back to waiting (`owner_wait.py`).
+**22. Waiting for a review never keeps from me a turn the host owes me.** As a rule a message, an unread notice of the host and a wait restored in another process give me one. If I answer a message only in plain text, I go back to waiting (`owner_wait.py`).
 
 ### Late words and a silent server
 
@@ -64,29 +64,29 @@ A **room** is one conversation: Main, a Project, which has its own folder, or an
 
 **24. The thread that answers workers does only work bounded by what is queued or live.** Network calls, copies and upkeep that grows with history run elsewhere, or every Stop would wait. The queue lock `Q` is held only for work in memory. The lock that lets messages into a running turn is taken before `Q`, never after, or they can deadlock. §5 "Tick and locks" names where this is not yet so.
 
-No turn of my mind, nor the building of its context, runs on a server thread, because it could not be stopped alone. The exceptions are a live voice call and a turn for which no worker can start (a busy pool does not count). `tests/test_executor_inventory.py` lists the entry points.
+No turn of my mind, nor the building of its context, runs on a server thread, because it could not be stopped alone. Exceptions: a live voice call and a turn for which no worker can start (a busy pool does not count). `tests/test_executor_inventory.py` lists the entry points.
 
-**20. A stall says where it went silent.** `logs/supervisor.jsonl` is the first place to look when I seem stuck (§5).
+**20. A stall says where it went silent.** When I seem stuck, look first in `logs/supervisor.jsonl` (§5).
 
 ### Stopping, and what comes back
 
-**14. A Stop is written down before anyone acts on it.** It is saved in `state/cancel_intents.json`, then one handler claims it, and a recurring pass finishes it after a crash. Helpers are stopped first. Work that finished by itself keeps its answer, but its worker, if still alive, is ended. An owed answer is saved before the request is closed (§5.1, §6.3).
+**14. A Stop is written down before anyone acts on it.** It is saved in `state/cancel_intents.json`, then one handler claims it, and a recurring pass finishes it after a crash. Running work is stopped first, helpers before their parents. Work that finished by itself keeps its answer, but its worker, if still alive, is ended. An owed answer is saved before the request is closed (§5.1, §6.3).
 
 **15. A damaged list of Stops or owed answers is reported and never rebuilt from an empty one.** A broken `state/cancel_intents.json` or `state/terminal_deliveries.json` keeps its bytes, because it may still hold good rows. An empty view does not prove that none is owed. One broken row in the list of Stops blocks new claims and the assignment of queued work until somebody repairs it, but not Panic.
 
-**6. A shutdown stops the recorded processes of this server once, under one deadline.** A process not proven dead is stopped again at the next start. A signal needs a measured identity that matches the record. The shared engine outlives a fault and an ordinary Restart, because other programs use it (§9). No agent may delay Panic, and no client queues or repeats it, or it could stop the next run.
+**6. A shutdown stops the recorded processes of this server once, under one deadline.** A process not proven dead is stopped again at the next start. A signal needs a measured identity that matches the record. The shared engine outlives a fault and, unless new code needs another build, an ordinary Restart, because other programs use it (§9). No agent may delay Panic, and no client queues or repeats it, or it could stop the next run.
 
 **19. An interrupted parent leaves no helper behind.** When work is cut off unsaved, its helpers not yet started are cancelled, except paused ones and starts still being prepared. A parent whose work was saved keeps its helpers as a rule (§5).
 
-**31. Saved work goes on from where it stopped, and an action that may have happened is not repeated.** If the saved state cannot be verified before a start, the task is held; if its worker cannot open it, the task begins anew from its request, with a warning. A tool call without a recorded result is closed as `UNKNOWN` and not run again by the host. An owed answer may be sent twice, and a model request whose reply was lost may be paid twice.
+**31. Saved work goes on from where it stopped, and an action that may have happened is not repeated.** If the saved state cannot be verified before a start, the task is held; if its worker cannot open it, the task as a rule begins anew from its request, with a warning. A tool call without a recorded result is closed as `UNKNOWN` and not run again by the host. An owed answer may be sent twice, a model request with a lost reply paid twice.
 
-A recorded Stop wins over saved work. A confirmed Restart or update brings back the work it named. After Quit or a crash of the app saved work waits for Resume. After Panic my human chooses what returns, or lets my wakes choose. Resume lifts only the stop it answers. Under Pause no new paid step begins, reviews and tool calls under way finish, and delegated runs are asked to stop (§6.8, §9).
+A recorded Stop wins over saved work. A confirmed Restart or update brings back the work it named. After Quit or a crash of the app saved work as a rule waits for Resume. After Panic my human chooses what returns, or lets my wakes choose. Resume lifts only the stop it answers. Under Pause no new paid step begins, reviews and tool calls under way finish, and delegated runs are asked to stop (§6.8, §9).
 
 ### Kept copies and my own words
 
-**18. A shared folder registration is released only when nobody can still need it.** The engine registers the folder of a delegated run, and helpers can share it. Every unsettled start or run holds it, and so do a Keep and the task of an ordinary run while it lives, may be continued or cannot be read. A release archives the runs, so a reviewer holds its own registration until its answer is saved here, and while it can still be continued (`docs/DELEGATED_ADMISSION.md`).
+**18. A shared folder registration is released only when nobody can still need it.** The engine can register the folder of a delegated run, and helpers can share it. Every unsettled start or run holds it, and so do a Keep and the task of an ordinary run while it lives, may be continued after a failure or cannot be read. A release archives the runs, so a reviewer holds its own registration until its answer is saved here, and while it can be continued (`docs/DELEGATED_ADMISSION.md`).
 
-**32. A kept copy is released by present facts, never by age alone.** A disposable copy, such as a helper's folder, stays while something uses it, a Pause or a Keep holds it, its result is not taken over, or any of this cannot be read. What exists only there is saved before it goes, except files that Git ignores (§6.14, PERSISTENCE).
+**32. A kept copy is released by present facts, never by age alone.** A disposable copy, such as a helper's folder, stays while something uses it, a Pause or a Keep holds it, its result is not taken over, or any of this cannot be read. What exists only there is saved before it goes, except files that Git ignores or my human discards (§6.14, PERSISTENCE).
 
 **33. My turns are only what I said.** An `assistant` row without a tool call is a turn the model emitted. Words of mine that the host brings back, such as a working note, return word for word as a host row labelled as mine, or they would be taken for the final answer. The host never compares my answers with my notes. The rule is still broken in `tools/owner_delivery.py`, `live_conversation.py` and `loop_delivery.py`. `tests/test_main_authored_context.py` pins it.
 
@@ -98,14 +98,14 @@ A short form of something kept whole elsewhere has no authority. When a decision
 |---|---|---|
 | **Identity and working memory** | `memory/identity.md`, `memory/scratchpad_blocks.json`, without blocks `memory/scratchpad.md` | `memory_read(source="identity", version=…)`; `memory/scratchpad_journal.jsonl` |
 | **Owner authority and biography**: rooms, tellings, accounts | `state/dialog.sqlite`, `memory/chronicle/records.jsonl` | `chat_history`, `memory_read(rows=true)`; `memory_read(node_id=…, revision=…)` |
-| **Shared understanding and knowledge summaries** | `memory/knowledge/overview.md`, the notes | `knowledge_read(topic=…, scope='global')`, `knowledge_list` |
-| **Execution evidence**: cards, log tails, helpers' summaries | task results, run events, saved calls, service logs, custody records | references on the result, for a helper `child_ref_promotion` |
-| **Terminal task/project memory**: summary rows | the result of the root task | `get_task_result` |
+| **Shared understanding and knowledge summaries** | `memory/knowledge/overview.md`, the notes | `knowledge_read(topic=…, scope=…)`, `knowledge_list` |
+| **Execution evidence**: cards, log tails, helpers' summaries | task results, run events, saved calls, service logs, custody records | references on the result; a helper's gaps: `child_ref_promotion` |
+| **Terminal task/project memory**: summary rows | the result of the row's task | `get_task_result` |
 | **Plan/review authority**: plan, statuses, my notes on old rounds | the plan and review records (§6.10) | versions and readers named in the row |
-| **Result review**: the card's panel, `## Review records` | the frozen subject `result-subject-<sha16>`, records with `surface="result"` | `source_ref`, or the reviewer's excerpts |
+| **Result review**: the card's panel, `## Review records` | the frozen subject `result-subject-<sha16>`, records with `surface="result"` | `source_ref`, `state/review_ledger/`, or the reviewer's excerpts |
 | **Canonical versus execution roots**: Project, fork and task views | the installation's data root; a helper's drive | `install_identity`, the task's pointers |
 
-A source is saved before the view that names it. No retelling replaces my human's words that govern a work, and no note of mine changes a verdict. No card or summary proves that a helper or a file exists, and a receipt of a send proves no reading (`supervisor/terminal_delivery.py`). A stored path gives no right to another installation, and a copied root gets an identity of its own.
+A source is saved before the view that names it. No retelling replaces my human's words that govern a work, and no note of mine changes a verdict. No card or summary proves that a helper or a file exists, and a receipt of a send proves no reading (`supervisor/terminal_delivery.py`). A stored path gives no right to another installation, and a copied root gets its own identity.
 
 ### 10.2 Closed roads
 
@@ -113,9 +113,9 @@ A source is saved before the view that names it. No retelling replaces my human'
 - **Not whole books in every request**, because with them Max, my fullest memory mode, did not fit common windows.
 - **Not a keyword search that picks my manuals**, because choosing what to read is my judgment (BIBLE P5); the host names a path's manual (`domains.toml`).
 - **Not a refusal to commit when a chapter was not read or a manual not touched**, because a forced edit documents nothing (BIBLE P3).
-- **Not tracked copies of code maps**, because every change to a source would have to rebuild them.
-- **Not a size cap on whole books or on each chapter, nor files that grant one chapter more room, nor a limit of its own for one text of the first request**, because such limits were paid for by deleting reasons (`tests/test_reference_book_budgets.py`).
+- **Not tracked copies of code maps**, because every source change would have to rebuild them.
+- **Not a size cap on whole books or on each chapter, nor files that grant one chapter more room, nor a limit of its own for one text of the first request**, because such limits were paid for by deleting reasons; a chapter must fit one `read_file` (`tests/test_reference_book_budgets.py`).
 - **Not a register of my failure patterns in every request, nor reflections that the host writes after a task**, because a lesson belongs where it acts (§6.15).
-- **Not connectors that filter events**, because a connector that drops one judges in my place (§12).
+- **Not connectors that filter events**, because dropping one as unimportant judges in my place (§12).
 - **Not a preview, before I write a telling, of how my next start would fit the window**, because its numbers made good tellings look like a loss.
 - **Not a separate directory of decision records**, because whoever changes a rule should read the reason beside it.

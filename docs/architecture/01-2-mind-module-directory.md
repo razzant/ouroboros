@@ -2,7 +2,7 @@
 
 Files of my loop, models, context, memory, safety and outside chats.
 
-In a row the first name carries the folder of the names after it (`ouroboros/` is left out); related files share a row, and `query_code` with `module_map` gives the first words of each file.
+In a row a name without a folder takes the last one shown before it (`ouroboros/` is left out); related files share a row, and `query_code` with `module_map` gives the first words of each file.
 
 **Agent core and main loop.** A task enters through `ouroboros/agent.py`; `ouroboros/loop.py` repeats the rounds, and `ouroboros/loop_delivery.py` takes the reply without tool calls. A change of a round usually starts in `loop.py`.
 
