@@ -378,7 +378,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             check: unknown && { disabled: state.saving },
         };
         sheet.paint({ current: currentStep, foot,
-            mood: index > 0 ? currentStep : face.mood || (reached ? 'in' : 'home'),
+            mood: state.completedRestartMode ? 'awake' : index > 0 ? currentStep : face.mood || (reached ? 'in' : 'home'),
             facts: Object.fromEntries(ORDER.map((id) => [id, id === 'accounts' && !STEPS[id].rail ? thinking()?.name : STEPS[id].rail?.()])),
             open: busy || state.completedRestartMode ? [] : reached ? ORDER : ORDER.slice(0, index),
             done: reached ? ORDER.slice(0, index) : [],

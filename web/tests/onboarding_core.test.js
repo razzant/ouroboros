@@ -348,6 +348,7 @@ test('the receipt goes to whoever holds the page: the framing app, an older app\
     const used = await atReview(t, { server: completion(pro(false)) });
     await used.press('next-btn');
     assert.deepEqual([used.left, used.shown()], [[], ['open-app-btn']]);
+    assert.equal(used.root.querySelector('.sheet-mood').textContent, 'I’m awake.');
     assert.match(used.root.textContent, /restart to apply it[\s\S]*Pro access applies from the next start/);
 });
 

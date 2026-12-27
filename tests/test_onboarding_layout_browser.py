@@ -63,6 +63,7 @@ def _fill(page, height):
 @pytest.mark.parametrize("size", SIZES, ids=lambda size: "x".join(map(str, size)))
 def test_the_sheet_keeps_its_box_and_its_way_forward_on_every_step(setup, size, theme, tmp_path):
     evidence = diagnostic_directory(tmp_path / "frames", "sheet", publish=True)
+    setup["page"].emulate_media(reduced_motion="reduce")  # the places are looked at, not the travel between them
     page = _open(setup, size, theme)
     assert rail_shows_its_steps(page)
     width, height = size
@@ -71,7 +72,6 @@ def test_the_sheet_keeps_its_box_and_its_way_forward_on_every_step(setup, size, 
         if step != "accounts":
             page.click("#next-btn")
             at_step(page, step)
-        page.wait_for_function("() => document.getAnimations().every((run) => run.effect.getTiming().iterations === Infinity || run.playState !== 'running')")
         facts = page.evaluate(FACTS)
         page.screenshot(path=str(evidence / f"{width}x{height}-{theme}-{step}.png"))
         assert max(facts["page"]) <= 0, facts["page"]

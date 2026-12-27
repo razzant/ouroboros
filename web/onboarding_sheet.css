@@ -53,9 +53,9 @@ body {
 .sheet-lid-paper { stroke: var(--surface-object-opaque); }
 .sheet-eye { fill: #e0200a; opacity: 0; transition: opacity 0.12s 0.6s; }
 [data-mood="wait"] .sheet-ring[data-ring="tail"] { animation: sheet-sip 1.9s ease-in-out infinite; }
-[data-awake] .sheet-snake { animation: none; }
-[data-awake] .sheet-lid { opacity: 0; transition-delay: 0.6s; }
-[data-awake] .sheet-eye { opacity: 1; }
+[data-mood="awake"] .sheet-snake { animation: none; }
+[data-mood="awake"] .sheet-lid { opacity: 0; transition-delay: 0.6s; }
+[data-mood="awake"] .sheet-eye { opacity: 1; }
 /* Awake: the steps are done with, the sign alone stands in the middle of the sheet. */
 .wizard-shell[data-awake] { display: flex; align-items: center; justify-content: center; }
 [data-awake] :is(.sheet-rail, .sheet-lang, .wizard-content) { display: none; }
