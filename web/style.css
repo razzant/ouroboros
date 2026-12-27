@@ -8637,7 +8637,8 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
     /* The chosen list row names its pane; the heading remains available to readers. */
     .section-lead-page > [data-dashboard-lead-name],
     #page-settings[data-settings-depth="1"] .section-lead-page > [data-settings-lead-name],
-    #page-skills[data-extensions-depth="1"] .section-lead-page > [data-extensions-lead-name] {
+    #page-skills[data-extensions-depth="1"] .section-lead-page > [data-extensions-lead-name],
+    html[data-host-back][data-layout="docked"] .section-place > .app-page-header[data-return-named] .app-page-title {  /* Telegram's Back leads there; the page's name stands alone */
         position: absolute;
         width: 1px;
         height: 1px;
@@ -8645,9 +8646,8 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
         overflow: hidden;
         clip-path: inset(50%);
     }
-    /* After a return that names another place, the page says its own name beside it: `‹ Settings  Costs`. Where the host
-       draws Back instead (Telegram) the place's name stands there, and one name is enough. */
-    html[data-layout="docked"]:not([data-host-back]) #place-window .app-page-header[data-return-named] .section-lead-page > .app-page-lead-title {
+    /* After a return that names another place, the page says its own name beside it: `‹ Settings  Costs`. */
+    html[data-layout="docked"] #place-window .app-page-header[data-return-named] .section-lead-page > .app-page-lead-title {
         position: static;
         width: auto;
         height: auto;
