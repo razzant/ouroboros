@@ -8,9 +8,10 @@ except ImportError:  # Python 3.10
 
 
 class ReplyExcerpt(TypedDict):
-    """Sender-reported rendered words and their zero-based UTF-16 position within the addressed body."""
+    """Sender-reported rendered words and their zero-based UTF-16 position within the addressed body; ``None``: a chat
+    reported the passage and not where it stands."""
     text: str
-    start_utf16: int
+    start_utf16: int | None
 
 
 PeerLetterReplyPart = Literal["letter", "question", "answered", "answer"]

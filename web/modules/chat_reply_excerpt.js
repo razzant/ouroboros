@@ -35,9 +35,10 @@ export function excerptBody(row) {
     return [...row.querySelectorAll('[data-reply-caption]')].find(node => node.dataset.rowAddress === row.dataset.rowAddress) || null;
 }
 
+/** A passage and where it stands in the rendered body; `null`: a chat reported the passage, not its place. */
 export function validExcerpt(value) {
-    return typeof value?.text === 'string' && value.text.trim() && Number.isSafeInteger(value.start_utf16)
-        && value.start_utf16 >= 0 && !/[\uD800-\uDFFF]/u.test(value.text);
+    return typeof value?.text === 'string' && value.text.trim() && !/[\uD800-\uDFFF]/u.test(value.text)
+        && (value.start_utf16 === null || Number.isSafeInteger(value.start_utf16) && value.start_utf16 >= 0);
 }
 
 /** A rendered formula's source with the delimiters the renderer consumed: KaTeX keeps the
@@ -201,8 +202,11 @@ export function readExcerpt(row, range) {
 export function excerptRange(row, excerpt) {
     const body = excerptBody(row);
     if (!body || !validExcerpt(excerpt)) return null;
-    const stream = renderedStream(body), start = excerpt.start_utf16, end = start + excerpt.text.length;
-    if (stream.text.slice(start, end) !== excerpt.text || stream.crossesLost(start, end)) return null;
+    const stream = renderedStream(body), found = stream.text.indexOf(excerpt.text);
+    // Without a place of its own, the passage stands where its words do, if they stand there once.
+    const placed = excerpt.start_utf16 ?? (stream.text.indexOf(excerpt.text, found + 1) < 0 ? found : -1);
+    const start = placed, end = start + excerpt.text.length;
+    if (start < 0 || stream.text.slice(start, end) !== excerpt.text || stream.crossesLost(start, end)) return null;
     function boundary(unit, after) {
         const run = stream.runs.find(({ at, from, to }) => at <= unit && unit < at + to - from);
         if (run) return [run.node, run.from + unit - run.at + Number(after)];

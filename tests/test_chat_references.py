@@ -1261,13 +1261,40 @@ def test_selected_web_attachment_source_keeps_only_the_author_caption(tmp_path, 
 
 
 @pytest.mark.parametrize("excerpt", [None, {}, {"text": " ", "start_utf16": 0},
-                                     {"text": "a", "start_utf16": False}, {"text": "a", "start_utf16": -1},
+                                     {"text": "a", "start_utf16": False}, {"text": "a", "start_utf16": -1}, {"text": "a", "start_utf16": 1.5},
                                      {"text": "a", "start_utf16": 2**53}, {"text": "\ud800", "start_utf16": 1}])
 def test_invalid_excerpt_never_downgrades_to_an_ordinary_reply(excerpt):
     from ouroboros.chat_references import reply_identity
 
     with pytest.raises(ValueError, match="reply_excerpt"):
         reply_identity({"reply_to": "row:1@2026-10-01T00:00:00Z#0123456789ab", "reply_excerpt": excerpt})
+
+
+def test_a_passage_a_chat_reports_without_its_place_stands_beside_any_reference_and_refuses_nothing(tmp_path, monkeypatch):
+    """Telegram names the words the owner selected, not where they stand in the stored text (``start_utf16: null``). An
+    authored message is quoted as with a place; a row nobody may quote keeps its plain reference beside the passage."""
+    from ouroboros.chat_references import ReplyExcerptNotAuthored, ReplyExcerptUnavailable, ingress_reply, reply_identity
+    from ouroboros.dialogue_provenance import relation_text
+
+    _web_bridge(tmp_path, monkeypatch)
+    said = message_bus.log_chat("out", 1, 0, "A quiet harbor.")
+    card = message_bus.log_chat("out", 1, 0, "Which harbor?", record_type="quiz")
+    notice = message_bus.log_chat("system", 1, 0, "The harbor report is saved.", message_meta={"role": "system"})
+    placed, reported = {"text": "harbor", "start_utf16": 8}, {"text": "harbor", "start_utf16": None}
+
+    def reply(row, passage):
+        address = row if isinstance(row, str) else format_address(row_address(row))
+        assert reply_identity(ask := {"reply_to": address, "reply_excerpt": passage}) == {"address": address, "excerpt": passage}
+        return ingress_reply(tmp_path, ask)
+
+    assert reply(said, reported) == {**reply(said, placed), "excerpt": reported}
+    gone = "row:1@2026-10-01T00:00:00Z#0123456789ab"
+    for row, refusal in ((card, ReplyExcerptNotAuthored), (notice, ReplyExcerptNotAuthored), (gone, ReplyExcerptUnavailable)):
+        with pytest.raises(refusal):
+            reply(row, placed)
+        kept = reply(row, reported)
+        assert kept == {**resolve_reply(tmp_path, kept["address"]), "excerpt": reported}
+        assert '"harbor"' in relation_text({"reply_to": kept}), "the mind reads the passage either way"
 
 
 def test_excerpt_of_project_answer_keeps_runtime_citation_and_whole_authored_source(tmp_path, monkeypatch):

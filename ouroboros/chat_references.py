@@ -599,10 +599,10 @@ def reply_identity(metadata: dict, *, web_chat_id: int | None = None) -> dict:
         excerpt = metadata["reply_excerpt"]
         if not isinstance(excerpt, dict) or not address.startswith("row:"):
             raise ValueError("reply_excerpt needs an addressed message")
-        text, start = excerpt.get("text"), excerpt.get("start_utf16")
-        if (not isinstance(text, str) or not text.strip() or type(start) is not int
-                or not 0 <= start <= 2**53 - 1 or re.search(r"[\ud800-\udfff]", text)):
-            raise ValueError("reply_excerpt needs nonempty Unicode text and a nonnegative UTF-16 position")
+        text, start = excerpt.get("text"), excerpt.get("start_utf16")  # null: a chat reports the passage, not where it stands
+        if (not isinstance(text, str) or not text.strip() or not (start is None or type(start) is int and 0 <= start <= 2**53 - 1)
+                or re.search(r"[\ud800-\udfff]", text)):
+            raise ValueError("reply_excerpt needs nonempty Unicode text and a nonnegative UTF-16 position or null")
         ref["excerpt"] = {"text": text, "start_utf16": start}
     return ref
 
@@ -685,7 +685,8 @@ def _letter_reference(root, row, chat_id):
 
 def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_transient: bool = False,
                   route_work: bool = False, web_chat_id: int | None = None) -> dict:
-    """Fresh selections require a real authored row (``_quotable``). A duplicate compares with its original acceptance."""
+    """Fresh selections require a real authored row (``_quotable``); a passage a chat reports without a position stands
+    beside any other row's reference and refuses nothing. A duplicate compares with its original acceptance."""
     ref = reply_identity(metadata, web_chat_id=web_chat_id)
     if accepted is not None:
         return ref  # rejoin_or_refuse compares it before using the saved resolution
@@ -697,12 +698,15 @@ def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_
         resolved = resolve_reply(root, address, strict_transient=strict_transient)
         return ({**resolved, "work_task_id": resolved.get("task_id", "")}
                 if route_work and address.startswith("task:") else resolved)
+    reported = selected and ref["excerpt"]["start_utf16"] is None
     try:
         row, resolved_at = (resolve_row(root, address) if selected else _visible_history_row(root, address))
     except (ValueError, StoreError, OSError) as exc:
-        if selected:
+        if selected and not reported:
             raise ReplyExcerptUnavailable("The quoted message is unavailable. Retry or clear the quote.") from exc
         row = None
+    if reported and not (row and _quotable(root, row)):
+        return {**resolve_reply(root, address, strict_transient=strict_transient), "excerpt": ref["excerpt"]}
     if not selected:
         if not row:
             return {"address": address, "unresolved": True}
