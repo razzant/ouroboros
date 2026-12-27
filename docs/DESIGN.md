@@ -1154,8 +1154,8 @@ under one of the four categories above and fails on a new one;
 
 New messages are crimson, and only where the owner reads. The sidebar has one number,
 Main's on Ouroboros's card: the standalone messages not read yet (below), shown while
-another destination is (a Project open over Main included, which reads none of Main's
-messages meanwhile), a crimson pill just before the card's mark. A Project row says it
+a Project is the room open over Main (which reads none of its messages meanwhile; a
+place over Main changes nothing there), a crimson pill just before the card's mark. A Project row says it
 with its mark's crimson tint (its work's shape, or a dot where nothing works), never a
 count, and the Projects have no total; where it opens the drawer, Ouroboros's picture carries a
 crimson dot while Main or a Project hidden in the drawer has some. The owner’s amber outranks it; only when
@@ -4081,13 +4081,13 @@ rows, sorting on: off the top the first row in view that kept its place holds th
 find's rows stand while it has words. A Project outside the list opens by its own id; a missing or deleting one
 leaves the room on screen and says so. A short window first compacts mouse rows, then scrolls the whole column down to
 the version and its indicator. Find a project and Ouroboros's card stay in view if a Project fits below them; the rail stays if its own
-controls fit. One destination is chosen at a time, its fill alone with no stripe, rule or mark at its edge (under system
+controls fit. One room is chosen at a time, also under an open place, which chooses none, its fill alone with no stripe, rule or mark at its edge (under system
 colours its name is underlined, a rail glyph edged), and pressing it opens it, never closes it.
 
 ### A navigation row
 
 **A row that leads somewhere is one row everywhere**: a glyph, the destination's name over its current answer in
-the meta ink (two lines at most in a rail), and an end in one column for its mark and a chevron, or ↗ where the row leaves for another section
+the meta ink (two lines at most in a rail), and an end in one column for its mark and a chevron, or ↗ where the row leads into a conversation
 (`.section-row`). It has no body of its own and the whole row is its door (Doors and containers); chosen, it takes
 the soft crimson, its glyph and words that tone's ink. The sidebar's Project rows, Settings' and Dashboard's lists
 are this row; a list groups it under a quiet group name, on a phone one card of rows per group.
@@ -4102,7 +4102,7 @@ jump from another place shows its name after the named Back.
 A page is always open: initially Models in Settings, Skills in Extensions; later the device's last choice.
 Dashboard lists Activity first, open until another page is chosen, and Logs second; both say under their names what they hold.
 Extensions holds Skills, MCP servers, Browse and Sources; its rows carry the owner's mark for what waits on their page. Editors open over their lists; Sources’ Publish one jumps to Skills with Back.
-Narrower, the list stands under the section name and Ouroboros's picture, or the page under Back and its name.
+Narrower, the list stands under the section name, or the page under Back and its name.
 Choosing a row keeps the list's position; the page arrives on `--motion-fade`. Section pages are never tabs (§3).
 
 ### The drawer
@@ -4116,8 +4116,8 @@ showing is the way back: a tap or a sideways finger on it closes the drawer. A
 Project open over Main is the room then, and moves the same way; on the desk the
 column stays docked and nothing changes (owner 19.10). In a room (Main, an open Project) Ouroboros's picture
 is the first control of the composer's row, beside Model and under the thumb, and
-steps aside with the others while an open capsule has the line alone; at a section's list it leads the header
-(on a section's page Back leads instead). While the drawer is
+steps aside with the others while an open capsule has the line alone; an open place lies over the drawer and shows
+none. While the drawer is
 closed the picture carries one 7 px dot for Main and the Projects, the room on screen
 included: amber while one of them waits for the owner, else crimson while one has
 unread messages, else the update's green, red after a failed one (§4); its accessible
@@ -4156,20 +4156,27 @@ it. Reduced motion keeps the finger tracking and drops the rest.
 
 ### Moving between places
 
-On a phone a place picked in the open drawer selects
+Settings, the Dashboard, Circles, Files, Widgets and Extensions open in one window over everything, the icons included:
+at most 1104 × 900 px (the board 1408 wide) over a blurred veil, on a phone and in Telegram a sheet from below that a
+finger pulls down by its head (`web/modules/place_window.js`). Nothing outside it can be used; ×, Escape, Back or a
+press outside closes it, and the room, its draft, caret, marked words and everything opened stand as they were. It
+grows out of its icon and folds back into it (340 / 280 ms, the page showing from the first quarter of the way); a key,
+a link or a start only fades, and Tab ends the motion. A row inside that leads to another place changes the content of
+the same window; one into a conversation closes it first. A running call's mark stands in the strip above it.
+On a phone a room picked in the open drawer selects
 its row at once (no travelling pill or hold) and changes inside the room card as
 the drawer closes: the leaving room's words fade out and the arriving room fades
 in with one breath (scale .97 → 1) while the drawer's own close brings the card
 home (owner 20.10, 4A; 21.10; `web/modules/shell_motion.js`). Stack, history and Back
 change at the tap; the covered room's inert waits for the card, since it restyles
 the room. A leaving room keeps its rows and place; task incidents still toast (§4).
-Covering a room closes its reader. Leaving a Project pauses its media; Main plays on.
+Covering a room closes its reader and nothing else. Leaving a Project pauses its media; Main plays on.
 Hiding the window does neither. Rooms stay mounted until teardown or Project deletion,
 so memory grows with visits. Beyond teardown, preview and draft can keep words.
-Main paints live beside a docked Project. Behind another page or fully covered (the
-phone's card, a finger's docked column), it holds deliveries until uncovered and shown
+Main paints live beside a docked Project, and both under a window, earning no read there. Fully covered (a phone's
+sheet or card, a finger's docked column), a room holds deliveries until uncovered and shown
 (History edges). Docked,
-moving between destinations stays instant, and a section's page arrives beside its list on `--motion-fade`; the Project panel comes in from the window's right edge
+moving between rooms stays instant, and a section's page arrives beside its list on `--motion-fade`; the Project panel comes in from the window's right edge
 once its room or its saved text (History edges) has painted (or after a read's 300 ms bound, with its loading row)
 and goes back there whole, only its scrim fading (owner 20.10, Q2 A). A leaving Project keeps its place until it has
 gone: the place takes no press (in the Mac window not as its title bar either), the Project takes no dropped file, and
@@ -4205,8 +4212,8 @@ Telegram, and nothing depends on a haptic (`web/modules/haptics.js`).
 ### Layers and dismissal
 
 A jump leaves a named page layer under overlays in `web/modules/layers.js`. Every move except a sidebar/drawer
-choice, section list row or tab is a jump. Jumps stack; sidebar/drawer choices clear returns; section choices keep
-them. Jumps land at their row or top, a key's on its Back; Back/sidebar restore place. Drawer, Project, section levels,
+choice, section list row or tab is a jump, but a place opened from a room: closing it is the way back. Jumps stack;
+sidebar/drawer choices clear returns; section choices keep them. Jumps land at their row or top, a key's on its Back; Back/sidebar restore place. Drawer, Project, section levels,
 Files' preview and modal windows share this stack. Escape, browser, system, mouse, Telegram and ⌘[ (Ctrl+[ elsewhere)
 use one Back: top popup or layer only, a question before its sheet. Each keeps its own dismissal; Escape clears a filled search first.
 × and the scrim close their layer; a Project reached by a jump closes by ×, its scrim or Back to where the jump
@@ -4222,20 +4229,16 @@ and More use the shared glyphs (`web/modules/page_icons.js`).
 The shared header (`web/modules/page_header.js`) draws one row, without decorative icons. Its first control is Back,
 its destination in its name: the top layer's, peeled one by one (“Back to Extensions › Skills”). A return to another
 place shows that destination after the arrow on a desk, in the same capsule (`‹ Settings`), and the page's own name
-follows it. The page's name and controls win the row: the return yields first, its words ending in an ellipsis, and a
-narrow row keeps the round arrow, as do a level's Back, a move inside one place and the stack layout. Two panes put it over the page column; one
-column replaces the leading picture. A model role names its destination (Consciousness model), distinct from its
+follows it (Telegram draws that Back: the page's name stands alone). The page's name and controls win the row: the return yields first, its words ending in an ellipsis, and a
+narrow row keeps the round arrow, as do a level's Back, a move inside one place and the stack layout. Two panes put it over the page column. A model role names its destination (Consciousness model), distinct from its
 return. Docked, a place the rail names by a glyph alone says its name: Circles and Widgets at the band's start, the
 Dashboard over its list; Files keeps its location, Settings its search.
-Tabs or Files' location lead its band, actions end it, at one height and shape. Outside chat, controls share the content's leading inset, centred in native chrome or
-18px below a browser's top. Rails use the shared fade;
+Tabs or Files' location lead its band, actions end it, at one height and shape. A place's head is 58 px, its × at the end, under the window's own top. Rails use the shared fade;
 location reveals its folder without widening the rail. Section headings follow
 “A section with pages”; a Project shows its name.
-An empty band draws nothing. Its scroller reaches the window's top; its first row starts under the traffic lights'
-row, which stays the window's. Widgets cards end at its named band with crisp edges (owner 20.10), while a room's
-feed passes under its bar's frosted edge ("A room's edges"); other moving content fades by principle 9. Empty band space still drags the window. In stack layout the header is one row of 44px controls,
-a page's 18px below a browser's top: one leading control (the picture on a room or section list, the round Back when
-owed), destination name, status, then a room's consciousness chip and Panic. Tabs or filters occupy one line below;
+Widgets cards end at its named band with crisp edges (owner 20.10), while a room's
+feed passes under its bar's frosted edge ("A room's edges"); other moving content fades by principle 9. Empty space in the title band drags the app, over a place's veil too. In stack layout the header is one row of 44px controls:
+the round Back when owed, destination name, status, then a room's consciousness chip and Panic. Tabs or filters occupy one line below;
 chip rails run to the page's edges (a desk's Logs fades its rail short of Clear), with no outer events panel on a phone. A phone's
 capsule (a finger's) shows the room's name and the mark in every state, so its width holds; elsewhere, a desk's narrow
 window too, a short row drops the word whole after its start step. With no mark (`Starting…`) the word stays, cut if it
@@ -4411,11 +4414,8 @@ opens and holds the field, the row and the pressed control still.
 Inside Telegram the page announces readiness, fills the screen (fullscreen if granted, the owner's to leave),
 and disables swipe-down so lists scroll. Telegram owns Back while a layer is open, Close otherwise; the page
 then draws no Back. Its bars take the room's colour; System appearance follows Telegram's theme. Safe areas apply
-on all sides (`web/modules/host_telegram.js`). Fullscreen sections share one title baseline beside the drawer
-picture and one action, 12px clear of both host buttons (108px, 100px safe sides); the name ends a gap before the
-action as it is drawn, whatever its label's length. Where that row cannot hold the name (at least 4rem) beside the
-action, the action takes the line under it and the name stays whole, ending in an ellipsis only at the host's buttons.
-The rail stays below. A room's bar is Telegram's row itself ("Telegram's shared row").
+on all sides (`web/modules/host_telegram.js`). An open place stands under Telegram's row, whose Back closes it; where
+that Back does not work the place's own × is drawn. A room's bar is Telegram's row itself ("Telegram's shared row").
 
 **A window left open over a restart** never reconnects: each start of the bridge opens it at a new address, and what was
 not sent yet stays at the old one. After 25 seconds without an answer, counted only while the page is shown and the
