@@ -5,7 +5,8 @@
  *
  * Steps come from the live frames of the helper's own calls and, for a card opened later, from one read of the tool log
  * (`readSteps`). A helper that watches a Claude Code or Codex session is told by that session's own records instead
- * (delegated_activity.js), where they name their tools. `record.helperSteps` holds the newest two of a helper's own calls.
+ * (delegated_activity.js), where they name their tools. `record.helperSteps` holds the newest two of a helper's own calls,
+ * `record.sessionSteps` those of its session. Only the attempt at work counts.
  */
 import { apiFetch } from './api_client.js';
 import { harnessPresentation } from './harness_presentation.js';
@@ -76,57 +77,66 @@ export function toolCallDetail(evt) {
 }
 
 const attemptNow = (record) => Math.max(record.cardAttempt ?? -1, record.childAttempt ?? -1);
-const watchesSession = (record) => Boolean(record.executorChip && harnessPresentation(record.executorChip.harness).kind === 'harness')
-    || (record.items || []).some((item) => item.activity);
+// Whether a call is of the attempt at work: by its number, and by when that attempt began, which may be heard after the call.
+const atWork = (record, attempt, at) => !(attempt != null && attempt < attemptNow(record) || at < record.wordsSince);
+const sessionRecords = (record) => (record.items || []).filter((item) => item.activity && atWork(record, item.attempt, isoMicros(item.sourceTs)))
+    .map((item) => item.activity);
+const watchesSession = (record, records = sessionRecords(record)) => Boolean(records.length
+    || record.executorChip && harnessPresentation(record.executorChip.harness).kind === 'harness');
 
-/** The newest `limit` of these steps, oldest first; a step said again stands once, at its last time. */
-const newest = (steps, limit = 2) => steps.sort((a, b) => a.at - b.at)
-    .filter((step, index) => !steps.slice(index + 1).some((later) => later.label === step.label)).slice(-limit);
+/** The newest two of these steps, which stand oldest first; a step said again stands once, at its last time. */
+const newest = (steps) => steps.reduceRight((last, step) => (last.length < 2 && last[0]?.label !== step.label ? [step, ...last] : last), []);
 
-/** Keeps a helper's own ended call. A row of any other task, one that tells of no step and one said before the attempt at work
- *  began are passed over. Returns whether the card's steps changed. */
+/** Keeps a helper's own ended call. A row of any other task, one that tells of no step and one of an earlier attempt are passed
+ *  over. Returns whether the card's steps changed. */
 export function noteStep(record, evt) {
     if (!record?.isSubagent || evt?.task_id !== record.groupId) return false;
     const said = toolCallDetail(evt), stamp = isoMicros(evt.ts), at = Number.isFinite(stamp) ? stamp : Date.now() * 1000;
-    if (!said || at < record.wordsSince || evt.task_attempt < attemptNow(record)) return false;
-    const before = (record.helperSteps || []).map((step) => step.key).join(), key = evt.invocation_id || `${at}:${said.label}`;
     const attempt = evt.task_attempt ?? Math.max(attemptNow(record), 1);  // a call that names none is of the attempt at work, the first one's if none is known
-    record.helperSteps = newest([...(record.helperSteps || []).filter((step) => step.key !== key && step.attempt >= attempt), { ...said, key, at, attempt }]);
-    return record.helperSteps.map((step) => step.key).join() !== before;
+    if (!said || !atWork(record, attempt, at)) return false;
+    const held = record.helperSteps || [], key = evt.invocation_id || `${at}:${said.label}`;
+    record.helperSteps = newest([...held.filter((step) => step.key !== key && step.attempt >= attempt), { ...said, key, at, attempt }].sort((a, b) => a.at - b.at));
+    return record.helperSteps.map((step) => step.key).join() !== held.map((step) => step.key).join();
 }
 
-// The calls a session's records name, each with the later record of its result: a call without one may still run, or have
-// failed (its problem is told in the session's own words). Claude Code writes its tool's name before the target again.
-function sessionSteps(record) {
-    const rows = new Map();
-    for (const item of record.items || []) {
-        if (item.attempt < attemptNow(record)) continue;
-        for (const row of item.activity?.technical?.recent || []) {
-            rows.set(`${item.activity.run_id}:${row.seq ?? `${row.label}:${row.detail}`}`, { ...row, since: isoMicros(item.sourceTs) || 0 });
+// The calls a session's records name, each a step once its result is there. A problem of its tool's name ends a call that
+// failed; where several of that name were open nobody says which one did, so none of them is a step. Claude Code writes its
+// tool's name before the target again. The same records are walked once.
+function sessionSteps(record, records) {
+    const walked = record.sessionSteps;
+    if (walked?.records.length === records.length && records.every((one, i) => one === walked.records[i])) return walked.steps;
+    const seen = new Set(), open = new Map();
+    let ended = [];
+    for (const { run_id: run, technical, parts = [] } of records) {
+        for (const { kind: told, label = '', detail = '', text, actor, seq } of [...technical?.recent || [],
+            ...parts.filter((part) => part.kind === 'problem')].sort((a, b) => a.seq - b.seq)) {
+            const key = `${run}:${seq ?? `${label}:${detail || text}`}`, result = label === 'tool results', failed = told === 'problem';
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const tool = result ? detail.split(' ')[0] : label, name = `${run}|${actor}|${tool}`, calls = open.get(name) || { all: [], done: 0 };
+            if (failed) ended = ended.filter((call) => !calls.all.includes(call));
+            else if (result && calls.all.length) ended.push(calls.all[calls.done++]);
+            else if (!result) {
+                const kind = KINDS.get(tool.toLowerCase()), [target, cut] = detail.split('\n⚠️ OMISSION NOTE');
+                const subject = target.startsWith(`${tool}: `) ? target.slice(tool.length + 2) : target;
+                // A path cut short has lost its file's name.
+                calls.all.push({ key, ...kind && !(cut && ON_FILES.has(kind)) && stepWords(kind, cut ? `${subject}…` : clip(subject)) });
+            }
+            if (failed || calls.done === calls.all.length) open.delete(name); else open.set(name, calls);
         }
     }
-    const open = [], ended = [];
-    for (const [key, { label, detail = '', actor, seq, since }] of [...rows].sort(([, a], [, b]) => a.since - b.since || a.seq - b.seq)) {
-        const tool = String(label || '');
-        if (tool === 'tool results') {
-            const call = open.findIndex((one) => one.actor === actor && (detail === one.tool || detail.startsWith(`${one.tool} `)));
-            if (call >= 0) ended.push(...open.splice(call, 1));
-            continue;
-        }
-        const kind = KINDS.get(tool.toLowerCase()), [target, cut] = detail.split('\n⚠️ OMISSION NOTE');
-        const subject = target.startsWith(`${tool}: `) ? target.slice(tool.length + 2) : target;
-        // A path cut short has lost its file's name.
-        const said = kind && !(cut && ON_FILES.has(kind)) && stepWords(kind, cut ? `${subject}…` : clip(subject));
-        if (said) open.push({ ...said, key, actor, tool, at: since + (seq || 0) / 1e6 });
-    }
-    return newest(ended);
+    const steps = newest(ended.filter((call) => call.text));
+    record.sessionSteps = { records, steps };
+    return steps;
 }
 
 /** The steps a helper's card shows, at most two `{ key, text, label }`, the newest last. One that has ended shows none, live as
  *  after a reload: its report or its cause speaks for it. */
 export function stepsOf(record) {
     if (!record?.isSubagent || record.finished) return [];
-    const steps = watchesSession(record) ? sessionSteps(record) : (record.helperSteps || []).filter((step) => step.attempt >= attemptNow(record));
+    const records = sessionRecords(record);
+    const steps = watchesSession(record, records) ? sessionSteps(record, records)
+        : (record.helperSteps || []).filter((step) => atWork(record, step.attempt, step.at));
     return steps.map(({ key, text, label }) => ({ key, text, label }));
 }
 
@@ -148,5 +158,5 @@ export async function readSteps(record) {
 
 /** A card's slot starts over: nothing the previous helper did, spent or left is this one's (helper_facts.js keeps its two here too). */
 export function clearHelperFaceState(record) {
-    Object.assign(record, { helperSteps: null, stepRead: null, helperRun: null, helperEnd: null });
+    Object.assign(record, { helperSteps: null, sessionSteps: null, stepRead: null, helperRun: null, helperEnd: null });
 }

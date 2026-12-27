@@ -39,6 +39,7 @@ import { createModelWaitController, isModelWaitReference } from './model_wait.js
 import { acceptLiveFrame, applyCardEnding, attemptOf, childFailureLine, childLifecycleWriter, SUBAGENT_LIFECYCLE_EVENTS, reconcileFailedChildDetail, cardDetailReader, cardMetricFacts, closingLine, foldCardMetrics, grantStop, hydrateOpenSettledChild, hydrateRevealedCard, hydrateRevealedChildren, lateEnding, markBusy, newerSince, noteCardGap, noteCardLane, noteHandoverAttempt, outlivesStop, owesToolProof, readCardDetail, readLineFull, readMissingCardDetail, refreshSettledCardDetail, releaseStop, replayedTerminalRecords, revokeStop, scopeQualifies, syncClosingSentence, syncSettledItems, terminalChildFrame } from './settled_card.js';
 import { createChildLineage, tellQuietHelper } from './child_lineage.js';
 import { endWords, executorWords, hearHelper } from './helper_words.js';
+import { noteRun } from './helper_facts.js';
 import { noteStep, readSteps } from './tool_steps.js';
 import { createQuietCards, noteOrigin, noteQuiet, paintOrigin, quietFacts, resayOrigin } from './task_origin.js';
 import { createChatReadingPosition } from './chat_reading_position.js';
@@ -1939,7 +1940,8 @@ export function createChatInstance({
         const summary = summarizeChatLiveEvent(evt);
         // Finished children still receive settled costs.
         if (child && subagentTerminalChildren.has(taskId) && !summary?.toolCall && eventType !== 'task_cost_finalized') return false;
-        if (child && summary) noteStep(childCard(taskId, rawTs), evt);
+        if (child && eventType === 'task_cost_finalized') hydrateOpenSettledChild(liveCardRecords.get(taskId), hydrateCardReviews, true);
+        else if (child && summary) noteStep(childCard(taskId, rawTs), evt);
         if (!child || summary) changed = attachTaskDetailReviews(taskId, late ? { ...late, task_id: taskId } : evt) || changed;
         if (!summary) return changed;
         const replace = eventType === 'task_done' || eventType === 'task_cost_finalized';
@@ -3223,7 +3225,7 @@ export function createChatInstance({
                 if (isPortal(record)) continue;
                 record.childDetailRead = undefined;
                 // This client's own park, not the server's view: no reason stands beside it.
-                if (record.isSubagent) Object.assign(record, { parkedOffline: true, standingCause: '' }), changed = syncCancelRunButton(record) || changed;
+                if (record.isSubagent) noteRun(record), Object.assign(record, { parkedOffline: true, standingCause: '' }), changed = syncCancelRunButton(record) || changed;
                 changed = syncParkedPhase(record, 'unknown', activeDirectActivities.get(id)) || changed;
             }
             return changed;

@@ -230,11 +230,14 @@ export function hydrateRevealedCard(record, wasOpen, hydrate, ready) {
         && record.finished && detailsOpen(record) && !hasSettledCardDetail(record));
 }
 
-// A helper its task's map shows reads its result with Details closed too: its card says the time, tokens and price of it.
-// CSS owns child visibility, including running descendants. Read it with this mutation's other layout reads.
-export function hydrateOpenSettledChild(record, hydrate) {
-    const read = () => record.root.dataset.expanded === '1' || onFace(record);
+// A helper its task's map shows reads its result with Details closed too, for the time, tokens and price its card says, and once
+// more after a later bill (`billed`), when it shows; until that answers what was read stands. CSS owns child visibility, including
+// running descendants. Read it with this mutation's other layout reads.
+export function hydrateOpenSettledChild(record, hydrate, billed = false) {
+    const read = () => record.root.dataset.expanded === '1' || onFace(record), end = record?.helperEnd;
+    if (billed && end) end.stale = true;
     if (!record?.finished || !read()) return;
+    if (end?.stale && onFace(record)) readCardDetail(record, { fresh: true }).catch(() => {});
     const needed = () => record.root.isConnected && read()
         && !hasSettledCardDetail(record) && record.root.getClientRects().length > 0;
     measure(needed, visible => { if (visible) hydrate(record.groupId, null, needed); });
