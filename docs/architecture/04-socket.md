@@ -10,13 +10,13 @@ Code: `gateway/ws.py`, `gateway/contracts.py` (`WS_MESSAGE_TYPES`).
 
 ### WebSocket chat
 
-**Send.** The server saves the message, hands it to me and echoes it to the pages, so an echo proves that it is saved, not that I have it yet. If the program ends before the hand-over, the next start hands an ordinary message over once. If the hand-over had begun, nobody repeats it, because I may have read it already.
+**Send.** The server saves the message, hands it to me and echoes it to the pages, so an echo proves that it is saved, not that I have it yet. If the program ends between saving and hand-over, the next start hands an ordinary message over once. If the hand-over had begun, nobody repeats it, because I may have read it.
 
 **Sending again.** The page gives each message an id. In the same room, the same id with the same words, files and quote joins the saved message; with anything else it is refused. A refusal does not prove that nothing was saved, so only my human repeats a message, with **Send again** and the same id. **Send as new** sends nothing: as a rule it puts the words, without the files, back into the composer for review.
 
 **While the socket is down** the page keeps up to 100 messages and typed commands in memory, at most until a reload, and sends them later; beyond that it drops the oldest and says so. So a typed command, unlike the Restart button, can still act when the socket opens. A message with files does not wait there. The tab keeps a copy of each unconfirmed message, but not of its files or of a command typed alone.
 
-**Commands.** A message is a command only if the whole of it is one, such as `/restart` or `/evolve on` with its goal; `/panic` acts with any words after it. What the words mean never makes them a command. A button's command is not saved, so it is lost if the program ends first.
+**Commands.** A message is a command only if the whole of it is one, such as `/restart` or `/evolve on` with its goal; `/panic` acts with any words after it. What the words mean never makes them a command. A button's command, Panic aside, is not saved, so it is lost if the program ends first.
 
 **Files.** A message names its files by their stored names, never by a path. The server records their checksums, and a file changed afterwards is refused.
 
@@ -28,9 +28,9 @@ Code: `supervisor/message_ingress.py`, `owner_commands.py`, `web/modules/ws.js`,
 
 ### Frame addressing
 
-Each message to a page, a frame, names its room by number (§12 "Chat-id delivery"). The server marks Project frames, so Main does not show them. As a rule `0` means hidden and no number means Main; a `log` frame carries its number inside `data`. A missing count or cost is unknown, not zero.
+Each message to a page, a frame, names its room, if any, by number (§12 "Chat-id delivery"). The server marks Project frames, so Main does not show them. As a rule `0` means hidden and no number means Main; a `log` frame carries its number inside `data`. A missing count or cost is unknown, not zero.
 
-A skill's messages carry a prefix made from its name, so it can imitate neither me nor another skill. For each one the server checks again that the skill may run. A slow page delays only itself.
+A skill's messages carry a prefix made from its name, so it can imitate neither me nor another skill. For each message to a skill the server checks again that the skill may run. A slow page delays only itself.
 
 Code: `supervisor/log_addressing.py`, `web/modules/chat_activity.js`.
 

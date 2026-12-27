@@ -2,7 +2,7 @@
 
 Files of my tools, review, delegation, skills and Projects.
 
-Related files share one row, whose first name carries the folder of the names after it (`ouroboros/` is left out), and `query_code` with `module_map` gives the first words of each file.
+Related files share one row, where a name without a folder takes the last one shown before it (`ouroboros/` is left out), and `query_code` with `module_map` gives the first words of each file.
 
 **Tools: files, code, commands, media and outside services.** Each tool file offers its tools through `get_tools()`, collected by `ouroboros/tools/registry_core.py`. Start in `ouroboros/tools/core.py` for files, `query_code.py` for questions about code, `shell.py` for commands, `ouroboros/mcp_client.py` for outside tools.
 

@@ -6,29 +6,29 @@ Skills' own processes (companions) reach me through the Host Service, a second s
 
 A skill's process calls the Host Service with a token of its own (routes: §4). At each request the host checks that the skill is switched on, that its present files may run (§13) and that it has the needed **grant**, my human's permission. The token counts only for the files it was issued for and holds none of my human's secrets.
 
-**Whose words.** The host never takes a skill's notice, a program's note or a quoted or forwarded text for my human's own words. A reviewed skill that carries my human's own messages, such as the Telegram bridge, may deliver their words and commands. For commands I record exactly one outside account, in one chat, as theirs (places have their own confirmation, §12.1), and an outside slash command runs only from there. If none is recorded, the first sender of a command other than Panic that the skill lets through becomes it and must send the command again; for Telegram, pairing decides who gets that far (§13.1). While certainly none is recorded, a Panic is taken from any sender whose number and chat number are above zero, because there is nobody to compare with.
+**Whose words.** The host never takes a skill's notice, a program's note or a quoted text for my human's own words, nor a forwarded one, unless it comes from their private Telegram chat. A reviewed skill that carries my human's own messages, such as the Telegram bridge, may deliver their words and commands. For commands I record exactly one outside account, in one chat, as theirs (for places: §12.1), and an outside slash command runs only from there. If none is recorded, the first sender of a command other than Panic that the skill lets through becomes it and must send the command again; for Telegram, pairing decides who gets that far (§13.1). While certainly none is recorded, a Panic is taken from any sender whose number and chat number are above zero.
 
-**Notices** start no turn of mine. `/notify` goes to my human's recorded chat, else to Main, and the Telegram bridge shows it on the phone. `/project-notice` goes to one open Project or, if asked, to Main, and stays inside the app. If the Project is closed or unknown, the notice is refused and never moved to Main.
+**Notices** start no turn of mine. `/notify` goes to the chat in `owner_chat_id`, else to Main, and the Telegram bridge shows it on the phone. `/project-notice` goes to one open Project or, if asked, to Main, and stays inside the app. If the Project is closed or unknown, the notice is refused and never moved to Main.
 
-**Sign-ins.** A skill gets access tokens for its own sign-ins only (§13). For a scheduled read it gets a token that serves only sign-ins and ends with the read; if the connection, the account, the consent or the scopes have changed, the schedule must be set up again.
+**Sign-ins.** A skill gets access tokens for its own sign-ins only (§13). For a scheduled read it gets a token that serves only sign-ins and ends with the read; if the account or its rights have changed, the schedule must be set up again.
 
 Code: `gateway/host_service.py`, `skill_token.py`, `gateway/host_notify.py`, `gateway/host_project_notice.py`, `gateway/host_sign_in.py`, `gateway/agent_note.py`, `supervisor/state.py` (my human's account).
 
 ### Operation correlation
 
-A skill can give its message an id. The same message sent again under that id joins the first; other content under it gets 409. The `operation_ref` in the reply lets the skill ask about the message or cancel it, even after the connection broke. The code `not_accepted` means that nothing was written or started, so the message or Panic may be sent again. After `panic_unconfirmed` I stop all the same, so it must not be.
+A skill can give its message an id. The same message sent again under that id in that chat joins the first; other content under it gets 409. The `operation_ref` in the reply lets the skill ask about the message or cancel it, even after the connection broke. The code `not_accepted` means that nothing was written or started, so the message or Panic may be sent again; after `panic_unconfirmed` it must not: I stop all the same.
 
-If I crash after a message was handed to me and no answer is found, the message reads `lost`. The skill must not send it again, because the work it started may already have acted. A cancel stops the work and its helpers, and `unresolved` means that their end is not certain; a message I have not begun cannot be cancelled, and I will still handle it.
+If I crash after a message was handed to me and neither work nor answer is found, the message reads `lost`. The skill must not send it again, because its work may already have acted. A cancel stops the work the message started, with its helpers, and `unresolved` means that their end is not certain; a message I have not begun cannot be cancelled and is still handled.
 
-A connector, or an unmodified skill that came with the app, may deliver the answer to a tool call from Main or an open Project later (`POST /late_result`). It goes to the work that asked. If that work has ended normally, it starts one turn that can only answer or stay silent; if it was stopped or failed, or its time or its Project has ended, it starts nothing, and only the skill has the answer.
+A connector, or an unmodified skill that came with the app, may answer a tool call from Main or an open Project later (`POST /late_result`), if the tool declares `late_result: true`. The answer goes to the root of the work that asked. If that has ended normally, it starts one turn that can only answer or stay silent; if it was stopped or failed, or its time or its Project has ended, the answer starts nothing and is at most saved in the room.
 
 Code: `supervisor/message_ingress.py`, `extension_late_result.py`, `gateway/host_late_result.py`.
 
 ### Companion processes
 
-A **companion** is a long-running process that a reviewed skill declares. Only the server starts and stops companions, so that my workers do not each start a copy. A skill switched on during a task works in that task.
+A **companion** is a long-running process that a skill declares. Only the server starts and stops companions, not each worker. A skill switched on during a task works in that task, its companion perhaps later.
 
-A companion ends with its children when its skill is switched off or unloaded, when the server ends and on Panic. An ordinary stop usually leaves running what the companion put in a session of its own, such as my human's browser; the log names it. After a crash of the server, the next one first ends the companions it can prove the last one left. If another program holds a declared port, the companion does not start, and the skill's card names that program.
+A companion ends with its children when its skill is switched off or unloaded, when the server ends and on Panic. An ordinary stop usually leaves running what the companion put in a session of its own, such as my human's browser. After a crash of the server, the next one first ends the companions it can prove the last one left. If another program holds a declared port, the companion does not start; the skill's card names it.
 
 Code: `extension_companion.py`, `extension_reconcile_queue.py`.
 
@@ -37,13 +37,13 @@ Code: `extension_companion.py`, `extension_reconcile_queue.py`.
 | Number | Destination |
 |---|---|
 | `1` | Main |
-| `0` (`HIDDEN_CHAT_ID`) | The hidden chat: Skill Review and work started without a Project by the API or command line |
+| `0` (`HIDDEN_CHAT_ID`) | Hidden: Skill Review outside a task, and work started without a Project by the API or command line |
 | A Project's number | Its room, found in the registry, not by the size of the number |
 | A place's number | One outside conversation, computed from its address |
 | Below zero | Messages between agents, which no view for people shows |
 | `None` | No destination: nothing is sent |
 
-Code must test for `None` and never for zero or empty, or hidden notices would go to Main. A request for the history of `0` returns Main's. Work of a Project and its helpers report in its room. My memory never takes an unclear room for Main.
+Code must test a destination for `None` and never for zero or empty, or hidden notices would go to Main; a lookup of a Project answers `0` for none. `/api/chat/history` returns Main's for `0`; my `chat_history` can search `0`. Work of a Project and its helpers report in its room.
 
 Code: `contracts/chat_id_policy.py`.
 
@@ -51,6 +51,6 @@ Code: `contracts/chat_id_policy.py`.
 
 - It reports every event except what I sent through it, and does not judge: what it leaves out is lost to me.
 - It cannot make an account my human's, and it must mark each sender whom the service does not confirm, because an unmarked one counts as confirmed.
-- It sends what I chose, once. If it does not know whether a message went out, it reports that and does not send again.
+- It sends what I chose, once, and only while the place still allows it. If it does not know whether a message went out, it reports that and does not send again.
 
 §12.1 says how places work, CREATING_SKILLS "Places and focus transport ingress" gives the formats.

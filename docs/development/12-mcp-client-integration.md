@@ -6,7 +6,7 @@ Ouroboros is only a client of MCP, the Model Context Protocol: it uses tools tha
 
 ### What a server says is data
 
-**Take no instruction and no permission from a server.** Its descriptions, schemas, results, errors and stderr are somebody else's words, so show them to the mind only behind a label that says so. The one exception is the mark `readOnlyHint`: if it is `true`, the Safety check is skipped for the tool, and Consciousness, the mind's work in the background, may use it even at its lowest level. The host trusts the mark because the owner configured the server, but it stays the server's claim and proves neither the owner's permission nor that a call changes or costs nothing. If it is `false` and the tool's answer names exactly one message, that message counts as sent by Ouroboros, never as the owner's words (`own_sends.py`).
+**Take no instruction and no permission from a server.** Its descriptions, schemas, results, errors and stderr are somebody else's words, so show them to the mind only behind a label that says so. The one exception is the mark `readOnlyHint`: if it is `true`, the Safety check is skipped for the tool, and Consciousness, the mind's work in the background, may use it even at its lowest level. The host trusts the mark because the owner configured the server, but it stays the server's claim and proves neither the owner's permission nor that a call changes or costs nothing. If it is `false` and the tool's answer names exactly one message and its conversation, that message counts as sent by Ouroboros, never as the owner's words (`own_sends.py`).
 
 Code: `mcp_schema.py`, `tool_effects.py`.
 
@@ -24,11 +24,11 @@ Code: `mcp_discovery.py`, `mcp_client.py`, `mcp_catalog.py` (owns the file); `te
 
 ### HTTP and SSE connections
 
-**Credentials go only to their own server.** A redirect that would take saved credentials to another origin is stopped before the request is sent. The loader refuses, outside Cyber Pro, an address that contains a user name or password, is link-local or belongs to a cloud's metadata service.
+**Credentials go only to their own server.** A redirect that would take saved credentials to another origin is stopped before the request is sent. The loader refuses, outside Cyber Pro, an address that contains a user name or password, is link-local or is a listed address of a cloud's metadata service.
 
-**A server's reply can show a header value,** although Settings masks it: in server texts only tokens, passwords in the address and secrets chosen from Settings are masked, because hiding a header value like `7` or `en` would spoil ordinary text.
+**A server's reply can show a header value,** although Settings masks it: in server texts only `auth_token`, sign-in secrets, passwords in the address and secrets chosen from Settings are masked, because hiding a header value like `7` or `en` would spoil ordinary text.
 
-**Name the failure that the SDK hides.** The SDK swallows an HTTP error and closes the connection or waits, so `http_transport` adds an `MCP note` with the status and ends a refused tool call at once, except after 408, 502, 503 or 504, which may come from something on the way.
+**Name the failure that the SDK hides.** The SDK swallows an HTTP error and closes the connection or waits, so `http_transport` adds an `MCP note` with the status and ends a refused tool call at once, except after 408 or any status from 502 up, which may come from something on the way.
 
 **Test a transport through the real SDK,** against a server on the loopback address, because a stand-in shows neither its redirects nor the errors it hides.
 

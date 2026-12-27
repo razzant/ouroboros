@@ -6,7 +6,7 @@ I start an outside agent with `delegate_start` and steer, continue and end its r
 
 What the engine and a nanny are: §6.3. The host talks to an engine on this computer only over a loopback address and never through a proxy, because the token it sends opens the whole engine.
 
-If no engine of mine runs, the host starts the build that belongs to my release, or a newer one that has already served my data (§9). `OUROBOROS_CLAUDEXOR_BIN` names another program to start, `OUROBOROS_CLAUDEXOR_ATTACH_HOME` the engine of another installation of mine; the host then only joins that one, starts none and never turns to one that my human runs for themselves. A run stays with the engine that started it: every later reading, answer, continuation and Stop goes there or fails.
+If no engine of mine runs, the host starts the build that belongs to my release, or a newer one that has already served my data (§9). `OUROBOROS_CLAUDEXOR_BIN` names another program to start, `OUROBOROS_CLAUDEXOR_ATTACH_HOME` the engine of another installation of mine; the host then only joins that one, starts none and never turns to one that my human runs for themselves. A run stays with the engine that started it: every later question, answer, continuation and Stop goes there or fails.
 
 **Custody** is the host's record of the runs it answers for. The server goes through it every ten minutes (the sweep).
 
@@ -14,13 +14,13 @@ Code: `gateways/claudexor.py` (finding and starting the engine), `gateways/claud
 
 ### Runs on another computer
 
-A run can work on a Linux server whose engine my human has connected and trusts. A model can be asked there too (`claudexor@<engine>::<source>=<model>`). The task, its card and its money stay here. Choice of the computer and consent: CLIENT_CONTRACT §13. The host never moves a start to another computer. If a start is refused at the last moment, its files may already be there. After the trust is withdrawn, work already there is still collected and stopped, unless the connection now leads elsewhere (`remote_engine_changed`).
+A run can work on a Linux server whose engine my human has connected and trusts. A model can be asked there too (`claudexor@<engine>::<source>=<model>`). The task, its card and the record of its cost stay here; the run uses an account there. Choice of the computer and consent: CLIENT_CONTRACT §13. The host never moves a start to another computer. If a start is refused at the last moment, its files may already be there. After the trust is withdrawn, work already there goes on and is still collected and stopped on request, unless the connection now leads elsewhere (`remote_engine_changed`).
 
 **What leaves this computer.** The host copies the chosen folder or the run's private copy, and the named input files. From a Git project it takes what Git does not ignore, from any other folder every file; nested Git projects stay here. A reviewer's copy also carries the evidence the host laid into it. **Nobody searches them for secrets.** An ignored file such as `.env` goes only if the start names it in `input_files`, which only a run that reads or investigates may do. Settings, sign-ins and my data folder as a whole are never copied.
 
-**What comes back.** A run may write there in a Git project, and its changes return as a patch into the private copy here, where I apply or reject them. It may also write in a folder of that computer which the connection names (`workspaces`): such a run works in the folder itself, and its changes stay there. The investigation of a Project without a folder returns its files as evidence. Files over a limit (1 GiB for a whole run) wait there. The copy there stays at least until every file is here and checked or my human lets the rest go.
+**What comes back.** A run may write there in a Git project, and its changes return as a patch into the private copy here, where I apply or reject them. It may also write in a folder of that computer which the connection names (`workspaces`): such a run works in the folder itself, and its changes stay there. The investigation of a Project without a folder returns its files as evidence. Files over a limit (1 GiB for a whole run) wait there. The copy there stays at least until every file that is to return is here and checked or my human lets the rest go.
 
-**If the connection is lost,** the run goes on and may spend. While connected, the host renews the run's time every five minutes. If no renewal arrives for the silence period (15 minutes, or the 1, 2 or 4 hours my human chose before the start), the engine there ends the run. No renewal goes past the limit of the start, the task or the review, and none is sent after a recorded Stop or Panic, but one already on its way can still arrive. A Stop counts only when that engine confirms it; until then the run may still work. The test in Settings is a real small run and uses quota.
+**If the connection is lost,** the run goes on and may spend. While connected, the host renews the run's time every five minutes. If no renewal arrives for the silence period (15 minutes, or the 1, 2 or 4 hours my human chose before the start), the engine there ends the run, unless my human set it a finish time. No renewal goes past the limit of the start, the task or the review, and none is sent after a recorded Stop or Panic, but one already on its way can still arrive. A Stop counts only when that engine confirms it; until then the run may still work. The test in Settings is a real small run and uses quota.
 
 Code: `remote_workspace.py`, `remote_directory.py` (sending), `remote_collector.py`, `remote_returns.py` (bringing back), `remote_retirement.py` (deleting the copy), `remote_session_policy.py`, `remote_deadline.py`, `remote_deadline_protocol.py` (how long it may work).
 
@@ -28,7 +28,7 @@ Code: `remote_workspace.py`, `remote_directory.py` (sending), `remote_collector.
 
 A change of a run is saved first in my store, `state/current.sqlite`, and only then in the history `logs/events.jsonl`. An unreadable store means unknown, not empty: a new start is refused (`replacement_custody_unknown`), and my context warns `CUSTODY UNAVAILABLE`.
 
-**After a lost answer** a paid run may be at work. The host asks the engine whether it accepted the start, but not finding it proves nothing, so outcome and cost stay unknown, and until the run is found no Stop can reach it. As a rule the request is not sent again, because it could begin a second run. But if the record of an ordinary start proves which engine store got it, `retry_of` or the sweep may send it there again under the same key, and a review may repeat its own continuation. A claimed start, one asking for paid credits, one whose unknown outcome my human accepted at a Resume and one sent to another computer are never sent again. A start closes without a run only on proof that none began or a final refusal of the engine, never because of its age.
+**After a lost answer** a paid run may be at work. The host asks the engine whether it accepted the start, but not finding it proves nothing, so outcome and cost stay unknown, and until the run is found no Stop can reach it. As a rule the request is not sent again: it could begin a second run. But if the record of an ordinary start proves which engine store got it, `retry_of` or the sweep may send it there again under the same key, and a review may repeat its own continuation. A claimed start, one asking for paid credits, one whose unknown outcome my human accepted at a Resume and one sent to another computer are never sent again. A start closes without a run only on proof that none began or a final refusal of the engine, never for its age.
 
 An **incident** notes that a run may still work although it should not. A confirmed Stop removes it, age never does; if the run ended by itself, my `delegate_cancel` clears it. An unconfirmed Stop of a Panic on another computer is sent again when its engine answers.
 
@@ -36,15 +36,15 @@ Code: `delegate_custody_current.py` (the store), `delegate_invocation.py` (one r
 
 ### Claimed starts
 
-A **claim** is a permission of the engine for one exact request, so that it can say later for good what became of it. Asking for one starts nothing, and it can create one run once. After a lost answer nobody sends the request again, not even `retry_of`; the host asks the engine for its decision instead. That question can make the engine refuse for good, so the host asks only when the first attempt can no longer be on its way. Under a Panic, a Pause or a money limit as a rule nobody asks; under a Pause its Resume may, because it must know which starts became runs. The lost starts of a review are recovered, as a rule, by the review itself (§6.10).
+A **claim** is a permission of the engine for one exact request, so that it can say later for good what became of it. Asking for one starts nothing, and it can create one run once. After a lost answer nobody sends the request again, not even `retry_of`; the host asks the engine for its decision instead. That question can make the engine refuse for good, so the host asks only when the first attempt can no longer be on its way. Under a Panic, a Pause or a money limit as a rule nobody asks; a Resume may, because it must know which starts became runs. The lost starts of a review are recovered, as a rule, by the review itself (§6.10).
 
-A claimed start without a run closes only if its request provably never left, which cost nothing, or if the engine says for good that it refused, and then the cost of examining it stays unknown. The engine is asked to decide a lost start without a claim only when nobody is left to send it: once the review that made it is over, or in "Reset all data".
+A claimed start without a run closes only if its request provably never left, which cost nothing, or if the engine says for good that it refused, and then the cost of examining it stays unknown. The engine is asked to decide a review's lost start without a claim only when nobody is left to send it: once that review is over, or in "Reset all data".
 
 Code: `delegate_accepted.py`.
 
 ### Collecting results
 
-The server saves the answer, the cost and the changed files of an ended run without waiting for the task that started it. Reviewers' runs are collected by their review. The collector never starts a run, answers its question or applies a result, but it stops a run with wider rights than it was given. It closes only results that leave nothing to decide, such as a saved investigation or an unchanged copy; changes that may be applied wait for me.
+The server saves the answer, the cost and the changed files of an ended run without waiting for the task that started it. Reviewers' runs are collected by their review. The collector never starts a run, answers its question or applies a result, but it asks a run with wider rights than it was given to stop. It closes only results that leave nothing to decide, such as a saved investigation or an unchanged copy; changes that may be applied wait for me.
 
 Saving is not reading: my context shows `DELEGATED RESULT AVAILABLE` until the whole answer has reached the task that judges it, or `DELEGATED RESULT NEVER READ` if only a part did or that task's attempt has ended.
 
@@ -52,7 +52,7 @@ Code: `delegate_collection.py`, `delegate_capture_job.py`, `delegate_capture_att
 
 ### Ending a run
 
-A decision that ends a task asks its runs to stop too. An accident that ends the task for good spares them, because healthy, paid runs must not be lost with it.
+A decision that ends a task asks its runs to stop too. An accident that ends the task for good spares them: healthy, paid runs must not be lost.
 
 | What happened | The task's own runs | Its reviewers' runs |
 |---|---|---|
@@ -61,7 +61,7 @@ A decision that ends a task asks its runs to stop too. An accident that ends the
 | My human stopped the work | Asked to stop in the whole tree | Asked to stop |
 | My human pressed Pause | Asked to stop | Finish |
 | A signal killed a worker with a retry left, my human's Restart, a server fault | Asked to stop; one not reached in time goes on | Go on, unless a restart ends them (§6.10 "Reading, leaving and resuming a review") |
-| A worker with a retry left ended with an exit code, or a planned restart | Handed to the retry or the returning work | Go on, unless a restart ends them |
+| A worker with a retry left ended with an exit code, or a planned restart | Handed to the retry or the returning work, unless the restart replaces the engine | Go on, unless a restart ends them |
 | Nobody decided: a lost provider, a final crash, a deadline at which the host ended the task, an unreadable result, a sleep, a technical hold | Go on | Go on |
 
 **To cancel is to ask.** `delegate_cancel` answers `confirmed` (the engine shows the end, or its store has no such run), `requested` (accepted, no end seen yet), `failed` (no end proved) or `containment_fault_run_may_still_be_live`. The last two leave an incident. Only `confirmed` closes the run, without proving that all its processes are gone.
@@ -74,7 +74,7 @@ Code: `delegate_resume.py` (a run found late), `delegate_workspace_hold.py` (who
 
 A task steers the runs it started with `delegate_start`, `delegate_wait`, `delegate_cancel`, `delegate_answer` and `delegate_message`. Every start asks for a new run, even with the same text, unless `retry_of` names one recorded start of unknown outcome. If the first start for a nanny provably ran nothing and cost nothing, the helper as a rule ends without a model call. After any other failure it wakes, because a paid run may be at work.
 
-**Words into a running turn.** `delivered` means that the agent took the message in, not that it obeys; `accepted` does not yet prove that. Only after `delivery_unknown` do I send the same `message_id` again. A route without live input answers `unsupported`. A continuation does not repeat my message.
+**Words into a running turn.** `delivered` means that the agent took the message in, not that it obeys; `accepted` does not prove even the first. Only after `delivery_unknown` do I send the same `message_id` again. A route without live input answers `unsupported`. A continuation does not repeat my message.
 
 **Who may write to a run:** any task of its starter's tree. Only the starter may answer or cancel it. If somebody writes to a reviewer's run, the card and the verdict say so.
 
@@ -86,13 +86,13 @@ Code: `tools/delegate.py`, `tools/peer_delegate.py`, `tools/peer_letter.py`, `ow
 
 As a rule what my human writes to a work goes at once to its unfinished helpers and open runs, but not to reviewers' runs or work given to a linked Ouroboros. A route without live input cannot take the words, and then only a later start or continuation brings them, so I continue a run that ended without words it needed. A running review keeps its subject; the next reviewer reads the words. The answer to a question card may wait until the work that asked reads its mail.
 
-A start and a continuation bring all my human's messages for the work, whole and as a rule with the message each one answers. A note that could not leave, or whose outcome is unknown, is sent later.
+A start and a continuation bring all my human's messages for the work, whole and as a rule with the message each one answers. A note that could not leave, or whose outcome is unknown, is sent later while the run is open.
 
 Code: `owner_relay.py` (to helpers), `delegate_interactions.py` (to runs), `delegated_owner_projection.py` (what a request prints), `delegate_feed.py` (what was missed).
 
 ### Continuing, planning and work orders
 
-**A continuation is new work.** `continue_from` starts a new run that goes on from an ended one, but a step that was cut off may have taken effect and be done again. So I first look at what has left the folder, such as a mail or an upload, and say in the `prompt` what is done. If the earlier changes still wait for my decision, a run that writes goes on in the same copy, and its patch holds both.
+**A continuation is new work.** `continue_from` starts a new run that goes on from an ended one, but a step that was cut off may have taken effect and be done again. So I first look at what has left the folder, such as a mail or an upload, and say in the `prompt` what is done. If the earlier changes in a Git copy still wait for my decision, a run that writes goes on in that copy, and its patch holds both.
 
 A continuation is refused if the earlier run is not mine, was a review's or cannot be read, is not seen ended, already has a continuation, or has an apply of unknown outcome; if the new run would get more access or, when it writes, another target; if a run with Persistent reasoning would change its mode, agent or model; and if the earlier work cannot be handed over. The engine goes on with the old session if it can; if not, or with `continue_carrier="packet"`, it briefs a new one from its evidence.
 
@@ -102,20 +102,20 @@ Code: `delegate_continuation.py`, `delegate_plan.py`.
 
 ### The work order a run receives
 
-A scheduled helper's whole assignment stands in the `prompt`. For a run that I start directly my text stands there, and the contract with my human's words in `instructions`; a continuation brings those words in the `prompt`, because an old session may keep to its first `instructions`. The host adds, among other things, my human's standing rules, the enabled and reviewed skills that are written instructions and, for work on my body, the core of DESIGN and the address of BIBLE. If a knowledge note that applies to this work links another conversation (§6.15), the messages written there since come whole, as far as this work may read them, but none under `declared` inputs. They stand only in the `prompt`, because other people's words are context, not orders.
+A scheduled helper's whole assignment stands in the `prompt`. For a run that I start directly my text stands there, and the contract with my human's words in `instructions`; a continuation brings those words in the `prompt`, because an old session may keep to its first `instructions`. The host adds, among other things, my human's standing rules, a list of the enabled and reviewed skills that are written instructions and, for work on my body, the core of DESIGN and the address of BIBLE. If a knowledge note that applies to this work links another conversation to its room (§6.15), the messages written there since come whole, as far as this work may read them, but none under `declared` inputs. They stand only in the `prompt`: other people's words are context, not orders.
 
-None of this widens what a run may do or lets it change my rules, skills or memory. The host never cuts an order; one that is too long is refused, as a rule by the engine. If an order arrived only in part, its patch cannot be applied until the rest is delivered and checked.
+None of this widens what a run may do or lets it change my rules, skills or memory. The host never cuts an order; one that is too long is refused. If an order arrived only in part, its patch cannot be applied until the rest is delivered and checked.
 
 Code: `subagent_work_order.py`, `delegate_source_coverage.py` (orders that arrived in part).
 
 ### Supervision, activity and recovery
 
-**Waiting for a run is a sleep** (§6.8 "The model's own sleep"). `delegate_wait` wakes me when a chosen run ends or its linked Ouroboros is lost, when any of my runs asks something, when a helper ends or needs attention, for mail, a word of my human, a cancel or my deadline, and for one look I may plan ahead (`checkpoint_after_sec`). Progress is shown on the card and wakes nobody, so watching costs no model call.
+**Waiting for a run is a sleep** (§6.8 "The model's own sleep"). `delegate_wait` wakes me when a chosen run ends or its linked Ouroboros is lost, when any of my runs asks something, when a helper I started ends or needs attention, for mail, a word of my human, a cancel or my deadline, and for one look I may plan ahead (`checkpoint_after_sec`). Progress is shown on the card and wakes nobody.
 
-**What a run says** reaches the card as the agent's words, not mine, and proves nothing.
+**What a run says** reaches the card as the agent's words and proves nothing.
 
-**When a run asks something,** I answer with `delegate_answer`, or pass the question up with `escalate`: from a helper to the nearest living task above it, from a root to my human. A question with a `timeout_at` lapses at that time, and the run goes on without an answer. An agent that cannot ask while it works ends with `input_required`, and I answer with a continuation.
+**When a run asks something,** I answer with `delegate_answer`, or pass the question up with `escalate`: from a helper to the nearest living task above it, from a root to my human. A question with a `timeout_at` lapses at that time, and the run goes on without an answer. An agent that cannot ask while it works is told to go on with an assumption; if it ends with `input_required`, I answer with a continuation.
 
-**Coming back to a run.** A new attempt gets back only the runs and open starts that are proved to be its own. After a Panic, a signal, a passed deadline, a cancel or my human's Restart it gets no live run, but may continue a finished one. If a question to my human returns after a Restart without its runs, the task first waits for the end of each old run, or two agents could write to the same files.
+**Coming back to a run.** A new attempt gets back only the runs and open starts that are proved to be its own. After a Panic, a signal, a passed deadline, a cancel or my human's Restart it gets no live run but may continue a finished one. If a question to my human returns after a Restart without its runs, I first wait with `delegate_wait` for the end of each old run, or two agents could write to the same files.
 
 Code: `delegate_supervision.py` (the wait), `nanny_pacing.py`, `delegate_activity.py` (the card), `delegate_feed.py`, `delegate_recovery.py`, `delegate_recovery_holders.py`, `delegate_hold.py` (coming back), `delegate_custody_reconcile.py` (the sweep), `delegate_bootstrap_identity.py`, `delegate_supervision_state.py`.
