@@ -21,15 +21,14 @@ import json
 import os
 import re
 import secrets
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-
 from platform_support import fsync_directory, path_is_link_or_reparse
 from telegram_settings import TelegramSettingsError, telegram_api_base, telegram_proxy
-
 
 _LEGACY_NAME, _LEGACY_SCHEMA = "menu_button_snapshot.json", 2  # chat-only, written before ledgers named a bot
 _SNAPSHOT_SCHEMA = 3
@@ -204,6 +203,12 @@ class TelegramMenuManager:
             raise TelegramMenuConflictError("Menu rollback snapshot is an unsafe link.")
         return path
 
+    def _server(self) -> str:
+        try:
+            return self._api_root or telegram_api_base(self.state_dir)
+        except (TelegramSettingsError, ValueError):
+            raise TelegramMenuTransportError("Telegram Bot API settings are unavailable or invalid.") from None
+
     async def _call(
         self,
         method: str,
@@ -211,10 +216,7 @@ class TelegramMenuManager:
         *,
         request_timeout_sec: float | None = None,
     ) -> Any:
-        try:
-            api_root = self._api_root or telegram_api_base(self.state_dir)
-        except (TelegramSettingsError, ValueError):
-            raise TelegramMenuTransportError("Telegram Bot API settings are unavailable or invalid.") from None
+        api_root = self._server()
         owned_client = self._client is None
         client = self._client or httpx.AsyncClient(
             timeout=12,
@@ -446,9 +448,12 @@ class TelegramMenuManager:
         if snapshot is None or snapshot["owned"] is None or observed != snapshot["owned"]:
             raise TelegramMenuConflictError("Telegram menu no longer matches its ownership snapshot.")
 
-    async def install(self, url: str, text: str = "Ouroboros") -> bool:
+    async def install(
+        self, url: str, text: str = "Ouroboros", *, before_mutation: Callable[[], None] | None = None,
+    ) -> bool:
         """Install or rotate the button. Return True only after a remote mutation."""
         target = web_app_button(url, text)
+        server = self._server()
         observed = await self.current()
         await self._identify()
         loaded = self._load(observed)
@@ -456,18 +461,20 @@ class TelegramMenuManager:
         if snapshot is not None and snapshot["owned"] == target:
             return False
 
+        # Both reads can outlive the link. Check before opening a new ledger transaction.
+        # Restoration of an old transaction must still work after the link is withdrawn.
+        if before_mutation is not None:
+            before_mutation()
+        if self._server() != server:
+            raise TelegramMenuTransportError("Telegram Bot API server changed while reading the menu.")
         original = snapshot["original"] if snapshot else observed
         previous_owned = snapshot["owned"] if snapshot else None
         adopted_from = snapshot.get("adopted_from") if snapshot else None
         self._write(self._record("mutating", original, previous_owned, adopted_from=adopted_from,
                                  **{"from": observed, "to": target}))
-        try:
-            await self._set(target)
-            confirmed = await self.current()
-        except Exception:
-            # Leave the transaction durable.  The next start distinguishes
-            # pre-set, post-set, and third-party drift without guessing.
-            raise
+        # Leave the transaction durable if either call fails, for the next reconciliation.
+        await self._set(target)
+        confirmed = await self.current()
         if confirmed != target:
             raise TelegramMenuError("Telegram did not confirm the installed menu button.")
         self._write(self._installed_snapshot(original, target, adopted_from))

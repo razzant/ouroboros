@@ -28,6 +28,7 @@ from devtools.benchmarks.common.run_roots import (
     assert_outside_repo,
     run_root,
     safe_join_under,
+    timestamp_run_id,
 )
 from devtools.benchmarks.programbench.programbench_adapter import (
     build_ouroboros_task_body,
@@ -37,6 +38,7 @@ from devtools.benchmarks.programbench.programbench_adapter import (
     preflight_cleanroom_container,
     run_official_eval,
 )
+from devtools.benchmarks.swe_bench_pro.run_records import CONFIGURATION
 
 
 def _write_failure_sidecars(
@@ -92,7 +94,6 @@ def _write_failure_sidecars(
     manifest.setdefault("output_paths", {}).update(paths)
     manifest.setdefault("harness", {}).update({"container_name": container_name, "cleanroom_preflight": preflight})
     manifest.setdefault("extra", {}).update({"failure_reason_code": reason_code, "failure_error": error})
-    write_json(manifest_output, manifest)
 
 
 def main() -> int:
@@ -130,6 +131,11 @@ def main() -> int:
         if args.manifest_output
         else instance_dir / "run_manifest.json"
     )
+    # A manually packaged answer in a solve folder would inherit its server identity on
+    # resume. Even the prepare-only refusal must leave the other run's files alone.
+    occupied = (out_root / CONFIGURATION).exists() or (out_root / "export_manifest.json").exists()
+    if occupied:
+        manifest_output = out_root.with_name(f"{timestamp_run_id('prepare_run_manifest')}.json")
     protected_paths = args.protected_path or default_protected_backend_paths()
     preflight: dict[str, object] = {}
     # Manifest FIRST: it carries the seed-provenance gate, so an unreproducible seed refuses
@@ -154,9 +160,19 @@ def main() -> int:
         official_command=programbench_command_for_manifest(out_root, eval_requested=bool(args.eval)),
         isolated_data_root=args.isolated_data_root,
         settings_path=settings_path,
-        extra={"eval_requested": bool(args.eval), "protected_paths": protected_paths},
+        extra={
+            "eval_requested": bool(args.eval), "protected_paths": protected_paths,
+            # This path prepares a task body and a submission. It starts and contacts no server, so
+            # there are no served settings to report; ``run_programbench_e2e.py`` is the path that runs one.
+            "server_observation": {"available": False, "reason": "prepare_only_no_server"},
+        },
     )
     with finalize_run_manifest(manifest_output, manifest, outcome="completed") as final:
+        if occupied:
+            final.update(outcome="refused", exit_code=2,
+                         refusal={"stage": "prepare_only", "reason": "another_run", "exit_code": 2})
+            print("Choose a separate --run-id for manual submissions.", file=sys.stderr)
+            return 2
         sidecar_context: dict[str, object] = {
             "ledger_output": str(ledger_output),
             "manifest_output": str(manifest_output),
@@ -227,7 +243,9 @@ def main() -> int:
         eval_result = None
         if args.eval:
             try:
-                eval_result = run_official_eval(out_root)
+                eval_result = run_official_eval(out_root, [args.instance_id])
+                manifest["official_command"] = eval_result["eval"]["cmd"]
+                manifest["extra"]["evaluation_coverage"] = eval_result["coverage"]
             except Exception as exc:
                 _write_failure_sidecars(
                     sidecar_context,

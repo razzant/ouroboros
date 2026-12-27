@@ -466,7 +466,7 @@ def _mcp(ctx: ToolContext, root: Path, tool: str, args: dict, *, binding: dict |
                 mcp_catalog.note_failed_call(cfg, exc, method=raw_name)
             raise
         # An isError response is an answer; a local proof refusal never updates this record.
-        mcp_catalog.note_call(cfg, ok=True, method=raw_name)
+        mcp_client.get_manager().discovery.answered(cfg, raw_name)
         return _mcp_value(result, cfg)
 
     return _Read(_digest([config_digest, raw_name, schema]), schema, call, configuration=config_digest)

@@ -207,6 +207,7 @@ class SetupInitialState(TypedDict):
 
     connections: List[Dict[str, Any]]  # masked OUROBOROS_CONNECTIONS rows, keyed by kind/name
     legacyCompatibleBaseUrl: str  # saved OPENAI_BASE_URL, display only: completion never writes it
+    ownAddressKinds: List[str]  # kinds whose built-in key goes to this install's own address: not tried unasked
     safetyModel: str
     providerProfile: str
     runtimeMode: str
@@ -883,6 +884,7 @@ class ProjectListResponse(TypedDict):
     delete_error, has_thread_activity."""
 
     projects: List[ProjectEntry]
+    media_recipients: NotRequired[Dict[str, str]]  # one room's read: its own model's word, as ``GET /api/state`` spells it
     complete: NotRequired[bool]  # ``?all=1`` only: its registry read covered every row; only true proves an absence
     profile_scope: NotRequired[str]  # the serving generation's frozen data-profile scope, as history's; absent: none
 

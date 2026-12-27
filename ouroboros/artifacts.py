@@ -152,7 +152,8 @@ def stage_task_attachments(
     A staged row of a spec marked ``path_only`` (a file new work inherits from the owner row it
     answers, ``owner_relay.source_upload_specs``) keeps ``"path_only": True``: the one marker by
     which a start and its Continue leave an image out of ``attachment_images``, so it is read by
-    path and never injected as pixels. Nothing else reads it.
+    path and never injected as pixels. Nothing else reads it. A spec's ``admitted_to``, the word of its
+    file's own acceptance (``vision_media_recipient.admitted_to``), stays with the copy the same way.
     """
 
     declared = list(attachments) if isinstance(attachments, list) else []
@@ -250,7 +251,7 @@ def stage_task_attachments(
             for ordinal, item in enumerate(declared)
         ]
 
-    from ouroboros.chat_uploads import DELIVERY_FAILURES
+    from ouroboros.chat_uploads import DELIVERY_FAILURES, file_media
     manifest = _StagedAttachmentManifest()
     for ordinal, raw_item in enumerate(declared):
         if isinstance(raw_item, dict):
@@ -315,7 +316,6 @@ def stage_task_attachments(
                     manifest.append(_rejected(ordinal, label, "copy_failed"))
                     continue
             measured = stream_artifact_file(dest, expected=source_identity)
-            from ouroboros.chat_uploads import file_media
             mime, kind = file_media(dest)
             manifest.append({
                 **measured,
@@ -335,6 +335,8 @@ def stage_task_attachments(
                 "mime": mime,
                 "is_image": kind == "image",
                 **({"path_only": True} if isinstance(raw_item, dict) and raw_item.get("path_only") is True else {}),
+                **({"admitted_to": raw_item["admitted_to"]}
+                   if isinstance(raw_item, dict) and raw_item.get("admitted_to") else {}),
             })
         except Exception:
             log.debug("stage_task_attachments: rejected a file on error", exc_info=True)
@@ -357,6 +359,18 @@ def attachment_manifest_projection(drive_root: Any, task_id: str, manifest: Any)
             "count": len(rows),
         }
     return projection
+
+
+def public_file_field(name: str, value: Any) -> Any:
+    """A record's field as an answer outside the host gives it: the rows of staged files and uploads, and a held
+    message's facts, without ``admitted_to``, the word the host keeps for its own later sends
+    (``vision_media_recipient``). The stored value stays whole; under any other field that key is its author's own."""
+    def public(row: Any) -> Any:
+        return {key: row[key] for key in row if key != "admitted_to"} if isinstance(row, dict) else row
+
+    if name in ("attachment_manifest", "chat_attachment_uploads") and isinstance(value, list):
+        return [public(row) for row in value]
+    return public(value) if name == "origin_message_snapshot" else value
 
 
 def render_attachment_lines(attachments: Any) -> str:

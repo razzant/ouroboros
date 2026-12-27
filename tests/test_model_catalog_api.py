@@ -214,6 +214,35 @@ def test_openai_compatible_model_fetch_omits_blank_bearer_header():
     assert captured["headers"] is None
 
 
+@pytest.mark.parametrize("answer, listed", [
+    ({"data": [{"id": "claude-a"}, {"id": "claude-b"}], "has_more": False}, ["claude-a", "claude-b"]),
+    ({"data": [{"id": "claude-a"}], "has_more": True}, None), (httpx.ReadTimeout("slow"), None)],
+                         ids=["whole", "more_follow", "failed"])
+def test_the_anthropic_catalog_is_one_read_of_the_largest_page_recorded_only_whole(monkeypatch, answer, listed):
+    """The list's default page is 20 models: without a ``limit`` the older ones would be missing from the picker."""
+    asked, recorded = [], []
+    monkeypatch.setattr("ouroboros.vision_routing.record_catalog_image_input",
+                        lambda _provider, _url, rows, **_kw: recorded.append([row["id"] for row in rows]))
+
+    class Client:
+        async def get(self, url, *, headers, params):
+            assert url == "https://api.anthropic.com/v1/models" and headers["x-api-key"] == "key"
+            asked.append(params)
+            if isinstance(answer, Exception):
+                raise answer
+            return _Response(answer)
+
+    def read():
+        return asyncio.run(model_catalog_api._fetch_anthropic_model_catalog(Client(), "key", record_image_input=True))
+
+    if listed is None:
+        with pytest.raises((httpx.ReadTimeout, ValueError)):
+            read()
+    else:
+        assert [row["value"] for row in read()] == [f"anthropic::{name}" for name in listed]
+    assert asked == [{"limit": 1000}] and recorded == ([listed] if listed else [])
+
+
 def test_model_catalog_runs_provider_loaders_as_native_async(monkeypatch):
     monkeypatch.setattr(model_catalog_api, "load_settings", lambda: {})
     calls = []
@@ -908,6 +937,39 @@ def test_a_draft_read_sends_a_kept_key_only_where_it_was_saved_for(monkeypatch, 
     request = SimpleNamespace(query_params={"provider_id": provider}) if provider else None
     asyncio.run(model_catalog_api.api_model_catalog(request))
     assert asked == [("openai-compatible", "sk-kept-compatible-key-123456", "https://saved.example/v1", True)]
+
+
+def test_setup_catalog_keeps_the_saved_password_when_omitted_or_masked(monkeypatch, tmp_path):
+    saved = {"GIGACHAT_USER": "fixture", "GIGACHAT_PASSWORD": " padded "}
+    passwords = []
+
+    async def catalog(target):
+        passwords.append(target["password"])
+        return []
+
+    monkeypatch.setattr(model_catalog_api, "_fetch_gigachat_model_catalog", catalog)
+    for draft in ({}, {"GIGACHAT_PASSWORD": "***set***"}, {"GIGACHAT_PASSWORD": " typed "}):
+        response, _ = _draft_catalog(monkeypatch, tmp_path, saved, draft, provider="gigachat")
+        assert response.status_code == 200
+    assert passwords == [" padded ", " padded ", "typed"]
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_setup_catalog_distinguishes_an_old_echo_from_a_typed_key(monkeypatch, tmp_path, named):
+    def draft(url, key):
+        if named:
+            return {"OUROBOROS_CONNECTIONS": [
+                {"kind": "openai-compatible", "name": "lab", "api_key": key, "base_url": url}]}
+        return {"OPENAI_COMPATIBLE_API_KEY": key, "OPENAI_COMPATIBLE_BASE_URL": url}
+
+    saved = draft("https://lab.example/v1", " \r\nABCDE-older-key ")
+    other = "https://elsewhere.example/v1"
+    for value in (" ABCDE...", " Bonjour..."):
+        response, asked = _draft_catalog(monkeypatch, tmp_path, saved, draft(other, value))
+        if value == " ABCDE...":
+            assert asked == [] and [error["stage"] for error in response.json()["errors"]] == ["kept_key"]
+        else:
+            assert asked == [("openai-compatible", "Bonjour...", other, False)]
 
 
 def test_a_draft_read_binds_a_kept_key_to_its_own_saved_row_or_pair(monkeypatch, tmp_path):

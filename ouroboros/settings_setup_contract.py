@@ -6,18 +6,22 @@ import json
 import math
 import os
 import re
+import time
 from hashlib import sha256
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 
+from ouroboros.budget_period import month_key, next_reset
 from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES, retained_tier_fact, tier_edit_facts
 from ouroboros.local_model_launch import local_model_settings
 from ouroboros.review_run_isolation import run_cap_from_env
+from ouroboros.settings_scales import UNLIMITED, UNLIMITED_ALIASES, monthly_sum
 from ouroboros.provider_models import (
     CONNECTIONS_KEY, DIRECT_PROVIDER_DEFAULTS, MINIMAX_REGION_ENDPOINTS, OPENAI_RESPONSES_DIRECT_DEFAULTS, PROVIDER_KINDS, choice_error,
 )
 from ouroboros.secret_masking import (
     CONFIGURED_SECRET_PLACEHOLDER,
     MASKED_SECRET_SETTING_KEYS as SECRET_SETTING_KEYS,
+    looks_masked_settings_secret,
 )
 from ouroboros.model_slots import (
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
@@ -29,82 +33,100 @@ from ouroboros.gateway.secret_rows import mask_connections, rehydrate_connection
 from ouroboros.settings_integrity import operator_variables, skill_environ
 
 
+# The monthly sum is the owner's choice. The save that sets it writes the other three beside it, and removing the month
+# removes all four. None of them is ever read from an environment.
+MONTHLY_BUDGET_KEY = "OUROBOROS_MONTHLY_BUDGET_USD"
+BUDGET_TIMEZONE_KEY = "OUROBOROS_BUDGET_TIMEZONE"
+MONTHLY_BUDGET_SINCE_KEY = "OUROBOROS_MONTHLY_BUDGET_SINCE"
+MONTHLY_BUDGET_RAISED_AT_KEY = "OUROBOROS_MONTHLY_BUDGET_RAISED_AT"
+MONTHLY_BUDGET_FACTS = (BUDGET_TIMEZONE_KEY, MONTHLY_BUDGET_SINCE_KEY, MONTHLY_BUDGET_RAISED_AT_KEY)
 
-_SAVED_TOTAL_BUDGET: Dict[str, Any] = {"stamp": None, "raw": ""}
+
+class MonthlyBudget(NamedTuple):
+    """The saved monthly sum and what its save wrote beside it."""
+
+    limit_usd: float
+    zone: str  # its months turn at this zone's midnight, whatever zone the server or a reader is in
+    since: str  # the instant of the first save, ISO-8601 UTC as written
+    raised_at: str  # the instant of the last save that raised the sum
 
 
-def _saved_total_budget() -> Optional[str]:
-    """The owner's CURRENT saved ``TOTAL_BUDGET``, "" when the verified document has none, None when no verified
-    document answers (a missing file, a refused pin, a failed read).
+class _SavedLimits(NamedTuple):
+    """The money limits of one verified settings document, with the stamp of the file they were read from."""
 
-    ``TOTAL_BUDGET`` is an immediate setting, but a worker process re-projects the
+    stamp: Tuple[Any, ...] = ()
+    total: str = ""
+    monthly: Optional[MonthlyBudget] = None
+
+
+_SAVED_LIMITS = _SavedLimits()
+
+
+def _monthly_of(document: Mapping[str, Any]) -> Optional[MonthlyBudget]:
+    """A finite sum above zero is a month; an absent key, ``unlimited`` or a damaged value is none."""
+    from ouroboros.client_surface import normalize_timezone_name
+
+    if (limit := monthly_sum(document.get(MONTHLY_BUDGET_KEY))) is None:
+        return None
+    zone, since, raised_at = (str(document.get(key) or "").strip() for key in MONTHLY_BUDGET_FACTS)
+    return MonthlyBudget(limit, normalize_timezone_name(zone) or "UTC", since, raised_at)
+
+
+def _saved_limits() -> Tuple[_SavedLimits, bool]:
+    """The money limits of the owner's CURRENT saved document, and whether that document answered this time.
+
+    They are immediate settings, but a worker process re-projects the
     settings document into its environment only when a task STARTS, so for the
     hours a task runs that environment answers with the budget of its first
     minute: an owner who topped the budget up mid-run watched the task stop at
     the old number. The document itself is the one channel every process already
     shares (``loop_tool_execution._get_tool_timeout`` reads it through the
-    loader on every tool call; the MCP reload stat-gates it), so the resolver asks
-    it first. The read is unlocked (saves are
+    loader on every tool call; the MCP reload stat-gates it), so it is asked
+    first, for all the limits at once. The read is unlocked (saves are
     atomic, and only writers need the settings lock) and re-parses only when the
-    file changed, so a reservation costs one ``stat``; any failure -- a missing
-    file, a refused integrity pin -- leaves the environment answering, because a
-    settings hiccup must never become a money-path exception."""
+    file changed, so a reservation costs one ``stat``.
+
+    A missing file, a refused integrity pin or a failed read is ``False`` and is
+    never remembered, because a settings hiccup must never become a money-path
+    exception nor a sticky answer. Beside it stand the values this process last
+    verified of this same file: the total leaves such a moment to the
+    environment (the last verified projection of the document), the month, which
+    no environment holds, goes on as last verified."""
+    global _SAVED_LIMITS
     from ouroboros import config
     from ouroboros.settings_integrity import read_settings_json_verified
 
-    path = config.SETTINGS_PATH
+    path, kept = config.SETTINGS_PATH, _SAVED_LIMITS
+    if kept.stamp[:1] != (str(path),):
+        kept = _SavedLimits()  # another document's values answer for nothing here
     try:
         found = path.stat()
     except OSError:
-        return None
+        return kept, False
     stamp = (str(path), found.st_dev, found.st_ino, found.st_mtime_ns, found.st_size)
-    if _SAVED_TOTAL_BUDGET["stamp"] != stamp:
+    if kept.stamp != stamp:
         try:
             document = read_settings_json_verified(path)
         except Exception:
-            # Never remembered: a refused pin or a transient read error must not
-            # become a sticky answer; the environment (the last verified
-            # projection of this same document) answers until a read succeeds.
-            return None
+            return kept, False
         if not isinstance(document, dict):
             # Without a pin the verified reader answers None for an absent,
             # unreadable or undecodable file instead of raising: the same
-            # failure, the same rule -- the environment answers, nothing is kept.
-            return None
+            # failure, the same rule.
+            return kept, False
         saved = document.get("TOTAL_BUDGET")
-        _SAVED_TOTAL_BUDGET.update(stamp=stamp, raw="" if saved is None else str(saved).strip())
-    return str(_SAVED_TOTAL_BUDGET["raw"])
+        _SAVED_LIMITS = kept = _SavedLimits(stamp, "" if saved is None else str(saved).strip(), _monthly_of(document))
+    return kept, True
 
 
-def resolve_total_budget_usd() -> Optional[float]:
-    """The effective global money limit, or None when the owner set no limit.
-
-    Lives beside this setting's owner-facing declaration below, because the
-    question it answers is what the declared default MEANS at runtime. Every
-    reader used to invent its own fallback for an absent key and they disagreed
-    threefold on the same install ($1, no limit at all, $200): the same machine
-    could reject a task at round one on the loop's money axis while the ledger
-    fence still allowed $200 of work. An absent key is not an owner decision,
-    so absence (no saved value and no launch variable) resolves to the product
-    default here. A non-positive value IS an owner decision and keeps its
-    historical meaning of no finite global budget.
-
-    A run cap a launcher set BEFORE settings load (``review_run_isolation``; its one
-    producer is the isolated contributor review lane) is that process tree's whole
-    global limit and the saved document is not consulted: the isolated ledger
-    starts empty, so a saved lifetime budget would otherwise become a fresh
-    allowance there. An unreadable cap is a zero allowance, never "no limit".
-    """
-    run_cap = run_cap_from_env()
-    if run_cap is not None:
-        return run_cap
-    raw = _saved_total_budget()
+def _total_budget(saved: _SavedLimits, answered: bool) -> Optional[float]:
+    raw = saved.total if answered else ""
     if not raw:
         # A verified document without the key ("") leaves it to an operator's own launch variable, one a save
         # shadowed included, never to this process tree's projection of an earlier save
         # (``settings_integrity.skill_environ``, as the server reads it after an Undo); with no verified document
-        # (None) the environment answers as it is (a launch-only install, the last verified projection).
-        raw = str((os.environ if raw is None else skill_environ()).get("TOTAL_BUDGET", "") or "").strip()
+        # the environment answers as it is (a launch-only install, the last verified projection).
+        raw = str((skill_environ() if answered else os.environ).get("TOTAL_BUDGET", "") or "").strip()
     default = float(SETTINGS_DEFAULTS["TOTAL_BUDGET"])
     if not raw:
         return default
@@ -115,6 +137,79 @@ def resolve_total_budget_usd() -> Optional[float]:
     if not math.isfinite(value):
         return default
     return value if value > 0 else None
+
+
+def saved_total_budget_usd() -> Optional[float]:
+    """The total budget itself, whether or not a month rules: the limit that belongs beside all-time spending (in an
+    isolated run, whose ledger is its own, the run's cap). None when the owner set no limit.
+
+    Lives beside this setting's owner-facing declaration below, because the
+    question it answers is what the declared default MEANS at runtime. Every
+    reader used to invent its own fallback for an absent key and they disagreed
+    threefold on the same install ($1, no limit at all, $200): the same machine
+    could reject a task at round one on the loop's money axis while the ledger
+    fence still allowed $200 of work. An absent key is not an owner decision,
+    so absence (no saved value and no launch variable) resolves to the product
+    default here. A non-positive value IS an owner decision and keeps its
+    historical meaning of no finite global budget.
+    """
+    run_cap = run_cap_from_env()
+    return _total_budget(*_saved_limits()) if run_cap is None else run_cap
+
+
+def monthly_budget() -> Optional[MonthlyBudget]:
+    """The monthly sum that rules now; None while none is set and under an isolated run's own cap.
+
+    A failed read of the document keeps the month this process last verified. The total's answer to such a moment, the
+    environment, would measure all-time spending against a total nobody raises any more once a month is set, and
+    would stop paid work until the next month over one unlucky read (Windows: a file opened while a writer replaces it).
+    """
+    return None if run_cap_from_env() is not None else _saved_limits()[0].monthly
+
+
+def budget_month(now: Optional[float] = None) -> str:
+    """The month whose money the limit in force counts, ``"2026-12"`` in the zone the sum was set in; ``""`` while no
+    month rules and all-time spending counts. The clock names it at each question, so nothing runs on the first."""
+    monthly = monthly_budget()
+    return "" if monthly is None else month_key(time.time() if now is None else now, monthly.zone)
+
+
+def month_ends(now: Optional[float] = None) -> Optional[float]:
+    """When the month whose money the limit counts ends and that money starts over; None while no month rules."""
+    monthly = monthly_budget()
+    return None if monthly is None else next_reset(time.time() if now is None else now, monthly.zone)
+
+
+def resolve_total_budget_usd() -> Optional[float]:
+    """The effective global money limit, or None when the owner set no limit.
+
+    While a monthly sum is set it takes the place of the total budget, and the limit
+    counts one month's money instead of all of it (``budget_month``). The usage store
+    measures its global spend the same way (``usage_days.DayReads.limit_bucket``), so
+    a reader that pairs the two needs to know nothing of months.
+
+    A run cap a launcher set BEFORE settings load (``review_run_isolation``; its one
+    producer is the isolated contributor review lane) is that process tree's whole
+    global limit and the saved document is not consulted: the isolated ledger
+    starts empty, so a saved budget would otherwise become a fresh
+    allowance there. An unreadable cap is a zero allowance, never "no limit".
+    """
+    run_cap = run_cap_from_env()
+    if run_cap is not None:
+        return run_cap
+    saved, answered = _saved_limits()
+    return saved.monthly.limit_usd if saved.monthly else _total_budget(saved, answered)
+
+
+def limit_key() -> str:
+    """The setting that holds the limit in force, so nobody is sent to raise a number that no longer decides."""
+    return MONTHLY_BUDGET_KEY if budget_month() else "TOTAL_BUDGET"
+
+
+def limit_identity() -> Tuple[Optional[float], str]:
+    """What an answer held about the limit has to match to be used again: the limit and the month it counts. The number
+    alone does not tell December's $200 from January's."""
+    return resolve_total_budget_usd(), budget_month()
 
 
 def _rows(keys: tuple[str, ...], specs: tuple[tuple[Any, ...], ...]) -> list[dict]:
@@ -371,6 +466,16 @@ def parse_budget_setting(
     return value, None
 
 
+def parse_monthly_budget(raw_value: Any) -> Any:
+    """The sum for each month a save names, or ``unlimited``, which removes the month. A blank is neither: nobody loses
+    a limit to an emptied field. Raises ``ValueError`` with the sentence the owner reads."""
+    if str(raw_value).strip().lower() in UNLIMITED_ALIASES:
+        return UNLIMITED
+    if (amount := monthly_sum(raw_value)) is None:
+        raise ValueError("The limit for each month is a sum in dollars above zero. To have none, remove the monthly limit.")
+    return amount
+
+
 def secret_provider_setting_keys() -> frozenset:
     """Provider fields whose stored value must never leave the server verbatim.
 
@@ -386,14 +491,6 @@ def secret_provider_setting_keys() -> frozenset:
         if field["settingKey"] in SECRET_SETTING_KEYS
         or (field.get("inputType") or "password") == "password"
     )
-
-
-def _is_secret_placeholder(value: str) -> bool:
-    # Imported lazily: the predicate's home is the MCP client, and the launcher
-    # imports this contract long before any MCP machinery is wanted.
-    from ouroboros.mcp_client import looks_masked_secret
-
-    return looks_masked_secret(value)
 
 
 def derive_provider_profile(settings: dict) -> str:
@@ -452,6 +549,15 @@ def model_defaults_for_profile(profile: str) -> dict:
     return dict(_MODEL_DEFAULTS.get(profile) or _MODEL_DEFAULTS["openrouter"])
 
 
+def _budget_note() -> str:
+    """How the limits in force count: the month's stands in the total's place while one rules."""
+    if not budget_month():
+        return _BUDGET_NOTE
+    return _BUDGET_NOTE.replace("The Total Budget covers all work: once known spend reaches it,",
+                                "The limit for each month covers all work: once the known spend of the month reaches it,") + (
+        " A task the monthly limit stopped goes on by itself when the month starts over or you raise that limit above what is spent.")
+
+
 def build_setup_contract(host_mode: str = "desktop") -> dict:
     """The choices Settings and the wizard offer: under a deployment policy only the Access levels it allows,
     and a Supervisor slot its checker fixes is ``managed`` (shown, never edited or written)."""
@@ -474,7 +580,7 @@ def build_setup_contract(host_mode: str = "desktop") -> dict:
         "runtimeModes": [dict(item) for item in _RUNTIME_MODES
                          if not choice_refusal("OUROBOROS_RUNTIME_MODE", item["value"])],
         "localRoutingModes": [dict(item) for item in _LOCAL_ROUTING_MODES],
-        "budgetFields": [dict(item) for item in _BUDGET_FIELDS],
+        "budgetFields": [{**item, "note": _budget_note()} for item in _BUDGET_FIELDS],
         "subscriptionFields": [dict(item) for item in _SUBSCRIPTION_FIELDS],
     }
 
@@ -527,6 +633,17 @@ def setup_tier_read_token(settings: Mapping[str, Any], document: Mapping[str, An
                              ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
 
 
+def _own_address_kinds(settings: Mapping[str, Any]) -> list[str]:
+    """The provider kinds whose built-in key this install sends to an address of its own, not to the vendor's. Setup
+    does not show that address, so it tries no key there by itself."""
+    from ouroboros.openrouter_attribution import is_public_openrouter_api, openrouter_base_url
+
+    addresses = {kind: spec.flat_key("base_url") for kind, spec in PROVIDER_KINDS.items()} | {"openai": "OPENAI_BASE_URL"}
+    own = [kind for kind, key in addresses.items()
+           if key and _string(settings.get(key)) not in ("", _string(SETTINGS_DEFAULTS.get(key)))]
+    return own if is_public_openrouter_api(openrouter_base_url()) else ["openrouter", *own]
+
+
 def build_initial_setup_state(settings: dict, host_mode: str = "desktop", document: Optional[dict] = None) -> dict:
     profile = derive_provider_profile(settings)
     defaults = model_defaults_for_profile(profile)
@@ -551,6 +668,7 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
         # Read-only here: an older install's endpoint, paired with OPENAI_API_KEY while the dedicated
         # address is empty (``compatible_endpoint``). No provider field: completion keeps it as saved.
         "legacyCompatibleBaseUrl": _string(settings.get("OPENAI_BASE_URL")),
+        "ownAddressKinds": _own_address_kinds(settings),
         "providerProfile": profile,
         "runtimeMode": _string(settings.get("OUROBOROS_RUNTIME_MODE")) or str(SETTINGS_DEFAULTS["OUROBOROS_RUNTIME_MODE"]),
         "skillsRepoPath": _string(settings.get("OUROBOROS_SKILLS_REPO_PATH")),
@@ -680,7 +798,7 @@ def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_i
     }
 
 
-def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str], set, str | None]:
+def draft_access(data: dict, current_settings: dict, *, posted_out: list | None = None) -> Tuple[Any, Dict[str, str], set, str | None]:
     """A setup draft's access as it would be saved: its connection rows and its provider fields, every kept
     secret restored from ``current_settings`` (an untouched field posts back its marker; a row keeps its secret by
     kind and name). ``(connections, keys, typed, error)``: what the validator below prepares and what the draft's
@@ -694,17 +812,18 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
         connections, error = normalize_connections(data["OUROBOROS_CONNECTIONS"])
         if error:
             return [], {}, typed, error
-        typed |= typed_connection_secrets(connections)
+        posted = [] if posted_out is None else posted_out
         try:
-            connections = rehydrate_connections(connections, current_settings.get("OUROBOROS_CONNECTIONS"))
+            connections = rehydrate_connections(connections, current_settings.get(CONNECTIONS_KEY), posted_out=posted)
         except ValueError as exc:
             return [], {}, typed, str(exc)
+        typed |= typed_connection_secrets(posted)
     for field in _PROVIDER_FIELDS:
         setting_key = field["settingKey"]
-        if setting_key not in data:  # blank on a page that did not change this provider: what is saved stays; '' clears
+        if setting_key not in data and setting_key not in secret_keys:
             keys[setting_key] = _string(current_settings.get(setting_key))
             continue
-        raw_value = data[setting_key]
+        raw_value = data.get(setting_key, CONFIGURED_SECRET_PLACEHOLDER)  # an omitted secret is kept too
         if raw_value is not None and not isinstance(raw_value, str):
             # A JSON object/array/number here is a malformed API post, never a
             # credential: str()-ing it would persist unusable garbage as a
@@ -713,13 +832,14 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
         value = _string(raw_value)
         # An untouched credential field posts back the marker it was prefilled
         # with. It means "keep the stored secret" and NEVER "store this string":
-        # resolving it to the stored value here — before the length check, the
-        # has-remote gate and the prepared merge — is what keeps the marker out
+        # resolving it to the stored value here — before the has-remote gate
+        # and the prepared merge — is what keeps the marker out
         # of settings.json on every host, since every save path (the atomic
         # completion endpoint, the desktop bridge) shares this validator. With
         # nothing stored the marker resolves to empty, so it cannot become a key.
-        if setting_key in secret_keys and _is_secret_placeholder(value):
-            value = _string(current_settings.get(setting_key))
+        if setting_key in secret_keys and looks_masked_settings_secret(
+                setting_key, raw_value, current=current_settings.get(setting_key)):
+            value = str(current_settings.get(setting_key) or "")
         elif setting_key in secret_keys and value:
             typed.add(value)
         keys[setting_key] = value
@@ -735,7 +855,7 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     return ({**current_settings, **choices}, None) if error is None else ({}, error)
 
 
-def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, str | None]:
+def validate_setup_choices(data: dict, current_settings: dict, *, posted_out: list | None = None) -> Tuple[dict, str | None]:
     """The fields the wizard authors (the flat provider fields it names, every role), apart from the read it builds on.
 
     Requires a remote key or URL, a local model source, or an agent subscription (a pending connection or
@@ -744,8 +864,8 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
     Consciousness and Fallback are not validated, so empty keeps its inheritance
     semantics. Enforcement and runtime mode are closed enums, budgets finite and
     positive, the MiniMax region is closed, and a Hugging Face local source needs a
-    filename. Credential length is checked only on fields changed in the payload,
-    so an unchanged short stored value cannot discard the whole form."""
+    filename. A key is taken as it is: whether it is right only its provider can say,
+    and the wizard asks before Continue (``web/modules/onboarding_key_check.js``)."""
     subscriptions_connected, skip_presets = parse_subscription_intent(data)
     pending_subscription = subscriptions_connected and not skip_presets
     if not isinstance(data.get(CONSCIOUSNESS_CHOICE_FIELD, False), bool):
@@ -756,7 +876,7 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
             parse_claudexor_model(_string(data.get("OUROBOROS_MODEL")))
         except ValueError as exc:
             return {}, str(exc)
-    connections, keys, _typed, error = draft_access(data, current_settings)
+    connections, keys, _typed, error = draft_access(data, current_settings, posted_out=posted_out)
     if error:
         return {}, error
     local_source = _string(data.get("LOCAL_MODEL_SOURCE"))
@@ -766,27 +886,8 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
     raw_runtime_mode = _string(data.get("OUROBOROS_RUNTIME_MODE"))
     runtime_mode = raw_runtime_mode.lower() if raw_runtime_mode else _string(current_settings.get("OUROBOROS_RUNTIME_MODE")) or str(SETTINGS_DEFAULTS["OUROBOROS_RUNTIME_MODE"])
 
-    for field in _PROVIDER_FIELDS:
-        setting_key = field["settingKey"]
-        value = keys[setting_key]
-        # Only a credential the owner authored in THIS payload is length-checked.
-        # build_initial_setup_state prefills every provider field from disk, so a
-        # stored value the owner never touched arrives here unchanged; rejecting it
-        # deadlocks the wizard, because the rejection discards the WHOLE payload —
-        # including the replacement key typed in the same form. The value that
-        # triggers the error then becomes the one value that can never be replaced.
-        if value == _string(current_settings.get(setting_key)):
-            continue
-        if (
-            value
-            and setting_key not in {"OPENAI_COMPATIBLE_API_KEY", "GIGACHAT_PASSWORD"}  # API keys only
-            and (field.get("inputType") or "password") == "password"
-            and len(value) < 10
-        ):
-            return {}, f"{field['label'].replace(' API Key', '')} API key looks too short."
-
     has_remote = any(
-        value
+        _string(value)
         for setting_key, value in keys.items()
         if setting_key not in {"OPENAI_COMPATIBLE_API_KEY", _COMPATIBLE_CONSENT, "MINIMAX_REGION", "ZAI_PLAN",
                                "OPENAI_API_SURFACE", "GIGACHAT_USER", "GIGACHAT_PASSWORD"}

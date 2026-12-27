@@ -22,7 +22,7 @@ from collections import deque
 import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Deque, Dict, Optional
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional
 
 from ouroboros.utils import utc_now_iso as _now_iso
 from ouroboros.config import runtime_setting
@@ -145,7 +145,7 @@ _events: Deque[LifecycleJob] = deque(maxlen=_MAX_EVENTS)
 _active: Optional[LifecycleJob] = None
 
 
-_review_deliveries: set[threading.Thread] = set()
+_review_deliveries: Dict[threading.Thread, str] = {}  # Only install/update tag the calling task. Others store "".
 
 
 def local_skill_reviews_settled() -> bool:
@@ -153,23 +153,29 @@ def local_skill_reviews_settled() -> bool:
         return not _review_deliveries
 
 
-def start_review_delivery(thread_name: str, deliver: Callable[[], None]) -> threading.Thread:
+def task_review_deliveries(task_id: str) -> List[str]:
+    """Unfinished review deliveries tagged by this task's install or update."""
+    with _state_lock:
+        return [thread.name for thread, owner in _review_deliveries.items() if task_id and owner == task_id]
+
+
+def start_review_delivery(thread_name: str, deliver: Callable[[], None], *, task_id: str = "") -> threading.Thread:
     """A tool may return early; keep the worker until its lifecycle writes finish."""
     def run():
         try:
             deliver()
         finally:
             with _state_lock:
-                _review_deliveries.discard(thread)
+                _review_deliveries.pop(thread, None)
 
     thread = threading.Thread(target=contextvars.copy_context().run, args=(run,),
                               name=thread_name, daemon=True)
     with _state_lock:
-        _review_deliveries.add(thread)
+        _review_deliveries[thread] = task_id
         try:
             thread.start()
         except BaseException:
-            _review_deliveries.discard(thread)
+            _review_deliveries.pop(thread, None)
             raise
     return thread
 

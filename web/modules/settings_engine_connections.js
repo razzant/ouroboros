@@ -28,7 +28,8 @@ import { failureSentence, failureValue, harnessPresentation } from './harness_pr
 import { fmt, fmtInto, tx } from './i18n.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
 import { controlIcon } from './page_icons.js';
-import { CONFIRMATION_FIELD, confirmRecipients, recipientsOf } from './recipient_disclosure.js';
+import { CONFIRMATION_FIELD, confirmRecipients, mediaSharingChange, mediaSharingWords, previewsNothing, readMediaSharing,
+    recipientsOf } from './recipient_disclosure.js';
 import { connectionNameFor } from './settings_connections.js';
 import { commitSetting, landed, outcomeLine, readSettings, setButtonBusy, writeConsent, writeEntry } from './settings_controls.js';
 import { HAND_WRITTEN } from './settings_rows.js';
@@ -394,20 +395,28 @@ export async function setEngineTrusted(name, label, proven, { read = readSetting
  *  it (a room's own model is confirmed in its own sheet): shown, and confirmed by the owner's answer on a settings
  *  write that changes nothing else. Answers the page's result words `{ text, tone }`. */
 export async function reviewEngineSends(name, label, { ask = openConfirmDialog, doc = globalThis.document,
-    save = writeConsent } = {}) {
+    save = writeConsent, mediaScope = '' } = {}) {
+    const selected = mediaScope ? { engine: name, media_scope: mediaScope } : { engine: name };
     let preview = null;
     try {
-        await save({ [CONFIRMATION_FIELD]: { preview: true, engine: name } });
+        await save({ [CONFIRMATION_FIELD]: { preview: true, ...selected } });
     } catch (error) {
         preview = recipientsOf(error);
         if (!preview) return errorWords(error, { authored: 'server' });
+        if (mediaScope && previewsNothing(error)) {
+            return { text: mediaScope === 'vision' ? 'Vision has no model of its own on this engine.'
+                : 'Main does not use this engine now.', tone: 'muted' };
+        }
+    }
+    if (mediaScope && mediaSharingChange(preview, mediaScope, name) === null) {
+        return { text: 'Media sharing could not be checked for this model on this engine.', tone: 'warn' };
     }
     if (!preview?.fingerprint) return { text: 'Nothing routes there now that you have not confirmed.', tone: 'muted' };
     const answer = await confirmRecipients({ preview, dialog: ask, doc, title: fmt('What goes to {name}', { name: label }), confirmLabel: 'Confirm' });
     if (!answer) return { text: 'Nothing was changed.', tone: 'muted' };
     try {
-        await save({ [CONFIRMATION_FIELD]: { ...answer, engine: name } });
-        return { text: 'Confirmed: it is sent there from now on.', tone: 'ok' };
+        await save({ [CONFIRMATION_FIELD]: { ...answer, ...selected } });
+        return { text: mediaScope ? 'Media sharing updated.' : 'Confirmed: it is sent there from now on.', tone: 'ok' };
     } catch (error) {
         return recipientsOf(error) ? { text: 'What goes there changed meanwhile: review it again.', tone: 'danger' }
             : errorWords(error, { authored: 'server' });
@@ -603,6 +612,8 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
                 <h3 class="settings-card-title">What goes there</h3>
                 <p class="settings-card-lead">${escapeHtml(MAIN_RECEIVES)}</p>
                 <div class="ui-action-row"><button type="button" class="btn btn-default" data-computer-sends-review>Review what goes there</button>
+                    <button type="button" class="btn btn-default" data-computer-sends-review="main">Main media sharing</button>
+                    <button type="button" class="btn btn-default" data-computer-sends-review="vision">Vision media sharing</button>
                     <span class="ui-result" data-computer-sends-result role="status" aria-live="polite"></span></div>
             </section>
             <section class="ui-card settings-card" data-computer-consent hidden></section>
@@ -620,6 +631,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             <div class="ui-action-row settings-foot"><button type="button" class="btn btn-danger" data-editor-remove>Remove</button></div>`;
         for (const [key] of FIELDS) find(`[data-engine-field="${key}"]`).value = String(row[key] || '');
         paint();
+        if (!needsTrust(row)) refreshMedia();
         if (said) setResult(find('[data-editor-result]'), said);
     }
 
@@ -641,6 +653,34 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         }
         fmtInto(find(`#${uid}-accepts-meta`), 'Off: nothing new starts on {label}, even where it is chosen. Running sessions finish.', { label: drawnLabel });
         fmtInto(find('[data-engine-accounts-lead]'), 'Accounts belong to {label}; nothing is copied from {local}.', { label: drawnLabel, local: MAC_NAME });
+    }
+
+    const mediaLabels = { main: 'Main media sharing', vision: 'Vision media sharing' };
+    const mediaReads = new Map();  // scope → its newest read `{ button, allowed }`; `allowed` is undefined until answered
+    function sayMedia(scope) {
+        const asked = mediaReads.get(scope);
+        if (!asked?.button.isConnected) return;
+        const words = mediaSharingWords(asked.allowed, mediaLabels[scope]);
+        asked.button.dataset.i18nFmt = '{label} · {status}';  // composed here: a language switch says it again from the read
+        if (asked.button.textContent !== words) asked.button.textContent = words;
+    }
+    // A fresh no-save preview per choice; only a button's newest read writes to it. `keep`: the words it has stay until
+    // that answer (a page shown again); after a press they give way to Checking….
+    function refreshMedia(only = '', { keep = false } = {}) {
+        for (const scope of Object.keys(mediaLabels)) {
+            if (only && only !== scope) continue;
+            const button = find(`[data-computer-sends-review="${scope}"]`);
+            if (!button) continue;
+            const before = mediaReads.get(scope);
+            const asked = { button, allowed: keep && before?.button === button ? before.allowed : undefined };
+            mediaReads.set(scope, asked);
+            sayMedia(scope);
+            void readMediaSharing((answer) => writeConsent({ [CONFIRMATION_FIELD]: answer }), scope, name).then((allowed) => {
+                if (gone || mediaReads.get(scope) !== asked) return;
+                asked.allowed = allowed;
+                sayMedia(scope);
+            });
+        }
     }
 
     // The state line, the owed stops, what Check read and who is signed in there, and what the controls may do now.
@@ -809,7 +849,11 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         try { next = await read(); } catch { return false; }  // the form keeps what it shows
         if (gone || asked !== generation || silent.pending()) return false;
         if (discard) dirty = false;
+        const sends = find('[data-computer-sends]');
         adoptSettings(next, { keep });
+        // A page kept as drawn (shown again, the switch beside unsaved edits) reads its media buttons again: Main and
+        // Vision can change while this computer's row does not. A redraw has just read them itself.
+        if (keep && sends && sends === find('[data-computer-sends]') && !draftDetached && !needsTrust(stored())) refreshMedia('', { keep });
         if (discard) find('[data-engine-lead]')?.focus({ preventScroll: true });
         await readStatus(asked);
         return true;
@@ -1219,10 +1263,13 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         else if (hit('[data-silent-period]')) void silent.press(hit('[data-silent-period]'));  // it says its own failures
         else if (hit('[data-computer-sends-review]')) {
             const button = hit('[data-computer-sends-review]');
+            const mediaScope = button.dataset.computerSendsReview;
             setButtonBusy(button, true);
-            void reviewEngineSends(name, labelOf(stored() || { name })).then((said) => {
+            void reviewEngineSends(name, labelOf(stored() || { name }), { mediaScope, ask, doc: container.ownerDocument }).then((result) => {
+                if (gone || !button.isConnected) return;
                 setButtonBusy(button, false);
-                setResult(find('[data-computer-sends-result]'), said);
+                setResult(find('[data-computer-sends-result]'), result);
+                if (mediaScope) refreshMedia(mediaScope);
             });
         }
     };
@@ -1252,7 +1299,11 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     };
     // Shown again (a return, a reconnect): the read follows, and typed fields stay as typed.
     const onShown = (event) => { if (!working() && event.detail?.path === path) void reload({ keep: true }); };
-    const onLanguageChanged = () => { if (!gone) paint(); };  // what names a computer or an account is composed: said again
+    const onLanguageChanged = () => {
+        if (gone) return;
+        paint();  // what names a computer or an account is composed: said again
+        for (const scope of mediaReads.keys()) sayMedia(scope);  // the recorded answers in the new words, no new preview
+    };
     container.addEventListener('click', onClick);
     container.addEventListener('change', onChange);
     container.addEventListener('input', onInput);

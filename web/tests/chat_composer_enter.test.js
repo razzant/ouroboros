@@ -720,3 +720,30 @@ test('a file\'s recipient is the model the capsule showed at Send, before its up
         assert.deepEqual(again.frames.at(-1).attachment_recipient, { model: 'openrouter::google/gemini-fixture', use_local: false, witness: 'w-gemini' });
     } finally { again.close(); }
 });
+
+test('a file\'s recipient word is the shown choice\'s own: one model name with two recipients, and an older host\'s one word', async () => {
+    const stored = `${'0'.repeat(31)}3_clip.mp4`;
+    const f = deferredSaveRoom({ uploads: () => ({ ok: true, filename: stored, display_name: 'clip.mp4', mime: 'video/mp4',
+        view: { name: 'clip.mp4', kind: 'video', available: true, size: 3, url: `/api/files/download?upload=${stored}` } }) });
+    const model = 'claudexor::codex=fixture-model';
+    // Main's route as a chat following it sends it (Main's account), the same name as a chat's own model (its lead on Auto).
+    const words = { [`${model}|0|main`]: 'w-main', [`${model}|0|model`]: 'w-own' };
+    const shown = (choice, recipients) => f.instance.hydrateStateSnapshot({ main_route: { model, use_local: false },
+        main_chat: { model_choice: choice }, media_recipients: recipients,
+        effort_range: { min: 'low', recommended: 'medium', max: 'high' } });
+    const send = async () => {
+        f.stageFiles([['clip.mp4', 'video/mp4']]);
+        f.type('What is on screen when the tone starts?');
+        f.press();
+        await f.settle();
+        return f.frames.at(-1).attachment_recipient;
+    };
+    try {
+        shown({ kind: 'main' }, words);
+        assert.deepEqual(await send(), { model, use_local: false, witness: 'w-main' });
+        shown({ kind: 'model', model, use_local: false }, words);
+        assert.deepEqual(await send(), { model, use_local: false, witness: 'w-own' }, 'the same name, the other recipient');
+        shown({ kind: 'main' }, { [`${model}|0`]: 'w-bare' });  // a host that names no kind has one recipient's word
+        assert.deepEqual(await send(), { model, use_local: false, witness: 'w-bare' });
+    } finally { f.close(); }
+});

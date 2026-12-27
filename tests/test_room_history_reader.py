@@ -327,7 +327,7 @@ def test_smart_update_retires_reader_before_checkout_without_fencing_history(
         token = history_reader.READ_PATH.set(paths.append)
         try:
             before = await endpoint(request)
-            update = await asyncio.to_thread(control._apply_smart_update_fenced, object(),
+            update = await asyncio.to_thread(control._apply_smart_update_fenced, object(), strategy="assisted",
                                             expected_base_sha="before", expected_target_sha="after")
             assert update.status_code == (200 if stop_confirmed else 409)
             assert crossed == ([True] if stop_confirmed else [])

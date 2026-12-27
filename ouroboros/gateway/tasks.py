@@ -14,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ouroboros.gateway._helpers import (
-    UTF8JSONResponse, coerce_int, json_error, json_exception, migrating_error, request_drive_root,
+    UTF8JSONResponse, coerce_int, json_error, json_exception, migrating_error, public_attachments, request_drive_root,
     request_json_or, request_repo_dir, run_sync_to_completion, stage_initial_task_attachments, task_time_limits,
 )
 from ouroboros.gateway.cost_breakdown import _task_cost_breakdown_view  # noqa: F401
@@ -97,7 +97,7 @@ log = logging.getLogger(__name__)
 
 _RESERVED_METADATA_KEYS = frozenset({
     "work_kind", "schedule_writer_kind", "wake_cause", "focus", "consciousness_cause", "origin_wake_task_id",
-    "task_id", "lead", "processing", "started_recipient", "room_choice",
+    "task_id", "lead", "processing", "started_recipient", "room_choice", "_attachment_route",
     "parent_task_id",
     "root_task_id",
     "session_id",
@@ -425,7 +425,7 @@ def _complete_api_task_admission(
         "ok": True,
         "task_id": task_id,
         "status": STATUS_SCHEDULED,
-        **{key: task[key] for key in ("attachment_manifest", "attachment_manifest_ref") if key in task},
+        **public_attachments(task),
     })
 
 
@@ -663,6 +663,7 @@ def _create_task_from_body(request: Request, body: Any, *, host_facts: Optional[
             effective_drive, task_id, _normalize_attachments(body.get("attachments")),
             # Partial staging is the DEFAULT (В25c); explicit false = atomic admission.
             allow_partial=body.get("allow_partial_attachments") is not False,
+            room=(drive_root, (project_basis["project"] or {}).get("chat_id") or 1),
         )
     except Exception as exc:
         _cleanup_api_admission_attempt(drive_root, task_id, admission_token, child_drive)

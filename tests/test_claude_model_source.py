@@ -532,18 +532,75 @@ def test_a_null_detail_is_never_sent_wherever_it_stands_and_an_explicit_auto_sta
     assert fit({"detail": "auto"}, {})[0]["image_url"] == {"url": url, "detail": "auto"}
 
 
-def test_a_pdf_video_or_audio_original_is_left_out_with_a_note_and_the_words_and_image_go(chat):  # noqa: F811
-    from ouroboros.route_choice import live_reader
-    from ouroboros.tools.vision_media import chosen_media_route
+CLAUDE_CLASSES = [  # what the engine's Claude source declares: no line of it is read from the model's catalog
+    {"kind": "image", "mime_types": ["image/png"], "max_bytes": 5 << 20, "max_count": 20, "transport": "base64_stream",
+     "roles": ["user", "tool"]},
+    {"kind": "file", "mime_types": ["application/pdf"], "max_bytes": 20 << 20, "max_count": 10,
+     "max_turn_bytes": 20 << 20, "transport": "base64_stream", "roles": ["user", "tool"]}]
 
-    model = "claudexor::claude=claude-opus-5-6"
-    assert "none" in chosen_media_route({"kind": "model", "model": model, "use_local": False}, read=live_reader())
+
+def _claude_engine(monkeypatch, classes):
+    from tests._claudexor_input_fixtures import OPS
+
+    engine = SimpleNamespace(operations=lambda **_kw: OPS, close=lambda: None,
+                             list_model_sources=lambda **_kw: {"sources": [{"id": "claude", "inputClasses": classes}]},
+                             list_source_models=lambda *_a, **_kw: _claude_catalog())
+    monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kw: engine)
+    return engine
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "opus", "opus[1m]"])
+@pytest.mark.parametrize("declared", ["base64_stream", "base64_inline"])
+def test_a_pdf_goes_on_the_source_s_own_word_and_what_it_does_not_name_is_a_note(chat, monkeypatch, model, declared):  # noqa: F811
+    """Claude Code carries a PDF itself, so its source's declaration proves it: the catalog names a login, no fingerprint
+    and no modality, for a short name too. A source that leaves it to the model's catalog (``WIDE``) proves nothing
+    there. Each copy keeps the recipient its Send confirmed."""
+    from ouroboros.tools.vision_media import MEDIA_REF_KEY
+    from ouroboros.tools.vision_media_recipient import chosen_media_route
+    from tests._claudexor_input_fixtures import WIDE
+
+    _claude_engine(monkeypatch, CLAUDE_CLASSES if declared == "base64_stream" else WIDE)
+    model = f"claudexor::claude={model}"
+    pin = chosen_media_route({"kind": "model", "model": model, "use_local": False}, read=None)
+    assert pin["model"] == model and pin["key"]
     content = chat.message(("clip.mp4", MP4), ("brief.pdf", PDF), ("tone.ogg", OGG), ("dot.png", PNG),
                            turn=_turn(model))
     prepared = chat.send(content, model=model)
+    assert [part[MEDIA_REF_KEY]["route"] for part in content if MEDIA_REF_KEY in part] == [pin] * 3
     words = json.dumps(prepared, ensure_ascii=False)
-    assert "When does the tone start?" in words and words.count("original omitted") >= 3
-    assert [part["type"] for row in prepared for part in row["content"] if part.get("type") != "text"] == ["image_url"]
+    sent = [part["type"] for row in prepared for part in row["content"] if part.get("type") != "text"]
+    if declared == "base64_stream":
+        assert sent == ["file", "image_url"] and base64.b64encode(PDF).decode() in words
+        assert words.count("original omitted") == 2 and words.count("source claude declares no inline audio input") == 1
+    else:
+        assert sent == ["image_url"] and words.count("original omitted") == 3 and words.count("does not prove") == 2
+    assert "When does the tone start?" in words and words.count("no form for it") == 1  # the video has no wire form
+    assert not any(base64.b64encode(raw).decode() in words for raw in (MP4, OGG))
+
+
+@pytest.mark.parametrize("account", ["", "claude-login"], ids=["auto", "pin"])
+def test_claude_code_s_pdf_is_uploaded_with_no_ask_the_engine_would_refuse(claude, monkeypatch, account):
+    """The engine answers an explicit ``inputRequirements`` of this source with ``catalog_unverified``: the sealed request
+    carries the file part alone, and its accepted reply names the recipient by source, profile and its own null."""
+    from ouroboros import llm_claudexor_inputs as inputs
+    from tests._claudexor_input_fixtures import OPS
+
+    _root, gateway, client = claude
+    engine = _claude_engine(monkeypatch, CLAUDE_CLASSES)
+    gateway.operation_catalog = OPS
+    gateway.list_model_sources, gateway.list_source_models = engine.list_model_sources, engine.list_source_models
+    monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kw: gateway)
+    target, route = client._resolve_remote_target(CLAUDE), inputs.input_route(CLAUDE, model_account_override=account)
+    target[inputs.INPUT_BINDING_KEY] = binding = inputs._prove(route, ("file",), transport.observe_inline_inputs(route))
+    assert (binding.profile, binding.fingerprint, binding.requirements()) == ("claude-login", "", {})
+    target[inputs.RECIPIENT_TARGET_KEY] = {"model": CLAUDE, "key": "claudexor|fixture", "account": account}
+    part = {"type": "file", "file": {"filename": "brief.pdf",
+                                     "file_data": "data:application/pdf;base64," + base64.b64encode(PDF).decode()}}
+    _message, usage = transport.chat_claudexor(target, [{"role": "user", "content": [
+        {"type": "text", "text": "Read it."}, part]}], None, model_account_override=account)
+    [request] = [json.loads(raw) for raw in gateway.uploaded_bytes]
+    assert "inputRequirements" not in request and request["messages"][-1]["content"][-1] == part
+    assert usage[inputs.RECIPIENT_TARGET_KEY] == {"model": CLAUDE, "key": "claudexor|fixture"}
 
 
 # --- The window: the role's own Context window, Max kept where it fits (lead's decision on item 5) --------------------
@@ -719,6 +776,7 @@ def test_a_restored_leads_rebind_narrows_the_view_to_mains_size(tmp_path, monkey
 # --- A real Main loop on the source: its role window 1,000,000 and no fallback model ----------------------------------
 
 OVERFLOW = _refused("context_overflow", "The conversation exceeds the model's context window.", {
+    "terminalReason": "prompt_too_long",  # the provider's own refusal: its CLI's check never sees the system prompt
     "failure": {"cause": "context_overflow", "scope": "request", "generation": "not_started"}})
 COMPACTED = _answered(message=None, outcome="incomplete", problem={  # its CLI shortened the conversation by itself
     "code": "context_overflow", "message": "Claude Code compacted the conversation instead of sending it; the reply is "
@@ -880,7 +938,7 @@ def main_work(main_call, monkeypatch, tmp_path):  # noqa: F811
             ctx.messages[:] = [*plan.messages_for("max"), *deepcopy(list(history))]
         before = len(gateway.uploads)
         gateway.results += results
-        gateway.dispatch += ["not_started" if (row["problem"] or {}).get("code") == "unsupported_input" else
+        gateway.dispatch += ["not_started" if (row["problem"] or {}).get("code") in {"unsupported_input", "auth_changed"} else
                              "response_received" for row in results]
         with monkeypatch.context() as bounded:
             _bounded_creates(bounded, gateway, before + len(results))
@@ -979,6 +1037,39 @@ def test_auto_advice_tracks_a_usable_response_and_never_creates_a_binding(monkey
                 for priced in (True, False, False)] == [bare, bare, prefer]
     finally:
         _FAILED_PROFILE.reset(token)
+
+
+def _reply_lost(**limits):
+    """990,000 read and 3,000 written, both inside the stated million, and no reply: a further request was refused."""
+    refused = _answered(message=None, outcome="incomplete", problem={"code": "context_overflow", "message": "It did not fit.",
+        "retryable": False, "context": {"terminalReason": "blocking_limit", "failure": {
+            "cause": "context_overflow", "scope": "request", "generation": "started"}}})
+    return {**refused, "usage": {**refused["usage"], "input_tokens": 990_000, "output_tokens": 3_000}, "modelLimits": {
+        "model": "claude-opus-5-6", "contextWindow": 1_000_000, "maxOutputTokens": 64_000, "firstInputTokens": 990_000, **limits}}
+
+
+def test_a_lost_reply_after_a_repaired_send_is_asked_for_again_under_the_rebuilt_calls_own_admission(main_work, monkeypatch):
+    """The sign-in changed before the send, so the work built its request anew. That request's reply is lost: it goes once more
+    as it was, held to its own fit and checked by its own predicate."""
+    from ouroboros import loop_model_call
+
+    prepared, checked, prepare = [], [], loop_model_call._reprepare_waiting_main
+
+    def rebuilt(*args, **kwargs):
+        call = prepare(*args, **kwargs)
+        own = dataclasses.replace(call, physical_context=dataclasses.replace(call.physical_context, capacity_total_tokens=1_234_567),
+                      candidate_predicate=lambda request: checked.append(request.physical_context) or True)
+        prepared.append(own)
+        return own
+
+    monkeypatch.setattr(loop_model_call, "_reprepare_waiting_main", rebuilt)
+    changed = _answered(message=None, outcome="failed", problem={"code": "auth_changed", "message": "Signed in anew.", "retryable": True})
+    text, sent, _usage = main_work.run(main_work.start("task-one"), changed, _reply_lost(), _answered("Done."))
+    assert text == "Done." and len(prepared) == 1
+    assert len(sent[1]["messages"]) == len(sent[2]["messages"]) and sent[1]["options"] == sent[2]["options"]
+    totals = [row["physical_context"]["capacity_total_tokens"] for row in main_work.rows()]
+    assert totals[0] != 1_234_567 and totals[1:] == [1_234_567] * 2
+    assert [context.capacity_total_tokens for context in checked] == [1_234_567] * 2
 
 
 def _tool_answers(payload):

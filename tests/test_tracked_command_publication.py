@@ -147,7 +147,7 @@ def test_the_stop_waits_for_a_start_in_flight_and_its_starter_ends_the_late_chil
 def test_late_git_job_publication_preserves_the_ordinary_stop_exit(monkeypatch, tmp_path, case):
     """Real publication and Git classification, with only a stand-in Job and no process or signal."""
     from ouroboros import platform_layer
-    from ouroboros.tools.review_checkout import _OWNED_STOP_EXIT
+    from ouroboros.review_copy_write import OWNED_STOP_EXIT
 
     job, handle, tracked, requests = object(), object(), set(), []
     fallback = case.startswith("fallback_")
@@ -220,13 +220,13 @@ def test_late_git_job_publication_preserves_the_ordinary_stop_exit(monkeypatch, 
     def run():
         return git_ops._run_git_process_bounded(
             ["fixture-git", "worktree", "add"], cwd=tmp_path, timeout=1, text=False,
-            require_settled=True, stop_code=_OWNED_STOP_EXIT)
+            require_settled=True, stop_code=OWNED_STOP_EXIT)
 
     if case not in {"git_refusal", "panic_request"}:
-        with pytest.raises(subprocess.SubprocessError, match=f"rc {_OWNED_STOP_EXIT}") as outcome:
+        with pytest.raises(subprocess.SubprocessError, match=f"rc {OWNED_STOP_EXIT}") as outcome:
             run()
         assert outcome.value.tree_ended is not unconfirmed
-        assert requests == [("job", _OWNED_STOP_EXIT)] + ([("handle", _OWNED_STOP_EXIT)] if fallback else [])
+        assert requests == [("job", OWNED_STOP_EXIT)] + ([("handle", OWNED_STOP_EXIT)] if fallback else [])
     else:
         assert run() == (1, b"", b"fixture")
         assert requests == ([("job", 1)] if case == "panic_request" else [])

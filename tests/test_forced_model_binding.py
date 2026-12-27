@@ -92,6 +92,37 @@ def test_subscription_prepared_candidate_admits_the_actual_forced_send(acting):
     assert len(acting.gateway.creates) == 1
 
 
+@pytest.mark.parametrize("pin", ["account-a", ""], ids=["pin", "auto"])
+def test_a_wrapup_carrying_a_sound_is_priced_on_the_account_its_send_names(acting, tmp_path, monkeypatch, pin):
+    """The priced copy rests on its projection's proof, so a pin's witnessed account is in it as in the sealed send,
+    which is then no drift; pricing reads no engine and reserves nothing."""
+    from ouroboros import llm_capability_policy as metadata
+    from ouroboros.tools.vision_media_recipient import media_route_key
+    from tests._claudexor_input_fixtures import serve
+    from tests._usage_store_testing import ledger_rows
+    from tests._vision_media_fixtures import _carried, _wav
+    from tests.test_claudexor_tool_media import _read_in_tool_row
+
+    gateway, wav = serve(acting.gateway), _wav()
+    monkeypatch.setattr(metadata, "read_owned_gateway", lambda **_kw: gateway)  # metadata only: nothing is started
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": pin} if pin else {}))
+    acting.tools._ctx.task_metadata = {}  # Main's own wrap-up
+    acting.ctx.messages = [*_read_in_tool_row(acting.root, tmp_path, [("sound.wav", wav)], {
+        "model": MODEL, "key": media_route_key(MODEL, role="main")}), {"role": "user", "content": "Please finish"}]
+    gateway.queries.clear()
+    request, prepared = task_pacing.prepared_wrapup_candidate(
+        acting.ctx, deepcopy(acting.ctx.messages), allow_server_web_search=False)
+    assert len(gateway.queries) == 2 and ledger_rows(acting.root) == []  # the projection's one observation alone
+    assert forced._call_forced_model_once(acting.ctx, initial_messages=prepared, admitted_request=request) == "Ответ 🐍"
+    [(sent, _key)] = gateway.uploads
+    [sound] = [part for row in sent["messages"] if row.get("role") == "tool" for part in row["content"]
+               if part["type"] != "text"]
+    assert _carried(sound) == wav and len(gateway.queries) == 4  # its upload proved it again
+    assert sent["inputRequirements"] == {"modalities": ["audio"], **(
+        {"accountFingerprint": "fingerprint-a"} if pin else {})}
+    assert [row["state"] for row in ledger_rows(acting.root)] == ["settled"]
+
+
 def test_subscription_prospective_and_send_share_the_install_cache_key(acting, monkeypatch):
     """The admitted candidate declares the same cache affinity as the real send."""
     from ouroboros import llm_claudexor

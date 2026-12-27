@@ -199,13 +199,18 @@ def host_git_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Disable optional locks and diff refresh without disabling writer locks.
 
     Append invocation config instead of replacing the caller's Git settings.
-    Git ignores an empty count; invalid counts must reach Git unchanged so its
-    ordinary return code and stderr, rather than a Python exception, describe it.
     """
     result = dict(os.environ if env is None else env)
     result.update(LC_ALL="C", LANG="C", GIT_OPTIONAL_LOCKS="0")
     if _local_objects_only.get():  # older Git may try lazy fetch, but no transport is permitted
         result.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+    return with_git_config(result, "diff.autoRefreshIndex", "false")
+
+
+def with_git_config(env: Dict[str, str], key: str, value: str) -> Dict[str, str]:
+    """``env`` with one more invocation setting. Git ignores an empty count; an invalid one must reach Git
+    unchanged so its ordinary return code and stderr, rather than a Python exception, describe it."""
+    result = dict(env)
     count = result.get("GIT_CONFIG_COUNT") or "0"
     # Git parses an ASCII decimal with strtoul, not Python's Unicode/underscore
     # integer syntax. Preserve invalid input for Git's own diagnostic.
@@ -218,8 +223,8 @@ def host_git_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     if slot < 0:
         return result
     result["GIT_CONFIG_COUNT"] = str(slot + 1)
-    result[f"GIT_CONFIG_KEY_{slot}"] = "diff.autoRefreshIndex"
-    result[f"GIT_CONFIG_VALUE_{slot}"] = "false"
+    result[f"GIT_CONFIG_KEY_{slot}"] = key
+    result[f"GIT_CONFIG_VALUE_{slot}"] = value
     return result
 
 

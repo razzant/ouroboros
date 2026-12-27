@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { updateLiveTimelineItem } from '../modules/chat_render_batch.js';
 import { mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
-import { checkpointLabelFacts, foldWaitRow, waitEpisode } from '../modules/task_checkpoints.js';
+import { checkpointLabelFacts, foldWaitRow, waitEpisode, waitFoldLine } from '../modules/task_checkpoints.js';
 import { buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { projectResultArtifacts } from '../modules/result_files.js';
 import { causeOf, contextShown, lowMissedOf, observeContext } from '../modules/context_observation.js';
@@ -50,6 +50,7 @@ test('#931 every typed checkpoint kind says what happened; only a kindless one i
         ['continuation_tools_changed', 'Tools changed since this work last ran'],
         ['host_state_retired', 'Outdated status notes removed from the context'],
         ['image_refusal_retry', 'A request with images did not go through'],
+        ['media_refusal_retry', 'A request with files did not go through'],
         ['task_input_by_source', 'The task text did not fit whole: Ouroboros has a saved copy to read'],
         ['wake_input_by_source', 'The wake-up overview did not fit whole: Ouroboros has a saved copy to read'],
         ['wake_input_inline', 'The wake-up overview fits whole now'],
@@ -98,10 +99,12 @@ test('a work that stands still says what it waits for, one row for the same word
     assert.notEqual(keyOf(rows[0][0]), keyOf({ ...rows[0][0], pause_id: 'p2' }));
 });
 
-test('a request refused with its images is one row on the card: its note, or this one where no note was said', () => {
-    const refusal = (outcome) => summarizeChatLiveEvent({ type: 'task_checkpoint', task_id: 't1', round: 4,
-        checkpoint_kind: 'image_refusal_retry', outcome });
-    assert.deepEqual(['answered', 'failed', 'not_sent', undefined].map((outcome) => refusal(outcome).visible), [false, false, true, true]);
+test('a request refused with its images or files is one row on the card: its note, or this one where no note was said', () => {
+    for (const kind of ['image_refusal_retry', 'media_refusal_retry']) {
+        const refusal = (outcome) => summarizeChatLiveEvent({ type: 'task_checkpoint', task_id: 't1', round: 4,
+            checkpoint_kind: kind, outcome });
+        assert.deepEqual(['answered', 'failed', 'not_sent', undefined].map((outcome) => refusal(outcome).visible), [false, false, true, true]);
+    }
 });
 
 test('a start whose checks could not look is no clean start', () => {
@@ -425,10 +428,9 @@ test('host wait folds word the shared Python/browser cases', () => {
     }
 });
 
-for (const [kind, labels] of [
-    ['usage_lock_wait', ['Waiting for accounting access', 'Accounting wait ended']],
-    ['control_store_wait', ['Waiting for control storage', 'Control storage wait ended']],
-]) {
+for (const kind of ['launch_lock_wait', 'model_control_wait', 'actor_decision_wait', 'usage_lock_wait', 'control_store_wait']) {
+    // The shared cases above check the wording. Here check which phases reach each surface.
+    const labels = [false, true].map(ended => waitFoldLine(kind, new Map([['a', { ended, elapsed: null }]])));
     test(`${kind} phases stay distinct visible host checkpoints in chat and Logs`, () => {
         const frame = { type: 'task_checkpoint', task_id: 't1', checkpoint_kind: kind, round: 3 };
         const events = ['entered', 'ended'].map(phase => ({ ...frame, phase }));
@@ -447,7 +449,8 @@ for (const [kind, labels] of [
         // A host wait is how the host ran, not the turn's work: one row per kind, live while an
         // episode is open, then the count and the longest closed one; it never makes a block.
         const [waiting, ended] = labels;
-        const plural = ended.replace(' wait ended', ' waits');
+        const closed = { ended: true, elapsed: null };
+        const pair = waitFoldLine(kind, new Map([['a', closed], ['b', closed]]));
         const events = [['first', 0.3], ['second', 0.5]].flatMap(([episode_id, elapsed_sec]) => ['entered', 'ended'].map(phase => ({
             type: 'task_checkpoint', task_id: 't1', checkpoint_kind: kind, episode_id, phase, elapsed_sec,
         }))).map((event, index) => ({ ...event, ts: `2026-09-27T01:00:0${index}Z` }));
@@ -461,9 +464,9 @@ for (const [kind, labels] of [
             seen.push(live.items.map(row => row.headline));
         };
         events.forEach(deliver);
-        assert.deepEqual(seen, [[waiting], [`${ended} · 0.3 s`], [`${waiting} · ${ended} · 0.3 s`], [`${plural} ×2 · longest 0.5 s`]]);
+        assert.deepEqual(seen, [[waiting], [`${ended} · 0.3 s`], [`${waiting} · ${ended} · 0.3 s`], [`${pair} · longest 0.5 s`]]);
         events.forEach(deliver);
-        assert.deepEqual(live.items.map(row => [row.headline, row.receipt]), [[`${plural} ×2 · longest 0.5 s`, true]],
+        assert.deepEqual(live.items.map(row => [row.headline, row.receipt]), [[`${pair} · longest 0.5 s`, true]],
             'redelivery counts each episode once');
         events.forEach((event, index) => {
             const summary = summarizeChatLiveEvent(event);
@@ -472,12 +475,12 @@ for (const [kind, labels] of [
             mergeHistoricalTimelineItem(replay, summary, row, event.ts);
             mergeHistoricalTimelineItem(live, summary, row, event.ts);
         });
-        assert.deepEqual(replay.items.map(row => [row.headline, row.receipt]), [[`${plural} ×2 · longest 0.5 s`, true]]);
+        assert.deepEqual(replay.items.map(row => [row.headline, row.receipt]), [[`${pair} · longest 0.5 s`, true]]);
         assert.deepEqual(live.items.map(row => row.headline), replay.items.map(row => row.headline));
         // An episode still open after the others closed keeps the row live.
         const open = { type: 'task_checkpoint', task_id: 't1', checkpoint_kind: kind, episode_id: 'third', phase: 'entered' };
         deliver(open);
-        assert.equal(live.items[0].headline, `${waiting} · ${plural} ×2 · longest 0.5 s`);
+        assert.equal(live.items[0].headline, `${waiting} · ${pair} · longest 0.5 s`);
     });
 }
 

@@ -49,13 +49,13 @@ exact archive backfill, and decode the same rows (their payload is delivered onc
 L3/L4 (k=1): after 40 live rooms and 10 running roots, 650 open rows, or 40 archived knowledge notes and old
 rescue snapshots, only the dialogue's page reads may grow, by B9's allowance per page (their statements by the
 lease's per transaction); L5: each turn reaches its request and nothing it does reaches the network; L6: the
-request carries the newest open row; L7 (the build's own equalities, on a window where both sizes walk Max -> Low):
-no piece or whole render of the view and no form of the request is produced twice, whole renders of the view equal the
-texts delivered (the walk builds a piece's text once per key to price it and keeps only its length), whole-request
-serializations equal the request's forms at every size, a capture reads what it shows and what is new, a chronicle
-record is parsed once. A breach in today's code is a ``TURN_GAPS`` row (tests/_turn_law.py): a
-strict xfail (non-strict for a host-dependent row) with its numbers, its remover or why it has none, and a ceiling its
-growth may not pass.
+request carries the newest open row; L7 (the build's own equalities, on a window where both sizes walk Max -> Low
+and then try the short tool list, ``start_frames``): no piece or whole render of the view and no form of the request is
+produced twice, whole renders of the view equal the two texts of each start built, and just two are built (the walk
+builds a piece's text once per key to price it and keeps only its length), whole-request serializations equal the
+request's forms at every size, a capture reads what it shows and what is new, a chronicle record is parsed once. A breach
+in today's code is a ``TURN_GAPS`` row (tests/_turn_law.py): a strict xfail (non-strict for a host-dependent row) with its
+numbers, its remover or why it has none, and a ceiling its growth may not pass.
 The first turn's census of the host's processes is the host's, not the history's: tests/test_cost_host.py. The law's second axis,
 every recurring pass against the live set rather than history, is tests/test_cost_live_set.py.
 """
@@ -494,20 +494,23 @@ def test_b10_main_s_turn_carries_the_newest_open_row(measured):
 
 
 # ---- L7: one build does each piece of work once, and delivers what it did ------------------------
-# The equalities the build owes on the branch a live install walks (Max -> Low, a window tight for both sizes): what the
-# host rendered whole, serialized, read and parsed is what it delivered, and a piece of the view is built once per key
-# to be priced. Each stands beside a turn's own receipt
-# (``context_memory_view.work``); a breach in today's code is a ``TURN_GAPS`` row with its numbers.
+# The equalities the build owes on the longest branch a live install walks (a window tight for both sizes: Max -> Low, then
+# the same start with a shorter tool list where Low takes a telling): what the host rendered whole, serialized, read and
+# parsed is what it delivered, and a piece of the view is built once per key to be priced. Each stands beside a turn's own
+# receipt (``context_memory_view.work``); a breach in today's code is a ``TURN_GAPS`` row with its numbers.
 
 WORK_TURNS = ("T:main", "T:mainw")  # Main's first turn of the process and the next one, at both sizes
 
 
 def _build_work(measured: Dict[Any, Any], tag: str) -> Dict[int, Dict[str, int]]:
-    """Each size's build work of this turn; the laws speak of the Max -> Low branch, so a turn that kept Max is a broken precondition."""
+    """Each size's build work of this turn. The laws speak of the branch Max -> Low -> Max with the short tool list. Only a
+    start below Max tries that list (``start_frames.lighter_start``) and only one that asked for Max returns there, so
+    the two facts together prove the whole walk; a turn without them is a broken precondition."""
     views = {k: at_request(measured, tag, k)["view"] for k in (K_SMALL, measured["large"])}
     for k, view in views.items():
-        assert view["mode_switch"] == {"from": "max", "to": "low"}, (
-            f"{tag} k={k}: the build laws are about the live branch Max -> Low; this turn ran {view['mode']} "
+        assert (view["mode"], view["tool_frame"]) == ("max", "syntax"), (
+            f"{tag} k={k}: the build laws are about the branch Max -> Low -> Max with the short tool list; this turn ran "
+            f"{view['mode']} with the tool frame {view['tool_frame']!r} "
             f"(window {view['window_tokens']}, switch {view['mode_switch']}; steps {view['steps']}, "
             f"blocks {view['blocks']}, max room {view['max_room']})")
     return {k: view["work"] for k, view in views.items()}
@@ -530,10 +533,13 @@ def test_b10_a_build_never_repeats_a_view_form_or_a_request_form(measured, tag):
 
 @pytest.mark.parametrize("tag", [pytest.param(tag, marks=turn_gap("L7b", tag)) for tag in WORK_TURNS])
 def test_b10_a_build_renders_the_view_it_delivers(measured, tag):
-    """L7b. Whole renders of the view equal the texts this start delivers (a story and a room for the projection it
-    ships). The walk prices a form by its pieces: each piece's text is built once per key to take its length and is
-    dropped (``view_pieces``, L7a), and only the delivered texts are built whole (``view_renders``)."""
-    hold_work_equal("L7b", tag, _pairs(_build_work(measured, tag), "view_renders", lambda work: work.get("view_texts_kept", 0)))
+    """L7b. Whole renders of the view equal the texts the starts deliver, a story and a room each, and this branch
+    builds two starts: the ordinary one and the one with the short tool list that goes out. The walk prices a form by
+    its pieces: each piece's text is built once per key to take its length and is dropped (``view_pieces``, L7a), and
+    only the delivered texts are built whole (``view_renders``)."""
+    works = _build_work(measured, tag)
+    hold_work_equal("L7b", tag, {**_pairs(works, "view_renders", lambda work: work.get("view_texts_kept", 0)),
+                                 **_pairs(works, "view_texts_kept", lambda _work: 2 * 2)})
 
 
 @pytest.mark.parametrize("tag", [pytest.param(tag, marks=turn_gap("L7c", tag)) for tag in WORK_TURNS])

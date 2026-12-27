@@ -381,28 +381,36 @@ def continuation_send_options(call, role, account, *, ordinary):
     call.observed_send = (episode, role)
     if not ordinary:
         return options
-    from ouroboros.model_slots import route_binding
+    from ouroboros.compatible_profiles import carried_ignored_slot, standing_carried_pin
+    from ouroboros.llm_route_options import followed_route_moved, settings_pin
+    from ouroboros.model_slots import kept_route_binding
     from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
     from ouroboros.route_choice import ROUTE_MOVED_WAKE, live_route_scope
 
     ctx, waiter = call.tools._ctx, current_model_wait()
-    primary = getattr(ctx, "primary_route", None)
-    overrides = waiter.overrides if waiter is not None else None
-    actual = {role: {"model_account_override": account}} if account is not None else None
+    primary, overrides = getattr(ctx, "primary_route", None), (waiter.overrides if waiter is not None else None)
     with live_route_scope():  # one reading of Settings for the check and for the account it sends
-        binding = route_binding(call.active_model, call.active_use_local, role, overrides=actual)
-        if episode.probe_binding and not same_retry_binding(episode.probe_binding, live_retry_binding(binding)):
+        if account is None and role not in (overrides or {}) and (carried := standing_carried_pin(ctx, role, (call.active_model, bool(call.active_use_local)))) is not None:
+            account = carried
+        binding = kept_route_binding(call.active_model, call.active_use_local, role, overrides={role: {"model_account_override": account}} if account is not None else None)
+        ignored = getattr(account, "ignored_slot", ()) or carried_ignored_slot(ctx)
+        if episode.probe_binding and (not binding or not same_retry_binding(episode.probe_binding, live_retry_binding(binding)) or followed_route_moved(ctx, getattr(call, "llm", None), ignored_slot=ignored)):
             episode.continuation_granted = False
             raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)  # re-observe within the original episode
-        if (key := _continuation_binding(*binding)) is None:
-            return options
-        if account is None:
-            call.checked_account = binding[2]  # read from Settings: after a wait in this call it is read again
-        if (primary and primary["role"] == role
-                and key == _continuation_binding(*route_binding(primary["model"], primary["use_local"], role, overrides=overrides))):
-            options["continuation_retry"] = PrimaryContinuationRetry(episode, ctx, role, binding)
+        if not binding or (key := _continuation_binding(*binding)) is None: return options
+        recovery = None if getattr(ctx, "_late_report_ref", "") else getattr(call, "walk_recovery", None) or RecoveryRoutes(call.accumulated_usage, call.round_idx)
+        if recovery is not None and recovery.holds(binding)[0]:
+            episode.continuation_granted = False
+            raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+        bound_pin = account if account is not None else settings_pin(binding[2], (call.active_model, bool(call.active_use_local), binding[2]))
+        if account is None: call.checked_account = bound_pin
+        home_ovr = ({**(overrides or {}), role: {"model_account_override": h}} if primary and primary["role"] == role and role not in (overrides or {}) and (h := standing_carried_pin(ctx, role, (primary["model"], bool(primary["use_local"])))) is not None else overrides)
+        home = kept_route_binding(primary["model"], primary["use_local"], role, overrides=home_ovr) if primary and primary["role"] == role else ()
+        if home and key == _continuation_binding(*home):
+            options["continuation_retry"] = PrimaryContinuationRetry(
+                episode, ctx, role, (*binding[:2], bound_pin), recovery=recovery)
         else:
-            options["model_account_override"] = binding[2]  # None would ask the transport to resolve Settings again
+            options["model_account_override"] = bound_pin  # None would ask the transport to resolve Settings again
     return options
 
 
@@ -426,12 +434,13 @@ def unobserved_connection(call: Any, request: Any) -> Optional[Exception]:
     return ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
 
 
-def unheld_account(slot: Any, role: str, route: tuple, account: Optional[str], recovery: Any) -> Optional[str]:
+def unheld_account(slot: Any, role: str, route: tuple, account: Optional[str], recovery: Any, *, carry_pin: Any = None) -> Optional[str]:
     """The account, by value ("" is Auto), of the next send: the one given, else ``route``'s pin in Settings now.
 
     A destination whose own Retry-After still runs is not asked. The round takes it as its acting route (``slot``; None:
     it already is) and waits out the rest at its top (``interrupted_retry_after``), where words, Stop and Pause reach it;
     any other goes at once."""
+    from ouroboros.compatible_profiles import carry_held_exclusion
     from ouroboros.model_slots import kept_route_binding
     from ouroboros.model_wait import ModelWaitInterrupted
     from ouroboros.route_choice import ROUTE_MOVED_WAKE
@@ -441,18 +450,46 @@ def unheld_account(slot: Any, role: str, route: tuple, account: Optional[str], r
         if slot is not None:
             (slot.active_model_override, slot.active_use_local_override), slot._switch_role = binding[:2], role
             slot._pending_handover_reason = "model_wait"
+            carry_held_exclusion(slot, role, binding, account, carry_pin)
         raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
     return binding[2] if binding and account is None else account
+
+
+PIN_MISMATCH_REASONS = frozenset({"account_pinned_on_another_source", "account_pinned_on_another_engine"})
+
+
+def is_pin_mismatch(error: Any) -> bool:
+    """Whether ``error`` is a pre-dispatch subscription pin mismatch (never a transport or connection outage)."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+
+    return isinstance(error, ConnectionUnavailable) and getattr(error, "reason", "") in PIN_MISMATCH_REASONS
+
+
+def raise_following_moved(error: Any, tool_ctx: Any, role: str, *, round_wake: bool = True) -> None:
+    """Turn a pre-dispatch pin/connection refusal into ``ROUTE_MOVED_WAKE`` when the turn's followed slot moved."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE, following_moved
+
+    if isinstance(error, ConnectionUnavailable) and round_wake and (
+            getattr(error, "_following_moved", False) or following_moved(tool_ctx)):
+        raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role, cause=error) from error
 
 
 def acting_account(call: Any, model: str, use_local: bool, role: str, account: Optional[str]) -> Optional[str]:
     """``unheld_account`` of the acting route's own send, asked as each attempt starts: Settings may have moved since the
     round's top let it through. A wait inside this call reads that pin again; an API send names no account."""
-    pin = unheld_account(None, role, (model, use_local), account, RecoveryRoutes(call.accumulated_usage, call.round_idx))
-    if _continuation_binding(model, bool(use_local), pin) is None:
+    from ouroboros.compatible_profiles import carry_excluded_pin, settings_pin
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    recovery = RecoveryRoutes(call.accumulated_usage, call.round_idx)
+    try: pin = unheld_account(None, role, (model, use_local), account, recovery)
+    except ModelWaitInterrupted: carry_excluded_pin(call.tools._ctx, role, (model, use_local), account); raise
+    if pin is None or _continuation_binding(model, bool(use_local), pin) is None:
+        if pin is None and account is None and _continuation_binding(model, bool(use_local), "") is not None and recovery.has_route_hold((model, bool(use_local))):
+            return settings_pin("", (model, bool(use_local), ""), unresolved_hold=True)
         return account
-    if account is None:
-        call.checked_account = pin
+    if account is None: call.checked_account = pin = settings_pin(pin, (model, bool(use_local), pin))
     return pin
 
 
@@ -471,30 +508,73 @@ def replacement_account(call: Any, role: str, account: Optional[str], route: tup
     """``unheld_account`` of this call's send: the pin the configured walk checked, or that of the ``route`` a wait
     prepares again. A pin read from Settings before that wait is read again, so an edit made meanwhile counts; one given
     by value (a card's, a frozen actor's) stays. An API send names no account."""
+    from ouroboros.compatible_profiles import carry_excluded_pin
+    from ouroboros.llm_route_options import exclusion_stands, followed_route_moved, settings_pin, verified_retry_pin_stands
     from ouroboros.model_slots import task_model_binding
-    from ouroboros.model_wait import current_model_wait
+    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE, live_route_scope
 
-    slot, checked = call.tools._ctx, getattr(call, "checked_account", None)
-    read_again = bool(route) and account in (None, checked)
-    if read_again:
-        checked, account = None, task_model_binding(
-            {"model_role": role, "task_metadata": getattr(slot, "task_metadata", {})},
-            overrides=getattr(current_model_wait(), "overrides", None), send_route=route)[1]
-    recovery = getattr(call, "walk_recovery", None) or RecoveryRoutes(call.accumulated_usage, call.round_idx)
+    slot, checked, waiter = call.tools._ctx, getattr(call, "checked_account", None), current_model_wait()
+    was_none, from_settings_pin = account is None, getattr(account, "settings_binding", None) is not None
+    source_pin = checked if was_none and checked is not None else account
+    restore_none, ignored_slot = bool(getattr(source_pin, "restore_none", False)), getattr(source_pin, "ignored_slot", ())
     target = route or (call.active_model, call.active_use_local)
-    pin = unheld_account(slot, role, target, checked if account is None else account, recovery)
-    if _continuation_binding(*target, pin) is None:
+    with live_route_scope():
+        stale_verified, verified = False, verified_retry_pin_stands(source_pin, role)
+        excluded_stands = bool(getattr(source_pin, "settings_binding", None) is not None and exclusion_stands(source_pin, role))
+        if getattr(account, "verified_retry", False) and not verified:
+            stale_verified, account = True, (None if from_settings_pin or role.startswith("fallback:") else str(account))
+        if getattr(checked, "verified_retry", False) and not verified_retry_pin_stands(checked, role):
+            checked, call.checked_account, stale_verified = None, None, True
+        if ((stale_verified and (role.startswith("fallback:") or followed_route_moved(slot, getattr(call, "llm", None), ignored_slot=ignored_slot)))
+                or (not verified and not excluded_stands and (from_settings_pin or getattr(checked, "settings_binding", None) is not None)
+                    and followed_route_moved(slot, getattr(call, "llm", None), ignored_slot=ignored_slot))):
+            carry_excluded_pin(slot, role, target, source_pin)
+            raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+        read_again = not verified and not excluded_stands and ((bool(route) and (account in (None, checked) or from_settings_pin)) or (stale_verified and account is None and checked is None))
+        pin_unavailable = False
+        if read_again:
+            from ouroboros.llm_attempt import ConnectionUnavailable
+            try:
+                checked, account = None, task_model_binding({"model_role": role, "task_metadata": getattr(slot, "task_metadata", {})},
+                                                            overrides=getattr(waiter, "overrides", None), send_route=target)[1]
+            except ConnectionUnavailable as error:
+                if route:
+                    raise_following_moved(error, slot, role, round_wake=True)
+                    raise
+                pin_unavailable, checked, account = True, None, None
+            except Exception as error:
+                raise_following_moved(error, slot, role, round_wake=True)
+                raise
+        recovery = getattr(call, "walk_recovery", None) or RecoveryRoutes(call.accumulated_usage, call.round_idx)
+        pin = None if pin_unavailable else unheld_account(slot, role, target, checked if account is None else account, recovery, carry_pin=source_pin)
+        if stale_verified and not route and pin is not None and pin != str(source_pin):
+            carry_excluded_pin(slot, role, target, source_pin); raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+    if pin is None or _continuation_binding(*target, pin) is None:
+        if route: call.checked_account = None
+        if pin is None and _continuation_binding(*target, "") is not None:
+            has_hold = bool(getattr(recovery, "has_route_hold", None) and recovery.has_route_hold(target))
+            if stale_verified and ignored_slot:
+                if not has_hold: return source_pin
+                source_held = bool(recovery.holds((target[0], bool(target[1]), str(source_pin)))[0])
+                return settings_pin(str(source_pin), getattr(source_pin, "settings_binding", None), verified_retry=not source_held,
+                                    restore_none=restore_none, ignored_slot=ignored_slot, unresolved_hold=True)
+            if account is None and has_hold: return settings_pin("", (target[0], bool(target[1]), ""), unresolved_hold=True)
         return account
-    if route:
-        call.checked_account = pin if read_again else None
-    return pin
+    keep_settings = was_none or from_settings_pin
+    binding = (target[0], bool(target[1]), pin) if keep_settings else None
+    stored = settings_pin(pin, binding, restore_none=restore_none, ignored_slot=ignored_slot) if keep_settings else str(pin)
+    out = settings_pin(pin, binding, verified_retry=True, restore_none=restore_none, ignored_slot=ignored_slot) if verified else stored
+    if route or verified: call.checked_account = stored if read_again or verified or from_settings_pin else None
+    if ignored_slot and keep_settings: carry_excluded_pin(slot, role, target, out)
+    return out
 
 
 class PrimaryContinuationRetry:
     """One call's bounded retry within an already-open wait, with no authority over its original unknown send."""
 
-    def __init__(self, episode, ctx, role, binding):
-        self.episode, self.ctx, self.role = episode, ctx, role
+    def __init__(self, episode, ctx, role, binding, *, recovery=None):
+        self.episode, self.ctx, self.role, self.recovery = episode, ctx, role, recovery
         self.binding, self.checked_account = _continuation_binding(*binding), binding[2]  # the first send's pin, or "" for Auto
 
     def _route_moved(self):
@@ -505,24 +585,46 @@ class PrimaryContinuationRetry:
         error.released_continuation_episode = self.episode
         return error
 
+    def _check_hold(self, binding):
+        if self.recovery is not None and self.recovery.holds(binding)[0]:
+            from ouroboros.model_wait import ModelWaitInterrupted
+            from ouroboros.route_choice import ROUTE_MOVED_WAKE
+            self.episode.continuation_granted = False
+            raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=self.role)
+
     def attempt_account(self, model, local, role, account):
         """The first send goes to the account its probe observed. A repeat checks the live binding once, then carries its
         pin (including empty Auto) by value to dispatch."""
         checked, self.checked_account = self.checked_account, None
         if checked is not None:
+            self._check_hold((model, bool(local), str(checked)))
             return checked
-        from ouroboros.model_slots import route_binding
+        from ouroboros.compatible_profiles import standing_carried_pin
+        from ouroboros.llm_attempt import ConnectionUnavailable
+        from ouroboros.model_slots import kept_route_binding, task_model_binding
         from ouroboros.model_wait import current_model_wait
         from ouroboros.route_choice import following_moved, live_route_scope
 
-        override = (getattr(current_model_wait(), "overrides", None) or {}).get(role) or {}
+        overrides = getattr(current_model_wait(), "overrides", None) or {}
+        override = overrides.get(role) or {}
         with live_route_scope():
-            if role != self.role or following_moved(self.ctx):
-                raise self._route_moved()
-            current = route_binding(model, local, role, overrides={role: {"model_account_override": account, **override}})
-            if _continuation_binding(*current) != self.binding:
-                raise self._route_moved()
-        return current[2]  # None would ask the transport to resolve Settings again, after this check.
+            if role != self.role or following_moved(self.ctx): raise self._route_moved()
+            carried = None if role in overrides else standing_carried_pin(self.ctx, role, (model, local))
+            if carried is not None: pin = carried
+            else:
+                try:
+                    _, live_pin = task_model_binding({"model_role": role, "task_metadata": getattr(self.ctx, "task_metadata", {})},
+                        context_fit_plan=getattr(self.ctx, "context_fit_plan", None), overrides=overrides, send_route=(model, local))
+                except ConnectionUnavailable: raise self._route_moved()
+                fallback_acct = None if getattr(account, "settings_binding", None) is not None else account
+                pin = live_pin if live_pin is not None else override.get("model_account_override", fallback_acct)
+            current = kept_route_binding(model, local, role, overrides={role: {"model_account_override": pin, **override}})
+            if not current or _continuation_binding(*current) != self.binding: raise self._route_moved()
+            self._check_hold(current)
+        from ouroboros.compatible_profiles import carried_ignored_slot, merge_exclusions, settings_pin
+        ignored = merge_exclusions(getattr(account, "ignored_slot", ()), () if role in overrides else carried_ignored_slot(self.ctx, role))
+        return (settings_pin(current[2], (model, bool(local), current[2]), restore_none=bool(getattr(account, "restore_none", True)), ignored_slot=ignored)
+                if pin is None else pin if carried is not None else current[2])
 
     def matches(self, error, capture=None):
         """The adapter's actual send, with the wait owner's projection too when it has returned."""
@@ -1052,11 +1154,11 @@ def retry_route(model: Any, use_local: bool = False) -> str:
     """One spelling of the destination ``llm_routing.resolve_target`` gives this id: ``vendor/m`` and
     ``openrouter::vendor/m`` share one Retry-After. A named connection, the local lane and an unreadable id stay their own."""
     from ouroboros.provider_models import connection_id, normalize_anthropic_model_id, parse_model_route
-
     route = parse_model_route(model, use_local=bool(use_local))
-    if route.local or not route.valid:
-        return route.model if route.local else str(model or "").strip()
-    native = normalize_anthropic_model_id(route.model) if route.kind == "anthropic" else route.model.strip()
+    if route.local or not route.valid: return route.model if route.local else str(model or "").strip()
+    parts = route.model.partition("=")[::2] if route.kind == "claudexor" and "=" in route.model else ()
+    native = (normalize_anthropic_model_id(route.model) if route.kind == "anthropic"
+              else "=".join(p.strip() for p in parts) if parts and all(p.strip() for p in parts) else route.model.strip())
     return f"{connection_id(route.kind, route.connection)}::{native}"
 
 
@@ -1164,15 +1266,19 @@ def acting_vendor_delay(ctx: Any, kind: str, usage: dict, round_idx: int | None,
     return vendor
 
 
-def _settled_refusal(row: dict) -> bool:
+def _settled_refusal(row: dict, *, include_access: bool = True) -> bool:
     """A received verdict on this very request or its key, raised or in a reply's body: asking again cannot change it
-    before another loss. Quota, a rate limit, a server error, Auto with another clean account and an unsent row can."""
+    before another loss. Quota, a rate limit, a server error, Auto with another clean account and an unsent row can.
+    With ``include_access=False`` (passive route move in a denial round), access/key refusals stay retryable so a direct
+    API's key/billing card remains reachable."""
     from ouroboros.transport_custody import _unsent_call, ended_provider_failure
 
     if _unsent_call(row) or not ended_provider_failure(row) or (
             row.get("other_clean_accounts_available") is True and not row.get("requested_profile")):
         return False
     kind, status = row.get("failure_code"), row.get("status_code") or row.get("provider_body_status_code")
+    if not include_access and (kind == "auth_error" or status == 401 or row.get("resource_refusal")):
+        return False
     return kind in {"bad_request", "auth_error", "content_filter"} or (
         kind in {"provider_error", "resource_unavailable", "provider_body_error"}
         and status in {400, 401, 403, 404, 405, 410, 415, 422})
@@ -1185,10 +1291,10 @@ class RecoveryRoutes:
     and clock are read at each decision, not frozen with the projection.
     """
 
-    def __init__(self, usage: dict, round_idx: int | None):
+    def __init__(self, usage: dict, round_idx: int | None, *, passive_move: bool = False):
         from ouroboros.loop_routes import round_scan
 
-        self.usage, self.round_idx = usage, round_idx
+        self.usage, self.round_idx, self.passive_move = usage, round_idx, passive_move
         self.scope = f"{usage.get('execution_id')}:round:{round_idx}"
         self.cursor = None
         self.loss = ""
@@ -1221,8 +1327,15 @@ class RecoveryRoutes:
             if until := _retry_after_deadline(row):
                 deadlines = self.deadlines.setdefault(binding[:3], {})
                 deadlines[binding[3]] = max(until, deadlines.get(binding[3], 0.0))
-            if self.loss and _settled_refusal(row):
+            if (self.loss and _settled_refusal(row)) or (
+                    self.passive_move and self.denials and _settled_refusal(row, include_access=False)):
                 self.refusals.setdefault(binding[:3], {})[binding[3]] = row
+
+    def has_route_hold(self, route: tuple) -> bool:
+        self._refresh()
+        target = retry_route(*route)
+        return any(key[0] == target and any(_remaining(until) > 0 for until in times.values())
+                   for key, times in self.deadlines.items())
 
     def holds(self, binding: tuple) -> tuple[float, dict]:
         from ouroboros.loop_routes import chosen_since
@@ -1249,17 +1362,21 @@ class RecoveryRoutes:
         self.usage["_fallback_holds_said"] = said
 
 
-def held_acting_refusal(episode: Any, ctx: Any, usage: dict, model: str, round_idx: int) -> dict:
+def held_acting_refusal(episode: Any, ctx: Any, usage: dict, model: str, round_idx: int, *, passive_move: bool = False) -> dict:
     """The recorded refusal that keeps the acting route out of the next request while configured alternatives are asked:
-    an unchanged one after a wait's latest loss, or in a denial round, which opens no wait, one whose Retry-After runs."""
+    an unchanged one after a wait's latest loss, or in a denial round, which opens no wait, one whose Retry-After runs
+    (and after a passive route move in the same live round, an unchanged settled non-access refusal on this binding)."""
     from ouroboros.loop_routes import declined_in_round
     from ouroboros.loop_transport import _acting_binding
 
+    binding = _acting_binding(ctx, model)
     if episode is not None:
-        return RecoveryRoutes(usage, round_idx).holds(_acting_binding(ctx, model))[1]
+        return RecoveryRoutes(usage, round_idx, passive_move=passive_move).holds(binding)[1]
     if not declined_in_round(usage, round_idx):
         return {}
-    return next((row for _, row in _delayed_refusals(usage, round_idx, live_retry_binding(_acting_binding(ctx, model)))), {})
+    if delayed := next((row for _, row in _delayed_refusals(usage, round_idx, live_retry_binding(binding))), None):
+        return delayed
+    return RecoveryRoutes(usage, round_idx, passive_move=True).holds(binding)[1] if passive_move and binding else {}
 
 
 def vendor_retry_after_wait(

@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 _UNWRITTEN_SETTINGS = "_settings_unwritten_request_id"
 _SETTINGS_WRITERS = "_settings_writers"
 _MAIN_SAVE_PENDING = "_main_settings_save_request_id"
+_MAIN_SAVE_BINDING = "_main_settings_save_binding"
 _MAIN_ROLES = ("main", "reviewer:main")
 
 
@@ -435,15 +436,20 @@ def _save_main_before_claim(mutate, row, claim, action, require_live, request, b
 
     def commit_wait(commit):
         nonlocal row
+        from ouroboros.model_slots import saved_model_role_binding
+
+        saved_binding = list(saved_model_role_binding(
+            role, action["model"], action["use_local"], action["credential_profile_id"]))
 
         def arm(previous):
             if current_claim(previous) is not None:
-                return {**previous, _MAIN_SAVE_PENDING: request_id}
+                return {**previous, _MAIN_SAVE_PENDING: request_id, _MAIN_SAVE_BINDING: saved_binding}
 
         def publish(previous):
             next_row = current_claim(previous)
             if next_row is None:
                 return None
+            next_row.pop(_MAIN_SAVE_BINDING, None)
             if next_row.pop(_MAIN_SAVE_PENDING, None) != request_id:
                 raise WaitDecisionRefused("stale_model_wait", previous)
             commit()
@@ -452,6 +458,7 @@ def _save_main_before_claim(mutate, row, claim, action, require_live, request, b
         def disarm(previous):
             if previous and previous.get(_MAIN_SAVE_PENDING) == request_id:
                 previous.pop(_MAIN_SAVE_PENDING)
+                previous.pop(_MAIN_SAVE_BINDING, None)
                 return previous
 
         row = mutate(arm)
@@ -603,6 +610,9 @@ def _decide(root: Any, body: dict, request: Any = None) -> JSONResponse:
 
     try:
         task_id, wait_id, action = _action(body)
+        if (current_answer() or {}).get("media_scope"):  # a claim's recipient carries this work's words wherever it moves
+            raise WaitDecisionRefused("recipient_confirmation_invalid", status=400, text=(
+                "A model wait does not change media sharing: allow or withdraw it on this work's card. Nothing was changed."))
         from ouroboros.review_operation import names_review_operation
 
         operation_wait = names_review_operation(root, task_id, wait_id)

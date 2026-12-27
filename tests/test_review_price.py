@@ -139,7 +139,7 @@ def test_a_plan_ask_has_its_own_price_and_never_moves_a_reviews(root):  # noqa: 
     assert review_price(root, "critic", LIGHT, category=PLAN_USAGE_CATEGORY) is None
 
 
-def _booked_seats(root, details):
+def _booked_seats(drive_root, details):
     """Settle one review session per wave; return its ledger rows and priced seats, both by wave."""
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_collection import record_terminal_money
@@ -148,8 +148,9 @@ def _booked_seats(root, details):
     for wave, detail in details.items():
         entry = custody.RunCustody(run_id=wave, task_id="r", root_task_id="r", route_id="codex", model=MODEL,
                                    category=REVIEW_USAGE_CATEGORY, review_wave_id=wave, review_slot_id="critic")
-        assert custody.record_started(root, entry) and record_terminal_money(root, entry, detail)["ledger_recorded"]
-    with usage_store.read(root) as txn:
+        assert custody.record_started(drive_root, entry)
+        assert record_terminal_money(drive_root, entry, detail)["ledger_recorded"]
+    with usage_store.read(drive_root) as txn:
         seats = txn.review_seat_costs("category=?", (REVIEW_USAGE_CATEGORY,), limit=20)
         return ({wave: txn.attempt(session_attempt_id(wave)) for wave in details},
                 {row["wave_id"]: (row["priced"], row["usd"]) for row in seats})

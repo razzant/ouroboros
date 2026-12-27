@@ -218,8 +218,7 @@ def test_partial_stop_is_false_and_preserves_unconfirmed_root(tmp_path, monkeypa
     monkeypatch.setattr(manager, "_classify_liveness", lambda **_kw: (object(), "running", ""))
     from ouroboros import platform_layer
     original = platform_layer.kill_pid_tree
-    monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid: original(pid) if pid == procs[0].pid else None)
-    monkeypatch.setattr(custody, "kill_process_group_id", lambda _pgid: None)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid, **kw: original(pid, **kw) if pid == procs[0].pid else None)
     real_stop = custody.stop_ledgered_processes
     monkeypatch.setattr(custody, "stop_ledgered_processes", lambda root, purposes, **kw: real_stop(root, purposes, timeout_sec=1.0, **kw))
     try:
@@ -247,7 +246,9 @@ def test_each_ledger_row_gets_its_own_exit_window(tmp_path, monkeypatch):
     monkeypatch.setattr(custody, "_fingerprint_matches", lambda entry, require_measured=False:
         True if require_measured else clock[0] < (0.1 if entry["pid"] == 111 else 0.2))
     monkeypatch.setattr("ouroboros.platform_layer.collect_descendant_pids", lambda _: [])
-    monkeypatch.setattr("ouroboros.platform_layer.kill_pid_tree", lambda _: None)
+    monkeypatch.setattr("ouroboros.platform_layer.kill_pid_tree", lambda *_a, **_kw: None)
+    monkeypatch.setattr(custody, "signal_recorded", lambda *_a, **_kw: True)  # Windows: its measured request
+    monkeypatch.setattr(custody, "process_start_time", lambda _pid: "birth")
     assert custody.stop_ledgered_processes(tmp_path, {daemon.CUSTODY_PURPOSE}, timeout_sec=0.1) == [111, 222]
     assert custody._read_ledger(tmp_path) == []
     assert clock[0] == pytest.approx(0.2)

@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import sys
+from unittest import mock
 
 import pytest
 
+from devtools.benchmarks.common import run_profile
 from devtools.benchmarks.cowork_bench.container import main_ouroboros as adapter
+from tests._benchmark_servers import state_of
 
 
 def test_probe_retains_original_startup_error_and_producer_exit(tmp_path):
@@ -91,7 +95,11 @@ def _make_agent_episode(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     clock = SimpleNamespace(now=0.0)
-    config = {"model": "fixture", "settings": {}, "proxy_port": 8096, "server_port": 8765,
+    document, _ = run_profile.fresh_settings({**run_profile.no_web_deviations(),
+                                              "OUROBOROS_MODEL": ("vendor/fixture", "test model"),
+                                              "OUROBOROS_SAFETY_MODE": ("light", "compare the file with the server")})
+    config = {"model": "fixture", "settings": document, "disabled_tools": list(run_profile.NO_WEB_TOOLS),
+              "proxy_port": 8096, "server_port": 8765,
               "task_timeout_sec": 3600, "truncation_reason_codes": []}
     task = SimpleNamespace(log_file=str(dump / "traj_log.json"), agent_workspace=str(workspace),
                            needed_mcp_servers=[], task_dir="fixture", task_str="task",
@@ -99,7 +107,7 @@ def _make_agent_episode(tmp_path, monkeypatch):
     calls = []
     results = [{"status": "completed", "final_answer": "done"}]
     state = SimpleNamespace(config=config, dump=dump, clock=clock, calls=calls, results=results,
-                            server_started=None, preprocess=None, post=None)
+                            server_started=None, preprocess=None, post=None, served={}, observed=[])
     monkeypatch.setattr(adapter, "OUROBOROS_DATA", str(tmp_path / "data"))
     monkeypatch.setattr(adapter, "OUROBOROS_RUNTIME", str(tmp_path / "runtime"))
     monkeypatch.setattr(adapter, "load_bench_config", lambda: config)
@@ -131,6 +139,27 @@ def _make_agent_episode(tmp_path, monkeypatch):
             raise row
         return row
 
+    real_run = adapter.subprocess.run
+
+    def run_process(argv, **kwargs):
+        """The install's interpreter comparing the server: its real command line, run here on a fake GET."""
+        prefix = [adapter.OUROBOROS_PYTHON, "-m", "devtools.benchmarks.common.run_profile"]
+        if argv[:3] != prefix:
+            return real_run(argv, **kwargs)
+        assert "POST" not in calls  # compared before the task is sent
+        state.observed.append(argv)
+        started_on = json.loads((tmp_path / "data" / "settings.json").read_text(encoding="utf-8"))
+        settings = {**run_profile.expected_view(started_on, kwargs["env"]), **state.served}
+        answers = {"/api/health": {"runtime_version": "7.14.8"}, "/api/settings": settings,
+                   "/api/extensions": {"skills": []},
+                   "/api/state": state_of(settings)}
+        with mock.patch.dict(os.environ, kwargs["env"], clear=True), \
+                mock.patch.object(run_profile, "_get", lambda _url, path, _timeout: dict(answers[path])), \
+                mock.patch("ouroboros.server_process.serves_data_root",
+                           lambda _url, root: root == tmp_path / "data"):
+            return SimpleNamespace(returncode=run_profile.main(argv[3:]), stdout="", stderr="refused: fixture")
+
+    monkeypatch.setattr(adapter.subprocess, "run", run_process)
     monkeypatch.setattr(adapter, "_spawn", spawn)
     monkeypatch.setattr(adapter, "_http_json", http)
     monkeypatch.setattr(adapter, "_terminate", lambda *a: calls.append("terminate"))
@@ -158,6 +187,40 @@ def test_setup_timeout_is_infrastructure_without_a_solve_attempt(agent_episode):
     assert summary["infra_failed"] is True
     assert summary["task_submission_started"] is False
     assert summary["model_activity_observed"] is False
+
+
+def test_review_delivery_cli_keeps_task_mcp_and_immutable_template():
+    from devtools.benchmarks.cowork_bench.run_cowork_bench import SETTINGS_TEMPLATE, compile_profile, parse_args
+
+    before = SETTINGS_TEMPLATE.read_bytes()
+    import json
+
+    for selection, expected in (([], "native"), (["--review-delivery", "packet"], "packet")):
+        settings, actor, source = compile_profile(json.loads(before), parse_args(selection))
+        assert settings["MCP_ENABLED"] is True and not settings.get("MCP_SERVERS")
+        assert {seat["delivery"] for seat in actor["review_pool"]} == {expected}
+        if selection:
+            assert "--review-delivery packet" in source["deviations"]["OUROBOROS_SUBAGENTS"]["reason"]
+    assert SETTINGS_TEMPLATE.read_bytes() == before
+
+
+def test_the_task_waits_for_a_server_that_serves_its_settings_file(agent_episode):
+    agent_episode.run()
+    [argv] = agent_episode.observed
+    assert argv[argv.index("--url") + 1] == f"http://127.0.0.1:{agent_episode.config['server_port']}"
+    seen = json.loads((agent_episode.dump / "server_observation.json").read_text(encoding="utf-8"))
+    assert (seen["available"], seen["serves_expected_data_root"], seen["refuse"]) == (True, True, [])
+    assert "POST" in agent_episode.calls
+
+
+def test_a_server_with_other_settings_gets_no_task(agent_episode):
+    agent_episode.served = {"OUROBOROS_SAFETY_MODE": "off"}
+    summary = agent_episode.run()
+    assert "POST" not in agent_episode.calls
+    assert (summary["adapter_stage"], summary["reason_code"]) == ("server", "server_settings_refused")
+    assert summary["infra_failed"] is True and summary["task_submission_started"] is False
+    seen = json.loads((agent_episode.dump / "server_observation.json").read_text(encoding="utf-8"))
+    assert seen["refuse"] == ["OUROBOROS_SAFETY_MODE"]
 
 
 @pytest.mark.parametrize("partial", [{"status": "running", "prompt_tokens": 100}, {"status": "running"}])
@@ -344,6 +407,7 @@ raise AssertionError("the fixture should exit before terminal export")
         assert [row["round"] for row in map(json.loads, text.splitlines())] == [1, 2]
         assert "fixture-secret-must-not-leave-runtime" not in text
         assert "***REDACTED***" in text
+    assert "fixture-secret-must-not-leave-runtime" not in (dump / "server_observation.json").read_text(encoding="utf-8")
     assert not list(dump.rglob("settings.json"))
     assert (peer / "events.jsonl").read_text(encoding="utf-8") == "unchanged\n"
 

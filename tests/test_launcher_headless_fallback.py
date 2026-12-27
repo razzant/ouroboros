@@ -567,8 +567,7 @@ def test_headless_signal_handler_only_sets_event(monkeypatch):
 
 
 def test_headless_first_run_onboarding_opens_no_window(monkeypatch, capsys):
-    """Browser fallback is UNCHANGED by the server-first reordering: no setup
-    window is opened, the owner is told onboarding lives in the browser, and the
+    """Browser fallback: no window is opened, the owner is told onboarding lives in the browser, and the
     caller continues (the blocking /api/onboarding overlay is the surface)."""
     from ouroboros import launcher_onboarding
 
@@ -576,12 +575,7 @@ def test_headless_first_run_onboarding_opens_no_window(monkeypatch, capsys):
     # passing test proves the headless path never touches webview.
     monkeypatch.setitem(sys.modules, "webview", None)
 
-    outcome = launcher_onboarding.present_first_run_onboarding(
-        {}, 1, headless=True,
-        open_external_url=lambda url: pytest.fail("headless setup opened a link"),
-    )
-
-    assert outcome == {"saved": False, "restart_required": False}
+    assert launcher_onboarding.first_run_page({}, 1, headless=True) is launcher_onboarding.MAIN_FACE
     assert "browser" in capsys.readouterr().out
 
 

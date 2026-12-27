@@ -9,8 +9,12 @@ from ouroboros.delegate_continuation import bind_continuation
 from ouroboros.delegate_custody_reconcile import retire_registrations
 from ouroboros.owner_continue import binding_sha
 from tests._bound_registration import ROOT, STORE, BoundRegistry, owner_facts
+from tests._review_registration_shared import _review_once, registered_review as __registered_review
+from tests._review_session_route_shared import fake_route as __fake_route
 from tests._store_shared import seed_result, unreadable_result
 from tests.test_delegate_workspace_hold import w, x, _owned_gateway_uses_each_test_transport  # noqa: F401
+
+fake_route, registered_review = __fake_route, __registered_review  # fixtures named by test parameters, without an F811
 
 
 class Gateway(BoundRegistry):
@@ -47,9 +51,16 @@ def seed(root, *, task_id='owner', root_task_id='', source='', project='project'
     return row
 
 
-def settle(root, gateway, row):
+def settle(root, gateway, row, *, collect=True):
     assert custody.settle_run(root, gateway, row, {'summary': {
         'state': 'cancelled', 'spendUsd': 0, 'spendEstimated': False}})['settled']
+    if collect:
+        collected(root, gateway, row.run_id)
+
+
+def collected(root, gateway, run_id):
+    """The body's collector took its turn at the settled run's answer, as it does within a tick."""
+    delegate_collection.collect_terminal(root, run_id, gateway=gateway)
 
 
 def sweep(root, gateway, live, handles=()):
@@ -60,8 +71,7 @@ def sweep(root, gateway, live, handles=()):
     retire_registrations(root, lambda: (live, set(handles)), gateway_factory=lambda: gateway)
 
 
-@pytest.mark.parametrize('check', ['first', 'final'])
-def test_busy_workspace_read_keeps_the_ordinary_duty_without_a_failed_release(tmp_path, monkeypatch, check):
+def test_a_busy_store_under_the_last_hold_keeps_the_ordinary_duty_without_a_failed_release(tmp_path, monkeypatch):
     from contextlib import closing, contextmanager
 
     from ouroboros import delegate_custody_current as current, delegate_workspace_hold as hold, store
@@ -81,9 +91,10 @@ def test_busy_workspace_read_keeps_the_ordinary_duty_without_a_failed_release(tm
     @contextmanager
     def workspace_lock(root, engine, *, timeout_sec=None):
         with lock(root, engine, timeout_sec=timeout_sec):
-            if not blocked and (timeout_sec == 0) == (check == 'final'):
+            if not blocked:
+                assert timeout_sec == 0, 'the one hold of a release never waits'
                 with closing(exclusive_hold(store.store_path(root), wait_sec=0)) as blocker:
-                    blocked.append(check)
+                    blocked.append(True)
                     try:
                         yield
                     finally:
@@ -94,7 +105,7 @@ def test_busy_workspace_read_keeps_the_ordinary_duty_without_a_failed_release(tm
     monkeypatch.setattr(hold, 'workspace_lock', workspace_lock)
     with project_retirement_lock(tmp_path, row.project_id, engine=row):
         outcome = custody.retire_registration_locked(tmp_path, gateway, row, live_task_ids=set())
-    assert blocked == [check] and not gateway.removed
+    assert blocked == [True] and not gateway.removed
     assert outcome == (False, 'registration_store_busy')
     assert current.run(tmp_path, row.run_id).project_owned
     assert not _rows(tmp_path, custody.PROJECT_RETIRE_FAILED)
@@ -243,14 +254,81 @@ def test_unknown_authority_or_reserved_owner_keeps_registration(tmp_path, monkey
     assert custody.replay(tmp_path)['run'].project_owned
 
 
-@pytest.mark.parametrize('invocation,path_fact', [
-    ('inv-a', 'different'), ('', 'different'), ('inv-a', 'same'), ('inv-a', 'folderless'),
-    ('inv-a', 'missing'), ('inv-a', 'unreadable'),
-])
-def test_reserved_handle_keeps_only_its_registration_until_released(tmp_path, invocation, path_fact):
-    """A reservation keeps its run and any workspace it may be using, not every project in the store."""
-    from ouroboros import delegate_custody_current as current, delegate_workspace_hold as hold, store
-    from ouroboros.observability import write_blob
+@pytest.mark.parametrize('adopter', [False, True])
+@pytest.mark.parametrize('read, released', [('not_yet', False), ('transient', False), ('older_final', False),
+                                            ('final', True), ('whole', True), ('final_beside_a_passing_failure', True),
+                                            ('saved_final_gone', True)])
+def test_an_ended_run_whose_answer_is_still_to_be_read_keeps_its_registration(tmp_path, read, released, adopter):
+    """An ordinary run settled, its task line over: even a short final may have an earlier part that only the collector's
+    read returns, and after a release there is nothing left to read. The registration stays until the answer is kept here
+    or that read ended for good; an end that belongs to an earlier final says nothing about this one. What failed beside
+    the output, or before the collector got to it, never keeps the registration for ever."""
+    from ouroboros import delegate_capture_attempt as capture, delegate_custody_current as current
+
+    gateway = Gateway()
+    row = seed(tmp_path)
+    if adopter:  # another task's run under the same registration: not its creator
+        settle(tmp_path, gateway, row)
+        row = custody.RunCustody(run_id='adopter', task_id='owner', project_id='project', daemon_store_id=STORE,
+                                 ledger_root=str(tmp_path), route_id='route', model='model')
+        assert custody.record_started(tmp_path, row, shape={'access': 'readonly', 'mode': 'ask'})
+    result(tmp_path, 'owner')
+
+    def ended(text):
+        return custody.settle_run(tmp_path, gateway, row, {
+            'summary': {'state': 'succeeded', 'spendUsd': 0, 'spendEstimated': False},
+            'primaryOutput': {'path': 'final/answer.md', 'text': text, 'bytes': len(text), 'truncated': False}})
+
+    assert ended('the end')['settled']
+    if read not in ('not_yet', 'whole'):
+        entry = current.run(tmp_path, row.run_id)
+        output = {} if read == 'saved_final_gone' else {'terminal_sha': entry.terminal_source['sha256'], 'generation': 'body',
+                                                        'retry': 'transient' if read == 'transient' else 'changed_input'}
+        assert capture.record_attempt(tmp_path, entry, output=output, generation='body',
+                                      retry='changed_input' if read in ('final', 'older_final') else 'transient')
+    if read == 'older_final':
+        ended('another end')
+    if read == 'whole':
+        collected(tmp_path, gateway, row.run_id)
+    sweep(tmp_path, gateway, set())
+    assert gateway.removed == (['project'] if released else [])
+
+
+@pytest.mark.parametrize('engine', ['gone', 'away'])
+def test_a_vanished_final_ends_the_wait_only_once_the_engine_has_no_such_run(tmp_path, engine):
+    """The first read of the answer failed for a passing reason; later the saved final itself is gone. While the engine
+    cannot be asked its run may still hold the answer, and the registration stays. Once the engine says that it has no
+    such run, nothing is left to wait for."""
+    from ouroboros import delegate_capture_attempt as capture, delegate_custody_current as current
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from tests._shared import run_absent_in
+
+    class Unread(Gateway):
+        def get_run(self, run_id, **_kw):
+            raise run_absent_in(STORE) if engine == 'gone' else ClaudexorUnavailable('daemon_unreachable', 'away')
+
+    gateway = Unread()
+    row = seed(tmp_path)
+    result(tmp_path, 'owner')
+    settle(tmp_path, gateway, row, collect=False)
+    entry = current.run(tmp_path, 'run')
+    assert capture.record_attempt(tmp_path, entry, generation='body', retry='transient', output={
+        'terminal_sha': entry.terminal_source['sha256'], 'generation': 'body', 'retry': 'transient'})
+    sweep(tmp_path, gateway, set())
+    assert gateway.removed == []
+    [saved] = [path for path in tmp_path.rglob('*') if path.is_file() and 'delegated-terminal-run' in path.name]
+    saved.unlink()
+    delegate_collection.collect_terminal(tmp_path, 'run', gateway=gateway, generation='next body', background=True)
+    assert ('output' in current.run(tmp_path, 'run').collection_attempt) is (engine == 'away')
+    sweep(tmp_path, gateway, set())
+    assert gateway.removed == (['project'] if engine == 'gone' else [])
+
+
+@pytest.mark.parametrize('invocation', ['inv-a', ''])
+def test_reserved_handle_keeps_only_its_registration_until_released(tmp_path, invocation):
+    """A reservation keeps its ended run's own registration, not every project in the store: another project's
+    registration of the very folder that run worked in goes."""
+    from ouroboros import delegate_custody_current as current, store
 
     roots = {'project-a': ROOT + '-a', 'project-b': ROOT + '-b'}
 
@@ -264,53 +342,23 @@ def test_reserved_handle_keeps_only_its_registration_until_released(tmp_path, in
 
     gateway = TwoRegistrations()
     root_a, root_b = roots.values()
-    gateway.aliases = {root_b + '-alias': root_b}
-    start = {'task_id': 'owner', 'project_id': 'project-a', 'invocation_id': 'inv-a', 'daemon_store_id': STORE}
-    body = {'prompt': 'Work', 'scope': {'kind': 'project', 'root': root_a},
-            'execution': {'workspaceRoot': root_b + '-alias' if path_fact == 'same' else root_a}}
-    if path_fact == 'unreadable':
-        ref = write_blob(tmp_path / 'retained', body, kind='json')
-        assert custody.emit(tmp_path, custody.START_REQUESTED, {**start, 'request_ref': ref})
-    elif path_fact != 'missing':
-        assert custody.record_start_requested(tmp_path, **start, request={'prompt': 'Work'}
-                                               if path_fact == 'folderless' else body)
-    assert custody.record_start_requested(tmp_path, task_id='owner', project_id='project-b', invocation_id='inv-b',
-                                          daemon_store_id=STORE, request={'prompt': 'Work',
-                                          'execution': {'workspaceRoot': root_b}})
-    first = seed(tmp_path, run_id='run-a', invocation_id='inv-a', project='project-a', registration_root=root_a)
-    second = seed(tmp_path, run_id='run-b', invocation_id='inv-b', project='project-b', registration_root=root_b)
+    for name, root, folder in (('a', root_a, root_b), ('b', root_b, root_b)):
+        assert custody.record_start_requested(tmp_path, task_id='owner', project_id='project-' + name,
+            invocation_id='inv-' + name, daemon_store_id=STORE, request={
+                'prompt': 'Work', 'scope': {'kind': 'project', 'root': root}, 'execution': {'workspaceRoot': folder}})
+    rows = [seed(tmp_path, run_id='run-' + name, invocation_id='inv-' + name, project='project-' + name,
+                 registration_root=root) for name, root in (('a', root_a), ('b', root_b))]
     result(tmp_path, 'owner')
-    for row in (first, second):
+    for row in rows:
         settle(tmp_path, gateway, row)
     with store.open_store(tmp_path, write=False) as txn:
-        assert all(txn.get_row(current.OWED, current.owed_key(pid, {'daemon_store_id': STORE})) is None for pid in roots)
-    recorded = current.run(tmp_path, 'run-a').request_event
-    assert hold._recorded_folders(tmp_path, vars(first), recorded) == {
-        'different': [root_a], 'same': [root_b + '-alias'], 'folderless': [], 'missing': [], 'unreadable': [None],
-    }[path_fact]
-    if path_fact == 'folderless':
-        assert recorded['registration_workspace'] == ''  # known no folder, unlike a missing START
+        assert not txn.set_rows(current.OWED), 'each creator owns its registration by its own run'
     sweep(tmp_path, gateway, set(), {('owner', 'run-a', invocation)})
-    distinct = path_fact in {'different', 'folderless'}
-    assert gateway.removed == (['project-b'] if distinct else [])
-    assert custody.replay(tmp_path)['run-a'].project_owned
-    assert custody.replay(tmp_path)['run-b'].project_owned == (not distinct)
-    assert getattr(gateway, 'asked', []) == {
-        'different': [('project-b', root_a)], 'same': [('project-b', root_b + '-alias')],
-        'folderless': [], 'missing': [], 'unreadable': [],
-    }[path_fact]
+    assert gateway.removed == ['project-b']
+    assert custody.replay(tmp_path)['run-a'].project_owned and not custody.replay(tmp_path)['run-b'].project_owned
     sweep(tmp_path, gateway, set())
     sweep(tmp_path, gateway, set())
-    if path_fact in {'missing', 'unreadable'}:
-        assert gateway.removed == ['project-a'], 'dropping the handle is not proof of the missing workspace'
-        if path_fact == 'missing':
-            return
-        assert write_blob(tmp_path, body, kind='json')['sha256'] == ref['sha256']  # the exact source is readable again
-        sweep(tmp_path, gateway, set())
-        assert gateway.removed == ['project-a', 'project-b']
-    assert sorted(gateway.removed) == ['project-a', 'project-b']
-    if distinct:
-        assert gateway.removed == ['project-b', 'project-a']
+    assert gateway.removed == ['project-b', 'project-a']
 
 
 @pytest.mark.parametrize('handle', [('other', 'run', 'inv'), ('owner', 'run', 'other')])
@@ -358,6 +406,7 @@ def test_no_settlement_finish_or_restart_walks_the_installations_registrations(t
     asked.clear()
     custody.reconcile_task_runs(tmp_path, 'worker', gateway_factory=lambda: gateway)
     assert custody.replay(tmp_path)['run-3'].settled
+    collected(tmp_path, gateway, 'run-3')
     assert asked == [] and gateway.removed == []  # its own is continuable too, so it waits for the duty with the rest
     retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: gateway)
     assert sorted(gateway.removed) == ['project-0', 'project-1', 'project-2', 'project-3']
@@ -383,11 +432,384 @@ def test_the_registration_duty_ends_between_two_duties_and_a_later_pass_finishes
     assert gateway.removed == ['project-0', 'project-1', 'project-2']
 
 
-def test_review_settlement_keeps_immediate_retirement(tmp_path):
+def test_legacy_review_without_an_invocation_keeps_immediate_retirement(tmp_path):
     gateway = Gateway()
     row = seed(tmp_path, source='review_substrate')
     settle(tmp_path, gateway, row)
     assert gateway.removed == ['project']
+
+
+def test_an_addressed_skills_offer_still_holds_when_a_new_job_is_current(tmp_path):
+    from types import SimpleNamespace
+
+    from ouroboros.delegate_registration_policy import _current_skills_continue
+    from ouroboros.review_continuation import continuable_seats
+    from ouroboros.review_ledger import write_record, revise_record
+    from ouroboros.skill_review_runner import _write_review_job, review_job_state_path
+
+    wave, skill, task = 'rl-old-skill', 'test-helper', 'api_skill_review'
+    entry = SimpleNamespace(task_id=task, run_id='stopped-A', request_event={'review_skill': skill, 'review_wave_id': wave})
+    assignment = {'slot_id': 'seat', 'operation_id': 'operation-A'}
+    job = review_job_state_path(tmp_path, skill)
+    _write_review_job(job, {'wave_id': wave})
+    assert _current_skills_continue(tmp_path, entry, assignment), 'the addressed current wave is still publishing'
+    _write_review_job(job, {'wave_id': 'rl-new-skill'})
+    assert not _current_skills_continue(tmp_path, entry, assignment), 'a different job proves nothing about missing A'
+    seat = {'seat_id': 'seat', 'operation_id': 'operation-A', 'requested': {'route': 'agent_session'}, 'status': 'error',
+            'operation_state': 'settled', 'failure_details': {'resumable': {'carriers': ['session']}},
+            'outcome': {'usage_ref': {'delegated_run_id': entry.run_id}}}
+    record = write_record(tmp_path, {'record_id': wave, 'review_wave_id': wave, 'task_id': task, 'surface': 'skill',
+                                     'state': 'settled', 'verdict': {'aggregate': 'QUORUM_FAILED'},
+                                     'subject': {'skill': skill}, 'rows': [seat]})
+    assert [offer['continues_run'] for offer in continuable_seats(record)] == [entry.run_id]
+    assert _current_skills_continue(tmp_path, entry, assignment), 'B cannot revoke the addressable offer from A'
+    revise_record(tmp_path, wave, lambda old: {**old, 'rows': [{**seat, 'status': 'responded'}]})
+    assert not _current_skills_continue(tmp_path, entry, assignment), 'a completed exact seat ends its hold'
+
+
+def test_upgraded_system_review_keeps_its_preexisting_generic_terminal_reader(tmp_path):
+    gateway = Gateway()
+    assert custody.record_start_requested(tmp_path, task_id='owner', invocation_id='legacy-system', project_id='project',
+        daemon_store_id=STORE, source='deep_self_review', request={'prompt': 'Before a review operation was recorded'})
+    row = seed(tmp_path, source='deep_self_review', invocation_id='legacy-system')
+    result(tmp_path, row.task_id)
+    settle(tmp_path, gateway, row, collect=False)
+    custody._CUSTODY.clear()
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: gateway)
+    assert not gateway.removed and not custody.replay(tmp_path)[row.run_id].output_source
+    delegate_collection.collect_terminal(tmp_path, row.run_id, gateway=gateway)
+    settled = custody.replay(tmp_path)[row.run_id]
+    assert not settled.review_owned and settled.output_source and settled.output_complete
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: gateway)
+    assert gateway.removed == ['project']
+
+
+def _review_reader(root, gateway, task, token, *, owns=False, settled=True, max_seconds=0, **window):
+    op = f'op-{token}'
+    assert custody.record_start_requested(root, task_id=task, project_id='project', invocation_id=token,
+        daemon_store_id=STORE, operation_id=op, slot_id=token, surface='result_review', source='review_substrate',
+        request={'prompt': 'Read', **({'maxSeconds': max_seconds} if max_seconds else {})}, **window)
+    facts = owner_facts() if owns else {'daemon_store_id': STORE}
+    row = custody.RunCustody(task_id=task, run_id=token, invocation_id=token, project_id='project',
+        source='review_substrate', route_id='route', project_owned=owns, ledger_root=str(root),
+        max_seconds=max_seconds, **facts)
+    assert custody.record_started(root, row, shape={'max_seconds': max_seconds})
+    if settled:
+        settle(root, gateway, row)
+    return row
+
+
+def _save_review_reader(root, row, *, resumable=False):
+    from dataclasses import asdict
+
+    from ouroboros.observability import persist_call
+    from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
+    from tests._review_session_route_shared import _agent_request, _agent_slot
+
+    token, op = row.invocation_id, f'op-{row.invocation_id}'
+    request = _agent_request(surface='result_review', task_id=row.task_id, retry_key='test-assignment')
+    slot = _agent_slot(slot_id=token)
+    request.reconciliation_identity = review_reconciliation_identity(
+        request, [slot], root_task_id=row.root_task_id or row.task_id, contract='test-contract')
+    assignment = review_operation_binding(request, slot, op)
+    persist_call(root, task_id=row.task_id, call_id=f'{op}_prompt', call_type='test_review_prompt',
+                 manifest={'review_operation_binding': assignment}, payload={'request': asdict(request), 'slot': asdict(slot)})
+    binding = {**assignment, 'pending_invocation_id': token}
+    outcome = {'operation_state': 'settled', 'recovery_binding': binding, 'operation_id': op, 'slot_id': token}
+    if resumable:
+        outcome['failure_details'] = {'resumable': {'cause': 'test_stop', 'carriers': ['session']}}
+    persist_call(root, task_id=row.task_id, call_id=f'{op}_response', call_type='test_review_response',
+                 manifest={'producer_complete': True, 'review_operation_binding': binding},
+                 payload={'producer_outcome': outcome, 'usage': {'delegated_run_id': row.run_id},
+                          'message': {'session_transcript': 'complete retained evidence'}})
+
+
+def test_settled_review_sharers_keep_the_creator_until_their_reads_end(tmp_path, monkeypatch):
+    from ouroboros import review_state
+
+    gateway = Gateway()
+    owner = _review_reader(tmp_path, gateway, 'owner', 'first', owns=True)
+    readers = [_review_reader(tmp_path, gateway, task, f'{task}-seat') for task in ('b', 'c', 'd')]
+    for reader in readers:
+        result(tmp_path, reader.task_id)
+    for reader in (owner, *readers[:-1]):
+        _save_review_reader(tmp_path, reader)
+    custody.retire_project(tmp_path, gateway, owner)
+    assert not gateway.removed
+    # The last adopter's own output is due even after the author and other readers have finished.
+    calls = _counting_full_reads(monkeypatch)
+    loads, load = [], review_state._load_state_unlocked
+
+    def counted(*a, **kw):
+        loads.append(1)
+        return load(*a, **kw)
+
+    monkeypatch.setattr(review_state, '_load_state_unlocked', counted)
+    sweep(tmp_path, gateway, set())
+    assert not gateway.removed and len(calls) == 1 and len(loads) <= 1
+    _save_review_reader(tmp_path, readers[-1])
+    sweep(tmp_path, gateway, set())
+    sweep(tmp_path, gateway, set())
+    assert gateway.removed == ['project'] and len(loads) <= 2
+
+
+def _absent(store=STORE):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    error = ClaudexorUnavailable('http_404', 'no such run', status_code=404)
+    error.problem = {'context': {'storeId': store}} if store else None
+    return error
+
+
+def _one_shot_readers(root, monkeypatch):
+    """One panel's creator and adopter of a registration, both still running."""
+    from ouroboros.tools.review_multi_model import review_request_task_id
+
+    task, gateway = review_request_task_id(None), Gateway()
+    monkeypatch.setattr('ouroboros.claudexor_daemon.read_owned_gateway', lambda: gateway)
+    readers, seats = [], []
+    for token in ('first', 'second'):
+        readers.append(_review_reader(root, gateway, task, token, owns=not readers, settled=False))
+        seats.append({'status': 'responded', 'operation_state': 'settled', 'operation_id': 'op-' + token, 'seat_id': token,
+                      'outcome': {'usage_ref': {'delegated_run_id': token}}})
+    return gateway, readers, seats
+
+
+@pytest.mark.parametrize('missing', [0, 1], ids=['creator', 'adopter'])
+def test_one_shot_absence_does_not_finish_the_other_read(tmp_path, monkeypatch, missing):
+    from scripts.contributor_session_evidence import retire_review_registrations
+
+    gateway, readers, seats = _one_shot_readers(tmp_path, monkeypatch)
+    other = readers[1 - missing]
+    settle(tmp_path, gateway, other)
+    custody.close_absent_run(tmp_path, gateway, readers[missing], 'get_run_absent', absence=_absent())
+    seats[missing].update(status='pending', operation_state='in_flight')
+    record = {'task_id': '', 'state': 'pending', 'rows': seats}
+    retire_review_registrations(tmp_path, record)
+    assert not gateway.removed
+    _save_review_reader(tmp_path, other)
+    retire_review_registrations(tmp_path, {**record, 'state': 'settled', 'rows': seats[1:]})  # no creator in this panel
+    assert not gateway.removed
+    retire_review_registrations(tmp_path, record)
+    assert gateway.removed == ['project']
+
+
+@pytest.mark.parametrize('absent', [True, False], ids=['absent', 'read-missed-lock'])
+def test_one_shot_retries_for_an_adopter_after_the_creators_start_was_refused(tmp_path, monkeypatch, absent):
+    from ouroboros.delegate_custody_current import registration_snapshot
+    from ouroboros.delegate_custody_usage import project_preparation, project_retirement_lock
+    from ouroboros.delegate_registration_policy import retire_after_review_producer
+    from ouroboros.review_session_custody import retire_orphaned_review_registration
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.contributor_session_evidence import retire_review_registrations
+
+    task, gateway = review_request_task_id(None), Gateway()
+    monkeypatch.setattr('ouroboros.claudexor_daemon.read_owned_gateway', lambda: gateway)
+    assert custody.record_start_requested(tmp_path, task_id=task, project_id='project', invocation_id='creator',
+        daemon_store_id=STORE, operation_id='op-creator', slot_id='creator', surface='result_review',
+        source='review_substrate', project_owned=True, request={'prompt': 'Read'})
+    row = _review_reader(tmp_path, gateway, task, 'adopter', settled=False)
+    with project_preparation(tmp_path, row.project_id, row, 'neighbour'):  # a start in preparation: no release now
+        assert not retire_orphaned_review_registration(custody, gateway, tmp_path, row.project_id,
+            definite_refusal=True, reason='refused', invocation_id='creator', task_id=task, slot_id='creator',
+            resolution=owner_facts()['project_resolution'])
+        if absent:
+            custody.close_absent_run(tmp_path, gateway, row, 'get_run_absent', absence=_absent())
+        else:
+            settle(tmp_path, gateway, row)
+    if not absent:
+        _save_review_reader(tmp_path, row)
+        with project_retirement_lock(tmp_path, row.project_id, engine=row):
+            retire_after_review_producer(tmp_path, row.run_id, {})
+    assert registration_snapshot(tmp_path, row.project_id, row)[2]['invocation_id'] == 'creator'
+    adopter = {'seat_id': 'adopter', 'operation_id': 'op-adopter', 'operation_state': 'in_flight' if absent else 'settled',
+               'outcome': {'usage_ref': {'delegated_run_id': row.run_id}}}
+    creator = {'seat_id': 'creator', 'operation_id': 'op-creator', 'operation_state': 'not_dispatched'}
+    record = {'task_id': '', 'state': 'pending' if absent else 'settled', 'rows': [creator, adopter]}
+    retire_review_registrations(tmp_path, {**record, 'rows': [{**creator, 'operation_id': 'other'}, adopter]})
+    assert not gateway.removed
+    retire_review_registrations(tmp_path, record)
+    assert gateway.removed == ['project'] and registration_snapshot(tmp_path, row.project_id, row)[2] is None
+
+
+@pytest.mark.parametrize('reply', ['own', 'foreign', 'unidentified', 'cancelled'])
+def test_one_shot_releases_only_a_proven_absence_while_the_seat_is_pending(tmp_path, registered_review, reply):
+    from ouroboros import review_ledger
+    from ouroboros.delegate_custody_usage import project_preparation
+    from ouroboros.delegate_registration_policy import engine_facts
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.contributor_session_evidence import retire_review_registrations
+    from tests._terminal_answer_pair import B_PATH, meta
+    from tests._usage_store_testing import ledger_rows
+
+    engine, terminal = registered_review, registered_review.get_run
+
+    def read(rid, **kw):
+        if not engine.cancels:
+            return {'lastSeq': 2, 'summary': {'state': 'running', 'id': rid, 'waitingOnUser': True}}
+        if reply == 'cancelled':
+            return terminal(rid, **kw)
+        raise _absent({'own': engine.store_identity, 'foreign': 'other'}.get(reply))
+
+    engine.get_run = read
+    engine.detail['summary']['state'] = 'cancelled'
+    engine.detail['primaryOutput'] = meta(B_PATH, engine.final, engine.final[:8])
+    with project_preparation(tmp_path, 'proj-new', engine_facts(engine), 'neighbour'):  # no release at the close itself
+        request, slot, actor = _review_once(tmp_path, review_request_task_id(None))
+    record = review_ledger.build_wave_record({'triad_raw': [actor]}, surface='change').to_dict()
+    [seat] = record['rows']
+    assert record['state'] == 'pending' and seat['operation_state'] == 'in_flight'
+    assert not actor['quorum_contribution'] and engine.cancels and not engine.removals
+    for other in ({'operation_id': 'other'}, {'seat_id': 'other'}):
+        retire_review_registrations(tmp_path, {**record, 'rows': [{**seat, **other}]})
+    assert not engine.removals
+    retire_review_registrations(tmp_path, record)
+    retire_review_registrations(tmp_path, record)
+    row = custody.replay(tmp_path)['run-1']
+    assert engine.removals == (['proj-new'] if reply == 'own' else [])
+    assert row.project_owned == (reply != 'own') and bool(row.closed_absent_store_id) == (reply == 'own')
+    assert row.settled == (reply in ('own', 'cancelled')) and row.ledger_recorded == (reply == 'cancelled')
+    assert bool(ledger_rows(tmp_path)) == (reply == 'cancelled')
+    if reply == 'cancelled':
+        recovered, fact = _collect_pending_row(tmp_path, request, slot, actor, None, {})
+        assert fact == 'collected' and not recovered.quorum_contribution
+        assert recovered.usage['partial_output']['text'] == engine.final and not engine.removals
+    assert len(engine.start_requests) == 1
+
+
+def test_last_reader_missed_the_lock_after_the_first_saw_it_pending(tmp_path, monkeypatch):
+    from ouroboros import delegate_registration_policy as policy
+    from scripts.contributor_session_evidence import retire_review_registrations
+
+    gateway, readers, seats = _one_shot_readers(tmp_path, monkeypatch)
+    for row in readers:
+        settle(tmp_path, gateway, row)
+    observe = policy.registration_use
+
+    def competing_read(*args, **kwargs):
+        use = observe(*args, **kwargs)
+        monkeypatch.setattr(policy, 'registration_use', observe)
+        assert use.in_use
+        _save_review_reader(tmp_path, readers[1])
+        policy.retire_after_review_producer(tmp_path, readers[1].run_id, {})
+        return use
+
+    monkeypatch.setattr(policy, 'registration_use', competing_read)
+    _save_review_reader(tmp_path, readers[0])
+    policy.retire_after_review_producer(tmp_path, readers[0].run_id, {})
+    assert not gateway.removed
+    retire_review_registrations(tmp_path, {'task_id': '', 'state': 'settled', 'rows': seats})
+    assert gateway.removed == ['project']
+
+
+@pytest.mark.parametrize('second', ['own_store', 'foreign_store', 'unknown_start', 'no_receipt', 'other_seat'])
+def test_one_shot_reaches_its_second_start_by_its_own_receipt(tmp_path, monkeypatch, second):
+    from contextlib import nullcontext
+
+    from ouroboros.delegate_invocation import operation_record
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.observability import persist_call
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.contributor_session_evidence import retire_review_registrations
+
+    task, gateway, foreign = review_request_task_id(None), Gateway(), second == 'foreign_store'
+    monkeypatch.setattr('ouroboros.claudexor_daemon.read_owned_gateway', lambda: gateway)
+    for token in ('refused', 'sent'):
+        assert custody.record_start_requested(tmp_path, task_id=task, project_id='project', invocation_id=token,
+            daemon_store_id=STORE, operation_id='op', slot_id='seat', surface='multi_model_review',
+            source='review_substrate', request={'prompt': 'Read'})
+        if token == 'refused':
+            custody.emit(tmp_path, custody.START_FAILED, {'invocation_id': token, 'task_id': task, 'definite': True})
+    if second != 'unknown_start':
+        row = custody.RunCustody(task_id=task, run_id='run', invocation_id='sent', project_id='project',
+            source='review_substrate', route_id='route', project_owned=True, ledger_root=str(tmp_path), **owner_facts())
+        assert custody.record_started(tmp_path, row)
+        absence = ClaudexorUnavailable('run_not_found', 'missing', status_code=404)
+        absence.problem = {'context': {'storeId': 'foreign' if foreign else STORE}}
+        with monkeypatch.context() as crash:  # The durable close survived; its immediate release did not.
+            crash.setattr(custody, 'retire_project', lambda *a, **k: '')
+            with pytest.raises(ClaudexorUnavailable, match='owning store') if foreign else nullcontext():
+                custody.close_absent_run(tmp_path, gateway, row, 'missing', absence=absence)
+        custody._CUSTODY.clear()
+        saved = custody.replay(tmp_path)['run']
+        assert saved.project_owned and bool(saved.closed_absent_store_id) is not foreign
+    assert operation_record(tmp_path, 'op', 'seat')['state'] == 'failed_definite'
+    if second != 'no_receipt':
+        binding = {'task_id': task, 'slot_id': 'other' if second == 'other_seat' else 'seat',
+                   'operation_id': 'op', 'pending_invocation_id': 'sent'}
+        persist_call(tmp_path, task_id=task, call_id='op_error', call_type='test_review_error', payload={'error': 'lost'},
+                     manifest={'review_operation_binding': binding, 'producer_complete': True})
+    seat = {'operation_id': 'op', 'seat_id': 'seat', 'operation_state': 'in_flight'}
+    retire_review_registrations(tmp_path, {'state': 'pending', 'rows': [seat]})
+    assert gateway.removed == (['project'] if second == 'own_store' else [])
+
+
+@pytest.mark.parametrize('task', ['api_skill_review', 'marketplace_install'])
+def test_manual_stop_read_outlives_the_buyer_not_its_duty(tmp_path, task):
+    from ouroboros import review_state
+
+    gateway = Gateway()
+    row = seed(tmp_path, task_id=task, source='review_substrate', invocation_id='seat')
+    settle(tmp_path, gateway, row)
+    assert not gateway.removed
+    # The stop's run is settled, and the obligation writer has not yet pinned the roster.
+    attempt = review_state.CommitAttemptRecord(ts='2026-01-02T03:04:05Z', commit_message='', status='blocked',
+        task_id=task, paid=True, review_retry_key='wave', late_result_pending=True,
+        triad_raw_results=[{'operation_id': 'op', 'operation_state': 'settled',
+                            'usage': {'partial_output': {'retry': 'transient'}}}])
+    state = review_state.AdvisoryReviewState(attempts=[attempt])
+    review_state.save_state(tmp_path, state)
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: pytest.fail('attached while held'))
+    attempt.late_result_pending = False
+    review_state.save_state(tmp_path, state)
+    sweep(tmp_path, gateway, set())
+    assert not gateway.removed  # A cleared duty is not proof that an unread producer answer can be released.
+
+
+@pytest.mark.parametrize('recorded_end', [False, True], ids=['run-clock', 'sooner-start-clock'])
+def test_saved_stopped_review_holds_a_finite_original_continue_window(tmp_path, monkeypatch, recorded_end):
+    from datetime import timedelta
+
+    from ouroboros import deadline_utils
+    from ouroboros.deadline_utils import parse_deadline_ts
+
+    gateway = Gateway()
+    recorded = deadline_utils.utc_now() + timedelta(seconds=60)
+    row = _review_reader(tmp_path, gateway, 'owner', 'first', owns=True, max_seconds=120,
+                         **({'generation_end_at': recorded.isoformat()} if recorded_end else {}))
+    _save_review_reader(tmp_path, row, resumable=True)
+    result(tmp_path, row.task_id)
+    started = parse_deadline_ts(custody.replay(tmp_path)[row.run_id].started_ts)
+    monkeypatch.setattr(deadline_utils, 'utc_now', lambda: started + timedelta(seconds=15))
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: gateway)
+    assert not gateway.removed
+    ended = recorded if recorded_end else started + timedelta(seconds=120)
+    monkeypatch.setattr(deadline_utils, 'utc_now', lambda: ended + timedelta(seconds=1))
+    retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: gateway)
+    assert gateway.removed == ['project']
+
+
+def test_bound_readonly_review_successor_ends_only_the_predecessors_continue_hold(tmp_path):
+    from ouroboros.delegate_registration_policy import review_use
+
+    gateway = Gateway()
+    prior = _review_reader(tmp_path, gateway, 'owner', 'first', owns=True, max_seconds=120)
+    _save_review_reader(tmp_path, prior, resumable=True)
+    def first():
+        return custody.replay(tmp_path)[prior.run_id]
+
+    assert review_use(tmp_path, first()) == 'owed'
+    assert custody.record_start_requested(tmp_path, task_id=prior.task_id, invocation_id='next',
+        daemon_store_id=STORE, operation_id='next-op', slot_id='first', surface='result_review', source='review_substrate',
+        continuation_of=prior.run_id, request={'prompt': 'Continue'})
+    assert review_use(tmp_path, first()) == 'owed'  # A request alone can still be unsent/unknown.
+    successor = custody.RunCustody(task_id=prior.task_id, run_id='next-run', invocation_id='next',
+        daemon_store_id=STORE, source='review_substrate', continuation_of=prior.run_id, route_id='route', ledger_root=str(tmp_path))
+    assert custody.record_started(tmp_path, successor, shape={'access': 'readonly', 'mode': 'ask'})
+    assert custody.record_started(tmp_path, prior, shape={'access': 'readonly', 'mode': 'ask'})  # a STARTED replay may arrive after its successor
+    assert first().review_successor == successor.run_id and review_use(tmp_path, first()) == ''
+    assert not first().superseded_by and not first().patch_disposed
 
 
 def _counting_full_reads(monkeypatch):
@@ -470,13 +892,12 @@ def test_a_registrations_gates_hold_out_a_continue_of_every_work_they_name(tmp_p
     assert free() == [True, True]
 
 
-@pytest.mark.parametrize('path', ['direct-before-observe', 'direct-before-gate',
-                                  'custody-alias-before-gate', 'historical-alias-before-gate',
-                                  'historical-direct-before-gate', 'historical-child-root-before-gate'])
+@pytest.mark.parametrize('path', ['direct-before-gate', 'historical-direct-before-gate',
+                                  'historical-child-root-before-gate'])
 @pytest.mark.parametrize('press', [False, True], ids=['offer-only', 'admitted'])
 def test_late_owner_continue_is_not_an_author_stop_offer(request, monkeypatch, path, press):
     """A real Continue is already queued, but has not published a START or used the engine."""
-    from ouroboros import delegate_continuation, delegate_workspace_hold as hold, owner_keep, store
+    from ouroboros import delegate_continuation, owner_keep, store
     from ouroboros.delegate_custody_current import run as custody_run
     from ouroboros.delegate_continuation import still_continuable
     from ouroboros.owner_continue import continuation_offer, recorded_continuation
@@ -487,14 +908,13 @@ def test_late_owner_continue_is_not_an_author_stop_offer(request, monkeypatch, p
     from tests._budget_pause_exact_helpers import _install_queue
     from tests._owner_continue_helpers import NONCE, _running_predecessor
     from tests.test_continue_author_stop import STOP_AXES
-    from tests.test_delegate_workspace_hold import X, _ended, _owed, _rows, _sweep, _walked
+    from tests.test_delegate_workspace_hold import X, _owed, _rows, _sweep, _walked
 
     historical = path.startswith('historical')
     env = request.getfixturevalue('w' if historical else 'x')
     if historical:
         folder, retire = _walked(env)
-        env.root_x, env.alias = str(folder), str(folder.with_name('alias'))
-        env.engine.aliases = {env.alias: env.root_x}
+        env.root_x = str(folder)
         (folder / 'work.txt').write_text('kept', encoding='utf-8')
     else:
         def retire():
@@ -512,11 +932,7 @@ def test_late_owner_continue_is_not_an_author_stop_offer(request, monkeypatch, p
         seed_result(root, task, {**load_task_result(root, task), 'status': 'completed',
                                  'reason_code': 'final_message', 'outcome_axes': STOP_AXES})
 
-    if '-alias-' in path:
-        owner = pred = 'pred-alias'
-        _ended(env, pred, env.alias, 'run-alias', end=author_stop)
-        row = custody_run(env.root, 'run-alias')
-    elif historical:
+    if historical:
         row = custody_run(env.root, 'run-q')
     else:
         row = custody.RunCustody(run_id='run-owner', task_id=owner, project_id=X,
@@ -525,8 +941,7 @@ def test_late_owner_continue_is_not_an_author_stop_offer(request, monkeypatch, p
         row.task_id, row.root_task_id = owner, pred
         with store.open_store(env.root, write=True) as txn:
             txn.put_custody(row.run_id, vars(row), state='closed')
-    if '-alias-' not in path:
-        author_stop(env.root, pred)
+    author_stop(env.root, pred)
     assert continuation_offer(load_task_result(env.root, pred), pred)['eligible']
     assert not still_continuable(env.root, row, set()), 'an offer alone does not retain the registration'
 
@@ -554,32 +969,21 @@ def test_late_owner_continue_is_not_an_author_stop_offer(request, monkeypatch, p
                 return verdict
 
             patch.setattr(delegate_continuation, 'still_continuable', observe_authority)
-        if path.endswith('observe'):
-            observe = hold.FolderView.observe
+        gate = owner_keep.gate
 
-            def after_direct(view):
-                if view.project_id == X:
-                    late()
-                return observe(view)
+        def before_gate(root, task_id, **kw):
+            if task_id == pred:
+                late()
+            return gate(root, task_id, **kw)
 
-            patch.setattr(hold.FolderView, 'observe', after_direct)
-        else:
-            gate = owner_keep.gate
-
-            def before_gate(root, task_id, **kw):
-                if task_id == pred:
-                    late()
-                return gate(root, task_id, **kw)
-
-            patch.setattr(owner_keep, 'gate', before_gate)
+        patch.setattr(owner_keep, 'gate', before_gate)
         first = retire()
     assert fired == [True], 'test reached the selected release boundary'
     if press:
         sid, = admitted
         assert not env.engine.deletes and env.engine.registered_root(X) == env.root_x, first
         if historical:
-            expected = ('workspace_wait', 'run_unsettled') if '-alias-' in path else ('held', 'continuable')
-            assert first == expected and reproved == [(True, True)], (first, reproved)
+            assert first == ('held', 'continuable') and reproved == [(True, True)], (first, reproved)
         else:
             assert _owed(env.root) == [X]
         assert still_continuable(env.root, row, set()), 'the actual successor holds'
@@ -613,7 +1017,7 @@ def test_a_project_with_many_settled_adopters_leaves_other_starts_free(w, monkey
     use_journal(monkeypatch, 'PERSIST')
     _bound_real_lock_wait(monkeypatch)
     monkeypatch.setenv('OUROBOROS_REVIEW_SESSION_ROUTE', 'some-route=weak-model:low')
-    engine = w.use(_SlowEngine(''))
+    engine = w.use(_SlowEngine(slow=False))
     folder, _ = _walked(w)
     (w.root / 'Other').mkdir()
     artifact = folder / 'work.txt'

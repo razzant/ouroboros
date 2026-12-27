@@ -152,40 +152,28 @@ def test_old_custody_upsert_invalidates_columns_in_its_own_transaction(tmp_path)
             "new", 1, seq + 1)
 
 
-def _workspace_holds(root, project_id, folder):
-    """A release's reading of its folder's uses (``remove_custody_registration``): observed outside the route's lock
-    and read again under it (``FolderView``), the word on each folder after it (equal to the root here: no engine is
-    asked), the verdict under it."""
-    from ouroboros.delegate_workspace_hold import MOVED, FolderView, ask_folders, judged, workspace_lock
+def _own_runs(root, project_id):
+    """A release's reading of its registration's own runs (``registration_use``)."""
+    from ouroboros.delegate_custody_current import registration_observation
 
-    view = FolderView(root, project_id, folder, {}, live_task_ids=set())
-    view.observe()
-    with workspace_lock(root, {}):
-        uses = view.final()
-    assert uses is not None and uses is not MOVED, uses
-    answers = {}
-    ask_folders(None, project_id, folder, {}, uses, answers, exhaustive=True)
-    with workspace_lock(root, {}):
-        return judged(root, uses, answers, live_task_ids=set())
+    return set(registration_observation(root, project_id, {})[0])
 
 
-def test_workspace_lookup_keeps_legacy_users_during_backfill(tmp_path):
+def test_an_older_writers_work_folder_is_derived_again_by_the_backfill(tmp_path):
+    """Only an earlier body's releases read the column, after a rollback: it must find its own rows and ours alike."""
     folder = str(tmp_path / "q")
     run = {"run_id": "ended", "project_id": "p", "task_id": "legacy", "settled": True, "source": "review_substrate"}
+    read = "SELECT registration_workspace FROM custody_runs"
     with store.open_store(tmp_path, write=True) as txn:
         txn.put_custody("ended", run, state="closed")
-        assert txn.conn.execute("SELECT registration_workspace FROM custody_runs").fetchone()[0] == ""
+        assert txn.conn.execute(read).fetchone()[0] == ""
         older = {**run, "request_event": {"request": {"execution": {"workspaceRoot": folder}}}}
         # A v12 UPSERT advances the old sequence but does not assign the workspace projection.
         txn.conn.execute("UPDATE custody_runs SET facts=?, write_seq=write_seq+1 WHERE run_id='ended'", (json.dumps(older),))
-        assert txn.conn.execute("SELECT registration_workspace FROM custody_runs").fetchone()[0] is None
-
-    for derived in (False, True):
-        if derived:
-            assert hot.run_hot_facts(tmp_path)["state"] == "done"
-            with store.open_store(tmp_path, write=False) as txn:
-                assert txn.conn.execute("SELECT registration_workspace FROM custody_runs").fetchone()[0] == folder
-        assert _workspace_holds(tmp_path, "q", folder) == (False, {"legacy"})
+        assert txn.conn.execute(read).fetchone()[0] is None
+    assert hot.run_hot_facts(tmp_path)["state"] == "done"
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.conn.execute(read).fetchone()[0] == folder
 
 
 def _drop_workspace_projection(txn):
@@ -196,10 +184,10 @@ def _drop_workspace_projection(txn):
 
 
 @pytest.mark.parametrize("version", [5, 11, 12])
-def test_workspace_lookup_reads_a_store_the_boot_has_not_upgraded(tmp_path, monkeypatch, version):
+def test_a_release_reads_a_store_the_boot_has_not_upgraded(tmp_path, monkeypatch, version):
     """A drive still at ``schema_version < WORKSPACE_VERSION`` (boot upgrades the root in place; a child waits
-    for its first writer) has no ``registration_workspace`` column or partial index: the passive lookup reads its
-    rows without DDL and still holds the registration — never a StoreError from the index it cannot name."""
+    for its first writer) has no ``registration_workspace`` column or partial index: a release reads its registration's
+    own runs without DDL — never a StoreError from the index it cannot name."""
     from ouroboros.store_import import upgrade_current_schema
 
     folder = str(tmp_path / "q")
@@ -231,7 +219,7 @@ def test_workspace_lookup_reads_a_store_the_boot_has_not_upgraded(tmp_path, monk
     with store.open_store(tmp_path, write=False) as txn:
         assert txn.meta("schema_version") == version
         assert "registration_workspace" not in [each[1] for each in txn.conn.execute("PRAGMA table_info(custody_runs)")]
-    assert _workspace_holds(tmp_path, "releasing", folder) == (False, {"legacy"})
+    assert _own_runs(tmp_path, "p") == {"old"}
     with store.open_store(tmp_path, write=False) as txn:
         assert txn.meta("schema_version") == version, "the passive read ran no schema upgrade"
         assert "registration_workspace" not in {record["name"] for record in txn.conn.execute("PRAGMA table_info(custody_runs)")}
@@ -242,7 +230,7 @@ def test_workspace_lookup_reads_a_store_the_boot_has_not_upgraded(tmp_path, monk
         assert txn.meta("schema_version") == store.SCHEMA_VERSION >= hot.WORKSPACE_VERSION > version
         assert txn.row("legacy", "has_payload_offer") == 1 and txn.body_text("legacy") == stored_task
         assert txn.conn.execute("SELECT registration_workspace FROM custody_runs WHERE run_id='old'").fetchone()[0] is None
-    assert _workspace_holds(tmp_path, "releasing", folder) == (False, {"legacy"})
+    assert _own_runs(tmp_path, "p") == {"old"}
 
 
 def _schema_five(root, monkeypatch):

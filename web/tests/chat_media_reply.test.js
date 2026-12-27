@@ -9,13 +9,14 @@ import test from 'node:test';
 import { chatMediaMessageKey, documentMessageKey, stampNodeTimestamp } from '../modules/chat_activity.js';
 import { createChatMedia } from '../modules/chat_media.js';
 import { createChatReplies } from '../modules/chat_reply.js';
-import { excerptBody, readExcerpt } from '../modules/chat_reply_excerpt.js';
+import { bindExcerptAction, excerptBody, readExcerpt } from '../modules/chat_reply_excerpt.js';
 import { createChatRowMenu } from '../modules/chat_row_menu.js';
 import { createRowReceipts } from '../modules/chat_row_receipts.js';
 import { createMessageActions } from '../modules/message_actions.js';
 import { READ_ALOUD, registerReadAloud } from '../modules/read_aloud.js';
 import { frameQueue } from './chat_dom_fixture.js';
 import { installDomDouble } from './dom_double.js';
+import { coverRoom, roomWithFeed } from './helpers/room_cover.js';
 
 const TS = '2026-12-01T10:00:00.000Z';
 const LATER = '2026-12-01T10:00:05.000Z';
@@ -745,7 +746,7 @@ test('a saved card publication can recover an evicted editor once its own text i
     const [editor, copy] = r.feed.children;
     assert.deepEqual([editor.dataset.cardId, copy.dataset.cardPublicationCopy], ['card_lantern', '1']);
     r.media.release(editor); editor.remove();
-    copy.focus(); r.replay(later, 'chat:2', 2);
+    copy.querySelector('.chat-message-reply').focus(); r.replay(later, 'chat:2', 2);
     assert.equal(r.feed.children[0], copy, 'a focused saved row is still the row being read');
     r.doc.body.focus(); r.replay(later, 'chat:2', 2);
     const [recovered] = r.feed.children;
@@ -756,6 +757,52 @@ test('a saved card publication can recover an evicted editor once its own text i
     assert.deepEqual([recovered.dataset.rowWords, r.replies.frameField(), quoted(r.replies.echoRow().reply_to)],
         ['Current survey', { reply_to: later.row_address }, { address: later.row_address, snippet: later.text, author: 'Lantern desk', ts: LATER }],
         'on reopening from saved history, a body already newer than the publication still changes only the editor');
+});
+
+// `text` drawn as the one Text of `body`, its units `from` to `to` selected and standing still: what the quote reads.
+function stillSelection({ doc }, body, text, from, to) {
+    body.textContent = '';
+    body.rect = { left: 20, top: 150, right: 140, bottom: 175, width: 120, height: 25 };
+    const words = Object.assign(doc.createTextNode(text), { nodeType: 3, data: text, length: text.length });
+    body.append(words);
+    const range = { commonAncestorContainer: words, startContainer: words, endContainer: words,
+        startOffset: from, endOffset: to, intersectsNode: (node) => node.contains(words), getClientRects: () => [body.rect],
+        comparePoint(node, offset) {
+            assert.equal(node, words, 'all range boundaries are in the single text node');
+            return offset < this.startOffset ? -1 : offset > this.endOffset ? 1 : 0;
+        } };
+    doc.selection = { isCollapsed: false, anchorNode: words, focusNode: words, rangeCount: 1, getRangeAt: () => range };
+    return range;
+}
+const quoteButton = (doc) => doc.querySelectorAll('.chat-reply-selection-action')[0] || null;
+
+test('no quote button floats over what covers the room, however its selection is heard; uncovered it is offered again', (t) => {
+    const env = installDomDouble();
+    t.after(env.restore);
+    const { doc, el } = env, frames = frameQueue(), { feed, room: root } = roomWithFeed('page active', env);
+    doc.defaultView.requestAnimationFrame = frames.request;
+    doc.defaultView.cancelAnimationFrame = frames.cancel;
+    t.after(frames.drop);
+    doc.body.append(root);
+    feed.rect = { left: 0, top: 50, right: 390, bottom: 670, width: 390, height: 620 };
+    const bubble = el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: ROW('covered') } },
+        el('div', { className: 'message', dataset: { replyBody: '' } }));
+    feed.append(bubble);
+    stillSelection(env, bubble.children[0], 'Compare these two views.', 8, 17);
+    const quote = bindExcerptAction({ feed, present: () => true, choose() {} });
+    doc.emit('selectionchange');
+    assert.equal(quoteButton(doc)?.textContent, 'Reply to quote');
+    coverRoom(root);
+    assert.equal(quoteButton(doc), null, 'it leaves with the cover');
+    doc.emit('selectionchange');
+    quote.refreshFor(bubble);  // the row's save, heard while the room lives on behind the cover
+    frames.flush();
+    assert.equal(quoteButton(doc), null, 'and nothing brings it over the cover');
+    coverRoom(root, false);
+    doc.emit('selectionchange');  // the shell gives the room its selection back
+    assert.ok(quoteButton(doc), 'uncovered, its selection offers the quote again');
+    quote.destroy();
+    assert.deepEqual([quoteButton(doc), root.listenerCount()], [null, 0], 'a room taken down leaves neither a button nor a listener');
 });
 
 for (const kind of ['ordinary text', 'photo caption']) {
@@ -774,23 +821,12 @@ for (const kind of ['ordinary text', 'photo caption']) {
             r.el('div', { className: 'message', dataset: { replyBody: '' } })));
         const [bubble] = r.feed.children;
         const body = bubble.querySelector(photoCaption ? 'figcaption' : '.message');
-        body.textContent = '';
-        body.rect = { left: 20, top: 150, right: 140, bottom: 175, width: 120, height: 25 };
-        const words = Object.assign(r.doc.createTextNode(text), { nodeType: 3, data: text, length: text.length });
-        body.append(words);
-        const range = { commonAncestorContainer: words, startContainer: words, endContainer: words,
-            startOffset: 8, endOffset: 17, intersectsNode: (node) => node.contains(words), getClientRects: () => [body.rect],
-            comparePoint(node, offset) {
-                assert.equal(node, words, 'all range boundaries are in the single text node');
-                return offset < this.startOffset ? -1 : offset > this.endOffset ? 1 : 0;
-            } };
-        const selected = { isCollapsed: false, anchorNode: words, focusNode: words, rangeCount: 1, getRangeAt: () => range };
-        r.doc.selection = selected;
+        const range = stillSelection(r, body, text, 8, 17), selected = r.doc.selection;
         const draft = r.doc.getElementById('chat-input');
         draft.value = 'Keep this draft';
         draft.focus();
         r.doc.emit('selectionchange');
-        const action = () => r.doc.querySelectorAll('.chat-reply-selection-action')[0] || null;
+        const action = () => quoteButton(r.doc);
         assert.equal(action(), null, 'the pending row has no canonical passage');
         if (photoCaption) assert.equal(r.media.confirmRow(saved), true);
         else r.replies.stamp(bubble, saved);

@@ -569,6 +569,44 @@ def test_script_and_companion_env_read_current_permitted_values(tmp_path):
         assert config.runtime_settings()["CUSTOM_SERVICE_KEY"] == "test-custom-old"
 
 
+def test_a_skill_its_script_and_its_companion_are_handed_provider_keys_clean(tmp_path, monkeypatch):
+    """The document keeps a provider key as it was saved; whoever is given it, alone or in the added connections, gets
+    it without outer whitespace. Every other secret goes as it is, for its spaces may be its own."""
+    from ouroboros import extension_companion, extension_loader
+    from ouroboros.tools import skill_exec
+
+    padded, clean = "\t test-padded-key \r\n", "test-padded-key"
+    row = {"kind": "gigachat", "name": "corp", "user": "u", "credentials": padded, "password": padded}
+    kept = {"OPENAI_API_KEY": padded, "GIGACHAT_PASSWORD": padded, "CUSTOM_SERVICE_KEY": padded, "OUROBOROS_CONNECTIONS": [row]}
+    handed = {**kept, "OPENAI_API_KEY": clean, "OUROBOROS_CONNECTIONS": [{**row, "credentials": clean}]}
+    save_owner({**document("old"), **kept})
+    assert {key: json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))[key] for key in kept} == kept
+    api = extension_loader.PluginAPIImpl(extension_loader._PluginAPIConfig(
+        skill_name="reader", permissions=["read_settings"], env_allowlist=list(kept), granted_keys=list(kept),
+        state_dir=tmp_path, settings_reader=config.load_settings, plugin_api_generation="2.4"))
+    assert api.get_settings(list(kept)) == api.get_settings_state(list(kept))["values"] == handed
+
+    def environments():
+        yield skill_exec._scrub_env(list(kept), tmp_path, "reader", granted_keys=list(kept))
+        yield extension_companion.companion_spawn_env({"env": {}}, "token", env_allow=list(kept), granted_upper=set(kept),
+                                                      skill="reader", skill_dir=None, state_dir=tmp_path)
+
+    before = [{key: env[key] for key in kept} for env in environments()]
+    assert before == [{key: str(value) for key, value in handed.items()}] * 2
+    # A companion holds what its skill read, so neither that read nor the same key saved clean is a change to it.
+    assert extension_companion._carries(before[1], {key: handed[key] for key in ("OPENAI_API_KEY", "CUSTOM_SERVICE_KEY")})
+    save_owner({**document("old"), **handed})
+    assert [{key: env[key] for key in kept} for env in environments()] == before
+    # The launch gives them as text, the added connections as one JSON list, and this process exports them again as given.
+    launched = {"OPENAI_API_KEY": padded, "GIGACHAT_PASSWORD": padded, "OUROBOROS_CONNECTIONS": json.dumps([row])}
+    save_owner({key: value for key, value in document("old").items() if key not in kept})
+    for key, value in launched.items():
+        monkeypatch.setenv(key, value)
+    config.apply_settings_to_env(config.load_settings())
+    assert api.get_settings(list(launched)) == {key: handed[key] for key in launched}
+    assert [{key: env[key] for key in launched} for env in environments()] == [{key: before[0][key] for key in launched}] * 2
+
+
 def test_vision_child_gets_the_current_key_without_snapshot_in_ipc(monkeypatch):
     import pathlib
     from ouroboros.tools import shell, vision_process

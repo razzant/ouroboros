@@ -695,7 +695,7 @@ def register(api):
             raise RealtimeSetupError('credential', 'Grok Voice requires a granted XAI_API_KEY')
         from ouroboros.realtime_session import connect_provider
         async with connect_provider(ENDPOINT + '?' + urlencode({'model': model}),
-                                    headers={'Authorization': 'Bearer ' + key}) as ws:
+                                    headers={'Authorization': 'Bearer ' + key.strip()}) as ws:
             yield ws
 
     def session(selected, options, *, observe, connect=None):

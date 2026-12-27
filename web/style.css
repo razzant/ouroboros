@@ -1155,8 +1155,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
 }
 .project-ending-details, .chat-episode-codes { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .project-answer-limitation + .project-ending-details { margin-top: var(--space-1); }
-.project-ending-details > summary { width: fit-content; min-height: var(--touch-target-min); align-content: center; cursor: pointer; }
-.project-ending-details > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.project-ending-details > summary, .msg-attachment-access > details > summary { width: fit-content; min-height: var(--touch-target-min); align-content: center; cursor: pointer; }
+.project-ending-details > summary:focus-visible, .msg-attachment-access > details > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .project-ending-details > p { margin: var(--space-1) 0 0; }
 /* Main's questions and owner actions (docs/DESIGN.md "Project question mirror"). The waiting
    pill is one of the composer's pills (Swarm / Context / Effort): their row, height and type, at
@@ -2426,6 +2426,7 @@ html[data-layout="stack"] .chat-find {
     display: flex;
     align-items: stretch;
     justify-content: center;
+    outline: none;
 }
 
 .onboarding-overlay-backdrop {
@@ -2483,6 +2484,9 @@ html[data-layout="stack"] .chat-find {
     color: var(--text-secondary);
     line-height: 1.5;
 }
+.onboarding-restart-card[data-onboarding-restart="asking"] p { margin: 0; text-align: center; }
+.onboarding-restart-card .status-mark { --mark-ink: var(--status-live-fg); margin-inline-start: 6px; }
+.onboarding-restart-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* A wide room reads in one column (DESIGN "A wide room reads in one column"): the conversation and the composer share
    one inset, the room's ordinary one or, past --room-reading-width, the one that centres the column in the room (100%
@@ -3059,14 +3063,17 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     overflow-wrap: anywhere;
 }
 
-/* A file the host could not attach to the task: wraps (names must stay readable on a phone). */
-.msg-attachment-outcome {
-    margin-top: 6px;
-    color: var(--status-warn-fg);
+/* Attachment gaps stay in view; confirmed full delivery has a quiet details door. */
+.msg-attachment-outcome, .msg-attachment-access {
+    margin-top: var(--space-1);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
+.msg-attachment-outcome, .msg-attachment-gaps { color: var(--status-warn-fg); }
+.msg-attachment-gaps > * + *, .msg-attachment-access details > div > * + * { margin-top: var(--space-1); }
+.msg-attachment-access details { margin-top: var(--space-1); color: var(--text-meta); }  /* the door's focus ring stands 4px out */
+.msg-attachment-access details[open] > div { margin-top: var(--space-1); padding-inline-start: var(--space-2); }
 
 /* Air is spacing, never paleness: a timestamp keeps its meta ink. */
 .msg-time {
@@ -7272,6 +7279,9 @@ html[data-layout="stack"] .chat-toolbar-row[data-owner-tight-words]:has(> .chat-
 /* Its field is the one search capsule (ui.css .ui-search); the help under it says that a model ID can be typed. */
 .model-sheet > .chat-model-search { flex: 0 0 auto; }
 .model-sheet > .ui-field-help { flex: 0 0 auto; margin: var(--space-1) 0; padding-inline: var(--space-3); }
+/* Above the composer's field: what a model on a server means for this chat, then its media sharing. */
+.model-sheet-server { display: flex; flex: 0 0 auto; flex-direction: column; align-items: flex-start; gap: var(--space-2); padding: var(--space-2) var(--space-3) var(--space-3); }
+.model-sheet-note { margin: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .model-sheet-list { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
 /* Under a finger the list keeps at least one row of a finger's height; where the sheet is shorter than its parts (a
    phone held sideways, a help said in two lines in another language) the sheet scrolls, so a model brought into view
@@ -8277,7 +8287,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 }
 .storage-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 /* A busy action keeps its focus (aria-disabled, not disabled) but stops looking pressable. */
-:is(.storage-actions, .storage-summary-actions, .storage-free-picks, .chat-live-line) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
+:is(.storage-actions, .storage-summary-actions, .storage-free-picks, .chat-live-line, .ui-row-actions, .settings-page-lead) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
 .storage-progress {
     display: flex;
     align-items: baseline;
@@ -9643,6 +9653,31 @@ dialog .confirm-dialog.is-simple {
     font-size: var(--type-body);
     line-height: var(--line-body);
     color: var(--text-primary);
+}
+
+/* A second press in place must never answer the question an alternative opens. Both dialogs
+   are centred; keep the alternative at the start and its confirmation at the opposite end.
+   Let translated labels grow downwards within their share of the row. */
+.ui-modal-actions.is-choice {
+    --control-h: auto;
+    --control-pad-y: var(--space-2);
+    overflow-wrap: anywhere;
+}
+.ui-modal-actions.is-choice > :is([data-confirm-cancel], [data-confirm-ok]) {
+    --control-pad-x: var(--space-2);
+}
+.ui-modal-actions > [data-confirm-alternative] {
+    margin-inline-end: auto;
+    max-inline-size: calc(50% - var(--space-5));
+}
+.ui-modal-actions.is-choice > [data-confirm-cancel]:first-child + [data-confirm-ok] {
+    max-inline-size: calc(50% + var(--space-4));
+}
+@media (pointer: coarse) {
+    .ui-modal-actions.is-choice {
+        --control-pad-y: calc((var(--touch-target-min) - 1lh - 2px) / 2);
+        --control-pad-x: var(--space-2);
+    }
 }
 
 /* The facts behind a dialog's one line open from the one disclosure (ui.css details.ui-disclosure). */
@@ -12456,6 +12491,31 @@ html[data-layout="stack"] .project-panel {
     font-weight: 600;
     color: var(--text-primary);
 }
+.updates-conflicts {
+    display: grid;
+    gap: var(--space-2);
+    font-size: var(--type-body);
+    line-height: var(--line-body);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+}
+.updates-conflicts-preview { display: contents; }
+.updates-conflicts-preview:has(+ details[open]) { display: none; }
+.updates-conflicts ul {
+    list-style: none;
+    padding: 0;
+    margin: var(--space-1) 0 0;
+    color: var(--text-secondary);
+}
+.updates-conflicts li { display: flex; gap: var(--space-2); }
+.updates-conflicts li > bdi {
+    flex: none;
+    font-family: var(--font-mono);
+    color: var(--text-meta);
+}
+/* The conflict summary and the choices it informs scroll together, even on a small phone. */
+.confirm-dialog-content:has(> .updates-conflicts) { max-height: none; overflow: visible; }
+.updates-conflicts + .updates-letter-label { margin-top: var(--space-4); }
 /* The real writing time stays quiet; detailed range provenance is disclosed below. */
 .updates-letter-meta {
     font-size: var(--type-meta);

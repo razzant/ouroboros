@@ -4,7 +4,7 @@
 import { createQuizSubmission } from './quiz_submission.js';
 import { MAX_QUIZ_OPTIONS } from './api_types.js';
 import { renderRoutingAnnotation, routingOptionLabel } from './routing_receipt.js';
-import { paintAttachmentOutcome } from './chat_attachments.js';
+import { paintAttachmentOutcome } from './chat_attachment_receipts.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
 import { ANSWERABLE_QUIZ_STATES, SETTLED_QUIZ_STATES, QUIZ_LIFECYCLE, questionMark, paintStatusText, questionStatusIsLocal, waitFacts, WAIT_FIELDS,
     normalizeQuiz, appendRecommendedBadge, renderOwnerAnswer, questionDeliveryPending, unknownDeliveryRemovable,
@@ -22,6 +22,7 @@ import { isRoutingAck, routedAt, routingAckBubble } from './chat_history_replay.
 import { reconcilePortalNotes } from './work_portal.js';
 import { apiClient } from './api_client.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
+import { takesTyping } from './selection_lifecycle.js';
 
 // A question head's mark: its lifecycle's dot (question_presentation.questionMark), neutral while an answer is in
 // flight (Sending…, checking it, Not confirmed: the owner has moved). The one painter of it, whoever changed the card.
@@ -98,6 +99,7 @@ export function createChatDecision({
     const mirrors = new Map();
     const detailReads = new Map();
     const cardBubbles = new WeakMap();  // a question card -> the bubble its frame put it in
+    const roomRoot = feed?.closest?.('.page, .chat-instance-panel');  // what covers the room says so there (room_retire.js `cover`)
     const questionKey = (taskId, quizId) => JSON.stringify([String(taskId || ''), String(quizId || '')]);
     // A form whose state no current read answers for takes no new answer: Main's while its socket is down, or a card its
     // close marked stale, until its owner's record does.
@@ -283,7 +285,7 @@ export function createChatDecision({
     // so going to a question summons no keyboard and invites no typing before it is read.
     async function revealQuestion(taskId, quizId, projectId, chatId, appendQuiz, isVisible, beginReveal = () => {},
         didReveal = () => {}, { focus = 'answer', atHead = false } = {}) {
-        const begun = epoch;
+        const begun = epoch, from = document.activeElement;
         const navigation = ++questionNavigation; // one naming no question still voids older reveals
         let ownsPosition = () => true;
         const current = () => !disposed && (!isMain || (connected && begun === epoch)) && isVisible() && navigation === questionNavigation && ownsPosition();
@@ -315,8 +317,12 @@ export function createChatDecision({
         const head = card.closest('.chat-bubble') || card;
         const under = bar && head.getClientRects?.().length ? readBand(feed, bar, null).top + 12 - head.getBoundingClientRect().top : 0;
         if (under > 0 || (atHead && under < 0)) feed.scrollTop -= under / feedScale(feed);
-        ((focus === 'question' ? null : card.querySelector('.chat-quiz-comment'))
-            || card.querySelector('.chat-quiz-question'))?.focus?.({ preventScroll: true });
+        // The focus comes along from where the jump began, from nowhere or from this room. One the person took outside it,
+        // or into another field, while the question was read stays there: what is typed must not turn into an answer.
+        const at = document.activeElement;
+        if (at === from || !at || at === document.body || roomRoot?.contains(at) && !takesTyping(at))
+            ((focus === 'question' ? null : card.querySelector('.chat-quiz-comment'))
+                || card.querySelector('.chat-quiz-question'))?.focus?.({ preventScroll: true });
         didReveal();
         return true;
     }
@@ -768,18 +774,12 @@ export function createChatDecision({
     // The protected form of an integration-secret request: no draft storage, no free answer.
     const secretForms = createSecretRequestForms({ apiFetch, showToast, accept: acceptReceipt, paintHead: paintQuestionHead,
         canUse: card => !disposed && !held(card), confirm: confirmLook });
-    function submitAnswer(card, quiz, index, comment, _settle = setCardState, action = 'answer') {
-        if (action !== 'answer') {
-            if (card.dataset.submission) return;
-            return submitOtherQuizAction(card, quiz, index, comment, _settle, action);
-        }
-        submissions.submit(card, quiz, index, String(comment || ''));
-    }
-
-    async function submitOtherQuizAction(card, quiz, index, comment, settle = setCardState, action = 'answer') {
-        if (card.dataset.pending === '1' || held(card)) return;
+    // An answer goes out through `submissions`; these are the card's two other requests: `{ action: 'close', reason }`
+    // closes the question without one, `{ action: 'dismiss' }` stops counting one whose delivery stayed unknown.
+    async function submitOtherQuizAction(card, request) {
+        if (card.dataset.submission || card.dataset.pending === '1' || held(card)) return;
+        const { action } = request, { taskId, quizId } = card.dataset;
         card.dataset.pending = '1';
-        const text = String(comment || '');
         // STABLE per-card idempotency key: a retry after a transient failure
         // must replay the SAME request, or the server-side first-wins latch
         // reads the retry as a competing second answer.
@@ -800,12 +800,8 @@ export function createChatDecision({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     request_id: card.dataset.requestId,
-                    decision_id: `quiz:${quiz.taskId}:${quiz.quizId}`,
-                    // Omitted, never null: no option means the owner took none
-                    // of them and the comment carries the whole answer.
-                    ...(Number.isInteger(index) ? { option_index: index } : {}),
-                    ...(action === 'close' ? { action, reason: text } : action === 'dismiss' ? { action }
-                        : text ? { comment: text } : {}),
+                    decision_id: `quiz:${taskId}:${quizId}`,
+                    ...request,
                 }),
             });
             let body = null;
@@ -815,15 +811,15 @@ export function createChatDecision({
                     if (body?.ok !== true || body.state !== 'answered' || body.question_delivery?.dismissed !== true) {
                         showToast('Removal confirmation unavailable. Check the question before retrying.', 'error'); return;
                     }
-                    observe({ ...body, task_id: quiz.taskId, quiz_id: quiz.quizId });
-                    settle(card, 'answered', Number.isInteger(body.answered_index) ? body.answered_index : null); return;
+                    observe({ ...body, task_id: taskId, quiz_id: quizId });
+                    setCardState(card, 'answered', Number.isInteger(body.answered_index) ? body.answered_index : null); return;
                 }
                 if (action === 'close') {
                     if (body?.ok !== true || body.state !== 'closed' || !String(body.closed_reason || '').trim()) {
                         showToast('Closure confirmation unavailable. Check the question before retrying.', 'error'); return;
                     }
-                    observe({ ...body, task_id: quiz.taskId, quiz_id: quiz.quizId });
-                    settle(card, 'closed', null); return;
+                    observe({ ...body, task_id: taskId, quiz_id: quizId });
+                    setCardState(card, 'closed', null); return;
                 }
             }
             const status = res ? res.status : 0;
@@ -836,8 +832,8 @@ export function createChatDecision({
                 // the local draft must not survive as the displayed record.
                 if (typeof body.comment === 'string' && body.comment) card.dataset.ownerComment = body.comment;
                 else delete card.dataset.ownerComment;
-                observe({ ...body, task_id: quiz.taskId, quiz_id: quiz.quizId });
-                settle(card, body.state, answered);
+                observe({ ...body, task_id: taskId, quiz_id: quizId });
+                setCardState(card, body.state, answered);
                 showToast(action === 'dismiss' ? 'This answer no longer waits on an unknown delivery.'
                     : body.state === 'answered' ? 'Already answered.' : 'This question is no longer open.', 'error');
                 return;
@@ -1031,8 +1027,7 @@ export function createChatDecision({
                 remove.type = 'button';
                 remove.className = 'chat-quiz-dismiss btn btn-sm btn-default';
                 remove.textContent = dismissQuestionWords();
-                remove.addEventListener('click', () => submitAnswer(card,
-                    { taskId: card.dataset.taskId, quizId: card.dataset.quizId, options: [] }, null, '', setCardState, 'dismiss'));
+                remove.addEventListener('click', () => submitOtherQuizAction(card, { action: 'dismiss' }));
                 card.append(remove);
                 changed = true;
             } else if (!removable && remove) {
@@ -1212,7 +1207,7 @@ export function createChatDecision({
                 if (!ANSWERABLE_QUIZ_STATES.includes(card.dataset.state)) return;
                 // A typed remark rides WITH the click: the owner picked this
                 // option and said why, one answer, one request.
-                submitAnswer(card, quiz, index, commentText());
+                submissions.submit(card, quiz, index, commentText());
             });
             optionsBox.append(btn);
         });
@@ -1229,8 +1224,8 @@ export function createChatDecision({
         // re-enables it, or gives its box to a recorded answer.
         else if (complete && (ANSWERABLE_QUIZ_STATES.includes(quiz.state) || (mirror?.needsValidation && quiz.state === 'unknown')))
             commentField = appendQuestionReplyControls(card, quiz, { onDomWrite,
-                submit: text => submitAnswer(card, quiz, null, text),
-                close: reason => submitAnswer(card, quiz, null, reason, setCardState, 'close') });
+                submit: text => submissions.submit(card, quiz, null, text),
+                close: reason => submitOtherQuizAction(card, { action: 'close', reason }) });
 
         // The signature line: what the agent keeps doing while the owner has
         // not answered — and, once the card settles, the record of the path
@@ -1544,19 +1539,22 @@ export function createChatDecision({
         }
     }
 
+    // The owner looked away or back (chat.js: a hide, show, blur, focus; `broken`: the room left, its socket closed or
+    // opened; here: something came over the room or left it): each question's next press reads it first (`confirmLook`);
+    // nothing is read before, and forms, words and focus stay as they are. A Retry still waiting ends (quiz_submission `look`).
+    function look(broken = false) {
+        const source = nowSource(); source.at = Math.max(source.at, lookSource.at + 1); lookSource = source;
+        if (broken) breaks += 1;
+        submissions.look(broken);
+    }
+    const onCover = () => look();
+    roomRoot?.addEventListener('ouro:room-covered', onCover);
+
     return { buildQuizCard, buildQuestionPointer, appendQuestionPointer, appendActivityQuestion, syncCurrentQuestions, observedQuestion, readQuestion, revealQuestion, addressQuestion, addressRow,
         setCardState, applyQuizStateFrame, renderRoutingDecision,
         // The room's card or Main's copy for this question, by identity (a hidden window keeps only its own changes).
         showsQuestion: (frame) => quizViews.has(questionKey(frame?.task_id, frame?.quiz_id)),
-        // The owner looked away or back (chat.js: a hide, show, blur, focus; `broken`: the room left, its socket closed or
-        // opened): each question's next press reads it first (`confirmLook`); nothing is read before, and forms, words and
-        // focus stay as they are. A Retry still waiting ends (quiz_submission `look`).
-        look(broken = false) {
-            const source = nowSource(); source.at = Math.max(source.at, lookSource.at + 1); lookSource = source;
-            if (broken) breaks += 1;
-            submissions.look(broken);
-        },
-        applyRoutingAck, releaseViews, resayQuestionStatuses,
+        look, applyRoutingAck, releaseViews, resayQuestionStatuses,
         // The instance's reconciled work state (work_status.reconcileWorkState): a question whose task is paused, or
         // resumed, says so at once; an answer still in flight keeps its own words until it settles.
         syncWorks(state) {
@@ -1588,6 +1586,7 @@ export function createChatDecision({
         },
         destroy() {
             disposed = true;
+            roomRoot?.removeEventListener('ouro:room-covered', onCover);
             questionIndex = undefined;
             submissions.destroy();
             secretForms.dispose();

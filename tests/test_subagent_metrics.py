@@ -123,12 +123,13 @@ def test_retired_rows_go_one_batch_per_child_run_never_wait_and_nothing_else_goe
     older body writes again are removed again, a boot removes nothing, and the neighbours stay."""
     import contextlib
     import sqlite3
-    from ouroboros import maintenance, maintenance_jobs, store
+    from ouroboros import maintenance, maintenance_jobs, obligations, store
     from ouroboros.store_import import ensure_current_store
 
     metrics.publish(tmp_path, event())
     retired = [("subagent_metric_call_sources", f"c{n}") for n in range(3)] + [
-        (metrics.set_name("swarm_actors", task), f"p{n}") for task in ("a", "b") for n in range(2)]
+        (metrics.set_name("swarm_actors", task), f"p{n}") for task in ("a", "b") for n in range(2)] + [
+        (name, "left") for name in obligations.RETIRED_SETS]
     with store.open_store(tmp_path, write=True) as txn:
         for name, key in retired + [("swarm_actorsX", "x"), ("swarm_actors.", "dot"), ("swarm_actors,", "comma"),
                                     (metrics.set_name("swarm_waits", "a"), "w")]:
@@ -173,7 +174,7 @@ def test_retired_rows_go_one_batch_per_child_run_never_wait_and_nothing_else_goe
     with store.open_store(tmp_path, write=True) as txn:
         maintenance_jobs.record_in(txn, metrics.JOB, state="failed", source=metrics._source_stamp(tmp_path))
     assert due(True) and not due(False), "a failed row with rows left is due for the child only"
-    for _ in range(3):
+    for _ in range(3 + len(obligations.RETIRED_SETS)):
         maintenance.run_job(tmp_path, metrics.JOB)
     assert rows() == kept and not due(True) and not due(False)
     assert maintenance.run_job(tmp_path, metrics.JOB) is None

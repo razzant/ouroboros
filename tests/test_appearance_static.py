@@ -31,7 +31,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 WEB = REPO_ROOT / "web"
 
 # Every first-party window must explicitly request persistent storage.
-WEBVIEW_HOSTS = {"launcher.py": 2, "ouroboros/launcher_onboarding.py": 2, "ouroboros/launcher_startup_failure.py": 2}
+WEBVIEW_HOSTS = {"launcher.py": 2, "ouroboros/launcher_onboarding.py": 1, "ouroboros/launcher_startup_failure.py": 2}
 
 
 def _read(rel: str) -> str:
@@ -294,16 +294,13 @@ def test_windows_before_the_server_wear_the_interface_not_a_fixed_palette():
     # The third page there, a server's other address (#5995), has no window of its own: the main window shows the
     # crash fuse's document, and that window's chrome paints its room (``test_launcher_window_chrome``).
     [content] = [arg.value for call in calls(launch, "create_window") for arg in call.keywords if arg.arg is None]
-    assert ast.unparse(content) == "_crash_fuse.document(url)"
+    assert ast.unparse(content) == "_crash_fuse.document(url and url + face.path.rstrip('/'))"
     assert "background.attach(window)" in map(ast.unparse, calls(launch, "attach"))
     [attach] = [node for node in ast.walk(ast.parse(_read("ouroboros/launcher_background.py")))
                 if isinstance(node, ast.FunctionDef) and node.name == "attach"]
     assert "self.chrome.attach(window)" in map(ast.unparse, calls(attach, "attach"))
 
-    # Wizard and two-404 notice both take the one painter in their window loop helper.
-    show = next(node for node in ast.walk(onboarding) if isinstance(node, ast.FunctionDef) and node.name == "show")
-    assert {call.args[0].id for call in calls(onboarding, "show")} == {"create_wizard", "create_notice"}
-    assert len(calls(show, "paint_room")) == 1
+    assert len(calls(onboarding, "paint_room")) == 1  # the two-404 notice, that module's only window
     # Both standalone presenters receive the launcher's pre-main paint hook; a headless Git notice needs none.
     [git] = [call for call in calls(launch, "show_git_required") if call.keywords]
     [startup_failed] = calls(launch, "show")

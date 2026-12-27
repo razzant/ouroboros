@@ -662,6 +662,69 @@ def test_a_successors_drain_holds_its_continued_worker():
     assert [row["operation_id"] for row in drained["settled"]] == ["continued"] and not drained["unsettled"]
 
 
+def test_a_call_ended_by_one_seat_holds_a_cold_sleep_until_the_other_seats_start_is_sent(stopped_wave, monkeypatch):  # noqa: F811
+    """One chosen seat's busy read ends the call while the other chosen seat is still before its reviewer. That start is
+    recorded under the predecessor, so only the call itself can tell a cold sleep, which would close its send (#6605)."""
+    from ouroboros import delegate_custody, model_sleep, owner_pause, tool_custody
+    from ouroboros.review_wave import start_observed
+    from ouroboros.store import StoreBusy
+    from ouroboros.tools import review_change_custody
+
+    a = stopped_wave
+    _two_session_seats(a, monkeypatch)
+    canonical, predecessor, root, first = _start(a, "child")
+    ref, offers = first["review_reference"], first["continuable_seats"]
+    _successor(a, canonical, predecessor, root)
+    collect, read = review_change_custody.collect_recorded_commit_actor, delegate_custody.invocation_record
+    preparing, release, starts = threading.Event(), threading.Event(), {}
+
+    def collector(ctx, surface, slot_id, retry_key):
+        a.producers.append(threading.current_thread())  # the fixture joins it before its fakes go
+        starts[threading.get_ident()] = slot_id
+        return collect(ctx, surface, slot_id, retry_key)
+
+    def record(drive, token, **kwargs):
+        seat = starts.pop(threading.get_ident(), "")  # a collector's first read of its own start
+        if seat == "third":
+            preparing.set()
+            assert release.wait(60)
+        elif seat == "second" and not release.is_set():
+            assert preparing.wait(60)
+            raise StoreBusy("synthetic contention", reason="contention")
+        return read(drive, token, **kwargs)
+    monkeypatch.setattr(review_change_custody, "collect_recorded_commit_actor", collector)
+    monkeypatch.setattr(delegate_custody, "invocation_record", record)
+
+    def call(chosen):
+        with owner_pause.tool_handoff(a.ctx, "commit_reviewed"):
+            return a.git._commit_reviewed(a.ctx, review_reference=ref, continue_seats=[_choice(offer) for offer in chosen])
+
+    def as_the_loop_calls_it(operation_id, chosen):
+        future, let_go = tool_custody.submit_tool_future(
+            a.ctx, operation_id, "commit_reviewed", start_observed, call, chosen)
+        try:
+            return future.result(60)
+        finally:
+            let_go()
+
+    with _scope(a, SUCCESSOR):
+        try:
+            ended = as_the_loop_calls_it("ended-by-second", offers)
+            blockers, sent = model_sleep.cold_blockers(a.ctx), len(a.engine.posts)
+        finally:
+            release.set()
+        assert blockers == [{"kind": "member_custody", "detail": "commit_reviewed ended-by-second"}], (blockers, ended)
+        assert sent == 2, (sent, ended)
+        until(lambda: not model_sleep.cold_blockers(a.ctx))
+        tokens = {row["seat_id"]: row["continuations"][-1]["invocation_id"]
+                  for row in load_record(canonical, ref["review_record_id"])["rows"] if row.get("continuations")}
+        assert [key for _body, key in a.engine.posts[2:]] == [tokens["third"]], ended
+        whole = as_the_loop_calls_it("whole", [offer for offer in offers if offer["seat_id"] == "second"])
+        assert model_sleep.cold_blockers(a.ctx) == [], "a whole collection leaves nothing to wait for"
+    assert "CONTINUED-SEAT-ANSWER" in whole, whole
+    assert [key for _body, key in a.engine.posts[2:]] == [tokens["third"], tokens["second"]]
+
+
 @pytest.mark.parametrize("fenced", ["successor", "predecessor"])
 def test_a_choice_meets_the_deciding_successors_budget_fence(stopped_wave, fenced):  # noqa: F811
     """The successor's budget pause refuses its choice at $0 and nothing is decided; its ended predecessor's does not."""

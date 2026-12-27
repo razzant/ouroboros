@@ -185,6 +185,9 @@ test('an engine that recovers, is silent, not running, not ours or not read is s
         [recovering({ given: true }), 'muted', RECOVERY, { answer: FAILED }],
         [recovering({ given: false }), 'warn', new RegExp(`started without it\\. Restart Claudexor ${PLACE} to apply this choice; that can wait until it has recovered\\.$`)],
         [silent, 'muted', /is not answering\. Its model sources are read here once it does\.$/],
+        [{ ...silent, claude_model_source: { given: false } }, 'muted', /is not answering\. Its model sources are read here once it does\.$/],  // no Restart advice yet
+        // Another process of this installation started it: nothing says how, and a Restart would cut its live requests.
+        [{ ...silent, self_started: false, silent: true, claude_model_source: null }, 'muted', /is not answering\. Its model sources are read here once it does\.$/],
         [{ state: 'stale', last_error: 'daemon_recovery_only: late' }, 'muted', stopped],  // the state decides, never its words
         [{ state: 'foreign_daemon' }, 'muted', stopped],
         [{ state: 'running', ownership_problem: 'other home' }, 'warn', /Ouroboros does not manage this Claudexor, so (this switch|that choice) does not change it\.$/],

@@ -143,8 +143,8 @@ def test_api_state_warm_path_replays_ledger_zero_times_and_projects_once(
     tmp_path, monkeypatch,
 ):
     """Full-endpoint /api/state budget: cold or warm, a call reads ZERO whole
-    stores (summary rows only), and its single usage projection is the one the
-    (real) evolution snapshot consumes — no second projection anywhere.
+    stores (summary rows only), and its one reading of the ledger holds the
+    projection the (real) evolution snapshot consumes — no second one anywhere.
 
     The kwarg-level de-triplication seam is pinned in
     test_gateway_usage_accounting.py; this pins the endpoint-wide budget."""
@@ -171,15 +171,16 @@ def test_api_state_warm_path_replays_ledger_zero_times_and_projects_once(
     assert counters["migrations"] == counters["full_reads"] == []
 
     counters["projections"].clear()
+    counters["readings"].clear()
     warm = asyncio.run(api_state(_state_request(root)))
     payload = json.loads(warm.body)
 
     assert warm.status_code == 200
     assert counters["migrations"] == counters["full_reads"] == []
-    # One projection for the whole request; budget_remaining consumed it inside
-    # the evolution snapshot instead of recomputing (a second entry here would
+    # One reading for the whole request; budget_remaining consumed its projection inside
+    # the evolution snapshot instead of recomputing (an entry here would
     # be the de-triplication regression this test exists to catch).
-    assert len(counters["projections"]) == 1
+    assert (len(counters["readings"]), counters["projections"]) == (1, [])
     assert "budget_reserve_usd" in payload["evolution_state"]  # real snapshot ran
     assert payload["spent_usd"] == 0.25  # known (settled) spend; the $1.00 hold rides in accounting
     assert payload["accounting"]["accounted_usd"] == 1.25
@@ -248,11 +249,12 @@ def test_chat_history_reads_a_bounded_recent_window_with_zero_artifact_work(
 
 def _install_ledger_read_counters(monkeypatch):
     """Count journal imports, whole-store reads and both live projections."""
-    counters: dict = {"migrations": [], "full_reads": [], "projections": [], "breakdowns": []}
+    counters: dict = {"migrations": [], "full_reads": [], "projections": [], "breakdowns": [], "readings": []}
     real_migrate = usage_store.migrate_from_journal
     real_full_read = usage_store.read_usage_records
     real_attempts, real_attempt_rows = usage_store.Txn.attempts, usage_store.Txn.attempt_rows
     real_projection = ua.usage_projection
+    real_reading = ua.usage_writer_snapshot
     real_breakdown = ua.usage_breakdown
 
     def counted_migration(target_root):
@@ -277,6 +279,10 @@ def _install_ledger_read_counters(monkeypatch):
         counters["projections"].append(kwargs)
         return real_projection(*args, **kwargs)
 
+    def counted_reading(*args, **kwargs):
+        counters["readings"].append(kwargs)
+        return real_reading(*args, **kwargs)
+
     def counted_breakdown(*args, **kwargs):
         counters["breakdowns"].append(kwargs)
         return real_breakdown(*args, **kwargs)
@@ -286,6 +292,7 @@ def _install_ledger_read_counters(monkeypatch):
     monkeypatch.setattr(usage_store.Txn, "attempts", counted_attempts)
     monkeypatch.setattr(usage_store.Txn, "attempt_rows", counted_attempt_rows)
     monkeypatch.setattr(ua, "usage_projection", counted_projection)
+    monkeypatch.setattr(ua, "usage_writer_snapshot", counted_reading)
     monkeypatch.setattr(ua, "usage_breakdown", counted_breakdown)
     return counters
 

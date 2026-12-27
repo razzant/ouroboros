@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,11 @@ import pytest
 from ouroboros.platform_layer import pid_provably_gone
 from ouroboros.tools import shell_process
 from ouroboros.tools.shell_process import CommandStopped, _tracked_subprocess_run, turn_stop_reader
+from tests._review_session_route_shared import (  # noqa: F401 — the owned gateway stays offline
+    FakeGateway, _owned_gateway_uses_each_test_transport, fake_route)
+from tests._slow_git import posix_git, slow_git  # noqa: F401
+from tests._task_controls import ask_to_stop, copies_recorded, forget, last_turn_asked, running, wrap_up
+from tests._writable_review_shared import author, writable_engine  # noqa: F401
 
 # The commands are `sh -c` scripts reporting their own and a background child's pid ($$, $!): POSIX pids only.
 posix_sh = pytest.mark.skipif(os.name != "posix", reason="uses sh and its POSIX pids")
@@ -526,3 +532,138 @@ def test_a_poll_that_timed_out_before_the_command_ended_keeps_nothing_alive():
     with pytest.raises(subprocess.TimeoutExpired) as ended:
         shell_process.communicate_or_stop(Proc(polls_before_end=10**6), 0.05, lambda: None, lambda: True)
     assert ended.value.timeout == 0.05 and ended.value.args == (["probe"], 0.05), repr(ended.value)
+
+
+def _private_review(author, drive, *, owner_deadline_at=""):  # noqa: F811
+    """One writable seat's review of ``author``'s staged change, as a function that runs it (again)."""
+    from ouroboros import review_checking as rc
+    from ouroboros.review_execution import SessionInvocation, review_session_route, run_delegated_review_session
+
+    source = rc.freeze_checking_source(author, data_root=drive, subject=rc.SUBJECT_INDEX)
+    return lambda: run_delegated_review_session(
+        prompt="review the frozen subject", root=str(author), custody_drive=drive,
+        invocation=SessionInvocation(task_id="task-1", surface="multi_model_review", slot_id="t1", timeout_sec=60.0,
+                                     operation_id="op-1", session_route=review_session_route(), retry_state={},
+                                     access="full", checking_source=source, owner_deadline_at=owner_deadline_at))
+
+
+@contextlib.contextmanager
+def _panel_seat(ctx, drive):
+    """This thread is a seat of a panel an ordinary pooled task runs: its waits are its operation's own."""
+    from ouroboros import model_wait, review_operation
+
+    with running(ctx, drive, "task-1") as author_wait:
+        operation = review_operation.ReviewOperation(
+            parent=author_wait, request=SimpleNamespace(surface="multi_model_review", retry_key="k", reconcile_only=False),
+            task_id="task-1", result_root=drive)
+        with review_operation.bind_review_operation(operation), model_wait.operation_wait_scope(operation.wait):
+            yield
+
+
+@posix_git
+@pytest.mark.parametrize("ending", ["stop", "wrap_up", "window", "deadline"])
+def test_a_reviewers_unfinished_private_copy_ends_with_git_and_everything_git_started(
+        author, tmp_path, writable_engine, monkeypatch, slow_git, ending):  # noqa: F811
+    """The seat answers as it does before any start, sends nothing, and the same review then runs in a whole copy. What
+    ends the copy is heard without opening a single task document while Git writes."""
+    import threading
+
+    from ouroboros import deadline_utils, review_checking as rc, review_session_preparation as preparation, store, task_results
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.task_results import write_task_result
+
+    drive, opened, seat = tmp_path / "drive", [], threading.get_ident()
+    write_task_result(drive, "task-1", "running", root_task_id="task-1")
+    home, now = rc.seat_dir(drive, "task-1", "op-1"), deadline_utils.utc_now
+    review = _private_review(author, drive, owner_deadline_at=(now() + timedelta(hours=1)).isoformat())
+
+    def counted(real):
+        def read(*args, **kwargs):
+            if threading.get_ident() == seat and slow_git.writing and not pid_provably_gone(slow_git.pids()[0]):
+                opened.append(args)
+            return real(*args, **kwargs)
+        return read
+    monkeypatch.setattr(task_results, "read_document", counted(task_results.read_document))
+    monkeypatch.setattr(store.Txn, "body_text", counted(store.Txn.body_text))
+    slow_git.mode("waiting")
+    window, ctx = contextlib.nullcontext(), SimpleNamespace(task_id="task-1", drive_root=drive, task_metadata={})
+    if ending == "window":
+        began = time.monotonic()
+        window = preparation.review_first_start_window(
+            60.0, began, lambda: time.monotonic() + (120 if slow_git.writing else 0))
+    elif ending == "deadline":  # the machine slept through it: no clock of the seat's own has moved
+        monkeypatch.setattr(deadline_utils, "utc_now", lambda: now() + timedelta(hours=2 if slow_git.writing else 0))
+    else:
+        slow_git.once_writing(lambda: ask_to_stop(drive, "task-1") if ending == "stop" else
+                              wrap_up(drive, "task-1", monkeypatch))
+    with _panel_seat(ctx, drive), window, pytest.raises(ReviewRouteUnavailable) as refused:
+        review()
+    timed = ending in ("window", "deadline")
+    assert refused.value.code == ("deadline_exhausted" if timed else "stopped"), refused.value
+    assert not timed or "time ran out while the reviewer's code copy was being written" in str(refused.value)
+    assert _gone(*slow_git.pids()) and FakeGateway.instances[-1].start_requests == []
+    assert not (home / "area.noindex").exists() and len(list(home.parent.glob(".next-*"))) == 1
+    [copy] = copies_recorded(drive)
+    assert (copy["outcome"], copy["cause"]) == (
+        ("time_over", "execution_deadline") if timed else ("stopped", "stopped"))
+    assert 0 <= copy["write_seconds"] <= copy["seconds"]  # an interrupted write is measured too
+    assert opened == [], "a running task's document is no question to ask four times a second"
+    assert ending != "wrap_up" or last_turn_asked(drive, "task-1")
+    slow_git.mode("plain")
+    monkeypatch.setattr(deadline_utils, "utc_now", now)
+    forget(drive)  # the owner starts the stopped review again: a new run of the same operation
+    review()
+    assert len(FakeGateway.instances[-1].start_requests) == 1
+
+
+def test_a_private_copy_whose_git_could_not_start_is_refused_by_its_own_name(
+        author, tmp_path, writable_engine, monkeypatch):  # noqa: F811
+    """A server that is ending starts no more commands: the seat has no copy, and nobody pressed Stop."""
+    from ouroboros import work_domain
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    drive, real = tmp_path / "drive", work_domain.run
+    review = _private_review(author, drive)
+
+    def ending(cmd, **options):
+        if "read-tree" in cmd:
+            raise shell_process.CommandAdmissionClosed("this server generation is ending")
+        return real(cmd, **options)
+    monkeypatch.setattr(work_domain, "run", ending)
+    with pytest.raises(ReviewRouteUnavailable) as refused:
+        review()
+    assert refused.value.code == "review_checking_copy_unavailable" and "generation is ending" in str(refused.value)
+    assert FakeGateway.instances[-1].start_requests == []
+    assert [copy["outcome"] for copy in copies_recorded(drive)] == ["failed"]
+
+
+def test_a_stop_that_closes_gits_start_right_after_the_last_question_is_heard(tmp_path, monkeypatch):
+    from ouroboros import work_domain
+    from ouroboros.review_copy_write import copy_git
+    from ouroboros.tools.review_checkout import checkout_watch
+
+    ctx = SimpleNamespace(task_id="t1", drive_root=tmp_path, task_metadata={})
+
+    def closed(*_args, stop, **_options):
+        assert stop() is False
+        ask_to_stop(tmp_path, "t1")
+        raise shell_process.CommandAdmissionClosed("closed before its start")
+    monkeypatch.setattr(work_domain, "run", closed)
+    with running(ctx, tmp_path, "t1", pooled=False), pytest.raises(shell_process.CommandStopped) as ended:
+        copy_git(["git", "read-tree"], cwd=tmp_path, env={}, timeout=5, stop=checkout_watch(tmp_path, "t1", ctx))
+    assert ended.value.process_not_started is True
+
+
+@pytest.mark.parametrize("heard", [True, False])
+def test_a_copys_git_that_a_work_folder_never_started_is_a_stop_only_when_one_was_heard(tmp_path, monkeypatch, heard):
+    """Its container's gate raises the same closed admission as a local start, past the local run."""
+    from ouroboros import work_domain
+    from ouroboros.review_copy_write import copy_git
+
+    def closed(*_args, **_kwargs):
+        raise shell_process.CommandAdmissionClosed("closed before its start")
+
+    monkeypatch.setattr(work_domain, "run", closed)
+    with pytest.raises(shell_process.CommandStopped if heard else work_domain.WorkDomainRefused) as ended:
+        copy_git(["git", "status"], cwd=tmp_path, env={}, timeout=5, stop=lambda: heard)
+    assert ended.value.process_not_started is True

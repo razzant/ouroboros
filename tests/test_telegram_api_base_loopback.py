@@ -21,7 +21,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from tests.test_telegram_proxy import _Api, _TOKEN, _bridge_events, _load
+from tests.test_telegram_proxy import _TOKEN, _Api, _bridge_events, _load
 from tests.test_telegram_settings import _RouteRequest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "telegram" / "scripts"
@@ -474,19 +474,19 @@ def test_a_mini_app_blocked_by_a_refusing_server_resumes_on_a_saved_server(tmp_p
             monkeypatch.setattr(companion, "QuickTunnel", _Tunnel)
             monkeypatch.setattr(companion, "_wait_for_public_verification", verified)
             monkeypatch.setattr(companion, "_monitor_generation", monitored)
-            sidecar = type("Sidecar", (), {"set_public_url": lambda self, _url: None,
-                                           "clear_public_url": lambda self: None})()
+            sidecar = companion.TelegramProxySidecar(_TOKEN, 42, 8765)
             server_task = asyncio.create_task(asyncio.Event().wait())
             async with httpx.AsyncClient(timeout=12, follow_redirects=False, trust_env=False) as shared:
                 context = companion._GenerationContext(
                     menu=telegram_menu.TelegramMenuManager(_TOKEN, 42, state, client=shared),
                     settings_observer=companion.TelegramSettingsObserver(state, 8765), owner=42,
                     button_text="Ouroboros", core_port=8765, status=status,
-                    stop_event=asyncio.Event(), server_task=server_task)
+                    stop_event=asyncio.Event(), server_task=server_task, sidecar=sidecar)
                 try:
                     with pytest.raises(companion.SidecarStoppedError, match="saved server"):
-                        await companion._run_tunnel_generations(state / "cloudflared", state, 45678, sidecar, context)
+                        await companion._run_tunnel_generations(state / "cloudflared", state, 45678, context)
                 finally:
+                    assert sidecar.public_url is None
                     server_task.cancel()
                     await asyncio.gather(server_task, return_exceptions=True)
             return refusing, corrected, status, ticks

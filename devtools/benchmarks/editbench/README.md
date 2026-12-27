@@ -37,14 +37,33 @@ Grading (`checker.py`): per-file text equality (trailing whitespace normalized)
 
 Each config restricts the editing toolset via `disabled_tools`; shell/process,
 web, delegation, review tools are disabled in EVERY config so the agent cannot
-bypass the editing tool under test (e.g. `sed` via run_command).
-`OUROBOROS_TASK_REVIEW_MODE=off`, `OUROBOROS_SAFETY_MODE=off` keep token counts
-about editing work only. Its isolated settings also write the canonical explicit
-`enabled=false` Available-subagents value with the effective Main actor and a
-marked review seat on that same model. That switch disables delegation alone.
-The task also disables `review_change` so worktree review cannot add model
-calls to the editing measurement. With no `--model`, Main is
-materialized from the live benchmark seed (then environment/shipped default).
+bypass the editing tool under test (e.g. `sed` via run_command). The task also
+disables `review_change` so worktree review cannot add model calls to the
+editing measurement.
+
+The server's settings are a fresh install's plus the deviations below, each
+recorded with its reason (`run_settings`, compiled by
+`common/run_profile.fresh_settings`):
+
+- `OUROBOROS_TASK_REVIEW_MODE=off`, `OUROBOROS_SAFETY_MODE=off`: token and round
+  counts measure the editing work alone (deterministic guards stay);
+- `OUROBOROS_STARTER_SKILLS=[]`, `OUROBOROS_MAIN_WEB_SEARCH=off`,
+  `MCP_ENABLED=false`: a task is a closed file edit, so no skill is installed on
+  the clean data root, the provider's built-in search is off and no MCP server
+  is connected;
+- the explicit `enabled=false` Available-subagents value with the effective Main
+  actor: the task withholds delegation and the settings must agree;
+- with `--model`, that model in every role.
+
+The operator's settings file lends its provider connection and nothing else: its
+model, budget and other saved choices are another installation's and are not
+copied. Without `--model`, Main is the model a fresh install proposes for that
+connection. A subscription model is refused: a throwaway server holds no account.
+
+Each task uses the product's web and network resource restrictions beside the
+shared no-web tool list and the restrictions on shell and delegation. The
+server still needs its connection to the model provider. These are task tool
+restrictions rather than host firewall rules.
 
 - `write_file_only`, `edit_text_only`, `apply_patch_only`, `edit_batch_only`
   — exactly one editing tool available (`edit_sketch_only` was removed with the
@@ -64,15 +83,29 @@ python devtools/benchmarks/editbench/make_fixtures_v2.py
 python devtools/benchmarks/editbench/run_editbench.py --tasks all --configs all --runs 3 --parallel 2 --allow-dirty-seed
 ```
 
-`--tasks` defaults to `t1_rename`. `--allow-dirty-seed` is required, and
-recorded, whenever the tree has uncommitted changes, which is editbench's normal
-mode: it exists to measure editing-tool changes before they are committed.
+`--tasks` defaults to `t1_rename`. `--allow-dirty-seed` is required, and recorded,
+if the tree has uncommitted changes, the usual case here.
 
 Spawns one isolated Ouroboros server from the CURRENT working tree (clone +
 `git diff HEAD` + untracked files), submits tasks over HTTP, mines
 `llm_usage` rows (events.jsonl, deduped by ledger attempt ids) and `tool_call`
 rows (tools.jsonl) from the isolated data root. Results: `runs.json` +
-`summary.json` + `run_manifest.json` (see `--out`).
+`summary.json` + `run_manifest.json` in `--out`. An existing folder stays as is:
+the launch takes a new `attempt_*` inside and prints it.
+
+Before the first task the runner reads back what the started server serves
+(`run_profile.observe_server`, a direct request to the server's own address) and
+compares it with the compiled settings. `run_manifest.json` then carries
+`extra.settings_source` (the deviations and their reasons),
+`extra.server_observation` (typed public values, mismatches, open web routes)
+and `extra.server_observation_at_end`. A server that serves a different chosen
+value, another data root or an open web route ends the run as a recorded refusal
+(`extra.refusal.stage` is `server_observation`, exit code 3) before any model
+call. Each row of `runs.json` has a `receipt`: the model the task's own record
+names and whether its contract withheld the requested tools. `summary.json`
+counts known provider failures and unknown provider outcomes separately from
+the file-edit grade. The typed receipt publishes neither a raw response nor a
+credential.
 
 Before the clone, the server or any model call, every selected task is checked:
 its expected tree must pass its own oracle, its untouched workspace must not,

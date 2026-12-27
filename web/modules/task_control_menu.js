@@ -171,18 +171,19 @@ export function isRootTaskRow(task = {}, id = '') {
 /**
  * The action set for the current card state (pure — node-testable).
  * `wholeTree` is false for a child: its Pause would not name its own tree. `resume` offers Resume in the menu:
- * only where a work's Resume control targets this task and no Resume button of its own stands beside it.
- * @param {{cancelPending?: boolean, budgetPaused?: boolean, wholeTree?: boolean, resume?: boolean}} [state]
+ * only where a work's Resume control targets this task and no Resume button of its own stands beside it. `returns`: the
+ * paused work goes on by itself, so its tree's Pause is what keeps it still.
+ * @param {{cancelPending?: boolean, budgetPaused?: boolean, wholeTree?: boolean, resume?: boolean, returns?: boolean}} [state]
  * @returns {string[]} ordered action ids
  */
-export function taskControlActions({ cancelPending = false, budgetPaused = false, wholeTree = true, resume = false } = {}) {
+export function taskControlActions({ cancelPending = false, budgetPaused = false, wholeTree = true, resume = false, returns = false } = {}) {
     // A pending cancel refuses hurry (HQ1) and a second soft stop is a no-op:
     // the single offered action is the hard escalation of the same intent.
     if (cancelPending) return [ACTION_STOP_NOW];
     // A budget-paused member is not running: nothing to wrap up or hurry.
     // The host-attested pause fact gates the offer; the server re-validates
     // (replay_unsafe and sibling checks answer 409 with the reason).
-    if (budgetPaused) return resume ? [ACTION_RESUME, ACTION_STOP_NOW] : [ACTION_STOP_NOW];
+    if (budgetPaused) return [returns && wholeTree && ACTION_PAUSE, resume && ACTION_RESUME, ACTION_STOP_NOW].filter(Boolean);
     // Pause saves the WHOLE tree until an explicit Resume: new work is fenced,
     // members' own runs get a stop, launched reviewers finish; Stop still ends it.
     return wholeTree ? [ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_STOP_NOW]
@@ -418,13 +419,13 @@ export function resumeAcceptedWords(ack) {
         : ack?.late_phase ? tx('Resuming: the work left after the delivered answer continues.')
         : tx('Resuming: the task returns to the queue.');
     // A consciousness wake held at its daily share goes on with the room this Resume gave it (`consciousness_resume`),
-    // and the total budget, its own limit beside the allowance, may leave less of it now (`available_now_usd`).
+    // and the total budget or the month's, whichever rules, may leave less of it now (`available_now_usd`).
     const more = ack?.consciousness_resume?.additional_usd;
     if (typeof more !== 'number' || !Number.isFinite(more) || more < 0) return words;
     const now = ack.consciousness_resume.available_now_usd;
     const amount = formatUsd(more);
     const allowance = more === 0 ? tx('The consciousness allowance gives it nothing more, so it may pause again.')
-        : typeof now === 'number' && now >= 0 && now < more ? fmt('It may spend up to {amount} more of the consciousness allowance; {available} of it is available now under the total budget.', { amount, available: now > 0 ? formatUsd(now) : tx('none') })
+        : typeof now === 'number' && now >= 0 && now < more ? fmt('It may spend up to {amount} more of the consciousness allowance; {available} of it is available now under the spending limit.', { amount, available: now > 0 ? formatUsd(now) : tx('none') })
             : fmt('It may spend up to {amount} more of the consciousness allowance.', { amount });
     return `${words} ${allowance}`;
 }
@@ -892,18 +893,18 @@ function onMenuKeydown(event) {
  * On a trigger marked `data-task-control-direct` a single offered action opens no menu: it runs at once, a stop
  * after `askConfirm` (the shared dialog) says yes.
  * @param {HTMLElement} anchor trigger element
- * @param {{cancelPending?: boolean, budgetPaused?: boolean, wholeTree?: boolean, resume?: boolean, busy?: boolean,
+ * @param {{cancelPending?: boolean, budgetPaused?: boolean, wholeTree?: boolean, resume?: boolean, returns?: boolean, busy?: boolean,
  *     actions?: string[], pauseTarget?: string, canAct?: (action: string) => boolean,
  *     onAction: (action: string) => void, afterAction?: (action: string) => void,
  *     askConfirm?: (dialog: object) => Promise<boolean>}} opts
  */
 export function openTaskControlMenu(anchor, {
-    cancelPending = false, budgetPaused = false, wholeTree = true, resume = false, busy = false, canAct = () => true, onAction,
+    cancelPending = false, budgetPaused = false, wholeTree = true, resume = false, returns = false, busy = false, canAct = () => true, onAction,
     actions = null, pauseTarget = '', afterAction = null, askConfirm = openConfirmDialog,
 } = {}) {
     closeTaskControlMenu();
     if (!anchor?.isConnected || !document.body) return null;
-    const offered = actions || taskControlActions({ cancelPending, budgetPaused, wholeTree, resume });
+    const offered = actions || taskControlActions({ cancelPending, budgetPaused, wholeTree, resume, returns });
     const run = (action) => {
         // A portal can outlive the facts that offered it. Its owner rechecks before EVERY effect,
         // including Pause, which dispatches here rather than through onAction.

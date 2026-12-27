@@ -158,7 +158,10 @@ _PAT_USERNAME_SENTINEL_PASSWORDS = frozenset({
 })
 
 
-def configured_secret_values(*, min_len: int = 6) -> Tuple[str, ...]:
+_MIN_SECRET_LENGTH = 6
+
+
+def configured_secret_values(*, min_len: int = _MIN_SECRET_LENGTH) -> Tuple[str, ...]:
     """Best-effort snapshot of configured secret values for checker/diagnostic redaction.
 
     Shares the exact secret inventory with ``installation_secret_bytes`` (top-level secrets,
@@ -166,12 +169,16 @@ def configured_secret_values(*, min_len: int = 6) -> Tuple[str, ...]:
     credentials including percent-decoded forms), while skipping local stub tokens like
     ``ollama`` so bare substring masking never blinds the Supervisor.
     """
-    from urllib.parse import unquote
-
     try:
         pairs = _configured_secret_pairs(strict=False)
     except Exception:
         return ()
+    return diagnostic_secret_values(pairs, min_len=min_len)
+
+
+def diagnostic_secret_values(pairs: Collection[Tuple[str, str]], *, min_len: int = _MIN_SECRET_LENGTH) -> Tuple[str, ...]:
+    """Filter secret fields from the caller's snapshot without reading Settings again."""
+    from urllib.parse import unquote
 
     def _add(raw: Any) -> None:
         if not isinstance(raw, str):
@@ -255,10 +262,11 @@ class SecretScan:
 
 
 def mask_prefixed_secret(value: Any, *, visible_chars: int) -> str:
-    """Mask a token, retaining the prefix used by its calling surface."""
+    """Mask a token, retaining the prefix used by its calling surface. Outer whitespace takes no part in it."""
     text = str(value or "")
     if not text:
         return ""
+    text = text.strip()
     return text[:visible_chars] + "..." if len(text) > visible_chars else "***"
 
 
@@ -464,14 +472,24 @@ def _looks_prefixed_mask(value: Any, *, visible_chars: int) -> bool:
     return len(text) == visible_chars + 3 and text.endswith("...")
 
 
-def looks_masked_settings_secret(key: Any, value: Any) -> bool:
+def legacy_prefix_echo(value: Any, current: Any) -> bool:
+    """Older Settings counted leading spaces among eight characters. Single-line inputs also drop CR and LF.
+    Leave ordinary eight-character masks to their usual handler.
+    Only compare with this field's saved value on input. On disk the same text may itself be a secret."""
+    if not isinstance(current, str) or len(current) <= 8 or _looks_prefixed_mask(value, visible_chars=8):
+        return False
+    old = current[:8] + "..."
+    return value == old or value == old.replace("\r", "").replace("\n", "")
+
+
+def looks_masked_settings_secret(key: Any, value: Any, *, current: Any = None) -> bool:
     """Recognize only the placeholder emitted for this Settings key class."""
     text = str(value or "").strip()
     if text == CONFIGURED_SECRET_PLACEHOLDER:
         return True
     if str(key or "") in PASSWORD_SECRET_SETTING_KEYS:
         return False
-    return text == "***" or _looks_prefixed_mask(text, visible_chars=8)
+    return text == "***" or _looks_prefixed_mask(text, visible_chars=8) or legacy_prefix_echo(value, current)
 
 
 def looks_masked_mcp_secret(value: Any) -> bool:

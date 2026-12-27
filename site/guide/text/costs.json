@@ -17,8 +17,8 @@
       "You want to see API key spending by model, provider, or task category."
     ],
     [
-      "Вы хотите изменить общий лимит, лимит одной задачи или лимит на фоновую работу за 24 часа.",
-      "You want to adjust the total budget, per-task limit, or 24-hour cap."
+      "Вы хотите задать сумму на каждый месяц или изменить общий лимит, лимит одной задачи или фоновой работы за 24 часа.",
+      "You want to set a sum for each month, or adjust the total budget, per-task limit, or 24-hour cap."
     ],
     [
       "Задача или фоновая работа встали на паузу из-за лимита расходов.",
@@ -39,6 +39,11 @@
         ["Новые платные вызовы не запускаются", "New paid work is refused"]
       ],
       [
+        ["`Limit for each month`", "`Limit for each month`"],
+        ["Не задан", "Not set"],
+        ["Новые платные вызовы не запускаются до 1-го числа", "New paid work is refused until the 1st"]
+      ],
+      [
         ["`One task`", "`One task`"],
         ["$50", "$50.00"],
         ["Задача и её субагенты встают на паузу", "The task and its subagents pause"]
@@ -57,22 +62,22 @@
     {
       "t": ["Откройте страницу `Costs`", "Open the `Costs` page"],
       "p": [
-        "Нажмите на значок бюджета над чатом или откройте `Dashboard` → `Costs`. Сверху видны общий расход и траты фоновой работы за последние 24 часа, а кнопка `Details` раскрывает подробности.",
-        "Click the budget badge above the chat or open `Dashboard` → `Costs`. The top meters show total spend and background spend over the last 24 hours, and `Details` shows the breakdown."
+        "Нажмите на значок бюджета над чатом или откройте `Dashboard` → `Costs`. Сверху видны общий расход и траты фоновой работы за последние 24 часа, а `Details` раскрывает подробности. Если задан лимит на месяц, первым стоит расход этого месяца, а весь расход раскрывает `All time`.",
+        "Click the budget badge above the chat or open `Dashboard` → `Costs`. The top meters show total spend and background spend over the last 24 hours, and `Details` shows the breakdown. With a monthly limit the first meter is this month’s spend, and `All time` opens the total."
       ]
     },
     {
       "t": ["Измените лимиты расходов", "Change the limits"],
       "p": [
-        "В блоке `Budget limits` задайте общий лимит, лимит на задачу и на фоновую работу за последние 24 часа. Ограничения по шагам и времени находятся в `More limits`, а значения сохраняются сразу.",
-        "Under `Budget limits`, edit the total limit, one-task limit, and 24-hour background limit. Open `More limits` for step or time caps, and values save immediately."
+        "В блоке `Budget limits` задайте лимит на каждый месяц, общий лимит, лимит на задачу и на фоновую работу за последние 24 часа. Ограничения по шагам и времени находятся в `More limits`, а значения сохраняются сразу.",
+        "Under `Budget limits`, edit the limit for each month, the total limit, one-task limit, and 24-hour background limit. Open `More limits` for step or time caps, and values save immediately."
       ]
     },
     {
       "t": ["Продолжите остановленную задачу", "Continue a paused task"],
       "p": [
-        "Общий лимит повысьте в `Costs`, а лимит уже начатой задачи попросите поднять в чате, назвав сумму. Затем нажмите `Resume` на карточке задачи.",
-        "Raise the total limit in `Costs`. For a task already started, ask in chat to raise its limit and name the amount, then click `Resume` on the task card."
+        "Повысьте в `Costs` лимит на месяц выше уже потраченного, и задачи, которые он остановил, продолжатся сами. 1-го числа это произойдёт и без вас. После общего лимита повысьте его там же, а лимит начатой задачи попросите поднять в чате, назвав сумму. Затем нажмите `Resume` на карточке задачи.",
+        "Raise the monthly limit in `Costs` above what is already spent, and the tasks it stopped go on by themselves. On the 1st they do so without you. After the total limit, raise it there; for a task already started, ask in chat to raise its limit and name the amount. Then click `Resume` on the task card."
       ]
     }
   ],
@@ -84,6 +89,10 @@
     [
       "Лимит `Total budget` действует сразу, а изменение `One task` применяется со следующей новой задачи. Уже начатые запросы могут чуть выйти за лимит.",
       "`Total budget` applies to new paid calls right away, while changing `One task` affects only new tasks. In-flight requests may exceed the limit slightly."
+    ],
+    [
+      "Пока задан `Limit for each month`, действует он, а не `Total budget`. Считаются траты календарного месяца, и 1-го числа счёт начинается заново по часовому поясу устройства, с которого лимит задан впервые. `Remove the monthly limit` возвращает `Total budget`. Чтобы задача, остановленная этим лимитом, не продолжилась сама, нажмите на её карточке `Stop…` → `Pause`.",
+      "While `Limit for each month` is set, it rules instead of `Total budget`. It counts the calendar month’s spending, which starts over on the 1st in the time zone of the device that first set it. `Remove the monthly limit` puts `Total budget` back. To keep a task this limit stopped from going on by itself, open `Stop…` on its card and click `Pause`."
     ],
     [
       "Вызовы без цены в каталоге записываются без суммы, а не как $0.00, чтобы итог не занижался.",
@@ -105,12 +114,12 @@
   "fix": [
     {
       "q": [
-        "Платные задачи не запускаются из-за общего лимита",
-        "New paid work is refused at the total budget limit"
+        "Платные задачи не запускаются из-за общего лимита или лимита на месяц",
+        "New paid work is refused at the total or monthly limit"
       ],
       "a": [
-        "Расход достиг лимита `Total budget`. Увеличьте его в `Dashboard` → `Costs` (или задайте 0, чтобы снять лимит), затем нажмите `Resume` на карточках задач.",
-        "Recorded spending reached `Total budget`. Raise it under `Dashboard` → `Costs` (or enter 0 for unlimited), then click `Resume` on paused tasks."
+        "Расход достиг лимита `Total budget` или `Limit for each month`. Увеличьте его в `Dashboard` → `Costs` выше уже потраченного. После лимита на месяц задачи продолжатся сами, после общего нажмите `Resume` на их карточках.",
+        "Recorded spending reached `Total budget` or `Limit for each month`. Raise it under `Dashboard` → `Costs` above what is already spent. After the monthly limit tasks go on by themselves; after the total one, click `Resume` on their cards."
       ]
     },
     {
@@ -133,7 +142,7 @@
   ],
   "rel": ["models", "consciousness", "stop", "agents"],
   "keys": [
-    "деньги, биллинг, токены, траты, потолок, цена, стоимость, квота",
-    "billing, tokens, expenditure, expense, cost limit, tariff, allowance"
+    "деньги, биллинг, токены, траты, потолок, цена, стоимость, квота, месячный бюджет, лимит на месяц",
+    "billing, tokens, expenditure, expense, cost limit, tariff, allowance, monthly budget, monthly limit"
   ]
 }

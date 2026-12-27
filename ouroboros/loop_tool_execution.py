@@ -46,7 +46,7 @@ from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tools.shell_process import COMMAND_TIMEOUT_TOOLS, command_timeout_for_call
 from ouroboros.tools.tool_resolution import _normalize_tool_call_args
 from ouroboros.tools.tool_result import (
-    TOOL_CODE_SPECS,
+    TOOL_CODE_SPECS, TOOL_MEDIA_REFS_KEY,
     LegacyTextResultAdapter,
     ToolResult,
 )
@@ -356,13 +356,14 @@ def _deliver_tool_results(
     if ctx is None or fit_candidate is None or not results:
         return results
     from ouroboros.artifacts import task_id_for_artifacts
+    from ouroboros.tools.view_media import result_media_facts
 
     def complete_fit(candidate: list, schemas: list) -> Dict[str, Any]:
         # Producer source locators and host notes are part of the delivered
         # candidate, including the zero-body minimum. Never add them after fit.
         shaped = list(candidate)
         for index, row in enumerate(results, len(candidate) - len(results)):
-            shaped[index] = {**candidate[index], "content": with_delivery_note(
+            shaped[index] = {**candidate[index], **result_media_facts(row), "content": with_delivery_note(
                 row, with_producer_source(row, candidate[index]["content"]))}
         return fit_candidate([*shaped, *(pending_messages or [])], schemas)
 
@@ -417,49 +418,42 @@ def _typed_result_metadata(
     facts: a tool whose text quotes their words has not done what they say. A skill
     publication is read from the producer's own JSON.
     """
-    if isinstance(tool_result, ToolResult):
-        status = TOOL_CODE_SPECS[tool_result.code].outcome_bucket
-    else:
-        status = "error" if is_error else "ok"
-
-    meta: Dict[str, Any] = {"status": status}
-    if isinstance(tool_result, ToolResult):
+    typed = tool_result if isinstance(tool_result, ToolResult) else None
+    facts = typed.meta if typed is not None else {}
+    meta: Dict[str, Any] = {"status": "error" if is_error else "ok"}
+    if typed is not None:
         # One typed projection supplies both the legacy bucket and the published result facts.
-        meta.update(tool_result_status=tool_result.status, tool_result_code=tool_result.code,
-                    tool_result_meta=dict(tool_result.meta))
-        if tool_result.meta.get("artifact_registered") is True:
+        meta.update(status=TOOL_CODE_SPECS[typed.code].outcome_bucket,
+                    tool_result_status=typed.status, tool_result_code=typed.code,
+                    tool_result_meta={key: value for key, value in facts.items() if key != TOOL_MEDIA_REFS_KEY})
+        if facts.get("artifact_registered") is True:
             meta["artifact_registered"] = True
-        if isinstance(tool_result.meta.get("verification"), dict):  # the criterion verdict beside this status (#1585)
-            meta["verification"] = dict(tool_result.meta["verification"])
-        if isinstance(tool_result.meta.get("image_attachment"), dict):
-            meta["image_attachment"] = dict(tool_result.meta["image_attachment"])
-    if fn_name == "plan_task" and not is_error and isinstance(tool_result, ToolResult):
+        for key in ("verification", "image_attachment"):  # keep the criterion verdict (#1585) and the image receipt
+            if isinstance(value := facts.get(key), dict):
+                meta[key] = dict(value)
+    if fn_name == "plan_task" and not is_error:
         # The planning organ's typed facts: which effect the call had and the record's
         # open objections / pending asks after it (never read from the text).
-        effect = tool_result.meta.get("plan_effect")
-        counts = {key: tool_result.meta.get(key) for key in ("plan_revision", "plan_open_objections", "plan_pending_asks")}
+        effect = facts.get("plan_effect")
+        counts = {key: facts.get(key) for key in ("plan_revision", "plan_open_objections", "plan_pending_asks")}
         if effect in {"write", "ask", "write+ask", "read"} and all(
             type(value) is int and value >= 0 for value in counts.values()
         ):
             meta["plan_effect"] = effect
             meta.update(counts)
-    if isinstance(tool_result, ToolResult) and tool_result.meta.get("post_commit_tests") == "failed":
+    if facts.get("post_commit_tests") == "failed":
         # A preserved commit whose post-commit tests failed is a SUCCESS that
         # still holds a failure the trace keeps as a typed fact. The producer
         # states it; nothing here reads the result body for the word.
         meta["post_commit_tests"] = "failed"
-    if fn_name in _PROCESS_RESULT_TOOLS and isinstance(tool_result, ToolResult):
-        exit_code = tool_result.meta.get("exit_code")
+    if fn_name in _PROCESS_RESULT_TOOLS:
+        exit_code = facts.get("exit_code")
         if isinstance(exit_code, int) and not isinstance(exit_code, bool):
             meta["exit_code"] = exit_code
-        signal_name = tool_result.meta.get("signal")
+        signal_name = facts.get("signal")
         if isinstance(signal_name, str) and signal_name:
             meta["signal"] = signal_name
-    if (
-        meta["status"] == "ok"
-        and isinstance(tool_result, ToolResult)
-        and tool_result.meta.get("shell_regex_auto_corrected") is True
-    ):
+    if meta["status"] == "ok" and facts.get("shell_regex_auto_corrected") is True:
         # The autocorrection is a producer FACT carried in meta, not a text prefix.
         # A shell producer that also has a more specific code (no-match, exit error,
         # undeclared outputs) keeps that code; only an otherwise-plain success is
@@ -1436,6 +1430,7 @@ def process_tool_results(
             record_tool_activity(ctx, exec_result)
     from ouroboros.artifacts import task_id_for_artifacts
     from ouroboros.delegation_knowledge_index import with_knowledge_index
+    from ouroboros.tools.view_media import result_media_facts
 
     # What the host adds to a call (``delivery_notes``) trails what the mind sees of it: a delivery
     # note measured with the batch; a mark's note keeps the clean producer payload beside it, so the
@@ -1466,8 +1461,8 @@ def process_tool_results(
     beside = [*image_messages, *review_updates, *dialogue_updates]
     views = deliver(ctx, results, staged, tool_schemas, fit_candidate, llm_trace, beside)
     # A server's guide joins an answer that already has its final form, so it can never cost the answer its room.
-    guides = guides_beside(met, tools, [{"role": "tool", "tool_call_id": row["tool_call_id"], "content": with_delivery_note(
-        row, with_producer_source(row, str(view["result"])))} for row, view in zip(results, views)], staged,
+    guides = guides_beside(met, tools, [{"role": "tool", "tool_call_id": row["tool_call_id"], **result_media_facts(row),
+        "content": with_delivery_note(row, with_producer_source(row, str(view["result"])))} for row, view in zip(results, views)], staged,
         lambda rows: rows_fit([*rows, *beside]) if rows_fit else within_frame(
             [*rows, *beside], staged, tool_schemas, fit_candidate)) if met else {}
     messages[:] = staged
@@ -1487,6 +1482,7 @@ def process_tool_results(
             "role": "tool",
             "tool_call_id": exec_result["tool_call_id"],
             "content": content,
+            **result_media_facts(exec_result),
             TOOL_RESULT_RECORD_KEY: make_tool_result_record(
                 exec_result, content, facts=typed_result_facts(exec_result, whole=not result_partial),
                 source_ref=result_source_ref),
@@ -1546,7 +1542,7 @@ def process_tool_results(
             # Review sees the same complete/bounded tool view that Main saw, without a server's guide beside it.
             "result": shown_result,
             "is_error": is_error,
-            "trace_ref": exec_result.get("trace_ref"), **({"round_id": exec_result["round_id"]} if exec_result.get("round_id") else {}),
+            "trace_ref": exec_result.get("trace_ref"), **{key: exec_result[key] for key in ("round_id", "invocation_id") if exec_result.get(key)},
             **({
                 "result_partial": True,
                 "result_source_ref": result_source_ref,

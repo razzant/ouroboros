@@ -17,6 +17,9 @@ const win = Object.assign(doc.defaultView, {
     pywebview: { api: { show_file() {}, download_file_to_downloads() {}, open_listed_file: async (path) => { opened.push(path); return { ok: true }; } } },
     fetch: async (address, { body } = {}) => {
         const url = new URL(address, 'http://127.0.0.1:8765'), what = url.pathname.split('/').pop();
+        if (what === 'state' && atWork.includes(null)) return Response.json({ error: 'busy' }, { status: 503 });
+        if (what === 'state') return Response.json({ supervisor_ready: true, works_complete: true, works: atWork.map((id) => (
+            { work_id: id, episode: { task_id: id, live: true }, activity: 'working', transition: 'none', members: { states: {} } })) });
         if (what === 'upload') {
             const { name, file } = Object.fromEntries(body);
             if (name in disk) return Response.json({ error: 'taken', code: 'path_already_exists', name }, { status: 409 });
@@ -50,14 +53,19 @@ const win = Object.assign(doc.defaultView, {
 });
 Object.assign(globalThis, { document: doc, window: win, fetch: win.fetch, localStorage: storage, sessionStorage: storage, matchMedia: win.matchMedia,
     getComputedStyle: win.getComputedStyle, requestAnimationFrame: win.requestAnimationFrame });
-const kind = Object.getPrototypeOf(doc.body), plain = kind.matches;  // the double's grammar has no #id
-kind.matches = function matches(selector, scope) { return plain.call(this, selector.replace(/#([\w-]+)/g, '[id="$1"]'), scope); };
+const kind = Object.getPrototypeOf(doc.body);
+kind.setSelectionRange = function setSelectionRange(selectionStart, selectionEnd) { Object.assign(this, { selectionStart, selectionEnd }); };
 doc.createComment = () => doc.createElement('comment');
 doc.body.append(Object.assign(doc.createElement('div'), { id: 'content' }));
 
 const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((next) => setTimeout(next, 1)); };
 const { initFiles } = await import('../modules/files.js');
-initFiles({ state: { activePage: 'files' } });
+const { createStateSnapshotSequencer, readStateSnapshot } = await import('../modules/state_snapshots.js');
+const snapshots = createStateSnapshotSequencer(() => {});
+let atWork = [];
+/** The page's own read of the state lands and names these works (null: it fails); nothing of Files is pressed, focused or shown for it. */
+const works = async (...ids) => { atWork = ids; await readStateSnapshot(snapshots, snapshots.begin()); await settle(); };
+initFiles({ state: { activePage: 'files' }, stateSnapshots: snapshots });
 await settle();
 const page = doc.getElementById('page-files');
 page.classList.add('active');
@@ -162,24 +170,30 @@ test('a draft over a file saved elsewhere stays, and Save asks before it replace
 });
 
 test('what the person does while the page reads the file again comes first', async () => {
-    // A letter typed during either of the two reads is a draft: it stays, and Save asks.
-    for (const during of [1, 2]) {
+    // A file is read once; behind a link, where the link leads by now is read as well.
+    links['latest.csv'] = 'clients.csv';
+    const looks = [['clients.csv', 1], ['latest.csv', 1], ['latest.csv', 2]];
+    // A letter typed during any of these reads is a draft: it stays, and Save asks.
+    for (const [name, during] of looks) {
+        await press(row(name));
         const before = at('.files-editor').value;
         let reads = 0;
         reading = () => { if (++reads === during) type('Anna', 'Anne'); };
         disk['clients.csv'] = EXCEL;
         await back();
         reading = null;
-        assert.deepEqual([status(), at('.files-editor').value], [CHANGED, before.replace('Anna', 'Anne')], `read ${during}`);
+        assert.deepEqual([status(), at('.files-editor').value], [CHANGED, before.replace('Anna', 'Anne')], `${name}, read ${during}`);
         type('Anne', 'Anna;');
-        assert.equal(await save('cancel'), ASKED, `read ${during}`);
+        assert.equal(await save('cancel'), ASKED, `${name}, read ${during}`);
         type('Anna;', 'Anna');  // as it was read: no draft
+        disk['clients.csv'] = before;
+        await back();
     }
     // Another file pressed meanwhile opens, and the words about the first one never stand over it.
     const far = async () => { await back(); await settle(); await settle(); };  // what is pressed in between has reads of its own
-    for (const during of [1, 2]) {
-        await press(row('clients.csv'));
-        disk['clients.csv'] = `${EXCEL} ${during}`;
+    for (const [name, during] of looks) {
+        await press(row(name));
+        disk['clients.csv'] = `${EXCEL} ${name} ${during}`;
         let reads = 0;
         reading = async () => {
             if (++reads !== during) return;
@@ -188,7 +202,7 @@ test('what the person does while the page reads the file again comes first', asy
             type('January', 'My January');
         };
         await far();
-        assert.deepEqual([at('.files-editor').value, status()], ['My January, corrected', ''], `read ${during}`);
+        assert.deepEqual([at('.files-editor').value, status()], ['My January, corrected', ''], `${name}, read ${during}`);
         type('My January', 'January');
     }
     await press(row('clients.csv'));
@@ -261,6 +275,90 @@ test('a text only shown is read again when it changed, never at every return', a
         await back();
         assert.equal(at('.files-editor').value, EXCEL);
     }
+});
+
+/** The disk and its hooks go back to what they were, however the test ends. */
+const putBack = (t) => {
+    const before = { ...disk };
+    t.after(async () => {
+        reading = null;
+        page.hidden = false;
+        Object.keys(disk).forEach((name) => delete disk[name]);
+        Object.assign(disk, before);
+        await works();
+        await works();
+        await back();
+    });
+};
+
+test('while something works, and once more after it, the open file’s new text comes by itself: its reader where they were, a draft kept', async (t) => {
+    putBack(t);
+    await press(row('clients.csv'));
+    let reads = 0;
+    reading = () => { reads += 1; };
+    await works();
+    assert.equal(reads, 0, 'nothing works: nothing is read');
+    await works('report');
+    Object.assign(at('.files-editor'), { scrollTop: 240 }).setSelectionRange(9, 14);
+    at('.files-editor').focus();
+    /** Where the reader is: the scroll, the words selected, whether the text still has the keyboard. */
+    const place = () => { const { value, scrollTop, selectionStart, selectionEnd } = at('.files-editor');
+        return [scrollTop, value.slice(selectionStart, selectionEnd), doc.activeElement === at('.files-editor')]; };
+    assert.deepEqual([reads, ...place()], [1, 240, 'Excel', true]);
+    disk['clients.csv'] = `${EXCEL}, then by a work`;
+    const list = page.querySelectorAll('.files-entry');
+    await works('report');
+    assert.deepEqual([reads, at('.files-editor').value, ...place()], [2, `${EXCEL}, then by a work`, 240, 'Excel', true]);
+    assert.ok(list.every((entry, i) => entry === page.querySelectorAll('.files-entry')[i]), 'the list, and a focus in it, stay as they are');
+    disk['clients.csv'] = `A new first line\n${disk['clients.csv']}`;
+    await works(null);
+    assert.equal(reads, 2, 'a state that could not be read asks nothing');
+    await works();
+    assert.deepEqual([reads, ...place()], [3, 240, 'Excel', true], 'the caret stays beside its words, not at its number');
+    await works();
+    assert.equal(reads, 3, 'and no more');
+    type('new', 'newer');
+    disk['clients.csv'] = EXCEL;
+    await works('report');
+    assert.deepEqual([at('.files-editor').value.split('\n')[0], status()], ['A newer first line', CHANGED]);
+    type('newer', 'new');
+    page.hidden = true;
+    reads = 0;
+    await works('report');
+    assert.equal(reads, 0, 'another page is shown');
+});
+
+test('looks at the open file never overtake one another: what is asked during one is one more look after it', async (t) => {
+    putBack(t);
+    await press(row('clients.csv'));
+    const held = [];
+    reading = () => new Promise((go) => { held.push(go); });
+    const land = async (text) => { disk['clients.csv'] = text; held.shift()(); await settle(); };
+    await back();
+    await works('report');
+    await works();
+    assert.equal(held.length, 1);
+    await land('second');
+    assert.deepEqual([at('.files-editor').value, held.length], ['second', 1]);
+    await land('third');
+    assert.deepEqual([at('.files-editor').value, held.length], ['third', 0]);
+});
+
+test('a look behind a link takes no turn from a file just chosen', async (t) => {
+    putBack(t);
+    links['latest.csv'] = 'january.csv';
+    await press(row('latest.csv'));
+    const held = [];
+    reading = () => new Promise((go) => { held.push(go); });
+    row('clients.csv').click();
+    await settle();
+    disk['january.csv'] = 'January, by a work';
+    await works('report');
+    const [chosen] = held.splice(0, 1);
+    while (held.length) { held.shift()(); await settle(); }
+    chosen();
+    await settle();
+    assert.equal(at('.files-editor').value, disk['clients.csv']);
 });
 
 test('of files dropped together the others land, and one line says how many, which did not and why', async () => {

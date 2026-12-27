@@ -127,8 +127,9 @@ failure and keeps the campaign's unsettled custody.
 
 `monitor.json` records progress, key-meter spending, disk headroom and stop
 reasons. `run_manifest.json` records the seed, benchmark, immutable image ID,
-selected IDs, recovery ancestry and applied configuration; `result_index.jsonl` retains every selected task,
-including failures and tasks not started. A started task without an adapter
+selected IDs, recovery ancestry and planned configuration (`settings_source`);
+`result_index.jsonl` retains every selected task, including failures and tasks not started,
+with what the started server confirmed (`server_observation`, `task_receipt`). A started task without an adapter
 summary is `infra_failed` with `interrupted:<cause>` and a `paid_activity` of
 `observed` or `unknown`, as defined in the methodology. Task artifacts live below
 `bench/dumps/`, with sanitized runtime logs in each task's `ouroboros/` folder.

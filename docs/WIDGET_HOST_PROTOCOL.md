@@ -2,7 +2,7 @@
 
 This document is for anyone writing an interface that runs reviewed `kind: "module"` widgets the way the builtin interface does. It is the host side: how to build the frame, the message grammar between the page and the frame, and when to start and stop a widget. The author side, the `window.OuroborosWidget` API a widget is written against, is in [`CREATING_SKILLS.md`](CREATING_SKILLS.md) ("`kind: "module"` widgets"). The rest of the client contract is in [`CLIENT_CONTRACT.md`](CLIENT_CONTRACT.md).
 
-A widget written for Ouroboros only works in your interface if your host keeps every promise below. Nothing here requires importing the builtin interface. The builtin implementation is `web/modules/widget_module.js` (the page side) and `web/modules/widget_frame.js` (the bootstrap scripts injected into the frame); reading them is optional.
+A widget written for Ouroboros only works in your interface if your host keeps every promise below. The builtin implementation is `web/modules/widget_module.js` (the page side) and `web/modules/widget_frame.js` (the bootstrap scripts injected into the frame); you need neither import nor read them.
 
 ## 1. What the core gives you
 
@@ -32,7 +32,7 @@ Create one `<iframe>` per running card. The three permission attributes are exac
 | `allow` | `autoplay; fullscreen; clipboard-write` |
 | `allowfullscreen` | present |
 
-Give the frame its accessible name as well: `title` is the card's `title` (the words the card's head shows), falling back to `tab_id`, then the skill name.
+The frame's accessible name, `title`, is the card's `title`, falling back to `tab_id`, then the skill name.
 
 Never add `allow-same-origin`: the frame stays an opaque origin with no direct access to the page's cookies, storage or DOM. Cookie attachment to asset requests is browser-dependent; use the host fetch bridge, not a promise that passive requests are always anonymous. Never add top navigation, popups, forms or modals.
 
@@ -139,7 +139,7 @@ logs, including at a separate reverse proxy.
 
 Before the module runs, the bootstrap must provide what `CREATING_SKILLS.md` promises the author:
 
-- `window.OuroborosWidget = {fetch, onEvent, onTheme, download, openExternal, resourceBase, resourceUrl, ready}` (`resourceBase` is `''` for ESM; `ready` resolves once the page accepted the channel);
+- `window.OuroborosWidget = {fetch, onEvent, onTheme, download, openExternal, resourceBase, resourceUrl, input, ready}` (`resourceBase` is `''` for ESM). Once the page accepted the channel, the promise `input` resolves to the `input` of `ouro-widget-ready` when that is a plain object, else to `null`, and after it the promise `ready` to `true`;
 - `window.fetch` replaced by the same bridged `fetch`;
 - `window.__ouroWidgetOnDispose(fn)`, which registers a dispose hook (a hook registered while disposing runs at once);
 - `window.open(url)` routed to `openExternal`, returning `null`;
@@ -147,7 +147,7 @@ Before the module runs, the bootstrap must provide what `CREATING_SKILLS.md` pro
 - a trusted click on any other `<a href>` outside those prefixes becomes `openExternal`;
 - a fault channel: listeners on `window` for `error`, `unhandledrejection` and `securitypolicyviolation` post `ouro-widget-error`. Post at most 10 faults per frame, and each distinct kind and message once.
 
-The bootstrap opens a `MessageChannel` and posts one hello to `window.parent` (§4, "The handshake"); every other message it sends or accepts travels on its end of that channel and carries the mount's `nonce`. It never listens to window messages.
+The bootstrap posts one hello to `window.parent` and from then on uses only its own end of a `MessageChannel` (§4). It never listens to window messages.
 
 `openExternal(url)` accepts only `http:`, `https:` and `mailto:` URLs and needs a user action in the frame. The frame's own `Blob` URLs cannot be fetched by the page, so the bootstrap remembers the `Blob` behind each URL it creates and sends the `Blob` itself.
 
@@ -159,7 +159,7 @@ Generate a fresh unguessable `nonce` for every mount (the builtin host uses 16 b
 
 The bootstrap posts `ouro-widget-hello` as `{type: "ouro-widget-hello", nonce}` to `window.parent` with target origin `'*'` and one port of a fresh `MessageChannel` in the transfer list. The page adopts that port only when `event.source` is this frame's `contentWindow`, the message carries a port and the proof matches: the mount's `nonce` for a module frame, the route lease token for a route page (below, and §8). A module frame is adopted once; a later hello is ignored. The page answers `ouro-widget-ready` on the port. From then on every message in the tables below travels on that port only, in both directions: the page never posts to `frame.contentWindow` and ignores window messages other than a hello. A port belongs to the document that created it, so a document that later occupies the frame (a navigation, a redirect, another site) can neither receive the mount's replies, events or theme nor speak for it.
 
-A route page's bootstrap is the same script served at `GET /api/widget-bridge.js` (public, static JavaScript, `Access-Control-Allow-Origin: *`). It runs only in a frame whose URL lies under `/api/widget-resources/TOKEN/`, and its hello is `{type: "ouro-widget-hello", lease: TOKEN}` (its `nonce` is `""`): the lease in the document's own URL path is the proof, since neither a redirect nor a navigation carries the path to another document and the frame's `Referrer-Policy` is `no-referrer`. A route page may hello again from its next own document; adopt the new port and retire the previous document's requests, event and theme subscriptions and port. When a frame `load` follows no hello since the previous `load`, the previous document is gone: retire its channel the same way. In route mode the bootstrap leaves the page's own `fetch`, `window.open`, links, object URLs and fault handling untouched, resolves a relative request URL against the page's own URL, and learns its skill prefix from `ouro-widget-ready`.
+A route page's bootstrap is the same script served at `GET /api/widget-bridge.js` (public, static JavaScript, `Access-Control-Allow-Origin: *`). It runs only in a frame whose URL lies under `/api/widget-resources/TOKEN/`, and its hello is `{type: "ouro-widget-hello", lease: TOKEN}` (its `nonce` is `""`): the lease in the document's own URL path is the proof, since neither a redirect nor a navigation carries the path to another document and the frame's `Referrer-Policy` is `no-referrer`. A route page may hello again from its next own document; adopt the new port, answer it the same way and retire the previous document's requests, event and theme subscriptions and port. When a frame `load` follows no hello since the previous `load`, the previous document is gone: retire its channel the same way. In route mode the bootstrap leaves the page's own `fetch`, `window.open`, links, object URLs and fault handling untouched, resolves a relative request URL against the page's own URL, and learns its skill prefix from `ouro-widget-ready`.
 
 **Frame to page:**
 
@@ -176,13 +176,13 @@ A route page's bootstrap is the same script served at `GET /api/widget-bridge.js
 | `ouro-widget-error` | `kind: "error" \| "rejection" \| "csp"`, `message`, `source`, `line` | A fault inside the frame. Show it on the card; builtin logging is described in §5. |
 | `ouro-widget-disposed` | | The frame finished its dispose hooks (§6). |
 
-`init.body` is a structured-clone value: `null`, a string, an `ArrayBuffer`, a typed-array view or a `Blob`. Preserve a view's offset and length. There is no base64 wrapper or required transfer list for request buffers. The builtin bridge posts the body without a transfer list; the page passes that cloned value to fetch. Response chunks have the separate transfer behavior below.
+`init.body` is a structured-clone value that the page passes to fetch: `null`, a string, an `ArrayBuffer`, a typed-array view (preserve its offset and length) or a `Blob`. It needs no base64 wrapper or transfer list; response chunks are transferred (below).
 
 **Page to frame:**
 
 | `type` | Fields | Meaning |
 |---|---|---|
-| `ouro-widget-ready` | `routeBase` | The page adopted this channel; `routeBase` is the skill's absolute route prefix. |
+| `ouro-widget-ready` | `routeBase`, optional `input` | The page adopted this channel; `routeBase` is the skill's absolute route prefix. `input`, sent only when it is a plain object, is that of the card this frame stands in (§9): never put it in the `srcdoc`, the frame's URL or state another mount shares. |
 | `ouro-widget-fetch-chunk` | `id`, `phase`, and per phase: `headers`: `status`, `statusText`, `headers` (`[name, value]` pairs); `data`: `chunk` (an `ArrayBuffer`, transferred); `end`; `error`: `error` (text) | One step of a bridged response. |
 | `ouro-widget-event` | `event`, `data` | One of the skill's WebSocket events. |
 | `ouro-widget-theme` | `theme: "light" \| "dark"` | The page's current theme. |
@@ -200,13 +200,13 @@ A route page's bootstrap is the same script served at `GET /api/widget-bridge.js
 4. Read the body one chunk per `ouro-widget-fetch-pull`. Post each chunk as a `data` phase with its bytes as a transferred `ArrayBuffer`. Post `end` when the body ends. A `HEAD` request and a 204, 205 or 304 answer have no body.
 5. On any failure post `error`.
 
-There is no default timeout. A positive `init.timeoutMs` aborts the request after that many milliseconds, with the error text `widget request timed out`. `ouro-widget-fetch-abort` and stopping the card (§6) abort it too.
+There is no default timeout. A positive `init.timeoutMs` (error text `widget request timed out`), `ouro-widget-fetch-abort` and stopping the card (§6) abort the request.
 
 **Events.** While the frame is subscribed, forward every WebSocket frame whose `type` starts with this card's `ws_prefix` as `{type: "ouro-widget-event", event: <type without the prefix>, data: <the frame's data, or {}>}`. Other skills' frames never reach the frame.
 
 **Theme.** On `subscribe`, post the current theme at once and again whenever it changes. `unsubscribe` stops that.
 
-**Size.** Only a card without a fixed `height` sizes itself. The frame starts at 320 pixels. On `ouro-widget-resize`, set the frame's height to `min(ceiling, max(floor, height + 2))`: `ceiling` is `max_height` (default 8192), `floor` 320, the 2 pixels the frame border. Ignore a height that is not a positive number. With a fixed `height`, ignore these messages and keep the declared height. The builtin size reporter measures `#root` with a `ResizeObserver`, reports in the next animation frame, posts only a changed integer height, and hides the document's vertical scrollbar below the ceiling, releasing it there.
+**Size.** Only a card without a fixed `height` sizes itself. The frame starts at 320 pixels. On `ouro-widget-resize`, set the frame's height to `min(ceiling, max(floor, height + 2))`: `ceiling` is `max_height` (default 8192), `floor` 320, the 2 pixels the frame border. Ignore a height that is not a positive number, and every report when `height` is fixed. The builtin size reporter measures `#root` with a `ResizeObserver`, reports in the next animation frame, posts only a changed integer height, and hides the document's vertical scrollbar below the ceiling, releasing it there, because a scrollbar takes width, which changes the wrapping and so the height being measured.
 
 The builtin widgets view lets the owner set a card's content height `h`, the frame's height exactly (ceiling `h`, floor 0); without one, or shown all, its borderless self-sizing frame adds 0, has floor 0 and ceiling `max_height`, and stands at 320 until its first report, which waits for `MARK` or the document's `load`, whichever is first, and for something drawn (an empty document scrolls). A fixed module or route frame takes `h` as its height. A self-sizing frame's floor and ceiling are baked into its document with its height; a change is posted as `ouro-widget-viewport` (with the hello if made before it) and names the height the page then gives the frame (`frame`). The reporter measures only in the board's window: after a fit (below), that height once the frame has it; otherwise that height until something is measured on the board, the window it last measured in, the ceiling, or the height it last asked, as the page lays it out. A page that hides the frame may leave it another (its box divided by the page zoom): there it reports nothing, and only another height measured in that same window (changed content) ends what it asked and has its stop looked at once more back on the board. While hidden, the page takes only a report whose `window` is the frame's height.
 
@@ -264,10 +264,10 @@ On WebKit, Android WebView and Firefox a frame shares the page's thread, so a st
 
 ## 9. Frames in a message
 
-Ouroboros can show a widget, or a small app of its own, inside its own chat message: a living card ([`CLIENT_CONTRACT.md`](CLIENT_CONTRACT.md) §5 "Living cards"). A frame in a message is not a Widgets card. It never joins the widgets view's cards or launch policy, and leaving the widgets view stops nothing in a message; the message disposes its frames when its row goes, and with the page. The builtin implementation is `web/modules/card_frames.js` and `web/modules/chat_cards.js`.
+Ouroboros can show a widget, or a small app of its own, inside its own chat message: a living card ([`CLIENT_CONTRACT.md`](CLIENT_CONTRACT.md) §5 "Living cards"). A frame in a message is not a Widgets card: it never joins that view's cards or launch policy, and leaving the widgets view stops nothing in a message; the message disposes its frames when its row goes, and with the page. The builtin implementation is `web/modules/card_frames.js` and `web/modules/chat_cards.js`.
 
-- **Size.** A frame in a message is at least 120 pixels tall and at most 70 % of the window's height. Taller content is cut until the owner presses Expand (then up to the 8192-pixel ceiling); Collapse cuts it again. There is no 320-pixel floor. A module widget's `height` is honoured up to the cap; a self-sizing one reports through `ouro-widget-resize` as on the widgets view. A declarative widget shown in a message is measured and cut the same way. The builtin host runs at most three frames in one feed, started when they come near the view; a frame far from it rests as the card's words with Open. A running frame has Close, which rests it the same way on that device until Open; a frame whose last start the page did not outlive (§7) rests so too, with its line, and an app opened from that hold starts without its saved state.
-- **A skill's widget in a message** is the tab `GET /api/widgets` lists for the card's `{skill, tab_id}`. When it is not listed, show the card's words and say that the skill is off. The module bridge, its events and the theme work as on the widgets view; a widget fault is shown on the card. The card's `input` (an object) gives a declarative widget's form fields of the same names their first values; what the owner typed in this page session wins. A module widget gets no input.
+- **Size.** A frame in a message is at least 120 pixels tall and at most 70 % of the window's height. Taller content is cut until the owner presses Expand (then up to the 8192-pixel ceiling); Collapse cuts it again. There is no 320-pixel floor. A module widget's `height` is honoured up to the cap; a self-sizing one reports through `ouro-widget-resize` as on the widgets view. A declarative widget is measured and cut the same way. The builtin host runs at most three frames in one feed, started near the view; a distant frame rests as the card's words with Open. A running frame has Close, which rests it the same way on that device until Open; a frame whose last start the page did not outlive (§7) rests so too, with its line, and an app opened from that hold starts without its saved state.
+- **A skill's widget in a message** is the tab `GET /api/widgets` lists for the card's `{skill, tab_id}`. If not listed, show the card's words and say the skill is off. The module bridge, its events and the theme work as on the widgets view; the card shows a widget fault. `input` prefills declarative fields by name. Compatible edits win until reload, a switch to a frame or a revision with another tab, another `input` or no widget. A module or route frame gets it in `ouro-widget-ready` (§4). Ids and versions past 2^53-1 must be strings: a browser may round such numbers.
 - **An app** is HTML Ouroboros wrote, read as text from `GET /api/cards/{card_id}/app` and never opened as a page. It runs in its own frame, not the module frame: a created `<iframe>` with `sandbox="allow-scripts"` and nothing else (no `allow` attribute), whose `srcdoc` property is set to `<!doctype html><html data-theme="light|dark"><head>`, then this document policy as the head's first element, then a viewport line, the theme and the bridge script, then `</head><body>`, the app's HTML and `</body></html>`:
 
   ```

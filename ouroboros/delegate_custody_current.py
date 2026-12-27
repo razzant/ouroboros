@@ -678,21 +678,9 @@ def registration_unchanged(root, project_id, engine, stamp):
 
 
 _REMOVALS = "custody_registration_removals"
-# One row per START a claim linked to an owed duty (``<duty key>\n<invocation>``) and per match (``USE_MATCHED``), so a
-# new use never rewrites the list. The empty suffix holds a legacy creator's local page cursor, not a match.
-# Retirement closes the entire key range. A fold rebuilds the links and matches, not the cursor.
-_USES = "custody_registration_uses"
-REGISTRATION_SETS = (OWED, _REMOVALS, _USES)
+REGISTRATION_SETS = (OWED, _REMOVALS)
 _REMOVAL_STAMP = "registration_removal_stamp"
 REMOVAL_EVENT = "delegate_run_registration_removal"
-# A release's question matched a run's or a pending START's folder to a registration custody still owns
-# (``delegate_workspace_hold.matched``): one uses row per match (``<duty key>\nrun:<run id>``, or
-# ``<duty key>\ninvocation:<id>`` standing for its run once bound), kept and closed with that duty.
-USE_MATCHED = "delegate_run_registration_use_matched"
-
-
-def _use_range(key):
-    return key + "\n", key + "\x0b"  # every ``<key>\n…`` id: a JSON key never holds a raw newline
 
 
 def _removal_group(project_id, engine):
@@ -868,9 +856,7 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
         state[rid]._invocation_started_ordinal = ordinal
         request = (invocation_row or {}).get("request")
         if request is not None:
-            state[rid].request_event = dict(request)
-            group = request.get("billing_group")
-            state[rid].billing_group = dict(group) if isinstance(group, dict) else {}
+            _bind_run_request(state, state[rid], request)
     # A retained output (its canonical ``source``) staged after the run settled, with the local copy of its remote
     # facts its row pins, or that copy alone as its collection records it after that: only the closing receipt
     # publishes either, and an earlier refresh (the output's own) may already have acknowledged that receipt.
@@ -893,12 +879,11 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
                 txn.put_row("delegated_runs", entry.task_id, {**debt, "task_id": entry.task_id, "closed_runs": receipts})
             if run_id == late:
                 owed = entry.task_id
-    for name, key, value in _owed_updates(event, state, lambda key: txn.get_row(OWED, key)):
-        if value is not None:
-            txn.put_row(name, key, value)
-            continue
-        txn.delete_row(name, key)  # a closed duty takes the uses linked to it along
-        txn.conn.execute("DELETE FROM obligations WHERE set_name=? AND id>=? AND id<?", (_USES, *_use_range(key)))
+    key, duty = _owed_update(event, state, lambda key: txn.get_row(OWED, key))
+    if duty is not None:
+        txn.put_row(OWED, key, duty)
+    elif key:
+        txn.delete_row(OWED, key)
     if iid and not rid and kind in OPEN_FACT_TYPES:  # the open invocation's own incident or remote phase
         open_row = txn.get_row("custody_open", f"invocation:{iid}")
         if open_row is not None and (updated := open_facts(open_row, event)) != open_row:
@@ -973,7 +958,7 @@ def _cost_targets(event, state, invocation_row):
 
 
 _OWED_FACTS = ("project_id", "engine_ref", "daemon_store_id", "task_id", "invocation_id", "reason", "ts",
-               "registration_root", "registration_store_id", "workspace_uses")
+               "registration_root", "registration_store_id")
 
 
 def owed_key(project_id, engine) -> str:
@@ -984,64 +969,24 @@ def owed_key(project_id, engine) -> str:
     return json_dumps([project_id] if descriptor is None and not store_id else [project_id, descriptor, store_id])
 
 
-def registration_owner_matches(row, project_id, engine, folder) -> bool:
-    """An older creator's run can own a bound registration without an OWED row, never by a match alone."""
-    from ouroboros.execution_domain import registration_engine
-
-    if not row or not row.project_owned or row.project_id != project_id or not folder:
-        return False
-    route = registration_engine(engine)
-    origin = row.project_resolution
-    return (bool(route[1]) and registration_engine(row) == route and isinstance(origin, dict)
-            and registration_engine(origin) == route
-            and origin.get("registration_store_id") == route[1] and origin.get("registration_root") == folder)
-
-
-def _matched_registration(event, state, duty) -> bool:
-    folder = event.get("registration_root")
-    if not folder:  # old events carried the duty key only
-        return bool(duty)
-    return ((duty or {}).get("registration_root") == folder
-            or registration_owner_matches(state.get(str(event.get("run_id") or "")), event["project_id"],
-                                          event, folder))
-
-
-def _owed_updates(event, state, read):
-    """``(set, key, value or None)`` per owed duty an event opens (the first wins) or closes, and per use it links: a
-    START adds its invocation, as its own row (``_USES``), to each duty its claim found alive (``registration_links``,
-    ``delegate_workspace_hold``), and a release's match adds each run and pending START it matched to its live duty
-    (``USE_MATCHED``), including an older bound creator that still owns it; neither rewrites a duty."""
+def _owed_update(event, state, read):
+    """``(key, duty or None)`` of the owed duty an event opens (the first wins) or closes; ``("", None)``: neither."""
     from ouroboros import delegate_custody as c
 
-    kind, use = event.get("type"), {"invocation_id": str(event.get("invocation_id") or "")}
-    if kind == c.START_REQUESTED:
-        return [(_USES, f"{key}\n{use['invocation_id']}", use)
-                for key in map(str, event.get("registration_links") or ()) if use["invocation_id"] and read(key)]
-    if kind == USE_MATCHED:
-        key = owed_key(str(event.get("project_id") or ""), event)
-        duty = read(key)
-        if not _matched_registration(event, state, duty):
-            return []
-        # A legacy creator's match is bound to its root even if the duty row was missing (or had another address).
-        folder = event.get("registration_root")
-        binding = {"registration_root": folder} if folder and (duty or {}).get("registration_root") != folder else {}
-        return [(_USES, f"{key}\n{prefix}:{name}", {field: name, "same": True, **binding})
-                for prefix, field, names in (("run", "run_id", "matched_runs"),
-                                             ("invocation", "invocation_id", "matched_invocations"))
-                for name in map(str, event.get(names) or ()) if name]
+    kind = event.get("type")
     if kind in (c.START_FAILED, c.START_UNSENT):
         if event.get("definite") is not True or not isinstance(event.get("registration_owed"), dict):
-            return []
+            return "", None
         event = {**{k: event[k] for k in ("project_id", "task_id", "invocation_id", "ts") if k in event},
                  **event["registration_owed"], "type": c.REGISTRATION_OWED, "reason": event["project_retention_reason"]}
     elif kind not in (c.REGISTRATION_OWED, c.PROJECT_RETIRED):
-        return []
+        return "", None
     rid = str(event.get("run_id") or "")
     owner = state.get(rid) if rid else event
     pid = str(event.get("project_id") or getattr(owner, "project_id", "") or "")
-    key = owed_key(pid, owner) if pid and owner is not None else None
+    key = owed_key(pid, owner) if pid and owner is not None else ""
     duty = {k: deepcopy(event[k]) for k in _OWED_FACTS if k in event} if event["type"] == c.REGISTRATION_OWED else None
-    return [] if not key or (duty is not None and read(key) is not None) else [(OWED, key, duty)]
+    return ("", None) if not key or (duty is not None and read(key) is not None) else (key, duty)
 
 
 def _mark(mark: Dict[str, Any], event: Dict[str, Any]) -> None:
@@ -1059,6 +1004,19 @@ def _mark(mark: Dict[str, Any], event: Dict[str, Any]) -> None:
         verdicts = list(mark.get("patch_verdicts", []))
         verdicts.append({key: value for key, value in event.items() if key != "event_id"})
         mark["patch_verdicts"] = verdicts
+
+
+def _bind_run_request(state, entry, request):
+    """Bind the START before retiring its predecessor's offer. This takes no snapshot or output custody."""
+    entry.request_event = dict(request)
+    group = request.get("billing_group")
+    entry.billing_group = dict(group) if isinstance(group, dict) else {}
+    prior = state.get(entry.continuation_of) if entry.review_owned and entry.continuation_of else None
+    if (prior is not None and prior is not entry and prior.review_owned and prior.task_id == entry.task_id
+            and entry.daemon_store_id and prior.daemon_store_id == entry.daemon_store_id
+            and request.get("continuation_of") == prior.run_id
+            and all(request.get(key) and request[key] == prior.request_event.get(key) for key in ("surface", "slot_id"))):
+        prior.review_successor = entry.run_id
 
 
 def _loaded(txn, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -1162,9 +1120,6 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
                                 and (admitting_store := event.get("daemon_store_id"))
                                 and entry.daemon_store_id not in ("", admitting_store)):
                             return False  # another store owns this run id; keep the recovered invocation pending
-                        if event["type"] == USE_MATCHED and not _matched_registration(
-                                event, loaded, txn.get_row(OWED, owed_key(event["project_id"], event))):
-                            return False  # a lost binding did not keep a match
                         if (event["type"] == PROJECT_RETIRED and event.get("project_id") and event.get("run_id")
                                 and (entry is None or entry.project_id != event["project_id"]
                                      or registration_engine(entry) != registration_engine(event))):
@@ -1365,7 +1320,6 @@ def fold(rows) -> Dict[str, Any]:
     runless, runless_closed = {}, {}
     marks_by_task: Dict[str, Dict[str, Any]] = {}
     owed: Dict[str, Dict[str, Any]] = {}
-    linked: Dict[str, Dict[str, Dict[str, Any]]] = {}  # duty key -> its linked use rows (``_USES``)
     closed_registrations = set()
     removals, cleared_lanes, removal_stamp = {}, {}, ""
     invocations, operations, event_ordinals, cost_revisions = {}, {}, {}, {}
@@ -1395,21 +1349,16 @@ def fold(rows) -> Dict[str, Any]:
         if iid in requests and not rid and kind in OPEN_FACT_TYPES:
             opened[iid] = open_facts(opened.get(iid, {}), row)
         c._apply(state, row)
-        for name, key, value in _owed_updates(row, state, owed.get):
-            if name == _USES:
-                linked.setdefault(key.split("\n", 1)[0], {})[key] = value
-            elif value is None:
-                closed_registrations.add(key)
-                owed.pop(key, None)
-                linked.pop(key, None)
-            else:
-                owed[key] = value
+        key, duty = _owed_update(row, state, owed.get)
+        if duty is not None:
+            owed[key] = duty
+        elif key:
+            closed_registrations.add(key)
+            owed.pop(key, None)
         if kind == c.STARTED and rid in state:
             state[rid]._invocation_started_ordinal = ordinal
         if kind == c.STARTED and rid in state and iid in requests:
-            state[rid].request_event = dict(requests[iid])
-            group = requests[iid].get("billing_group")
-            state[rid].billing_group = dict(group) if isinstance(group, dict) else {}
+            _bind_run_request(state, state[rid], requests[iid])
         closing = (kind == c.STARTED or (kind in (c.START_UNSENT, c.START_FAILED) and row.get("definite") is True
                    and not (kind == c.START_FAILED and row.get("pre_admission_rejected") is True
                             and (invocations.get(iid) or {}).get("state") != "failed_definite")))
@@ -1447,7 +1396,6 @@ def fold(rows) -> Dict[str, Any]:
                  for iid in pending_ids},
         "refused": refused, "registrations": owed, "removals": removals, "removal_stamp": removal_stamp,
         **({"runless": runless, "runless_closed": runless_closed} if runless or runless_closed else {}),
-        "registration_uses": {key: use for uses in linked.values() for key, use in uses.items()},
         # Apply these before the surviving opens. Only addresses the history closed may retire imported rows.
         "registration_closures": sorted(closed_registrations),
         "lane_closures": {group: sorted(stores) for group, stores in cleared_lanes.items()},
@@ -1508,14 +1456,11 @@ def write_fold(txn, folded: Dict[str, Any], *, replace: bool) -> None:
     if replace:
         txn.replace_set(_REMOVALS, folded["removals"])
         txn.replace_set(OWED, folded["registrations"])
-        txn.replace_set(_USES, folded["registration_uses"])
     else:
         for identity in folded["registration_closures"]:
             txn.delete_row(OWED, identity)
-            txn.conn.execute("DELETE FROM obligations WHERE set_name=? AND id>=? AND id<?", (_USES, *_use_range(identity)))
-        for name in (OWED, _USES):
-            for identity, facts in folded["registrations" if name == OWED else "registration_uses"].items():
-                txn.put_row(name, identity, facts)
+        for identity, facts in folded["registrations"].items():
+            txn.put_row(OWED, identity, facts)
         for group in folded["removals"].keys() | folded["lane_closures"].keys():
             lanes = txn.get_row(_REMOVALS, group) or {}
             for store_id in folded["lane_closures"].get(group, ()):

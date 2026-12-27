@@ -298,6 +298,7 @@ test('a quote that cannot land says why; only a read that may answer differently
             ['code:chat.reply.ambiguous']: { text: 'Ответ неоднозначен', source: 'This reference matches more than one saved message.', provenance: 'generated' },
             ['This reference matches more than one saved message.']: { text: 'Несколько совпадений', provenance: 'owner' },
             ['code:toast.dismiss']: { text: 'Закрыть' },
+            ['Dismiss notice']: { text: 'Закрыть' },
         } });
         for (const [answer, expected] of [
             [{ state: 'absent' }, 'Нет в истории'],

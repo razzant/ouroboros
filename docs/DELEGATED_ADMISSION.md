@@ -212,11 +212,10 @@ rides separately as the private snapshot (for `in_place`, the target itself) in
 `execution.workspaceRoot`. That registration
 is the USER'S identity, not a disposable snapshot: it is marked `project_persistent`
 (`delegate_registration_policy.persistent_registration` — stable execution workspace
-plus `workspace_write`), and retirement honours the marker at settlement and for a start proven
-unsent: its POST was not entered, or a first one never connected. Otherwise an entered POST
-preserves the registration: accepted-work lookup may bind its run or job for ordinary
-observation and settlement; a failed or missing lookup proves no non-admission.
-The ownership duty is discharged durably
+plus `workspace_write`), and retirement honours the marker at settlement and for an unsent
+start, which never entered its POST or has the proof in ARCHITECTURE §6.9. Otherwise
+the registration stays: accepted-work lookup may bind its run or job for settlement;
+a failed or missing lookup proves nothing. The ownership duty is discharged durably
 (`PROJECT_RETIRED` with `project_kept: true`) without
 deleting the project, and any persistent sharer makes the shared project undeletable for
 its non-persistent siblings. Durable records written before the marker existed fall back
@@ -236,34 +235,32 @@ The historical walk needs a minted folder and a registry receipt binding its cre
 and folder. Creator custody can supply the ownership bit, never the store of a handshake or run.
 Adoption or a completed release grants nothing. Automatic release needs catalog `POST /v2/projects/:id/release` and
 `GET /v2/projects/:id/registration`, both bound by `expectedStoreId` and `expectedRoot`.
-A lost send closes on a matching `absent` read or on a repeated bound release returning
-`released`/`absent`; `present`, 404 or changed binding keep the intent pending until a definite
+A lost send closes on a matching `absent` read, on a repeated bound release returning `released`/`absent`, or, on this
+computer's engine, on its `project_has_active_run`; `present`, 404 or changed binding keep the intent pending until a definite
 addressed answer, and never authorize a second START.
 Missing proof or routes opens no release intent. A later engine upgrade does not give the host ownership of an old entry: registrations left without creation evidence stay for manual resolution.
 
-Starts and reviews hold the registration per invocation until the run binds or is refused, not across imports.
-Another project's `execution.workspaceRoot` can hold it without owning it (`delegate_workspace_hold`). Only a bound
-`candidateMatch` of `different` for the path as sent, or `absent`, frees that use. Missing or inconclusive evidence
-holds. No comparison rides a START. Older requests use the execution folder or fall back to the scope or thread root.
-Preparations, claims and releases record under one route lock. Ask again for later uses. After waiting, recheck a
-surviving mark even on an exact match: only `absent` frees that binding. After legacy lookup and scope locking,
-only the possibly creating POST runs under the route lock, between reading live uses and writing the duty.
-Failed note removal is logged and retried; it decides no claim. Deferring cleanup cannot undo a definite nonstart.
+Each start holds its registration until its run binds or is refused, without keeping it from other starts while it imports.
+A reviewer's bound run, whether it created the registration or adopted it, goes on holding it until its terminal answer
+is saved, because a release can archive every run under that registration. A live review may release right after its
+save; an answer still to be read keeps the registration for whoever collects it later (ARCHITECTURE §6.9). Any other
+run registered there holds it too while its answer is still to be read from the engine (`answer_unread`).
 
-START links to existing duties. Both cleaners save matches there or on the bound creator. A match holds the live
-preparation and follows its invocation to the run; a negative does not. Before ordinary release or closing a walk
-window (even an orphan), transfer matches to its binding's owner, regardless of the current store. List ids; page
-history and check tasks off-lock. Revalidate under Keep and Continue gates, even for ended users. Changed revisions
-need fresh checks, not presumed new users. A busy final lock defers. Project and folder marks commit with any walk
-intent. Creation, claim and release drain the archive synchronously off-lock; claims after admission and retries.
-Reread uncertain checkpoint commits.
+Another project's work in the folder needs nothing of the registration: a release archives only the runs registered
+there, and a start asks only that its folder exists. The engine refuses the release while accepted work or a reserved
+message of anyone names the folder, or a folder it cannot tell apart (`project_has_active_run`). Nothing was released
+then, and the registration asks again after as long as it has waited already.
 
-The walk keeps first observations in resumable batches. It and creators without a duty page even settled `STARTED`
-predecessors by `(ordinal, run id)`: a receipt proves the binding, not its birth. Unordered pages skip other routes,
-known other stores and direct users checked separately. Changed unordered facts rewind this cursor, keeping matches.
-Inconclusive comparisons park the cursor. Task holds (pending START, Keep, Continue) defer shared or incomplete
-checks. Direct-only holds can end a checked window. Session waits defer separately. Unanswered intent ends the pass.
-A user whose run ended before creation prepares again on the next start.
+Creations and releases share one lock per engine route (`delegate_workspace_hold`). After legacy lookup and scope
+locking, a possibly creating POST holds it until the duty and the start's own preparation stand. A release decides off
+that lock, revalidates behind the Keep and Continue gates of the registration's own tasks, and holds the lock only for
+its marks; a busy lock defers to the next pass. Project and folder marks commit with any walk intent. Creation, claim
+and release drain the archive synchronously off-lock; claims after admission and retries. Reread uncertain checkpoint
+commits. Deferring cleanup cannot undo a definite nonstart.
+
+The one-time walk of old registrations decides the same way. A pending start, Keep or Continue of a candidate's own runs
+ends it as held; `project_has_active_run` defers it to a later pass. Session waits defer separately. Unanswered intent
+ends the pass.
 
 ## 3. What Ouroboros actually controls
 
@@ -292,16 +289,16 @@ Recheck full delegated trust without writing before claim create or permitted re
 Once a claim is issued, a new denial, expiry or stop can bar creation; only the engine
 can resolve a filled slot. Looking up accepted work needs no new grant or trust check.
 
-## 3a. Selected task documents
+## 3a. Selected task attachments
 
 Owner: `ouroboros/delegate_documents.py`, transport `ouroboros/gateways/claudexor_uploads.py`.
-A task's retained inputs reach a delegated run as engine documents only when a start names
+A task's retained inputs become native agent attachments only when a start names
 them: `attachment_paths` on `delegate_start`, or on an agent-session `schedule_subagent`
 for the first start of that child's work order. Each entry is an exact manifest relpath
-(`attachments/<name>`) of a staged, non-image row of the task's own inputs; images, rejected
-or unknown rows refuse typed. Omission keeps the work order's input paths and readonly
+(`attachments/<name>`) of a staged row of the task's own inputs. Rejected or unknown rows refuse.
+Omission keeps the work order's input paths and readonly
 copies and a byte-identical run body; `[]` adds none. API children refuse the selection. A
-`declared` child's scheduled attachment manifest contains only the selected documents from the
+`declared` child's scheduled attachment manifest contains only the selected attachments from the
 parent's retained inputs (manifest and `owner_text` mail). Its work order lists them
 (`subagent_work_order.py`). Without nonempty `input_files` (§3b), a folderless session start
 can still copy other eligible files from ancestor attachment directories. Read rights stay.
@@ -311,7 +308,7 @@ copies on either route. Omit it for the default, pass `[]` for none, or list up
 to 32 distinct staged `attachments/<name>` paths, including images. Eligible sources are the
 parent's initial inputs (including a late answer that starts a turn) and `owner_text` mail
 (including late answers routed to that thread). A live task's `quiz_answer` mail is excluded.
-Use `attachment_paths` to import documents within the selected set. Missing, ambiguous or
+Use `attachment_paths` to import attachments within the selected set. Missing, ambiguous or
 changed selections refuse before queueing. `[]` reads neither the parent manifest nor document custody.
 
 All inherited copies keep safe staged basenames, including with the selector omitted.
@@ -336,8 +333,8 @@ destination reserve. Explicit `input_files` follow §3b. A named
 workspace or separately delivered owner message keeps its own file behavior. This governs host copies. Existing read authority,
 native filesystem reach, and files already in a workspace or engine thread still apply.
 Each new `schedule_subagent` call makes its own choice. An image copied to the child
-can appear in its native input and as a file in a folderless session. Engine
-document import remains limited to non-images.
+can appear in its native input and as a file in a folderless session. Those carriers
+remain separate from the explicit engine attachment selection.
 
 A scheduled selection, its `attachment_import` and the new-import intent saved for `new`
 are scheduling intent (`SUBAGENT_INTENT_FIELDS`): they cross admission, the queue snapshot
@@ -353,13 +350,15 @@ not ask for `new` itself never mints a second key for an input.
 
 What crosses into the engine: the retained staged copy's bytes, read only for a fresh
 intent or while the engine reports the upload `open` and verified against the manifest's
-size and sha256, never the owner's original or any host path. The request names the file
-by its manifest leaf and an opaque `ouroboros-task-input:<task>/<relpath>` source. Byte
-acceptance is not parsing, OCR or understanding; the route's own `attachmentInputs`
-(MIME, size, count) decide admission, and a missing keyed-import catalog descriptor
-(`POST /v2/uploads/imports`), an unknown handshake `storeId` or a non-admitting route refuses
-the start typed before any import or run. The canonical body then carries `attachments:
-[{resourceId}]`; `retry_of` keeps the recorded selection (§3b).
+size and sha256, never the owner's original filesystem path. The request uses the
+manifest's kind (`image` or `file`), MIME and leaf name, with an opaque
+`ouroboros-task-input:<task>/<relpath>` source and no model-operation `purpose`.
+The route's advertised `attachmentInputs` (kind, MIME, size, count) decide host
+admission for the whole selection. The adapter can enforce stricter per-turn limits.
+A missing keyed-import catalog descriptor (`POST /v2/uploads/imports`), unknown handshake
+`storeId` or non-admitting route yields a typed refusal before any import or run. The host rechecks the import recipient
+before declaring or sending bytes. The canonical body carries `attachments:
+[{resourceId}]` in selection order; `retry_of` keeps it (§3b).
 
 Identity is one current host-minted random key per input, bound to the engine store it was
 minted in: written with that store id, the input's manifest identity and the exact request
@@ -379,14 +378,15 @@ is the explicit decision to begin another import in the serving store (another r
 result); one new key per invocation, kept across a restarted host first start; earlier
 records stay on the marks row and in the chain. Copied rows carry observed imports, gaps and
 finished keys included (`engine_imports`, bound to the row's bytes, kind, MIME and name): children
-keep the same identity and state, so only an explicit `new` can replace a finished import. Every schedule copying a non-image input reads the parent's
-custody marks once, whether or not it selects anything, and refuses typed
-(`document_import_custody_unavailable`) before the child exists when they cannot be read,
-rather than letting a copy mint a fresh import; copies of images alone read nothing.
+keep the same identity and state, so only an explicit `new` can replace a finished import.
+Copying staged inputs reads the parent's custody marks once. Missing marks due to a read
+failure refuse file copies and explicit imports (`document_import_custody_unavailable`). An
+ordinary image-only copy keeps its bytes and records the gap; later keyed reuse cannot mint
+another resource from it without proof. Existing file keys stay unchanged.
 Scheduling still copies each inherited input's retained staged copy, so a gone copy refuses
 the schedule (`SUBTASK_ATTACHMENT_ERROR`) even when its ready receipt could serve the child;
 only a direct `delegate_start` replays a ready receipt without that copy. A `continue_from`
-continuation inherits no documents and selects again; an owner Continue's successor copies
+continuation inherits no attachment refs and selects again; an owner Continue's successor copies
 the work's inputs with its predecessor's observed receipts (unreadable marks refuse
 `continuation_inputs_unavailable`), so its selection reuses them.
 New stagings get the same Markdown and DOCX labels on every interpreter; rows recorded
@@ -431,7 +431,7 @@ the engine's Exact Retry, or that body once the command was pruned) refuses type
 All `input_files` entries are mandatory, on `delegate_start` and read-only
 `schedule_subagent` (API or session). A nonempty selection replaces automatic folderless
 task/artifact inputs; omitted, null and `[]` keep them. Only `[]` records an empty
-receipt. Prompt paths select nothing. Engine documents: `attachment_paths` (§3a).
+receipt. Prompt paths select nothing. Native agent attachments: `attachment_paths` (§3a).
 
 - `{path, root?}` selects a regular file under `active_workspace`, `system_repo`,
   `runtime_data`, `task_drive`, `artifact_store`, `user_files`, `subagent_projects` or
@@ -773,13 +773,14 @@ and pending work. Saved cognition defers replay. `delegate_accepted.py` looks up
 accepted work even for live/paused owners; lookup and replay are separate admissions,
 both subject to process Stop. Publish STARTED once under the actor lock; a run held
 only by its process accounts on that row. A fresh local credit START refused before
-worker handoff gets one more attempt to close local custody. If the lock or store is still
-busy, or the decision changed, the invocation and its resources can remain held indefinitely:
-a lookup cannot find a command that never left the host. A fresh unclaimed local run or thread
-turn create, credit-bearing too, closes itself if it never connected, unless its replay is on
-record first; a replay's or a review Continue's own failure proves nothing. A run START without
-that proof closes in the periodic pass only by the answer its ended sender saw
-(`delegate_unsent_start.py`): a miss only opens that reading; any gap stays unknown.
+worker handoff tries once more to close local custody. If the lock or store is still busy,
+or the decision changed, the START and its resources can stay held for good: no lookup
+finds a command that never left. A fresh unclaimed local run or thread turn create,
+credit-bearing too, closes itself if our client could not connect or gave up still writing,
+unless its replay is on record first; any other failure, and any of a replay or review
+Continue, proves nothing. A run START still open closes in the periodic pass only by its
+ended sender's answer that it never connected (`delegate_unsent_start.py`): a miss only
+opens that reading; any gap stays unknown.
 A fresh credit start checks money outside the launch lock, then controls and the
 frozen cap inside. Contention retries these checks, never the start or the POST.
 Preparation leaves a second of headroom on a narrowing clock when possible;

@@ -52,8 +52,6 @@ def resolve_reference(ctx, reference, *, commit=False):
         attempt = None  # a reservation is no send: the record alone answers (``record_read``)
     if (attempt.tool_name == "commit_reviewed" if attempt is not None else record.get("surface") == "commit_gate") != commit:
         raise ValueError("collect this reference with its original review tool")
-    if commit and attempt.repo_key != make_repo_key(pathlib.Path(ctx.repo_dir)):
-        raise ValueError("the reference belongs to another repository")
     expected = reference_for(record, attempt)
     if attempt is None:  # a key its record contradicts is refused; one no saved fact proves is named by ``record_read``
         unproven_keys(record, reference)
@@ -291,11 +289,9 @@ def repair_round(ctx, root, *, repo_key, tool_name, retry_key, recheck_unreadabl
 
 
 def collect_change(ctx, reference, continue_seats=None, *, read=False, skill_lifecycle=False):
-    """Rejoin reserved operations without freezing, testing, applying or buying another attempt; saved results cost $0.
-    In the author's own wave, collect_wave stamps a carried start's first send on its original reservation and sends
-    chosen successors first, including unsent recorded choices; skill_lifecycle keeps settlement with its job.
-    Read mode, predecessors and candidates send nothing. Code results include their allowance. Left notices name
-    skill_review (review_pause._skill_read_instruction) or the shared reader review_change(read=True), at $0."""
+    """Rejoin without freezing, testing, applying or buying another attempt. Saved results cost $0.
+    Read mode, predecessors and candidates send nothing. For the author, collect_wave sends chosen successors
+    first, including saved unsent choices. Code results include the allowance. The skill job owns settlement."""
     from ouroboros.review_cycles import allowance_field
     from ouroboros.review_ledger import ledger_root
     from ouroboros.review_state import replay_look_head
@@ -310,7 +306,7 @@ def collect_change(ctx, reference, continue_seats=None, *, read=False, skill_lif
     if attempt is None:  # a record-only read heads its checkout and states a code wave's allowance as a collection does
         replay_look_head(ledger_root(ctx), record)
         checkout = str((record.get("subject") or {}).get("root") or "")  # the wave's saved root; unproven is unknown
-        return {**record_read(ctx, record, reference), **(allowance_field(
+        return {**record_read(ctx, record, reference, read_only=read or not own), **(allowance_field(
             ctx, resolve_root_task_id(ctx), "review_change", checkout=checkout if pathlib.Path(checkout).is_absolute() else "")
             if record.get("surface") in ("change", "preflight") else {})}
     result = (collect_wave(ctx, root, attempt, record, continue_seats, read_only=read, skill_lifecycle=skill_lifecycle,
@@ -322,13 +318,13 @@ def collect_change(ctx, reference, continue_seats=None, *, read=False, skill_lif
             **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
 
 
-def record_read(ctx, record, reference):
-    """A named wave read without its attempt row (after eviction/compaction, or by the holder of an issued skill reuse
-    receipt for another task's wave): its verified saved producer receipts are collected under the original assignment,
-    for the original author as for anyone else. No attempt is restored and no seat can be continued or queried; gaps
-    and unproven reference keys stay visible."""
+def record_read(ctx, record, reference, *, read_only=True):
+    """Without an attempt row (eviction, compaction or skill reuse), verify saved receipts against the original
+    assignment. Never restore an attempt or continue a seat. Keep gaps and unproven reference keys visible.
+    Only read_only=False may recover missing system report text from the original run."""
     from ouroboros.review_history import read_original_run_answers
     from ouroboros.review_ledger import ledger_root, seat_open
+    from ouroboros.review_seat_outcome import system_review_record_source
     from ouroboros.tools.review_change import review_result
 
     unproven = unproven_keys(record, reference)
@@ -337,7 +333,7 @@ def record_read(ctx, record, reference):
     result = review_result(record, reused=True)
     read_original_run_answers(ctx, record["task_id"], result["rows"])
     held = record.get("state") != "settled" or any(seat_open(row) for row in result["rows"])
-    return {**result, "continuable_seats": [],
+    return {**result, **system_review_record_source(ledger_root(ctx), record, read_only=read_only), "continuable_seats": [],
             **({"collection_gap": "Some seats are still open; this read holds no attempt row of the wave. "
                                   + (gap + "; " if gap else "") + "this read sent nothing; whether the wave itself "
                                   "was sent is the record's to say."} if held else {}),
@@ -436,11 +432,12 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     from ouroboros import review_pause
     from ouroboros.review_custody import _row_is_pending, prepare_frozen_review_reconciliation
     from ouroboros.review_frames import release_recorded_frames
-    from ouroboros.review_ledger import ledger_root, load_record, open_additional_seats
+    from ouroboros.review_ledger import ledger_root, load_record, open_additional_seats, revise_record
     from ouroboros.review_session_usage import with_open_gaps
     from ouroboros.review_state_records import ReviewStateLockError
     from ouroboros.review_wave import review_wave_scope, start_observed
     from ouroboros.store import StoreError
+    from ouroboros.tool_custody import hold_invocation
     from ouroboros.tools.review_change import review_result
     from ouroboros.tools.review_change_custody import (
         collect_recorded_commit_actor, reconcile_collected_attempt, recorded_change_panel, settle_collected_attempt,
@@ -451,7 +448,6 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
                else review_pause.commit_collection_terms(reissue) if attempt.tool_name != "review_skill" else "")
     if (record.get("brief") or {}).get("dispute_input") is None:
         from ouroboros.review_history import _gap
-        from ouroboros.review_ledger import revise_record
 
         inputs = copy.deepcopy(attempt.review_input) or {"previous_records": [], "gaps": [
             _gap("paid wave has no saved dispute-input binding", record_id=record["record_id"])]}
@@ -509,21 +505,23 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
             attempt=int(attempt.attempt or 0), review_retry_key=attempt.review_retry_key), fail_closed=True) if owed else None
     prepare_frozen_review_reconciliation(collector, attempt)
     panel = recorded_change_panel(collector, attempt)
-    seats, unfrozen = [], ""
     binding = review_pause.receptive_binding(ctx, state=ctx._review_wait_selection)
-    if binding is not None:
-        binding, unfrozen = review_pause.recorded_rejoin_binding(collector, binding)
+    binding, unfrozen = review_pause.recorded_rejoin_binding(collector, binding) if binding is not None else (None, "")
     with review_pause.receptive_author(binding), review_wave_scope() as wave, wave.continuation_observation():
         if continue_seats is not None:
             ctx._commit_collection_operations = collector._review_continuation_seats
-        # One observed thread per seat: an interrupted collector leaves without joining a live seat.
-        futures = [(seat, start_observed(collect_recorded_commit_actor, collector, "multi_model_review",
-                                         seat.slot.slot_id, attempt.review_retry_key)) for seat in panel.seats]
-        for seat, future in futures:
-            raw = future.result()
-            seats.append({**raw, "slot_id": seat.slot.slot_id, "parts": list(seat.parts),
-                          "model": raw.get("model") or raw.get("model_id"),
-                          "raw_text": raw.get("raw_text") or raw.get("text") or ""})
+        # One observed thread per seat: an interrupted collector leaves without joining a live seat. Each holds this call
+        # until it returns: before its reviewer registers, only that shows a cold sleep a start still to be sent (#6605).
+        def collect_seat(seat, release):
+            try:
+                raw = collect_recorded_commit_actor(collector, "multi_model_review", seat.slot.slot_id, attempt.review_retry_key)
+            finally:
+                release()
+            return {**raw, "slot_id": seat.slot.slot_id, "parts": list(seat.parts),
+                    "model": raw.get("model") or raw.get("model_id"),
+                    "raw_text": raw.get("raw_text") or raw.get("text") or ""}
+        futures = [start_observed(collect_seat, seat, hold := hold_invocation(), unstarted=hold) for seat in panel.seats]
+        seats = [future.result() for future in futures]
     coordinates = {"record_id": record["record_id"], "drive_root": str(ctx.drive_root),
                    "canonical_root": str(ledger_root(ctx)), "retry_key": attempt.review_retry_key}
     settled, durable = _write_collected(ledger_root(ctx), record,

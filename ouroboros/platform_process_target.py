@@ -2,16 +2,21 @@
 
 Capture pins an authorized process for later requests. A tracked POSIX child
 also retains its waitable status so its group number cannot be recycled. A
-retiring Windows Job's members stay held until each process has signalled.
+retiring Windows Job's members, and a Windows tree that is being ended, stay
+held until each process has signalled.
 Signal operations stay in platform_layer; these witnesses own their lifetime.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
+import re
 import subprocess
+import threading
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
+from typing import Any
 
 
 def linux_process_stat(pid: int) -> tuple[int, list[bytes]]:
@@ -31,6 +36,376 @@ def proc_start_ticks(pid: int) -> int:
         return linux_process_stat(pid)[0]
     except (OSError, ValueError, IndexError):
         return 0
+
+
+def linux_process_children() -> dict[int, list[int]] | None:
+    """Parent to children from ``/proc``, for a Linux image without ``ps``. A process that ended during the walk is
+    skipped; one that is there and cannot be read makes the whole answer unknown, as a failed ``ps`` does."""
+    children: dict[int, list[int]] = {}
+    try:
+        for name in filter(str.isdigit, os.listdir("/proc")):
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                children.setdefault(int(linux_process_stat(int(name))[1][1]), []).append(int(name))
+    except (OSError, ValueError, IndexError):
+        return None
+    return children or None
+
+
+def windows_process_table(among: Any = None) -> dict[int, tuple[int, float | None]] | None:
+    """Each Windows process with its parent's number and its own start; None when the table cannot be read. All parents
+    come from one snapshot, the one ``psutil.Process.children`` walks: a process asked for its own costs a snapshot each.
+    ``among``: only these numbers and what leads down from them, since a start another account hides costs a query of the
+    whole system. A start is None where it could not be read, and where a second snapshot no longer shows the number
+    under that parent: it may be another process's start, and nothing else would tell."""
+    try:
+        import psutil
+
+        parents, starts = psutil._ppid_map(), {}
+        if os.getpid() not in parents:
+            return None  # an empty snapshot is a failed one
+        below = set(parents if among is None else among)
+        while further := {pid for pid, parent in parents.items() if parent in below} - below:
+            below |= further
+        for pid in below & parents.keys():
+            with contextlib.suppress(Exception):
+                starts[pid] = psutil.Process(pid).create_time()
+        again = psutil._ppid_map()
+        return {pid: (parents[pid], starts.get(pid) if again.get(pid) == parents[pid] else None)
+                for pid in below & parents.keys()}
+    except Exception:
+        return None
+
+
+def windows_process_children() -> dict[int, list[int]] | None:
+    """Parent to children on Windows. A child keeps its parent's number after that parent ended, and the number passes
+    on, so a child older than whoever holds it now is not that process's own. A start nobody could read refutes nothing
+    here; what ends a tree asks for proof (``windows_end_tree``)."""
+    if (table := windows_process_table()) is None:
+        return None
+    children: dict[int, list[int]] = {}
+    for pid, (parent, born) in table.items():
+        older = table.get(parent, (0, None))[1]
+        if not (born and older and born < older):
+            children.setdefault(parent, []).append(pid)
+    return children
+
+
+def windows_end_process(pid: int, birth: str) -> str:
+    """Force the end of the one Windows process that bears ``birth``, read from the very handle that ends it: between
+    two opens the number can pass to another process. Answers like ``platform_layer.deliver_signal``."""
+    from ouroboros import platform_layer as platform
+
+    if pid <= 0 or pid == os.getpid() or not birth:
+        return platform.SIGNAL_FAILED
+    try:
+        import _winapi
+
+        handle = _winapi.OpenProcess(0x1001, False, int(pid))  # PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+        try:
+            if (held := platform._windows_handle_birth(handle)) != birth:
+                return platform.SIGNAL_ABSENT if held else platform.SIGNAL_FAILED
+            _winapi.TerminateProcess(handle, 1)
+        finally:
+            _winapi.CloseHandle(handle)
+    except OSError as exc:  # ERROR_INVALID_PARAMETER: no such pid. An exited process refuses its end too: not denied
+        code = getattr(exc, "winerror", None)
+        return (platform.SIGNAL_ABSENT if code == 87 or platform.pid_provably_gone(pid) else
+                platform.SIGNAL_DENIED if code == 5 else platform.SIGNAL_FAILED)
+    return platform.SIGNAL_SENT
+
+
+_START_SLACK = 1e-5  # seconds: more than psutil's floating point loses of a FILETIME, less than any number passes on in
+
+
+class _WindowsTree:
+    """One Windows process and what it started, each held by an open handle once proven. Windows gives a number away
+    only after the last handle to its process closed, so every number in here is still its own while this looks, ends
+    and waits, whatever has exited meanwhile. ``taskkill /T`` holds nothing and follows a number to its next owner.
+    What may be of this tree and is not proven is never signalled and never forgotten: ``unheld`` keeps it, exited or
+    not, since only its number still tells whose the processes it started are."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid, self.birth, self.turn, self.whole = pid, "", threading.Lock(), False  # ``birth``: as its handle showed it
+        self.own: Any = None  # the Popen or Process of a child of ours: while it is kept here, its handle stays open
+        self.asked: set[int] = set()  # whose end the latest attempt requested
+        self.held: dict[int, tuple[Any, int, int]] = {}  # pid -> handle, FILETIME, parent; the root first, then each after its parent
+        self.unheld: dict[tuple[int, float | None], int] = {}  # (pid, start or None) -> parent
+        self.adrift = False  # the latest table still showed one of ``unheld``: it could start more before it ends
+        self.before: Any = None  # what has to be on record before anybody here is asked; None once it is, or if nothing
+
+    @staticmethod
+    def born(handle: Any) -> tuple[str, int]:
+        """The birth an open handle shows, and its exact FILETIME; ("", 0) when it cannot be read."""
+        from ouroboros import platform_layer as platform
+        from ouroboros.process_identity import birth_identity
+
+        kind, *filetime = birth_identity(read := platform._windows_handle_birth(handle)) or ("",)
+        return (read, int(filetime[0])) if kind == "windows" else ("", 0)
+
+    def since(self, pid: int) -> float:
+        """A held one's start in the table's seconds."""
+        return (self.held[pid][1] - 116_444_736_000_000_000) / 10_000_000  # FILETIME counts from 1601
+
+    def adopt(self, own: Any) -> bool:
+        """Hold the root by the handle its starter keeps: proof of its own, whether its birth can be read or not."""
+        handle = getattr(own, "_handle", None) or getattr(own, "sentinel", None)  # a Popen's; a multiprocessing.Process's
+        if handle:
+            self.own, self.held[self.pid] = own, (handle, 0, 0)
+        return bool(handle)
+
+    def bears(self, birth: str) -> bool:
+        """Whether the held root is the process of ``birth`` ("": whoever this holds). An unread start is tried again."""
+        handle, began, parent = self.held[self.pid]
+        if not began:
+            self.birth, began = self.born(handle)
+            self.held[self.pid] = (handle, began, parent)
+        return birth in ("", self.birth)
+
+    def hold(self, pid: int, parent: int, *, birth: str = "", start: float = 0.0) -> bool | None:
+        """Open ``pid`` and keep it, if the handle itself shows the ``birth``, or the table's ``start`` and no earlier a
+        birth than its parent's. False: that very process is older than its parent, so never its child. None: unproven."""
+        import _winapi
+
+        try:
+            handle = _winapi.OpenProcess(0x101001, False, int(pid))  # SYNCHRONIZE | TERMINATE | QUERY_LIMITED_INFORMATION
+        except OSError:
+            return None
+        read, began = self.born(handle)
+        older = not birth and began < self.held[parent][1]  # exact, both from handles
+        self.held[pid] = (handle, began, parent)
+        same = bool(began) and (read == birth if birth else abs(self.since(pid) - start) <= _START_SLACK)
+        if same and not older:
+            if pid == self.pid:
+                self.birth = read
+            return True
+        del self.held[pid]
+        _winapi.CloseHandle(handle)
+        return False if same else None
+
+    def runs(self, pid: int) -> bool:
+        import _winapi
+
+        return _winapi.WaitForSingleObject(self.held[pid][0], 0) != 0  # only its signal proves an exit
+
+    def spared(self, exclude: set) -> set[int]:
+        """The ``exclude`` roots with their held branches."""
+        spared = set(exclude)
+        for pid, (_handle, _birth, parent) in self.held.items():
+            if parent in spared:
+                spared.add(pid)
+        return spared
+
+    def running(self, exclude: set) -> list[int]:
+        """The held ones that still run, children first, without the branch of an ``exclude`` root."""
+        spared = self.spared(exclude)
+        return [pid for pid in reversed(self.held) if pid not in spared and self.runs(pid)]
+
+    def descends(self, table: dict, parent: int, start: float | None) -> bool | None:
+        """What a row's parent number says of it: True, a held process's child (its handle has the last word); None, it
+        may be of this tree; False, it is not. A start nobody could read, its own or the root's, neither proves nor
+        refutes."""
+        if start is not None and start < self.since(self.pid) - _START_SLACK:
+            return False  # older than the root
+        if parent in self.held and (start is None or not self.held[parent][1]):
+            return None
+        if parent in self.held and start >= self.since(parent) - _START_SLACK:
+            return True
+        heir_parent, heir = table.get(parent, (0, None))
+        for (pid, began), above in self.unheld.items():
+            if pid != parent:
+                continue
+            if start is None or heir is None:
+                passed = False
+            else:  # the number has gone on to another process, and that one started this row's
+                passed = start > heir and (heir_parent != above if began is None else heir > began + _START_SLACK)
+            if not passed and (start is None or began is None or start >= began - _START_SLACK):
+                return None
+        return False
+
+    def judge(self, table: dict, pid: int, parent: int, start: float | None) -> None:
+        """Hold a row's process once it is proven ours, keep it in ``unheld`` while it may be, drop what it refutes."""
+        ours = self.descends(table, parent, start)
+        if ours:
+            ours = self.hold(pid, parent, start=start)
+        if ours is None:
+            self.unheld[pid, start] = parent
+            return
+        self.unheld.pop((pid, start), None)
+        if start is not None and start < self.since(parent if parent in self.held else self.pid) - _START_SLACK:
+            self.unheld.pop((pid, None), None)  # its start can be read now: it was there before its parent, or the root
+
+    def look(self, exclude: set) -> bool:
+        """Hold whatever the table shows to be ours. False: something may be ours that could not be held, or the table
+        could not be read. While the root's own start is unread no row can be told from a child of its number's earlier
+        owner: each stays in ``unheld`` with all below it, for once one between them has exited nothing else shows them."""
+        if (table := windows_process_table({*self.held, *(pid for pid, _start in self.unheld)})) is None:
+            return False
+        self.bears("")  # an unread start of the root is tried again
+        oldest = self.since(self.pid) - _START_SLACK
+        self.unheld = {key: parent for key, parent in self.unheld.items() if key[1] is None or key[1] >= oldest}
+        spared, settled = self.spared(exclude), False
+        rows = [(pid, *row) for pid, row in table.items() if pid not in spared and row[0] not in spared]
+        for _depth in range(len(rows) + 1):  # each pass reaches one step further down, or drops one that hung on a refuted one
+            before = len(self.held), set(self.unheld)
+            for pid, parent, start in rows:
+                if pid not in self.held:
+                    self.judge(table, pid, parent, start)
+            numbers = {*self.held, *(pid for pid, _start in self.unheld)}
+            self.unheld = {key: parent for key, parent in self.unheld.items() if parent in numbers}
+            if settled := before == (len(self.held), set(self.unheld)):
+                break
+        self.adrift = not settled or any(
+            pid not in self.held and (pid, start) in self.unheld for pid, _parent, start in rows)
+        return not self.adrift
+
+    def ask(self, pid: int) -> bool:
+        import _winapi
+
+        try:
+            _winapi.TerminateProcess(self.held[pid][0], 1)
+        except OSError:
+            return not self.runs(pid)
+        return True
+
+    def cleared(self) -> bool:
+        """Whether anybody here may be asked: what this stop, or an earlier one, wants on record first is there."""
+        if self.before is not None and self.before():
+            self.before = None
+        return self.before is None
+
+    def end(self, exclude: set, deadline: float, force: bool) -> bool:
+        self.asked = set()
+        if force and self.runs(self.pid) and not self.cleared():
+            return False
+        if force and self.ask(self.pid):
+            self.asked.add(self.pid)
+        while True:
+            quiet, known = not self.adrift and not self.running(exclude), len(self.held)
+            sure = self.look(exclude)
+            if quiet and sure and known == len(self.held):
+                return True  # a table read after the last of them, proven or not, had exited shows nobody more
+            due = [pid for pid in self.running(exclude) if pid not in self.asked] if sure or force else []
+            if due and not self.cleared():
+                return False
+            for pid in due:
+                if self.ask(pid):
+                    self.asked.add(pid)
+                elif not force:
+                    return False
+            if monotonic() >= deadline:
+                return False
+            sleep(0.05)
+
+    def close(self) -> None:
+        while self.held:
+            import _winapi
+
+            pid, (handle, *_rest) = self.held.popitem()
+            if pid != self.pid or self.own is None:  # the starter's own handle is the starter's to close
+                _winapi.CloseHandle(handle)
+        self.own = None
+
+
+# The trees a stop of this process asked for and has not seen end whole, by root: while its handle is open that number
+# is nobody else's. The handles are all that still proves what an exited root started; the durable rows stay with their
+# own owners.
+_OWED_TREES: dict[int, _WindowsTree] = {}
+
+
+def windows_end_tree(pid: int, birth: str, exclude: Any = (), *, wait: float = 2.0, force: bool = False,
+                     own: Any = None, before: Any = None) -> bool:
+    """End the Windows process that bears ``birth`` and all it started, each through the handle that proved it. True only
+    once a table read after the last exit shows nothing more. Without ``force`` nobody ends while anything is in doubt,
+    and the root goes last, so a refused branch keeps it running. ``force`` asks the root at once, before any table is
+    read, then whatever is proven. ``exclude`` roots keep their own branches. ``own``: the Popen or Process by which its
+    caller holds the root; its handle proves the root without a ``birth``, and while that birth stays unread ``force``
+    ends the root alone. ``before`` is called once, right before the first request, and answers whether it may be made:
+    a caller puts on record there that this tree may stay unfinished. It stays with the tree until then, for whichever
+    attempt asks first. A tree not seen to end whole stays held for the next attempt (``windows_tree_owed``), its root
+    exited or not."""
+    spared, deadline = {*map(int, exclude), os.getpid()}, monotonic() + wait
+    if pid <= 0 or pid in spared or not (birth or own is not None or windows_tree_owed(pid)):
+        return False
+    while True:
+        tree = _OWED_TREES.setdefault(pid, _WindowsTree(pid))
+        if not tree.turn.acquire(timeout=max(0.0, deadline - monotonic())):
+            return False  # another stop is on it
+        if tree.whole or _OWED_TREES.get(pid) is tree:
+            break
+        tree.turn.release()  # that stop could not hold it and let it go: a newer attempt may be on record by now
+    try:
+        if not tree.whole and (tree.held or own is not None and tree.adopt(own) or birth and tree.hold(pid, 0, birth=birth)):
+            tree.before = tree.before if before is None else before
+            tree.whole = tree.bears(birth) and tree.end(spared, deadline, force)
+        return tree.whole and birth in ("", tree.birth)
+    finally:
+        if tree.whole or not tree.held:
+            if _OWED_TREES.get(pid) is tree:
+                del _OWED_TREES[pid]
+            tree.close()
+        tree.turn.release()
+
+
+def windows_tree_owed(pid: int) -> bool:
+    """Whether a stop of this process asked for the tree of ``pid`` and has not seen it end whole; never on POSIX."""
+    return pid in _OWED_TREES
+
+
+def windows_boot_id() -> int:
+    """Which start of this computer runs now, as Windows counts them; 0 where it does not say. The kernel shows the count
+    to every process read-only (``KUSER_SHARED_DATA.BootId``) and sets it once a start, whatever the clock does later. It
+    is compared for equality alone: under another number nothing that ran under this one is left."""
+    if os.name != "nt":
+        return 0
+    from ouroboros import platform_layer as platform
+
+    kernel, boot = platform._kernel32, platform.ctypes.c_uint32()
+    read = kernel.ReadProcessMemory(kernel.GetCurrentProcess(), 0x7FFE02C4, platform.ctypes.byref(boot), 4, None)
+    return int(boot.value) if read else 0
+
+
+def windows_tree_asked(pid: int) -> bool:
+    """Whether the latest attempt on such a tree requested anybody's end: only its exit is unconfirmed, then."""
+    return (tree := _OWED_TREES.get(pid)) is not None and bool(tree.asked)
+
+
+def windows_end_owed(exclude: Any = (), *, wait: float = 2.0, force: bool = False) -> list[int]:
+    """Try every such tree once more, all within one ``wait``; the roots still owed. An ``exclude`` root is neither tried
+    nor named, and its tree stays held for a call that does not spare it."""
+    spared, deadline = set(map(int, exclude)), monotonic() + wait
+    return [pid for pid in list(_OWED_TREES) if pid not in spared
+            and not windows_end_tree(pid, "", exclude, wait=max(0.0, deadline - monotonic()), force=force)]
+
+
+def windows_end_held(proc, *, force: bool, wait: float = 2.0, before: Any = None) -> bool:
+    """End a child whose open handle keeps its PID its own, exited or not, and all it started: by the Job it was really
+    assigned to, else by ``windows_end_tree`` through that handle. False: its tree did not end whole; ``force`` still ends
+    the child itself. ``before``: as there, and False from it spares the child too; asked again, it answers at once."""
+    from ouroboros import platform_layer as platform
+
+    if (job := vars(proc).get("_ouroboros_job")) is not None and not platform.terminate_job(job, 1):
+        if not windows_tree_owed(proc.pid):  # an earlier refusal of the Job may have left its tree to the pass below
+            return True
+    if force and before is not None and proc.poll() is None and not before():
+        return False
+    whole = windows_end_tree(proc.pid, "", wait=wait, force=force, own=proc, before=before)
+    if force and not whole and proc.poll() is None:
+        platform.request_process_tree_kill(proc)
+    return whole
+
+
+def end_held_now(proc) -> bool:
+    """A stop that waits for nothing and writes nothing first: one forced request for a held child and what it started. On
+    Windows an exited one is asked about too, since a request that ended only the child leaves its handle the last proof
+    of the rest. False: a Windows tree is still owed (``windows_tree_owed``); a POSIX request says nothing about its own
+    end."""
+    from ouroboros import platform_layer as platform
+
+    if platform.IS_WINDOWS:
+        return windows_end_held(proc, force=True, wait=0.0, before=lambda: True)
+    if proc.poll() is None:
+        platform.kill_process_tree(proc)
+    return True
 
 
 def _ps(pid: int, field: str, env: dict | None = None) -> str:
@@ -72,8 +447,97 @@ def end_measured(births: dict[int, str], *, force: bool = False) -> None:
     """Ask, or ``force``, the end of each process that still bears its birth."""
     from ouroboros import platform_layer as platform
 
-    for pid in still_running(births):
-        platform.deliver_signal(pid, graceful=not force)
+    for pid, birth in still_running(births).items():
+        platform.deliver_signal(pid, graceful=not force, birth=birth)
+
+
+def seen_ended(pid: int, birth: str) -> bool:
+    """Whether the POSIX process that bore ``birth`` under this number is seen to be over: nobody has the number, only a
+    zombie does, or somebody of another birth. A birth unread then or now shows nothing."""
+    from ouroboros import platform_layer as platform
+    from ouroboros.process_containment import pid_is_zombie
+    from ouroboros.process_identity import different_birth
+
+    return (different_birth(platform.process_start_time(pid), birth) or platform.pid_provably_gone(pid)
+            or pid_is_zombie(pid))
+
+
+def kill_measured_tree(pid: int, birth: str, exclude_pids: Any = None, *, group: bool = False,
+                       left: dict[int, str] | None = None, force: bool = True) -> bool:
+    """Force the end of the POSIX process that bears ``birth`` and of all below it, each asked by its own birth, the
+    group it leads first where ``group`` says so and no spared process is in it. True: that process, or its group, took
+    the signal; False: it is not proven there (nobody was asked then), it is spared, no signal reached it, or a doubt
+    kept it. A birth read alike after two looks that both show its bearer below the root is that process's own; it is
+    compared again as each is asked.
+
+    ``left`` gains, with the birth last read, whoever was seen below the root, asked or not and shown by the last look or
+    not: a signal is no end, nor is leaving the tree, since an exited starter gives up its children even while its number
+    stays. The caller forgets each when it is ``seen_ended``. It gains the root itself while the last look could not read
+    the process table and others may be missing: the first such mark stays, and only a whole look at the process of that
+    very birth takes it back, never one at the number's next bearer. For ``left`` the looks repeat until one shows
+    nobody new, a second at most; without it there are two, and births are read after the first only. Without ``force``
+    nobody is asked while somebody below the root is unproven or the table unread, and a refusal stops the pass, so the
+    root runs on as the proof of what it started."""
+    from ouroboros import platform_layer as platform
+
+    lost, births, deadline = {}, {}, monotonic() + (0.0 if left is None else 1.0)
+    while True:
+        seen, unread = births, None if left is None else []
+        targets, spared = platform._tree_kill_targets(pid, exclude_pids, unread)
+        births = {target: seen.get(target, "") if seen and left is None else platform.process_start_time(target)
+                  for target in targets}
+        lost.update({target: born for target, born in seen.items() if target not in births})
+        if births.get(pid) != birth or births.items() <= seen.items() or seen and monotonic() >= deadline:
+            break
+    rooted = bool(birth) and births.get(pid) == birth == platform.process_start_time(pid)
+    proven = {target for target, born in births.items() if rooted and born and seen.get(target) == born}
+    if left is not None:
+        left.update({target: born for target, born in {**lost, **births}.items() if target != pid})
+        if unread:
+            left.setdefault(pid, birth)
+        elif rooted and left.get(pid) == birth:
+            del left[pid]
+    if not rooted or not force and (unread or any(
+            not seen_ended(target, born) for target, born in births.items() if target not in proven)):
+        return False
+    asked = bool(group and platform.process_group_id(pid) == pid != platform.current_process_group_id()
+                 and not any(platform.process_group_id(kept) == pid for kept in spared)
+                 and platform.kill_process_group_id(pid))
+    for target in targets:  # the root last
+        if target not in proven:  # seen to end meanwhile or not: whoever bears that number now is not asked
+            continue
+        sent = platform.process_start_time(target) == births[target] and platform.force_kill_pid(target)
+        if target == pid:
+            asked = asked or sent is not False
+        elif sent is False and not force and not seen_ended(target, births[target]):
+            return False
+    return asked
+
+
+def port_listeners(port: int, among: Any = ()) -> dict[int, str]:
+    """Who listens on a TCP port, PID and program name, to be named to a person and never stopped by it: a port says
+    who holds it, not who started that program. ``among`` asks these PIDs alone, at once; every process of a busy Mac
+    can take it more than five seconds. Empty where the system does not tell."""
+    from ouroboros import platform_layer as platform
+
+    try:
+        if platform.IS_WINDOWS:
+            # psutil's socket table, not netstat's text, whose state words and code page are localized.
+            import psutil
+
+            named = {conn.pid: "" for conn in psutil.net_connections(kind="tcp")
+                     if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port and conn.pid}
+            for pid in named:
+                with contextlib.suppress(psutil.Error):  # another account's program may keep its name to itself
+                    named[pid] = psutil.Process(pid).name()
+            return named
+        # LISTEN only: a bare port also names its connected clients. -nP: no slow resolver.
+        only = ["-a", "-p", ",".join(map(str, among))] if among else []
+        res = subprocess.run(["lsof", "-nP", "+c0", *only, f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"],
+                             capture_output=True, text=True, timeout=20)
+        return {int(pid): name for pid, name in re.findall(r"^p(\d+)\nc(.*)$", res.stdout, re.M)}
+    except Exception:
+        return {}
 
 
 def process_start_date(pid: int) -> str:
@@ -169,7 +633,7 @@ def retained_child_group(proc, *, release: bool = False, kill: bool = False, ter
     unexpected external reap invalidates the witness. A successful kill is a
     request, and a successful release consumes custody.
     ``measured`` is the releasing owner's word that it has just measured the
-    tree empty (``retire_tracked`` alone gives it): only then does the consumed
+    tree empty (``retire_tracked``, ``settle_held_launch``): only then does the consumed
     witness read None, the proof of that measurement, which ``_tree_remains``
     answers as an ended tree. Any other release (a handle's finalizer measures
     nothing) leaves False, the same as a witness that was lost: unknown.

@@ -54,7 +54,7 @@ from ouroboros.review_verdict_extraction import canonicalize_session_verdict
 from ouroboros.review_native_images import NativeReviewImages, staged_image_registry
 from ouroboros.review_seat_outcome import contract_parts
 from ouroboros.triad_review import parse_seat_answer, request_output_shape
-from ouroboros.delegate_custody_usage import observe_failed_review_send
+from ouroboros.delegate_custody_usage import any_send_went, observe_failed_review_send
 from ouroboros.usage_accounting import (
     POSITIVE_PHYSICAL_ATTEMPT_STATES,
     BillingAuthorityUnavailable,
@@ -842,17 +842,18 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                         capture = getattr(exc, "physical_attempt_capture", None)
                         sent = self._images.sent_messages
                         transcript_chars = _wire_size(sent, schemas)
-                        stamp_failed = False  # a strict stamp that failed after this send ends the episode here
-                        if (not captured_create_refusal(exc)
-                                and getattr(capture, "state", None) in POSITIVE_PHYSICAL_ATTEMPT_STATES):
-                            # A send that was physically dispatched IS a round
-                            # of this episode, even when its response never
-                            # came back: its receipt keys and custody must not
-                            # read as a zero-send refusal.
-                            self._rounds_used, last_send_chars = round_idx, transcript_chars  # a dispatched send IS the last one
+                        last_went = (not captured_create_refusal(exc)
+                                     and getattr(capture, "state", None) in POSITIVE_PHYSICAL_ATTEMPT_STATES)
+                        # A strict stamp that failed after this send ends the episode here; an earlier send had its own.
+                        stamp_failed = last_went and invoke_late_review_paid_stamp(self.assignment.dispatch_stamp, error=exc)
+                        attempts = observe_failed_review_send(self.usage_observer, exc)
+                        if last_went:
+                            self._rounds_used, last_send_chars = round_idx, transcript_chars
                             self._observe_sent_view(messages, schemas, confirmed=False)
-                            stamp_failed = invoke_late_review_paid_stamp(self.assignment.dispatch_stamp, error=exc)
-                        self.attempt_costs.failed(observe_failed_review_send(self.usage_observer, exc))
+                        elif any_send_went(attempts):
+                            # An earlier send counts, but the view prepared after the wait may be for another account.
+                            self._rounds_used, last_send_chars = round_idx, None
+                        self.attempt_costs.failed(attempts)
                         if not stamp_failed and self._images.refuse_send(exc, self.assignment.slot, round_idx, transcript_chars):
                             end_reason = "running"
                             continue  # Same episode, explicit gap; no estimate suppresses an image send.

@@ -37,7 +37,7 @@ def _finish(minute, room, task, mark=None, **extra):
     return shared.msg(_ts(minute), "Done.", chat_id=int(room), direction="system", type="task_summary", task_id=task,
                       root_task_id=task, summary_kind="terminal_root_projection", status="completed",
                       outcome_authority="canonical_task_result_after_finalization", terminal_origin="model_final",
-                      **({"read_spans": mark} if mark is not None else {}), **extra)
+                      **{"outcome_phase": "done", **({"read_spans": mark} if mark is not None else {}), **extra})
 
 
 def _mark(room, *spans, **more):

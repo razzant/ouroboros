@@ -1,20 +1,22 @@
-"""Media tools: extract_pdf_text / ocr_pdf (text-layer PDF extraction) + youtube_transcript (captions).
+"""Media tools: extract_pdf_text / ocr_pdf (PDF text layer, pages as files) + extract_video_frames + youtube_transcript.
 
-Both are lightweight and DEPENDENCY-OPTIONAL: each returns a typed `⚠️ *_UNAVAILABLE`
+All are lightweight and DEPENDENCY-OPTIONAL: each returns a typed `⚠️ *_UNAVAILABLE`
 string instead of raising when its optional dependency or data is absent, so a missing
 dep degrades gracefully rather than burning rounds. The PDF readers (one handler;
 `ocr_pdf` is the historical name and does not OCR) reuse the view_image local-file trust
-boundary; `youtube_transcript` is web-gated like web_search
-(`registry._WEB_TOOLS`). `extract_video_frames` optionally uses `ffmpeg` from PATH
-when available, writes each call's frames into a new directory, and returns typed
-`EXTRACT_VIDEO_FRAMES_UNAVAILABLE` otherwise. `read_archive` lists a ZIP or reads one member's
-text through read_file's own admission (``archive_reader``: nothing is extracted).
+boundary and can write chosen pages as pictures or a smaller PDF; `youtube_transcript` is
+web-gated like web_search (`registry._WEB_TOOLS`). `extract_video_frames` cuts frames, sound and
+clips out of a recording (``video_window``) with the `ffmpeg` it finds, else returns typed
+`EXTRACT_VIDEO_FRAMES_UNAVAILABLE`. Files any of them cuts go to a new directory per call. `read_archive`
+lists a ZIP or reads one member's text through read_file's own admission (``archive_reader``: nothing
+is extracted).
 """
 from __future__ import annotations
 
+import hashlib
 import html as _html
+import io
 import json as _json
-import math
 import os
 import pathlib
 import re
@@ -22,20 +24,26 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
-from typing import Dict, List
+from typing import BinaryIO, Dict, List
 
+from ouroboros.attachment_access_rows import bounded
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
 
-_OCR_PDF_MAX_BYTES = 25 * 1024 * 1024
+_OCR_PDF_MAX_BYTES = 25 * 1024 * 1024  # the text layer's limit, which browser downloads also state
+_PDF_FILES_MAX_BYTES = 100 * 1024 * 1024  # pages as files: the app's own upload limit, so a long scan passes
 _OCR_PDF_MAX_PAGES = 50
 _OCR_PDF_MAX_CHARS = 200_000
+_PDF_PICTURES = 10  # pages one call pictures unless max_pages says otherwise
+_PDF_PICTURE_SIDE = 2000
+_PDF_FILES_TIMEOUT_SEC = 100
 _YT_HTTP_TIMEOUT_SEC = 30
 _YT_MAX_CHARS = 200_000
 _YT_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; OuroborosMedia/1.0)"}
 _VIDEO_MAX_BYTES = 512 * 1024 * 1024
-_VIDEO_MAX_FRAMES = 12
+_VIDEO_MAX_FRAMES = 16
 _VIDEO_FRAME_TIMEOUT_SEC = 120
 
 
@@ -75,11 +83,13 @@ def _relative_candidates(ctx: ToolContext, text: str, raw: pathlib.Path) -> tupl
 
 def _resolve_local_file(ctx: ToolContext, path: str, *, max_bytes: int) -> tuple[pathlib.Path | None, str]:
     """Resolve a local file path through the SAME trust boundary as view_image/read_file:
-    it must sit under an allowed file root and pass the protected-artifact read guard.
+    it must sit under an allowed file root, or where read_file reaches outside the home (``reads_outside_roots``),
+    and pass the protected-artifact read guard.
     An absolute or ``~`` path is the file it names; a relative one follows
     ``_relative_candidates``. Returns (path, "") on success or (None, error_message)."""
     from ouroboros.tools.vision import _allowed_file_roots, _read_file_parity_block
     from ouroboros.tool_access import path_is_relative_to
+    from ouroboros.tools.core_file_tools import reads_outside_roots
 
     text = str(path or "").strip()
     if not text:
@@ -93,6 +103,7 @@ def _resolve_local_file(ctx: ToolContext, path: str, *, max_bytes: int) -> tuple
             return None, refusal
     roots = _allowed_file_roots(ctx)
     confined = [c for c in candidates if any(c == r or path_is_relative_to(c, r) for r in roots)]
+    confined = confined or [c for c in candidates if reads_outside_roots(ctx, c)]  # resolved, as view_image asks it
     if not confined:
         return None, (
             f"⚠️ PATH_BLOCKED: {text} is outside the allowed file roots "
@@ -120,6 +131,110 @@ def _resolve_local_file(ctx: ToolContext, path: str, *, max_bytes: int) -> tuple
     if fp.stat().st_size > max_bytes:
         return None, f"⚠️ FILE_TOO_LARGE: {fp.stat().st_size} bytes (max {max_bytes})."
     return fp, ""
+
+
+def _output_folder(ctx: ToolContext, kind: str, stem: str) -> tuple[pathlib.Path | None, str | None]:
+    """A new directory for one call's derived files, so repeating a call never overwrites what an earlier one
+    returned, and its address inside the task's artifact store. A native review episode cuts into its own scratch,
+    removed when it ends (``review_native_episode``): the reviewed task's store holds that task's deliverables. Every
+    other caller keeps its files as its task's derived output. (None, why) when nothing may be written: the episode's
+    scratch is gone, never re-created for a call that outlived it, or ``kind`` is a link leading out of the store."""
+    from ouroboros.tool_access import path_is_relative_to, resource_root_path
+
+    scratch = (getattr(ctx, "task_metadata", None) or {}).get("native_episode_scratch")
+    store = pathlib.Path(scratch) if scratch else resource_root_path(ctx, "artifact_store")
+    root, prefix = (store / kind).resolve(strict=False), re.sub(r"[^A-Za-z0-9._-]+", "_", stem)[:60] or kind
+    if not path_is_relative_to(root, store):
+        return None, f"{kind} is a link leading out of {'the review scratch' if scratch else 'the artifact store'}"
+    try:
+        root.mkdir(parents=not scratch, exist_ok=True)
+        folder = pathlib.Path(tempfile.mkdtemp(prefix=f"{prefix}_", dir=root))
+    except FileNotFoundError:
+        if not scratch:
+            raise
+        return None, "the review episode this call belongs to has ended and its scratch is gone"
+    return folder, None if scratch else f"{kind}/{folder.name}"
+
+
+def _published(ctx: ToolContext, key: str, facts: dict, text: str) -> str:
+    """The reply with its facts beside it as ``meta[key]``, which the app reads. A result's metadata is bounded: rows
+    that do not fit leave it from the end of the longest list, counted in ``<list>_omitted``. Page numbers still too
+    long then keep their first ones: the facts' own lists before the read's receipt, which names every page while it
+    fits and else counts ``more``. The text keeps all, and the work's own row of this call keeps what was cut: every
+    file's place beside the files (``view_media.record_cut``), the whole receipt (``ToolResult.whole_receipt``)."""
+    shown = dict(facts)
+    if origin := facts.get("input_origin"):
+        shown["input_origin"] = {**origin, "coverage": dict(origin["coverage"])}
+    meta, whole = {key: shown}, None
+    if key == "pdf_view" and facts.get("output") == "text" and facts.get("delivered"):
+        from ouroboros.tools.view_media import pdf_cut_coverage
+
+        # A text result is evidence only if the answering request later carries the complete exchange. Writing a
+        # smaller PDF or images does not itself deliver those bytes (view_media supplies their receipt after send).
+        origin = facts.get("input_origin") or facts
+        whole = {
+            "source_path": origin["source_path"], "source_sha256": origin["source_sha256"],
+            "access": "read", "by": "main", "coverage": pdf_cut_coverage(
+                facts.get("input_origin") or {}, facts["delivered"], facts["pages_total"]),
+        }
+        meta["attachment_delivered"] = {**whole, "coverage": dict(whole["coverage"])}
+    while len(_json.dumps(meta)) > 7000:
+        longest = max((name for name, rows in shown.items() if isinstance(rows, list) and rows), default="",
+                      key=lambda name: len(_json.dumps(shown[name])))
+        if not longest:
+            break
+        shown[longest] = shown[longest][:-1]
+        shown[f"{longest}_omitted"] = shown.get(f"{longest}_omitted", 0) + 1
+    for holder, name, left in (
+            ((shown.get("input_origin") or {}).get("coverage") or {}, "pages", "more"),
+            (shown, "delivered", "delivered_omitted"), (shown, "without_text", "without_text_omitted"),
+            ((meta.get("attachment_delivered") or {}).get("coverage") or {}, "pages", "more")):
+        if len(_json.dumps(meta)) > 7000 and holder.get(name):
+            cut = bounded({"pages": holder[name]})
+            holder[name] = cut["pages"]
+            if "more" in cut:
+                holder[left] = cut["more"]
+    if len(_json.dumps(meta)) > 7000:
+        meta = {}
+    return _publish_tool_result(ctx, ToolResult(
+        status="ok", code="OK", text=text, meta=meta,
+        whole_receipt=whole if whole != meta.get("attachment_delivered") else None))
+
+
+def _read_once(fp: pathlib.Path, sink: BinaryIO, max_bytes: int) -> str:
+    """Pour an admitted file into ``sink`` in one read and return the sha256 of what went there, so everything cut
+    afterwards is of the bytes the digest names. A managed work folder's file is read as its domain reads it."""
+    from ouroboros import work_domain
+
+    if work_domain.is_work(fp):
+        seen = work_domain.measure(fp, sink)
+        if seen["size"] > max_bytes:
+            raise ValueError("it grew past the limit while it was read")
+        return seen["sha256"]
+    digest, size = hashlib.sha256(), 0
+    with fp.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            size += len(chunk)
+            if size > max_bytes:
+                raise ValueError("it grew past the limit while it was read")
+            digest.update(chunk)
+            sink.write(chunk)
+    return digest.hexdigest()
+
+
+def _verified_input_origin(ctx: ToolContext, path: pathlib.Path, digest: str) -> dict:
+    from ouroboros.tools.view_media import media_cut_source
+
+    return media_cut_source(ctx, path, digest)
+
+
+def _written_sha256(path: pathlib.Path) -> str:
+    """The sha256 of a file this call has written and closed, so a later read can be matched to these bytes."""
+    digest = hashlib.sha256()
+    with path.open("rb") as written:
+        while chunk := written.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _page_spans(numbers: List[int]) -> str:
@@ -154,18 +269,170 @@ def _select_pages(spec: str, total: int) -> tuple[List[int], str, str]:
     return sorted(wanted), ",".join(beyond), ""
 
 
-def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = "", start_char: int = 0) -> str:
-    """Extract the embedded TEXT layer of selected PDF pages (shared by ocr_pdf and
-    extract_pdf_text). This is not OCR: a page without a text layer is a named gap whose
-    content was not read, and a selection with no text at all is the typed
-    OCR_PDF_SCANNED_UNAVAILABLE notice. Nothing in the product renders a page: only a caller
-    that may call run_script and view_image (``arg_feedback.repair_call_available``) is told
-    that a page it draws itself can be looked at. Every page the result does not deliver is
-    named; a partly delivered page can resume with ``pages`` and ``start_char``. Reuses the
-    view_image local-file trust boundary."""
-    from ouroboros.tools.arg_feedback import repair_call_available
+def _counted(numbers: List[int]) -> str:
+    return f"{len(numbers)} page(s) {_page_spans(numbers)}"
 
-    fp, err = _resolve_local_file(ctx, path, max_bytes=_OCR_PDF_MAX_BYTES)
+
+# What draws a page or a note on it. The rest of a page's entries lead to other pages (links, article threads, form
+# fields' other widgets), and pypdf clones whatever an entry leads to.
+_PAGE_DRAWN = {"/Type", "/Contents", "/MediaBox", "/CropBox", "/BleedBox", "/TrimBox", "/ArtBox", "/Rotate", "/UserUnit",
+               "/Group"}
+_NOTE_DRAWN = {"/Type", "/Subtype", "/Rect", "/AP", "/AS", "/F", "/OC", "/Contents", "/C", "/IC", "/CA", "/Border", "/BS",
+               "/BE", "/QuadPoints", "/InkList", "/L", "/LE", "/Vertices", "/DA", "/DS", "/RC", "/Q", "/RD"}
+
+
+def _cut_pdf(reader, numbers: List[int]):
+    """The chosen pages as a ``PdfWriter`` without the links, bookmarks, threads and form fields that lead to other
+    pages. Generators often give every page one common resource dictionary, so each page and form keeps the resources
+    whose names its content mentions (in a comment or string too); a note's appearance keeps its own, and the layer
+    list stays whole. A trim, not a redaction. Content that cannot be read raises."""
+    from pypdf import PdfWriter
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, StreamObject
+
+    writer, forms = PdfWriter(), {}
+
+    def without(part, kept=frozenset(), *dropped) -> list:  # pypdf's spelling of "not at this level"
+        return [item for key in part if (key not in kept if kept else key in dropped) for item in (1, key)]
+
+    def named(resources, content: bytes):
+        tokens = set(re.findall(rb"/[^\x00\t\n\f\r ()<>\[\]{}/%]+", content))
+        names = {NameObject.read_from_stream(io.BytesIO(token + b" "), None) for token in tokens}
+        own = DictionaryObject()
+        for kind, table in resources.get_object().items():
+            if isinstance(table := table.get_object(), DictionaryObject):
+                own[NameObject(kind)] = DictionaryObject(
+                    {NameObject(name): carried(value, resources) for name, value in table.items()
+                     if name in names or name.startswith("/Default")})  # default colour spaces apply unnamed
+        return own
+
+    def carried(value, outer):
+        part = value.get_object()
+        if not (isinstance(part, StreamObject) and part.get("/Subtype") == "/Form"):
+            return value.clone(writer)
+        if id(part) not in forms:
+            forms[id(part)] = form = part.clone(writer, False, without(part, frozenset(), "/Resources", "/PieceInfo"))
+            form[NameObject("/Resources")] = named(part.get("/Resources", outer), part.get_data())
+        return forms[id(part)].indirect_reference
+
+    for number in numbers:
+        page, content = reader.pages[number - 1], None
+        if (content := page.get_contents()) is not None:
+            content = content.get_data()
+        resources = named(page.get("/Resources", DictionaryObject()), content or b"")
+        notes = ArrayObject()
+        for note in page.get("/Annots") or ():
+            note = note.get_object()
+            if isinstance(note, DictionaryObject) and note.get("/Subtype") not in ("/Link", "/Popup"):
+                notes.append(note.clone(writer, True, without(note, _NOTE_DRAWN)).indirect_reference)
+        cut = writer.add_page(page, without(page, _PAGE_DRAWN))
+        cut[NameObject("/Resources")] = resources
+        if notes:
+            cut[NameObject("/Annots")] = notes
+    if layers := reader.root_object.get("/OCProperties"):  # which layers are switched off
+        writer.root_object[NameObject("/OCProperties")] = layers.clone(writer)
+    return writer
+
+
+def _page_picture(source: pathlib.Path, reader, number: int, out: pathlib.Path, deadline: float) -> str:
+    """Write one page as a JPEG with what this computer already has: poppler's pdftoppm, macOS's own sips, else the
+    largest picture the page itself draws, which is a scan's whole content. Returns what the file leaves out."""
+    from ouroboros.tools.shell import _tracked_subprocess_run
+
+    def made(command: List[str]) -> bool:
+        done = _tracked_subprocess_run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       timeout=max(1, deadline - time.monotonic()))
+        return done.returncode == 0 and out.exists() and out.stat().st_size > 0
+
+    if (poppler := shutil.which("pdftoppm")) and made(
+            [poppler, "-f", str(number), "-l", str(number), "-singlefile", "-scale-to", str(_PDF_PICTURE_SIDE), "-jpeg",
+             "-jpegopt", "quality=90", str(source), str(out.with_suffix(""))]):
+        return ""
+    if sys.platform == "darwin":
+        cut = _cut_pdf(reader, [number])
+        page = cut.pages[0]
+        page.scale_by(_PDF_PICTURE_SIDE / max(float(page.cropbox.width), float(page.cropbox.height), 1))
+        single = source.with_name(f"page_{number}.pdf")
+        cut.write(str(single))
+        if made(["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "90", str(single), "--out", str(out)]):
+            return ""
+    out.unlink(missing_ok=True)
+    # A resource dictionary shared by the pages lists all their pictures; pypdf marks those this page's content draws
+    # (by name, or inline). One drawn through a form is not counted.
+    page = reader.pages[number - 1]
+    drawn = [page.images[key] for key in page.images.keys() if isinstance(key, str)]
+    pictures = [item.image for item in drawn if item.is_displayed and item.image is not None]
+    if not pictures:
+        raise ValueError("nothing here can picture a PDF page (poppler's pdftoppm, or sips on a Mac), and the page "
+                         "itself draws no picture")
+    picture = max(pictures, key=lambda image: image.width * image.height).convert("RGB")
+    picture.thumbnail((_PDF_PICTURE_SIDE, _PDF_PICTURE_SIDE))
+    picture.save(out, "JPEG", quality=90)
+    return "the largest picture it draws, not the whole page: what is laid over or beside it is missing"
+
+
+def _pdf_files(ctx: ToolContext, fp: pathlib.Path, data: io.BytesIO, reader, wanted: List[int],
+               facts: dict) -> tuple[str, int, bool]:
+    """The wanted pages as files of one new directory: a JPEG each, or one smaller PDF. Returns the reply's lead, how many
+    pages were reached (none when nothing may be written) and whether any gave a file; those that gave none are named in
+    ``facts["gaps"]``. A review episode's scratch has no address, so ``facts["folder"]`` stays None there."""
+    from ouroboros.tools.view_media import record_cut
+
+    out_dir, address = _output_folder(ctx, "pdf_pages", fp.stem)
+    if out_dir is None:
+        return f"⚠️ OCR_PDF_UNAVAILABLE: {address}; no pages were written.", 0, False
+    facts["folder"] = address
+    spans, reached, told = _page_spans(wanted), len(wanted), {}  # told: what to say -> the pages it is about
+    if facts["output"] == "pdf":
+        name = f"pages_{spans.replace(',', '_') if len(spans) <= 60 else 'selected'}.pdf"
+        try:
+            _cut_pdf(reader, wanted).write(str(out_dir / name))
+            facts["files"].append({"file": name, "pages": spans, "sha256": _written_sha256(out_dir / name)})
+        except Exception as exc:  # noqa: BLE001 — pypdf raises many classes on malformed objects
+            (out_dir / name).unlink(missing_ok=True)
+            told[f"could not be separated from the document ({type(exc).__name__}); try output=\"images\""] = wanted
+    else:
+        deadline = time.monotonic() + _PDF_FILES_TIMEOUT_SEC
+        with tempfile.TemporaryDirectory(prefix="ouro-pdf-") as scratch:
+            source = pathlib.Path(scratch) / "source.pdf"
+            source.write_bytes(data.getbuffer())  # the bytes the digest is of, whatever the original becomes
+            for reached, number in enumerate(wanted, 1):
+                out = out_dir / f"page_{number:04d}.jpg"
+                try:
+                    note = _page_picture(source, reader, number, out, deadline)
+                    facts["files"].append({"file": out.name, "pages": str(number), "sha256": _written_sha256(out)})
+                except Exception as exc:  # noqa: BLE001 — one bad page must not sink the others
+                    out.unlink(missing_ok=True)
+                    note = f"no picture: {str(exc)[:200] if isinstance(exc, ValueError) else type(exc).__name__}"
+                if note:
+                    told.setdefault(note, []).append(number)
+                if time.monotonic() > deadline:
+                    break
+    facts["gaps"] += [f"{_counted(numbers)}: {note}" for note, numbers in told.items()]
+    if not facts["files"]:
+        out_dir.rmdir()
+        return "⚠️ OCR_PDF_UNAVAILABLE: no page could be written.", reached, False
+    if facts["output"] == "pdf":
+        facts["delivered"], what = spans, "one smaller PDF: what those pages draw, without links, bookmarks or form logic"
+    else:
+        facts["delivered"], what = _page_spans([int(row["pages"]) for row in facts["files"]]), "JPEG pictures"
+    record_cut(ctx, out_dir, facts)
+    paths = "\n".join(str(out_dir / row["file"]) for row in facts["files"])
+    return (f"Page(s) {facts['delivered']} of {facts['pages_total']} of {fp.name} as {what}, in {out_dir} (a new "
+            f"directory for this call; earlier ones are kept):\n{paths}"), reached, True
+
+
+def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = "", start_char: int = 0,
+             output: str = "text") -> str:
+    """Extract the embedded TEXT layer of selected PDF pages (shared by ocr_pdf and
+    extract_pdf_text), or write them as files with ``output`` "images" or "pdf" (``_pdf_files``). This is not OCR: a
+    page without a text layer is a named gap whose content was not read, and a selection with no text at all is the
+    typed OCR_PDF_SCANNED_UNAVAILABLE notice; both name output="images", which shows such a page. Every page the
+    result does not deliver is named; a partly delivered page can resume with ``pages`` and ``start_char``. Reuses the
+    view_image local-file trust boundary."""
+    if output not in ("text", "images", "pdf"):
+        return f"⚠️ TOOL_ARG_ERROR: output must be 'text', 'images' or 'pdf'; got {output!r}."
+    largest = _OCR_PDF_MAX_BYTES if output == "text" else _PDF_FILES_MAX_BYTES
+    fp, err = _resolve_local_file(ctx, path, max_bytes=largest)
     if err:
         return err
     try:
@@ -173,7 +440,13 @@ def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = 
     except Exception:  # noqa: BLE001
         return "⚠️ OCR_PDF_UNAVAILABLE: the 'pypdf' dependency is not installed in this build."
     try:
-        reader = PdfReader(str(fp))
+        data = io.BytesIO()
+        sha256 = _read_once(fp, data, largest)
+        origin = _verified_input_origin(ctx, fp, sha256)
+    except (OSError, ValueError) as exc:
+        return f"⚠️ OCR_PDF_UNAVAILABLE: could not verify the input: {exc}."
+    try:
+        reader = PdfReader(data)
         all_pages = list(reader.pages)
     except Exception as exc:  # noqa: BLE001
         return f"⚠️ OCR_PDF_UNAVAILABLE: could not parse PDF ({type(exc).__name__})."
@@ -181,22 +454,60 @@ def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = 
     if not total:
         return "⚠️ OCR_PDF_UNAVAILABLE: the PDF has no pages."
     selected, past_end, problem = _select_pages(pages, total)
-    if type(start_char) is not int or start_char < 0 or (start_char and len(selected) != 1):
-        return "⚠️ TOOL_ARG_ERROR: start_char must be nonnegative and a nonzero offset requires exactly one selected page."
+    if type(start_char) is not int or start_char < 0 or (start_char and (len(selected) != 1 or output != "text")):
+        return ("⚠️ TOOL_ARG_ERROR: start_char must be nonnegative and a nonzero offset requires exactly one selected page "
+                "read as text.")
     if problem or not selected:
         return f"⚠️ TOOL_ARG_ERROR: {problem or f'pages {past_end} are past the last page ({total}).'}"
+    if origin:
+        from ouroboros.tools.view_media import pdf_cut_coverage
+
+        try:
+            pdf_cut_coverage(origin, "1", total)
+        except ValueError as exc:
+            return f"⚠️ OCR_PDF_UNAVAILABLE: {exc}"
+    cap = _PDF_PICTURES if output == "images" else _OCR_PDF_MAX_PAGES
     try:
-        cap = int(max_pages) if int(max_pages or 0) > 0 else _OCR_PDF_MAX_PAGES
+        cap = int(max_pages) if int(max_pages or 0) > 0 else cap
     except (TypeError, ValueError):
-        cap = _OCR_PDF_MAX_PAGES
+        pass
+    facts = {"source": fp.name, "source_path": str(fp), "source_sha256": sha256, "pages_total": total,
+             "output": output, "delivered": "", "without_text": "", "folder": None, "files": [], "gaps": []}
+    if origin:
+        facts["input_origin"] = origin
+    if output == "text":
+        lead, attempted, read = _pdf_text(all_pages, selected[:cap], start_char, facts)
+        limit = f"the {_OCR_PDF_MAX_CHARS}-char cap"
+    else:
+        lead, attempted, read = _pdf_files(ctx, fp, data, reader, selected[:cap], facts)
+        limit = f"the {_PDF_FILES_TIMEOUT_SEC} s limit"
+    if not attempted:
+        return lead  # nothing may be written, or the offset is past its page: there is no gap to tell
+    gaps = facts["gaps"]
+    if unread := selected[attempted:]:
+        why = " and ".join(([f"max_pages={cap}"] if len(selected) > cap else [])
+                           + ([limit] if attempted < min(cap, len(selected)) else []))
+        gaps.append(f"{_counted(unread)}: requested but not read ({why}); continue with pages=\"{_page_spans(unread)}\"")
+    if outside := sorted(set(range(1, total + 1)) - set(selected)):
+        gaps.append(f"{_counted(outside)}: not requested")
+    if past_end:
+        gaps.append(f"page(s) {past_end}: requested past the last page ({total})")
+    reply = lead + (("\n\nGaps:\n" + "\n".join(f"- {gap}" for gap in gaps)) if gaps else "")
+    return _published(ctx, "pdf_view", facts, reply) if read else reply
+
+
+def _pdf_text(all_pages: list, wanted: List[int], start_char: int, facts: dict) -> tuple[str, int, bool]:
+    """The wanted pages' text layer, how many pages were attempted and whether any was read; the rest goes to ``facts``."""
     sections: List[str] = []
     delivered: List[int] = []
     empty: List[int] = []
     failed: Dict[str, List[int]] = {}  # exception class -> pages: every failing page stays named
-    budget, cut_in, next_char = _OCR_PDF_MAX_CHARS, 0, 0
-    for number in selected[:cap]:
+    budget, cut_in, next_char, total = _OCR_PDF_MAX_CHARS, 0, 0, facts["pages_total"]
+    attempted = 0
+    for number in wanted:
         if budget <= 0:
             break
+        attempted += 1
         try:  # one bad page must not sink the whole extraction
             text = all_pages[number - 1].extract_text() or ""
         except Exception as exc:  # noqa: BLE001
@@ -206,52 +517,43 @@ def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = 
             empty.append(number)
             continue
         if start_char > len(text):
-            return f"⚠️ TOOL_ARG_ERROR: start_char={start_char} is past page {number}'s {len(text)} extracted characters."
+            return (f"⚠️ TOOL_ARG_ERROR: start_char={start_char} is past page {number}'s {len(text)} extracted "
+                    "characters."), 0, False
         total_chars = len(text)
         text = text[start_char:]
         if len(text) > budget:
             text, cut_in, next_char = text[:budget], number, start_char + budget
         budget -= len(text)
-        delivered.append(number)
+        if text:
+            delivered.append(number)
         range_note = f"Characters [{start_char}:{start_char + len(text)}) of {total_chars} extracted characters."
         if start_char:
             range_note += f" Prefix [0:{start_char}) omitted from this view."
         if not text:
             range_note += " Empty end-of-page slice; no new characters delivered."
         sections.append(f"{range_note}\n--- page {number} ---\n{text}")
-    attempted = len(delivered) + len(empty) + sum(len(numbers) for numbers in failed.values())
-
-    def counted(numbers: List[int]) -> str:
-        return f"{len(numbers)} page(s) {_page_spans(numbers)}"
-
-    drawn = ("; a page you draw to an image with your own tools can be looked at with view_image" if empty
-             and repair_call_available(ctx, "run_script") and repair_call_available(ctx, "view_image") else "")
-    gaps: List[str] = []
+    facts["delivered"], facts["without_text"] = _page_spans(delivered), _page_spans(empty)
+    gaps: List[str] = facts["gaps"]
     if cut_in:
         gaps.append(f"page {cut_in}: text cut at the {_OCR_PDF_MAX_CHARS}-char cap; the rest of this page is not delivered; "
                     f"continue with pages=\"{cut_in}\", start_char={next_char}")
     if empty and delivered:
-        gaps.append(f"{counted(empty)}: no text layer (scanned/image-only?); this tool reads only that layer (no OCR), "
-                    f"so their content was not read{drawn}")
-    gaps += [f"{counted(numbers)}: extraction failed ({kind})" for kind, numbers in failed.items()]
-    if unread := selected[attempted:]:
-        why = " and ".join(([f"max_pages={cap}"] if len(selected) > cap else [])
-                           + ([f"the {_OCR_PDF_MAX_CHARS}-char cap"] if attempted < min(cap, len(selected)) else []))
-        gaps.append(f"{counted(unread)}: requested but not read ({why}); continue with pages=\"{_page_spans(unread)}\"")
-    if outside := sorted(set(range(1, total + 1)) - set(selected)):
-        gaps.append(f"{counted(outside)}: not requested")
-    if past_end:
-        gaps.append(f"page(s) {past_end}: requested past the last page ({total})")
-    tail = ("\n\nGaps:\n" + "\n".join(f"- {gap}" for gap in gaps)) if gaps else ""
-    if delivered:
-        head = f"PDF text layer of {fp.name} (embedded text, not OCR): page(s) {_page_spans(delivered)} of {total} delivered."
-        return f"{head}\n\n" + "\n\n".join(sections) + tail
+        gaps.append(f"{_counted(empty)}: no text layer (scanned/image-only?); this tool reads only that layer (no OCR), "
+                    "so their content was not read")
     if empty:
-        return (f"⚠️ OCR_PDF_SCANNED_UNAVAILABLE: no extractable text layer on {counted(empty)} of {total} "
+        gaps.append(f"to see what such a page shows: output=\"images\", pages=\"{_page_spans(empty)}\"")
+    gaps += [f"{_counted(numbers)}: extraction failed ({kind})" for kind, numbers in failed.items()]
+    if delivered:
+        return (f"PDF text layer of {facts['source']} (embedded text, not OCR): page(s) {_page_spans(delivered)} of "
+                f"{total} delivered.\n\n" + "\n\n".join(sections)), attempted, True
+    if sections:  # an offset at EOF is useful information, but no page has delivered any text
+        return (f"PDF text layer of {facts['source']}: no text delivered in this range.\n\n" + "\n\n".join(sections)), attempted, True
+    if empty:
+        return (f"⚠️ OCR_PDF_SCANNED_UNAVAILABLE: no extractable text layer on {_counted(empty)} of {total} "
                 "(likely scanned/image-only). This tool reads the embedded text layer only; it does not OCR, "
-                f"so their content was not read{drawn}." + tail)
-    return (f"⚠️ OCR_PDF_UNAVAILABLE: text extraction failed on each of the {counted(selected[:attempted])} "
-            f"attempted (of {total}); no text was delivered." + tail)
+                "so their content was not read."), attempted, False
+    return (f"⚠️ OCR_PDF_UNAVAILABLE: text extraction failed on each of the {_counted(wanted[:attempted])} "
+            f"attempted (of {total}); no text was delivered."), attempted, False
 
 
 def _youtube_video_id(url: str) -> str:
@@ -328,14 +630,14 @@ def _resolve_ffmpeg() -> str | None:
     `activate`, so a venv-installed ffmpeg never reaches PATH) → the
     imageio-ffmpeg wheel binary (the Terminal-Bench agent-prefix install) →
     plain PATH lookup. Returns None when no candidate exists."""
-    sibling = pathlib.Path(sys.executable).resolve(strict=False).parent / (
-        "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
-    )
-    try:
-        if sibling.exists() and os.access(sibling, os.X_OK):
-            return str(sibling)
-    except OSError:
-        pass
+    interpreter, name = pathlib.Path(sys.executable), "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    # A venv's python is often a link: its own bin is where the link stands, the base interpreter's is where it leads.
+    for folder in (interpreter.parent, interpreter.resolve(strict=False).parent):
+        try:
+            if (folder / name).exists() and os.access(folder / name, os.X_OK):
+                return str(folder / name)
+        except OSError:
+            pass
     try:
         import imageio_ffmpeg  # type: ignore[import-not-found]
 
@@ -347,11 +649,15 @@ def _resolve_ffmpeg() -> str | None:
     return shutil.which("ffmpeg")
 
 
-def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = "", max_frames: int = 5) -> str:
-    """Extract selected video frames with ffmpeg when available; without it, the typed notice names the
-    run_script workaround, and view_image after it, only to a caller that may call each
-    (``arg_feedback.repair_call_available``)."""
+def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = "", max_frames: int = 0,
+                          start_seconds: float | None = None, end_seconds: float | None = None, audio: bool = False,
+                          clip: bool = False) -> str:
+    """Cut frames, an interval's sound or the interval as a clip out of a local recording (``video_window.cut``), for
+    whichever model acts. Without ffmpeg the typed notice names the run_script workaround, and view_image after it,
+    only to a caller that may call each (``arg_feedback.repair_call_available``)."""
+    from ouroboros.tools import video_window
     from ouroboros.tools.arg_feedback import repair_call_available
+    from ouroboros.tools.view_media import record_cut
 
     ffmpeg = _resolve_ffmpeg()
     if not ffmpeg:
@@ -365,73 +671,50 @@ def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = ""
     fp, err = _resolve_local_file(ctx, path, max_bytes=_VIDEO_MAX_BYTES)
     if err:
         return err
+    moments = [part for part in re.split(r"[,\s]+", str(timestamps or "")) if part]
     try:
-        count = max(1, min(_VIDEO_MAX_FRAMES, int(max_frames or 5)))
+        count = int(max_frames or len(moments) or 5)
     except (TypeError, ValueError):
         count = 5
-    raw_times = [t.strip() for t in re.split(r"[,\s]+", str(timestamps or "")) if t.strip()]
-    if not raw_times:
-        # Deterministic low-cost default: first few seconds, useful for thumbnails/UI tasks.
-        raw_times = [str(i) for i in range(count)]
-    raw_times = raw_times[:count]
-    from ouroboros.tool_access import resource_root_path
-
-    # A native review episode cuts into its own scratch, removed when it ends (``review_native_episode``): the reviewed
-    # task's store holds that task's deliverables. Every other caller keeps its frames as its task's derived output.
-    scratch = (getattr(ctx, "task_metadata", None) or {}).get("native_episode_scratch")
-    frames_root = ((pathlib.Path(scratch) if scratch else resource_root_path(ctx, "artifact_store"))
-                   / "video_frames").resolve(strict=False)
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", fp.stem)[:60] or "video"
-    try:  # an episode's scratch is never re-created: a call that outlived its episode writes nothing
-        frames_root.mkdir(parents=not scratch, exist_ok=True)
-        # One new directory per call: repeating a video and its timestamps never
-        # overwrites the frames an earlier call returned.
-        out_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"{stem}_", dir=frames_root))
-    except FileNotFoundError:
-        if not scratch:
-            raise
-        return ("⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: the review episode this call belongs to has ended and its "
-                "scratch is gone; no frames were written.")
-    # A native seat's network is off: what a playlist input names opens only as a local file (or inline data).
-    limit = ["-protocol_whitelist", "file,crypto,data"] if scratch else []
-    written: list[str] = []
-    errors: list[str] = []
-    for idx, ts in enumerate(raw_times, start=1):
+    try:
+        start, end = video_window.parse_bounds(start_seconds, end_seconds)
+    except ValueError as exc:
+        return f"⚠️ TOOL_ARG_ERROR: {exc}"
+    deadline = time.monotonic() + _VIDEO_FRAME_TIMEOUT_SEC
+    handle, name = tempfile.mkstemp(prefix="ouro-video-", suffix=fp.suffix)  # every pass sees the bytes of one read
+    copy = pathlib.Path(name)
+    try:
         try:
-            valid = math.isfinite(float(ts)) and float(ts) >= 0
-        except ValueError:
-            valid = False
-        if not valid:
-            errors.append(f"invalid timestamp {ts!r}")
-            continue
-        out = out_dir / f"frame_{idx:02d}_{ts}s.jpg"
-        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", ts, *limit, "-i", str(fp), "-frames:v", "1", "-n",
-               str(out)]
-        try:
-            from ouroboros.tools.shell import _tracked_subprocess_run
-
-            res = _tracked_subprocess_run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=_VIDEO_FRAME_TIMEOUT_SEC
-            )
-        except subprocess.TimeoutExpired:
-            errors.append(f"{ts}s: timeout")
-            out.unlink(missing_ok=True)  # only this call's incomplete frame
-            continue
-        if res.returncode != 0 or not out.exists():
-            errors.append(f"{ts}s: {(res.stderr or 'ffmpeg failed').strip()[:200]}")
-            out.unlink(missing_ok=True)
-            continue
-        written.append(str(out))
-    if not written:
-        try:
-            out_dir.rmdir()  # nothing was produced: leave no empty per-call directory behind
-        except OSError:
-            pass
-        detail = "; ".join(errors[:5]) or "no frames produced"
-        return f"⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: {detail}"
-    note = f"\nWarnings: {'; '.join(errors[:5])}" if errors else ""
-    return (f"Extracted video frame(s) into {out_dir} (a new directory for this call; earlier extractions are kept):\n"
-            + "\n".join(written) + note)
+            with os.fdopen(handle, "wb") as sink:
+                sha256 = _read_once(fp, sink, _VIDEO_MAX_BYTES)
+            origin = _verified_input_origin(ctx, fp, sha256)
+            if origin and "zero_sec" not in origin:
+                raise ValueError("the previous clip's start in the source recording could not be verified")
+        except (OSError, ValueError) as exc:
+            return f"⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: the recording could not be read: {exc}"
+        out_dir, folder = _output_folder(ctx, "video_frames", fp.stem)
+        if out_dir is None:
+            return f"⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: {folder}; no frames were written."
+        facts = video_window.cut(ffmpeg, copy, out_dir, video_window.Ask(
+            moments, max(1, min(_VIDEO_MAX_FRAMES, count)), start, end, audio is True, clip is True), deadline)
+    finally:
+        copy.unlink(missing_ok=True)
+    rows = [row for row in (*facts["frames"], facts["sound_file"], facts["clip_file"]) if row]
+    if not rows:
+        out_dir.rmdir()  # nothing was produced: leave no empty per-call directory behind
+        reasons = "; ".join(gap.rstrip(".") for gap in facts["gaps"])
+        return f"⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: {reasons or 'no frame starts in the asked time'}"
+    for row in rows:
+        row["sha256"] = _written_sha256(out_dir / row["file"])
+    facts = {"source": fp.name, "source_path": str(fp), "source_sha256": sha256, "folder": folder, **facts,
+             **({"input_origin": origin} if origin else {})}
+    record_cut(ctx, out_dir, facts)
+    written = [out_dir / row["file"] for row in rows]
+    return _published(
+        ctx, "media_cut", facts,
+        f"Extracted {'video frame(s)' if facts['frames'] else 'the parts below'} into {out_dir} (a new directory for this "
+        "call; earlier extractions are kept):\n"
+        + "\n".join(map(str, written)) + "\n\n" + video_window.describe(fp.name, facts))
 
 
 def _pdf_text_schema(name: str, lead: str) -> dict:
@@ -439,17 +722,17 @@ def _pdf_text_schema(name: str, lead: str) -> dict:
     return {
         "name": name,
         "description": (
-            lead + " Reports every omitted page and its reason. Resume a partial page with pages and the returned "
-            "start_char; reads use current PDF bytes. This is not OCR: a page without a text layer is named "
-            "and its content is not read; no text layer at all returns OCR_PDF_SCANNED_UNAVAILABLE."
+            lead + " Reports gaps; resume with pages and start_char. Text layer, not OCR "
+            "(OCR_PDF_SCANNED_UNAVAILABLE for scans). Save pages, even scans, as images or pdf."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Local PDF path: relative to the active workspace, or absolute inside the workspace, task drive, artifact store or uploads. A staged attachments/<name> also resolves in this task's artifact store."},
+                "path": {"type": "string", "description": "Local PDF path: relative to the active workspace, or absolute where read_file reaches. A staged attachments/<name> also resolves in this task's artifact store."},
                 "pages": {"type": "string", "description": "Optional 1-based pages, e.g. '3', '2-5', '7-' or '1,4-6'. Default: all pages up to max_pages."},
                 "start_char": {"type": "integer", "minimum": 0, "default": 0, "description": "Resume at this character of one selected page's extracted text. A nonzero offset requires pages selecting exactly one page."},
-                "max_pages": {"type": "integer", "description": f"Cap pages read from the selection (default {_OCR_PDF_MAX_PAGES}; pages past it are named)."},
+                "max_pages": {"type": "integer", "description": f"Cap pages read from the selection (default {_OCR_PDF_MAX_PAGES}, as pictures {_PDF_PICTURES}; pages past it are named)."},
+                "output": {"type": "string", "enum": ["text", "images", "pdf"], "default": "text", "description": "'text': the text layer, for files up to 25 MiB. 'images': each chosen page as a JPEG (scans, tables, figures, layout). 'pdf': the pages as one smaller PDF without links, bookmarks or forms; shared resources and layer names may remain (no redaction). Both take files up to 100 MiB and write into a new directory under artifact_store/pdf_pages; the reply gives the paths."},
             },
             "required": ["path"],
         },
@@ -580,21 +863,21 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "extract_video_frames",
                 "description": (
-                    "Extract still frames from a local video file using ffmpeg when available. "
-                    "Each call writes its frames into a new directory under artifact_store/video_frames (a review "
-                    "episode's: its own scratch; earlier extractions are kept) and returns the paths of the JPEGs it "
-                    "could extract, each the picture the video shows at its timestamp. "
-                    "PREFER these frames for any question about a video's VISUAL content (what is shown, "
-                    "colors, counts, text on screen) — a clean extracted frame beats a browser screenshot of a "
-                    "compressed player, and transcripts carry no visuals at all. "
-                    "Returns a typed EXTRACT_VIDEO_FRAMES_UNAVAILABLE notice when ffmpeg or the file is unavailable."
+                    "Sample real frames at stated times (overview, interval or named moments), or cut sound or an MP4 "
+                    "from a local recording with ffmpeg. Returns JPEG/WAV/MP4 paths and gaps under a fresh "
+                    "artifact_store/video_frames folder (review: own scratch). Prefer these frames to player screenshots "
+                    "or transcripts. EXTRACT_VIDEO_FRAMES_UNAVAILABLE when no cut is possible."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Local video path: relative to the active workspace, or absolute inside an allowed file root. A staged attachments/<name> also resolves in this task's artifact store."},
-                        "timestamps": {"type": "string", "description": "Optional comma/space-separated seconds to extract. Defaults to the first N integer seconds."},
-                        "max_frames": {"type": "integer", "description": f"Maximum frames to extract (default 5, hard cap {_VIDEO_MAX_FRAMES})."},
+                        "path": {"type": "string", "description": "Local recording (video or sound): relative to the active workspace, or absolute where read_file reaches. A staged attachments/<name> also resolves in this task's artifact store."},
+                        "timestamps": {"type": "string", "description": "Comma/space-separated seconds: the first frame at or after each. Without them, the first frame of each of max_frames equal parts of the interval or of the whole recording; a short event between them stays unseen, so look again at a narrower interval."},
+                        "max_frames": {"type": "integer", "description": f"Frames to cut (default 5 or one per timestamp, hard cap {_VIDEO_MAX_FRAMES})."},
+                        "start_seconds": {"type": "number", "description": "Interval start, in seconds from the recording's start (default: its start)."},
+                        "end_seconds": {"type": "number", "description": "Interval end, not included (default: the recording's end)."},
+                        "audio": {"type": "boolean", "description": "Also write the interval's sound as a WAV, up to 600 s a call. A recording without a picture gives its sound unasked."},
+                        "clip": {"type": "boolean", "description": "Also write the interval as an MP4 with its sound, up to 120 s a call, for a model that takes video."},
                     },
                     "required": ["path"],
                 },

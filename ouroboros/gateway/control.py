@@ -15,9 +15,9 @@ from starlette.responses import JSONResponse
 from starlette.background import BackgroundTask
 
 from ouroboros import deployment_policy as _deployment_policy, get_version
-from ouroboros.gateway._helpers import (boot_precondition, json_error, json_exception, request_drive_root,
-                                        request_json_or, request_repo_dir, run_sync_to_completion, take_panic,
-                                        unopened_error)
+from ouroboros.gateway._helpers import (UTF8JSONResponse, boot_precondition, json_error, json_exception,
+                                        request_drive_root, request_json_or, request_repo_dir, run_sync_to_completion,
+                                        take_panic, unopened_error)
 from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
 from ouroboros.git_observation import local_git_objects
@@ -473,13 +473,16 @@ async def api_update_preflight(_request: Request) -> JSONResponse:
     worktree/branch/index (it fetches + merges in an isolated temp worktree), so the UI
     can present the right staged choice (auto / assisted / manual)."""
     try:
-        from supervisor.update_merge import plan_managed_update_merge
+        from supervisor.update_merge import detect_duplicate_local_commits, plan_managed_update_merge
         from ouroboros.update_impact import update_effects
 
         plan = await asyncio.to_thread(plan_managed_update_merge, fetch=True)
+        if plan.get("kind") == "conflicting":  # leads for the choice a conflict leaves; no other plan needs them
+            plan["duplicate_local_commits"] = await asyncio.to_thread(
+                detect_duplicate_local_commits, plan["base_sha"], plan["target_sha"])
         effects = await asyncio.to_thread(update_effects, plan)
-        return JSONResponse({"merge_plan": _public_merge_plan(plan), "effects": effects,
-                             **await _preflight_description(plan)})
+        return UTF8JSONResponse({"merge_plan": _public_merge_plan(plan), "effects": effects,
+                                 **await _preflight_description(plan)})
     except Exception as exc:
         return json_exception(exc)
 
@@ -597,7 +600,6 @@ def _admit_description_task(task_id: str, text: str, metadata: Dict[str, Any]) -
 
 
 _KNOWN_UPDATE_PLAN_KINDS = frozenset({"clean", "conflicting"})
-_UPDATE_STRATEGIES = frozenset({"auto_merge", "assisted", "manual", "replace"})
 _IGNORED_UPDATE_RISK = "ignored_files_at_risk"
 
 
@@ -617,8 +619,8 @@ def _plan_is_clean(plan: dict) -> bool:
     )
 
 
-def _update_plan_refusal(plan: dict, base_sha: str, target_sha: str, *, previous: dict | None = None,
-                         replace: bool = False) -> dict | None:
+def _update_plan_refusal(plan: dict, base_sha: str, target_sha: str, *, strategy: str,
+                         previous: dict | None = None) -> dict | None:
     expected = {"base_sha": base_sha, "target_sha": target_sha}
     if previous is not None:
         expected.update({key: previous.get(key) or "" for key in ("target_ref", "update_channel")})
@@ -627,8 +629,11 @@ def _update_plan_refusal(plan: dict, base_sha: str, target_sha: str, *, previous
     elif (plan.get("base_sha") and plan.get("target_sha") and
           all((plan.get(key) or "") == value for key, value in expected.items()) and
           (plan.get("available") and plan.get("kind") in _KNOWN_UPDATE_PLAN_KINDS
-           or replace and plan.get("kind") == "current")):
-        return None
+           or strategy == "replace" and plan.get("kind") == "current")):
+        if plan["kind"] == "clean" or strategy in ("assisted", "replace"):
+            return None
+        detail = "Git found conflicts. Check the update again and choose how to resolve them."
+        reason = "assisted_confirmation_required"
     else:
         detail = plan.get("error") or "No actionable managed update could be verified."
         reason = plan.get("reason") or "update_plan_unavailable"
@@ -674,9 +679,11 @@ def _stop_repo_writers(reason: str) -> list[str]:
         drain_repo_writers,
         kill_workers_for_update,
         open_repo_writer_admission,
+        repo_writer_gate_held,
     )
 
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
+    held = repo_writer_gate_held()  # an earlier refused stop still holds work: this one opens nothing it did not close
     close_repo_writer_admission(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
     blocked = [f"active:{label}" for label in drain_repo_writers()]
@@ -688,8 +695,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
     if blocked:
         open_repo_writer_admission()
         return blocked
-    from supervisor import workers as worker_state
-    from supervisor import restart_retention as returns
+    from supervisor import restart_retention as returns, workers as worker_state
 
     try:
         with worker_state._queue_lock:
@@ -737,6 +743,8 @@ def _stop_repo_writers(reason: str) -> list[str]:
         preserve_running_task_ids=preserve_running_task_ids,
     )
     if survivors:
+        if not held and survivors[0].startswith("services: "):
+            open_repo_writer_admission()  # refused before any work was asked to end: the gate stays as this stop found it
         return survivors
     update_returns["quiesced"] = True  # every author ended: its saved work may go back, whatever service does not end
     try:
@@ -813,7 +821,7 @@ def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool 
                  "task with nothing saved may have been interrupted, and services that were stopped stay stopped. The blockers "
                  "name what may still be running.")
     else:
-        error = ("Nothing was applied: background maintenance or a handoff had not settled. This attempt stopped "
+        error = ("Nothing was applied: background maintenance, a handoff or a service's record had not settled. This attempt stopped "
                  f"no work.{files} Try again later.")
     return JSONResponse(
         {
@@ -915,7 +923,7 @@ def _restart_response(request: Request, *, strategy: str, plan: dict, keep_branc
         restart_error = f"{type(exc).__name__}: {exc}"
     if restarting:
         update_progress.advance("restart_requested")
-        return JSONResponse({"status": "ok", "restarting": True, **details})
+        return UTF8JSONResponse({"status": "ok", "restarting": True, **details})
     if handoff is not None:
         handoff.resume_inline()
     try:
@@ -925,7 +933,7 @@ def _restart_response(request: Request, *, strategy: str, plan: dict, keep_branc
         os.environ.pop(PLANNED_RESTART_TRANSACTION_ENV, None)
     except Exception:
         log.warning("failed to disarm managed update restart transaction", exc_info=True)
-    return JSONResponse({"status": "restart_required", "error": restart_error, **details})
+    return UTF8JSONResponse({"status": "restart_required", "error": restart_error, **details})
 
 
 def _partial_rescue_details(path: str | None) -> dict[str, str]:
@@ -1100,6 +1108,7 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
     from supervisor.state import budget_remaining, load_state
     from supervisor.update_merge import (
         assisted_writer_gate_reason,
+        detect_duplicate_local_commits,
         enqueue_assisted_resolution_task,
         ensure_assisted_resolver_ready,
         existing_failed_update_ref,
@@ -1165,7 +1174,7 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
     if not ensure_assisted_resolver_ready(base_sha):
         blockers = kill_workers_for_update(
             result_reason="Assisted update resolver did not become ready.",
-            terminal_status="interrupted",
+            terminal_status="interrupted", goes_on=True,
         )
         if blockers:
             # Even with hung writers the tree itself was never touched: bring the
@@ -1183,6 +1192,8 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
     from supervisor.worker_chat_lane import preload_owner_control_path
 
     preload_owner_control_path()
+    # Compared once, by the server; the transaction keeps it for the resolver and for a boot that continues one.
+    tx["duplicate_local_commits"] = detect_duplicate_local_commits(base_sha, target_sha)
     if refusal := _late_refusal(tx, "the merge could be staged", branch, base_sha, plan.get("_ignored_merge_tree", ""),
                                 assisted=True, conflict_trees=plan.get("_ignored_conflict_trees", ()),
                                 conflict_paths=plan.get("_ignored_displaced_paths", ())):
@@ -1218,7 +1229,7 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
             "assisted_worker_start_failed",
             "the merge was staged but its resolver could not be started or admitted",
         )
-    return JSONResponse({"status": "assisted_started", "task_id": task_id, "merge_plan": _public_merge_plan(plan)})
+    return UTF8JSONResponse({"status": "assisted_started", "task_id": task_id, "merge_plan": _public_merge_plan(plan)})
 
 
 def _apply_clean_merge_fenced(request: Request, plan: dict, tx: dict) -> JSONResponse:
@@ -1237,9 +1248,10 @@ def _apply_clean_merge_fenced(request: Request, plan: dict, tx: dict) -> JSONRes
 
     branch = BRANCH_DEV
     merge_commit = str(plan.get("merge_commit") or "")
-    if not merge_commit:
+    if not _plan_is_clean(plan):
         return _refuse_unapplied_update(
-            tx, "clean_apply_admission_failed", "clean update plan did not produce a target commit")
+            tx, "clean_apply_admission_failed", "Git could not verify a clean merge. Check the update again.",
+            outcome="not_applied", reason="update_plan_unavailable")
     if refusal := _late_refusal(tx, "the update could be applied", branch, str(tx.get("pre_update_sha") or ""), merge_commit):
         return refusal
     tx.update({
@@ -1277,6 +1289,7 @@ def _apply_smart_update_fenced(
     *,
     expected_base_sha: str,
     expected_target_sha: str,
+    strategy: str = "auto_merge",
 ) -> JSONResponse:
     from supervisor.update_merge import (
         acquire_update_lock,
@@ -1289,8 +1302,8 @@ def _apply_smart_update_fenced(
     if refusal is not None:
         return refusal
     plan = plan_managed_update_merge(fetch=True, build=False)
-    if invalid := _update_plan_refusal(plan, expected_base_sha, expected_target_sha):
-        return JSONResponse(invalid, status_code=409)
+    if invalid := _update_plan_refusal(plan, expected_base_sha, expected_target_sha, strategy=strategy):
+        return UTF8JSONResponse(invalid, status_code=409)
     try:
         lock_fh = acquire_update_lock()
     except RuntimeError as exc:
@@ -1298,8 +1311,8 @@ def _apply_smart_update_fenced(
     try:
         if active_update_tx():
             return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
-        from supervisor.queue_snapshot import saved_queue_ready  # a dirty conflict may still replan clean (#5136)
-        if plan.get("kind") == "conflicting" and not plan.get("local_dirty_count") and not saved_queue_ready():
+        from supervisor.queue_snapshot import saved_queue_ready
+        if plan.get("kind") == "conflicting" and not saved_queue_ready():
             from supervisor.update_recovery import assisted_dispatch_refusal
 
             return JSONResponse({"error": assisted_dispatch_refusal()}, status_code=409)  # refused before any stop
@@ -1311,7 +1324,7 @@ def _apply_smart_update_fenced(
 
         if blocked := reader.retire_for_checkout(DRIVE_ROOT):  # the pool stopped; no checkout ran
             return _fence_failure([blocked], returned=_respawn_workers_after_failed_update())
-        # Q9: stash first so the replan's lane and conflicts describe the exact clean tree.
+        # Stash before the authoritative build, then verify both pins and the clean checkout.
         update_progress.advance("preparing")
         tx, stash_failure = _stash_local_work_fenced(
             branch=BRANCH_DEV,
@@ -1322,13 +1335,9 @@ def _apply_smart_update_fenced(
         if stash_failure is not None:
             return stash_failure
         plan2 = plan_managed_update_merge(fetch=False, build=True)
-        if invalid := _update_plan_refusal(plan2, expected_base_sha, expected_target_sha, previous=plan):
+        if invalid := _update_plan_refusal(plan2, expected_base_sha, expected_target_sha, strategy=strategy, previous=plan):
             return _refuse_unapplied_update(tx, "plan_changed_after_stash", **invalid)
-        # Q1=C / Q9 hard invariant: the replan must describe the CLEAN post-stash
-        # tree. Late local changes (a human editing on the host between the stash
-        # and this point — writers are fenced, humans are not) would otherwise
-        # ride the synthetic-snapshot path into committed history or be wiped by
-        # the destructive apply. Fail closed and disclose.
+        # Writers are fenced, but a late human edit could still be lost at checkout.
         if (
             int(plan2.get("local_dirty_count") or 0) != 0
             or str(plan2.get("local_snapshot") or "") != expected_base_sha
@@ -1336,9 +1345,9 @@ def _apply_smart_update_fenced(
             return _refuse_unapplied_update(
                 tx, "late_local_changes", "local changes appeared after the update stash; nothing was applied — "
                 "retry the update", reason="late_local_changes")
-        if _plan_is_clean(plan2):
-            return _apply_clean_merge_fenced(request, plan2, tx)
-        return _start_assisted_merge_fenced(plan2, tx)
+        if plan2["kind"] == "conflicting":
+            return _start_assisted_merge_fenced(plan2, tx)
+        return _apply_clean_merge_fenced(request, plan2, tx)
     except Exception as exc:
         log.error("managed smart update failed after writer fence", exc_info=True)
         from supervisor.update_merge import active_update_tx as _active_tx
@@ -1376,10 +1385,12 @@ async def _apply_smart_update(
     *,
     expected_base_sha: str,
     expected_target_sha: str,
+    strategy: str = "auto_merge",
 ) -> JSONResponse:
     return await asyncio.to_thread(
         _apply_smart_update_fenced,
         request,
+        strategy=strategy,
         expected_base_sha=expected_base_sha,
         expected_target_sha=expected_target_sha,
     )
@@ -1415,8 +1426,8 @@ def _apply_replace_recovery_fenced(
     if refusal is not None:
         return refusal
     plan = plan_managed_update_merge(fetch=True, build=False)
-    if invalid := _update_plan_refusal(plan, expected_base_sha, expected_target_sha, replace=True):
-        return JSONResponse(invalid, status_code=409)
+    if invalid := _update_plan_refusal(plan, expected_base_sha, expected_target_sha, strategy="replace"):
+        return UTF8JSONResponse(invalid, status_code=409)
     try:
         lock_fh = acquire_update_lock()
     except RuntimeError as exc:
@@ -1432,9 +1443,9 @@ def _apply_replace_recovery_fenced(
             return fence
         update_progress.advance("preparing")
         plan2 = plan_managed_update_merge(fetch=False, build=False)
-        if invalid := _update_plan_refusal(plan2, expected_base_sha, expected_target_sha, previous=plan, replace=True):
+        if invalid := _update_plan_refusal(plan2, expected_base_sha, expected_target_sha, strategy="replace", previous=plan):
             _respawn_workers_after_failed_update()
-            return JSONResponse(invalid, status_code=409)
+            return UTF8JSONResponse(invalid, status_code=409)
         ok, payload = prepare_managed_update(
             "replace",
             expected_base_sha=expected_base_sha,
@@ -1530,16 +1541,14 @@ async def api_update_apply(request: Request) -> JSONResponse:
             f"invalid request body: {schema_errors[0]}", 400,
             schema_errors=schema_errors[:8],
         )
-    strategy = str(body.get("strategy") or "").strip().lower()
-    if strategy not in _UPDATE_STRATEGIES:
-        return json_error(f"unsupported update strategy: {strategy or 'missing'}", 400)
+    strategy = body["strategy"]
     expected_base_sha = str(body.get("expected_base_sha") or "").strip()
     expected_target_sha = str(body.get("expected_target_sha") or "").strip()
     if strategy == "manual":
         from supervisor.update_merge import plan_managed_update_merge
 
         plan = await asyncio.to_thread(plan_managed_update_merge, fetch=True)
-        return JSONResponse({"status": "manual", "merge_plan": _public_merge_plan(plan)})
+        return UTF8JSONResponse({"status": "manual", "merge_plan": _public_merge_plan(plan)})
     from supervisor.update_merge import active_update_tx
 
     if active_update_tx():
@@ -1551,11 +1560,10 @@ async def api_update_apply(request: Request) -> JSONResponse:
             return json_error("replace is a recovery action and requires confirm_recovery=true", 400)
         return await asyncio.to_thread(_apply_replace_recovery_fenced, request, expected_base_sha=expected_base_sha,
                                        expected_target_sha=expected_target_sha)
-    # auto_merge and assisted share one smart flow; the fresh plan, not the
-    # caller's guess, decides whether the supervisor can fast-forward/merge or
-    # Ouroboros must resolve it through reviewed assisted mode.
+    # Both plans must respect the owner's choice. Only assisted permits a resolver.
     return await _apply_smart_update(
         request,
+        strategy=strategy,
         expected_base_sha=expected_base_sha,
         expected_target_sha=expected_target_sha,
     )

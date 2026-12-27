@@ -44,7 +44,7 @@ import time
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from supervisor.state import append_jsonl
-from ouroboros.host_notice import STEPS, carried, fields, fixed_source, phrase, with_notice
+from ouroboros.host_notice import budget_spent, carried, fixed_source, phrase, with_notice
 from ouroboros.consciousness_authority import wake_cause
 from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, admitted_opening
 from ouroboros.task_finalization import (TERMINAL_ORIGIN_HOST_NOTICE, exception_notice, host_operation_reply_kwargs,
@@ -1032,7 +1032,7 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
             owner_stopped = stopped
             own_stop = exhausted and is_own_clock_wake(metadata)
             stopped = owner_stopped or own_stop
-            notice = {} if owner_stopped else _budget_spent_notice()
+            notice = {} if owner_stopped else budget_spent()
             # A selected finalization's typed cause (``model_wait``): the host's ceiling or deadline is never my human's.
             typed = getattr(exc, "control_cause", "") if control == "finalize_requested" else ""
             typed = typed if typed in (REASON_ABSOLUTE_CEILING, REASON_DEADLINE) else ""
@@ -1241,14 +1241,6 @@ class CarrierTurn:
                 log.debug("direct_turn receipt failed for %s", self.task_id, exc_info=True)
 
 
-def _budget_spent_notice() -> Dict[str, Any]:
-    """A turn the spent total budget refused before it started: its phrase and the owner's step to raise it; the
-    task's record says both, and the setting's key is the notice's detail."""
-    phrase = fixed_source("budget_exhausted")
-    return {"text": phrase, "record": f"{phrase} {STEPS['raise_total_budget']}",
-            **fields("budget_exhausted", step="raise_total_budget", details="setting: TOTAL_BUDGET")}
-
-
 def _host_operation_failure(metadata: Optional[dict], *, status: str = "failed") -> dict:
     """A refusal's correlation: the owner submission it answers (only that ``Sending...`` settles) and, for the
     host's preaccepted skill messages, their correlation with the reply's ``status`` (empty: an acknowledgement)."""
@@ -1386,7 +1378,7 @@ def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException, *, inl
     elif refused:
         err_msg, notice = str(e), e.notice
     else:
-        notice = _budget_spent_notice() if exhausted else exception_notice(e, "turn")
+        notice = budget_spent() if exhausted else exception_notice(e, "turn")
         err_msg = notice["text"]
     append_jsonl(
         _pool().DRIVE_ROOT / "logs" / "supervisor.jsonl",

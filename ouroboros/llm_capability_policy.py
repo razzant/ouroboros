@@ -14,6 +14,7 @@ negotiated declaration, without inventing a model row or a capability claim.
 from __future__ import annotations
 
 import contextvars
+import json
 import logging
 import pathlib
 import threading
@@ -93,6 +94,24 @@ def read_optional_operations(read) -> list:
         return []
 
 
+def metadata_gateway(engine: str = "", *, timeout_sec: float | None = None):
+    """The engine a metadata read asks: the named remote engine (attached when needed), else the owned one."""
+    if engine:
+        from ouroboros import remote_engines
+
+        return remote_engines.gateway(engine, timeout_sec=timeout_sec)
+    return read_owned_gateway(**({} if timeout_sec is None else {"timeout_sec": timeout_sec}))
+
+
+def turn_engine_identity(gateway) -> str:
+    """The engine identity shared by live-turn and inline-input proofs; empty for the owned engine."""
+    ref = getattr(gateway, "engine_ref", None)
+    if not (isinstance(ref, dict) and ref.get("kind") == "remote"):
+        return ""
+    keys = ("connection", "ssh_host", "engine_home", "store", "principal")
+    return json.dumps([str(ref.get(key) or "") for key in keys])
+
+
 def model_catalog(source: str, credential_profile_id: str | None = None, *,
                   requested_model: str | None = None, timeout_sec: float | None = None, engine: str = "",
                   for_dispatch: bool = False) -> dict:
@@ -103,12 +122,7 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
     model is read by membership as from an engine without it; every other negotiation failure propagates.
     ``includeModelLimits``, declared apart from it, lets the rows state the limits an earlier answer gave."""
     started = time.monotonic()
-    if engine:
-        from ouroboros import remote_engines
-
-        gateway = remote_engines.gateway(engine, timeout_sec=timeout_sec)
-    else:
-        gateway = read_owned_gateway(**({} if timeout_sec is None else {"timeout_sec": timeout_sec}))
+    gateway = metadata_gateway(engine, timeout_sec=timeout_sec)
 
     def budget() -> dict:
         if timeout_sec is None:
@@ -140,7 +154,7 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
         def read_catalog():
             return gateway.list_source_models(source, credential_profile_id, **hint, **budget())
 
-        return claude.catalog_with_cache_options(engine, read_catalog) if source == claude.SOURCE_ID else read_catalog()
+        return claude.catalog_with_cache_options(engine, gateway, read_catalog) if source == claude.SOURCE_ID else read_catalog()
     finally:
         gateway.close()
 

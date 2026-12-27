@@ -16,7 +16,8 @@ like the hurry projection):
             "option_details"?: [detail, ...], "recommended_index"?: int,
             "assumption", "state": open|answered|expired_terminal|closed,
             "asked_at", "answered_at"?, "answered_index"?, "request_id"?,
-            "comment"?, "reconciled_at"?, "chat_id"?, "max_wait_minutes"?,
+            "comment"?, "attachments"?, "_attachment_route"?,
+            "reconciled_at"?, "chat_id"?, "max_wait_minutes"?,
             "answered_after_terminal"?, "host_facts"?, "materials"?,
             "publication_chat_id"?, "publication_bound_at"?,
             "closed_reason"?, "closed_at"?, "closed_by_task_id"?, "discharged_at"?,
@@ -747,6 +748,7 @@ def record_answered(
     drive_root: Any, task_id: str, *,
     quiz_id: str, option_index: Optional[int], request_id: str, comment: str = "",
     allow_expired: bool = False, attachments: Optional[List[Dict[str, Any]]] = None,
+    attachment_route: Optional[Dict[str, Any]] = None,
     answer_source: str = "web", answer_surface: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Ingress-side answer write — request-id idempotent, first answer wins (``answer_surface``: the Telegram bot and
@@ -757,7 +759,9 @@ def record_answered(
     would read as "chose the first option" on every later replay) and the
     verbatim ``comment`` carries the answer. ``attachments``: the measured refs of the
     file the bundled bridge's Reply carried (``chat_uploads``), stored with this winner only;
-    a file alone is an answer without words.
+    a file alone is an answer without words. ``attachment_route``: the native recipient that
+    acceptance confirmed for it (``vision_media_recipient``), host-only and kept beside it: every
+    delivery and retry restores this one and none resolves another.
 
     ``allow_expired`` admits the LATE answer (В17a=A): a structurally expired
     card of a finished task is still answerable, and the accepted block carries
@@ -830,6 +834,7 @@ def record_answered(
             **({"answered_index": int(option_index)} if option_index is not None else {}),
             **({"comment": str(comment)} if str(comment or "").strip() else {}),
             **({"attachments": [dict(ref) for ref in attachments]} if attachments else {}),
+            **({"_attachment_route": dict(attachment_route)} if attachments and attachment_route else {}),
         })
         quizzes[str(quiz_id)] = block
         outcome.update({"ok": True, "state": STATE_ANSWERED, "duplicate": False, "block": dict(block)})

@@ -906,10 +906,10 @@ def _collect_chat_rows(
             if role == "assistant" and entry.get("terminal_origin"):  # a child's own report, as its ending's notice names it
                 rec.update(delivery_id=str(entry.get("delivery_id") or ""), terminal_origin=str(entry["terminal_origin"]))
             _copy_task_summary_metadata(rec, entry)
-            # Lineage, the origin label, the host's card placement (card_row / card_row_id), a late-review row's evidence (#1369),
-            # a call's spoken provenance (its caption identity) and the row it is a later version of replay verbatim, or are absent.
+            # Lineage, the origin label, the host's card placement (card_row / card_row_id), a late-review row's evidence (#1369), a call's spoken
+            # provenance (its caption identity), the row it is a later version of and what its model received of each owner file replay verbatim.
             rec.update({field: entry[field] for field in (*SUBAGENT_MESSAGE_FIELDS, "initiator", "continue_requester", "place_origin", "convertible_to_project", "main_message_sent",
-                        "card_row", "card_row_id", "card_row_revision", "about_work_task_id", "late_evidence", "narration", "spoken", "version_of") if field in entry})
+                        "card_row", "card_row_id", "card_row_revision", "about_work_task_id", "late_evidence", "narration", "spoken", "version_of", "attachment_access") if field in entry})
             rec.update(notice_view(entry, chat_path.parent.parent, stop_notices=stop_receipts))
             combined.append(rec)
         show_rows(_chat_entries, show, stream_gaps, "chat")

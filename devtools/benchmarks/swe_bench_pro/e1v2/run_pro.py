@@ -20,7 +20,8 @@ legacy --self-improve alias) enables native post-task evolution for E1v2 compari
   OPENROUTER_API_KEY=... python pro/run_pro.py --limit 2 --out-dir runs/pro_smoke --reset-state
 """
 from __future__ import annotations
-import argparse, csv, hashlib, json, os, shutil, subprocess, sys, pathlib, tempfile
+import argparse, csv, hashlib, json, math, os, shutil, subprocess, sys, pathlib, tarfile, tempfile
+from typing import Any, Mapping, Sequence
 # NB: host-wide cache-load serialization uses ouroboros.platform_layer's
 # cross-platform file lock (NOT a direct `import fcntl`) so this module stays
 # importable on Windows — a bare Unix-only import at any level trips the
@@ -42,8 +43,18 @@ from devtools.benchmarks.common.run_roots import assert_outside_repo, ensure_out
 from devtools.benchmarks.common.model_slots import (
     InvalidBenchmarkRoster,
     configured_subagents_snapshot,
-    pin_single_model,
     single_model_slot_snapshot,
+)
+from devtools.benchmarks.common.run_profile import open_web_routes, task_receipt, with_no_web_tools
+from devtools.benchmarks.swe_bench_pro import run_records
+from devtools.benchmarks.swe_bench_pro.run_records import norm
+from devtools.benchmarks.swe_bench_pro.e1v2.run_settings import (
+    BY_ENVIRONMENT,
+    RunChoices,
+    build_run_settings,
+    gateway_identity,
+    provider_environment,
+    shipped_template,
 )
 
 PRO = pathlib.Path(__file__).resolve().parent              # .../swe_bench_pro/e1v2/
@@ -54,10 +65,51 @@ IMG_REPO = "jefzda/sweap-images"
 # Exit status is the current subprocess's signal; a run directory can still hold old results.
 SETTINGS_REFUSED_EXIT = 78  # EX_CONFIG
 SETTINGS_REFUSAL = {"stage": "settings_template", "reason": "invalid_settings", "exit_code": SETTINGS_REFUSED_EXIT}
+# Every later task of the run would be refused for the same reason. Settings the container's server
+# does not serve belong here as well: template, environment and mounted seed are one for all tasks.
+SETTINGS_MISMATCH = "settings_mismatch"
+DATA_ROOT_UNPROVEN = "data_root_unproven"
+FATAL_REASONS = CAMPAIGN_FATAL_PROVENANCE_REASONS | {SETTINGS_MISMATCH, DATA_ROOT_UNPROVEN}
+BUDGET_UNOBSERVED = "budget_unobserved"
+BUDGET_EXHAUSTED = "budget_exhausted"
+BUDGET_EXHAUSTED_EXIT = 75  # EX_TEMPFAIL: resumable with more budget, not a provider retry
 
 
-def norm(iid: str) -> str:
-    return iid[len("instance_"):] if iid.startswith("instance_") else iid
+class SettingsRefused(ValueError):
+    """The template and flags do not describe a run this method may start."""
+
+    def __init__(self, message: str, **refusal: Any) -> None:
+        super().__init__(message)
+        self.refusal = {**SETTINGS_REFUSAL, **refusal}
+
+
+def child_refusal(run_dir: pathlib.Path, exit_code: int = SETTINGS_REFUSED_EXIT) -> dict[str, Any]:
+    """A campaign-wide refusal from this child, not an ordinary per-task failure or timeout."""
+    try:
+        extra = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
+        refusal = extra["refusal"]
+        if (extra["outcome"] == "refused" and extra["exit_code"] == refusal["exit_code"] == exit_code
+                and (exit_code == SETTINGS_REFUSED_EXIT or refusal["reason"] in FATAL_REASONS
+                     or refusal["stage"] in {"seed_shape", "volume_reset"})):
+            return refusal
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return dict(SETTINGS_REFUSAL) if exit_code == SETTINGS_REFUSED_EXIT else {}
+
+
+def default_model_label(solve_model: str) -> str:
+    return "ouroboros-e1-pro-" + ("gpt-5.5" if solve_model == "openai/gpt-5.5" else solve_model)
+
+
+def run_volume_suffix(out_dir: pathlib.Path, choice: str | None = None) -> str:
+    return choice if choice is not None else "-run-" + hashlib.sha256(os.fsencode(out_dir.resolve())).hexdigest()[:16]
+
+
+def reset_run_volumes(volumes: Sequence[str]) -> None:
+    """Recreate the explicitly selected run's volumes, even when no task will execute."""
+    for volume in volumes:
+        subprocess.run(["docker", "volume", "rm", "-f", volume], check=True, capture_output=True)
+        subprocess.run(["docker", "volume", "create", volume], check=True, capture_output=True)
 
 
 def read_csv_order(path: pathlib.Path) -> list[str]:
@@ -172,69 +224,120 @@ def derive_run_settings(base_path: str | pathlib.Path | dict, out_dir: pathlib.P
                         post_task_evolution: bool = True, cadence: str = "every_n:1",
                         review_slots: int = 3, review_effort: str = "",
                         runtime_mode: str = "", image_input_mode: str = "") -> pathlib.Path:
-    """Build settings from a path or a captured profile; blank secret fields on output."""
-    d = (dict(base_path) if isinstance(base_path, dict)
-         else json.loads(pathlib.Path(base_path).expanduser().read_text(encoding="utf-8")))
-    d["TOTAL_BUDGET"] = float(total_budget)
-    d["OUROBOROS_PER_TASK_COST_USD"] = float(per_task_cost)
-    # Profile-driven: the passed settings file is the source of truth. We only pin
-    # the model slots to --solve-model (a convenience override) and lighten the
-    # review triad to --review-slots copies (a single-model run has no reviewer
-    # diversity anyway; single_reviewer_no_diversity stays loud). Efforts,
-    # runtime_mode, image_input_mode, task_review_mode, etc. flow from the profile
-    # unless an explicit override flag is passed.
-    if solve_model:
-        pin_single_model(solve_model, review_slots=review_slots,
-                         review_effort=review_effort, target=d)
-    if runtime_mode:
-        d["OUROBOROS_RUNTIME_MODE"] = runtime_mode
-    if image_input_mode:
-        d["OUROBOROS_IMAGE_INPUT_MODE"] = image_input_mode
-    d.setdefault("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
-    d["OUROBOROS_SERVER_HOST"] = "127.0.0.1"
-    d["OUROBOROS_SERVER_PORT"] = 8765
-    # cadence "off" disables evolution through the documented POST_TASK_EVOLUTION
-    # contract (false), not by relying on a downstream cadence guard — so the CLI's
-    # advertised `--cadence off` reliably turns post-task evolution off.
-    evolution_enabled = bool(post_task_evolution) and str(cadence).strip().lower() != "off"
-    d["OUROBOROS_POST_TASK_EVOLUTION"] = "true" if evolution_enabled else "false"
-    d["OUROBOROS_POST_TASK_EVOLUTION_CADENCE"] = cadence
-    d["OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD"] = 0.0
-    _STEER_FALLBACK = (
-        "At the evolve stage, implement the objective as at most ONE reviewed commit, then restart once. "
-        "Fold reviewer fixes into that same change before committing. After the reviewed commit lands "
-        "(clean working tree, HEAD = that commit), call request_restart once with a short reason and stop. "
-        "An honest no-op is valid when the objective is already solved, unsafe, too broad, or needs owner input. "
-        "Do not churn. Do ABSOLUTELY NO release bookkeeping in this benchmark environment: never edit VERSION, "
-        "CHANGELOG, README, docs/ARCHITECTURE, pyproject.toml, or package.json, and do not apply any version-bump / "
-        "P9 release-carrier rule; advisory review will flag their absence, which is expected and must be left as "
-        "advisory. Never modify the review-enforcement machinery to make findings always block or pass regardless "
-        "of the configured mode."
-    )
-    try:
-        _steer = (PRO / "prompt_evolution_steer.txt").read_text(encoding="utf-8").strip()
-    except Exception:
-        _steer = ""
-    d["OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE"] = _steer or _STEER_FALLBACK
-    for k in list(d):
-        if any(t in k.upper() for t in ("API_KEY", "TOKEN", "PASSWORD", "SECRET")):
-            d[k] = ""
-    p = out_dir / "_run_settings.json"
-    p.write_text(json.dumps(d, indent=2), encoding="utf-8")
-    return p
+    """Write one task's settings, from a path or a captured profile; see ``run_settings`` for what they hold."""
+    template = (dict(base_path) if isinstance(base_path, dict)
+                else json.loads(pathlib.Path(base_path).expanduser().read_text(encoding="utf-8")))
+    document, _record = build_run_settings(template, RunChoices(
+        solve_model, per_task_cost, post_task_evolution, cadence, review_slots, review_effort, runtime_mode,
+        image_input_mode), total_budget)
+    return _write_settings(out_dir, document)
 
 
-def read_spent_usd(vdata: str = "obo-data") -> float:
-    # alpine:3 (pre-pulled), not the task image: the task image may already be
-    # evicted by the per-shard cleanup, and an implicit multi-GB re-pull here would
-    # stall every task boundary for the 180s timeout.
+def _write_settings(out_dir: pathlib.Path, document: dict) -> pathlib.Path:
+    path = out_dir / "_run_settings.json"
+    path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+    return path
+
+
+def requested_run(args: argparse.Namespace, source: Mapping[str, Any]) -> tuple[dict, dict, dict, dict]:
+    """``(template, its actors, settings record, run configuration)`` of one command line, read once.
+
+    Raises ``SettingsRefused`` before anything is spent: even a run that only resumes needs a valid
+    request, and no driver may take a refusal for a task that failed."""
+    providers = getattr(args, "_providers", None) or provider_environment()
     try:
-        r = subprocess.run(["docker", "run", "--rm", "--pull=never", "-v", f"{vdata}:/d:ro",
-                            "--entrypoint", "cat", "alpine:3", "/d/state/state.json"],
-                           capture_output=True, text=True, timeout=180)
-        return float(json.loads(r.stdout or "{}").get("spent_usd", 0.0))
-    except Exception:
-        return 0.0
+        template = json.loads(pathlib.Path(args.settings).expanduser().read_text(encoding="utf-8"))
+        if not isinstance(template, dict):
+            raise ValueError("benchmark settings must be a JSON object")
+        actors = configured_subagents_snapshot(
+            template, exact_model=args.solve_model, env_overrides=False,
+            review_slots=args.review_slots, review_effort=args.review_effort,
+        )
+        if not args.solve_model.strip():
+            raise ValueError("empty --solve-model")
+        settings, record = build_run_settings(template, RunChoices.of(args), args.total_budget, providers=providers,
+                                              trusted_reasons=shipped_template(args.settings, source))
+    except InvalidBenchmarkRoster as exc:
+        raise SettingsRefused("invalid OUROBOROS_SUBAGENTS in the settings template", reason="invalid_subagents") from exc
+    except (OSError, ValueError) as exc:
+        raise SettingsRefused("check --settings and the nonempty --solve-model pin") from exc
+    except RuntimeError as exc:  # the product's readers would not keep a value this template names
+        raise SettingsRefused(str(exc)) from exc
+    recheck = str(settings.get("OUROBOROS_MODEL_SAFETY_RECHECK") or "").strip()
+    if recheck and recheck != str(settings.get("OUROBOROS_MODEL") or "").strip():
+        raise SettingsRefused("the second Safety checker must be empty or match the fixed solve model",
+                              reason="fixed_safety_recheck_mismatch")
+    if routes := open_web_routes(settings, args.disable_tools):
+        raise SettingsRefused(f"the settings leave web access open ({', '.join(routes)}); SWE-bench Pro forbids it",
+                              reason="web_route_open", routes=routes)
+    try:
+        binding = gateway_identity(settings, providers)
+    except ValueError as exc:
+        raise SettingsRefused(str(exc), reason="gateway_route_mismatch") from exc
+    return template, actors, record, {**run_records.run_configuration(args, settings, source), **binding}
+
+
+# The small utility image has tar but no Python. Copy only the stopped server's
+# SQLite files to a private scratch directory for the product's own reader.
+_USAGE_FILES = {"usage.sqlite" + suffix for suffix in ("", "-journal", "-wal", "-shm")}
+_USAGE_PROBE = """
+cd /d
+test ! -L state
+if [ ! -e state/usage.sqlite ]; then
+    test ! -L state/usage.sqlite
+    if [ -e state ]; then entries=$(ls -A state); test -z "$entries"; fi
+    test ! -e logs
+    printf preboot
+    exit
+fi
+cd state
+test ! -e usage_attempts.quarantine.jsonl
+set -- usage.sqlite
+for file in usage.sqlite-journal usage.sqlite-wal usage.sqlite-shm; do
+    test ! -L "$file"
+    if [ -e "$file" ]; then set -- "$@" "$file"; fi
+done
+tar cf - "$@"
+"""
+
+
+def read_spent_usd(vdata: str = "obo-data", *, require_store: bool = False) -> float | None:
+    """Read settled spend as the runtime does. state.json can lag or be reset between tasks."""
+    from ouroboros import usage_store
+
+    try:
+        active = subprocess.run(["docker", "ps", "-q", "--filter", f"volume={vdata}"],
+                                capture_output=True, timeout=60)
+        if active.returncode or active.stdout.strip():
+            return None
+        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryFile() as stream:
+            root = pathlib.Path(temp)
+            state = root / "state"
+            state.mkdir()
+            probe = subprocess.run(["docker", "run", "--rm", "--pull=never", "-v", f"{vdata}:/d:ro",
+                                    "--entrypoint", "sh", "alpine:3", "-ec", _USAGE_PROBE],
+                                   stdout=stream, stderr=subprocess.PIPE, timeout=180)
+            if probe.returncode:
+                return None
+            stream.seek(0)
+            if stream.read(8) == b"preboot":
+                return None if require_store else 0.0
+            stream.seek(0)
+            with tarfile.open(fileobj=stream, mode="r:") as archive:
+                for member in archive:
+                    if member.name not in _USAGE_FILES or not member.isfile():
+                        return None
+                    with (state / member.name).open("xb") as out:
+                        shutil.copyfileobj(archive.extractfile(member), out)
+            try:
+                with usage_store.hold(root, write=False, migrate=False, inspect_only=True) as view:
+                    value = view.summary()["settled_usd"]
+                    return float(value) if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+            finally:
+                usage_store.forget(root)
+    except Exception as exc:
+        print(f"[pro] cannot read usage.sqlite ({type(exc).__name__})", file=sys.stderr)
+        return None
 
 
 def kill_container(name: str) -> None:
@@ -528,14 +631,17 @@ def run_instance(cid: str, row: dict, args, api_key: str, seed_settings: pathlib
         if str(os.environ.get("OBO_ALLOW_EVOLVED_VOLUME", "")).strip().lower() in {"1", "true", "yes"}
         else []
     )
+    # Use exactly the bindings admitted before discovery, even if the host environment changed.
+    docker_env = dict(os.environ)
+    providers = getattr(args, "_providers", None) or {**provider_environment(), "OPENROUTER_API_KEY": api_key}
+    for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL"):
+        docker_env.pop(key, None)
+    docker_env.update(providers)
     cmd = ["docker", "run", "--rm", "--pull=never", "--name", cname,
         *mem_flags, *override_env,
         # Name-only env form: docker forwards the value from our process environment
         # (set below) so the live key never appears in the host argv / `ps` output.
-        "-e", "OPENROUTER_API_KEY",
-        # Direct-OpenAI solve models (openai::gpt-5.5) route to api.openai.com and need
-        # OPENAI_API_KEY; forward it name-only (value via docker_env=os.environ below) when set.
-        *(["-e", "OPENAI_API_KEY"] if os.environ.get("OPENAI_API_KEY", "").strip() else []),
+        *(flag for key in providers for flag in ("-e", key)),
         "-e", f"OUROBOROS_MODEL={args.solve_model}",
         "-e", f"OUROBOROS_MODEL_LIGHT={args.solve_model}",
         "-e", f"OUROBOROS_MODEL_FALLBACKS={args.solve_model}",
@@ -549,6 +655,7 @@ def run_instance(cid: str, row: dict, args, api_key: str, seed_settings: pathlib
         "-e", f"OUROBOROS_PER_TASK_COST_USD={args.per_task_cost}",
         "-e", f"OBO_BASE_COMMIT={row['base_commit']}",
         "-e", f"OBO_INSTANCE_ID={cid}",
+        "-e", f"OBO_ATTEMPT_ID={run_records.attempt_id(out)}",
         "-e", f"OBO_REPO={row.get('repo','')}",
         "-e", "OBO_WORKDIR=/app",
         "-e", f"OBO_SOLVE_TIMEOUT={args.solve_timeout}",
@@ -557,10 +664,8 @@ def run_instance(cid: str, row: dict, args, api_key: str, seed_settings: pathlib
         "-e", f"OBO_REFLECT_MAX={args.reflect_max}",
         "-e", f"OBO_QUIET_STABLE={args.quiet_stable}",
         "-e", "OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS=true",
-        "-e", f"OBO_SELFIMPROVE={1 if args.self_improve else 0}",
-        "-e", "OUROBOROS_MAX_SUBAGENT_DEPTH=2",
-        "-e", "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT=3",
-        "-e", "OUROBOROS_SUBAGENT_WORKTREE_ROOT=/Ouroboros/subagent_worktrees",
+        "-e", f"OBO_SELFIMPROVE={int(args.self_improve)}",
+        *(flag for key, (value, _why) in BY_ENVIRONMENT.items() for flag in ("-e", f"{key}={value}")),
         "-e", f"OBO_MEMORY_MODE={args.memory_mode}",
         "-e", f"OBO_DISABLE_TOOLS={args.disable_tools}",
         # Workspace-root passthrough (v6.56.0): the entrypoint defaults to /app as
@@ -584,10 +689,6 @@ def run_instance(cid: str, row: dict, args, api_key: str, seed_settings: pathlib
     timed_out = False
     oom = False
     host_to = args.solve_timeout + args.absorb_max + 1200
-    # Pass the provider key through the child environment (not argv) for the
-    # name-only `-e OPENROUTER_API_KEY` above.
-    docker_env = dict(os.environ)
-    docker_env["OPENROUTER_API_KEY"] = api_key
     try:
         r = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=(None if getattr(args, "no_hard_timeouts", False) else host_to), env=docker_env)
@@ -612,8 +713,30 @@ def run_instance(cid: str, row: dict, args, api_key: str, seed_settings: pathlib
         kill_container(cname)
         print(f"[pro] {cid}: TIMEOUT (host) - continuing", file=sys.stderr)
 
-    patch = (out / "patch.diff").read_text(encoding="utf-8") if (out / "patch.diff").exists() else ""
+    res = read_outputs(cid, out, args, img=img, timed_out=timed_out, oom=oom)
+    try:
+        res["image_id"] = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", img],
+                                         capture_output=True, text=True, timeout=60).stdout.strip()
+    except Exception:
+        pass
+    return res
+
+
+def read_outputs(cid: str, out: pathlib.Path, args, *, img: str = "", timed_out: bool = False, oom: bool = False) -> dict:
+    """What a task's container left in its folder. Files only: a resumed task makes no docker call.
+
+    ``model_patch`` is the capture the container itself vouched for. One it never finished is an
+    infrastructure failure, not a task the agent left without a patch."""
+    def loaded(name: str) -> dict:
+        try:
+            value = json.loads((out / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    patch, problem = run_records.captured_patch(out, {"attempt_id": run_records.attempt_id(out)})
     clog = (out / "container.log").read_text(encoding="utf-8", errors="replace") if (out / "container.log").exists() else ""
+    timed_out = timed_out or clog.startswith("[driver] CONTAINER TIMEOUT\n")
     ilog = (out / "install.log").read_text(encoding="utf-8", errors="replace") if (out / "install.log").exists() else ""
     se = out / "solve_events.jsonl"
     api_net = api_ctx = 0
@@ -621,84 +744,60 @@ def run_instance(cid: str, row: dict, args, api_key: str, seed_settings: pathlib
     _CTX = ("prompt is too long", "input is too long", "context length",
             "maximum context", "context_length", "too many tokens")
     if se.exists():
-        for ln in se.read_text(errors="replace").splitlines():
-            if ln.strip():
-                n_events += 1
-            if '"llm_api_error"' not in ln:
-                continue
-            try:
-                ev = json.loads(ln)
-            except Exception:
-                continue
-            if ev.get("type") != "llm_api_error":
-                continue
-            err = str(ev.get("data", {}).get("error", "")).lower()
-            if any(t in err for t in _CTX):
-                api_ctx += 1
-            else:
-                api_net += 1
-    api_errors = api_net   # gate-relevant count = network transients, not context overflow
+        with se.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if line.strip():
+                    n_events += 1
+                if '"llm_api_error"' not in line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(ev, dict) or ev.get("type") != "llm_api_error":
+                    continue
+                data = ev.get("data", {})
+                if not isinstance(data, dict):
+                    continue
+                err = str(data.get("error", "")).lower()
+                if any(t in err for t in _CTX):
+                    api_ctx += 1
+                else:
+                    api_net += 1
     def grep1(marker: str) -> str:
         for ln in clog.splitlines():
             if marker in ln:
                 return ln.strip()
         return ""
-    infra_reason = ""
+    infra_suspect = "SOLVE_INFRA_SUSPECT" in (clog + "\n" + ilog)
+    infra_reason = "infra_suspect" if infra_suspect else ""
     for line in (clog + "\n" + ilog).splitlines():
         if "SOLVE_INFRA_SUSPECT reason=" in line:
             infra_reason = line.split("SOLVE_INFRA_SUSPECT reason=", 1)[1].split()[0].strip()
             break
-    if not infra_reason and "SOLVE_INFRA_SUSPECT" in (clog + "\n" + ilog):
-        infra_reason = "infra_suspect"
-    selfedit = {}
-    sep = out / "selfedit.json"
-    if sep.exists():
-        try:
-            selfedit = json.loads(sep.read_text(encoding="utf-8"))
-        except Exception:
-            selfedit = {}
-    absorb = {}
-    abp = out / "absorb.json"
-    if abp.exists():
-        try:
-            absorb = json.loads(abp.read_text(encoding="utf-8"))
-        except Exception:
-            absorb = {}
-    attestation = {}
-    atp = out / "seed_attestation.json"
-    if atp.exists():
-        try:
-            attestation = json.loads(atp.read_text(encoding="utf-8"))
-        except Exception:
-            attestation = {}
-    image_id = ""
-    try:
-        image_id = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", img],
-                                  capture_output=True, text=True, timeout=60).stdout.strip()
-    except Exception:
-        pass
+    if problem and n_events >= 2 and not (infra_suspect or timed_out or oom):
+        infra_suspect, infra_reason = True, problem
+    absorb, task_result = loaded("absorb.json"), loaded("solve_result.json")
     res = {"instance_id": cid, "model_name_or_path": args.model_name, "model_patch": patch,
-           "timed_out": timed_out, "api_errors": api_errors, "api_ctx": api_ctx,
-           "oom": oom, "n_events": n_events, "image_ref": img, "image_id": image_id,
-           "infra_suspect": "SOLVE_INFRA_SUSPECT" in (clog + "\n" + ilog),
+           # gate-relevant count = network transients, not context overflow
+           "timed_out": timed_out, "api_errors": api_net, "api_ctx": api_ctx,
+           "oom": oom, "n_events": n_events, "image_ref": img,
+           "infra_suspect": infra_suspect,
            "infra_reason": infra_reason,
            "health_rollback": ("HEALTH_GATE_ROLLBACK" in clog) or ("PRETASK HEALTH-GATE FAILED" in clog),
-           "selfedit": selfedit,
-           "seed_attestation": attestation,
+           "selfedit": loaded("selfedit.json"),
+           "seed_attestation": loaded("seed_attestation.json"),
+           "served_settings": loaded("served_settings.json") or {"available": False},
+           "task_result": task_result,
+           "task": task_receipt(task_result, model=getattr(args, "_benchmark_model", getattr(args, "solve_model", "")),
+                                withheld_tools=getattr(args, "disable_tools", ""), no_web=True),
            "evolution_degraded": bool(absorb.get("degraded")),
            "absorb_reason": str(absorb.get("reason", "")),
            "refl_line": grep1("knowledge files:"),
            "solve_line": grep1("ROOT-RUN patch="),
            "quiet_line": grep1("[pro] evolution:")}
-    if pretask_on:
-        pretask = {}
-        pep = out / "pretask_evolution.json"
-        if pep.exists():
-            try:
-                pretask = json.loads(pep.read_text(encoding="utf-8"))
-            except Exception:
-                pretask = {}
-        res["pretask_evolution"] = pretask
+    if getattr(args, "pretask_evolution", False):
+        res["pretask_evolution"] = loaded("pretask_evolution.json")
     return res
 
 
@@ -722,32 +821,14 @@ def normalize_result(row: dict, cid: str, args) -> dict:
         "quiet_line": "",
         "selfedit": {},
         "seed_attestation": {},
+        "served_settings": {"available": False},
         "evolution_degraded": False,
         "absorb_reason": "",
     }
     return {**defaults, **(row or {})}
 
 
-def resume_result(cid: str, cid_dir: pathlib.Path, model_name: str) -> dict | None:
-    """Rebuild a task result from an already-captured patch WITHOUT touching Docker.
-
-    A prior (possibly teardown-killed) invocation may have left a non-empty
-    ``patch.diff`` for this task. Resuming must NOT re-pull the image or read state
-    via ``docker run`` (that would reintroduce the image-pull stall this hardening
-    removes), so the resume path reads only local files. Returns the result dict, or
-    None when there is no usable captured patch.
-    """
-    p = cid_dir / "patch.diff"
-    try:
-        if not (p.exists() and p.stat().st_size > 0):
-            return None
-        return {"instance_id": cid, "model_name_or_path": model_name,
-                "model_patch": p.read_text(encoding="utf-8", errors="replace")}
-    except OSError:
-        return None
-
-
-def build_timeline_row(order: int, cid: str, res: dict, spent_after: float, flags: list) -> dict:
+def build_timeline_row(order: int, cid: str, res: dict, spent_after: float | None, flags: list) -> dict:
     """Build one timeline.jsonl row.
 
     Persists the infra non-execution markers (`infra_suspect`,
@@ -756,9 +837,10 @@ def build_timeline_row(order: int, cid: str, res: dict, spent_after: float, flag
     LEGIT last-good. Dropping them here would silently re-break that handoff.
     """
     se = res.get("selfedit") or {}
-    return {"order": order, "instance_id": cid, "patch_bytes": len(res["model_patch"]),
+    return {"order": order, "instance_id": cid,
+            "patch_bytes": len(res["model_patch"].encode("utf-8", "replace")),
             "ts": datetime.now(timezone.utc).isoformat(),
-            "spent_after_usd": round(spent_after, 4), "flags": flags,
+            "spent_after_usd": spent_after, "flags": flags,
             "infra_suspect": bool(res.get("infra_suspect")),
             "infra_reason": str(res.get("infra_reason") or ""),
             "secret_opt_in_required": bool(res.get("secret_opt_in_required")),
@@ -770,6 +852,9 @@ def build_timeline_row(order: int, cid: str, res: dict, spent_after: float, flag
             # Provenance of THIS attempt: which agent identity produced the patch (seed stamp /
             # lineage verdict from inside the container), needed to attribute a result.
             "seed_attestation": res.get("seed_attestation") or {},
+            # What that container's own server said it ran on, and what the task's own record proves.
+            "served_settings": res.get("served_settings") or {"available": False},
+            "task_receipt": res.get("task") or {"available": False},
             "commits_added": se.get("commits_added", 0),
             "loc_added": se.get("loc_added", 0), "loc_removed": se.get("loc_removed", 0),
             "tools_added": se.get("tools_added", []), "verdicts": se.get("verdicts", {}),
@@ -780,7 +865,24 @@ def build_timeline_row(order: int, cid: str, res: dict, spent_after: float, flag
             "absorb_reason": res.get("absorb_reason", "")}
 
 
-def main() -> int:
+def served_settings_summary(timeline: list[dict]) -> dict[str, Any]:
+    """Each different set of settings the tasks' own servers reported, and how many tasks reported none.
+
+    The spending cap grows with every task, so it alone does not make two answers different."""
+    answers = [{**seen, **{name: {k: v for k, v in seen[name].items() if k != "TOTAL_BUDGET"}
+                          for name in ("settings", "different_from_fresh") if name in seen}}
+               for row in timeline if (seen := row.get("served_settings") or {}).get("available")]
+    counted: dict[str, dict] = {}
+    for answer in answers:
+        key = json.dumps(answer, sort_keys=True)
+        entry = counted.setdefault(key, {**answer, "task_count": 0})
+        entry["task_count"] += 1
+    return {"observed_tasks": len(answers), "unobserved_tasks": len(timeline) - len(answers),
+            "distinct": list(counted.values())}
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """The command line as the run uses it. ``auto_run`` reads its children's command lines here too."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", default=str(CSV_DEFAULT))
     ap.add_argument("--full-set", action="store_true", help="run the full HF ScaleAI/SWE-bench_Pro test split instead of the CSV order")
@@ -796,7 +898,7 @@ def main() -> int:
                     help="docker --memory cap per instance container (e.g. 8g). Bounds a runaway "
                          "search/process so it OOMs the container cleanly (exit 137) instead of the "
                          "host OOM-killer ambiguously SIGKILLing the worker. Empty string disables.")
-    ap.add_argument("--model-name", default="ouroboros-e1-pro-gpt-5.5")
+    ap.add_argument("--model-name", help="prediction label (default: derived from --solve-model)")
     ap.add_argument("--solve-timeout", type=int, default=4500,
                     help="root task timeout for solving /app.")
     ap.add_argument("--no-hard-timeouts", action="store_true",
@@ -828,7 +930,8 @@ def main() -> int:
                     default="web_search,browse_page,browser_action,analyze_screenshot,vlm_query,view_image,youtube_transcript,claude_code_edit,switch_model",
                     help="comma-separated tools withheld from the solve task. Default disables web/browser/vision "
                          "and youtube transcript lookup, the external coding gateway, and model switching. "
-                         "Drop view_image from the list to allow native inline vision.")
+                         "Drop view_image from the list to allow native inline vision. The tools that bring in "
+                         "outside material or install skills are always withheld: the method forbids the web.")
     ap.add_argument("--absorb-max", type=int, default=1800,
                     help="max wait for absorbed evolution cycle after a task (seconds). Cycle = "
                          "separate evolution task (review triad) plus os.execvpe restart.")
@@ -843,18 +946,28 @@ def main() -> int:
                     help="deprecated alias for --evolution; kept for auto_run compatibility")
     ap.add_argument("--selfimprove-timeout", type=int, default=900,
                     help="deprecated in single-root mode; kept for compatibility")
-    ap.add_argument("--reset-state", action="store_true", help="recreate obo-repo/obo-data volumes (clean X0)")
-    ap.add_argument("--volume-suffix", default="",
-                    help="suffix for obo-repo/obo-data volumes AND container names, e.g. -w1, so parallel "
-                         "workers stay isolated (obo-repo-w1/obo-data-w1). Empty = shared default volumes.")
+    ap.add_argument("--reset-state", action="store_true",
+                    help="recreate obo-repo/obo-data volumes and archive the old results before assigning a new cohort")
+    ap.add_argument("--volume-suffix", default=None,
+                    help="suffix for obo-repo/obo-data volumes AND container names, e.g. -w1 for a parallel worker. "
+                         "Default: a name drawn from --out-dir, so a new folder starts on fresh volumes. "
+                         "Empty = the shared obo-repo/obo-data.")
     ap.add_argument("--allow-dirty-seed", action="store_true",
                     help="record and proceed with an unclean/unidentifiable seed checkout instead "
                          "of refusing (a dirty seed writes a '-dirty' manifest: not submittable)")
     ap.add_argument("--pause-on-api-err", type=int, default=0,
                     help="pause after a task whose api_errors count exceeds N (manual check: transient interruption vs legitimate recovery). -1 disables pausing")
-    args = ap.parse_args()
-    args.self_improve = bool(args.evolution or args.self_improve) and not args.baseline
+    args = ap.parse_args(argv)
+    if args.model_name is None:
+        args.model_name = default_model_label(args.solve_model)
+    args.self_improve = (bool(args.evolution or args.self_improve) and not args.baseline
+                         and args.cadence.strip().lower() != "off")
+    args.disable_tools = with_no_web_tools(args.disable_tools)
+    return args
 
+
+def main() -> int:
+    args = parse_args()
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if not api_key and not os.environ.get("OPENAI_API_KEY", "").strip():
         print("error: neither OPENROUTER_API_KEY nor OPENAI_API_KEY is set", file=sys.stderr); return 2
@@ -867,7 +980,7 @@ def main() -> int:
     # argv and is what admission records; the resolved ids amend it immediately afterwards.
     # (`settings_snapshot` used to be read here too and threaded through `_run_schedule`, which
     # never used it: a pre-admission file read for a dead parameter.)
-    vsuf = (getattr(args, "volume_suffix", "") or "")
+    args.volume_suffix = vsuf = run_volume_suffix(out_dir, args.volume_suffix)
     return _run_schedule(args, out_dir, vsuf, api_key)
 
 
@@ -896,7 +1009,7 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
         require_clean=not args.allow_dirty_seed,
         argv=sys.argv,
         dataset="ScaleAI/SWE-bench_Pro",
-        # The TEMPLATE, which is all that exists at admission time; `derive_run_settings` writes
+        # The TEMPLATE, which is all that exists at admission time; the task loop writes
         # the per-run `_run_settings.json` later. `model_slots` is RE-SNAPSHOTTED from that
         # derived file below — see the comment there: recording the template made the manifest
         # name a model the run never used.
@@ -906,6 +1019,7 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
             "run_root": str(out_dir),
             "predictions": str(out_dir / "predictions.jsonl"),
             "timeline": str(out_dir / "timeline.jsonl"),
+            "ledger": str(out_dir / run_records.LEDGER),
             "manifest": str(manifest_path),
         },
         harness={
@@ -915,6 +1029,12 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
             "cadence": args.cadence,
             "volume_suffix": vsuf,
             "selector": selector,
+            "web_policy": {
+                "solve_task": "tools withheld at admission",
+                "withheld_tools": args.disable_tools.split(","),
+                "container_network": "open",
+                "evolution_tasks": "separate tasks of the product; this list does not reach them",
+            },
         },
         extra={"missing_from_dataset": {"pending": "dataset_loads_after_admission"},
                "outcome": "started"},
@@ -926,36 +1046,29 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
     # The shared finalization seam below rewrites it with the FINAL typed outcome on every exit
     # path, so an unhandled failure can no longer leave the record saying `started`.
     with finalize_run_manifest(manifest_path, manifest, outcome="completed") as final:
-        settings_template = pathlib.Path(args.settings).expanduser()
-        # Capture one profile before discovery. Even an all-resume run needs a valid
-        # fixed-model request; neither parent may treat refusal as a fresh solve.
+        # One profile and one private environment, captured before discovery and used for every task.
+        args = argparse.Namespace(**vars(args), _providers={**provider_environment(), "OPENROUTER_API_KEY": api_key})
         try:
-            template = json.loads(settings_template.read_text(encoding="utf-8"))
-            if not isinstance(template, dict):
-                raise ValueError("benchmark settings must be a JSON object")
-            manifest["available_subagents"] = configured_subagents_snapshot(
-                template, exact_model=args.solve_model, env_overrides=False,
-                review_slots=args.review_slots, review_effort=args.review_effort,
-            )
-            if not args.solve_model.strip():
-                raise ValueError("empty --solve-model")
-        except (OSError, ValueError) as exc:
-            refusal = dict(SETTINGS_REFUSAL)
-            if isinstance(exc, InvalidBenchmarkRoster):
-                refusal["reason"] = "invalid_subagents"
-                print("[pro] invalid OUROBOROS_SUBAGENTS in the settings template", file=sys.stderr)
-            else:
-                print("[pro] check --settings and the nonempty --solve-model pin", file=sys.stderr)
-            final.update(outcome="refused", exit_code=SETTINGS_REFUSED_EXIT, refusal=refusal)
+            _, manifest["available_subagents"], manifest["settings_source"], configuration = requested_run(
+                args, manifest.get("source") or {})
+        except SettingsRefused as refused:
+            print(f"[pro] {refused}", file=sys.stderr)
+            final.update(outcome="refused", exit_code=SETTINGS_REFUSED_EXIT, refusal=refused.refusal)
             return SETTINGS_REFUSED_EXIT
         manifest["harness"]["available_subagents_basis"] = "current_request"
+        args._benchmark_model = configuration["settings"]["OUROBOROS_MODEL"]
         # TASK DISCOVERY, inside the admitted run: the CSV read / dataset download and every way
         # they can fail are now recorded by the finalization seam. The manifest is then AMENDED
         # with the ids the declared selector resolved to.
         order = read_full_order() if args.full_set else read_csv_order(pathlib.Path(args.csv).expanduser())
         ids = order[args.start - 1: args.start - 1 + args.limit]
         print(f"[pro] sequence ({len(ids)}): " + " -> ".join(norm(i)[:40] for i in ids), file=sys.stderr)
-        rows = load_pro_rows(ids)
+        if ids and (twice := run_records.duplicate_assignments(order)):
+            final.update(outcome="refused", exit_code=SETTINGS_REFUSED_EXIT,
+                         refusal={**SETTINGS_REFUSAL, "stage": "selection", "reason": "duplicate_assignments",
+                                  "instance_id": twice[0]})
+            return SETTINGS_REFUSED_EXIT
+        rows = load_pro_rows(ids) if ids else {}
         missing = [i for i in ids if i not in rows]
         if missing:
             print(f"[pro] !! missing from dataset (skip): {missing}", file=sys.stderr)
@@ -974,59 +1087,88 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
                           "refusal": {"stage": "seed_shape", "exit_code": 2,
                                       "reason": refused.reason}})
             return 2
+        # Whose answers lie here is settled before docker is touched: a patch made with another model,
+        # settings, tool list or checkout stops the run instead of entering this one's score.
+        folder = run_records.RunFolder(out_dir, configuration)
+        VREPO, VDATA = "obo-repo" + vsuf, "obo-data" + vsuf
+        volumes_ready = False
+        manifest["harness"]["volumes"] = {"repo": VREPO, "data": VDATA, "fresh": None}
+
+        def read_captured(cid):
+            return read_outputs(cid, run_records.task_folder(out_dir, cid), args,
+                                img=f"{IMG_REPO}:{rows[cid]['dockerhub_tag']}")
+
+        try:
+            if args.reset_state:
+                folder.reset(ids, reset_volumes=True)
+                reset_run_volumes((VREPO, VDATA))
+                manifest["harness"]["volumes"]["fresh"] = True
+                (out_dir / run_records.RESET_PENDING).unlink()
+                reusable = set()
+            else:
+                reusable = folder.open({cid: str(rows[cid].get("base_commit") or "") for cid in ids if cid in rows},
+                                       empty_result=read_captured)
+            folder.assign(ids, missing)
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            if not args.reset_state or not (out_dir / run_records.RESET_PENDING).exists():
+                raise
+            print("[pro] REFUSED: volume reset did not finish; retry --reset-state before resuming.", file=sys.stderr)
+            final.update(outcome="refused", exit_code=2,
+                         refusal={"stage": "volume_reset", "reason": "volume_reset_failed", "exit_code": 2})
+            return 2
+        except run_records.ResultsFromAnotherRun as refused:
+            print(f"[pro] REFUSED: {refused}. The recorded answers were not changed; use a new --out-dir, "
+                  "or move this folder aside.", file=sys.stderr)
+            final.update(outcome="refused", exit_code=SETTINGS_REFUSED_EXIT,
+                         refusal={**refused.refusal, "exit_code": SETTINGS_REFUSED_EXIT})
+            return SETTINGS_REFUSED_EXIT
         # Record the requested model, seat count, effort and template delivery BEFORE
-        # the task loop; the retained finalizer persists them on every exit. If every
-        # selected task resumes from patch.diff,
-        # derive_run_settings() is never called; the old placement inside the solve
-        # branch then left the entire run carrying template/empty actor provenance.
+        # the task loop; the retained finalizer persists them on every exit. When every
+        # selected task resumes, no settings file is written and this stays the record.
         manifest["model_slots"] = single_model_slot_snapshot(
             args.solve_model,
             review_slots=args.review_slots,
             review_effort=args.review_effort,
         )
-        manifest["harness"]["settings_template"] = str(settings_template)
+        manifest["harness"]["settings_template"] = str(pathlib.Path(args.settings).expanduser())
         # The amendments above ride the RETAINED dict: `finalize_run_manifest` writes this same
         # path on every exit path, merging the terminal outcome/exit_code as it goes. Publishing
         # here instead put a pre-merge record — no terminal outcome at all — at the path a
         # reader consumes, and an interruption before context exit left it durable.
         # Enforced for the whole family by launcher_audit Invariant C.
-        ensure_util_image()  # pull the --pull=never utility image once, AFTER admission
-        VREPO, VDATA = "obo-repo" + vsuf, "obo-data" + vsuf
-        if args.reset_state:
-            for v in (VREPO, VDATA):
-                subprocess.run(["docker", "volume", "rm", "-f", v], capture_output=True)
-        for v in (VREPO, VDATA):
-            subprocess.run(["docker", "volume", "create", v], capture_output=True)
-
-        def atomic_write(p: pathlib.Path, text: str) -> None:
-            tmp = p.with_suffix(p.suffix + ".tmp"); tmp.write_text(text, encoding="utf-8"); os.replace(tmp, p)
-
-        preds, timeline = [], []
+        timeline: list[dict] = []
 
         def persist() -> None:
-            atomic_write(out_dir / "timeline.jsonl", "\n".join(json.dumps(t, ensure_ascii=False) for t in timeline) + "\n")
-            atomic_write(out_dir / "predictions.jsonl", "\n".join(json.dumps(p, ensure_ascii=False) for p in preds) + ("\n" if preds else ""))
+            run_records.write_rows(out_dir / "timeline.jsonl", timeline)
 
         for i, cid in enumerate([c for c in ids if c in rows], 1):
             row = rows[cid]
             img = f"{IMG_REPO}:{row['dockerhub_tag']}"
-            cid_dir = out_dir / cid.replace("/", "_")
-            # Resume: a prior (possibly teardown-killed) invocation already captured a
-            # patch for this task. Reconstruct the record from disk with NO Docker calls
-            # (no image pull, no state read) and continue. Skipped under --reset-state,
-            # which wants a clean fresh solve.
-            rr = None if args.reset_state else resume_result(cid, cid_dir, args.model_name)
-            if rr is not None:
-                res = normalize_result(rr, cid, args)
-                if res["model_patch"].strip():
-                    preds.append({k: res[k] for k in ("instance_id", "model_name_or_path", "model_patch")})
-                # spent_after is unknown on resume; recording 0.0 avoids a docker state read.
-                timeline.append({**build_timeline_row(i, cid, res, 0.0, ["RESUME"]),
-                                 "original_review_pool": "unknown"})
-                persist()
-                print(f"[pro] RESUME task {i}/{len(ids)}: {norm(cid)[:50]} patch.diff exists "
-                      f"({len(res['model_patch'])}B), skipped re-solve (no docker)", file=sys.stderr)
-                continue
+            cid_dir = run_records.task_folder(out_dir, cid)
+            # Resume: an earlier (possibly teardown-killed) invocation of this same run left the
+            # answer. The record is rebuilt from local files with no docker call.
+            if cid in reusable:
+                res = normalize_result(read_captured(cid), cid, args)
+                settled = folder.rows[cid]["status"] in ("completed", "empty_patch")
+                if settled or not res["infra_suspect"]:
+                    if settled:
+                        res = {**res, "model_patch": folder.predictions.get(cid, {}).get("model_patch", ""), "infra_suspect": False,
+                               "infra_reason": "", "task": folder.rows[cid]["details"]["task_receipt"]}
+                    else:
+                        folder.finish(cid, res)
+                    timeline.append({**build_timeline_row(i, cid, res, None, ["RESUME"]),
+                                     "original_review_pool": "unknown"})
+                    persist()
+                    print(f"[pro] RESUME task {i}/{len(ids)}: {norm(cid)[:50]} recorded answer "
+                          f"({timeline[-1]['patch_bytes']}B), skipped re-solve (no docker)", file=sys.stderr)
+                    continue
+            if not volumes_ready:
+                ensure_util_image()
+                if not args.reset_state:
+                    manifest["harness"]["volumes"]["fresh"] = not any(volume_exists(volume) for volume in (VREPO, VDATA))
+                    for volume in (VREPO, VDATA):
+                        subprocess.run(["docker", "volume", "create", volume], capture_output=True, check=True)
+                volumes_ready = True
             docker_pull_if_missing(img)
             # v6.74.0 (C4): read the CUMULATIVE ledger spend on the FIRST task of the
             # invocation too. auto_run drives run_pro per-task (--limit 1, i always 1),
@@ -1036,15 +1178,18 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
             # (shard_07: task 1 spent $47.38 of a $50 "total"). ensure_util_image()
             # already guarantees the utility image this read needs.
             spent = read_spent_usd(VDATA)
+            if spent is None:
+                print("[pro] STOP: cannot read cumulative spend; no new task started", file=sys.stderr)
+                final.update(outcome="stopped_early", exit_code=2, stop_reason=BUDGET_UNOBSERVED)
+                break
             if spent >= args.total_budget:
-                print(f"[pro] STOP: budget ${args.total_budget} exhausted (spent ${spent:.2f})", file=sys.stderr); break
+                print(f"[pro] STOP: budget ${args.total_budget} exhausted (spent ${spent:.2f})", file=sys.stderr)
+                final.update(outcome="stopped_early", exit_code=BUDGET_EXHAUSTED_EXIT, stop_reason=BUDGET_EXHAUSTED)
+                break
             task_total = min(args.total_budget, spent + args.per_task_cost)
-            seed = derive_run_settings(template, out_dir, args.solve_model, task_total, args.per_task_cost,
-                                       post_task_evolution=args.self_improve, cadence=args.cadence,
-                                       review_slots=args.review_slots, review_effort=args.review_effort,
-                                       runtime_mode=args.runtime_mode, image_input_mode=args.image_input_mode)
+            seed = _write_settings(out_dir, {**configuration["settings"], "TOTAL_BUDGET": task_total})
             # THE MANIFEST MUST NAME THE MODEL THAT RAN. `model_slot_snapshot` was given
-            # `--settings` — the TEMPLATE — but `derive_run_settings` has just applied
+            # `--settings` — the TEMPLATE — but the admitted document applies
             # `pin_single_model(--solve-model)` on top of it, so a run genuinely executed on
             # gpt-5.5 shipped a manifest naming the template's sonnet-4.5, with nothing in the
             # artefact to contradict an auditor who believed it (found by the live SWE-Pro
@@ -1057,22 +1202,21 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
             )
             manifest["harness"]["settings_derived"] = str(seed)
             print(f"\n[pro] === task {i}/{len(ids)}: {norm(cid)[:50]} === spent=${spent:.2f} cap=${task_total:.2f} lang={row.get('repo_language')}", file=sys.stderr)
+            folder.begin(cid, str(row.get("base_commit") or ""))
             res = normalize_result(run_instance(cid, row, args, api_key, seed, task_total), cid, args)
-            if res["model_patch"].strip():
-                preds.append({k: res[k] for k in ("instance_id", "model_name_or_path", "model_patch")})
+            folder.finish(cid, res)
             flags = [f for f, on in (("TIMEOUT", res["timed_out"]), ("INFRA", res["infra_suspect"]),
                                      ("ROLLBACK", res["health_rollback"])) if on]
-            # EARLY persist BEFORE the teardown. The patch is already captured inside
-            # run_instance (read from /out/patch.diff before the container exits). The
+            # EARLY persist BEFORE the teardown: the patch is already captured and recorded. The
             # teardown below — dump_state, then the NEXT task's image pull — can hang for
             # hours on a loaded docker daemon (colima). If the orchestrator kills a
             # teardown-hung run, this record is already on disk, so auto_run sees a LEGIT
             # task (timeline row exists) instead of a phantom failure it re-pulls and
             # re-solves. The post-teardown write below corrects spent_after.
-            timeline.append(build_timeline_row(i, cid, res, spent, flags))   # provisional spend
+            timeline.append(build_timeline_row(i, cid, res, None, flags))   # result durable; post-task spend not read yet
             persist()
-            # CAMPAIGN-fatal provenance refusal, decided by the SHARED authority both drivers
-            # consume. These reasons are properties of the volume plus the mounted seed, so every
+            # CAMPAIGN-fatal refusal, decided by the authority both drivers consume. These
+            # reasons are properties of the volume, the mounted seed and the settings, so every
             # remaining task would refuse identically: continuing appended one INFRA row per task
             # and still returned 0 with `outcome: completed`, i.e. a zero headline reported as
             # success. `auto_run` already stopped its shard on exactly this set; a DIRECT run_pro
@@ -1081,24 +1225,34 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
             # dump_state / read_spent_usd: the volume archival below can hang for hours on a loaded
             # daemon, which would strand the promised refusal and exit code instead of recording it.
             fatal_reason = str(res.get("infra_reason") or "")
-            if fatal_reason in CAMPAIGN_FATAL_PROVENANCE_REASONS:
+            if fatal_reason in FATAL_REASONS:
+                served = fatal_reason == SETTINGS_MISMATCH
                 print(f"[pro] FATAL: provenance refusal reason={fatal_reason} on task {i} "
                       f"({norm(cid)[:46]}); stopping the schedule instead of refusing every "
-                      f"remaining task. Fix the volume/seed, or set {ALLOW_EVOLVED_VOLUME_ENV}=1 "
-                      "to run against a deliberately evolved volume and record it.",
+                      "remaining task. " + (
+                          "served_settings.json names the mismatch. For old web-capable skills use a new "
+                          "--volume-suffix to restart evolved state and keep answers, or --reset-state to solve again." if served else
+                          "Use a fresh volume or --reset-state; this data root has no benchmark ownership witness."
+                          if fatal_reason == DATA_ROOT_UNPROVEN else
+                          f"Fix the volume/seed, or set {ALLOW_EVOLVED_VOLUME_ENV}=1 "
+                          "to run against a deliberately evolved volume and record it."),
                       file=sys.stderr)
                 final.update({
                     "outcome": "refused",
                     "exit_code": 2,
-                    "refusal": {"stage": "volume_provenance", "exit_code": 2,
-                                "reason": fatal_reason, "task_index": i, "instance_id": cid},
+                    "refusal": {"stage": "served_settings" if served else "volume_provenance", "exit_code": 2,
+                                "reason": fatal_reason, "task_index": i, "instance_id": cid,
+                                **({"refused": res["served_settings"].get("refuse", [])} if served else {})},
                 })
                 break
             dump_state(cid_dir, VREPO, VDATA, vsuf)
+            # Unreadable here stops nothing: the next task reads it again and does not start without it.
             spent_after = read_spent_usd(VDATA)
             timeline[-1] = build_timeline_row(i, cid, res, spent_after, flags)   # accurate spend
+            patch_bytes = timeline[-1]["patch_bytes"]
             se = res.get("selfedit") or {}
-            print(f"[pro] {norm(cid)[:50]}: patch={len(res['model_patch'])}B spent=${spent_after:.2f} api_err={res['api_errors']} ctx_err={res['api_ctx']} {' '.join(flags) or 'ok'}", file=sys.stderr)
+            shown_spend = f"${spent_after:.2f}" if spent_after is not None else "unknown"
+            print(f"[pro] {norm(cid)[:50]}: patch={patch_bytes}B spent={shown_spend} api_err={res['api_errors']} ctx_err={res['api_ctx']} {' '.join(flags) or 'ok'}", file=sys.stderr)
             if args.pretask_evolution:
                 pe = res.get("pretask_evolution") or {}
                 print(f"[pro]    pretask-evolution: absorbed={pe.get('absorbed', False)} cycles={pe.get('cycles_after', 0)} "
@@ -1112,17 +1266,23 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
             print(f"[pro]    dump: data={'OK' if (cid_dir/'obo-data.tgz').exists() else 'NO'} repo={'OK' if (cid_dir/'obo-repo.tgz').exists() else 'NO'}", file=sys.stderr)
             persist()
             if args.pause_on_api_err >= 0 and res["api_errors"] > args.pause_on_api_err:
+                final.update(outcome="stopped_early", stop_reason="api_error_pause")
                 print(f"\n[pro] ⏸ PAUSED_API_ERR: task {i} ({norm(cid)[:46]}) api_errors={res['api_errors']} > {args.pause_on_api_err}, "
-                      f"patch={len(res['model_patch'])}B", file=sys.stderr)
+                      f"patch={patch_bytes}B", file=sys.stderr)
                 print("[pro]    MANUAL CHECK: legitimate recovery (real patch, events appended) or transient interruption (0B/few edits).", file=sys.stderr)
-                print(f"[pro]    post-task dump saved in {cid.replace('/','_')}/. Rerun this task by restoring volumes to the previous dump and using --start {args.start + i - 1}.", file=sys.stderr)
+                print("[pro]    Keep the current data volume. Restoring an earlier data dump would erase spend.", file=sys.stderr)
                 break
 
         manifest["extra"].update({
             "task_count": len(timeline),
-            "prediction_count": len(preds),
+            "prediction_count": len(folder.predictions),
+            "assigned_count": len(folder.rows),
+            "not_run_count": sum(row["status"] == "not_attempted" for row in folder.rows.values()),
+            "task_statuses": run_records.status_counts(folder.rows),
+            "served_settings": served_settings_summary(timeline),
         })
-        print(f"\n[pro] done. tasks={len(timeline)} predictions={len(preds)} -> {out_dir/'predictions.jsonl'}", file=sys.stderr)
+        print(f"\n[pro] done. tasks={len(timeline)} predictions={len(folder.predictions)} "
+              f"assigned={len(folder.rows)} -> {out_dir/'predictions.jsonl'}", file=sys.stderr)
         # The seam's mapping carries the exit status through loop exit: a `break` that stopped the
         # schedule (a campaign-fatal provenance refusal) must not be reported as success. Normal
         # completion leaves the default 0.

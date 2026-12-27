@@ -1,6 +1,6 @@
 # The user guide
 
-Published at <https://ouroboros-agent.ai/guide/> (English) and <https://ouroboros-agent.ai/guide/ru/> (Russian). A wall of cards; a card opens into a lesson whose steps show the real interface.
+Published at <https://ouroboros-agent.ai/guide/> (English) and <https://ouroboros-agent.ai/guide/ru/> (Russian). A wall of cards; a card opens into a lesson whose steps show the real interface. Every lesson is also a page of its own, `/guide/<lesson>/` and `/guide/ru/<lesson>/`: without JavaScript it reads in the same words, without the pictures, and it opens the language it names. Only `/guide/` sends a reader of Russian on to `/guide/ru/`. The older address `/guide/#/<lesson>` leads to the lesson too.
 
 | What | Where |
 | --- | --- |
@@ -10,17 +10,17 @@ Published at <https://ouroboros-agent.ai/guide/> (English) and <https://ouroboro
 | Which picture each step and card shows | `site/src/guide/visuals.js` |
 | The pictures: frozen screens of the interface | `site/public/guide/scenes/`, listed in `site/src/guide/scenes.index.json` |
 | How each of them is taken | `site/guide/screens/`, by `site/scripts/screens/take.py` |
-| The page itself | `site/src/guide/*.js`, `guide.css`; `site/scripts/guide-html.mjs` writes the words into the HTML |
+| The page itself | `site/src/guide/*.js`, `guide.css`; `site/scripts/guide-html.mjs` writes the words into the HTML and makes the lesson pages |
 
 ## A lesson file
 
-`name` and `sub` stand on the card, `what` is the definition under the title, `min` the minutes it takes, `need` what the reader must have, `when` when it helps, `table` a comparison. `steps` are `{t, p}`, a title and its text, with an optional `list` of parts (numbered if the picture has marks for them) and `extra` for an optional step. `know` is "Good to know", `fix` are `{q, a}` for "If it does not work", `rel` the related lessons, `keys` extra words for the search. `example` marks a scenario.
+`name` and `sub` stand on the card, `what` is the definition under the title, `min` the minutes it takes, `need` what the reader must have, `when` when it helps, `table` a comparison. `steps` are `{t, p}`, a title and its text, with an optional `list` of parts (numbered if the picture has marks for them) and `extra` for an optional step. `know` is "Good to know", `fix` are `{q, a}` for "If it does not work", `rel` the related lessons, `keys` extra words for the search. `example` marks a scenario. Keep each lesson's `id` and filename stable. Renaming them breaks links to both language versions.
 
 ## Change a text
 
 1. Edit the lesson's JSON. Every text is a `[Russian, English]` pair: change both.
    `` `Name` `` marks a control exactly as the interface spells it, `[[lesson|words]]` links to another lesson.
-2. `pnpm --dir site build`, then commit `site/` and `docs/` together. The tests below notice a forgotten build of words and pictures; one of the page's own code stays unnoticed until CI builds the site again, before a release or on request.
+2. `pnpm --dir site build`, then commit `site/` and `docs/` together. A new lesson also takes its two `<url>` entries in `site/public/sitemap.xml`; the tests name a missing one. The tests below notice a forgotten build of words and pictures; one of the page's own code stays unnoticed until CI builds the site again, before a release or on request.
 3. `python scripts/run_tests.py tests/test_public_site_guide.py tests/test_public_site_metadata.py`
 
 Write as a manual does: what the thing is, then what to press. One step is one action and its picture.

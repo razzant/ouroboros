@@ -358,8 +358,10 @@ def test_fast_headers_preserve_other_beta_intent():
 
 def test_quota_reentry_keeps_captured_preference_and_same_owner(transport, monkeypatch):
     from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
+    from ouroboros.task_results import write_task_result
 
     root, _client, _sent = transport
+    write_task_result(root, "processing", "running")
     seen = []
     monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "fast")
 
@@ -373,7 +375,7 @@ def test_quota_reentry_keeps_captured_preference_and_same_owner(transport, monke
 
     wrapped = model_wait.model_waitable(invoke)
     with model_wait.task_model_wait_scope(task={"id": "processing"}, drive_root=root,
-            event_queue=None, worker_slot_held=False, owner_control=lambda: None) as owner:
+                                          event_queue=None, worker_slot_held=False) as owner:
         def wait(llm, error, values, *args):
             monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "standard")
             assert model_wait.current_model_wait() is owner

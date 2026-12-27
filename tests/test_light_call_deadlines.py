@@ -814,9 +814,9 @@ PIXEL = ("data:image/png;base64,"
 @pytest.mark.parametrize("image", [True, False], ids=["captioned", "text_only"])
 def test_a_send_time_caption_refused_at_its_window_ends_mains_round_as_mains_own_send_does(call_env, monkeypatch,
                                                                                           image):
-    """Captions are made only while Main prepares its own send, whose window is the same deadline − grace. So a
-    caption refused there costs nothing Main's own refusal does not: both rounds end in the same interruption,
-    and neither sends. Without the caption's bound that round still ended so, after a late paid caption."""
+    """The same cutoff refuses either physical request. If it is spent while preparing a caption, Main has no
+    attempt of its own yet and returns the reserve outcome for finalization. The text-only control spends it
+    after reserving Main's own physical request, so its typed interruption still reaches the caller."""
     from ouroboros.task_results import write_task_result
 
     write_task_result(call_env.root, "main", "running", root_task_id="main")  # the owner's Pause authority
@@ -829,16 +829,23 @@ def test_a_send_time_caption_refused_at_its_window_ends_mains_round_as_mains_own
     content = [{"type": "text", "text": "What is on the picture?"},
                *([{"type": "image_url", "image_url": {"url": PIXEL}}] if image else [])]
     task = {"id": "main", "root_task_id": "main", "deadline_at": at(300)}
+    usage = {}
+    end = contextlib.nullcontext() if image else pytest.raises(model_wait.ModelWaitInterrupted)
     with ua.usage_scope(ua.UsageScope(drive_root=call_env.root, task_id="main", root_task_id="main")), \
             model_wait.task_model_wait_scope(task=task, drive_root=call_env.root, event_queue=None,
                                              worker_slot_held=False), \
-            pytest.raises(model_wait.ModelWaitInterrupted) as interrupted:
-        loop_llm_call.call_llm_with_retry(
+            end as interrupted:
+        outcome = loop_llm_call.call_llm_with_retry(
             call_env.client, [{"role": "user", "content": content}], "openai-compatible::unseen-light", None,
-            "medium", 1, call_env.root / "logs", "main", 1, None, {}, "task",
+            "medium", 1, call_env.root / "logs", "main", 1, None, usage, "task",
             deadline_ts=300.0, transport_reserve_sec=120.0)
-    assert interrupted.value.control_reason == "deadline"
+    if image:
+        assert outcome == (None, None)
+        assert usage["reason_code"] == usage["_last_llm_error_kind"] == "deadline_exhausted"
+    else:
+        assert interrupted.value.control_reason == "deadline"
     assert (timeouts, call_env.sends) == ([], [])
+    assert [row["state"] for row in ledger_rows(call_env.root)] == ["released"]
 
 
 def accepted_operation(call_env, monkeypatch, *, done_at, lose="", stop_at=None):

@@ -299,7 +299,13 @@ def _end_wait_under_pause() -> None:
 def engine_wait_turn(started: float, noted: float | None, code: str, server_engine: str = "") -> float | None:
     """One more turn of a call's wait for its Claudexor engine, nothing of it sent: Pause ends the wait, and the work
     is told of a live process at work on that engine after the first turn, of any other silence after a note interval."""
-    _end_wait_under_pause()
+    from ouroboros.llm_attempt import _PhysicalSendNotStarted
+    from ouroboros.store import StoreBusy
+
+    try:
+        _end_wait_under_pause()
+    except StoreBusy as error:
+        raise _PhysicalSendNotStarted("owner_launch_authority_unavailable") from error
     engine = f"Claudexor engine on {server_engine}" if server_engine else "local Claudexor engine"
     work = {"runtime_install_in_progress": "being installed", "daemon_starting": "still starting",
             "daemon_recovery_only": "still starting"}.get(code)
