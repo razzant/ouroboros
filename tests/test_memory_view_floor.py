@@ -420,9 +420,9 @@ def test_whatever_else_a_start_holds_no_message_of_my_humans_it_could_hold_whole
         margin = low + rng.randrange(200, 9_000)
         level = mf.fit_memory_view(snapshot, frame(margin, margin + rng.choice((0, 3_000, 20_000))))
 
-        def holds(count):  # all of the room, the newest of them whole beside the shortest form of everything else
+        def holds(count):  # all of the room, the newest of them whole beside the shortest form of all that yields before them
             held = {word["id"] for word in words[:count]}
-            left = tuple(ident for ident in short["F7"] if ident.removeprefix("bare:") not in held)
+            left = tuple(ident for ident in short["F7"] if ident.removeprefix("bare:") not in held and not ident.startswith(("row:", "quote:")))
             return tokens(snapshot, mv.FloorLevel(tuple(
                 (step, left if step == "F7" else ids) for step, ids in least.addressed if step != "F7" or left))) <= margin
         count = len(words) if holds(len(words)) else next(n for n in range(len(words)) if not holds(n + 1))
