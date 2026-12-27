@@ -595,13 +595,13 @@ document.addEventListener('click', (event) => {
     setMobileDrawerOpen(!navState.mobileDrawerOpen);
 });
 // Save before a navigation control takes focus or its drawer makes the current room inert. An ordinary press is left
-// to the selection's dismissal (selection_lifecycle.js): the owner's click ends the selection, but not a click on a
-// place's icon, whose window leaves the rooms as they were.
-let iconPressed = false;
+// to the selection's dismissal (selection_lifecycle.js): the owner's click ends the selection, but not a click on the way
+// into a place (its icon, ☰ before it, the budget), whose window leaves the rooms as they were.
+let placePressed = false;
 document.addEventListener('pointerdown', (event) => {
-    const control = event.target.closest('[data-mobile-nav-toggle], [data-nav-page], [data-project-id], #project-panel-close');
-    iconPressed = Boolean(control?.matches('[data-nav-page]:not([data-nav-page="chat"])'));
-    if (!control || (ordinaryPress(event) && !iconPressed)) return;
+    const control = event.target.closest('[data-mobile-nav-toggle], [data-nav-page], [data-project-id], #project-panel-close, .chat-budget-pill');
+    placePressed = Boolean(control?.matches('[data-nav-page]:not([data-nav-page="chat"]), [data-mobile-nav-toggle], .chat-budget-pill'));
+    if (!control || (ordinaryPress(event) && !placePressed)) return;
     for (const room of roomsOnScreen()) rooms.rememberSelection(room);
 }, { capture: true, passive: true });
 navDrawerBackdrop?.addEventListener('click', () => setMobileDrawerOpen(false));
@@ -1589,7 +1589,7 @@ installAltMenuSuppression();
 installDesktopShellLinkInterceptor();
 // Selection dismissal is document-wide; install it with other shell-level listeners,
 // not per-room chat instances, so closing a Project room cannot remove Main's behavior.
-bindDocumentSelectionDismissal(document, { onPress: () => { if (!iconPressed) rooms.forgetShownSelections([mainChat]); } });
+bindDocumentSelectionDismissal(document, { onPress: () => { if (!placePressed) rooms.forgetShownSelections([mainChat]); } });
 // Every strip (.ui-segment-group) on every page gets the one travelling fill, wherever its markup came from.
 watchSegmentFills(document.body);
 

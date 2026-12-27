@@ -68,3 +68,23 @@ test('a room under setup earns no read, and the shell is asked of the cover it h
     up = false;
     assert.equal(context.isReadExposed(page), true);
 });
+
+test('every way into a place keeps the words marked in the room; another press ends them', () => {
+    const block = (start) => { const from = source.indexOf(`\n${start}`); return source.slice(from + 1, source.indexOf('\n', source.indexOf('}, { capture: true', from))); };
+    const line = source.match(/^bindDocumentSelectionDismissal\(.*$/m)[0];
+    const kept = [], ended = [], room = {};
+    let press, dismissed;
+    const context = vm.createContext({ document: { addEventListener: (_type, run) => { press = run; } }, roomsOnScreen: () => [room], mainChat: room,
+        ordinaryPress: ({ pointerType }) => pointerType === 'mouse', bindDocumentSelectionDismissal: (_doc, { onPress }) => { dismissed = onPress; },
+        rooms: { rememberSelection: (each) => kept.push(each), forgetShownSelections: () => ended.push(1) } });
+    vm.runInContext(`${block('let placePressed')}\n${line}`, context);
+    for (const [selector, pointerType, keeps] of [
+        ['[data-nav-page="settings"]', 'mouse', true], ['[data-mobile-nav-toggle]', 'mouse', true], ['.chat-budget-pill', 'mouse', true],
+        ['[data-mobile-nav-toggle]', 'touch', true], ['[data-nav-page="chat"]', 'mouse', false], ['[data-project-id]', 'mouse', false]]) {
+        const names = selector.startsWith('[data-nav-page') ? ['[data-nav-page]'] : [selector];
+        const control = { matches: (asked) => asked.split(', ').some((each) => (each.includes(':not(') ? selector === '[data-nav-page="settings"]' : names.includes(each))) };
+        press({ pointerType, target: { closest: (asked) => (asked.split(', ').some((each) => names.includes(each)) ? control : null) } });
+        if (pointerType === 'mouse') dismissed();
+        assert.deepEqual([kept.splice(0).length, ended.splice(0).length], keeps ? [1, 0] : [0, 1], `${selector} by ${pointerType}`);
+    }
+});
