@@ -181,13 +181,13 @@ def test_the_witness_ends_setup_only_through_the_frames_own_message(qualifier, t
     harness = r'''
 const vm = require('node:vm'), assert = require('node:assert/strict');
 const box = {width:900,height:700,top:0,left:0,bottom:700,right:900}, sent = [], posted = [];
-let receipt = {};
+let receipt = {}, next = null;
 const api = {shell_info:async () => assert.fail('Main is not reported under setup'), open_external_url() {}};
 const parent = {pywebview:{api}, postMessage:(...args) => posted.push(args)};
 const inside = vm.createContext({parent, location:{href:'http://127.0.0.1:1234/onboarding', origin:'http://127.0.0.1:1234'}});
 inside.Function = vm.runInContext('Function', inside);
 const frame = {getBoundingClientRect:() => box, contentWindow:inside,
-    contentDocument:{readyState:'complete', body:{innerText:'Welcome'}}};
+    contentDocument:{readyState:'complete', body:{innerText:'Welcome'}, querySelector:selector => selector === '#next-btn' ? next : null}};
 const context = {
     document: {readyState:'complete', title:'Ouroboros', body:{innerText:''}, fonts:{ready:Promise.resolve()},
         querySelector: selector => selector === '#onboarding-overlay iframe' ? frame : selector === '#onboarding-overlay' ? {} : null},
@@ -201,6 +201,9 @@ vm.runInNewContext(SCRIPT, context);
 (async () => {
     await context.tick(); assert.equal(sent.length,0); // the bridge has not arrived yet
     context.window.pywebview = parent.pywebview;
+    for (let i = 0; i < 3; i += 1) await context.tick();
+    assert.equal(sent.length,0); // a heading alone: the wizard's module never ran
+    next = {innerText:'Continue', getBoundingClientRect:() => box};
     for (let i = 0; i < 3; i += 1) await context.tick();
     assert.equal(sent.length,1); assert.equal(sent[0].setup_visible,true); assert.equal(sent[0].parent_bridge,'function');
     assert.equal(sent[0].setup_href,'http://127.0.0.1:1234/onboarding'); assert.equal(sent[0].nonce,'nonce');

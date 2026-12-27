@@ -140,7 +140,8 @@ def install_witness(page, receiver_port, nonce, evidence):
         let busy = false, told = false, handed = false;
         async function setup(frame) {
             const page = frame.contentDocument;
-            if (handed || page?.readyState !== 'complete' || !visible(frame, page.body.innerText)) return;
+            // The wizard's own control: the page's static heading stands also when its module never ran.
+            if (handed || page?.readyState !== 'complete' || !visible(frame, 'frame') || !visible(page.querySelector('#next-btn'))) return;
             if (!told) {
                 await painted();
                 await tell({setup_visible:true, setup_href:frame.contentWindow.location.href,
