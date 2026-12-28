@@ -1,13 +1,12 @@
-"""Settings and Extensions in one app, at a desk width and a phone width (docs/DESIGN.md §10 "A section with pages",
-"Settings"; web/modules/extensions.js, settings.js, section_levels.js).
+"""Extensions as a page of Settings, at a desk width and a phone width (docs/DESIGN.md §10 "A section with pages",
+"Settings"; web/modules/settings.js, section_levels.js, settings_pages.js).
 
-The routes the owner takes between the two sections, on the real modules: Settings' one door to Extensions and the
-names it answers to (Skills, Tools, MCP servers); an old Settings address (a search result on MCP servers) that opens
-its page in Extensions at its row, with Back to the Settings page it was pressed on; Back inside Extensions to the
-control that opened a level; a page asked for from Main with its own return; an
-explicit `ouro:open-skills` request over the page this device last left the section on; a server's revealed
-credential put away when Extensions is left; and a skill form's read that lands after the owner left, which draws
-nothing until the form is shown again. Settings' own landing stands as before the shared levels (Models the first time).
+The routes the owner takes, on the real modules: the list's one row and the names it answers to (Skills, Tools, MCP
+servers); an old address, a search result or a room's button, which opens its page over the pages it belongs to; Back,
+Escape and the browser's Back, one page at a time, to the control that opened it, also after the window changed its
+width; a page put away with the window and shown again by the icon as it was left, its revealed credential put away; a
+form left for another page and found again with its words; and a form's read that lands after the owner left, which draws
+nothing until the form is shown again.
 
 Settings' levels, Escape, browser Back and field commits: tests/test_settings_shell_browser.py; Settings' home and
 search: tests/test_settings_home_browser.py; a covered or hidden form's late read in isolation:
@@ -22,15 +21,14 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests._room_browser_shared import _nav
-from tests.settings_browser_helpers import HOME, open_settings, search_settings, settings_page, top_path
-from tests.settings_section_helpers import header_back, lead_name
+from tests.settings_browser_helpers import HOME, SETTINGS, open_settings, search_settings, settings_page, top_path
+from tests.settings_section_helpers import EXTENSIONS_ROW, header_back, lead_name
 from tests.ui_way_out import assert_shared_close
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
 
-EXTENSIONS = "#page-skills"
-LAST_PAGE = "() => localStorage.getItem('ouroboros.extensions.last-page')"
+LAST_PAGE = "() => localStorage.getItem('ouroboros.settings.last-page')"
 SECRET = "Bearer synthetic-extensions-route-0001"
 SKILLS = {"skills": [dict(name="gate_skill", description="An installed skill with a form.", enabled=True, loaded=True,
                           live_loaded=True, type="extension", review_status="clean", review_gate={"executable_review": True},
@@ -41,6 +39,22 @@ SKILLS = {"skills": [dict(name="gate_skill", description="An installed skill wit
 SERVER = dict(id="docs", name="Docs", enabled=True, transport="streamable_http", url="https://docs.example.test/mcp",
               auth_header="Authorization", auth_token="Bearer ...", auth_configured=True)
 SIZES = [(1360, 900), (390, 844)]
+
+
+def _row(page, path):
+    """The row of Extensions that opens `path` over it."""
+    return page.locator(f'{SETTINGS} [data-extensions-open="{path}"]')
+
+
+def _goes(page, method):
+    """One step back, by the header's Back, Escape or the browser's own Back."""
+    if method == "button":
+        header_back(page).click()
+    elif method == "escape":
+        page.keyboard.press("Escape")
+    else:
+        page.wait_for_function("() => window.__ouroLayers.historyArmed()")
+        page.go_back()
 
 
 def _page(ui, width, height):
@@ -64,89 +78,84 @@ def _page(ui, width, height):
 
 
 @pytest.mark.parametrize("width,height", SIZES, ids=["desk", "phone"])
-def test_settings_and_extensions_lead_to_each_other_and_back(subscription_ui, width, height):
+def test_extensions_is_a_page_of_settings_by_every_name_and_address_it_had(subscription_ui, width, height):
     ui = subscription_ui
     page, _reveals = _page(ui, width, height)
     wide = width >= 720
     page.goto(ui["url"] + "/#settings")
     page.locator(HOME).wait_for(state="visible")
-    # Settings' own landing, as before the levels it shares with Extensions: Models the first time beside the list.
+    # Settings' own landing: Models the first time beside the list.
     if wide:
         settings_page(page, "models").wait_for(state="visible")
     assert top_path(page) == ("models" if wide else "")
 
-    # One door to Extensions, found by the names the Skills and Tools rows had; a row of a page that moved says where
-    # it lives now.
+    # One row, found by the names the Skills and Tools rows had; a row of a page deep in it says the way there.
     for words in ("Skills", "Tools", "MCP servers"):
         assert "home:skills" in search_settings(page, words), words
     assert "MCP_ENABLED" in search_settings(page, "Use MCP servers")
     where = page.locator(f'{HOME} [data-settings-result="MCP_ENABLED"] [data-settings-answer]').inner_text().strip()
     assert where == "Extensions › MCP servers"
     search_settings(page, "")
-    door = page.locator(f'{HOME} [data-settings-open="page:skills"]')
-    assert door.locator(".settings-door-title").inner_text().strip() == "Extensions"
+    row = page.locator(EXTENSIONS_ROW)
+    assert row.locator(".settings-door-title").inner_text().strip() == "Extensions"
 
-    # The door: Extensions with Back to Settings. Two panes: beside the page last opened (Skills the first time);
-    # one column: the list alone, Back where ☰ stood.
-    before = top_path(page)
+    # The row opens its page in the pane beside the list, which marks it; alone on a phone, with Back where ☰ stood. No
+    # other place is shown for it.
     page.evaluate("""() => {
         window.testPageLandings = [];
-        window.addEventListener('ouro:page-shown', ({detail}) => window.testPageLandings.push([detail.page, detail.reveal]));
+        window.addEventListener('ouro:page-shown', ({detail}) => window.testPageLandings.push(detail.page));
     }""")
-    door.click()
-    page.locator(EXTENSIONS).wait_for(state="visible")
-    if wide:
-        page.locator(f'{EXTENSIONS} [data-extensions-open="installed"][aria-current="page"]').wait_for()
-        back = header_back(page)
-    else:
-        page.locator(f"{EXTENSIONS} [data-extensions-rail]").wait_for(state="visible")
-        back = header_back(page)
-    assert back.is_visible() and back.get_attribute("aria-label") == "Back to Settings"
+    row.click()
+    settings_page(page, "extensions").wait_for(state="visible")
+    assert (top_path(page), lead_name(page)) == ("extensions", "Extensions")
     setup_browser.capture(page, f"extensions-from-settings-{width}x{height}")
-    back.click()
-    page.locator(HOME).wait_for(state="visible")
-    assert top_path(page) == before, "Back returns to the Settings page the door stood on"
-    assert page.evaluate("window.testPageLandings") == [["skills", False], ["settings", True]]
+    if wide:
+        assert row.get_attribute("aria-current") == "page" and header_back(page).count() == 0
+    else:
+        assert header_back(page).get_attribute("aria-label") == "Back to Settings"
+        header_back(page).click()
+        page.wait_for_function("() => document.activeElement?.dataset.settingsOpen === 'extensions'")
+        assert top_path(page) == ""
+    assert page.evaluate("window.testPageLandings") == []
 
-    # An old address, here a search result on MCP servers: its page in Extensions at its row, Back to Settings.
-    before = top_path(page)
+    # An old address, here a search result on MCP servers: its page at its row, over Extensions, where its Back leads.
     search_settings(page, "Use MCP servers")
     page.locator(f'{HOME} [data-settings-result="MCP_ENABLED"]').click()
     servers = settings_page(page, "tools")
     servers.locator('[data-setting-row="MCP_ENABLED"]').wait_for(state="visible")
     page.wait_for_function("() => document.activeElement?.closest('[data-setting-row]')?.dataset.settingRow === 'MCP_ENABLED'")
     assert lead_name(page) == "MCP servers"
-    assert header_back(page).get_attribute("aria-label") == "Back to Settings"
+    assert header_back(page).get_attribute("aria-label") == "Back to Extensions"
     header_back(page).click()
-    page.locator(HOME).wait_for(state="visible")
-    assert top_path(page) == before
+    settings_page(page, "extensions").wait_for(state="visible")
+    assert top_path(page) == "extensions"
 
-    # The two old Tools links diverge at their rows.
+    # The two old Tools links diverge at their rows; each Back returns to the page they were asked from.
     for key, path in [("OUROBOROS_TOOL_TIMEOUT_SEC", "computer/advanced"), ("MCP_TOOL_TIMEOUT_SEC", "tools")]:
         assert page.evaluate("row => window.__ouroSettings.open('tools', {row})", key)
         field = settings_page(page, path).locator(f'[data-setting-row="{key}"]')
         field.wait_for(state="visible")
         page.wait_for_function("key => document.activeElement?.closest('[data-setting-row]')?.dataset.settingRow === key", arg=key)
+        assert header_back(page).get_attribute("aria-label") == "Back to Settings › Extensions"
         header_back(page).click()
+        settings_page(page, "extensions").wait_for(state="visible")
 
-    # Inside Extensions: a server's head opens its page over MCP servers, and Back returns to that head.
-    search_settings(page, "")
-    _nav(page, "skills")
-    row = page.locator(f'{EXTENSIONS} [data-extensions-open="tools"]')
-    if not row.is_visible():  # one column: a page is open over the list
-        header_back(page).click()
-    row.click()
+    # A server's head opens its page over MCP servers, and each Back returns to the control that was pressed.
+    _row(page, "tools").click()
     head = settings_page(page, "tools").locator('[data-entry-id="docs"] [data-entry-open]')
     head.focus()
     page.keyboard.press("Enter")
     server = settings_page(page, "tools/docs")
     server.locator("[data-mcp-card]").wait_for(state="visible")
     assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
-    assert page.locator(f'{EXTENSIONS} [data-settings-page^="tools/"]').count() == 1
+    assert page.locator(f'{SETTINGS} [data-settings-page^="tools/"]').count() == 1
     header_back(page).click()
     server.wait_for(state="detached")
     page.wait_for_function("() => document.activeElement?.closest('[data-entry-id]')?.dataset.entryId === 'docs'")
-    assert page.evaluate(LAST_PAGE) == "tools"
+    header_back(page).click()
+    page.wait_for_function("() => document.activeElement?.dataset.extensionsOpen === 'tools'")
+    # What a reload lands on is a page of Settings' own, never one of Extensions.
+    assert page.evaluate(LAST_PAGE) == "computer"
 
     # From Main (a place's Connect does the same): the window over Main, whose own × is the way back; inside it the page's
     # Back leads to its list.
@@ -155,16 +164,15 @@ def test_settings_and_extensions_lead_to_each_other_and_back(subscription_ui, wi
     server = settings_page(page, "tools/docs")
     server.locator("[data-mcp-card]").wait_for(state="visible")
     assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
-    assert page.locator(f"{EXTENSIONS} [data-shell-back]:visible").count() == 1
+    assert page.locator(f"{SETTINGS} [data-shell-back]:visible").count() == 1
 
-    # An explicit request (the dictation chooser, a place's connector) opens its page over the one this device last
-    # left the section on, and that page is remembered.
+    # An explicit request (the dictation chooser, a place's connector) opens its page over whatever Settings was left on.
     _nav(page, "chat")
     page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-skills', { detail: { skill: 'gate_skill' } }))")
     page.locator('.skills-card[data-skill="gate_skill"]').wait_for(state="visible")
-    assert page.evaluate(LAST_PAGE) == "installed"
-    if wide:
-        assert page.locator(f'{EXTENSIONS} [data-extensions-open="installed"]').get_attribute("aria-current") == "page"
+    assert top_path(page) == "extensions/skills"
+    assert row.get_attribute("aria-current") == "page"
+    assert header_back(page).get_attribute("aria-label") == "Back to Extensions"
     page.close()
 
 
@@ -176,19 +184,18 @@ def test_publish_one_returns_to_the_pressed_sources_door(subscription_ui, width,
     page.route("**/api/skill-sources", lambda route: route.fulfill(json={"sources": []}))
     page.route("**/api/skill-catalog", lambda route: route.fulfill(json={"items": [], "sources": []}))
     page.goto(subscription_ui["url"] + "/#skills")
-    sources = page.locator(f'{EXTENSIONS} [data-extensions-open="sources"]')
-    sources.click()
+    _row(page, "extensions/sources").click()
     door = page.get_by_role("button", name="Publish one to share it", exact=True)
     original = door.element_handle()
     door.click()  # WebKit does not necessarily focus a pointer-pressed button.
     expect(page.locator('#skills-installed-filters [data-installed-filter="made"]')).to_have_attribute("aria-pressed", "true")
     expect(page.locator("#skills-pane-installed")).to_be_visible()
-    expect(header_back(page)).to_have_attribute("aria-label", "Back to Extensions › Sources")
+    expect(header_back(page)).to_have_attribute("aria-label", "Back to Sources")
     with page.expect_response("**/api/skill-sources"):
         header_back(page).click()
     expect(door).to_be_focused()
     assert original.evaluate("el => el.isConnected && el === document.activeElement")
-    assert sources.get_attribute("aria-current") == "page"
+    assert top_path(page) == "extensions/sources"
     page.close()
 
 
@@ -201,21 +208,18 @@ def test_empty_skills_browse_link_returns_to_pressed_button(subscription_ui, wid
     page.route("**/api/skill-sources", lambda route: route.fulfill(json={"sources": []}))
     page.route("**/api/skill-catalog", lambda route: route.fulfill(json={"items": [], "sources": []}))
     page.goto(subscription_ui["url"] + "/#skills")
-    rail_skills = page.locator(f'{EXTENSIONS} [data-extensions-open="installed"]')
-    if width < 720:
-        rail_skills.click()
+    _row(page, "extensions/skills").click()
     button = page.get_by_role("button", name="Browse skills", exact=True)
     button.click()
     expect(page.locator("#skills-pane-browse")).to_be_visible()
-    expect(header_back(page)).to_have_attribute("aria-label", "Back to Extensions › Skills")
+    expect(header_back(page)).to_have_attribute("aria-label", "Back to Skills")
     header_back(page).click()
     expect(button).to_be_focused()
-    if width < 720:
-        header_back(page).click()  # the Skills level still owes its own Back to the list on a phone
-        expect(rail_skills).to_be_focused()
-    page.locator(f'{EXTENSIONS} [data-extensions-open="browse"]').click()
+    header_back(page).click()
+    expect(_row(page, "extensions/skills")).to_be_focused()
+    _row(page, "extensions/browse").click()
     expect(page.locator("#skills-pane-browse")).to_be_visible()
-    assert page.evaluate("() => window.__ouroLayers.returnPage() === null"), "the rail is a choice, not a jump"
+    assert page.evaluate("() => window.__ouroLayers.returnPage() === null"), "a page over a page is a level, not a jump"
     page.close()
 
 
@@ -234,8 +238,7 @@ def test_browse_open_installed_returns_to_its_origin(subscription_ui, door):
     page.route("**/api/skill-catalog", lambda route: route.fulfill(json={"items": [item], "sources": [source]}))
     page.route("**/api/skill-catalog/item/fixture/gate_skill", lambda route: route.fulfill(json={"about": "A fixture skill."}))
     page.goto(subscription_ui["url"] + "/#skills")
-    page.locator('.skills-installed-card[data-skill="gate_skill"]').wait_for()
-    page.locator(f'{EXTENSIONS} [data-extensions-open="browse"]').click()
+    _row(page, "extensions/browse").click()
     card = page.locator('#skills-pane-browse .marketplace-card[data-item="fixture/gate_skill"]')
     dialog = page.locator("dialog.skills-detail-sheet")
     if door != "card":
@@ -247,7 +250,7 @@ def test_browse_open_installed_returns_to_its_origin(subscription_ui, door):
         opener = card.locator('[data-browse-action="installed"]')
         opener.click()
     expect(page.locator("#skills-installed-search")).to_have_value("gate_skill")
-    expect(header_back(page)).to_have_attribute("aria-label", "Back to Extensions › Browse")
+    expect(header_back(page)).to_have_attribute("aria-label", "Back to Browse")
     item["description"] += "A changed catalog description."
     header_back(page).click()
     expect(card.locator('.skills-card-purpose')).to_contain_text("A changed catalog description.")
@@ -274,8 +277,7 @@ def test_browse_widgets_closes_sheet_and_returns_to_its_origin(subscription_ui, 
     page.route("**/api/skill-catalog", lambda route: route.fulfill(json={"items": [item], "sources": [source]}))
     page.route("**/api/skill-catalog/item/fixture/gate_skill", lambda route: route.fulfill(json={"about": "A fixture skill."}))
     page.goto(subscription_ui["url"] + "/#skills")
-    page.locator('.skills-installed-card[data-skill="gate_skill"]').wait_for()
-    page.locator(f'{EXTENSIONS} [data-extensions-open="browse"]').click()
+    _row(page, "extensions/browse").click()
     card = page.locator('#skills-pane-browse .marketplace-card[data-item="fixture/gate_skill"]')
     dialog = page.locator("dialog.skills-detail-sheet")
     if door == "card":
@@ -287,9 +289,9 @@ def test_browse_widgets_closes_sheet_and_returns_to_its_origin(subscription_ui, 
         dialog.locator('[data-sheet-action="widgets"]').press("Enter")
     expect(dialog).to_have_count(0)
     expect(page.locator('#page-widgets.active [data-widget-key="gate_skill:radar"]')).to_be_visible()
-    # Widgets is the page on screen now: the one Back is in its header, not in the section's it left.
+    # Widgets is the place on screen now: the one Back is in its header, not in the section's it left.
     back = page.locator("#page-widgets.active > .app-page-header [data-shell-back]")
-    expect(back).to_have_attribute("aria-label", "Back to Extensions › Browse")
+    expect(back).to_have_attribute("aria-label", "Back to Settings › Extensions › Browse")
     item["description"] += "A changed catalog description."
     back.click()
     expect(card.locator('.skills-card-purpose')).to_contain_text("A changed catalog description.")
@@ -298,103 +300,10 @@ def test_browse_widgets_closes_sheet_and_returns_to_its_origin(subscription_ui, 
     page.close()
 
 
-def test_skill_form_draft_and_opener_survive_rail_switch_and_nested_return(subscription_ui):
+def test_sources_asked_for_by_its_address_uses_one_read_for_its_row_and_its_list(subscription_ui):
     from playwright.sync_api import expect
 
     page, _ = _page(subscription_ui, 1360, 900)
-    values, writes = {"address": "stored value"}, []
-
-    def form_values(route):
-        if route.request.method == "POST":
-            writes.append(route.request.post_data_json)
-            values.update(writes[-1])
-        route.fulfill(json=values)
-
-    page.route("**/api/extensions/gate_skill/settings", form_values)
-    page.goto(subscription_ui["url"] + "/#skills")
-    card = page.locator('.skills-installed-card[data-skill="gate_skill"]')
-    # SKILLS is a reviewed skill, so its card has no tray and Settings stands on the card (an unreviewed one keeps it in ⋮).
-    opener = card.locator('.skills-card-quiet-actions [data-skill-action="open_settings"]')
-    opener.click()
-    editor = settings_page(page, "skill/gate_skill")
-    field = editor.locator('[name="address"]')
-    expect(field).to_have_value("stored value")
-    original = editor.element_handle()
-    field.fill("typed value")
-    page.locator(f'{EXTENSIONS} [data-extensions-open="tools"]').click()
-    expect(editor).to_have_count(0)
-    page.locator(f'{EXTENSIONS} [data-extensions-open="installed"]').click()
-    opener.click()
-    expect(field).to_have_value("typed value")
-    assert original.evaluate("el => el.isConnected"), "the rail restores the actual editor"
-    assert writes == []
-
-    field.focus()
-    assert page.evaluate("() => window.__ouroSettings.open('accounts')") is not False
-    settings_page(page, "accounts").wait_for()
-    assert page.evaluate("() => window.__ouroSettings.open('tools/+new')") is not False
-    settings_page(page, "tools/+new").wait_for()
-    assert original.evaluate("el => !el.isConnected"), "the other visit displaces the retained editor"
-    header_back(page).click()
-    settings_page(page, "accounts").wait_for()
-    header_back(page).click()
-    expect(field).to_have_value("typed value")
-    expect(field).to_be_focused()
-    expect(header_back(page)).to_have_attribute("aria-label", "Back to Skills")
-    editor.get_by_role("button", name="Save", exact=True).click()
-    expect(editor.locator("[data-extension-settings-status]")).to_have_text("Saved.")
-    assert writes == [{"address": "typed value"}]
-    header_back(page).click()
-    expect(opener).to_be_focused()
-    expect(editor).to_have_count(0)
-    page.close()
-
-
-def test_extensions_counts_label_retained_data_after_refresh_failure(subscription_ui):
-    from playwright.sync_api import expect
-
-    page, _ = _page(subscription_ui, 1360, 900)
-    reads_ok = {"skills": True, "sources": True}
-    source = {"id": "fixture", "name": "Fixture catalog", "kind": "git", "trust": "review", "confirmed": True}
-
-    def listing(route, kind, value):
-        route.fulfill(json=value if reads_ok[kind] else {"error": "Fixture cannot refresh"},
-                      status=200 if reads_ok[kind] else 503)
-
-    page.route("**/api/extensions", lambda route: listing(route, "skills", SKILLS))
-    page.route("**/api/skill-sources", lambda route: listing(route, "sources", {"sources": [source]}))
-    page.route("**/api/skill-catalog**", lambda route: route.fulfill(json={"items": [], "sources": []}))
-    page.goto(subscription_ui["url"] + "/#skills")
-    refresh = page.locator("#skills-refresh")
-    for kind, target, card in [
-        ("skills", "installed", page.locator('.skills-installed-card[data-skill="gate_skill"]')),
-        ("sources", "sources", page.locator("#skills-pane-sources .skills-source-rows").get_by_text(source["name"], exact=True)),
-    ]:
-        row = page.locator(f'{EXTENSIONS} [data-extensions-open="{target}"]')
-        row.click()
-        expect(card).to_be_visible()
-        answer = row.locator("[data-extensions-answer]")
-        previous = answer.inner_text()
-        assert previous.startswith("1 ")
-        reads_ok[kind] = False
-        refresh.click()
-        expect(answer).to_have_text(f"Last known: {previous}")
-        expect(card).to_be_visible()
-        if kind == "sources":
-            expect(page.locator("#skills-pane-sources .skills-sources-id")).to_contain_text("couldn’t be read:")
-        reads_ok[kind] = True
-        refresh.click()
-        expect(answer).to_have_text(previous)
-        if kind == "sources":
-            expect(page.locator("#skills-pane-sources .skills-sources-id")).to_contain_text("1 source connected")
-    page.close()
-
-
-def test_sources_last_page_arrival_uses_one_read_for_the_rail_and_list(subscription_ui):
-    from playwright.sync_api import expect
-
-    page, _ = _page(subscription_ui, 1360, 900)
-    page.add_init_script("localStorage.setItem('ouroboros.extensions.last-page', 'sources')")
     first = {"id": "fixture", "name": "Fixture catalog", "kind": "git", "trust": "review", "confirmed": True}
     reads = []
 
@@ -405,15 +314,17 @@ def test_sources_last_page_arrival_uses_one_read_for_the_rail_and_list(subscript
 
     page.route("**/api/skill-sources", listing)
     page.route("**/api/skill-catalog", lambda route: route.fulfill(json={"items": [], "sources": []}))
-    page.goto(subscription_ui["url"] + "/#skills")
-    expect(page.locator(f'{EXTENSIONS} [data-extensions-open="sources"] [data-extensions-answer]')).to_have_text("1 connected")
+    page.goto(subscription_ui["url"])
+    page.wait_for_function("() => Boolean(window.__ouroSettings)")
+    assert page.evaluate("() => window.__ouroSettings.open('sources')") is not False
+    expect(_row(page, "extensions/sources").locator("[data-extensions-answer]")).to_have_text("1 connected")
     expect(page.locator("#skills-pane-sources .skills-sources-id")).to_contain_text("1 source connected")
     expect(page.locator('#skills-pane-sources [data-source-row="fixture"]')).to_be_visible()
     assert len(reads) == 1
     page.close()
 
 
-def test_leaving_extensions_for_settings_closes_the_server_import(subscription_ui):
+def test_leaving_the_servers_closes_their_import(subscription_ui):
     page, _ = _page(subscription_ui, 1360, 900)
     page.goto(subscription_ui["url"] + "/#skills")
     servers = open_settings(page, "tools")
@@ -433,6 +344,7 @@ def test_direct_skill_request_uses_a_fresh_listing_once(subscription_ui, answer)
 
     page, _ = _page(subscription_ui, 1360, 900)
     page.goto(subscription_ui["url"] + "/#skills")
+    _row(page, "extensions/skills").click()
     page.locator('.skills-card[data-skill="gate_skill"]').wait_for()
     page.wait_for_load_state("networkidle")
     search = page.locator("#skills-installed-search")
@@ -464,7 +376,7 @@ def test_direct_skill_request_uses_a_fresh_listing_once(subscription_ui, answer)
         # A later ordinary listing now includes the card. It must respect the filter the owner left.
         page.route(route_pattern, lambda route: route.fulfill(json=fresh))
         if answer == "left":
-            _nav(page, "skills")
+            _nav(page, "settings")
         else:
             page.locator("#skills-refresh").click()
         expect(card).to_have_count(1)
@@ -475,32 +387,30 @@ def test_direct_skill_request_uses_a_fresh_listing_once(subscription_ui, answer)
 
 @pytest.mark.parametrize("start_width,end_width", [(390, 1087), (1440, 390)], ids=["phone-to-desk", "desk-to-phone"])
 @pytest.mark.parametrize("method", ["button", "escape", "browser-back"])
-def test_settings_return_survives_extensions_layout_change(subscription_ui, start_width, end_width, method):
+def test_the_way_back_through_extensions_survives_a_layout_change(subscription_ui, start_width, end_width, method):
     page, _reveals = _page(subscription_ui, start_width, 844)
     page.goto(subscription_ui["url"] + "/#settings")
     page.locator(HOME).wait_for(state="visible")
     if start_width == 1440:
         settings_page(page, "models").wait_for(state="visible")
-    before = top_path(page)
-    page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
-    page.locator(EXTENSIONS).wait_for(state="visible")
+    page.locator(EXTENSIONS_ROW).click()
+    _row(page, "extensions/skills").click()
+    settings_page(page, "extensions/skills").wait_for(state="visible")
     page.set_viewport_size({"width": end_width, "height": 844})
     # Wait for the actual responsive landing, not a fixed delay or just the viewport dimensions.
-    page.locator(f'{EXTENSIONS}[data-section-view="page"]').wait_for(state="visible")
-    page.locator(f"{EXTENSIONS} [data-extensions-rail]").wait_for(state="visible" if end_width == 1087 else "hidden")
-    back = page.locator(f"{EXTENSIONS} > .app-page-header [data-shell-back]")
-    back.wait_for(state="visible")
-    assert back.get_attribute("aria-label") == "Back to Settings"
-    assert page.locator(f"{EXTENSIONS} [data-shell-back]:visible").count() == 1
-    if method == "button":
-        back.click()
-    elif method == "escape":
-        page.keyboard.press("Escape")
-    else:
-        page.go_back()
-    page.locator("#page-settings").wait_for(state="visible")
-    # Widening the empty Settings list opens its default page, as on the first wide landing.
-    assert top_path(page) == (before or "models"), "resize preserves the Settings page the door stood on"
+    page.locator(HOME).wait_for(state="visible" if end_width == 1087 else "hidden")
+    # The level over Extensions keeps its Back in either layout; Extensions has one where the list is not beside it.
+    for name in ["extensions", ""] if end_width == 390 else ["extensions"]:
+        back = page.locator(f"{SETTINGS} [data-shell-back]:visible")
+        assert back.count() == 1
+        assert back.get_attribute("aria-label") == ("Back to Extensions" if name else "Back to Settings")
+        _goes(page, method)
+        settings_page(page, name).wait_for(state="visible")
+        assert top_path(page) == name
+    # Each step gave the keyboard back to the row it had been pressed on.
+    page.wait_for_function("at => (document.activeElement?.dataset.extensionsOpen || document.activeElement?.dataset.settingsOpen) === at",
+                           arg="extensions" if end_width == 390 else "extensions/skills")
+    assert header_back(page).count() == 0 or end_width == 390
     assert page.url.startswith(subscription_ui["url"]), "Back must not leave the app for about:blank"
     assert page.evaluate("() => window.__ouroLayers.returnPage() === null")
     page.close()
@@ -517,14 +427,9 @@ def test_voice_skill_return_restores_the_pressed_door(subscription_ui, monkeypat
     door.wait_for(state="visible")
     # No preparatory focus(): pointer presses in WebKit do not focus buttons.
     door.click()
-    page.locator(f'{EXTENSIONS} [data-extension-settings-form][data-skill="live_conversation"]').wait_for(state="visible")
-    assert header_back(page).get_attribute("aria-label") == "Back to Settings › Voice and calls"
-    if method == "button":
-        header_back(page).click()
-    elif method == "escape":
-        page.keyboard.press("Escape")
-    else:
-        page.go_back()
+    page.locator(f'{SETTINGS} [data-extension-settings-form][data-skill="live_conversation"]').wait_for(state="visible")
+    assert header_back(page).get_attribute("aria-label") == "Back to Voice and calls"
+    _goes(page, method)
     voice.wait_for(state="visible")
     page.wait_for_function("() => document.activeElement?.dataset.settingRow === 'voice:skill:live_conversation'")
     page.close()
@@ -539,17 +444,14 @@ def test_accounts_return_to_skill_survives_layout_change(subscription_ui, start_
         secret_config={"fields": [{"key": "WEATHER_TOKEN", "state": "missing"}]})], "live": SKILLS["live"]}
     page.route("**/api/extensions", lambda route: route.fulfill(json=listing))
     page.goto(subscription_ui["url"] + "/#skills")
-    page.locator(EXTENSIONS).wait_for(state="visible")
-    page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {skill: 'gate_skill'}}))")
+    _row(page, "extensions/skills").click()
     card = page.locator('.skills-card[data-skill="gate_skill"]')
     card.wait_for(state="visible")
     opener = card.locator('[data-skill-action="open_secrets"]')
     original = opener.element_handle()
-    return_id = "() => window.__ouroLayers.returnPage()?.id ?? null"
-    prior_return = page.evaluate(return_id)
     opener.click()
     settings_page(page, "accounts").wait_for(state="visible")
-    assert page.evaluate(return_id) not in (None, prior_return), "Accounts owns a new return"
+    assert page.evaluate("() => window.__ouroLayers.returnPage() === null"), "Accounts lies over Skills: a level, not a jump"
     # Separate the return from the refresh it starts. A real changed description must paint without
     # replacing the unchanged action that just regained focus.
     renewed = {**listing, "skills": [{**listing["skills"][0], "description": "Updated after returning to Skills."}]}
@@ -563,31 +465,24 @@ def test_accounts_return_to_skill_survives_layout_change(subscription_ui, start_
             route.fulfill(json=renewed)
 
     page.route("**/api/extensions", read_listing)
-    assert header_back(page).get_attribute("aria-label") == "Back to Extensions › Skills"
+    assert header_back(page).get_attribute("aria-label") == "Back to Skills"
     page.set_viewport_size({"width": end_width, "height": 844})
     page.locator(HOME).wait_for(state="visible" if end_width == 1087 else "hidden")
     assert top_path(page) == "accounts"
-    assert header_back(page).get_attribute("aria-label") == "Back to Extensions › Skills"
+    assert header_back(page).get_attribute("aria-label") == "Back to Skills"
     with page.expect_request(lambda req: req.method == "GET" and req.url.endswith("/api/extensions")):
-        if method == "button":
-            header_back(page).click()
-        elif method == "escape":
-            page.keyboard.press("Escape")
-        else:
-            page.go_back()
-    page.locator(f"{EXTENSIONS}.active").wait_for(state="visible")
+        _goes(page, method)
+    settings_page(page, "extensions/skills").wait_for(state="visible")
     card.wait_for(state="visible")
     page.wait_for_function("el => el === document.activeElement", arg=original)
-    marker = original.get_attribute("data-return-focus")
-    assert marker in {"pointer", "keyboard"} and held
+    assert held
     hold = False
     for route in held:
         route.fulfill(json=renewed)
     card.get_by_text(renewed["skills"][0]["description"], exact=True).wait_for()
     assert original.evaluate("el => el.isConnected && el === document.activeElement")
-    assert original.get_attribute("data-return-focus") == marker
     assert page.url.startswith(subscription_ui["url"]), "Back must not leave the app for about:blank"
-    assert page.evaluate(return_id) == prior_return, "Back consumes only the Accounts return"
+    assert header_back(page).get_attribute("aria-label") == "Back to Extensions", "one step took the one page"
     page.close()
 
 
@@ -610,7 +505,7 @@ def test_a_revealed_secret_is_put_away_and_a_late_form_read_draws_nothing_while_
     page.goto(ui["url"] + "/#settings")
     page.locator(HOME).wait_for(state="visible")
 
-    # A server's revealed credential is put away when the owner leaves Extensions; its page stays open.
+    # A server's revealed credential is put away when the owner leaves Settings; its page stays open.
     server = open_settings(page, "tools/docs")
     card = server.locator("[data-mcp-card]")
     card.locator("[data-mcp-more] > summary").click()
@@ -619,9 +514,9 @@ def test_a_revealed_secret_is_put_away_and_a_late_form_read_draws_nothing_while_
     revealed.wait_for(state="visible")
     assert revealed.inner_text() == SECRET and reveals[-1] == {"mcp_server_id": "docs"}
     _nav(page, "chat")
-    _nav(page, "skills")
+    _nav(page, "settings")
     server.wait_for(state="visible")
-    assert SECRET not in page.locator(EXTENSIONS).evaluate("el => el.textContent"), "a revealed secret outlived the place"
+    assert SECRET not in page.locator(SETTINGS).evaluate("el => el.textContent"), "a revealed secret outlived the place"
 
     # Local Back puts a dirty form aside. Its typed value survives and its Show state ends.
     name = card.locator('[data-mcp-field="name"]')
@@ -649,19 +544,10 @@ def test_a_revealed_secret_is_put_away_and_a_late_form_read_draws_nothing_while_
     page.wait_for_timeout(300)  # the late answer has been taken in
     assert field.input_value() == "first", "a read that landed after the owner left drew into the hidden form"
     hold["on"] = False
-    _nav(page, "skills")
-    page.wait_for_function("() => document.querySelector('#page-skills [data-extension-settings-form] [name=\"address\"]')"
+    _nav(page, "settings")
+    page.wait_for_function("() => document.querySelector('#page-settings [data-extension-settings-form] [name=\"address\"]')"
                            "?.value === 'second'")
     page.close()
-
-
-def _return(page, method):
-    if method == "button":
-        header_back(page).click()
-    elif method == "escape":
-        page.keyboard.press("Escape")
-    else:
-        page.go_back()
 
 
 @pytest.mark.parametrize("edited", ["settings", "notes"], ids=["same-form", "sibling-form"])
@@ -702,7 +588,7 @@ def test_skill_save_preserves_edits_until_their_own_save(subscription_ui, edited
     expect(first.locator("[data-extension-settings-status]")).to_have_text(
         "Earlier changes saved. Your latest edits are unsaved." if edited == "settings" else "Saved.")
     _nav(page, "chat")
-    _nav(page, "skills")
+    _nav(page, "settings")
     # If the return starts a hydration, let it settle before checking the draft.
     page.wait_for_load_state("networkidle")
     expect(draft.locator("input")).to_have_value("new draft")
@@ -779,14 +665,14 @@ def test_retained_form_survives_accounts_then_another_extension(subscription_ui,
     settings_page(page, "tools/+new").locator('[data-mcp-card]').wait_for(state="visible")
     assert page.evaluate("() => !window.__retainedS.isConnected"), "T displaces S, so custody must preserve it off DOM"
     page.set_viewport_size({"width": end_width, "height": 844})
-    page.locator(f"{EXTENSIONS} [data-extensions-rail]").wait_for(state="visible" if end_width == 1087 else "hidden")
+    page.locator(HOME).wait_for(state="visible" if end_width == 1087 else "hidden")
     assert header_back(page).get_attribute("aria-label") == "Back to Settings › Accounts and keys"
-    _return(page, method)
+    _goes(page, method)
     settings_page(page, "accounts").wait_for(state="visible")
     assert page.locator("#page-settings.active").count() == 1
     assert page.evaluate("() => window.__ouroLayers.page().id") == first_return
     assert page.url.startswith(ui["url"]), "the first return stays in the app"
-    _return(page, method)
+    _goes(page, method)
     original.wait_for(state="visible")
     assert page.evaluate("""path => document.querySelector(`[data-settings-page="${path}"]`) === window.__retainedS""", path)
     assert field.input_value() == expected
@@ -798,13 +684,13 @@ def test_retained_form_survives_accounts_then_another_extension(subscription_ui,
         if family == "mcp":
             before = len(ui["posts"])
             original.locator('[data-editor-save]').click()
-            page.wait_for_function("() => document.querySelector('#page-skills [data-editor-result]')?.textContent.includes('Saved')")
+            page.wait_for_function("() => document.querySelector('#page-settings [data-editor-result]')?.textContent.includes('Saved')")
             writes = [body for endpoint, body in ui["posts"][before:] if endpoint == "/api/settings" and "MCP_SERVERS" in body]
             assert len(writes) == 1 and writes[0]["MCP_SERVERS"][0]["url"] == expected
         else:
             assert saves == [], "navigation does not change the explicit Save policy"
             original.locator('button[type="submit"]').click()
-            page.wait_for_function("() => document.querySelector('#page-skills [data-extension-settings-status]')?.textContent.includes('Saved')")
+            page.wait_for_function("() => document.querySelector('#page-settings [data-extension-settings-status]')?.textContent.includes('Saved')")
             assert saves == [{"address": expected}]
         header_back(page).click()
         original.wait_for(state="detached")
@@ -844,8 +730,23 @@ def test_map_choice_releases_clean_mcp_origin_and_keeps_existing_unsaved_draft(s
     page.close()
 
 
+def _scrolled(server):
+    """A server's page read down to 420 px, whatever its own height."""
+    server.evaluate("""el => {
+        if (!el.querySelector('[data-test-spacer]')) {
+            const spacer = document.createElement('div');
+            spacer.dataset.testSpacer = '1';
+            spacer.style.height = '1200px';
+            el.appendChild(spacer);
+        }
+        el.scrollTop = 420;
+        el.dispatchEvent(new Event('scroll'));
+    }""")
+    assert server.evaluate("el => el.scrollTop") == 420
+
+
 @pytest.mark.parametrize("width,height", SIZES, ids=["desk", "phone"])
-def test_settings_door_revisit_resumes_retained_editor_and_returns_to_calling_row(subscription_ui, width, height):
+def test_the_icon_shows_a_servers_page_as_it_was_left_and_back_leads_through_its_pages(subscription_ui, width, height):
     ui = subscription_ui
     page, _reveals = _page(ui, width, height)
     page.route("**/api/skill-sources", lambda route: route.fulfill(json={"sources": []}))
@@ -855,223 +756,135 @@ def test_settings_door_revisit_resumes_retained_editor_and_returns_to_calling_ro
 
     server = open_settings(page, "tools/docs")
     name = server.locator('[data-mcp-field="name"]')
-    name.fill("Kept across door revisit")
+    name.fill("Kept across the window")
     card = server.locator("[data-mcp-card]")
     card.locator("[data-mcp-more] > summary").click()
     card.locator("[data-mcp-header-toggle]").first.click()
     revealed = card.locator(".settings-secret-value").first
     revealed.wait_for(state="visible")
-    server.evaluate(
-        """el => {
-            const spacer = document.createElement('div');
-            spacer.style.height = '1200px';
-            el.appendChild(spacer);
-            el.scrollTop = 420;
-            el.dispatchEvent(new Event('scroll'));
-        }"""
-    )
-    assert server.evaluate("el => el.scrollTop") == 420
+    _scrolled(server)
 
+    _nav(page, "chat")
     _nav(page, "settings")
-    door = page.locator(f'{HOME} [data-settings-open="page:skills"]')
-    door.wait_for(state="visible")
-    door.focus()
-    door.click()
-
     server.wait_for(state="visible")
-    assert name.input_value() == "Kept across door revisit"
+    assert name.input_value() == "Kept across the window"
     assert server.evaluate("el => el.scrollTop") == 420
     assert revealed.is_hidden()
-    assert SECRET not in page.locator(EXTENSIONS).evaluate("el => el.textContent")
-    setup_browser.capture(page, f"extensions-door-revisit-{width}x{height}")
-    assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
+    assert SECRET not in page.locator(SETTINGS).evaluate("el => el.textContent")
+    setup_browser.capture(page, f"extensions-window-revisit-{width}x{height}")
 
+    # Back goes up one page at a time, through the pages the address lies over, whoever opened it.
+    assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
     header_back(page).click()
     settings_page(page, "tools").wait_for(state="visible")
-    rail = page.locator(f"{EXTENSIONS} [data-extensions-rail]")
-    if width < 720:
-        assert header_back(page).get_attribute("aria-label") == "Back to Extensions"
-        header_back(page).click()
-        rail.wait_for(state="visible")
-        assert rail.locator('[data-extensions-open="browse"]').is_visible()
-        assert rail.locator('[data-extensions-open="sources"]').is_visible()
-        rail.locator('[data-extensions-open="browse"]').click()
-        page.locator("#skills-pane-browse").wait_for(state="visible")
-        assert header_back(page).get_attribute("aria-label") == "Back to Extensions"
-        header_back(page).click()
-        rail.wait_for(state="visible")
-    else:
-        assert rail.is_visible()
-        assert rail.locator('[data-extensions-open="browse"]').is_visible()
-        assert rail.locator('[data-extensions-open="sources"]').is_visible()
-    assert header_back(page).get_attribute("aria-label") == "Back to Settings"
-
+    assert header_back(page).get_attribute("aria-label") == "Back to Extensions"
     header_back(page).click()
-    door.wait_for(state="visible")
-    assert page.locator("#page-settings.active").count() == 1
-    page.wait_for_function("() => document.activeElement?.matches?.('#page-settings [data-settings-open=\"page:skills\"]')")
+    settings_page(page, "extensions").wait_for(state="visible")
+    assert _row(page, "extensions/sources").is_visible()
+    _row(page, "extensions/browse").click()
+    page.locator("#skills-pane-browse").wait_for(state="visible")
+    assert header_back(page).get_attribute("aria-label") == "Back to Extensions"
+    header_back(page).click()
+    settings_page(page, "extensions").wait_for(state="visible")
+    row = page.locator(EXTENSIONS_ROW)
+    if width < 720:
+        assert header_back(page).get_attribute("aria-label") == "Back to Settings"
+        header_back(page).click()
+        row.wait_for(state="visible")
+        page.wait_for_function("() => document.activeElement?.dataset.settingsOpen === 'extensions'")
+    else:
+        assert header_back(page).count() == 0 and row.get_attribute("aria-current") == "page"
+
+    # The row starts at Extensions, as every row starts at its page; the typed words are found on the server's page again.
+    row.click()
+    settings_page(page, "extensions").wait_for(state="visible")
+    _row(page, "tools").click()
+    settings_page(page, "tools").locator('[data-entry-id="docs"] [data-entry-open]').click()
+    server.wait_for(state="visible")
+    assert name.input_value() == "Kept across the window"
     assert page.evaluate("() => window.__ouroLayers.returnPage() === null")
     page.close()
 
 
 @pytest.mark.parametrize("width,height", SIZES, ids=["desk", "phone"])
-def test_settings_door_revisit_via_enter_focuses_active_back_and_targeted_routes_reset_scroll(subscription_ui, width, height):
+def test_a_key_lands_in_the_page_it_opens_and_an_address_starts_at_the_top(subscription_ui, width, height):
     ui = subscription_ui
     page, _reveals = _page(ui, width, height)
-    page.route("**/api/skill-sources", lambda route: route.fulfill(json={"sources": []}))
-    page.route("**/api/skill-catalog**", lambda route: route.fulfill(json={"items": [], "sources": []}))
     page.goto(ui["url"] + "/#settings")
     page.locator(HOME).wait_for(state="visible")
 
-    server = open_settings(page, "tools/docs")
-    name = server.locator('[data-mcp-field="name"]')
-    name.fill("Keyboard revisit draft")
-    card = server.locator("[data-mcp-card]")
-    card.locator("[data-mcp-more] > summary").click()
-    card.locator("[data-mcp-header-toggle]").first.click()
-    revealed = card.locator(".settings-secret-value").first
-    revealed.wait_for(state="visible")
-    server.evaluate(
-        """el => {
-            const spacer = document.createElement('div');
-            spacer.style.height = '1200px';
-            el.appendChild(spacer);
-            el.scrollTop = 420;
-            el.dispatchEvent(new Event('scroll'));
-        }"""
-    )
-    assert server.evaluate("el => el.scrollTop") == 420
-
-    _nav(page, "settings")
-    door = page.locator(f'{HOME} [data-settings-open="page:skills"]')
-    door.wait_for(state="visible")
-    door.focus()
+    # Enter on the row goes into its page, where the next Tab finds the first row; Enter there goes on into the servers.
+    row = page.locator(EXTENSIONS_ROW)
+    row.focus()
     page.keyboard.press("Enter")
+    page.wait_for_function("() => document.activeElement?.dataset.settingsPage === 'extensions'")
+    _row(page, "tools").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => document.activeElement?.dataset.settingsPage === 'tools'")
+    page.keyboard.press("Escape")
+    page.wait_for_function("() => document.activeElement?.dataset.extensionsOpen === 'tools'")
 
+    # A page asked for by its address, as a room's button does, starts at its top though it was left further down; the
+    # icon brings it back where it stood (the test above).
+    server = open_settings(page, "tools/docs")
+    _scrolled(server)
+    _nav(page, "chat")
+    assert page.evaluate("() => window.__ouroSettings.open('tools/docs')") is not False
     server.wait_for(state="visible")
-    assert name.input_value() == "Keyboard revisit draft"
-    assert server.evaluate("el => el.scrollTop") == 420
-    assert revealed.is_hidden()
-    assert SECRET not in page.locator(EXTENSIONS).evaluate("el => el.textContent")
+    assert server.evaluate("el => el.scrollTop") == 0
     assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
-    page.wait_for_function("() => document.activeElement === document.querySelector('#page-skills > .app-page-header [data-shell-back]')")
 
-    page.keyboard.press("Enter")
-    settings_page(page, "tools").wait_for(state="visible")
-    rail = page.locator(f"{EXTENSIONS} [data-extensions-rail]")
-    if width < 720:
-        _nav(page, "settings")
-        door.wait_for(state="visible")
-        door.focus()
-        page.keyboard.press("Enter")
-        settings_page(page, "tools").wait_for(state="visible")
-        assert header_back(page).get_attribute("aria-label") == "Back to Extensions"
-        page.wait_for_function("() => document.activeElement === document.querySelector('#page-skills > .app-page-header [data-shell-back]')")
-        page.keyboard.press("Enter")
-        rail.wait_for(state="visible")
-    else:
-        assert rail.is_visible()
-    assert header_back(page).get_attribute("aria-label") == "Back to Settings"
-    header_back(page).click()
-    door.wait_for(state="visible")
-    page.wait_for_function("() => document.activeElement?.matches?.('#page-settings [data-settings-open=\"page:skills\"]')")
-
-    # Targeted deep link and Settings search home:skills keep explicit non-resume landing/scroll reset.
-    server = open_settings(page, "tools/docs")
-    server.evaluate(
-        """el => {
-            if (!el.querySelector('[data-test-spacer]')) {
-                const spacer = document.createElement('div');
-                spacer.dataset.testSpacer = '1';
-                spacer.style.height = '1200px';
-                el.appendChild(spacer);
-            }
-            el.scrollTop = 420;
-            el.dispatchEvent(new Event('scroll'));
-        }"""
-    )
-    assert server.evaluate("el => el.scrollTop") == 420
-    _nav(page, "settings")
+    # Asked for from another page of Settings, it owes that page the way back.
+    open_settings(page, "appearance")
     assert page.evaluate("() => window.__ouroSettings.open('tools/docs')") is not False
     settings_page(page, "tools/docs").wait_for(state="visible")
-    assert settings_page(page, "tools/docs").evaluate("el => el.scrollTop") == 0
-    assert header_back(page).get_attribute("aria-label") == ("Back to Settings › Models" if width >= 720 else "Back to Settings")
+    assert header_back(page).get_attribute("aria-label") == "Back to Settings › Appearance"
+    header_back(page).click()
+    settings_page(page, "appearance").wait_for(state="visible")
 
-    _nav(page, "settings")
+    # The search finds Extensions by its name and opens the page itself.
+    if width < 720:
+        header_back(page).click()
     search_settings(page, "Extensions")
     page.locator(f'{HOME} [data-settings-result="home:skills"]').click()
-    if width < 720:
-        rail.wait_for(state="visible")
-    else:
-        settings_page(page, "tools").wait_for(state="visible")
-        page.locator(f'{EXTENSIONS} [data-extensions-open="tools"][aria-current="page"]').wait_for()
+    settings_page(page, "extensions").wait_for(state="visible")
     settings_page(page, "tools/docs").wait_for(state="detached")
-    assert header_back(page).get_attribute("aria-label") == "Back to Settings"
     page.close()
 
 
 @pytest.mark.parametrize("method", ["button", "escape", "browser-back"])
-def test_resumed_editor_back_order_survives_desktop_narrowing(subscription_ui, method):
+def test_the_order_of_back_survives_desktop_narrowing(subscription_ui, method):
     ui = subscription_ui
     page, _ = _page(ui, 1360, 900)
     page.goto(ui["url"] + "/#settings")
     page.locator(HOME).wait_for(state="visible")
     settings_page(page, "models").wait_for(state="visible")
-
-    door = page.locator(f'{HOME} [data-settings-open="page:skills"]')
-    door.click()
-    page.locator(EXTENSIONS).wait_for(state="visible")
-    page.locator(f'{EXTENSIONS} [data-extensions-open="tools"]').click()
+    page.locator(EXTENSIONS_ROW).click()
+    _row(page, "tools").click()
     settings_page(page, "tools").locator('[data-entry-id="docs"] [data-entry-open]').click()
     server = settings_page(page, "tools/docs")
     server.locator("[data-mcp-card]").wait_for(state="visible")
-
+    _nav(page, "chat")
     _nav(page, "settings")
-    door.wait_for(state="visible")
-    door.click()
     server.wait_for(state="visible")
-    before_width = page.locator(EXTENSIONS).evaluate("el => el.getBoundingClientRect().width")
-    assert before_width >= 640
-    outer_return = page.evaluate("() => window.__ouroLayers.returnPage()?.id")
-    editor_layer = page.evaluate("() => window.__ouroLayers.top()")
-    assert outer_return and editor_layer and editor_layer != outer_return
-    assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
+    assert page.locator(SETTINGS).evaluate("el => el.getBoundingClientRect().width") >= 640
+    levels = "() => window.__ouroLayers.ids().filter(id => id.startsWith('settings-level-'))"
+    beside = page.evaluate(levels)
+    assert len(beside) == 2 and page.evaluate("() => window.__ouroLayers.top()") == beside[-1]
 
-    # Narrow the section below 40rem while staying in the docked desktop shell.
+    # Narrow the section below 40rem while staying in the docked desktop shell: Extensions, beside the list until now,
+    # hides it and becomes the first of the three to go back through.
     page.set_viewport_size({"width": 742, "height": 900})  # the window is 152 px narrower
-    page.locator(f"{EXTENSIONS} [data-extensions-rail]").wait_for(state="hidden")
-    page.wait_for_function(
-        "() => window.__ouroLayers.ids().filter(id => id.startsWith('skills-level-')).length === 2"
-    )
+    page.locator(HOME).wait_for(state="hidden")
+    page.wait_for_function(levels.replace("() =>", "() => 3 === (") + ").length")
     assert page.locator("html").get_attribute("data-layout") == "docked"
-    narrowed_width = page.locator(EXTENSIONS).evaluate("el => el.getBoundingClientRect().width")
-    assert 585 <= narrowed_width <= 595
-    assert page.evaluate("() => window.__ouroLayers.top()") == editor_layer
-    assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
-
-    # First Back closes the editor to MCP servers without consuming the Settings return.
-    _return(page, method)
-    server.wait_for(state="detached")
-    settings_page(page, "tools").wait_for(state="visible")
-    assert page.evaluate("() => window.__ouroLayers.returnPage()?.id") == outer_return
-    assert header_back(page).get_attribute("aria-label") == "Back to Extensions"
-
-    # Second Back returns to the Extensions list; Settings return still waits underneath.
-    if method == "browser-back":
-        page.wait_for_function("() => window.__ouroLayers.historyArmed()")
-    _return(page, method)
-    settings_page(page, "tools").wait_for(state="detached")
-    page.locator(f"{EXTENSIONS} [data-extensions-rail]").wait_for(state="visible")
-    assert page.evaluate("() => window.__ouroLayers.returnPage()?.id") == outer_return
-    assert header_back(page).get_attribute("aria-label") == "Back to Settings"
-
-    # Third Back consumes the outer return back to Settings.
-    if method == "browser-back":
-        page.wait_for_function("() => window.__ouroLayers.historyArmed()")
-    _return(page, method)
-    page.locator("#page-settings.active").wait_for(state="visible")
-    settings_page(page, "models").wait_for(state="visible")
-    assert top_path(page) == "models"
+    assert 585 <= page.locator(SETTINGS).evaluate("el => el.getBoundingClientRect().width") <= 595
+    assert page.evaluate(levels)[1:] == beside
+    for name, words in [("tools", "Back to MCP servers"), ("extensions", "Back to Extensions"), ("", "Back to Settings")]:
+        assert header_back(page).get_attribute("aria-label") == words
+        _goes(page, method)
+        settings_page(page, name).wait_for(state="visible")
+        assert top_path(page) == name
     assert page.evaluate("() => window.__ouroLayers.returnPage()") is None
     assert page.url.startswith(ui["url"])
     page.close()
