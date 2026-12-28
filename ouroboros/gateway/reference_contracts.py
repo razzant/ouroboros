@@ -11,7 +11,7 @@ class ReplyExcerpt(TypedDict):
     """Sender-reported rendered words and their zero-based UTF-16 position within the addressed body; ``None``: a chat
     reported the passage and not where it stands."""
     text: str
-    start_utf16: int | None
+    start_utf16: Union[int, None]  # not ``int | None``: the published schema types only this spelling
 
 
 PeerLetterReplyPart = Literal["letter", "question", "answered", "answer"]

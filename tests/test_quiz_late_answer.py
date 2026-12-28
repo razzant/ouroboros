@@ -442,6 +442,18 @@ def test_the_drained_late_answer_gives_the_model_the_rebuilt_frame_while_the_row
     assert ctx.last_owner_delivery["text"] == "neither -- use duckdb"
 
 
+def test_the_namer_of_a_late_answers_work_reads_the_part_it_quotes_between_the_question_and_the_words(tmp_path):
+    from ouroboros.project_naming import late_input_names
+
+    quoting = _answered_late(tmp_path, option_index=None, comment="this one, today", reply_excerpt={"text": "for the pilot", "start_utf16": None})
+    plain = {key: value for key, value in quoting.items() if key != "reply_excerpt"}
+    for quiz, between in ((quoting, ["for the pilot"]), (plain, [])):
+        late = {"late_answer": {"task_id": "task-1", "quiz_id": "q1", "answer_snapshot": {"task_id": "task-1", "quiz": quiz}}}
+        name, naming = late_input_names(tmp_path, late, "this one, today")
+        assert naming.split("\n") == ["Which db for the pilot?", *between, "this one, today"]
+        assert "for the pilot" not in name.removeprefix("Which db for the pilot?"), "the admission name stays the question's"
+
+
 def test_an_ordinary_mailbox_message_is_not_reframed(tmp_path):
     """The still-working case: a mailbox message without late_answer provenance
     reaches the model as the owner's words, unchanged."""

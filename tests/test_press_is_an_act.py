@@ -71,6 +71,7 @@ def _readings(block):
     from ouroboros.answer_facts import answered_card, answered_card_reply, continued_card_lines
     from ouroboros.consciousness_standing import _answered_card_line
     from ouroboros.delegated_owner_projection import _card_in_brief
+    from ouroboros.dialogue_words import fields_of
     from ouroboros.return_facts import _said
     from ouroboros.tools.plan_dialogue import _on_card, _quiz_text
 
@@ -83,7 +84,7 @@ def _readings(block):
         "card": answered_card_reply(block, "asker")["text"], "compact card": answered_card_reply(compact, "asker")["text"],
         "card in brief": _card_in_brief(block, {"author": "Ouroboros, task asker", "ref": "quiz q7 of task asker", "text": "the card"}),
         "room": _quiz_text(row), "council": _quiz_text(row, provenance=True), "row by address": _quiz_text(row, addressed=True),
-        "folded quote": _on_card(row), "return": _said(row),
+        "folded quote": _on_card(row), "return": _said(row), "word search": "\n".join(field.text for field in fields_of(row)),
         "wake": _answered_card_line("asker", "q7", block, now=now), "wake for Safety": _answered_card_line("asker", "q7", block, now=now, for_safety=True),
         "Continue": "\n".join(continued_card_lines({"source": "owner_quiz_answer", "content": words, "source_task_id": "asker",
                                                     "attachments": block.get("attachments"), "card": compact}))}
@@ -96,6 +97,7 @@ def test_every_reader_names_the_part_of_the_card_they_quote_once_and_nothing_cha
     same for the asking task, any other reader and Safety; it is no choice of an option and never quotable as their words."""
     from ouroboros.answer_facts import quoted_part
     from ouroboros.dialogue_provenance import quote_parts
+    from ouroboros.dialogue_words import Field, fields_of
 
     line = quoted_part({"reply_excerpt": PART})
     assert line == ('(host record: the owner\'s Reply quotes this part of the card, as their client reports it: '
@@ -107,6 +109,9 @@ def test_every_reader_names_the_part_of_the_card_they_quote_once_and_nothing_cha
     assert told["compact card"] == told["card"], "a successor's short copy is the same card"
     row = {"type": "quiz_answer", "task_id": "asker", "quiz": {**answer, "reply_excerpt": PART}, "text": told["frame"]}
     assert quote_parts(row) == (str(answer.get("comment") or ""),)
+    assert Field("quoted part", line, "host", words=False) in fields_of(row), "shown with the answer, never a word of theirs to find"
+    if answer.get("attachments"):
+        assert plain["return"].startswith("card answer: with a file; the card: "), "a file is an answer, not a closed card"
 
 
 @pytest.mark.parametrize("answer", [{**CARD, "comment": "neither"}, {**CARD, "attachments": [FILE]}, PRESS, WORDED,

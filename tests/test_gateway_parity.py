@@ -609,6 +609,10 @@ def test_decision_request_declares_the_option_index_optional():
     assert optional == {"option_index", "comment", "reply_excerpt", "reason", "revision", "action", "auto_continue",
                         "model", "credential_profile_id", "use_local", "persist_role", "recipient_confirmation",
                         "values", "entered", "recover"}
+    from ouroboros.gateway.schema import json_schema_for
+    for shape in (DecisionRequest, DecisionResponse):  # the part of the card an answer quotes, with its place or without one
+        place = json_schema_for(shape)["properties"]["reply_excerpt"]["properties"]["start_utf16"]
+        assert place == {"anyOf": [{"type": "integer"}, {"type": "null"}]}
 
     # The settled quiz card replayed from history carries the recorded answer:
     # the chosen index when there was one, and the owner's verbatim words —
