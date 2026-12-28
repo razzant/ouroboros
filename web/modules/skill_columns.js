@@ -6,7 +6,7 @@
 // what `Find a skill` shows: it draws no card, reads nothing and changes no skill.
 //
 // A row keeps its place while the page is on screen, whatever a new listing says of it, and one that went and comes back
-// stands where it stood: it moves only where its own skill was switched, rises when it begins to need the owner while
+// (Undo) stands where it stood: it moves only where its own skill was switched, rises when it begins to need the owner while
 // it is folded, and the order is taken anew as the page comes on screen, unless a card was left open.
 import { tx } from './i18n.js';
 import { foldInstalledPurposes, installedSkillRowKey, installedSourceLabel } from './skill_card_renderer.js';
@@ -226,7 +226,9 @@ export function createSkillColumns({ list, strip, search, missed, modelOf, html,
 
     const cards = (name) => [...rows.values()].filter((row) => row.skill.name === name);
     return { paint, find, arrive, show, reveal, open: (card) => turn(card, true), fold: (card) => turn(card, false),
-        /** A folder's own card by the skill's name, and the record of an attempt that no folder carries. */
+        /** A folder's own card by the skill's name, the one now in the place of a card that went, and the record of an attempt
+         *  that no folder carries. */
+        heir: (name) => rows.get(left.get(name))?.card || null,
         card: (name) => cards(name).find((row) => !row.skill.lifecycle_virtual)?.card || null,
         attempt: (name) => cards(name).find((row) => row.skill.lifecycle_virtual)?.card || null,
         byKey: (key) => rows.get(key)?.card || null };

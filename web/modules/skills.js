@@ -3,7 +3,8 @@
 // each place is trusted) are three pages, never tabs. They are drawn once and stay mounted; Settings holds them as its
 // levels (settings.js `hold`) and says which one is on screen (`showView`, `hideViews`). Skills never waits for a source
 // or GitHub: it reads the local listing and the serialized lifecycle queue, and every owner action keeps its own words,
-// confirmation and refusal. Its two columns (skill_columns.js), Browse and Sources live in their own modules. What a view opens (`go`: a skill's own form, another view, Accounts,
+// confirmation and refusal. Its two columns (skill_columns.js), a removal that can be undone (skill_removal.js), Browse
+// and Sources live in their own modules. What a view opens (`go`: a skill's own form, another view, Accounts,
 // Permissions) lies over it, and Back returns to the control that was pressed.
 import { extensionsOnScreen, paintExtensions, sayExtensions } from './extensions.js';
 import { bindMenu } from './ui_interactions.js';
@@ -17,6 +18,7 @@ import {
     paintRequirementNotice, revealPublishReason,
 } from './skill_card_renderer.js';
 import { columnsHtml, createSkillColumns, sideOf, sidesHtml } from './skill_columns.js';
+import { createSkillRemoval } from './skill_removal.js';
 import { authorUnknown, createSkillBrowse, installedHere, offeredUpdate } from './skill_browse.js';
 import { createSkillSources, unconfirmedHubRows } from './skill_sources_view.js';
 import { openSkillDetailSheet } from './skill_detail_sheet.js';
@@ -499,7 +501,7 @@ export function initSkills(ctx = {}) {
             answered: answeredFailure, superseded: supersededFailure, nameLevel: nameLevelAttempt,
         });
         if (ids.size !== size) writeNameLevelFailures(ids);
-        return sortSkillsForDisplay(rows);
+        return sortSkillsForDisplay(rows.filter((row) => !removal.gone(row.name)));
     };
     // A card carrying a failed Enable whose row, as listed, is ready, though no listing begun after the failure was
     // seen has answered it yet: one more read settles it. (`listed` is the row as the listing gave it: the card's own
@@ -573,6 +575,14 @@ export function initSkills(ctx = {}) {
             const held = activeMenu.popover.contains(document.activeElement);
             closeMenus();
             return held;
+        } });
+    const removal = createSkillRemoval({ repaint: paintInstalled, read: () => readInstalled({ quiet: true }),
+        forget(name) { if (snapshot?.rawSkills) snapshot.rawSkills = snapshot.rawSkills.filter((skill) => skill.name !== name); },
+        land(name) {
+            const card = columns.card(name) || columns.heir(name), at = document.activeElement;
+            card?.scrollIntoView({ block: 'nearest' });
+            if (at && at !== document.body && !at.closest('.toast')) return;
+            (card?.querySelector('.skills-card-name') || container.closest('[data-settings-page]')).focus({ preventScroll: true });
         } });
 
     function paintChrome() {
@@ -845,6 +855,7 @@ export function initSkills(ctx = {}) {
     const missingGrantItems = (grants) => [...(grants.missing_keys || grants.requested_keys || []), ...(grants.missing_permissions || grants.requested_permissions || [])];
 
     async function toggleSkillEnabled(name, wantsEnabled, say = showToast) {
+        void removal.send();
         const result = await postWithFeedback(`/api/skills/${encodeURIComponent(name)}/toggle`, { enabled: wantsEnabled });
         if (stillWorking(name, result, say)) return result;
         const failed = result.extension_action === 'extension_load_error';
@@ -968,21 +979,6 @@ export function initSkills(ctx = {}) {
             merge: result?.base_available === false ? '{name}: Ouroboros is merging your changes into the update without the original version — see chat' : '{name}: Ouroboros is updating it and keeping your changes — see chat' };
         say(fmt(words[mode] || '{name}: updated', { name, version }), 'ok');
         emitSkillLifecycle('update', name, result);
-        return true;
-    }
-
-    async function uninstall(name, ask) {
-        const skill = installedByName()?.get(name);
-        const ok = await ask({
-            title: fmt('Uninstall {name}?', { name }),
-            body: fmt('Ouroboros loses {name} and what it adds. Its settings and the keys you allowed are kept, so installing it again restores them.', { name }),
-            confirmLabel: 'Uninstall', danger: true,
-        });
-        if (!ok) return false;
-        const result = await skillSourcesApi.uninstallSkill(name);
-        if (result?.ok === false) throw new Error(result.error || tx('Uninstall was refused.'));
-        showToast(fmt(skill?.install?.source?.name ? '{name} uninstalled; it is still in {source}' : '{name} uninstalled', { name, source: skill?.install?.source?.name }), 'ok');
-        emitSkillLifecycle('uninstall', name, result);
         return true;
     }
 
@@ -1129,6 +1125,8 @@ export function initSkills(ctx = {}) {
             void browse.searchFor(name);
             return false;
         }
+        if (action === 'uninstall') { removal.start(shownSkill(name) || { name }, options); return false; }
+        void removal.send();
         const ask = captureSkillQuestion(readView);
         if (action === 'review' || action === 'rereview') {
             const ok = await ask({
@@ -1158,7 +1156,6 @@ export function initSkills(ctx = {}) {
         if (action === 'attest_review') return attest(name, options.browseItem, options.notice, ask);
         if (action === 'repair') return repair(name, ask);
         if (action === 'update' || action === 'update_without_review') return updateSkill(name, action === 'update_without_review', options.browseItem, options.notice, ask);
-        if (action === 'uninstall') return uninstall(name, ask);
         if (action === 'delete') return deleteLocal(name, options.payloadRoot, ask);
         if (action === 'submit_hub') return publish(name, ask);
         if (action === 'forget_publication') return forgetPublication(name, ask);
@@ -1188,6 +1185,7 @@ export function initSkills(ctx = {}) {
     }
 
     async function updateAll() {
+        void removal.send();
         const candidates = updateAllCandidates(projected(), cache.sourcesValue);
         if (!candidates.length) return;
         const lines = candidates.map((skill) => `${skill.name} ${versionText(skill.install.release?.version || skill.version)} → ${versionText(skill.install.update_available.version)}`);
@@ -1249,7 +1247,7 @@ export function initSkills(ctx = {}) {
             if (action === 'start_host_module') {
                 refresh = getHostModules()?.startHeldModule?.(actionTarget.dataset.hostModuleKey || '', actionTarget.dataset.hostModuleRevision) === true;
             } else {
-                refresh = await runInstalledAction(name, action, { keys: actionTarget.dataset.keys || '', payloadRoot: actionTarget.dataset.payloadRoot || '', node: actionTarget,
+                refresh = await runInstalledAction(name, action, { keys: actionTarget.dataset.keys || '', payloadRoot: actionTarget.dataset.payloadRoot || '', node: actionTarget, keyboard: event.detail === 0,
                     contributionKey: actionTarget.dataset.contributionKey || '', contributionHidden: actionTarget.dataset.contributionHidden || '' }) !== false;
             }
         } catch (err) {
@@ -1369,6 +1367,7 @@ export function initSkills(ctx = {}) {
             requestInstalledSkill(name, beforeOpen);
         },
         showMadeHere: (opener) => { searchInput.value = sourceWords('Made here'); go('extensions/skills', { opener }); },
+        settled: removal.settled,
         openSettings: go,
     };
     const browse = createSkillBrowse({ pane: document.getElementById('skills-pane-browse'), chrome: document.getElementById('skills-browse-chrome'), host });
@@ -1444,7 +1443,7 @@ export function initSkills(ctx = {}) {
         ctx.ws.on('open', invalidateInstalled),  // a lost hint is recovered by re-reading, not replayed
     ] : [];
     const onVisibilityChange = () => {
-        if (document.hidden) { ++openRequest; requestedSkill = ''; clearListingTimers(); }
+        if (document.hidden) { ++openRequest; requestedSkill = ''; clearListingTimers(); void removal.send(); }
         else schedulePoll();
         invalidateInstalled();
     };
@@ -1488,6 +1487,7 @@ export function initSkills(ctx = {}) {
     onPageModuleFacts();
 
     function destroy() {
+        void removal.send();
         destroyed = true;
         clearListingTimers();
         listingReadController?.abort();

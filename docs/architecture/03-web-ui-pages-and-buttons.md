@@ -109,7 +109,7 @@ Code: `files.js`, `files_say.js`.
 
 **Extensions** in Settings holds Skills, MCP servers, Browse and Sources. *Browse* shows a saved catalog and live registries. Install checks that a catalog's release is still the one on the card and refuses files that do not match its digest; a registry gives none. Why an MCP server does not work is judged once, from its status, so its page, the list and Ouroboros's card in Settings show the same cause and the same button.
 
-Merge, Replace and Keep (answers to a skill's update), Skip review, a grant of access and the deletion of a skill made here apply only to the exact files that were shown; if these have changed, the server refuses. Enable and Uninstall name only the skill, Repair also its folder (CLIENT_CONTRACT §11–12). Changes to skills wait in a queue; a later Off from my human wins over a waiting turn-on, not over an installation and its grants.
+Merge, Replace and Keep (answers to a skill's update), Skip review, a grant of access and the deletion of a skill made here apply only to the exact files that were shown; if these have changed, the server refuses. Enable and Uninstall name only the skill, Repair also its folder (CLIENT_CONTRACT §11–12). My page sends an Uninstall when its notice leaves, so `Undo` on that notice sends nothing. Changes to skills wait in a queue; a later Off from my human wins over a waiting turn-on, not over an installation and its grants.
 
 Code: `extensions.js`, `skills.js`, `mcp_recovery.js`, `host_modules.js` (held page modules).
 

@@ -616,6 +616,29 @@ test('the door to Sources ends Browse\'s row of controls and opens over Browse, 
     } finally { browse.destroy(); restore(); }
 });
 
+test('Install of a skill whose removal can still be undone waits until that removal is over', async (t) => {
+    const { pane, chrome, restore } = browseDom();
+    t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));
+    const source = { id: 'ouroboros', name: 'Ouroboros', kind: 'hub', trust: 'trusted' };
+    const steps = [];
+    let over;
+    const browse = createSkillBrowse({ pane, chrome, host: { installedByName: () => new Map(), sources: async () => {}, sourceSnapshot: () => ({ rows: [source] }),
+        refreshInstalled: async () => {}, toast() {}, settled: (name) => { steps.push(`settles ${name}`); return new Promise((resolve) => { over = resolve; }); },
+        catalog: async () => ({ sources: [source], items: [{ id: 'ouroboros/weather', name: 'weather', source_id: source.id, source_name: source.name, trust: source.trust }] }) },
+    api: { install: async (id) => { steps.push(`installs ${id}`); return {}; } } });
+    const later = () => new Promise((resolve) => setImmediate(resolve));
+    try {
+        await browse.show();
+        pane.querySelector('[data-browse-action="install"]').click();
+        await later();
+        assert.deepEqual(steps, ['settles weather']);
+        assert.match(pane.querySelector('.skills-status-text').textContent, /Installing/, 'the press is answered at once');
+        over();
+        await later();
+        assert.deepEqual(steps, ['settles weather', 'installs ouroboros/weather']);
+    } finally { browse.destroy(); restore(); }
+});
+
 test('a confirmed catalog change keeps the old sheet’s facts and withdraws its action, while the fresh card acts on the fresh offer', async (t) => {
     const { doc, pane, chrome, restore } = browseDom();
     t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));

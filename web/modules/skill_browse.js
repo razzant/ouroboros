@@ -298,7 +298,8 @@ function groupHeadHtml(title, { copy = '', actions = '', count = '' } = {}) {
  *   an install comes from its catalog entry, so a list that settles later changes no card, sheet or dialog),
  *   catalog({refresh}): Promise<catalog>, runInstalledAction(name, action, options): Promise,
  *   confirmFirstStart(sourceId): Promise, compare(item, installedRow): Promise<'replace'|'keep'|null>,
- *   toast(msg, tone), showInstalled(name, opener), openSettings(path, {opener}) }.
+ *   toast(msg, tone), showInstalled(name, opener), openSettings(path, {opener}),
+ *   settled(name): Promise (a removal of that name that can still be undone is over) }.
  */
 export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi }) {
     const state = {
@@ -751,6 +752,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         state.pending.set(item.id, { phase: 'installing', startedAt: Date.now() });
         repaintStates();
         try {
+            await host.settled?.(item.name);
             const result = await api.install(item.id, {
                 turnOnWhenReady: true, replace,
                 ...(item.source_key ? { expectedSourceKey: item.source_key } : {}),

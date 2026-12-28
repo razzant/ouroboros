@@ -1,5 +1,5 @@
-// The Skills page controller: lifecycle merge, what the page asks of its two columns (skill_columns.test.js), «Update N»,
-// publish destinations and the repair prompt.
+// The Skills page controller: lifecycle merge, what the page asks of its two columns (skill_columns.test.js) and of a
+// removal that can be undone (skill_removal.test.js), «Update N», publish destinations and the repair prompt.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -695,6 +695,72 @@ test('Find a skill finds a card by every name it is shown by: its own, its conne
     }
 });
 
+test('a press opens a skill\'s row, its switch moves it with the keyboard on it, Uninstall takes it away until Undo or the next act on skills, and one asked for by name stands open', async (t) => {
+    const page = browsePage(t), { env, state, layers, showPage, document, reply, press } = page;
+    enrichmentWorld(t, page);
+    const skill = (name, enabled) => ({ name, source: 'ouroboroshub', type: 'instruction', enabled, review_status: 'clean', executable_review: true, removal: 'uninstall' });
+    let listed = [skill('weather', false), skill('notes', true)];
+    const sent = [];
+    env.routes.set('/api/extensions', () => reply({ skills: listed }));
+    env.routes.set('/api/skill-sources', reply({ sources: [] }));
+    env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
+    env.routes.set('/api/skills/weather/toggle', (_url, init) => {
+        const { enabled } = JSON.parse(init.body);
+        sent.push(`weather ${enabled ? 'on' : 'off'}`);
+        listed = listed.map((each) => (each.name === 'weather' ? { ...each, enabled } : each));
+        return reply({ ok: true });
+    });
+    env.routes.set('/api/skills/notes/uninstall', () => {
+        sent.push('notes removed');
+        listed = listed.filter((each) => each.name !== 'notes');
+        return reply({ ok: true, name: 'notes' });
+    });
+    const controls = mountSkillPages({ env, state, layers, showPage });
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('installed');
+        await settle();
+        const list = document.getElementById('skills-list');
+        const column = (side) => list.querySelector(`[data-skills-column="${side}"]`);
+        const names = () => ['on', 'off'].map((side) => column(side).querySelectorAll('.skills-installed-card').map((card) => card.dataset.skill).join(' '));
+        const heads = () => ['on', 'off'].map((side) => column(side).querySelector('.skills-column-count').textContent);
+        const card = (name) => list.querySelectorAll('.skills-installed-card').find((each) => each.dataset.skill === name);
+        const turn = async (name, on) => {
+            const toggle = card(name).querySelector('.skills-toggle');
+            toggle.focus();
+            toggle.checked = on;
+            for (let at = toggle; at; at = at.parentElement) await at.fire('change', { target: toggle });
+            await settle();
+            return toggle;
+        };
+        assert.deepEqual([names(), heads()], [['notes', 'weather'], ['1', '1']]);
+        const weather = await openRow(press, card('weather'));
+        const toggle = await turn('weather', true);
+        assert.deepEqual([names(), heads(), sent], [['weather notes', ''], ['2', '0'], ['weather on']]);
+        assert.deepEqual([card('weather') === weather, weather.hasAttribute('data-folded'), document.activeElement === toggle], [true, false, true]);
+        await press(weather.querySelector('[data-skill-fold]'));
+        assert.equal(weather.hasAttribute('data-folded'), true);
+
+        const uninstall = async () => press((await openRow(press, card('notes'))).querySelector('.skills-uninstall'));
+        const notice = () => document.body.querySelectorAll('.toast').find((toast) => !toast.classList.contains('is-hiding') && toast.querySelector('.toast-words').textContent === 'notes is removed');
+        await uninstall();
+        assert.deepEqual([names(), heads(), sent.length, Boolean(notice())], [['weather', ''], ['1', '0'], 1, true]);
+        assert.equal(document.body.querySelector('.confirm-dialog'), null, 'nothing is asked');
+        await notice().querySelector('.toast-action').fire('click', { stopPropagation() {} });
+        await settle();
+        assert.deepEqual([names(), sent.length], [['weather notes', ''], 1], 'nothing was sent, and it stands where it was');
+        await uninstall();
+        await turn('weather', false);
+        assert.deepEqual([names(), heads(), sent.slice(1), notice()], [['', 'weather'], ['0', '1'], ['notes removed', 'weather off'], undefined]);
+
+        env.window.dispatchEvent({ type: 'ouro:open-skills', detail: { skill: 'weather' } });
+        await settle();
+        assert.deepEqual([card('weather').hasAttribute('data-folded'), document.activeElement === card('weather').querySelector('.skills-card-name')], [false, true]);
+    } finally {
+        controls.destroy();
+    }
+});
+
 test('Sources arrival and Refresh use one authoritative list for both its row and page', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
@@ -1092,8 +1158,7 @@ test('an installed skill\'s sheet reads and borrows the entry its catalog_id con
     }
 });
 
-function enrichmentWorld(t) {
-    const { env } = world(t);
+function enrichmentWorld(t, { env } = world(t)) {
     const create = env.document.createElement;  // this DOM double parses a template's markup into the node itself
     env.document.createElement = (tag) => {
         const node = create(tag);

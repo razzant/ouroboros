@@ -115,7 +115,7 @@ test('one that went and comes back stands where it stood, in the middle or at th
     columns.open(card('two'));
     for (const name of ['two', 'three']) {
         columns.paint(without(name));
-        assert.deepEqual(names('on'), without(name).map((skill) => skill.name));
+        assert.deepEqual([names('on'), columns.heir(name)?.dataset.skill], [without(name).map((skill) => skill.name), name === 'two' ? 'three' : undefined], 'and whose place the keyboard takes');
         columns.paint(all);
         assert.deepEqual(names('on'), ['one', 'two', 'three'], name);
     }
