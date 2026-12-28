@@ -122,8 +122,8 @@ _OWNER_WORDS_PARAM = (
 _START_TASK_DESCRIPTION = (
     "Start separate independent work with its own task id and card. This request's work already exists: "
     "move_to_project places it, with the same id. Memory of past work is not evidence that an artifact still exists; one "
-    "cheap probe (list_skills, list_files) shows it. The work starts in this room, in the one that project_id names (from "
-    "list_projects), or by project_name in the active room that was made under that name and still has it, else in a new one. "
+    "cheap probe (list_skills, list_files) shows it. The work starts in this room, in the one that project_id names, or "
+    "by project_name in the active room that was made under that name and still has it, else in a new one. "
     "A room that was renamed, converted or made otherwise needs its id: its title as project_name would make a second room. "
     "A room this start creates begins on the model I name too, unless model_scope='work'; 'new_room' says the words I cite are "
     "about that room, which keeps it as my human's choice. A room that exists keeps its own. "
@@ -464,7 +464,7 @@ def get_tools() -> List[ToolEntry]:
                     "project_id": {"type": "string", "description": "Exact id from list_projects.", "default": ""},
                     "claim_note": {"type": "object", "description": "Only for a room project_name creates: one active global note this work starts with, the room already in its claims for me.", "required": ["topic", "expected_revision"], "properties": {
                         "topic": {"type": "string"}, "expected_revision": {"type": "string", "description": "From knowledge_read."}}},
-                    "workspace_root": {"type": "string", "description": "The work's folder by absolute path: an ordinary folder or, for work that uses Git, a worktree root, outside Ouroboros's own repo and data. Omitted: the room's folder or, in Main, Ouroboros's own repo.", "default": ""},
+                    "workspace_root": {"type": "string", "description": "The work's folder by absolute path: an ordinary folder or, for work that uses Git, a worktree root, outside Ouroboros's own repo and data. Omitted: the room's folder or, outside a Project, Ouroboros's own repo.", "default": ""},
                     "workspace": {"type": "string", "description": "'none': the work goes without the room's folder. Otherwise empty.", "default": ""},
                     "context_requires_self_body_docs": {"type": "boolean", "description": "true for work on Ouroboros's code, UI design, mockups or host-styled widgets, a copy or another folder included: the task gets the design bible of docs/DESIGN.md in every mode while it fits. It preloads no manual; the body map names the chapters for what the work touches.", "default": False},
                     "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md, about 70,000 tokens, in every mode, for a task that itself needs the whole book, never for its subject; a route too small for it refuses the task. false: read it from the body map."},

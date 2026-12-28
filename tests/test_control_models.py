@@ -767,6 +767,30 @@ def test_main_role_cannot_be_saved_as_a_route_but_room_follow_main_remains(confi
     assert writes == [{"kind": "main"}]
 
 
+@pytest.mark.parametrize("caller", ["the id of its folder", "a Project", "a store that is busy"])
+def test_a_room_switch_that_names_no_project_reaches_only_a_project_the_caller_has(configured_model_start, monkeypatch, caller):
+    from ouroboros.composer_cognition import read_model_choice
+    from ouroboros.projects_registry import create_project
+    from ouroboros.store import StoreBusy
+    from ouroboros.tools.control_runtime import _switch_model
+
+    ctx, _events = configured_model_start
+    monkeypatch.setattr("ouroboros.gateway.ui_preferences.record_model_recent", lambda *a: None)
+    create_project(ctx.drive_root, "orchard")
+    before = read_model_choice(ctx.drive_root, "orchard")["model"]
+    ctx.project_id = "proj_0123456789ab" if caller == "the id of its folder" else "orchard"
+    if caller == "a store that is busy":
+        def busy(*_args, **_kwargs):
+            raise StoreBusy("reading the bindings")
+
+        monkeypatch.setattr("ouroboros.project_admission.lineage_project", busy)
+    text = _switch_model(ctx, model="vendor/fast-one", scope="room", owner_words="use the other one")
+    said = {"the id of its folder": "This work has no room.", "a Project": '"project_id": "orchard"',
+            "a store that is busy": "room could not be read (StoreBusy: "}[caller]
+    assert said in text and ("Nothing was saved." in text) is (caller == "a store that is busy")
+    assert read_model_choice(ctx.drive_root, "orchard")["model"] == ("vendor/fast-one" if caller == "a Project" else before)
+
+
 def test_words_about_everything_new_reach_the_main_chats_own_writer_and_never_mains_role(model_start, tmp_path, monkeypatch):
     """``scope="new"`` is the capsule's own writer: the model new work starts on in Main, and a new room with it.
     Asked to return the system model, it clears that choice, so Main's own binding (pin, window, tier) answers again

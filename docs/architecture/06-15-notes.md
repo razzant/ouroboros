@@ -34,7 +34,7 @@ A saved task that had not begun starts only if its record proves this, and prove
 - `project_dispatch_unconfirmed`: an earlier start cannot be ruled out. Neither a move nor the deadline ends this wait, but a Stop does.
 - If the registry, the bindings or the folder cannot be read, the host checks again on its own. If the Project on the task's record is deleted, gone or not the same one, the task ends as failed, and its result says what differs.
 
-A task can carry an id that no Project had when it was admitted, for example one taken from its folder. A Project registered under that id later, often by new work that the same task starts, neither ends the task nor takes it in: after a restart, a crash of its worker or a released hold the task goes on in its own chat and folder. The two share what is kept under the id, such as the Project's memory, and deleting the Project ends the task too. A helper that the task schedules later is new work and is admitted to the Project.
+A task can carry an id that no Project had when it was admitted, for example one taken from its folder. A Project registered under that id later neither ends the task nor takes it in: after a restart, a crash of its worker or a released hold the task goes on in its own chat and folder. The two share what is kept under the id, such as the Project's memory, and deleting the Project ends the task too. A helper that the task schedules later, or a work that it starts without naming a Project, is new work and is admitted to the Project.
 
 Work that a Quit or a crash left in the queue starts only after Resume, except what slept cold (§9). Resume lifts none of these holds, and its answer names the one that stands.
 

@@ -291,11 +291,21 @@ def _source_note(ctx: ToolContext, evt: Dict[str, Any], selected: str) -> str:
 
 
 def _inherited_project_scope(ctx: ToolContext) -> str:
-    """Only the caller's own room supplies a default for separate new work."""
-    from ouroboros.projects_registry import project_id_for_task
+    """The Project separate new work starts in when its start names none; ``""`` when the caller has none to give.
 
-    return str(project_id_for_task(canonical_data_root(ctx), str(getattr(ctx, "task_id", "") or ""), strict=True)
-               or getattr(ctx, "project_id", "") or "")
+    The nearest binding names it: the caller's own, its parent's or its root's (a move binds the root alone). Without one
+    it is the Project registered under the id the caller runs with; admission judges one being deleted. An id that no
+    Project has, taken from a folder or named through the task API, only scopes memory and lane: passed on, it would
+    register a Project nobody asked for, with the folder of the new work."""
+    from ouroboros.project_admission import lineage_project, project_admission_view
+
+    root, metadata = canonical_data_root(ctx), getattr(ctx, "task_metadata", None)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    bound = lineage_project(root, [getattr(ctx, "task_id", ""), metadata.get("parent_task_id"), metadata.get("root_task_id")])
+    scope = str(getattr(ctx, "project_id", "") or "")
+    if bound or not scope:
+        return bound
+    return scope if project_admission_view(root, scope, allow_unregistered=True)["project"] else ""
 
 
 def _attach_client_surface(ctx: ToolContext, evt: Dict[str, Any]) -> None:
@@ -515,18 +525,14 @@ def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: A
                 "filesystem-clean; use lowercase alphanumeric/_/-/. (<=64 chars)"
             )
         pid = sanitize_project_id(project_id)
-    elif display_name:
-        # Pin the same id for model choice and the durable intent, before source preparation.
+    else:
         try:
-            pid = named_project_view(canonical_data_root(ctx), display_name)["project_id"]
+            # Pin the id a name chooses for model choice and the durable intent, before source preparation. Without a
+            # name a private owner start begins in Main, never in the Presence room, any other in the caller's Project.
+            pid = (named_project_view(canonical_data_root(ctx), display_name)["project_id"] if display_name
+                   else "" if private else _inherited_project_scope(ctx))
         except (OSError, RuntimeError, ValueError) as exc:  # a busy store is a RuntimeError
             return "", "", f"⚠️ PROMOTE_REJECTED: project lookup failed ({type(exc).__name__}: {exc}). Nothing was scheduled."
-    elif private:
-        # A private owner start without a selection starts in Main, never in the Presence room.
-        pid = ""
-    else:
-        # The caller's own room supplies the default, never a sibling's origin.
-        pid = sanitize_project_id(_inherited_project_scope(ctx))
     target, wanted = pid, str(source or "").strip()
     if not pid and wanted:  # the source names the room its admission will register (``resolve_promote_source``)
         from ouroboros.project_sources import valid_git_url
@@ -692,6 +698,8 @@ def _start_task(
                 " (workspace_root named the Ouroboros repository itself; an "
                 "ordinary task over it — no separate workspace)"
             )
+    elif not (room_id or workspace_sentinel) and getattr(ctx, "workspace_root", None):
+        repo_root_note = " (no folder was named, and this work's own is not passed on)"
     tid = new_task_id()
     routing_token = uuid.uuid4().hex
     disabled_reason = _promotion_pool_disabled_from_snapshot(ctx)
