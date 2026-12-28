@@ -353,18 +353,18 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
         assert page.locator("#evo-stop").is_disabled(), "Stop keeps its place while there is nothing to stop"
         setup_browser.capture(page, f"evolution-narrow-{'touch' if touch else 'mouse'}")
         # Wider: the Dashboard's window over a small tablet, and over a slightly wider app.
-        for (width, height), body in [((984, 820), 474), ((1034, 838), 524)]:
+        for (width, height), body in [((888, 820), 474), ((938, 838), 524)]:
             page.set_viewport_size({"width": width, "height": height})
             page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
             wide = page.evaluate(_NARROW_FACTS)
             assert abs(wide["body"] - body) <= 2, ("the docked tab body", width, wide["body"])
             one_row(wide)
             setup_browser.capture(page, f"evolution-wide-{width}-{'touch' if touch else 'mouse'}")
-        # Between the phone's stack and the tablet's row (a 1162×820 window on the owner's stand: a 456 px body) the
+        # Between the phone's stack and the tablet's row (a 456 px body) the
         # verbs keep one row while the line under the history may not fit: at every such width its dot never ends the
         # count's line, and the line never runs past its card.
         between = []
-        for width in range(1150, 1180, 2):
+        for width in range(858, 888, 2):
             page.set_viewport_size({"width": width, "height": 820})
             page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
             facts = page.evaluate(_NARROW_FACTS)

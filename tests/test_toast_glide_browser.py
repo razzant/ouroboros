@@ -4497,7 +4497,7 @@ FILTER = """() => { const field = document.querySelector('#page-files .ui-search
 def test_a_notice_goes_round_only_what_it_would_cover_itself(toast_ui, tmp_path):
     """Beside Files' filter the notice ends clear of it and stands under the bar: the empty room of its shadow takes no
     press and covers nothing. Its words cut, the column scrolls and takes every press over it: all of it clears the filter."""
-    page = _room(toast_ui, 924, 896, saved=history([]))
+    page = _room(toast_ui, 950, 896, saved=history([]))
     _serve_notes(page)
     name, facts = f'toast-beside-filter-{toast_ui["engine"]}', {}
     try:
@@ -4508,7 +4508,7 @@ def test_a_notice_goes_round_only_what_it_would_cover_itself(toast_ui, tmp_path)
         facts['corner'] = page.evaluate(UNDER_BARS, ['#page-files > .app-page-header'])
         facts['whole'] = page.evaluate(FILTER)
         setup_browser.capture(page, name)
-        page.set_viewport_size({'width': 924, 'height': int(facts['whole']['toast']['bottom']) + 10})
+        page.set_viewport_size({'width': 950, 'height': int(facts['whole']['toast']['bottom']) + 10})
         rest(page)
         page.evaluate(FRAMES)
         facts['cut'] = page.evaluate(FILTER)

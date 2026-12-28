@@ -1574,7 +1574,7 @@ window.addEventListener('pagehide', (event) => {
 });
 loadVersion();
 syncNavigationState();
-openInitialPage(showPage, state.activePage); layers.batch(() => {});
+openInitialPage(showPage, state.activePage); if ((window.ouroViewportScale?.percent ?? 100) === 100) layers.batch(() => {});  // going back loses another size
 // A new, unconfigured profile keeps the tab's About handback through the setup reload.
 initOnboardingOverlay({ onReady: () => { void settingsControls.returnResetAbout(); } });
 
