@@ -57,8 +57,9 @@ test('each navigation tells the rooms on screen what covers them, and which of t
 });
 
 test('what came to a living Main under a window is met once as the window has gone: the start\'s landing, or a return', async () => {
-    for (const [what, { closed, unread = 2, opening = false, project = null, sheet = false }, entered, stillOpening] of [
+    for (const [what, { closed, unread = 2, came = true, opening = false, project = null, sheet = false }, entered, stillOpening] of [
         ['a revision came', { closed: true }, ['return'], false],
+        ['unread since before the place opened: it stands as it was, and nothing is asked', { closed: true, came: false }, [], false],
         ['the start\'s own landing waited', { closed: true, opening: true }, ['land'], true],  // enterMain ends it
         ['nothing came: nothing is asked', { closed: true, unread: 0, opening: true }, [], true],
         ['a jump lands by itself', { closed: false, opening: true }, [], false],
@@ -67,7 +68,7 @@ test('what came to a living Main under a window is met once as the window has go
         ['a sheet, under which Main rested and has returned', { closed: true, sheet: true }, [], false],
     ]) {
         const mainChat = { id: 'main', page: { dataset: {} } }, nova = { id: 'nova' }, how = [], projectInstances = new Map([['nova', nova]]);
-        const context = vm.createContext({ state: { activePage: 'chat' }, navState: { mobileDrawerOpen: false, activeProjectId: project }, mainChat, projectInstances,
+        const context = vm.createContext({ state: { activePage: 'chat', mainVisibleRevision: 9 }, revisionUnder: came ? 7 : 9, navState: { mobileDrawerOpen: false, activeProjectId: project }, mainChat, projectInstances,
             enterMain: (each) => how.push(each), mainUnreadCount: () => unread, roomCoversMain: () => false,
             placeWindow: { isOpen: () => false, covers: () => false, asSheet: () => sheet, gone: () => null, arrived: () => null, giveBack: () => closed },
             document: { hidden: false, body: { classList: { toggle() {} } }, querySelectorAll: () => [] },

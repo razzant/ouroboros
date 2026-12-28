@@ -244,7 +244,7 @@ function commitPage(pageName, options = {}, turn = () => {}) {
     const changingPage = state.activePage !== pageName;
     if (changingPage) {
         // What a room opened over the whole app closes under a place; the field in use in a place lets go while it shows.
-        if (state.activePage === 'chat') for (const room of roomsOnScreen()) room.closeOver?.(); else placeWindow.letGo();
+        if (state.activePage === 'chat') { revisionUnder = state.mainVisibleRevision; for (const room of roomsOnScreen()) room.closeOver?.(); } else placeWindow.letGo();
         restorePlaces.take();  // the scrolls of the page going, still waiting for their frame (page_places.js)
         state.activePage = pageName;
         // Before the window takes the focus, which ends a selection in WebKit; and both measure before a page is shown for them.
@@ -334,7 +334,7 @@ function updateUnreadBadge() {
 
 // Main's first known snapshot seeds a never-set cursor; arrivals after it still need a covering paint.
 let mainBaselineRevision = null, mainSeedWrite = null;
-let mainOpening = true;  // the app's start opens Main once, unless the reader moved it first (DESIGN "Unread")
+let mainOpening = true, revisionUnder = null;  // the app's start opens Main once, unless the reader moved it first (DESIGN "Unread"); its revision as a place opened
 function observeMainRevision(revision, reconcile = true) {
     if (Number.isSafeInteger(revision)) state.mainVisibleRevision = revision;
     if (!Number.isSafeInteger(state.mainVisibleRevision)) return;
@@ -539,7 +539,7 @@ function syncNavigationState(resample = false) {
         const closed = placeWindow.giveBack(Boolean(selected?.keptRanges));
         rooms.restoreSelection(selected);
         // What came to a Main that went on living under the window is met now, as on any return; a jump lands by itself.
-        if (closed && room === mainChat && !placeWindow.asSheet() && mainUnreadCount() > 0) enterMain(mainOpening ? 'land' : 'return');
+        if (closed && room === mainChat && !placeWindow.asSheet() && mainUnreadCount() > 0 && (mainOpening || state.mainVisibleRevision !== revisionUnder)) enterMain(mainOpening ? 'land' : 'return');
         else if (closed === false) mainOpening = false;
         room?.showHistoryNotice?.();
     });
