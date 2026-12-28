@@ -694,17 +694,17 @@ def pin_recipient(root, captured_task_id, conversation_key, pin, *, expect, admi
         return pin or {}
 
 
-def retain_focus_source(root, task_id):
+def retain_focus_source(root, task_id, *, named=None):
     """The context source of an admitted focus, or of an arrival whose author's mail leaves facts out
     (``place_intake.offer_to_author``); heard-only arrivals name none. It is the arrival's own row, by its exact
     address (``chat_chain.context_address``); an arrival that retained a blob before keeps it. Returns the reference.
 
     The mark lives in the existing dedup record, so source row bytes and byte coordinates stay
     unchanged; dialogue_store projects it as the row's address for every row reader.
-    Caller holds intake_lock through this operation (and a focus's running-task write).
-    """
+    Caller holds intake_lock through this operation (and a focus's running-task write). ``named``: the event's chat and
+    id, by which its row is found when its place was connected while it waited: the row has the first place's task id."""
     with dialogue_store.transaction(root, write=False) as conn:
-        row = _record(conn, task_id)
+        row = _record(conn, task_id) or named and dialogue_store._existing_named(conn, *named)
     if row is None:
         raise ValueError('Focus requires its captured event')
     body = dialogue_store.decode(row['body'])

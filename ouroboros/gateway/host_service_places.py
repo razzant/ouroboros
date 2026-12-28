@@ -127,6 +127,8 @@ def presence_hearing(ctx: Any, skill_name: str, admission: Any, event: Any, capt
     root = ctx.data_dir
     _, _, result, execution, started = _intake_facts(ctx, admission, event, continuing)
     if execution is not None:  # a retry joins its live turn here: it reserves nothing, so it never waits on money
+        if admission.stop_after:
+            return None, None, admission, False  # recorded: its ordinary request is the one that joins
         _rate(ctx, skill_name)
         return None, execution, admission, False
     # A captured resend may finish an owed legacy import even when its answer is already settled.
@@ -466,6 +468,31 @@ def _queue_custody_refusal(data_dir: Any, turn_id: str, identity: str) -> None:
         raise custody_refusal(stored, physical, custody)
 
 
+def _admit_event(ctx: Any, skill_name: str, binding_id: str, event: Any, revision: int) -> tuple[Any, Any]:
+    """``(admission, answer)``: the place that serves ``event``, and the answer another place already gave it, else None.
+    An event keeps the place it was recorded under while that one hears new events, also when a closer one was connected
+    meanwhile: its holder and its followers are known by the id that place gave it."""
+    from ouroboros.gateway import host_service as host
+    from ouroboros.place_intake import recorded_elsewhere
+    from ouroboros.places import STATE_PAUSED
+    from ouroboros.presence_admission import PresenceAdmissionError
+
+    admit = functools.partial(
+        host._admit_presence, ctx, skill_name, persist_import=False, provider=event.provider, account_id=event.account_id,
+        conversation_id=event.conversation_id, thread_id=event.thread_id, connected_revision=revision)
+    admission = admit(binding_id=binding_id)
+    if binding_id or admission.place is None:
+        return admission, None
+    first, answer = recorded_elsewhere(ctx.data_dir, event, admission)
+    if not first or answer is not None:
+        return admission, answer
+    try:
+        kept = admit(binding_id=first)
+    except PresenceAdmissionError:  # that place is gone
+        return admission, None
+    return (admission if kept.place.state == STATE_PAUSED else kept), None
+
+
 def _admit_presence(ctx: host.HostServiceContext, skill_name: str, binding_id: str, *, live_event: bool = True,
                     persist_import: bool = True, **origin: str) -> Any:
     from ouroboros.presence_admission import admit_presence_turn
@@ -531,6 +558,7 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
         connector_fact_labels,
         outside_origin,
         parse_event_wire,
+        parse_handover,
         settled_resend,
     )
     from ouroboros.presence_executions import PresenceTurnInterrupted
@@ -545,7 +573,7 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
         payload = await request.json()
         if not isinstance(payload, dict) or set(payload) - {
             "binding_id", "event", "staged_files", "delivery_reporting_version", "continuation_version",
-            "attention_version", "connected_revision",
+            "attention_version", "connected_revision", "stop_after", "followers",
         }:
             return _presence_error("invalid presence payload", 400, "presence_payload_invalid", "rejected")
         # The connection an owner_bot event arrived under (telegram_owner_bot); -1 when the sender named none.
@@ -561,15 +589,16 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
         event = await host._bounded_intake(ctx, functools.partial(
             parse_event_wire, event_payload,
             staged_files=payload.get("staged_files"), reporting_version=reporting_version, continuing=continuing))
-        admission = await host._bounded_intake(ctx, functools.partial(
-            host._admit_presence, ctx, skill_name, binding_id, persist_import=False,
-            provider=event.provider, account_id=event.account_id, conversation_id=event.conversation_id,
-            thread_id=event.thread_id, connected_revision=revision))
+        handover = parse_handover(payload, event)
+        admission, answer = await host._bounded_intake(ctx, functools.partial(
+            _admit_event, ctx, skill_name, binding_id, event, revision))
         if outside_origin(admission, event):
             return _presence_error("presence event does not match its owner-created binding", 403,
                                    "presence_origin_mismatch", "rejected")
         if await _unofficial_owner_bot(ctx, admission, _token_payload, intake=True):  # before capture, as at A's feed doors
             return _presence_error(_UNOFFICIAL, 403, "connector_mismatch", "blocked")
+        if answer is not None:
+            return JSONResponse(await _turn_body(ctx, answer, continuing, attending))
         staged_files = await host._bounded_intake(
             ctx, functools.partial(host._presence_staged_files, ctx, skill_name, payload.get("staged_files")))
         turn_id = presence_turn_task_id(admission.binding_id, event.source_event_id)
@@ -585,14 +614,19 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
             if settled is None:
                 raise
             return JSONResponse(await _turn_body(ctx, settled, continuing, attending))
-        admission = replace(admission, fact_labels=declared)
+        admission = replace(admission, fact_labels=declared, **handover)
         # Hearing precedes allowance, wake and capacity; cached custody remains the replay authority.
         captured, saved = await _capture_with_group_membership(ctx, admission, event, staged_files, turn_id,
                                                                identity, continuing)
         if saved is not None:
             return JSONResponse(await _turn_body(ctx, saved, continuing, attending))
+        recorded = {"ok": True, "status": "recorded", "turn_ref": turn_id}  # its ordinary request is still to come
+        if admission.stop_after == "record":
+            return JSONResponse(recorded)
         result, execution, admission, routed = await host._bounded_intake(ctx, functools.partial(
             presence_hearing, ctx, skill_name, admission, event, captured, continuing=continuing))
+        if admission.stop_after and result is None and execution is None:
+            return JSONResponse(recorded)
         if result is None and execution is None:  # a wake: its money, late holder and dispatch (#5597)
             result, execution = await host._bounded_wake(ctx, functools.partial(
                 presence_wake, ctx, skill_name, admission, event, event_payload, captured,

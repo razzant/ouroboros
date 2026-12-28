@@ -1239,6 +1239,7 @@ def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
+    os.environ.pop("OUROBOROS_WORK_ROOT_BASIS", None)  # a parent server's pin for its own data root, not for this drive
     version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
     args = _parse_args()
 

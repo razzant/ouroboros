@@ -559,6 +559,7 @@ def _row_fact(binding: ReviewWaitBinding, row: Mapping[str, Any]) -> str:
     turn = "this turn" if owner == binding.task_id else f"turn {owner}" if owner else "an unattributed turn"
     from ouroboros.dialogue_provenance import (dialogue_text, place_message_facts, reaction_action_words,
                                                reaction_fact, wordless_reaction)
+    from ouroboros.presence_message_facts import AHEAD
     text = json_dumps_utf8(str(row.get("text") or ""), ensure_ascii=False)  # their exact words, and only those
     facts = place_message_facts(row)  # the connector's, beside the quoted words in their own labelled block
     text += "".join(f"\n  {line}" for line in facts.splitlines())
@@ -577,9 +578,10 @@ def _row_fact(binding: ReviewWaitBinding, row: Mapping[str, Any]) -> str:
                 f"by {sender}{own} (event {row.get('client_message_id')}; not a new arrival): {text}")
     if row.get("direction") == "in":
         sender = row.get("sender_label") or row.get("sender_session_id") or "an unnamed participant"
+        taken = AHEAD if row.get("recorded_before_turn") else f"taken by {turn}"  # it names a turn that may never begin
         if wordless_reaction(row):
-            return f"- reaction from {sender} (event {row.get('client_message_id')}, taken by {turn}): {dialogue_text(row)}"
-        return f"- message from {sender} (event {row.get('client_message_id')}, taken by {turn}): {text}"
+            return f"- reaction from {sender} (event {row.get('client_message_id')}, {taken}): {dialogue_text(row)}"
+        return f"- message from {sender} (event {row.get('client_message_id')}, {taken}): {text}"
     if row.get("direction") == "out":
         return f"- reply recorded by {turn} (authored; delivery unconfirmed): {text}"
     return f"- {row.get('type') or row.get('direction') or 'row'} recorded by {turn}: {text}"
