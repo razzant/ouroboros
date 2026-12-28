@@ -49,18 +49,20 @@ function serviceRow(row) {
 const groupHtml = (key, title, rows) => `<section class="section-group" data-row-key="${key}" data-group="${key}"><h3 class="section-group-title">${escapeHtml(tx(title))}</h3>`
     + `<div class="ui-card connection-rows">${rows.join('')}</div></section>`;
 
-/** The installed skills in two counts, then the way to more of them. */
+/** The installed skills in two counts, each with what of it needs the owner or else its first names, then the way to more. */
 function skillsHtml({ skills, rows }) {
     const facts = skillPages().facts(), counts = skillCounts(skills, rows), read = Array.isArray(skills);
-    const [on, off] = ['on', 'off'].map((side) => ({ n: facts[side] ?? counts[side].n, names: counts[side].names.join(', ') }));
+    const [on, off] = ['on', 'off'].map((side) => {
+        const needs = side === 'off' ? facts.needsOff || 0 : (facts.needs || 0) - (facts.needsOff || 0);
+        return { n: facts[side] ?? counts[side].n, owner: needs > 0, fact: needs ? count(needs, '{n} needs you', '{n} need you') : counts[side].names.join(', ') };
+    });
     const row = (key, side, name, fact, more = {}) => connectionRowHtml({ key, attrs: `data-extensions-open="extensions/skills"${side ? ` data-side="${side}"` : ''}`,
         glyph: glyphHtml('hat-graduation'), name: `data-i18n-fmt="connections.count">${escapeHtml(name)}`, fact, ...more });
     const more = Number.isFinite(facts.sources) ? (facts.catalog ? fmt(facts.sources === 1 ? '{count} from {n} source' : '{count} from {n} sources', { count: facts.catalog, n: facts.sources })
         : count(facts.sources, '{n} source', '{n} sources')) : '';
     return groupHtml('skills', 'Skills', [
-        ...(read ? [row('on', 'on', fmt('{n} on', { n: on.n }), facts.needs ? count(facts.needs, '{n} needs you', '{n} need you') : on.names,
-            { owner: facts.needs > 0, mark: facts.working ? statusMarkHtml('', markView({ mark: 'moving' })) : '' }),
-        row('off', 'off', fmt('{n} switched off', { n: off.n }), off.names, { quiet: true })] : [row('all', '', tx('Installed skills'), '')]),
+        ...(read ? [row('on', 'on', fmt('{n} on', { n: on.n }), on.fact, { owner: on.owner, mark: facts.working ? statusMarkHtml('', markView({ mark: 'moving' })) : '' }),
+        row('off', 'off', fmt('{n} switched off', { n: off.n }), off.fact, { owner: off.owner, quiet: true })] : [row('all', '', tx('Installed skills'), '')]),
         connectionRowHtml({ key: 'browse', attrs: 'data-extensions-open="extensions/browse"', glyph: glyphHtml('add'), name: `>${escapeHtml(tx('Browse more'))}`, fact: more }),
     ]);
 }

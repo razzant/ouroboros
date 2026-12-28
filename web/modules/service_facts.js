@@ -31,7 +31,7 @@ let told = { path: '', words: '' };  // what another page did to a service, said
 let frame = null;
 
 /** What skills.js says of its pages and lends of a skill's own acts: `facts()` with `installed`, `on`, `off`, `needs`, `working`,
- *  `sources`, `catalog` and a failure flag for each listing; `shown()`, asked when a page of connections comes on screen;
+ *  `sources`, `catalog` and a failure flag for each listing (`needsOff`: how many of `needs` are switched off); `shown()`, asked when a page of connections comes on screen;
  *  `turn`, `act`, `showSkill`, `browseFor` and `showSide`; `gone(name)`, whether a removed skill only waits for its notice. */
 export function sayExtensions(source) {
     lent = source || NOTHING;

@@ -545,14 +545,15 @@ export function initSkills(ctx = {}) {
     // What the sheet of Extensions says of these views (extensions_sheet.js), from reads already made (never a read of its own).
     function sectionFacts() {
         const rows = snapshot?.rawSkills ? projected() : null, listed = rows?.filter((skill) => !skill.lifecycle_virtual);
-        const on = listed?.filter((skill) => sideOf(skill) === 'on').length ?? null;
+        const on = listed?.filter((skill) => sideOf(skill) === 'on').length ?? null, needs = rows?.filter((skill) => modelOf(skill).needs) || [];
         return {
             installed: listed ? listed.length : null,
             on,
             off: listed ? listed.length - on : null,
             catalog: cache.catalogValue?.items?.length ?? null,
             installedFailed,
-            needs: rows ? rows.filter((skill) => modelOf(skill).needs).length : 0,
+            needs: needs.length,
+            needsOff: needs.filter((skill) => sideOf(skill) === 'off').length,  // of these, in the column of what is off
             working: inFlightCount(lifecycleEventsFromQueue(snapshot?.queue)),
             sources: Array.isArray(cache.sourcesValue) ? cache.sourcesValue.length : null,
             sourcesFailed: Boolean(cache.sourcesError),

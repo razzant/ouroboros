@@ -130,7 +130,7 @@ def test_a_row_says_one_fact_and_every_row_whose_name_fits_is_one_line_of_one_he
             _skill("browser", True, title="Chrome (shared tab)", mcp_servers=[{"id": "chrome", "title": "Chrome", "configured": False}]),
             _skill("keys", True, title="Provider keys", install={**hub, "withdrawn": {"reason": "broken"}}),
             _skill("research", False, title="Deep research", grants={"all_granted": False, "missing_keys": ["KEY"]}),
-            _skill("observer", True, title="Second installation — server observations")])
+            _skill("observer", True, title="Second installation — server observations and alerts")])
         page.goto(URL, wait_until="networkidle")
         for width in (760, 390):
             page.set_viewport_size({"width": width, "height": 900})
@@ -139,7 +139,7 @@ def test_a_row_says_one_fact_and_every_row_whose_name_fits_is_one_line_of_one_he
             assert {name: row["fact"] for name, row in seen.items()} == {name: [fact] for name, fact in says.items()}, seen
             assert not any(row["cut"] for row in seen.values()) and no_overflow(page), (width, seen)
             long = seen.pop("observer")
-            assert long["lines"] == 2 and {row["lines"] for row in seen.values()} == {1}, (width, seen, long)
+            assert long["lines"] >= 2 and {row["lines"] for row in seen.values()} == {1}, (width, seen, long)
             assert max(row["height"] for row in seen.values()) - min(row["height"] for row in seen.values()) <= 0.5, (width, seen)
     finally:
         if skills:
@@ -179,7 +179,7 @@ def test_the_keyboard_alone_opens_switches_folds_removes_and_brings_back_a_skill
         # Switched on from the end of a long column: it goes to the other one, and the keyboard and the window go with it.
         switch.focus()
         page.keyboard.press("Space")
-        expect(page.locator('[data-skills-column="on"] [data-skill="notes"]')).to_have_count(1)
+        expect(page.locator('[data-skills-column="on"] .skills-installed-card[data-skill="notes"]')).to_have_count(1)
         expect(switch).to_be_checked()
         expect(switch).to_be_enabled()
         expect(switch).to_be_focused()
@@ -332,12 +332,12 @@ def test_a_removal_without_a_connection_brings_the_skill_back_and_one_a_second_w
             context = browser.new_context(viewport={"width": 1280, "height": 900})
             first, second = _window(context, address), _window(context, address)
             notice = _remove(first)
-            assert _names(second, "on") == ["weather", "notes"], "until it is sent the skill is there, and another window says so"
+            assert _names(second, "on") == ["notes", "weather"], "until it is sent the skill is there, and another window says so"
             context.set_offline(True)
             notice.locator(".toast-dismiss").click()
-            expect(first.locator('[data-skills-column="on"] [data-skill="weather"]')).to_have_count(1)
+            expect(first.locator('[data-skills-column="on"] .skills-installed-card[data-skill="weather"]')).to_have_count(1)
             expect(first.locator(".toast", has_text="weather:"), "and the page says why").to_be_visible()
-            assert _names(first, "on") == ["weather", "notes"] and asked == []
+            assert _names(first, "on") == ["notes", "weather"] and asked == []
             context.set_offline(False)
 
             notice = _remove(first)

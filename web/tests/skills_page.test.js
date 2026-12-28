@@ -767,7 +767,7 @@ test('a count of the sheet opens the very column it counts; what a page of a ser
     const page = browsePage(t), { env, state, layers, showPage, document, reply, press } = page;
     enrichmentWorld(t, page);
     const skill = (name, enabled, more = {}) => ({ name, source: 'ouroboroshub', type: 'instruction', enabled, review_status: 'clean', executable_review: true, removal: 'uninstall', ...more });
-    let listed = [skill('weather', true), skill('notes', true), skill('mail', true, { install: { source: { id: 'hub', name: 'Hub', kind: 'hub' }, withdrawn: { reason: 'broken' } } }), skill('games', false)];
+    let listed = [skill('weather', true), skill('notes', true), skill('mail', true, { install: { source: { id: 'hub', name: 'Hub', kind: 'hub' }, withdrawn: { reason: 'broken' } } }), skill('games', false, { content_hash: 'h', grants: { all_granted: false, missing_keys: ['KEY'], missing_permissions: ['net'] } })];
     const sent = [];
     env.routes.set('/api/extensions', () => reply({ skills: listed }));
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
@@ -789,7 +789,7 @@ test('a count of the sheet opens the very column it counts; what a page of a ser
         const sheet = () => counts().map((row) => [row.querySelector('.connection-name').textContent, row.querySelector('.connection-fact').textContent]);
         const heads = () => ['on', 'off'].map((side) => list.querySelector(`[data-skills-column="${side}"]`).querySelector('.skills-column-count').textContent);
         const notices = () => document.body.querySelectorAll('.toast').filter((toast) => !toast.classList.contains('is-hiding')).map((toast) => toast.querySelector('.toast-words').textContent);
-        assert.deepEqual([sheet(), heads()], [[['3 on', '1 needs you'], ['1 switched off', 'games']], ['3', '1']]);
+        assert.deepEqual([sheet(), heads()], [[['3 on', '1 needs you'], ['1 switched off', '1 needs you']], ['3', '1']], 'each count says what of its own column needs the owner');
         for (const side of ['off', 'on']) {
             await press(counts().find((row) => row.dataset.side === side));
             assert.deepEqual([state.settingsPath, list.dataset.side], ['extensions/skills', side], 'one column at a time, that is the one shown');
@@ -799,7 +799,7 @@ test('a count of the sheet opens the very column it counts; what a page of a ser
 
         await skillPages().act('mail', 'uninstall', {});
         await settle();
-        assert.deepEqual([sheet(), heads(), notices(), sent, document.body.querySelector('.confirm-dialog')], [[['2 on', 'weather, notes'], ['1 switched off', 'games']], ['2', '1'], ['mail is removed'], [], null]);
+        assert.deepEqual([sheet(), heads(), notices(), sent, document.body.querySelector('.confirm-dialog')], [[['2 on', 'weather, notes'], ['1 switched off', '1 needs you']], ['2', '1'], ['mail is removed'], [], null]);
         await document.body.querySelectorAll('.toast').at(-1).querySelector('.toast-action').fire('click', { stopPropagation() {} });
         await settle();
         assert.deepEqual([sheet()[0], sent], [['3 on', '1 needs you'], []], 'Undo brings it back into both');
@@ -808,7 +808,7 @@ test('a count of the sheet opens the very column it counts; what a page of a ser
         const said = [], answered = await skillPages().turn('weather', false, { say: (...words) => said.push(words[0]) });
         await settle();
         assert.deepEqual([answered.enabled, said, sent], [false, ['weather is off'], ['mail removed', 'weather off']], 'what waited goes before the next act, whichever page asks it');
-        assert.deepEqual([sheet(), heads()], [[['1 on', 'notes'], ['2 switched off', 'weather, games']], ['1', '2']]);
+        assert.deepEqual([sheet(), heads()], [[['1 on', 'notes'], ['2 switched off', '1 needs you']], ['1', '2']]);
 
         const opener = counts()[0];
         await skillPages().showSkill('weather', opener);
@@ -822,7 +822,6 @@ test('a count of the sheet opens the very column it counts; what a page of a ser
         env.routes.set('/api/skills/notes/toggle', reply({ ok: true, pending: true, job_id: 'j1', message: 'Behind a review.' }));
         const queued = await skillPages().turn('notes', false, { say() {} });
         assert.deepEqual([queued.pending, queued.job_id], [true, 'j1'], 'a queued act answers its job, which the caller can follow');
-        listed = listed.map((each) => (each.name === 'games' ? { ...each, content_hash: 'h', grants: { all_granted: false, missing_keys: ['KEY'] } } : each));
         await assert.rejects(skillPages().turn('games', true, { say() {}, ask: async () => false }), { cancelled: true });
     } finally {
         controls.destroy();

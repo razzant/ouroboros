@@ -171,7 +171,8 @@ LAYOUT = """sheet => {
     const shown = (el) => el.getClientRects().length > 0 && !el.closest('details:not([open]) > :not(summary)');  // a closed list keeps its boxes
     const controls = [...sheet.querySelectorAll('button, input, summary')].filter(shown);
     const missed = controls.filter((el) => { el.scrollIntoView({block: 'center'}); const r = el.getBoundingClientRect(), hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-        return !(hit === el || el.contains(hit) || hit?.contains(el)); }).map((el) => el.outerHTML.slice(0, 120));
+        const own = el.closest('.ui-switch') || el;  // a switch is pressed by its label
+        return !(own.contains(hit) || hit?.contains(own)); }).map((el) => el.outerHTML.slice(0, 120));
     sheet.scrollTop = 0;
     return {groups: Object.fromEntries([...sheet.querySelectorAll('[data-group]')].map((el) => [el.dataset.group, box(el)])),
         rows: [...sheet.querySelectorAll('.connection-door')].filter(shown).map((el) => box(el).h), missed,
@@ -309,7 +310,8 @@ def test_a_service_is_switched_off_though_the_window_is_closed_at_once(both_engi
     undo = service.locator("[data-service-undo]")
     undo.wait_for()
     assert "Slack is off." in service.locator("[data-service-head]").inner_text()
-    undo.click()
+    undo.focus()  # WebKit gives a pressed button no focus
+    page.keyboard.press("Enter")
     service.locator(".connection-lead-words", has_text="Talks in 1 chat").wait_for()
     assert undo.count() == 0 and page.evaluate("() => document.activeElement.matches('[data-service-switch]')")
     page.close()
@@ -347,7 +349,7 @@ def test_a_chat_is_switched_off_in_one_press_and_put_back_as_it_was(both_engines
     _sheet(page).locator('[data-extensions-open="extensions/skill/telegram_bot"]').click()
     service = settings_page(page, "extensions/skill/telegram_bot")
     switch, row = service.locator('[data-chat-switch="t1"]'), service.locator('[data-place="t1"]')
-    switch.click()
+    service.locator('.ui-switch:has([data-chat-switch="t1"])').click()
     row.locator(".connection-fact", has_text="paused").wait_for()
     assert not switch.is_checked()
     switch.focus()
@@ -397,7 +399,7 @@ def test_what_can_be_undone_is_said_in_one_line_at_the_foot_of_the_page_and_cove
         page.locator(".toast", has_text=words).wait_for(state="detached")
         assert page.evaluate("() => document.querySelector('#page-settings .settings-levels').getBoundingClientRect().bottom") == window["bottom"], "and has its room back"
 
-    service.locator('[data-chat-switch="t1"]').click()
+    service.locator('.ui-switch:has([data-chat-switch="t1"])').click()
     foot("Chat number 1 is off", "chat-off")
     service.locator('[data-chat-switch="t1"]:checked').wait_for()
     assert host.did == [["place", "t1", "paused", 1], ["place", "t1", "active", 2]]

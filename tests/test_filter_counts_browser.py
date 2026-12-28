@@ -92,7 +92,7 @@ def _extensions(ui, width, height, view, *, language=None, touch=False):
         wait_language(page, language)
     page.locator(HOME).wait_for(state="visible")
     open_settings(page, f"extensions/{view}")
-    shown, count = (ROWS, 40) if view == "skills" else (CHIPS, 9)
+    shown, count = (ROWS, 40) if view == "skills" else (CHIPS, 8)  # All, and the seven categories of the fixture that hold an entry
     page.wait_for_function("([selector, count]) => document.querySelectorAll(selector).length === count", arg=[shown, count])
     # The preferences read is independent of the listing. Wait for the saved column width to be applied;
     # MEASURE reads the resulting layout, with the rail and any viewport cap, not a 426 px sidebar box.
