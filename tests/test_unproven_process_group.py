@@ -581,7 +581,7 @@ def test_what_a_service_started_apart_is_named_before_its_worker_ends(tmp_path, 
     assert (str(_OTHER) in failed) is not written and unproven == "" and world.signals == []
     if written:
         del world.rows[_PID]  # the worker and its service ended; the chain is broken
-        world.rows[_OTHER] = _row(_OTHER, group=_OTHER)
+        world.rows[_OTHER].ppid = 1  # the same process, reparented: its kernel birth stays
         assert _update(tmp_path) == (True, []) and [pid for pid, _birth in world.signals] == [_OTHER]
 
 

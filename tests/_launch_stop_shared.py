@@ -275,10 +275,12 @@ def _order_spy(monkeypatch, by_thread: dict | None = None) -> list:
 
 
 def _read_through_ps(monkeypatch) -> None:
-    """Select ``process_census``'s ``ps`` reader on any POSIX host, for a test of THAT reader's own bound: only this
-    module stops seeing ``/proc``. It proves nothing about ``/proc``, Linux's active reader: those reads are in-process
-    and honour no ``timeout``, so a read that stalls there holds a shutdown's measured pass (unresolved, not asserted)."""
-    from ouroboros import process_census
+    """Select ``process_census``'s ``ps`` reader on any POSIX host, for a test of THAT reader's own bound: this module
+    stops seeing ``/proc``, and with it the scope pass stops seeing Linux. ``ps`` shows no start ticks, so a pass that
+    still asked for them would refuse every row at once and never reach the read under test. It proves nothing about
+    ``/proc``, Linux's active reader: those reads are in-process and honour no ``timeout``, so a read that stalls there
+    holds a shutdown's measured pass (unresolved, not asserted)."""
+    from ouroboros import platform_layer, process_census, process_scope
 
     if shutil.which("ps") is None:
         pytest.skip("no ps on this host (the documented Docker image ships none): it has no such reader")
@@ -289,7 +291,15 @@ def _read_through_ps(monkeypatch) -> None:
         def __getattr__(self, name):
             return getattr(os, name)
 
+    class Platform:  # everything else, a test's own patches included, stays the real layer's
+        IS_LINUX = False
+
+        def __getattr__(self, name):
+            return getattr(platform_layer, name)
+
     monkeypatch.setattr(process_census, "os", Host())
+    for module in (process_census, process_scope):
+        monkeypatch.setattr(module, "_pl", Platform())
 
 
 def _deny_signals_to(monkeypatch, pids: set):
