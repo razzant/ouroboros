@@ -545,7 +545,7 @@ def test_the_exact_handover_refuses_what_it_cannot_prove_and_writes_nothing(host
 
 def _by_whole_path(manifest):
     """The files as another work reads them: its own artifact folder is not theirs, so only the whole path is named."""
-    assert all(row["relpath"] and row["abs_path"].endswith(row["relpath"]) for row in manifest)
+    assert all(Path(row["abs_path"]).as_posix().endswith("/" + row["relpath"]) for row in manifest)
     return [{key: value for key, value in row.items() if key not in ("root", "relpath")} for row in manifest]
 
 
