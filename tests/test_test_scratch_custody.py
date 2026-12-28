@@ -1,4 +1,4 @@
-"""A test folder whose run was killed goes with a later run; every other one stays (``ouroboros.test_scratch_custody``)."""
+"""A test folder whose run was killed goes with a later commit gate; every other one stays (``test_scratch_custody``)."""
 from __future__ import annotations
 
 import json
@@ -13,6 +13,7 @@ import pytest
 from ouroboros import test_scratch_custody as custody
 from ouroboros.platform_layer import force_kill_pid
 from ouroboros.test_environment import RETENTION_MARKER
+from ouroboros.test_scratch_custody import temp_parents  # the real one: no test looks after the host's own folders
 from tests._shared import retire_synthetic_retention
 from tests.group_run import kill_survivors
 
@@ -33,12 +34,6 @@ def _sweep(parent: Path) -> list:
     """Two passes with no day between them: the first finds the owner gone, the second removes."""
     assert custody.sweep([parent], grace_sec=0) == []
     return custody.sweep([parent], grace_sec=0)
-
-
-def _abandoned(root: Path, **record) -> Path:
-    (root / "session" / "deep").mkdir(parents=True)
-    (root / custody.OWNER_MARKER).write_text(json.dumps({"pid": 1, **record}), encoding="utf-8")
-    return root
 
 
 def test_the_folder_of_a_killed_run_goes_a_day_later_and_a_living_ones_stays(tmp_path):
@@ -71,16 +66,13 @@ def test_the_folder_of_a_killed_run_goes_a_day_later_and_a_living_ones_stays(tmp
 @pytest.mark.parametrize("options, code, stays", [((), "raise SystemExit(3)", False), (("--keep",), "pass", True)],
                          ids=["red", "kept"])
 def test_a_run_that_ended_settles_its_own_folder(tmp_path, options, code, stays):
-    old = _abandoned(tmp_path / "ob-old", gone=time.time() - 25 * 3600)
-    young = _abandoned(tmp_path / "ob-young", gone=time.time() - 23 * 3600)
     run = _safe_test(tmp_path, *options, code=code)
     _out, err = run.communicate(timeout=180)
     assert ("SAFE_TEST_RETAINED" in err) is stays, err
     assert run.returncode == (0 if stays else 3)
-    assert not old.exists() and young.is_dir()  # and looks after those that were killed before it
-    roots = [root for root in _roots(tmp_path) if root != young]
+    roots = _roots(tmp_path)
     assert len(roots) == stays and not [root for root in roots if (root / custody.OWNER_MARKER).exists()]
-    assert custody.sweep([tmp_path], grace_sec=0) == [young] and _roots(tmp_path) == roots
+    assert _sweep(tmp_path) == [] and _roots(tmp_path) == roots
     assert not stays or retire_synthetic_retention(roots[0], "debug retention")
 
 
@@ -130,31 +122,35 @@ def test_only_a_proven_end_counts_and_a_cut_off_removal_is_taken_up_again(tmp_pa
     monkeypatch.setattr(test_evidence, "remove_scratch_tree", lambda _path: (_ for _ in ()).throw(OSError("busy")))
     assert _sweep(tmp_path) == [] and (tmp_path / "ob-gone" / custody.OWNER_MARKER).is_file()
     monkeypatch.setattr(test_evidence, "remove_scratch_tree", remove)
-    assert custody.sweep([tmp_path], grace_sec=0, stop=lambda: True) == []
     assert custody.sweep([tmp_path], grace_sec=0) == [tmp_path / "ob-gone"]
     assert {path.name for path in tmp_path.iterdir()} >= records.keys() - {"ob-gone"}
     custody.settle(tmp_path / "ob-living" / custody.OWNER_MARKER)  # a folder that cannot be settled changes no run
 
 
-def test_a_commit_gate_looks_after_abandoned_folders_too(tmp_path, monkeypatch):
+def test_a_commit_gate_removes_what_was_found_abandoned_a_day_ago(tmp_path, monkeypatch):
     from ouroboros import preflight_runner, test_evidence
 
-    class Reached(BaseException):
+    class Started(BaseException):
         pass
 
-    def reached(parents, **_kwargs):
-        raise Reached(parents)
+    def started(*_args, **_kwargs):
+        raise Started
 
-    monkeypatch.setattr(test_evidence, "sweep_abandoned_preflight_trees", lambda *_a, **_k: 0)
-    monkeypatch.setattr(custody, "sweep", reached)
-    with pytest.raises(Reached) as seen:
-        preflight_runner.run_hermetic_pytest(tmp_path)
-    assert seen.value.args == (custody.temp_parents(),)
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    for name, hours in (("ob-old", 25), ("ouroboros-pytest-old", 25), ("ob-young", 23)):
+        (tmp_path / name / "session").mkdir(parents=True)
+        record = {"pid": 1, "gone": time.time() - hours * 3600}
+        (tmp_path / name / custody.OWNER_MARKER).write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.setattr(custody, "temp_parents", lambda: [tmp_path])
+    monkeypatch.setattr(test_evidence, "evidence_directory", started)  # the gate's own work begins here
+    with pytest.raises(Started):
+        preflight_runner.run_hermetic_pytest(tmp_path / "repo")
+    assert _roots(tmp_path) == [tmp_path / "ob-young"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the user's own temporary directory of macOS")
 def test_the_users_own_temporary_directory_is_looked_at_whatever_this_process_was_given(tmp_path, monkeypatch):
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    parents = custody.temp_parents()
+    parents = temp_parents()
     assert Path("/private/tmp") in parents
     assert [path for path in parents if path.parts[1:4] == ("private", "var", "folders") and path.name == "T"]

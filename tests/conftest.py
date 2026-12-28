@@ -49,7 +49,7 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     # this boundary, including pytest plugins loaded from test modules.
     _PYTEST_ROOT = pathlib.Path(tempfile.mkdtemp(
         prefix="p" if _SAFE_TEMP_ROOT else "ouroboros-pytest-", dir=_SAFE_TEMP_ROOT or None))
-    if not _SAFE_TEMP_ROOT:  # no launcher releases a bare run's root: a later run does (ouroboros/test_scratch_custody.py)
+    if not _SAFE_TEMP_ROOT:  # no launcher releases a bare run's root: a commit gate does (ouroboros/test_scratch_custody.py)
         (_PYTEST_ROOT / ".ouroboros-test-owner.json").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
     _environment = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1]
                                     / "ouroboros" / "test_environment.py"))
@@ -459,6 +459,17 @@ def _bind_pytest_repo_root() -> None:
     repo_root = (_PYTEST_DATA_DIR or _PYTEST_REPO_FALLBACK) / "repo"
     git_ops.REPO_DIR = repo_root.resolve(strict=False)
     git_ops.REPO_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_sweep_of_the_hosts_own_test_folders():
+    """A commit gate that a test really runs executes this tree's code, broken or not: it never removes folders from the
+    shared temporary places, where other runs of this machine live."""
+    from ouroboros import test_scratch_custody
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(test_scratch_custody, "temp_parents", lambda: [])
+        yield
 
 
 def git_ops_repo_root() -> pathlib.Path:

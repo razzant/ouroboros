@@ -180,8 +180,6 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         test_scratch_custody.answer_for(root)
         if keep:  # before the command: a test's folder goes at its end unless its root is held
             retain_tree(root, "debug retention")
-        shared = test_scratch_custody.temp_parents()  # beside a nested run's folder lies its owner's scratch only
-        test_scratch_custody.sweep(shared if root.parent in shared else [root.parent], stop=lambda: bool(requested))
         evidence, fallback = _evidence_directory(repo, root, evidence_parent, owner_data_root)
         if fallback:
             report_diagnostic(f"SAFE_TEST_EVIDENCE_FALLBACK {fallback}: {evidence}")

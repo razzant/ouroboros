@@ -1493,7 +1493,7 @@ def run_hermetic_pytest(repo_dir, *, timeout=None, pytest_args=None,
         from ouroboros import test_scratch_custody
         from ouroboros.test_evidence import sweep_abandoned_preflight_trees
         sweep_abandoned_preflight_trees(repo, data_root=canonical_data_root(ctx))
-        test_scratch_custody.sweep(test_scratch_custody.temp_parents())
+        test_scratch_custody.sweep()
     except Exception:
         pass
     try:
