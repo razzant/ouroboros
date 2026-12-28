@@ -31,6 +31,7 @@ TIME_WORDS = {"deadline": "the task deadline expired", "execution_deadline": "th
 _SAY_AFTER_SEC = 60.0
 _REASON_CHARS = 4000  # Git can name every file it did not write; the whole message goes with the caller's refusal
 _LOOKUP_SEC = 60  # Git's own answers beside the write: a setting, a list of names
+_HOMES = ("HOME", "XDG_CONFIG_HOME", "USERPROFILE", "APPDATA")  # lead Git to the user's attributes; the last two on Windows
 # macOS, for a copy written alone: 3.5 to 4 times faster than one process (#5070). Reviewers' copies are written
 # side by side: with eight processes each, three of them took nearly twice as long on a calm disk.
 _WORKERS = 8
@@ -184,6 +185,27 @@ def write_files(git: Callable[..., subprocess.CompletedProcess], tree: str, watc
         watch._began = None
         if began is not None:
             watch.write_seconds = round(time.monotonic() - began, 1)
+
+
+def wrote_unconverted(git: Callable[..., subprocess.CompletedProcess], copy: pathlib.Path, watch: CopyWatch, *,
+                      env: Dict[str, str]) -> bool:
+    """Whether ``write_files`` filled ``copy`` with the tree's own words, line endings apart: no rule Git went by (the
+    tree's, the repository's ``info/attributes``, the user's default file) gives one of its paths a ``filter``,
+    ``ident`` or ``working-tree-encoding``. One look at the index and those rules, which reads none of the copy's files
+    and runs no filter. It is asked beside the copy, where Git finds no ``.gitattributes`` and so takes the index's, as
+    the write did: on disk that file can itself be converted. A relative path leads elsewhere from there than it led the
+    write, so a home that is not absolute is no, and so is any ``core.attributesFile``, whatever it names. Anything but
+    a whole and silent answer is no."""
+    quiet = {**env, **{key: "0" for key in os.environ if key.startswith("GIT_TRACE")}}
+    quiet.pop("GIT_CONFIG", None)  # of Git's commands only ``config`` obeys it
+    if any(quiet.get(key) and not pathlib.PurePath(quiet[key]).is_absolute() for key in _HOMES):
+        return False
+    named = _looked_up(git, ["config", "--get", "core.attributesFile"], quiet, watch)
+    if named is None or named.returncode != 1 or named.stdout or named.stderr:  # 1 and silent: none is configured
+        return False
+    plain = _looked_up(git, ["-C", str(copy.parent), f"--git-dir={copy / '.git'}", "--work-tree=.", "ls-files",
+                             "-z", "--", ":(attr:!filter !ident !working-tree-encoding)"], quiet, watch)
+    return plain is not None and not (plain.returncode or plain.stderr) and (plain.stdout or b"").count(b"\0") == watch.files
 
 
 def _looked_up(git: Callable[..., subprocess.CompletedProcess], args: Sequence[str], env: Dict[str, str],
