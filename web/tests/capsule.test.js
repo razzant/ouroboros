@@ -72,6 +72,10 @@ test('a press on a part is a press in the capsule; a press anywhere else still c
     c.press();
     c.down(c.inside);
     assert.equal(c.control.isOpen(), true, 'the part is the capsule\'s own');
+    c.el.closest = (selector) => (selector === '[data-covered]' ? c.el : null);
+    c.down(new ElementStub('div', c.doc));
+    assert.equal(c.control.isOpen(), true, 'a press in the window of a place that lies over its room');
+    c.el.closest = () => null;
     c.down(new ElementStub('div', c.doc));
     assert.equal(c.control.isOpen(), false);
     // Without the option the same node is outside, as it always was.

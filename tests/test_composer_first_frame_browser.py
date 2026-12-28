@@ -302,8 +302,6 @@ def _docked_capsule_return(page, facts, tmp_path, engine):
     main_width = facts[phase]["main"] = page.locator("#page-chat").bounding_box()["width"]
     if abs(main_width - 320) > 1:
         problems.append({"phase": phase, "problem": "Main is not the 320 px the phase is about", "width": main_width})
-    if capsule.get_attribute("data-open") != "false":
-        problems.append({"phase": phase, "problem": "the capsule is still open", "open": capsule.get_attribute("data-open")})
     _shot(page, tmp_path, f"settings-narrow-main-docked-capsule-{engine}")
     return problems
 
