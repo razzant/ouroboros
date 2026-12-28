@@ -174,7 +174,9 @@ def test_a_commit_gate_removes_what_was_found_abandoned_a_day_ago(tmp_path, monk
         (tmp_path / name / "session").mkdir(parents=True)
         record = {"pid": 1, "inode": (tmp_path / name).stat().st_ino, "gone": time.time() - hours * 3600}
         (tmp_path / name / custody.OWNER_MARKER).write_text(json.dumps(record), encoding="utf-8")
+    assert custody.temp_parents() == []  # in a test the gate looks nowhere by itself (tests/conftest.py)
     monkeypatch.setattr(custody, "temp_parents", lambda: [tmp_path])
+    monkeypatch.setattr(test_evidence, "sweep_abandoned_preflight_trees", lambda *_a, **_k: 0)
     monkeypatch.setattr(test_evidence, "evidence_directory", started)  # the gate's own work begins here
     with pytest.raises(Started):
         preflight_runner.run_hermetic_pytest(tmp_path / "repo")
