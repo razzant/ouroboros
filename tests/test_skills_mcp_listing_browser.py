@@ -12,7 +12,7 @@ import pytest
 
 from ouroboros import config, mcp_client, skill_mcp
 from ouroboros.skill_loader import load_skill
-from tests._skills_page_harness import URL, capture, no_overflow, open_skills
+from tests._skills_page_harness import URL, capture, no_overflow, open_skills, open_view
 from tests._skills_page_harness import skills_browser as _skills_browser
 from tests.test_skill_mcp import _bound_row, _settings, _write_settings
 from tests.test_skill_mcp import manager as _manager
