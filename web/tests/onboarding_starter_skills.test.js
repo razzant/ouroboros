@@ -488,6 +488,31 @@ test('Connect opens the skill’s steps and its token field; a checked token sho
     assert.equal(step.payload().connections, undefined);
 });
 
+test('looking at an unticked connection from Review connects nothing; Connect and the box do', async () => {
+    const { step, host } = await cardStep(withCard(), () => ({ status: 'ok', username: 'my_ouro_bot' }));
+    const press = (attrs) => host.handlers.click({ target: target(attrs) });
+    const box = (checked) => host.handlers.change({ target: { closest: (selector) => (selector === '[data-starter-item]' ? { checked, dataset: { starterItem: 'builtin/telegram' }, closest: () => null } : null) } });
+    press({ '[data-connection-toggle]': {} });
+    paste(host, TOKEN);
+    await settle();
+    press({ '[data-connection-toggle]': {} });
+    press({ '[data-starter-all]': { dataset: { starterAll: '0' } } });
+    assert.match(text(cardOf(host.innerHTML)), /^Phone via Telegram (?!@).* Connect$/, 'nothing says that it connects');
+    const row = fakeHost('row');
+    step.mount(row);
+    assert.match(text(row.innerHTML), /Telegram Not connected Change$/);
+    row.handlers.click({ target: target({ '[data-starter-change]': { dataset: { starterChange: 'card' } } }) });
+    step.mount(host);
+    assert.deepEqual([step.snapshot().ticked, step.payload().starter_skills, step.payload().connections], [[], [], undefined]);
+    press({ '[data-connection-toggle]': {} });
+    assert.deepEqual([step.payload().starter_skills, Object.keys(step.payload().connections)], [['builtin/telegram'], ['telegram']], 'Connect is the person’s word');
+    box(false);
+    assert.match(text(cardOf(host.innerHTML)), /Tick the box above to connect it\./);
+    assert.doesNotMatch(text(cardOf(host.innerHTML)), /connects when I start|answers once/);
+    box(true);
+    assert.match(text(cardOf(host.innerHTML)), /answers once Ouroboros starts/);
+});
+
 test('each failure says only its own cause and never blocks; a token the service refused is not sent', async () => {
     const words = {};
     for (const answer of [{ status: 'refused' }, { status: 'unreachable' }, { status: 'unavailable', reason: 'HTTP 404' }]) {

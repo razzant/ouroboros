@@ -724,7 +724,7 @@ def test_a_read_failing_after_the_guard_never_shows_the_saved_reviewers_as_defau
         onboarding, monkeypatch):
     """Reopened setup with subscriptions connected and an API Main (#3404); every read of the file after the one the
     guard takes fails, as a file cut short does. The guard, the install's own roster and where each agent runs are
-    that one read: the first preview shows the saved reviewers, not the factory ones; Skip agent defaults keeps
+    that one read: the first preview shows the saved reviewers, not the factory ones; Go on without helpers keeps
     them apart instead of moving both onto Main for Keep one to take as copies; Start saves both on their computers."""
     from ouroboros.gateway import owner_settings
 
@@ -756,7 +756,7 @@ def test_a_read_failing_after_the_guard_never_shows_the_saved_reviewers_as_defau
     saved = {"here": ("agent_session", "codex=gpt-5.6-sol"), "there": ("agent_session", "codex=gpt-5.6-sol")}
     assert routes == saved, "the install's own reviewers stay as saved: neither is moved onto Main"
     assert use_main["computers"]["agents"] == {"there": "test-box"}, "Keep one compares them where they run: no copy"
-    assert onboarding.calls["snapshot"] == 1, "the first preview read the engine, Skip agent defaults none"
+    assert onboarding.calls["snapshot"] == 1, "the first preview read the engine, Go on without helpers none"
 
     done = _start(onboarding, {**use_main, _GUARD: first[_GUARD]}, skipSubscriptionPresets=True, **_CONNECTED)
 
@@ -1057,7 +1057,7 @@ def test_daemon_unavailable_persists_nothing_and_keeps_the_wizard_open(onboardin
     assert body["code"] == "daemon_unavailable"
     assert body["can_skip"] is True
     assert body["saved"] is False
-    assert "could not be applied" in body["error"]
+    assert "could not set up my helpers" in body["error"]
     # NOTHING was written: no settings file, no supervisor, no env projection.
     assert not onboarding.settings_path.exists()
     assert onboarding.calls["supervisor"] == 0

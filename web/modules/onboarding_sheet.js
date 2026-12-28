@@ -48,7 +48,7 @@ const railHtml = (steps) => steps.map(({ id, title }, index) => `<li><button typ
 const FOOT = `<div class="wizard-footer">
     <div class="wizard-error scroll-fade-y" hidden><div role="status"></div></div>
     <button type="button" class="btn btn-ghost" id="back-btn" hidden>Back</button><span class="sheet-gap"></span>
-    <button type="button" class="btn btn-default" id="skip-presets-btn" hidden>Skip agent defaults</button>
+    <button type="button" class="btn btn-default" id="skip-presets-btn" hidden>Go on without helpers</button>
     <button type="button" class="btn btn-default" id="reload-agents-btn" hidden>Reload saved agents</button>
     <button type="button" class="btn btn-ghost" id="skip-btn" hidden>Skip to review</button>
     <button type="button" class="btn btn-primary sheet-go" id="next-btn" hidden>Continue</button>

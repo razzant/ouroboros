@@ -56,8 +56,8 @@ export function createSummaryStep({ contract = {}, state, limitsRows, keySaid = 
     function recoveryWords(read) {
         if (!state.recoveryPrepared) return '';
         const names = [...new Set(reviewPoolRows(read.catalog).map((row) => trim(row.name) || trim(row.route?.target_id) || row.subagent_id))];
-        return `${names.length ? fmt('Agent defaults were skipped. Reviewers: {names}.', { names: names.join(', ') })
-            : tx('Agent defaults were skipped. My main model reviews its own work.')} ${tx('Start Ouroboros saves this.')}`;
+        return `${names.length ? fmt('I start without helpers. My work is checked by {names}.', { names: names.join(', ') })
+            : tx('I start without helpers. My main model checks its own work.')} ${tx('Start Ouroboros saves this.')}`;
     }
 
     // The routing words of every kind an enabled, configured key of this draft serves, each once.

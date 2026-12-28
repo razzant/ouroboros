@@ -166,6 +166,7 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | Forget this record | `skills-link-button ui-hit-area` | modules/skill_card_renderer.js | 1 |
 | Formatted | `ui-segment active` | modules/document_reader.js | 1 |
 | Full reason | `(no class)` | modules/skill_card_renderer.js | 1 |
+| Go on without helpers | `btn btn-default` | modules/onboarding_sheet.js | 1 |
 | How the consciousness limit counts | `(no class)` | modules/costs.js | 1 |
 | How the total and per-task limits count | `(no class)` | modules/costs.js | 1 |
 | How this is measured | `(no class)` | modules/evolution.js | 1 |
@@ -335,7 +336,6 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | Show more | `btn btn-ghost btn-sm` | modules/skill_browse.js | 1 |
 | Sign-in options | `(no class)` | modules/mcp_recovery.js | 1 |
 | Skill sources | `skills-link-quiet ui-hit-area` | modules/skill_sources_view.js | 1 |
-| Skip agent defaults | `btn btn-default` | modules/onboarding_sheet.js | 1 |
 | Skip to review | `btn btn-ghost` | modules/onboarding_sheet.js | 1 |
 | Source | `ui-segment` | modules/document_reader.js | 1 |
 | Source details | `(no class)` | modules/account_resources.js | 1 |

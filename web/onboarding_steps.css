@@ -23,7 +23,9 @@
 .skills-starter-bulk button:hover { text-decoration: underline; text-decoration-color: rgba(var(--neutral-rgb), 0.3); text-underline-offset: 3px; }
 .skills-starter-bulk button:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .skills-starter-groups { columns: 3 145px; column-gap: 12px; }
-.skills-starter-group { min-width: 0; padding-bottom: 8px; break-inside: avoid; }
+/* A long group goes on in the next column, so the columns come out even; its heading keeps its first skill beside it. */
+.skills-starter-group { min-width: 0; padding-bottom: 8px; }
+.skills-starter-group > div { break-inside: avoid; }
 .skills-starter-group h3 { margin: 0 0 2px; color: var(--text-meta); font-size: var(--type-meta); line-height: 18px; font-weight: 600; }
 .skills-starter-skill { position: relative; display: flex; align-items: flex-start; gap: 9px; min-width: 0; padding: 2px 0; cursor: pointer; break-inside: avoid; }
 .skills-starter-skill .ui-checkbox { flex: none; margin-top: calc((20px - var(--checkbox-size)) / 2); }  /* the name's 20px line */

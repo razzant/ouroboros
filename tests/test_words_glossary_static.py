@@ -28,9 +28,9 @@ GLOSSARY = {
 }
 
 
-# Setup's first step speaks to someone who has not met the product's terms yet: its "helpers" are the owner's own words
-# for that page (pictures accepted 25 December 2026). Everywhere after it they are subagents.
-SPOKEN = {"web/modules/onboarding_signin.js": {"subagent(s)"}}
+# Setup speaks to someone who has not met the product's terms yet: its "helpers" are the owner's own words for that sheet
+# (pictures accepted 25 December 2026). Everywhere after it they are subagents.
+SPOKEN = {f"web/modules/onboarding_{part}.js": {"subagent(s)"} for part in ("signin", "sheet", "summary", "wizard")}
 
 
 def glossary_violations(sources=None) -> list:

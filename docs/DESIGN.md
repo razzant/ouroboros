@@ -3533,8 +3533,8 @@ and Start waits for the one asked for. A server of one's own has an address, its
 not answer may be used by a second press, a refusal says what to do. A file or a repository stands folded beside it.
 
 **Skills** shows every skill at once («показать что есть много крутых скилов анимированным списком, но юзер может поснимать
-галочки», owner 21.11): names with their boxes in up to three columns, by category with built-ins first, and last those
-that need a key or an account. What a skill gives is said in the line under the list for the row under the pointer or the
+галочки», owner 21.11): names with their boxes in up to three even columns, by category with built-ins first, a long one going on
+in the next column, and last those that need a key or an account. What a skill gives is said in the line under the list for the row under the pointer or the
 focus, and under each name on a phone or without a pointer. The names arrive one after another once, on entry; a
 refresh or a late list never plays it again, and reduced motion shows the list as it ends. Recommended skills are ticked
 where the host can confirm them; an empty choice installs nothing, and nothing installs before Start. A tick is bound to
@@ -3553,8 +3553,9 @@ Dashboard › Consciousness has it and setup changes nothing of it, so clicking 
 
 **Review** is one quiet row for each choice with Change, which leads to the step it was made on, then Start. Under the rows
 stands a way out only when a Start was refused and needs it: reviewers without the usual helpers, no reviewers on purpose,
-the default speed, saved agents read again. Skip agent defaults keeps the reviewers of a saved list and otherwise gives
-them the main model, and says so before anything is saved. After a save whose answer was lost Check status comes first.
+the default speed, saved agents read again. Go on without helpers keeps the reviewers of a saved list and otherwise gives
+them the main model, and says so before anything is saved. After a save whose answer was lost Check status comes first;
+a language whose write found the settings busy is tried again by itself, never the save.
 
 Every way forward, Continue, Skip to review, a step in the rail and Start, asks the same questions; one that cannot go
 on leads to the step that answers and says why there. One press of Start is enough: it waits for a key being tried, for the

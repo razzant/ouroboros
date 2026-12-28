@@ -86,12 +86,12 @@ test('Main that was on Ultrafast and moved elsewhere may take the default speed;
     assert.equal(page.body.querySelector('[data-review-speed]'), null);
 });
 
-test('after Skip agent defaults the row under the choices names who reviews before anything is saved', (t) => {
+test('after going on without helpers the row under the choices names who reviews before anything is saved', (t) => {
     const page = reviewOf(t, { state: { recoveryPrepared: true } });
-    assert.equal(page.body.querySelector('[data-recovery-note]').textContent, 'Agent defaults were skipped. Reviewers: Opus 5.5. Start Ouroboros saves this.');
+    assert.equal(page.body.querySelector('[data-recovery-note]').textContent, 'I start without helpers. My work is checked by Opus 5.5. Start Ouroboros saves this.');
     page.facts.catalog = { enabled: true, items: [] };
     page.step.refresh(page.body);
-    assert.match(page.body.querySelector('[data-recovery-note]').textContent, /My main model reviews its own work\./);
+    assert.match(page.body.querySelector('[data-recovery-note]').textContent, /My main model checks its own work\./);
 });
 
 test('a kind whose key is served by other companies says so once more before Start', (t) => {

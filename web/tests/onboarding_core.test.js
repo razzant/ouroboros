@@ -239,7 +239,10 @@ test('a second run sends what it changed and what belongs to it, nothing else', 
     const other = await run(async (env) => { env.state.anthropicKey = 'sk-ant-fixture'; await env.think({ kind: 'key', source: 'anthropic' }); });
     assert.equal(other.OUROBOROS_MODEL, BOOTSTRAP.modelDefaults.anthropic.main);
     assert.deepEqual([other.LOCAL_ROUTING_MODE, other.OUROBOROS_MODEL_ACCOUNTS, other.role_tiers_if_unchanged], ['cloud', {}, 't1'], 'the account pinned for the old source goes');
-    for (const kept of ['OUROBOROS_MODEL_LIGHT', 'OUROBOROS_MODEL_FALLBACKS', 'OPENROUTER_API_KEY', 'OUROBOROS_CONNECTIONS', 'OUROBOROS_SUBAGENTS']) assert.ok(!(kept in other), kept);
+    // The local file stays unsent: another window may have changed it since this page was read.
+    for (const kept of ['LOCAL_MODEL_SOURCE', 'LOCAL_MODEL_FILENAME', 'LOCAL_MODEL_CHAT_FORMAT', 'LOCAL_MODEL_CONTEXT_LENGTH', 'LOCAL_MODEL_N_GPU_LAYERS', 'OUROBOROS_MODEL_LIGHT', 'OUROBOROS_MODEL_FALLBACKS', 'OPENROUTER_API_KEY', 'OUROBOROS_CONNECTIONS', 'OUROBOROS_SUBAGENTS']) assert.ok(!(kept in other), kept);
+    const own = await run(async (env) => { env.state.localSource = '/models/own.gguf'; await env.think({ kind: 'local' }); });
+    assert.deepEqual([own.LOCAL_MODEL_SOURCE, own.LOCAL_ROUTING_MODE, 'LOCAL_MODEL_CONTEXT_LENGTH' in own], ['/models/own.gguf', 'all', true]);
     assert.deepEqual(changed(await run(async (env) => {
         env.state.anthropicKey = 'sk-ant-fixture';
         await env.think({ kind: 'key', source: 'anthropic' });
@@ -318,6 +321,21 @@ test('Start waits for the helpers\' list of this draft and offers the way withou
     assert.deepEqual([shown.posted.length, shown.posted[0].skipSubscriptionPresets], [1, true]);
 });
 
+test('Start asks again for helpers that did not come, once for each press', async (t) => {
+    const shown = await page(t, () => signedIn());
+    await shown.press('skip-btn');
+    const { agents } = shown;
+    Object.assign(agents, { generatedPreviewReady: false, previewSaid: { raw: 'no network' } });
+    const answer = async (ready) => { Object.assign(agents, { previewPending: false, generatedPreviewReady: ready }); agents.previewSettled(); await settle(); };
+    for (const ready of [false, true]) {
+        const before = agents.asked.length;
+        await shown.press('next-btn');
+        assert.deepEqual([agents.asked.length, shown.said(), shown.button('next-btn').disabled], [before + 1, 'Getting ready to start…', true]);
+        await answer(ready);
+        assert.deepEqual([agents.asked.length, shown.said(), shown.posted.length], ready ? [before + 1, '', 1] : [before + 1, 'no network', 0]);
+    }
+});
+
 test('a Start pressed while the helpers are still asked for goes on by itself; Back takes it back', async (t) => {
     const shown = await page(t, () => signedIn());
     await shown.press('skip-btn');
@@ -391,9 +409,22 @@ test('a confirmed save whose values changed since does not finish setup', async 
     await shown.press('next-btn');
     attempts[shown.posted[0].attempt_id] = { saved: true, receipt: receipt() };
     shown.env.state.runtimeMode = 'pro';
+    shown.env.edited();
     await shown.press('check-save-btn');
     assert.match(shown.said(), /does not contain the values shown now/);
     assert.deepEqual([shown.left, shown.button('next-btn').textContent], [[], 'Start Ouroboros']);
+});
+
+test('a list of skills that came late asks for no second save', async (t) => {
+    const attempts = {};
+    let list = {};
+    const shown = await atReview(t, { bodies: { skills: () => ({ payload: () => list }) }, server: completion(() => TIMEOUT, attempts) });
+    await shown.press('next-btn');
+    attempts[shown.posted[0].attempt_id] = { saved: true, receipt: receipt() };
+    list = { starter_skills: ['builtin/one'] };
+    shown.env.sync();
+    await shown.press('check-save-btn');
+    assert.deepEqual([shown.left, shown.posted.length], [['/'], 1]);
 });
 
 test('a retry refused while the earlier save still finishes keeps that save checkable', async (t) => {
@@ -449,10 +480,27 @@ test('the language chosen in the corner is written only after setup is saved, an
     assert.equal(shown.posted[0].client_surface.language, 'de');
     attempts[shown.posted[0].attempt_id] = { saved: true, receipt: receipt() };
     await shown.press('check-save-btn');
-    assert.match(shown.said(), /language is still being applied/);
+    assert.match(shown.said(), /could not switch the language yet/);
     busy = false;
-    await shown.press('check-save-btn');
-    assert.deepEqual(shown.left, ['/']);
+    await shown.press('next-btn');
+    assert.deepEqual([shown.left, shown.posted.length], [['/'], 1]);
+});
+
+test('an ordinary Start whose language finds the writer busy keeps the choice and tries that write alone, or opens without it', async (t) => {
+    for (const [press, asked] of [['next-btn', 3], ['check-save-btn', 1]]) {
+        let busy = 2;
+        const shown = await atReview(t, { server: (call) => (call !== 'POST /api/ui/i18n/language' ? undefined
+            : busy-- > 0 ? { status: 503, body: { error: 'busy' } } : { body: { language: 'de', entries: {} } }) });
+        shown.env.state.languageChoice = 'de';
+        await shown.press('next-btn');
+        assert.deepEqual([shown.root.querySelector('.sheet-body').textContent.trim(), shown.said()], ['Setup is saved', 'My settings are busy, so I could not switch the language yet.']);
+        assert.deepEqual(['next-btn', 'check-save-btn'].map((id) => shown.button(id).classList.contains('btn-primary')), [true, false]);
+        assert.deepEqual([shown.shown().sort(), shown.button('next-btn').textContent, shown.button('check-save-btn').textContent], [['check-save-btn', 'next-btn'], 'Try again', 'Open without it']);
+        assert.ok(shown.root.querySelectorAll('.wizard-step').filter((row) => !row.hasAttribute('aria-current')).every((row) => row.disabled), 'what is saved is not edited here');
+        assert.deepEqual([shown.left, shown.env.state.languageChoice], [[], 'de']);
+        while (!shown.left.length) await shown.press(press);
+        assert.deepEqual([shown.posted.length, shown.calls.filter((call) => call === 'POST /api/ui/i18n/language').length], [1, asked], press);
+    }
 });
 
 test('a skill whose source moved is asked again, and the page stays', async (t) => {

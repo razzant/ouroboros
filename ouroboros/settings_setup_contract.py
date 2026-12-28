@@ -549,10 +549,11 @@ def draft_routing_mode(data: Mapping[str, Any]) -> str:
 
 def draft_local_model(data: Mapping[str, Any], current_settings: Mapping[str, Any]) -> Tuple[Dict[str, str], tuple[bool, ...]]:
     """``(source, file name and chat format, the roles on it)`` of a setup draft. A draft that does not name the source
-    keeps the saved model; an empty source takes it away."""
-    held = data if "LOCAL_MODEL_SOURCE" in data else {**current_settings, **data}
+    keeps what is saved, a file name and a format without a model too; an empty source takes all three away."""
+    named = "LOCAL_MODEL_SOURCE" in data
+    held = data if named else {**current_settings, **data}
     local = {key: _string(held.get(key)) for key in _LOCAL_MODEL_KEYS}
-    if not local["LOCAL_MODEL_SOURCE"]:
+    if named and not local["LOCAL_MODEL_SOURCE"]:
         local = dict.fromkeys(_LOCAL_MODEL_KEYS, "")
     return local, local_routing_flags(draft_routing_mode(data), bool(local["LOCAL_MODEL_SOURCE"]), current_settings)
 

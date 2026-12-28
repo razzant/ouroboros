@@ -173,8 +173,9 @@ function showFirstRestart(overlay, access, state, { again, open }) {
     showCard(overlay, 'data-onboarding-restart', { state, moving: state === 'asking',
         text: state === 'asking' ? fmt('Restarting once to apply {access} access', said)
             : state === 'refused' ? fmt('Setup is saved. I could not restart to apply {access} access.', said)
+            : state === 'unheard' ? 'Setup is saved, but I did not answer that press. Try it again.'
                 : 'Setup is saved. I am not answering yet; this page keeps checking.',
-        buttons: state !== 'refused' ? [] : [['data-onboarding-retry', 'Try again', again],
+        buttons: !['refused', 'unheard'].includes(state) ? [] : [['data-onboarding-retry', 'Try again', again],
             ['data-onboarding-continue', 'Open Ouroboros now', open]] });
 }
 
@@ -213,10 +214,10 @@ export async function initOnboardingOverlay({ onReady } = {}) {
 
     function restartInto(access) {
         const reopen = () => window.location.reload();
+        const show = (state) => showFirstRestart(overlay, access, state, { again: () => restart.again(), open });
         // Opened as it runs: the server drops the offer first, or the page opened anew would restart after all.
-        const open = () => void passRestartBy().then(reopen, () => {});
-        restart ||= restartOnce({ reopen,
-            show: (state) => showFirstRestart(overlay, access, state, { again: () => restart.again(), open }) });
+        const open = () => void passRestartBy().then((dropped) => (dropped ? reopen() : show('unheard')), () => show('unheard'));
+        restart ||= restartOnce({ reopen, show });
     }
 
     async function probeReadiness() {

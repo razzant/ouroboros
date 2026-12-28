@@ -345,7 +345,7 @@ async function firstSetup(run, { framed = false, offered = true, health = true, 
     globalThis.fetch = async (path, init = {}) => {
         if (core.down) throw new Error('Failed to fetch');
         if (path === '/api/health') { if (!core.health) throw new Error('lost'); return reply(200, { boot: { since: core.boot } }); }
-        if (path === '/api/onboarding/restart' && init.method === 'DELETE') { core.passed += 1; core.offered = false; return reply(204, null); }
+        if (path === '/api/onboarding/restart' && init.method === 'DELETE') { if (core.busy) return reply(503, null); core.passed += 1; core.offered = false; return reply(204, null); }
         if (path === '/api/onboarding/restart') { core.doors += 1; assert.equal(init.method, 'POST'); return reply(...core.door()); }
         assert.equal(path, '/api/onboarding', 'nothing else is read');
         core.reads += 1;
@@ -447,7 +447,12 @@ test('Open Ouroboros now gives the restart up before the page opens anew', () =>
     core.down = true;
     await core.press('Open Ouroboros now');
     assert.equal(core.reloads, 0, 'not told: the page opened anew would restart after all');
+    assert.equal(core.card().querySelector('p').textContent, 'Setup is saved, but I did not answer that press. Try it again.');
     core.down = false;
+    core.busy = true;
+    await core.press('Open Ouroboros now');
+    assert.equal(core.reloads, 0, 'an answer that is no yes gives nothing up either');
+    core.busy = false;
     await core.press('Open Ouroboros now');
     assert.deepEqual([core.passed, core.reloads], [1, 1]);
     await core.open();

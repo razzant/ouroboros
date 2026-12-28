@@ -56,7 +56,7 @@ Code: `gateway/onboarding.py`, `gateway/onboarding_host.py`, `gateway/secret_row
 
 From the subscriptions my human has connected, a **preset** proposes models and helpers, reviewers among them. Finish applies it only on a first installation without settings or a ready provider, so it never replaces helpers that somebody has chosen. An account counts when it is a subscription, switched on and verified, whatever its quota, because a spent window comes back.
 
-Each connected coding agent gives one helper, not tied to an account, with the first model on a preferred list that the live catalog offers. If it has none, Finish saves nothing, and Setup stays open until my human tries again or presses Skip agent defaults and then Finish; the reviewers then run on Main, if it can take them. If my human has confirmed an empty list of reviewers, Finish adds none, and Main reviews alone. A connection that only runs agents never gives me a Main.
+Each connected coding agent gives one helper, not tied to an account, with the first model on a preferred list that the live catalog offers. If it has none, Finish saves nothing, and Setup stays open until my human tries again or presses Go on without helpers and then Start; the reviewers then run on Main, if it can take them. If my human has confirmed an empty list of reviewers, Finish adds none, and Main reviews alone. A connection that only runs agents never gives me a Main.
 
 Code: `subscription_install_presets.py`, `gateway/onboarding.py`.
 

@@ -160,6 +160,42 @@ test('a sum that is none holds every way forward, says why, and the folded row o
     assert.deepEqual([parseSum('0'), parseSum(' 12,50 '), parseSum(''), parseSum('1.234')], [0, 12.5, null, NaN]);
 });
 
+test('a plan with Fallback models does not promise that it only waits', (t) => {
+    const page = limitsOf(t, PLAN, { state: { fallbackModel: 'z-ai/glm-5.3-flash' } });
+    assert.equal(page.say('life'), 'While you’re away I find work myself, on your ChatGPT plan. When its limit is reached, I try the Fallback models, then wait for the reset.');
+    assert.equal(page.rows()[1][2], 'Your ChatGPT plan, then the Fallback models');
+    Object.assign(page.read, { ...PLAN, thinks: { kind: 'key', source: 'moonshot@kimi', name: 'Kimi Code' } });
+    page.step.sync();
+    assert.match(page.say('life'), /When it ends, I try the Fallback models, then wait until you tell me to go on\.$/);
+});
+
+test('what cannot be priced is not promised to stop, and Review names it', (t) => {
+    const state = { spendGaps: ['Main'] }, page = limitsOf(t, KEY, { state });
+    assert.equal(page.say('stop'), 'At $200 the paid calls I can price stop and I tell you.');
+    assert.deepEqual(page.rows().at(-1), ['Spending limit', '$200 a month', 'Not counted: Main (price unknown).']);
+    state.spendGaps = [];
+    assert.equal(limitsOf(t, KEY, { state }).rows().at(-1)[2], '');
+});
+
+test('half a daily sum holds nobody once Consciousness is off', (t) => {
+    const page = limitsOf(t, KEY);
+    page.type('day', '');
+    assert.match(page.step.hold(), /^The daily limit needs a sum/);
+    page.turn(false);
+    assert.deepEqual([page.step.hold(), page.at('[data-limits-sum="day"]').value, page.step.payload()], ['', '15', { consciousness: false, [MONTH]: 200 }]);
+    page.turn(true);
+    assert.equal(page.step.hold(), '');
+});
+
+test('a saved sum finer than a cent stands as it is until somebody edits it', (t) => {
+    const page = limitsOf(t, KEY, { offer: { offered: false, enabled: true, dailyUsd: 0.001 }, limit: { value: 0.001, sendUntouched: false } });
+    assert.deepEqual(['day', 'all'].map((name) => page.at(`[data-limits-sum="${name}"]`).value), ['0.001', '0.001']);
+    assert.deepEqual([page.step.hold(), page.step.payload()], ['', {}]);
+    assert.doesNotMatch(page.say('life'), /don’t wake/);
+    page.type('all', '0.002');
+    assert.match(page.step.hold(), /^The spending limit needs a sum/);
+});
+
 test('Access is four choices in a few words each; one an organisation leaves is said with its bound', (t) => {
     const page = limitsOf(t, KEY, { bootstrap: { deployment: { access_max: 'pro' } } });
     const levels = page.body.querySelectorAll('[data-runtime-mode]');
