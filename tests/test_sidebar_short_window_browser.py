@@ -816,8 +816,8 @@ CHOSEN = """() => ({page: document.querySelector('.page.active')?.id || '',
 def test_extensions_keeps_its_addresses_and_is_a_page_of_settings(shell_ui, tmp_path):
     """Extensions has no place in the rail (owner 24.11, «как задумано»): it is a page of Settings, and every way in opens
     it there: its old address `#skills`, the app's own `ouro:open-skills`, the icon of Settings, which opens where Settings
-    was left, and the list's own row. Settings is the place that stands chosen all the while, Extensions the current row of
-    its list, for the pages over it too; their Back leads to it."""
+    was left, and the list's own row. Extensions is the current row of that list, for the pages over it too, whose Back
+    leads to it; in the rail Main stays the chosen one, for a place in its window chooses none."""
     page = seed_page(shell_ui, 1280, 860, touch=False)
     facts = {'engine': shell_ui['engine']}
     row = page.locator('#page-settings [data-settings-open="extensions"]')
@@ -846,7 +846,7 @@ def test_extensions_keeps_its_addresses_and_is_a_page_of_settings(shell_ui, tmp_
     finally:
         evidence(tmp_path, f'sidebar-rail-extensions-page-{shell_ui["engine"]}', facts)
         page.close()
-    here = {'page': 'page-settings', 'chosen': [['settings', 'page']], 'rows': 0, 'row': 'page'}
+    here = {'page': 'page-settings', 'chosen': [['chat', 'page']], 'rows': 0, 'row': 'page'}
     assert {way: facts[way] for way in ('address', 'event', 'icon', 'row', 'skills', 'returned')} == dict.fromkeys(
         ('address', 'event', 'icon', 'row', 'skills', 'returned'), here), facts
     assert facts['back'] == 'Back to Extensions', facts

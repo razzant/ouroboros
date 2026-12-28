@@ -162,7 +162,7 @@ def test_home_opens_a_page_and_every_way_back_returns_one_level(subscription_ui,
     open_settings(page, "test-shell")
     assert page.evaluate("() => window.__ouroSettings.open('secrets', {map: true})") is True
     page.locator(f'{HOME} [data-settings-result="home:accounts"]').wait_for(state="visible")
-    assert top_path(page) == "" and page.locator("#page-settings [data-settings-page]:not([data-settings-overview])").count() == 0
+    assert top_path(page) == "" and page.locator("#page-settings .settings-page:not([data-settings-overview])").count() == 0
     assert page.locator("#page-settings [data-settings-page]:visible").count() == 0
     assert page.locator("#settings-search").input_value() == "secrets"
     assert page.locator(f"{HOME} [data-settings-ask]").is_visible()
