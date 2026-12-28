@@ -2,6 +2,7 @@
 (``stop_after``); the turn that begins takes what its person had written by then as its first mail (``followers``)."""
 import pytest
 
+from ouroboros import places
 from ouroboros.dialogue_provenance import dialogue_text
 from tests._dialogue import chat_rows
 from tests.test_conversation_lane_presence import lane as lane  # noqa: F401 -- fixture
@@ -80,6 +81,18 @@ def test_an_early_request_for_an_event_whose_turn_is_starting_neither_waits_nor_
         h.startup.set()
         thread.join(BARRIER)
     assert box["response"].json()["status"] == "continuing" and settled(h, turn_ref(h, 1))["text"] == "At nine."
+
+
+def test_a_chat_connected_separately_while_its_message_waits_still_gets_the_answer(v2):
+    """The closer place gives the event another id. Its room keeps one row, under the id it was recorded with."""
+    h, everywhere = v2, {"connector": "bridge", "provider": "chat", "account_id": "a", "wakes": ["mention"]}
+    places.connect_place(h.root, **everywhere)
+    assert post(h, 1, "do you bake?", room="own", extra={"stop_after": "hearing"}).json()["status"] == "recorded"
+    places.connect_place(h.root, conversation_id="own", scope="conversation", **everywhere)
+    h.script = [finish_call("Every day.")]
+    begun = post(h, 1, "do you bake?", room="own").json()
+    assert begun["status"] == "continuing" and settled(h, begun["turn_ref"])["text"] == "Every day."
+    assert words_in_the_room(h) == ["do you bake?"] and len(h.calls) == 1
 
 
 def test_a_message_that_wakes_nobody_is_settled_by_its_hearing(v2):

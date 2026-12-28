@@ -1435,11 +1435,19 @@ def run_presence_turn(
         from ouroboros.place_arrivals import heard_replay, intake_lock, retain_focus_source
         from ouroboros.presence_carrier import _STORED_FIELDS
         start_bound = False
+
+        def keep_source() -> None:
+            if admission.place is not None:
+                retain_focus_source(drive_root, _task_id(admission, event),
+                                    named=(presence_chat_id(event.conversation_key), event.source_event_id))
+
         try:
             with intake_lock(drive_root, event.conversation_key):
                 heard = heard_replay(drive_root, task_id, identity, event.continuation_version)
                 if heard is not None:
                     return heard
+                if live_turn is None:
+                    keep_source()  # before the record, which no other attempt gets past: refused here, the event comes again
                 write_task_result(Path(drive_root), task_id, STATUS_RUNNING,
                                   execution_owner=execution_owner_record(drive_root, task, "presence"),
                                   create_only=True, strict_existing_dict=True, started_at=utc_now_iso(),
@@ -1451,8 +1459,8 @@ def run_presence_turn(
                         start.get("metadata") or {}).get("presence_event_identity") != identity:
                     raise ValueError("Presence start record was not bound to this event")
                 start_bound = True
-                if admission.place is not None:
-                    retain_focus_source(drive_root, _task_id(admission, event))
+                if live_turn is not None:
+                    keep_source()  # on its record: there a call's failed start is settled
         except (OSError, ValueError, StoreError) as exc:
             if start_bound and settle_failed_start is not None:
                 from ouroboros.presence_call import raise_call_preparation_failure

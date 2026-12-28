@@ -38,7 +38,7 @@ Code: `gateway/host_service_places.py`, `presence_admission.py`, `presence_event
 
 As a rule the turn runs in a worker for conversations, and `OUROBOROS_PRESENCE_MAX_ACTIVE` limits how many run at once. It has the autonomy level of Consciousness and all my usual tools, and may spend what is left of the day's allowance, at most the limit of one task. If another turn holds the conversation, my words there are refused.
 
-**A busy store does not end a turn.** If another writer holds it when a model call is about to leave, the turn waits, because nobody in the outside chat could press Resume. Stop, Pause and the turn's deadlines still end it.
+**A busy store does not end a turn.** If another writer holds it when a model call is about to leave, the turn waits, because nobody in the outside chat could press Resume. Stop, Pause and the turn's deadlines still end it. A turn that meets it before its running record is written leaves the event as it was, to come again.
 
 **Nothing is done twice.** A turn records its event before acting. A resend joins the turn or gets its saved outcome. I reject it if the final record cannot identify the event. Once started, a turn may run again only on proof that no model was reached and nothing was done. A route with an API key never gives that proof.
 

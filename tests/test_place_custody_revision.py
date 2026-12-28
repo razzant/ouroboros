@@ -691,6 +691,32 @@ def test_wherever_the_store_is_held_the_door_says_no_room_and_the_event_gets_its
     assert settled(h, turn_ref(h, 1))["text"] == "Answer." and len(h.agents) == 1 and len(h.calls) == 1
 
 
+def test_a_store_held_as_a_turn_begins_leaves_its_event_to_come_again(v2, monkeypatch):
+    """Nothing gets past a turn's running record: written before the refusal, it left the person without an answer for good."""
+    from contextlib import closing
+
+    from ouroboros import dialogue_store, place_arrivals
+    from ouroboros.task_results import load_task_result
+    from tests._store_journal_shared import write_hold
+
+    h, turn, keep = v2, turn_ref(v2, 1), place_arrivals.retain_focus_source
+
+    def held(root, task_id, **kwargs):
+        monkeypatch.setattr(place_arrivals, "retain_focus_source", keep)
+        with closing(write_hold(dialogue_store.path(root))) as writer:
+            try:
+                return keep(root, task_id, **kwargs)
+            finally:
+                writer.execute("ROLLBACK")
+
+    monkeypatch.setattr(place_arrivals, "retain_focus_source", held)
+    refused = post(h, 1)
+    assert (refused.status_code, refused.json()["field"], refused.json()["disposition"]) == (429, "capacity", "retry")
+    assert load_task_result(h.root, turn, strict=True) is None
+    h.script = [finish_call("Answer.")]
+    assert post(h, 1).json()["status"] == "continuing" and settled(h, turn)["text"] == "Answer." and len(h.calls) == 1
+
+
 def test_distinct_conversations_run_their_own_authors_side_by_side(v2, monkeypatch):
     monkeypatch.setenv("OUROBOROS_PRESENCE_MAX_ACTIVE", "2")
     h, go = v2, threading.Event()
