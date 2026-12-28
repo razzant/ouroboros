@@ -121,6 +121,7 @@ def test_what_a_return_told_of_the_list_is_not_said_again(monkeypatch, tmp_path,
     became later of a work which only the return's row names."""
     from ouroboros import live_works, start_lease
     from ouroboros.context_budget import bound_host_row
+    from tests._live_works_fixture import TOGETHER, pause
 
     def start(works):
         listed = [live_works.work_entry(row) for row in works]
@@ -134,7 +135,14 @@ def test_what_a_return_told_of_the_list_is_not_said_again(monkeypatch, tmp_path,
 
     slept, woke = _roster(4), _roster(5)
     woke["roots"][1]["status"] = "pending"
+    for row in (slept["roots"][0], slept["roots"][3], woke["roots"][0], woke["roots"][4]):  # one word; the fourth runs again
+        pause(row, 10 + int(row["task_id"][-1]))
     del woke["roots"][2]
+    if lines:
+        told = start_lease.returned(returned(slept["roots"], woke["roots"])[1])["live_works_present"]["works"]
+        assert start(slept["roots"]).count(TOGETHER) == 1 and told.keys() == {"peer-01", "peer-02", "peer-03", "peer-04"}
+        assert told["peer-03"] == {"pause": None, "pause_since": None, "paused_at": None}
+        assert (told["peer-04"]["pause"]["by"]["text"], told["peer-04"]["pause_since"][:10]) == (TOGETHER, "2026-12-14")
     roster = woke
     monkeypatch.setattr(peer_roster, "independent_roots", lambda root: deepcopy(roster))
     ctx = SimpleNamespace(task_id="observer", task_metadata={})
