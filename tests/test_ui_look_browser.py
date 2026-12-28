@@ -244,7 +244,7 @@ spec = importlib.util.spec_from_file_location("look_listed_stand", sys.argv[1])
 stand = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stand)
 row = json.loads(sys.argv[2])
-html = '''<nav><button data-nav-page="settings">Settings</button></nav>
+html = '''<nav><button data-nav-page="settings">Settings</button></nav><main class="page" id="page-chat">Main, under the window of the place</main>
 <main class="page active" id="page-settings"><header class="app-page-header"><button type="button" data-shell-back hidden>Back</button></header>
 <div class="section-shell"><nav class="section-rail"><button class="section-row" data-settings-open="extensions" aria-current="page"><span class="section-row-title">Extensions</span></button></nav>
 <div class="section-pane">

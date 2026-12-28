@@ -142,7 +142,7 @@ _JS = r"""
   const placeShown = (id) => { const page = document.getElementById(`page-${id}`);
     if (page) return vis(page) ? '' : 'did not open';
     return (placeRow(id) || document.body).getAttribute('aria-current') === 'page' ? '' : 'did not open'; };
-  const shownPage = () => [...document.querySelectorAll('.page.active, .page:not([hidden])')].find(vis) || document;
+  const shownPage = () => ['.page.active', '.page:not([hidden])'].flatMap((s) => [...document.querySelectorAll(s)]).find(vis) || document;   // Main shows under a place's window
   // A place's views: its tabs and the rows of its section list (a Dashboard view, a page of Settings). Each is marked
   // once with data-look-tab, named by its title and keyed by what it opens (its panel or page), so a list a phone hides
   // after the first press, a row whose answer line changes or a renamed tab still reaches the same view.
