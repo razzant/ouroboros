@@ -108,6 +108,10 @@ class Host:
             for row in self.skills:
                 row["enabled"] = body["enabled"] if row["name"] == parts[1] else row["enabled"]
             return self._say(route, {"ok": True, "enabled": body["enabled"], "extension_action": ""})
+        if parts[0] == "skills" and parts[-1] == "uninstall":
+            self.did.append(["uninstall", parts[1]])
+            self.skills = [row for row in self.skills if row["name"] != parts[1]]
+            return self._say(route, {"ok": True, "name": parts[1]})
         if path == "/api/places":
             return self._say(route, {"places": self.places, "connectors": self.connectors, "circles": self.circles})
         if parts[0] == "places" and body is not None:
@@ -149,7 +153,7 @@ def _app(ui, width, height, host, theme="light"):
     page = ui["new_page"](viewport={"width": width, "height": height}, has_touch=width < 720, reduced_motion="reduce")
     page.add_init_script(f"localStorage.setItem('ouroboros.theme', {json.dumps(theme)})")
     page.route(lambda url: urlsplit(url).path in PATHS or urlsplit(url).path.startswith("/api/places/")
-               or urlsplit(url).path.endswith("/toggle"), host.answer)
+               or urlsplit(url).path.endswith(("/toggle", "/uninstall")), host.answer)
     page.goto(ui["url"])
     page.wait_for_function("() => Boolean(window.__ouroSettings)")
     return page
@@ -264,6 +268,10 @@ def test_a_stopped_server_is_mended_by_the_keyboard_alone_from_the_gear_and_back
     page.keyboard.press("Escape")
     page.wait_for_function("() => !document.documentElement.dataset.placeOpen")
     assert page.evaluate("() => document.querySelector('#page-chat').classList.contains('active')")
+    press_nav(page, "settings")
+    settings_page(page, "extensions").wait_for(state="visible")
+    rest(page)
+    assert page.locator(LINE).count() == 0, "what a press was told ends with the visit it was made in"
     page.close()
 
 
@@ -408,10 +416,23 @@ def test_what_can_be_undone_is_said_in_one_line_at_the_foot_of_the_page_and_cove
     card = page.locator('.skills-installed-card[data-skill="weather"]')
     if width < 720:
         page.locator('[data-skills-side="off"]').click()
-    open_rows(page, "weather")
-    card.locator("[data-skill-menu-trigger]").click()
-    page.locator("body > .skills-card-menu-dialog:not([data-leaving]) .skills-uninstall").click()
-    card.wait_for(state="detached")
+
+    def remove():
+        open_rows(page, "weather")
+        card.locator("[data-skill-menu-trigger]").click()
+        page.locator("body > .skills-card-menu-dialog:not([data-leaving]) .skills-uninstall").click()
+        card.wait_for(state="detached")
+
+    remove()
     foot("Weather is removed", "removed")
     card.wait_for()
+    if width >= 720:  # with the window closed over it the notice has its time all the same, and then the skill goes
+        remove()
+        close_place(page)
+        assert host.did[2:] == [], "it can still be undone"
+        for _ in range(90):
+            if host.did[2:]:
+                break
+            page.wait_for_timeout(100)
+        assert host.did[2:] == [["uninstall", "weather"]]
     page.close()
