@@ -464,8 +464,8 @@ def _bind_pytest_repo_root() -> None:
 
 @pytest.fixture(autouse=True, scope="session")
 def _no_sweep_of_the_hosts_own_test_folders():
-    """A commit gate that a test really runs executes this tree's code, broken or not: it never removes folders from the
-    shared temporary places, where other runs of this machine live."""
+    """A commit gate that a test really runs executes this tree's code, broken or not: ``test_scratch_custody.sweep`` then
+    looks at none of the shared temporary places, where other runs of this machine live."""
     from ouroboros import test_scratch_custody
 
     with pytest.MonkeyPatch.context() as patch:
