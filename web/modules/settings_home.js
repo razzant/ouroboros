@@ -29,6 +29,7 @@ import { LIVE_PAGES, liveAnswer, watchLivePage } from './live_pages.js';
 import { START_FAILED_LEAD, bootPhase, createHostStart, heldWords, startHeld, startingStatus, supervisorReady } from './host_starting_status.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { patchMarkupRows } from './kept_rows.js';
+import { monthAnswer } from './limit_words.js';
 import { modelKeyCounts } from './route_editor_primitives.js';
 import { askForTools, detailsHtml, mendLine, reconnect, seenOf } from './mcp_mend.js';
 import { mcpStatusSeen, refreshStatus, statusNow } from './mcp_settings.js';
@@ -253,7 +254,8 @@ export function homeAnswers(facts = {}) {
     say('permissions', settings, accessWords, UNREAD_DOCUMENT);
     say('costs', state, (s) => {
         const budget = headerBudgetPresentation(s);
-        return { text: budget.label, owner: budget.attention === true };
+        // While a monthly limit rules the row says how long it lasts; else the header's own spend of the limit.
+        return { text: (budget.state === 'available' && monthAnswer(s.accounting?.month)) || budget.label, owner: budget.attention === true };
     });
     const accountsAnswer = accountsWords(accounts, settings);
     if (accountsAnswer !== undefined) out.accounts = accountsAnswer;

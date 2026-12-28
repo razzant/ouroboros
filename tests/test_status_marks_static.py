@@ -42,6 +42,8 @@ owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar-f
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-text | color
 owner | web/style.css | .chat-capsule[data-attention="true"] .chat-capsule-value | color
 owner | web/style.css | .costs-spend-bar[data-reached="1"] > i | background
+warning | web/style.css | .costs-day:is([data-kind="ends"], [data-kind="out"]) | background, color
+warning | web/style.css | .costs-key > :is([data-key="ends"], [data-key="out"])::before | background
 owner | web/style.css | .chat-live-phase[data-chip-tone="owner"] | background, color
 owner | web/style.css | .task-map-bud[data-hue="owner"] | background
 owner | web/style.css | .chat-question-nav | background, color

@@ -398,6 +398,8 @@ test('a project absent from a refreshed list stays the choice under a neutral la
     assert.equal(select.textContent.includes('Sample project'), false);
     language(prior);
     const late = stand(t, { days: () => new Promise((resolve) => { release = resolve; }) });
+    assert.equal(late.host.querySelector('.costs-rooms-status').parentElement.className, 'costs-card-head',
+        'the word of reading stands beside the title: a line of its own would move the days drawn under it');
     const pending = late.card.reload();
     await flush();
     assert.equal(late.host.querySelector('.costs-rooms-status').textContent, 'Counting…');

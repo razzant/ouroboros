@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { quotaConstraintFact, undatedTextQuotaBlock } from '../modules/claudexor_status_store.js';
 import { quotaSummary } from '../modules/harness_accounts.js';
 import { accountResourcesMarkup } from '../modules/account_resources.js';
-import { subscriptionDoors } from '../modules/costs.js';
+import { subscriptionDoors } from '../modules/costs_subscriptions.js';
 import { quotaBars } from '../modules/settings_accounts.js';
 import { routeQuotaFact, sessionRouteVerdict } from '../modules/subagent_status_primitives.js';
 
