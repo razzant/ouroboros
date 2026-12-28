@@ -961,7 +961,7 @@ async def _handle_owner_message(
         # update is recorded, as ONE answer (owner's choice, 18 Nov). Commands keep their existing dispatch.
         await telegram_quiz.answer_from_reply(
             api, client, quiz_ref, str(message.get("text") or message.get("caption") or ""), chat_id=chat_id,
-            request_key=update_key(update), lang=lang, post=_host_post,
+            request_key=update_key(update), lang=lang, post=_host_post, excerpt=telegram_inbound.selected_excerpt(message),
             receive=(lambda: telegram_inbound.receive_media(api, client, media, park_photo=True)) if media else None)
         return
     if not safe_text and media is None:

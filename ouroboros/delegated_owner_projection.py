@@ -546,9 +546,9 @@ def reply_coverage(row, target, identity):
 
 def _card_in_brief(block, reply):
     """An answered card in one line, for a reader whose work it was not about: whose it is, its address, its question's
-    opening and its length, every option by its label and the pressed one with its detail, so that a typed "1" or "yes"
-    keeps its meaning; "" where ``block`` is no record of the card."""
-    from ouroboros.answer_facts import pressed_index
+    opening and its length, every option by its label, the pressed one with its detail and the part they quote, so that
+    a typed "1" or "yes" keeps its meaning; "" where ``block`` is no record of the card."""
+    from ouroboros.answer_facts import pressed_index, quoted_part
     from ouroboros.chat_references import _snippet
 
     if not isinstance(block, dict) or not str(block.get("question") or "").strip():
@@ -557,6 +557,7 @@ def _card_in_brief(block, reply):
     index = pressed_index(block)
     detail = str(details[index]).strip() if index is not None and 0 <= index < len(details) else ""
     pressed = f" (host record: my human pressed option {index + 1}{f': {detail}' if detail else ''})" if index is not None else ""
+    pressed += f" {part}" if (part := quoted_part(block)) else ""
     offered = "; ".join(f"{n}. {label}" for n, label in enumerate(options, 1))
     return (f"[Answer to a card of {reply['author']}, {reply['ref']}: "
             f"{_snippet(block['question'])} [{len(reply['text'])} chars in full]{f' Options: {offered}.' if offered else ''}{pressed}]")

@@ -22,7 +22,7 @@ from uuid import uuid4
 from ouroboros import dialogue_recall, dialogue_store
 from ouroboros.answer_facts import (
     ANSWER_ACCEPTED_AT, OWNER_FORWARD, OWNER_PRESS, host_written_card, is_card_input_row, living_card_input, option_answer,
-    press_record, pressed_option_record, row_source, submitted_fields_line,
+    press_record, pressed_option_record, quoted_part, row_source, submitted_fields_line,
 )
 from ouroboros.chat_chain import resolve_row, room_keys, row_address, source_row_id
 from ouroboros.chat_references import (
@@ -456,6 +456,7 @@ class _WorkSources:
             answer = "The owner answered with an attachment and no words, without choosing an offered option."
         else:
             answer = "No words or offered option were recorded."
+        answer += f" {part}" if (part := quoted_part(block)) else ""
         return self._decision(key, question, answer, ts, seq)
 
     def _late_position(self, seq: int | None) -> dict:

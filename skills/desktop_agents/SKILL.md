@@ -1,7 +1,7 @@
 ---
 name: desktop_agents
 description: "Find the person's Claude Code, Codex, Cursor and Antigravity chats, read them, write a signed message into one of them and bring its answer back to the work that asked."
-version: 1.1.6
+version: 1.1.7
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -88,13 +88,21 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   `reply_part.next` to read on, or use `desktop_agent_read` with `correlation_id` and `reply_offset`
   to page through the complete masked answer. Only the originating room can read it; work without
   a local room keeps its own letters. `reply_ambiguous` means attribution failed. A turn ending
-  without text supplies no answer; a reply the skill cannot mask is withheld. For Claude Code in
-  particular, when a letter is absorbed into running work no separate answer exists and no return
-  time is fixed: an answer, if any, is attributed only once the transcript confirms that turn
-  completed all of its parts. In some sessions that proof arrives only with the next input or
-  when the chat closes. An `end_turn` on one fragment is not proof that it was the last.
-  Claude's history and preview also withhold incomplete messages until the linked blocks can
-  be masked together.
+  without text supplies no answer; a reply the skill cannot mask is withheld. Claude Code gives
+  no separate answer to a letter absorbed into ongoing work. For a turn of its own, the watcher
+  follows the letter through compaction and tool results. Several blocks can each say `end_turn`.
+  A clean Stop hook report linked to the last block of a complete, numbered message can confirm
+  the end even in a quiet chat (format observed with Claude Code 2.1.358, December 2026). Otherwise
+  any answer with a message ID needs a distinct, linked next input. Closing the chat or a
+  `last-prompt` record alone won't do. The watch expires after 24 hours. A watch started before 1.1.7
+  may lack the link to a tool call and end as ambiguous after upgrade. If the last 4 MB before
+  sending omit the earlier input and show no clear end, the watcher can also withhold the reply.
+  History and previews withhold incomplete text to mask all its parts together. The watcher assumes
+  an append-only log. It rechecks
+  answer text and the read boundary, not every earlier link. Without a confirmed end, even history
+  can show a gap until the next question in that chat. If timing matters, say which answer is
+  unconfirmed; the text may already be visible in Claude Code. Recheck the same reference after
+  the next turn starts. Never resend the letter.
 - **Later answers.** With a reference the host's `POST /late_result` returns the answer to the work
   still reading, or after its ordinary end to a local reply turn in that room. If the host refuses
   the return or there was no reference, the watcher keeps the answer for reading and tries to leave

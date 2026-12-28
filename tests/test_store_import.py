@@ -468,6 +468,68 @@ def test_a_rebuild_does_not_readmit_a_pending_invocation_the_chain_has_since_bou
     assert c.invocation_record(root, "inv-refused")["state"] == "failed_definite"
 
 
+def test_a_start_stays_held_when_the_journal_lost_a_row_that_the_export_names(tmp_path, monkeypatch):
+    """The engine had said that it accepted this start, and the journal has lost that row since the export. The import
+    keeps the start's mark and the place of the row. Of the answer it keeps when that very request was made and its
+    row's effort, for a run found later, but not what was said or by which release. Where an earlier build's import kept
+    neither mark nor place, reading the history back still meets the gap, whatever was written since, and misses none
+    of the rows that are there."""
+    from ouroboros import delegate_custody as c, delegate_custody_current as current, delegate_invocation as inv
+    from ouroboros import delegate_pending, maintenance, maintenance_jobs
+    from ouroboros.store_switch import _retire
+
+    def request(data, identity):
+        assert c.emit(data, c.START_REQUESTED, {"invocation_id": identity, "task_id": "root1", "request": {"p": identity}})
+
+    root = fixture_root(tmp_path)
+    ensure_current_store(root, with_children=False)
+    request(root, "own")
+    shorter = c.event_log_path(root).read_bytes()
+    known = {"requested_at": "2026-01-02T00:00:00+00:00", "row_effort": ""}  # Auto is known too
+    assert c.emit(root, c.START_LOOKED_UP, {"invocation_id": "own", "task_id": "root1", "reason": "accepted_start_unbound",
+                                            "accepted_start_lookup": "found", "store_id": "store-1",
+                                            "engine_version": "9.9.9", "asked": "to_decide", **known})
+    export_facts(root)
+    c.event_log_path(root).write_bytes(shorter)
+    other = tmp_path / "another request"  # the export's answer is about a request that the journal does not name
+    shutil.copytree(root, other)
+    exported = json.loads(set_file_path(other, "custody_open").read_text(encoding="utf-8"))
+    exported["invocation:own"]["request"]["event_id"] = "another"
+    atomic_write_json(set_file_path(other, "custody_open"), exported)
+    for data, kept in ((root, known), (other, None)):
+        _retire(data)
+        assert ensure_current_store(data, with_children=False)["status"] == "completed"
+        [start] = c.pending_invocations(data)
+        assert start.get("start_lookup") == kept
+    for source, own, kept in (("", {"requested_at": "", "row_effort": ""}, known),  # the journal's own Auto stays
+                              ("review_substrate:seat", None, None)):  # any answer on it would say that it was asked
+        row = {"request": {"source": source}, **({"start_lookup": own} if own else {})}
+        held = {**row, "start_lookup": {**known, "row_effort": "low"}}
+        assert store_import._merge_open({"start": held}, {"start": row})["start"].get("start_lookup") == kept
+    with store.open_store(root, write=False) as txn:
+        record = txn.get_row(inv.INVOCATIONS, "own")
+        assert (record["request_ordinal"], record.get(inv.REPLAYED), txn.meta(inv.ORDINAL)) == (1, True, 2)
+    reduced = delegate_pending._reduced
+    for kept, written in ((True, "while it is read"), (False, "nothing"), (False, "before the ask"), (False, "while it is read")):
+        data = tmp_path / f"{kept} {written}"
+        shutil.copytree(root, data)
+        if not kept:
+            with store.open_store(data, write=True) as txn:
+                txn.put_row(inv.INVOCATIONS, "own", {key: fact for key, fact in record.items() if key != inv.REPLAYED})
+                txn.set_meta(inv.ORDINAL, 1)
+        if written == "before the ask":
+            request(data, "later")
+        delegate_pending.ask_replays(data, 1)
+        with monkeypatch.context() as racing:
+            if written == "while it is read":  # its row is indexed and still waits in the outbox
+                racing.setattr(current, "flush_outbox", lambda _root: 0)
+                racing.setattr(delegate_pending, "_reduced", lambda *args: (request(data, "later"), reduced(*args))[1])
+            assert maintenance.run_job(data, delegate_pending.JOB)["state"] == "done"
+        assert maintenance_jobs.job(data, delegate_pending.JOB)["replays"]["lost"] == 2, (kept, written)
+        with store.open_store(data, write=False) as txn:
+            assert not delegate_pending.replays_read(txn, 1)
+
+
 def test_export_overwrites_the_last_closed_registration_in_both_set_files(tmp_path):
     from ouroboros import delegate_custody as c, delegate_custody_current as current
     from ouroboros.store_switch import _retire

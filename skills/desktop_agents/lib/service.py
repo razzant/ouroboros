@@ -59,7 +59,7 @@ _NO_TEXT = ("the chat's turn on this letter ended without any words; nothing sta
 _LAST_LOOKS = 8  # the looks the last one, at the watch window's end, may take in a row while the chat's record moves
 _ENDED = {  # how a watch that ran out ends, by what its last look saw (the record's ``at_expiry``)
     "unclaimed": "no turn on this letter was seen in the chat before the watch window ended; nothing was resent",
-    "started": "the chat's turn on this letter began and gave no final answer before the watch window ended",
+    "started": "the turn began, but the watcher could not confirm a complete answer before the watch ended",
     "taken": "the watch ended without a matched reply; the chat's own record confirms the letter was taken",
     "queued": "the watch window ended with the letter in Cursor's queue; nothing was resent",
     "queued_held": "the watch window ended with the letter waiting in Cursor; nothing was resent",

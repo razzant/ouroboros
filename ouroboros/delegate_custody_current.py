@@ -1340,8 +1340,8 @@ def fold(rows) -> Dict[str, Any]:
         if kind == c.START_REQUESTED:
             key = inv.operation_key(str(row.get("operation_id") or ""), str(row.get("slot_id") or ""))
             operations.setdefault(key, {"invocation_id": iid, "request_ordinal": ordinal})
-        if iid and kind in (c.START_REQUESTED, c.STARTED, c.START_UNSENT, c.START_FAILED, c.START_RISK_ACCEPTED, c.START_HANDOFF,
-                            c.ENGINE_CLAIM, c.ENGINE_CLAIM_OBSERVED, c.ENGINE_CLAIM_RETURNED):
+        if iid and (kind in (c.START_REQUESTED, c.STARTED, c.START_UNSENT, c.START_FAILED, c.START_RISK_ACCEPTED, c.START_HANDOFF,
+                             c.ENGINE_CLAIM, c.ENGINE_CLAIM_OBSERVED, c.ENGINE_CLAIM_RETURNED) or inv.replay_outcome(row)):
             invocations[iid] = inv.advance(invocations.get(iid), row, ordinal)
         if kind == c.START_REQUESTED and iid and iid not in requests:
             requests[iid] = row
@@ -1406,8 +1406,11 @@ def fold(rows) -> Dict[str, Any]:
 
 
 def _merge_claim_import(txn, inv, identity, row, held, incoming):
-    """Join exact pending claims without replacing a fresher slot, receipt or unrelated open row."""
+    """Join exact pending claims without replacing a fresher slot, receipt or unrelated open row. A start once marked as
+    sent again or accepted stays marked: the journal may have lost the row that told of it."""
     prior = txn.get_row(inv.INVOCATIONS, identity)
+    if (prior or {}).get(inv.REPLAYED):
+        row = {**row, inv.REPLAYED: True}
     if not (row.get("request") or {}).get(inv.MODE) or not incoming or not prior:
         return row, {}
     if prior.get("state") != "pending":

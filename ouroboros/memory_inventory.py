@@ -301,16 +301,16 @@ def tail_read_plan(seal_room=None, *, legacy_seals=False, heads=False) -> ViewRe
     return ViewReadPlan(_META_VERSION, seal_room, legacy_seals, heads)
 
 
-def view_capture_args(spec, *, heads=False) -> dict:
-    """Keep record scope whole. A helper without other conversations reads its own seals and exact legacy units.
-    ``heads``: a view of every room may group its stored rows by their heads (``chronicle_heads``)."""
+def view_capture_args(spec, *, heads=False, name_alone="") -> dict:
+    """Keep record scope whole. A helper without other conversations reads its own seals (not of a room it holds by
+    ``name_alone``) and exact legacy units. ``heads``: a view of every room may group its rows by ``chronicle_heads``."""
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 
     tail = ("all" if spec.other_conversations else
             "terminal" if spec.story or spec.room_id is not None and (spec.room_page or spec.room_lanes) else "none")
     narrow = spec.room_id is not None and not spec.other_conversations and spec.role in DELEGATED_FOCUS_ROLES
-    plan = tail_read_plan(str(spec.room_id) if narrow else None, legacy_seals=(spec.story or spec.room_page),
-                          heads=heads and tail == "all")
+    seal_room = ("" if name_alone else str(spec.room_id)) if narrow else None
+    plan = tail_read_plan(seal_room, legacy_seals=(spec.story or spec.room_page), heads=heads and tail == "all")
     return {"tail": tail, "view_plan": plan, "compact_pages": True}
 
 

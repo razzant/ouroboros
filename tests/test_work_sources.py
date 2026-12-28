@@ -633,7 +633,8 @@ def test_published_quiz_decision_reaches_reader_from_far_away(tmp_path, monkeypa
         _row(tmp_path, i, "Unrelated chat", direction="out")
     _row(tmp_path, 45, "host display", direction="out", type="quiz_answer", source="owner_quiz_answer", task_id=ASKER,
          client_message_id=f"quiz_answer:{ASKER}:{QUIZ}",
-         quiz={"quiz_id": QUIZ, "state": "answered", "answered_index": 1, "comment": comment})
+         quiz={"quiz_id": QUIZ, "state": "answered", "answered_index": 1, "comment": comment,
+               "reply_excerpt": {"text": f"Example: {secret}", "start_utf16": None}})
     work = _send(tmp_path, _row(tmp_path, 46, "Go ahead", reply_to=_reply(card)))
     view = work_sources.open_work_sources(work, ctx=_ctx(tmp_path, work), reads=["decisions"])
     assert view.request["conversation"]["rows"] == []
@@ -643,7 +644,8 @@ def test_published_quiz_decision_reaches_reader_from_far_away(tmp_path, monkeypa
     assert "after_order" not in decision
     assert decision["question"] == (question.replace(secret, "***") +
                                     "\n1. UI (Use Settings)\n2. Storage (Fix the journal)\nStake: User data")
-    assert "pressed option 2" in decision["answer"] and decision["answer"].endswith(comment.replace(secret, "***"))
+    assert "pressed option 2" in decision["answer"] and decision["answer"].endswith(
+        comment.replace(secret, "***") + " (host record: the owner's Reply quotes this part of the card, as their client reports it: \"Example: ***\")")
     assert "Unrelated chat" not in json.dumps(view.request)
     assert view.read_source(decision["ref"])["kind"] == "decision"
     full = {field: decision[field] for field in ("question", "answer")}

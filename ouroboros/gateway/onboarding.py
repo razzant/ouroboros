@@ -1084,8 +1084,8 @@ def preset_saving(preset: SubscriptionInstallPreset, catalog: Mapping[str, Any])
 
 def recovery_reviewers(catalog: Mapping[str, Any], doc: Mapping[str, Any],
                        programs: Optional[Collection[str]] = None) -> Dict[str, Any]:
-    """A selective omission only affects that program's sessions. Full Skip
-    also leaves a row without configured API/local access as a helper.
+    """Unmark enabled reviewers from the omitted programs. Full Skip
+    also unmarks enabled reviewers without configured model access.
     Only losing an active reviewer can trigger replacements in this first draft."""
     from ouroboros.configured_subagents import validate_unique_engines
     from ouroboros.provider_models import model_has_credentials_in_settings

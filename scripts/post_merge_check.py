@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 import zlib
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -60,8 +61,8 @@ ZERO_SHA = "0" * 40
 # that does not import leaves the other ids running.
 ROUTE_STEP_SECONDS, TEST_SECONDS = 600, 300  # post-merge.yml's route step limit; each session's per-test bound
 SESSION_FLAGS = ("--continue-on-collection-errors", f"--timeout={TEST_SECONDS}")
-# The recheck of the open issues starts no test after this (pytest-timeout checks between tests), so one begun at the
-# edge may still run its whole bound; 75 s is this author's reserve from run 42588728248, not a protocol maximum.
+# Rechecks share this start budget. pytest-timeout checks between tests, so one begun at the edge may still
+# run its whole bound. The 75 s reserve is this author's estimate from run 42588728248.
 RECHECK_SECONDS = ROUTE_STEP_SECONDS - TEST_SECONDS - 75
 _USAGE_ERROR = 4
 
@@ -439,18 +440,50 @@ def check_ids(ids, directory: Path, *, read_source, run=run_pytest) -> dict[str,
     return result
 
 
+def _recheck_batches(ids, head, priority):
+    """One session normally. On deferred Windows, protect the unfiled IDs and each listed module from a later crash."""
+    def rotate(group):
+        modules = sorted(group)
+        start = zlib.crc32(head.encode()) % len(modules) if modules else 0
+        return modules[start:] + modules[:start]
+
+    first, listed = {}, {}
+    for node in ids:
+        group = first if priority is None or node in priority else listed
+        group.setdefault(node.split("::", 1)[0], []).append(node)
+    if first:
+        yield rotate(first), [node for node in ids if priority is None or node in priority]
+    for module in rotate(listed):
+        # --ci-listed expands collectors and parametrizations. Overlapping scopes stay unresolved
+        # to avoid running any test twice, even if the first session left no export.
+        batch = [node for node in listed[module] if not any(
+            _inside(node, owed) or _inside(owed, node) for owed in first.get(module, ()))]
+        if batch:
+            yield [module], batch
+
+
 def recheck_ids(ids, directory: Path, *, head: str = "", system: str = "", run_id: str = "", attempt: str = "",
-                read_source=working_source, run=run_pytest, budget=RECHECK_SECONDS, retire_xfail=False) -> dict[str, str]:
-    """Recheck via `--ci-listed`, rotating by `head` so the start budget starves no fixed tail.
+                read_source=working_source, run=run_pytest, budget=RECHECK_SECONDS, retire_xfail=False, priority=None) -> dict[str, str]:
+    """Recheck via `--ci-listed`, rotating modules by head within one start budget.
     Absence needs a missing file or an unmatched ID from clean collection, not deselection, skips or a journal.
     A pass needs disambiguated whole execution. Only XFAIL retirement needs a fresh bound export; browser XFAIL is diagnostic."""
-    present = [nodeid for nodeid in ids if read_source(nodeid.split("::", 1)[0]) is not None]
-    result = {nodeid: "absent" for nodeid in ids if nodeid not in present}
+    deadline = monotonic() + budget if priority is not None else None
+    result = {node: "absent" if read_source(node.split("::", 1)[0]) is None else "unknown" for node in ids}
+    present = [node for node, status in result.items() if status == "unknown"]
+    root = Path(directory)
     if present:
-        (listed := Path(directory) / "listed.txt").parent.mkdir(parents=True, exist_ok=True)
-        listed.write_text("".join(nodeid + "\n" for nodeid in present), encoding="utf-8")
-        start = zlib.crc32(head.encode()) % len(modules := sorted({nodeid.split("::", 1)[0] for nodeid in present}))
-        args = [*modules[start:], *modules[:start], f"--ci-listed={listed}", f"--session-timeout={budget}"]
+        root.mkdir(parents=True, exist_ok=True)
+    for modules, batch in _recheck_batches(present, head, priority):
+        if deadline is not None and monotonic() >= deadline:
+            break
+        # A failed launch must not inherit a previous session's results or journal.
+        directory = root if deadline is None else Path(tempfile.mkdtemp(dir=root, prefix="batch-"))
+        listed = directory / "listed.txt"
+        listed.write_text("".join(nodeid + "\n" for nodeid in batch), encoding="utf-8")
+        remaining = deadline - monotonic() if deadline is not None else budget
+        if deadline is not None and remaining <= 0:
+            break
+        args = [*modules, f"--ci-listed={listed}", f"--session-timeout={remaining}"]
         if retire_xfail:
             session = fresh_pytest_export(directory, partial(run, args, directory), read_session) or read_session(directory)
         else:
@@ -467,10 +500,10 @@ def recheck_ids(ids, directory: Path, *, head: str = "", system: str = "", run_i
                 pass  # Without the checkout witness, XFAIL remains unknown.
         result.update({nodeid: "unknown" if answer == "passed" and (not apart or any(_inside(node, nodeid) for node in shared))
                        or retire_xfail and answer == "xfailed" and nodeid not in xfailed
-                       else answer for nodeid, answer in outcomes(session, present, whole=True).items()})
+                       else answer for nodeid, answer in outcomes(session, batch, whole=True).items()})
         broken = {node.split("::", 1)[0] for node in session["collection"]}  # a module that did not collect whole
         result.update({nodeid: "absent" for nodeid in session["unmatched"]
-                       if result.get(nodeid) == "unknown" and nodeid.split("::", 1)[0] not in broken})
+                       if nodeid in batch and result[nodeid] == "unknown" and nodeid.split("::", 1)[0] not in broken})
     return result
 
 
@@ -1070,21 +1103,26 @@ def command_attribute(args) -> int:
 # --- route -----------------------------------------------------------------------------------
 
 def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: str = "", attempt: str = "",
-                      recheck_unselected: bool = False) -> dict[str, str]:
+                      recheck_unselected: bool = False, recheck_deferred: bool = False) -> dict[str, str]:
     """Return passed/xfailed for settled exact IDs, kept for reported or (by default) untouched live IDs; recheck the rest.
     XFAIL needs every CLI pass's terminal, inventory-bound public coverage to rule out a second test with that ID."""
     selection = _read_json((evidence := Path(evidence)) / "selection.json")
     outcome_by_pass = selection.get("outcomes") if isinstance(selection, dict) else None
     wanted, passed, xfailed, spoiled, reported, seen_in_passes = set(ids), set(), set(), set(), set(), Counter()
     covered: dict[str, list[str]] = {}
+    carried = set()
     for label, outcome in outcome_by_pass.items() if isinstance(outcome_by_pass, dict) else ():
         inventory = (selection.get("inventory") or {}).get(label) or {}
         session = read_session(evidence / label, session_id=inventory.get("session"))
         identity = session["github"]
         if not (session["final"] and head and identity.get("sha") == head and session["system"] == system
-                and (not run_id or identity.get("run_id") == run_id) and (not attempt or str(identity.get("run_attempt")) == attempt)):
+                and (not run_id or identity.get("run_id") == run_id)):
             continue
         names = {row["nodeid"] for row in session["rows"]}
+        if attempt and str(identity.get("run_attempt")) != attempt:
+            if recheck_deferred:  # A rerun can inherit a pass. Its reports spare a repeat but cannot retire an ID.
+                carried.update(wanted & names)
+            continue
         seen_in_passes.update(wanted & names)
         if went_on := "went_on" in inventory and not unfinished(evidence, label):
             session = {**session, "running": [], "unfinished_starts": 0}  # what ran beside the crash ran again in its next round
@@ -1104,11 +1142,23 @@ def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: st
     for folder in (selection.get("cut") or ()) if isinstance(selection, dict) else ():  # red once in this run: its row stays
         spoiled.update(seen := _seen_failing(read_session(evidence / folder)))
         reported.update(seen)
+    spoiled.update(carried)
+    reported.update(carried)
     settled = {node: "passed" if node in passed else "xfailed" for node in sorted(wanted & (passed ^ xfailed) - spoiled)
                if node not in xfailed or ({"parallel", "serial", *outcome_by_pass} <= covered.keys() and seen_in_passes[node] == 1
                    and not any(_inside(node, scope) for skips in covered.values() for scope in skips))}
+    # A deferred run can owe a fixture's readers even when their source did not change. Only the
+    # selection names omitted modules: a selected module can have no report, e.g. a skipped collector.
+    selected = None
+    if (recheck_deferred and isinstance(selection, dict)
+            and selection.get("tier") == "selected" and selection.get("deferred_full") is True):
+        files = selection.get("files")
+        if (isinstance(files, list) and files and all(isinstance(path, str) and path for path in files)
+                and len(files) == len(set(files)) == selection.get("file_count")):
+            selected = set(files)
     kept = [node for node in sorted(wanted - settled.keys()) if node in reported or (
-        not recheck_unselected and (module := node.split("::", 1)[0]) not in ran and working_source(module) is not None)]
+        not recheck_unselected and (module := node.split("::", 1)[0]) not in ran
+        and (selected is None or module in selected) and working_source(module) is not None)]
     return {**settled, **dict.fromkeys(kept, "kept")}
 
 
@@ -1160,6 +1210,8 @@ def command_route(args, environ=os.environ) -> int:
         _write_json(evidence / "routing.json", handed if whole else {**handed, "untracked": None})
 
     identity = dict(head=head, system=args.os, run_id=str(run_id) if run_id else "", attempt=str(attempt))
+    deferred = (args.os == "windows" and (classification.get("selection") or {}).get("deferred_full") is True
+                and classification.get("head") == head and _window_measured(window, classification, args.os))
     selected = partial(same_run_verdicts, evidence, **identity)
     record = route(github, prior_failures=prior, retire=current_tip, ancestor=cache(is_ancestor),
                    origin={"head": head, "run": run_id, "attempt": attempt, "base": window.get("base")},
@@ -1167,7 +1219,9 @@ def command_route(args, environ=os.environ) -> int:
                    classification=classification,
                    attribution=_read_json(evidence / "attribution.json") or {}, head=head, run_url=args.run_url,
                    recheck=partial(recheck_ids, directory=evidence / "recheck", retire_xfail=True, **identity),
-                   same_run=selected, owed_same_run=partial(selected, recheck_unselected=True),
+                   same_run=partial(selected, recheck_deferred=deferred),
+                   owed_same_run=partial(selected, recheck_unselected=True),
+                   prioritize_owed=deferred,
                    # A book that grew is measured strictly here: a later approval covers its own merge only.
                    size_recheck=lambda base, ids: size_status(size_session(
                        evidence / "recheck-size" / base[:12], base=base), ids), system=args.os,

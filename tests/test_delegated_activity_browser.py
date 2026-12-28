@@ -231,7 +231,7 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     root_card.locator("[data-live-disclosure]").first.click()
     kid_card = page.locator(f'.chat-live-card[data-task-id="{KID}"]').first
     kid_card.wait_for(state="attached")
-    pick_on_map(page, KID)  # the helper is read under its root's map once the reader picks it there
+    pick_on_map(page, KID)  # the helper is read on its root's map once the reader picks it there
     kid_card.wait_for()
     kid_card.locator("[data-live-disclosure]").first.click()
     page.wait_for_function(f"() => document.querySelector('#chat-live-timeline-{KID} .chat-delegated-final')")

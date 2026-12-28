@@ -966,6 +966,10 @@ test('a member, the way back and a team\'s list on a root\'s map are no row by a
         // A lead's fork read: its door lists that lead's team, no row of the root's card.
         door.dataset.kind = 'team';
         assert.deepEqual(press(door), []);
+        // The way back on the card of the member read, first in its status row, is no row of that card either.
+        const back = button('shell-back', 'back', { back: '' });
+        card.append(back);
+        assert.deepEqual(press(back), []);
         // Away from home (a member read, a list open) the whole map is the reader's way: its centre, its way back up,
         // the list and the empty place answer no gesture; the root's own door is its card again once it counts the tree.
         own.map.dataset.kind = 'nav';

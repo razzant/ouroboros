@@ -735,7 +735,7 @@ def test_arrival_answers_with_the_turns_typed_start_and_an_asynchronous_refusal_
         assert starts == ["Async refusal", "Async refusal"]
         assert [m["text"] for m in _room(client, pair.root_b, pair.place_b)] == ["Async refusal"]
         def gate_busy(execution, **kw):  # version 2 never waits in a busy gate
-            raise presence_carrier._capacity_full("conversation")
+            raise presence_carrier.capacity_full("conversation")
 
         monkeypatch.setattr(presence_carrier, "dispatch_presence_turn", gate_busy)
         held = client.post("/api/letters", json=_msg(letter_id="busy-2", text="Busy conversation"),

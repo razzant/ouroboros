@@ -391,8 +391,9 @@ def _page_writes(root: pathlib.Path, begin: str, end: str, own: Own, labels: Roo
 
 
 def _said(row: Mapping[str, Any]) -> str:
-    """My human's word as they gave it: a card answer by its choice and words beside the card's own title (the
-    host's frame around it is not theirs), a forward under the line saying whose words it holds, anything else whole."""
+    """My human's word as they gave it: a card answer by its choice, words and the part it quotes beside the card's own
+    title (the host's frame around it is not theirs), a forward under the line saying whose words it holds, anything else whole."""
+    from ouroboros.answer_facts import quoted_part
     from ouroboros.presence_message_facts import forwarded_text
 
     quiz = row.get("quiz") if isinstance(row.get("quiz"), Mapping) else None
@@ -403,7 +404,8 @@ def _said(row: Mapping[str, Any]) -> str:
     label = _words(chosen.get("label") if isinstance(chosen, Mapping) else chosen)
     parts = ([f"chose «{label}»"] if label else []) + ([f"with the words «{str(quiz['comment']).strip()}»"]
                                                         if _words(quiz.get("comment")) else [])
-    return f"card answer: {'; '.join(parts) or 'closed it'}; the card: «{_title(quiz.get('question'))}»"
+    parts = (parts or ["with a file" if quiz.get("attachments") else "closed it"]) + list(filter(None, [quoted_part(quiz)]))
+    return f"card answer: {'; '.join(parts)}; the card: «{_title(quiz.get('question'))}»"
 
 
 def _utc(ts: Any) -> str:

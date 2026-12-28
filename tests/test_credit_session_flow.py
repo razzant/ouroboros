@@ -39,11 +39,11 @@ from ouroboros.review_state import CommitAttemptRecord, _utc_now, mark_review_at
 from ouroboros.subagent_runtime import exact_start
 from ouroboros.subagents import DelegationRoute
 from ouroboros.task_results import write_task_result
+from tests._claim_engine_shared import BASE as CLAIM_BASE
+from tests._claim_engine_shared import ClaimEngine
 from tests._delegated_transport_shared import _delegating_ctx, _transport_snapshot
 from tests._review_session_route_shared import _agent_request, _agent_slot, _terminal_detail
 from tests.fixtures_usage_store import _settle, data_root  # noqa: F401
-from tests.test_delegate_engine_claims import BASE as CLAIM_BASE
-from tests.test_delegate_engine_claims import ClaimEngine
 
 CODEX = "codex"
 MODEL = "weak-model"

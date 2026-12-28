@@ -21,6 +21,7 @@ an issue or a pass for one base settles nothing about another.
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import partial
 import hashlib
 import io
 from itertools import accumulate
@@ -349,7 +350,7 @@ def _retirement(answer, *, xfail: bool) -> str | None:
 
 def route(github, *, classification: dict, attribution: dict, head: str, run_url: str, recheck,
           size_recheck=None, system: str = "linux", same_run=None, checkpoint=None, owed=(), retire=True,
-          removed=None, ancestor=None, owed_same_run=None, prior_failures=(), origin=None) -> dict:
+          removed=None, ancestor=None, owed_same_run=None, prior_failures=(), origin=None, prioritize_owed=False) -> dict:
     """Hand each red over, then take off this system's issues what settles at the head.
 
     One open issue per culprit pull request is created or extended, and the pull request gets a
@@ -370,7 +371,8 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
     before any recheck starts, so a killed step still leaves the hand-over. `same_run(ids)` answers
     "passed" or "xfailed" at the head on this system, or "kept" for an id it owes no recheck
     (its existing module was untouched or its report does not settle it); `recheck(ids)` runs the
-    others once and answers `outcomes` values; `size_recheck(base, ids)` does so for size ids,
+    others once and answers `outcomes` values. With `prioritize_owed` it isolates the unfiled IDs
+    in `priority` first, then each listed module. `size_recheck(base, ids)` does so for size ids,
     measured against `base` — a recorded size red is re-measured against the base its record
     names, and only a pass against that base takes it off. Each retired ID is accounted for in a
     comment before its issue changes, and the issue closes when none is left. Failed calls warn in
@@ -539,11 +541,13 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
     if checkpoint is not None:
         call("record the hand-over", checkpoint, record)
     # Untracked reds need a targeted collection even in a module the selected run did not touch.
-    # Share the existing session, after saving the conservative pre-recheck hand-over.
+    # They share the recheck budget after the conservative hand-over is saved.
     extra = {nodeid for nodeid in checks if (nodeid, None) in outstanding} - observed.keys()
     beyond_ids = {nodeid for nodeid, _ in prior["beyond"]}  # by ID: no issue loses a test recorded failing later
     current_issues = [issue for issue in issues if current(issue)] if known and retire else []
     if current_issues or extra:
+        if prioritize_owed:
+            recheck = partial(recheck, priority=extra)
         status = _close_green(call, github, current_issues, failed, node_green, head, run_url, recheck, record,
                               lint_checked=bool(classification.get("lint_checked")), size_recheck=size_recheck,
                               same_run=same_run, extra=extra, beyond=beyond_ids, retry_passed=retry_passed)
