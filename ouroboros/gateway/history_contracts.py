@@ -639,8 +639,9 @@ class RecallReader(TypedDict):
 
 class RecallField(TypedDict):
     """One typed field of a dialogue row with its own speaker: ``text`` (the message), ``question``,
-    ``option <n>``, ``press``, ``comment``, ``closure`` or ``receipt`` (a secret request's non-value record,
-    the only field such a card has). ``text`` is an excerpt on a search answer, whole on a reopened row.
+    ``option <n>``, ``press``, ``comment``, ``quoted part`` (the part of the card an answer quotes), ``closure`` or
+    ``receipt`` (a secret request's non-value record, the only field such a card has). ``text`` is an excerpt on a
+    search answer, whole on a reopened row.
     ``speaker`` is one of ``owner`` (a press or comment on a card), ``host``, ``task <id>``, "the asking task",
     "the closing task", or the row's author label (``RecallRow.speaker`` without its provenance) for its message."""
 

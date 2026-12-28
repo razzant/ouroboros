@@ -487,7 +487,10 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
                 project_id = [pid_clean]
                 batch_rooms = True
             else:
-                project_id = (str(project_id or "").strip() if isinstance(project_id, str) else "") or _inherited_project_scope(ctx)
+                try:
+                    project_id = (str(project_id or "").strip() if isinstance(project_id, str) else "") or _inherited_project_scope(ctx)
+                except (OSError, RuntimeError, ValueError) as exc:  # a busy store is a RuntimeError
+                    return refused(f"This work's room could not be read ({type(exc).__name__}: {exc}). Nothing was saved.")
                 if not project_id:
                     return refused("This work has no room. Name project_id, pass project_id='*' for all open rooms, "
                                    "use scope='new' for new work in Main and new rooms, or scope='main' for Main itself.")

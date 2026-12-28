@@ -272,6 +272,63 @@ def test_ingress_answers_a_live_quiz_end_to_end(tmp_path, monkeypatch):
     assert len([e for e in entries if e.get("kind") == KIND_QUIZ_ANSWER]) == 1
 
 
+_PART = {"text": "publish folder C", "start_utf16": None}  # the part of the card their Reply quotes
+
+
+def _three_acts(tmp_path, monkeypatch):
+    """A live card of three acts, the page that answers it and every live frame the app's card got of it."""
+    import inspect
+
+    import supervisor.message_bus as mb
+
+    record_asked(tmp_path, "task-1", quiz_id="q1", question="What now? Delete folder A, rename folder B, publish folder C.",
+                 options=["All of it", "Nothing"], assumption="nothing yet")
+    frames, shape = [], inspect.signature(mb.LocalChatBridge.send_quiz_state)
+
+    class _Bridge:
+        def send_quiz_state(self, *args, **fields):
+            frames.append(shape.bind(self, *args, **fields).arguments)  # its closed signature: an unknown field loses the frame
+
+    monkeypatch.setattr(mb, "get_bridge", lambda: _Bridge())
+    return _decision_app(tmp_path, monkeypatch, live_task={"id": "task-1"}), frames
+
+
+def test_the_part_of_the_card_an_answer_points_at_goes_with_it_and_only_the_winners_stays(tmp_path, monkeypatch):
+    """"Not this one" names nothing without the part their Reply quotes: the asking work reads it beside the words, the
+    receipt names it, so that the same words about another part are known as another answer, and the app's live frame,
+    which has no such field, still arrives."""
+    from ouroboros.owner_mailbox import drain_owner_entries
+
+    app, frames = _three_acts(tmp_path, monkeypatch)
+    answer = {"request_id": "r1", "decision_id": "quiz:task-1:q1", "comment": "Not this one, do the rest."}
+    first = _post(app, {**answer, "reply_excerpt": _PART})
+    assert first.status_code == 200 and first.json()["reply_excerpt"] == _PART and first.json()["comment"] == answer["comment"]
+    [letter] = drain_owner_entries(tmp_path, "task-1", set())
+    assert letter["text"].index('quotes this part of the card, as their client reports it: "publish folder C")') < letter["text"].index("Verbatim: Not this one")
+    assert [frame["state"] for frame in frames] == ["answered"]
+    replay = _post(app, answer)
+    assert replay.json()["duplicate"] is True and replay.json()["reply_excerpt"] == _PART, "the record speaks, not the retry"
+    lost = _post(app, {**answer, "request_id": "r2", "reply_excerpt": {**_PART, "text": "rename folder B"}})
+    assert lost.status_code == 409 and lost.json()["reply_excerpt"] == _PART
+    recorded = quiz_states(tmp_path, "task-1")["q1"]
+    assert (recorded["reply_excerpt"], recorded["comment"]) == (_PART, answer["comment"])
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"reply_excerpt": None}, "reply_excerpt_invalid"), ({"reply_excerpt": "publish folder C"}, "reply_excerpt_invalid"),
+    ({"reply_excerpt": {**_PART, "text": " "}}, "reply_excerpt_invalid"),
+    ({"reply_excerpt": {**_PART, "start_utf16": -1}}, "reply_excerpt_invalid"),
+    ({"comment": ""}, "option_index_required"),
+    ({"action": "close"}, "reply_excerpt_invalid"), ({"action": "dismiss"}, "reply_excerpt_invalid"),
+    ({"decision_id": "routing:msg-1:tok", "option_index": 0}, "reply_excerpt_invalid"),
+], ids=["null", "bare words", "blank", "no such place", "a part alone", "close", "dismiss", "routing"])
+def test_a_part_that_no_answer_can_hold_is_refused_before_anything_is_recorded(tmp_path, monkeypatch, change, reason):
+    app, frames = _three_acts(tmp_path, monkeypatch)
+    refused = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1", "comment": "Not this one.", "reply_excerpt": _PART, **change})
+    assert (refused.status_code, refused.json()["reason_code"]) == (400, reason)
+    assert quiz_states(tmp_path, "task-1")["q1"]["state"] == STATE_OPEN and frames == []
+
+
 def test_ingress_refusals_are_typed(tmp_path, monkeypatch):
     app = _decision_app(tmp_path, monkeypatch, live_task=None)
     assert _post(app, {"decision_id": "quiz:t:q", "option_index": 0}).status_code == 400

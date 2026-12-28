@@ -18,7 +18,7 @@ from ouroboros.review_records import ReviewSlot
 from ouroboros.review_session_usage import incomplete_review_cash
 from ouroboros.task_results import write_task_result
 from supervisor.state import reconstruct_task_cost
-from tests.test_delegate_engine_claims import ClaimEngine
+from tests._claim_engine_shared import ClaimEngine
 
 
 STAMP = "2026-12-13T12:01:01Z"
@@ -81,6 +81,31 @@ def test_closed_claim_reader_retains_diagnostic_gap_without_an_open_start(tmp_pa
         assert not empty["cost_presentation"]["has_unpriced"]
         assert "closed_unpriced_invocation_ids" not in empty["cost_custody"]
         current.rebuild(tmp_path, replace=True)
+
+
+@pytest.mark.parametrize("wave", ["", "wave"], ids=["a helper's", "a review seat's"])
+def test_a_closed_claim_leaves_its_tree_receipt_without_a_total(tmp_path, monkeypatch, wave):
+    """The tree closes and what is priced stays known. A start closed as never sent has no cost to look for."""
+    from ouroboros import store_hot_facts
+    from ouroboros.swarm_receipt import publish
+
+    def cost(state):
+        receipt = publish(tmp_path, "tree")
+        assert receipt["state"] == state and receipt["coverage"]["usage"] == "complete"
+        assert len(receipt["cost"]["attempts"]) == 1 and receipt["cost"]["unknown_attempts"] == 0
+        return [receipt["cost"][name] for name in ("known_final_usd", "unpriced_starts", "total_usd")]
+
+    write_task_result(tmp_path, "tree", "completed")
+    usage.record_subscription_session("paid", drive_root=tmp_path, route="codex", task_id="tree", root_task_id="tree", spend_usd=1.25)
+    _requested(tmp_path, "unsent", task="tree", wave=wave, reserve=True)
+    _close(tmp_path, "unsent", task="tree")
+    assert cost("closed") == [1.25, 0, 1.25]
+    _requested(tmp_path, "refusal", task="tree", wave=wave)
+    cost("provisional")
+    _close(tmp_path, "refusal", "refused", task="tree")
+    assert cost("closed") == [1.25, 1, None]
+    monkeypatch.setattr(store_hot_facts, "CLAIM_COST_VERSION", store.SCHEMA_VERSION + 1)  # an older store cannot tell
+    assert cost("closed") == [1.25, None, None]
 
 
 @pytest.mark.parametrize("opening", ["fresh", "upgrade"])

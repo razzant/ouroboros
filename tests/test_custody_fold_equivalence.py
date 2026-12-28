@@ -48,6 +48,13 @@ def _chain():
     add(custody.START_FAILED, invocation_id="inv-b", task_id="t2", definite=True)
     add(custody.START_REQUESTED, invocation_id="inv-b", task_id="t2", root_task_id="t1")
     add(custody.START_REQUESTED, invocation_id="inv-c", task_id="t3", root_task_id="t1")
+    add(custody.RECONCILED, invocation_id="inv-c", task_id="t3", action="recovery_unreachable")
+    # An older sweep took the refusal of its replay for the start's end, in two rows; of inv-f only the second was kept.
+    add(custody.START_REQUESTED, invocation_id="inv-e", task_id="t3", root_task_id="t1")
+    add(custody.START_FAILED, invocation_id="inv-e", task_id="t3", reason="recovery_refused_bad_request", definite=True)
+    add(custody.RECONCILED, invocation_id="inv-e", task_id="t3", action="invocation_retired")
+    add(custody.START_REQUESTED, invocation_id="inv-f", task_id="t3", root_task_id="t1")
+    add(custody.RECONCILED, invocation_id="inv-f", task_id="t3", action="invocation_retired")
     add(custody.STARTED, run_id="d", task_id="t4", root_task_id="t1",
         project_id="project", project_owned=True, delegated=True)
     origin = {"daemon_store_id": "store", "registration_store_id": "store", "registration_root": "/fixture/canonical"}
@@ -128,8 +135,9 @@ def test_required_chain_matches_at_every_prefix_and_at_import(tmp_path):
         live_cost, folded_cost = live.pop("cost_revisions"), folded.pop("cost_revisions")
         assert folded_cost.items() <= live_cost.items()
         assert live == folded, f"prefix {end}"
-    assert set(live["open"]) == {"invocation:inv-c"}
-    assert set(live["refused"]) == {"inv-b"}
+    assert set(live["open"]) == {"invocation:inv-c", "invocation:inv-f"} and set(live["refused"]) == {"inv-b", "inv-e"}
+    assert {key: record["state"] for key, record in live["invocations"].items() if record.get(inv.REPLAYED)} == {
+        "inv-b": "failed_definite", "inv-c": "pending", "inv-e": "failed_definite", "inv-f": "pending"}
     [duty] = live["registrations"].values()
     origin = live["runs"]["bound-run"][0]["project_resolution"]
     assert all(duty[key] == value for key, value in origin.items())

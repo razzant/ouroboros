@@ -1282,7 +1282,7 @@ def test_maintenance_tick_spawns_one_supervised_child_then_rests(root, monkeypat
     unit._thread.join(10)
     assert not unit._thread.is_alive() and len(seen) == 1
     cmd, kwargs = seen[0]
-    assert cmd[1:3] == ["-m", "ouroboros.maintenance"] and "--custody-session" in cmd
+    assert cmd[1:3] == ["-m", "ouroboros.maintenance"] and cmd[cmd.index("--custody-session") + 1] == "sess-1"
     assert kwargs["purpose"] == "maintenance" and kwargs["scope"] == "session"
     assert kwargs["env"]["OUROBOROS_DATA_DIR"] == str(root) and "OUROBOROS_UNRELATED" not in kwargs["env"]
     rows = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]

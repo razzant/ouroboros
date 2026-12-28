@@ -30,7 +30,7 @@ Run changes reach `state/current.sqlite` before `logs/events.jsonl`. An unreadab
 
 **After a lost answer** the host asks the engine whether it accepted the start. A miss leaves outcome and cost unknown: a paid run may be working, beyond Stop until found. A repeat could start a second run. Only the proven receiving store may get the same ordinary request under its key (`retry_of` or sweep); on an engine naming no store, only `retry_of` may repeat it. A review may repeat its own continuation. Never repeat a claimed start, one asking for credits, one accepted at Resume despite its unknown outcome or one sent to another computer.
 
-Closing without a run takes proof none began or a final engine refusal, never age. For a first unclaimed local create, failure to connect or `WriteTimeout` proves the request incomplete: the engine needs it whole. A recorded replay bars this proof. After a same-store miss the sweep accepts only connection failures from an ended sender's receipt; rollback to pre-7.11 can hide a repeat.
+Age never closes a start. A first unclaimed local create that cannot connect or times out writing (`WriteTimeout`) cannot start a run: the engine needs the whole request. A recorded repeat or acceptance bars this proof. If only the ended sender's receipt shows the failure, the sweep also needs a temporary scope, because a registered path may now name another project; a journal without a later run or repeat, even a refused one, because a build before 7.11 could repeat a start unmarked; and a refusal from the same store, which keeps it 30 days by default. An unrecorded repeat to another engine or a since-replaced store stays unseen.
 
 An **incident** notes that a run may still work although it should not. A confirmed Stop removes it, age never does; if the run ended by itself, my `delegate_cancel` clears it. An unconfirmed Stop of a Panic on another computer is sent again when its engine answers.
 
@@ -38,9 +38,9 @@ Code: `delegate_custody_current.py` (the store), `delegate_invocation.py` (one r
 
 ### Claimed starts
 
-A **claim** is a permission of the engine for one exact request, so that it can say later for good what became of it. Asking for one starts nothing, and it can create one run once. After a lost answer nobody sends the request again, not even `retry_of`; the host asks the engine for its decision instead. That question can make the engine refuse for good, so the host asks only when the first attempt can no longer be on its way. Under a Panic, a Pause or a money limit as a rule nobody asks; under a Pause my human's Resume of the root may, because it must know which starts became runs. The lost starts of a review are recovered, as a rule, by the review itself (§6.10).
+A **claim** lets the engine decide one exact request. Issuing it starts nothing. One create can use it. After a lost answer even `retry_of` asks for the decision instead of sending again. The decision can bar a late create, so the host waits until the sender has finished. Panic, Pause and money limits normally prevent that decision; under a Pause my human's Resume of the root may ask because it needs to know which starts became runs. A review normally recovers its own starts (§6.10).
 
-A claimed start without a run closes only if its request provably never left, which cost nothing, or if the engine says for good that it refused, and then the cost of examining it stays unknown. The engine is asked to decide a review's lost start without a claim only when nobody is left to send it: once that review is over, or in "Reset all data".
+A claimed start without a run closes on proof its request never left (no cost) or on final refusal (cost unknown). The host can also ask for a decision after an unclaimed create: for the old starts above, or for a review once it ends or in "Reset all data".
 
 Code: `delegate_accepted.py`.
 

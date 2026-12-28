@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from ouroboros.gateway.attachment_contracts import QuizAnswerFile
+from ouroboros.gateway.reference_contracts import ReplyExcerpt
 from ouroboros.gateway.work_contracts import RecipientConfirmation, RecipientsPreview
 
 try:
@@ -49,6 +50,7 @@ class DecisionRequest(TypedDict):
     decision_id: str
     option_index: NotRequired[int]
     comment: NotRequired[str]
+    reply_excerpt: NotRequired[ReplyExcerpt]  # quiz answer: the part of the card it quotes; answers nothing alone
     revision: NotRequired[int]
     action: NotRequired[Literal["auto_continue", "switch", "retry", "close", "dismiss"]]
     reason: NotRequired[str]  # explicit quiz closure; never an answer/comment
@@ -109,6 +111,7 @@ class DecisionResponse(TypedDict, total=False):
     state: str
     answered_index: int
     comment: str
+    reply_excerpt: ReplyExcerpt  # quiz: the part of the card the winner quotes
     attachments: List[QuizAnswerFile]  # quiz: the winner's Telegram Reply files (chat_uploads.answer_files)
     closed_reason: str
     closed_at: str
