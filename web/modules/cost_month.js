@@ -289,6 +289,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     host.addEventListener('focusout', (event) => {
         const node = editorOf(event.target);
         if (!node || editorOf(event.relatedTarget) === node) return;
+        if (document.activeElement === event.target) return;  // another window came in front: half a sum is no sum, and the field waits
         const { input } = pieces(node);
         if (input.dataset.settingDirty === '1') limits.save(input);
         if (refused(node)) return;

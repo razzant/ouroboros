@@ -482,6 +482,23 @@ test('Consciousness speaks from the same word of the state as the month: another
     assert.deepEqual([page.text('[data-costs-name]'), row()[0]], ['January', 'Awake, $177 left now']);
 });
 
+test('another window in front leaves an open field alone: half a sum is not saved, and the person goes on typing when back', async (t) => {
+    const page = await costsPage(t);
+    for (const [key, half, whole] of [[MONTH, '5', '50000'], [MIND, '2', '250']]) {
+        const sent = page.server.posts.length;
+        await page.type(key, half);
+        // An engine tells the field that its focus went with the window, while the document keeps the field as its active element.
+        page.document.activeElement = page.field(key);
+        await page.calendar.fire('focusout', { target: page.field(key), relatedTarget: null });
+        await settle();
+        assert.deepEqual([page.now(key).hidden, page.field(key).value, page.server.posts.length], [true, half, sent], key);
+        page.field(key).value = whole;
+        await page.calendar.fire('input', { target: page.field(key) });
+        await page.leaveField(key);
+        assert.deepEqual([page.now(key).hidden, page.server.posts.length, page.server.posts.at(-1)[key]], [false, sent + 1, Number(whole)], key);
+    }
+});
+
 test('a limit another window moved reaches the number, an open field once it is left', async (t) => {
     const page = await costsPage(t);
     await page.press(page.now(MONTH));
