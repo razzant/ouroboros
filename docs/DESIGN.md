@@ -3322,9 +3322,9 @@ Consciousness as one row and the rest as one, adding up in the words shown to th
 with a place in the chat is a door to it. Weeks begin on Monday. The zone is named here only where the month turns at another
 midnight than the reader's device, a year only where it is not the running one. A past month says what was spent and never of
 what limit, the month to come only its two sums, not to be pressed there; calls without a price, days not yet counted or not
-read, a day still being counted and where the counting begins are each said in one quiet line. Without a monthly limit Costs is
-the cards alone, with `Set a limit for each month` leading to that limit's row. On either level what stands keeps its place and
-height while it is read again; the word of reading stands where it moves nothing, in a card's head or over the calendar.
+read, what is still being counted and where the counting begins are each said in one quiet line. Without a monthly limit Costs
+is the cards alone, with `Set a limit for each month` leading to that limit's row. On either level what stands keeps its place
+and height while it is read again; the word of reading stands where it moves nothing, in a card's head or over the calendar.
 
 ## 6. Account group / row anatomy
 

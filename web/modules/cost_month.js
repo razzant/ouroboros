@@ -175,6 +175,8 @@ function dayRowHtml({ icon, name, say, task, chat, more, sum }) {
     return task ? `<li><button type="button" class="costs-day-row" data-day-work="${esc(task)}" data-day-chat="${esc(chat)}">${words}</button></li>`
         : `<li class="costs-day-row"${more ? ' data-more' : ''}>${words}</li>`;
 }
+/** The most that calls without a final outcome may still add to a day or to the month. */
+const mayAdd = (pending, unit) => inUnits(Math.ceil(pending / unit - 1e-9), unit);
 const DAY_REFUSED = Object.freeze({ not_counted: 'This day is not counted yet.', ledger_unavailable: 'The usage ledger could not be read, so this day is unknown.' });
 
 // A limit as a number in the text: the number, and its field, which stands in its place while it is being changed.
@@ -347,9 +349,11 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
             sheet.follow();  // in the unit the days have now
         }
         // What the sums leave out, and where the days begin.
-        const unpriced = past ? (view?.days || []).reduce((all, row) => all + (row.unpriced || 0), 0) : ahead ? 0 : Math.trunc(optionalFiniteNumber(month?.unpriced) || 0);
+        const all = (part) => (view?.days || []).reduce((total, row) => total + (optionalFiniteNumber(row[part]) || 0), 0), pending = ahead ? 0 : all('pending_usd');
+        const unpriced = past ? all('unpriced') : ahead ? 0 : Math.trunc(optionalFiniteNumber(month?.unpriced) || 0);
         const earlier = optionalFiniteNumber(view?.earlier_usd), first = view?.days && key === since, begins = first && { own: dayName(`${since}-01`, year) };
         const note = sentence(unpriced > 0 && plural(unpriced, '{n} call without a price.', '{count} calls without a price.'),
+            pending > 0 && fmt('Up to {amount} unconfirmed.', { amount: mayAdd(pending, cells[0].unit) }),
             first && (earlier > 0 ? fmt('Counted by day from {date}, {amount} before.', { date: begins, amount: formatLimitUsd(earlier, 0) })
                 : fmt('Counted by day from {date}.', { date: begins })));
         writeText(parts.note, note);
@@ -417,7 +421,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
             if (!view) { write(body, say(tx(answer === undefined ? 'Reading this day…' : DAY_REFUSED[answer?.error_code] || 'This day could not be read.'))); return; }
             const unpriced = Math.trunc(view.unpriced || 0), pending = optionalFiniteNumber(view.pending_usd) || 0;
             const notes = sentence(unpriced > 0 && plural(unpriced, '{n} call without a price.', '{count} calls without a price.'),
-                pending > 0 && fmt('Still being counted: up to {amount} more.', { amount: inUnits(Math.ceil(pending / unit - 1e-9), unit) }));
+                pending > 0 && fmt('Still being counted: up to {amount} more.', { amount: mayAdd(pending, unit) }));
             const listed = dayRows(view, unit);
             write(body, (listed.length ? `<ul class="costs-day-rows">${listed.map(dayRowHtml).join('')}</ul>` : notes ? '' : say(tx('Nothing was spent.'))) + (notes ? say(notes) : ''));
         };

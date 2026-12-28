@@ -334,6 +334,17 @@ test('a day with money still out says so for any amount of it, and a sum of noth
     assert.deepEqual([page.text('[data-costs-last-sum]'), page.words(20)], ['—', '—']);
 });
 
+test('the month says beside what is left how much its calls may still add, a past month of its own days, a month to come nothing', async (t) => {
+    const page = await costsPage(t, { days: { ...december(), '2026-11-28': { usd: 900, pending: 40 }, '2026-12-08': { usd: 3530, pending: 800 }, '2026-12-22': { usd: 0, pending: 12.4 } } });
+    const said = () => page.text('[data-costs-note]').match(/Up to (\S+) unconfirmed\./)?.[1] || '';
+    assert.equal(said(), '$813', 'both days, rounded up as the days are written');
+    await page.press(page.turns[1]);
+    assert.equal(said(), '');
+    await page.press(page.turns[0]);
+    await page.press(page.turns[0]);
+    assert.equal(said(), '$40');
+});
+
 test('small sums keep their cents: a past month is rounded as its days are, never up to a dollar', async (t) => {
     const page = await costsPage(t, { limit: 20, days: { '2026-11-10': { usd: 1.01 }, '2026-12-01': { usd: 0.4 } } });
     await page.press(page.turns[0]);
