@@ -247,7 +247,7 @@ def test_a_limit_for_each_month_is_set_and_removed_where_it_stands(costs_ui, the
     page, saves = _open_costs(costs_ui, width=width, height=height, theme=theme, answers=answers, timezone_id=zone,
                               has_touch=width == 320)
     said = "(words) => document.getElementById(words[0]).textContent === words[1]"
-    remove = page.locator(f'[data-setting-row="{MONTH}"] [data-setting-no-limit]')
+    remove = page.locator(f'.costs-budget [data-setting-row="{MONTH}"] [data-setting-no-limit]')
     page.wait_for_function("() => document.getElementById('cost-spent').textContent !== 'Reading\u2026'")
     assert page.text_content("#costs-meter-total") == "Total budget", "the state has said that no month rules"
     # A first sum from this zone would count from another midnight than the days are cut at: no amount is offered.
