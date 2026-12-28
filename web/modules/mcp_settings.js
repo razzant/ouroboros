@@ -1,5 +1,4 @@
-/** Extensions › MCP servers (docs/DESIGN.md "Settings"; a page of the registry Extensions opens, extensions.js). The
- *  list (`tools`, its old Settings address kept): the tool client's switch, one head per tool
+/** Settings › Extensions › MCP servers (docs/DESIGN.md "Settings"). The list (`tools`): the tool client's switch, one head per tool
  *  server with its state (one that does not work says why, with the one button that mends it: mcp_recovery.js mcpMove)
  *  and its switch, Add, and the fold. A server's page (`tools/<id>`; Add's form is `tools/+new`): that state and button
  *  first, its form with Test, its own Save and Remove, and its sign-in. A head's switch and a form's Save each write one
@@ -51,7 +50,7 @@ const unpaired = () => typeof statusList === 'string' && Boolean(listToken) && s
 const STATUS_UNAVAILABLE = 'MCP status unavailable';
 // A read that did not answer is read afresh on its Retry (a new request, never the one still waiting).
 const retryHtml = (hidden = false) => `<button type="button" class="btn btn-default btn-sm" data-mcp-status-retry${hidden ? ' hidden' : ''}>Retry</button>`;
-// A page reached from a room returns there on Back; this is its way to every server.
+// A page reached by a jump returns there on Back; this is its way to every server.
 const TO_LIST_HTML = '<div class="ui-action-row"><button type="button" class="btn btn-default" data-mcp-to-list>Show all MCP servers</button></div>';
 let settingsUnread = false; // even a warm read can fail; keep the form, retire its sign-in controls
 const UNREAD = 'The MCP server settings could not be read.';
@@ -819,7 +818,7 @@ function openSavedEditor(view) {
     const focus = editorFocus(view.host);
     view.savedAs = '';
     view.server = null;  // the saved page now owns its draft; a retained Add form can start again
-    view.ctx.openSettings?.(`tools/${id}`);
+    view.ctx.openSettings?.(`tools/${id}`, { instead: true });
     if (editorView?.server === server && editorView.entry === id) focus?.(editorView.host);
 }
 

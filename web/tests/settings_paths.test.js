@@ -10,11 +10,11 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
-import { EXTENSIONS_PAGES } from '../modules/extensions.js';
 import { LIVE_PAGES, isLivePage, mountLivePage } from '../modules/live_pages.js';
 import { initSettings } from '../modules/settings.js';
 import { isDoorId } from '../modules/settings_home.js';
-import { extensionsPageOf, registerSettingsPage, settingsPageFor, settingsPagePrefixes } from '../modules/settings_pages.js';
+import { openInitialPage } from '../modules/page_navigation.js';
+import { registerSettingsPage, settingsAddress, settingsPageFor, settingsPagePrefixes, settingsParent, settingsRoot } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, SEARCH_DOORS } from '../modules/settings_rows.js';
 import { Stub, settle, world } from './helpers/settings_dom.js';
 
@@ -51,15 +51,11 @@ test('an empty Settings page band passes over its scroller; a named level retain
         'a band without actions keeps no end column through the section places\' one rule (page_header.test.js)');
 });
 
-/** Why `path` is no address ('' when it is one): the home, a door, or a page that a home row opens or a module serves. */
-function deadPath(path, { registered = (target) => Boolean(settingsPageFor(target)) } = {}) {
+/** Why `asked` is no address ('' when it is one): the home, a door, or a page that a home row opens or a module serves,
+ *  where it stands now. */
+function deadPath(asked, { registered = (target) => Boolean(settingsPageFor(target)) } = {}) {
+    const path = settingsAddress(asked);
     if (path === '') return '';
-    if (path.startsWith('skills:')) {
-        const target = path.slice('skills:'.length);
-        // A search door can open a section view or a registered editor belonging to Extensions.
-        const served = EXTENSIONS_PAGES.some((page) => page.id === target) || (extensionsPageOf(target) && registered(target));
-        return served ? '' : `no Extensions page serves "${target}"`;
-    }
     if (isDoorId(path)) return DOORS.has(path) ? '' : `no door "${path}"`;
     const first = path.split('/')[0];
     return registered(path) || HOME_PAGES.includes(first) ? '' : `no page serves "${path}"`;
@@ -93,8 +89,8 @@ function sources(dir, keep) {
 }
 
 test('the guard fires on a dead tab name and is quiet on a living path', () => {
-    for (const dead of ['providers', 'secrets', 'behavior', 'advanced', 'about', 'dashboard:nowhere', 'skillz/x',
-        'skills:nowhere', 'skills:models', 'skills:installed/missing']) {
+    for (const dead of ['providers', 'secrets', 'behavior', 'advanced', 'about', 'dashboard:nowhere', 'page:nowhere', 'skillz/x',
+        'skills:nowhere', 'skills:installed/missing']) {
         assert.notEqual(deadPath(dead), '', dead);
     }
     for (const alive of ['', 'agents', 'models/local', 'accounts/codex', 'computer/about', 'skill/telegram', 'skill-sources',
@@ -108,6 +104,37 @@ test('the guard fires on a dead tab name and is quiet on a living path', () => {
     assert.deepEqual(addresses("const KEY = { path: 'secrets' };", { skill: true }), [{ kind: 'path', value: 'secrets' }]);
     assert.notEqual(deadRow('s-total-budget'), '');
     assert.equal(deadRow('TOTAL_BUDGET'), '');
+});
+
+test('every address Extensions had as a place of its own is a page of Settings now, over the pages it lies over', () => {
+    for (const [now, over, ...old] of [
+        ['extensions', [], 'extensions', 'page:skills', 'skills:'],
+        ['extensions/skills', ['extensions'], 'extensions/skills', 'installed', 'skills:installed'],
+        ['extensions/browse', ['extensions'], 'extensions/browse', 'browse', 'skills:browse'],
+        ['extensions/sources', ['extensions'], 'extensions/sources', 'sources', 'skills:sources'],
+        ['tools', ['extensions'], 'tools', 'skills:tools'],
+        ['tools/+new', ['extensions', 'tools'], 'tools/+new', 'skills:tools/+new'],
+        ['tools/slack', ['extensions', 'tools'], 'tools/slack', 'skills:tools/slack'],
+        ['skill', ['extensions'], 'skill', 'skills:skill'],
+        ['skill/telegram', ['extensions', 'extensions/skills'], 'skill/telegram', 'skills:skill/telegram'],
+        ['skill-sources', ['extensions', 'extensions/sources'], 'skill-sources', 'skills:skill-sources'],
+    ]) {
+        for (const address of old) assert.equal(settingsAddress(address), now, address);
+        assert.ok(!isDoorId(now) && settingsPageFor(now), `${now} is a page, not a door`);
+        const way = [];
+        for (let each = settingsParent(now); each; each = settingsParent(each)) way.unshift(each);
+        assert.deepEqual([way, settingsRoot(now)], [over, 'extensions'], now);
+    }
+    // The other addresses that moved, and those that did not.
+    for (const [address, row, now] of [['tools', 'OUROBOROS_TOOL_TIMEOUT_SEC', 'computer/advanced'], ['tools', 'MCP_TOOL_TIMEOUT_SEC', 'tools'],
+        ['accounts', 'OUROBOROS_ENGINE_CONNECTIONS', 'engines'], ['accounts', 'accounts:key:zai', 'accounts'], ['accounts/engine', '', 'engines'],
+        ['accounts/engine/home', '', 'engines/home'], ['', '', ''], ['models/role/main', '', 'models/role/main'], ['page:circles', '', 'page:circles'],
+        ['dashboard:costs', '', 'dashboard:costs'], ['main:context', '', 'main:context'], ['zzz-nowhere', '', 'zzz-nowhere']]) {
+        assert.equal(settingsAddress(address, row), now, `${address} ${row}`);
+    }
+    for (const [page, over, root] of [['', '', ''], ['models', '', 'models'], ['models/role/main', 'models', 'models'], ['accounts/key/new/kimi-code', 'accounts', 'accounts']]) {
+        assert.deepEqual([settingsParent(page), settingsRoot(page)], [over, root], page);
+    }
 });
 
 test('every address in web/ and skills/ is a living one', () => {
@@ -570,6 +597,22 @@ test('app.js: a press on an icon shows its place as it was left, a map choice, a
     vm.runInNewContext(binding, { document: { querySelectorAll: () => buttons }, showPage: (name, options) => calls.push([name, { ...options }]) });
     for (const button of buttons) button.click();
     assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['chat', { map: true }], ['settings', { map: true }], ['dashboard', { map: true }]]);
+});
+
+test('app.js: a place that is a page of Settings now is followed before the shell looks for it, at boot too', async () => {
+    const source = readFileSync(join(ROOT, 'web/app.js'), 'utf8').replace(/\r\n?/g, '\n');
+    const opened = [], went = [];
+    const context = vm.createContext({ settingsAddress, isDoorId, openSettings: async (...args) => { opened.push(args); return true; },
+        document: { getElementById: (id) => (['page-chat', 'page-settings', 'page-files'].includes(id) ? {} : null) },
+        pageNavigation: { go: async (key) => { went.push(key); return true; } }, commitPage() {} });
+    vm.runInContext(source.match(/async function showPage\([\s\S]*?\n\}\n/)[0], context);
+    const options = { opener: {} };
+    assert.deepEqual([await context.showPage('skills', options), await context.showPage('files'), await context.showPage('nowhere')], [true, true, false]);
+    assert.deepEqual([opened.splice(0), went.splice(0)], [[['extensions', options]], ['files']], 'the caller\'s options go with it');
+    // The bookmark of the place that was: no such element is on the page any more.
+    for (const hash of ['#skills', '#missing', '#settings']) openInitialPage(context.showPage, 'chat', { location: { hash } });
+    await settle();
+    assert.deepEqual([JSON.parse(JSON.stringify(opened)), went], [[['extensions', { map: true }]], ['settings']]);
 });
 
 // The first-level page two panes land on is the one last opened on this device (docs/DESIGN.md "Settings"), kept across

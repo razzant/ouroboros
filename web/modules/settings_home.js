@@ -42,7 +42,7 @@ import { openSkillsFor } from './place_sheet.js';
 import { onAutostartRead, readAutostart } from './settings_autostart.js';
 import { modelNeedsRead, onSettingsRead, settingsReadMessage, settingsReadSnapshot, settingsSnapshot } from './settings_controls.js';
 import { readSkills, skillForms } from './settings_extension_forms.js';
-import { extensionsPageOf, isDoorId, leadsToRoom, settingsDoorName, settingsPageFor } from './settings_pages.js';
+import { isDoorId, leadsToRoom, settingsDoorName, settingsPageFor, settingsParent, settingsRoot } from './settings_pages.js';
 import { installedPackage, policyValueLabel } from './settings_policy.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, SEARCH_DOORS } from './settings_rows.js';
 import { getSpeech } from './speech_providers.js';
@@ -193,7 +193,7 @@ function toolsWords(tools) {
     return { stopped, text: [words, ...rest].join(' · '), owner };
 }
 
-/** Extensions' one door: the server that stopped (first: the row has two lines), its skills and its MCP servers, with
+/** Extensions' row: the server that stopped (first: the row has two lines), its skills and its MCP servers, with
  *  independent read outcomes, then how many page-module cases wait in this page. What a server waits for and a case are
  *  the owner's move. */
 function extensionsWords(skills, tools, pageModules) {
@@ -265,7 +265,7 @@ export function homeAnswers(facts = {}) {
         return n ? count(n, 'This computer and {n} server engine', 'This computer and {n} server engines') : fmt('This computer');
     }, UNREAD_DOCUMENT);
     const extensions = extensionsWords(skills, tools, pageModules);
-    if (extensions !== undefined) out['page:skills'] = extensions;
+    if (extensions !== undefined) out.extensions = extensions;
     say('appearance', device.theme, (theme) => (['system', 'light', 'dark'].includes(theme) ? fmt({ system: 'System', light: 'Light', dark: 'Dark' }[theme]) : undefined));
     say('notifications', device.notify, (prefs) => fmt(!prefs.enabled ? 'Off on this device' : prefs.sound ? 'On, with sound' : 'On, silent'));
     // The chosen engine as its page says it (settings_ui.js voiceFacts): one that is gone has no name, and its saved key
@@ -291,19 +291,18 @@ export function searchEntries({ rows = installedPackage(settingsSnapshot()) ? RO
     handWritten = HAND_WRITTEN, home = HOME_ROWS, doors = SEARCH_DOORS, forms = skillForms(), title = settingsTitle } = {}) {
     const entries = [...home, ...doors].map((row) => ({ id: row.id, name: row.name, where: row.where || '', to: row.to, row: '', glyph: row.glyph,
         words: [row.name, ...(row.was || []), ...(row.aliases || [])] }));
-    // A row of a page of Extensions (MCP servers, Skill sources) says where it lives now and is a door there.
-    const extensions = { installed: 'Skills', tools: 'MCP servers', sources: 'Sources' };
+    // A row of a page deep in Extensions (MCP servers, Skill sources) says the way to it.
+    const wayTo = (page) => (settingsParent(page) && settingsRoot(page) === 'extensions' ? `${wayTo(settingsParent(page))} › ${title(page)}` : title(page));
     for (const row of [...rows, ...handWritten]) {
-        const first = extensionsPageOf(row.page);
-        const where = first ? `Extensions › ${row.page === first ? extensions[first] : `${extensions[first]} › ${title(row.page)}`}` : title(row.page);
-        entries.push({ id: row.id, name: row.name || row.id, where, to: first ? `skills:${row.page}` : row.page, row: row.id,
-            glyph: first ? (first === 'tools' ? 'plug' : 'skills') : home.find((door) => door.to === String(row.page).split('/')[0])?.glyph || 'settings',
+        const where = wayTo(row.page);
+        entries.push({ id: row.id, name: row.name || row.id, where, to: row.page, row: row.id,
+            glyph: row.page === 'tools' ? 'plug' : home.find((door) => door.to === settingsRoot(row.page))?.glyph || 'settings',
             words: [row.name, row.meta, ...(row.aliases || []), ...(row.keys || []), row.id, where, ...(home.find((door) => door.to === row.page)?.was || [])] });
     }
     for (const form of forms) {
         for (const section of form.sections) {
             entries.push({ id: `skill:${form.skill}:${section.section_id || section.key || ''}`, name: String(section.title || form.name), authored: !section.title,
-                where: fmt('Extensions › {skill}', { skill: form.name }), to: `skills:skill/${encodeURIComponent(form.skill)}`, row: '', glyph: 'skills',
+                where: fmt('Extensions › {skill}', { skill: form.name }), to: `skill/${encodeURIComponent(form.skill)}`, row: '', glyph: 'skills',
                 words: [section.title, form.name, form.skill] });
         }
     }
@@ -388,10 +387,7 @@ function liveGlyphs({ settings, device = {}, modelSources = [] } = {}) {
 }
 
 function doorHtml({ to, name, glyph, answer = '', result = '', authored = false }) {
-    const outside = isDoorId(to);
-    let label = outside ? settingsDoorName(name, to) : '';
-    // An Extensions result's second line is its destination. Let both visible lines name the button.
-    if (result && to.startsWith('skills:')) label = answer ? '' : authored ? fmt('{skill}, Extensions', { skill: name }) : `${name}, Extensions`;
+    const outside = isDoorId(to), label = outside ? settingsDoorName(name, to) : '';
     return `<button type="button" class="settings-door section-row" data-settings-open="${escapeHtml(to)}"${outside ? ' data-section-out' : ''}${label ? ` aria-label="${escapeHtml(label)}"` : ''}${result ? ` data-settings-result="${escapeHtml(result)}"` : ''}>`
         + `<span class="settings-door-glyph section-row-glyph" aria-hidden="true" data-settings-glyph>${glyphHtml(glyph)}</span>`
         + `<span class="settings-door-words section-row-words"><span class="settings-door-title section-row-title"${authored ? ' data-i18n-authored' : ''}>${escapeHtml(name)}</span> `
@@ -565,7 +561,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
             // screen beside it says what that page says, as its Dashboard row does (live_pages.js).
             const waiting = !facts.settings && to === 'models' ? settingsReadMessage() : '';
             const answer = to === 'models' && mainWaiting ? { text: fmt(mainWaiting), owner: false }
-                : liveAnswer(to, answers[to]) || (waiting || to === 'page:skills' ? { text: fmt(waiting), owner: false } : null);
+                : liveAnswer(to, answers[to]) || (waiting || to === 'extensions' ? { text: fmt(waiting), owner: false } : null);
             const words = answer && row.querySelector('[data-settings-answer]');
             const said = words && (answer.say ? answer.say(words) : answer.text);
             if (words) writeTextInPlace(words, said ?? '');  // in place: a selection keeps the words it held (dashboard.js paintAnswers)
@@ -714,7 +710,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     }
     // A page left, a save, a change the shell announces: while the list is on screen, the sources they concern.
     const renew = (names) => { if (!hidden && root.getClientRects?.().length) void refresh([...new Set(names)]); };
-    const rowAt = (where) => HOME_ROWS.find((row) => row.to === String(where || '').split('/')[0]);
+    const rowAt = (where) => HOME_ROWS.find((row) => row.to === settingsRoot(where));
 
     async function runNeed(row) {
         if (row.mend) {
@@ -786,8 +782,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     // read from here; the destination owns its own read.
     let at = '';
     const onWhere = (event) => {
-        if (event.detail?.place && event.detail.place !== 'settings') return;  // a page of Extensions, not of Settings
-        const where = String(event.detail?.path || '').split('/')[0];
+        const where = settingsRoot(event.detail?.path);
         const left = where === at ? null : rowAt(at);
         at = where;
         if (left) renew(left.reads);
@@ -861,7 +856,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     return {
         // The row of the page that is open: of the open levels (top first), the first whose page the list has a row for.
         mark(paths) {
-            const heads = [paths].flat().map((path) => String(path || '').split('/')[0]);
+            const heads = [paths].flat().map(settingsRoot);
             current = heads.find((head) => HOME_ROWS.some((row) => row.to === head)) ?? heads[0] ?? '';
             paintRows();
         },

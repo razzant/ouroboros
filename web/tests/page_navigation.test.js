@@ -63,11 +63,8 @@ test('a place opened from a room owes no return and measures nothing of it; it s
     await go('settings:models');
     assert.deepEqual([calls.splice(0), layers.ids()], [['show', 'top'], []], 'closing its window is the way back; the window takes the focus itself');
     here = 'chat';
-    for (const options of [{ row: 'TOTAL_BUDGET' }, { resume: true }]) {
-        await go('dashboard:costs', options);
-        assert.deepEqual([calls.splice(0), layers.ids()], [['show'], []]);
-        here = 'chat';
-    }
+    await go('dashboard:costs', { row: 'TOTAL_BUDGET' });
+    assert.deepEqual([calls.splice(0), layers.ids()], [['show'], []]);
     here = 'settings:';
     await go('skills');
     assert.deepEqual([calls.splice(0), layers.returnPage().back.label], [['capture', 'leave', 'blur', 'show', 'top'], 'settings:'], 'one place leads to another as a jump');
@@ -281,12 +278,11 @@ test('only a forward jump without a named row lands at the top; vetoes, map choi
 });
 
 test('a captured place restores its retained owners before their independent reading snapshots', () => {
-    for (const page of ['settings', 'dashboard', 'skills', 'chat']) {
+    for (const page of ['settings', 'dashboard', 'chat']) {
         const restored = [], opener = {}, root = {}, state = { activePage: page, settingsPath: 'tools', dashboardActiveSubtab: 'logs' };
-        const owner = { capture: () => ({ label: page === 'settings' ? 'Tools' : 'Logs', title: page === 'settings' ? 'Settings › Tools' : 'Dashboard › Logs', restore: () => restored.push('level') }) };
+        const owner = { capture: () => ({ label: page === 'settings' ? 'Tools' : 'Logs', title: page === 'settings' ? 'Settings › Tools' : 'Dashboard › Logs',
+            retains: el => el === root, release: () => restored.push('release'), restore: () => restored.push('level') }) };
         const captured = capturePagePlace({ state, navState: {}, settingsControls: owner, dashboardControls: owner,
-            skillsControls: { capture: () => ({ key: 'skills:tools/docs', label: 'Docs', title: 'Extensions › MCP servers › Docs',
-                retains: el => el === root, release: () => restored.push('release'), restore: () => restored.push('level') }) },
             mainChat: { captureReading: () => () => restored.push('feed') }, logsControls: { captureReading: () => () => restored.push('logs') },
             rooms: { settle() {} }, doc: { getElementById: () => root }, restorePlaces: { capture: (place, pressed) => {
                 assert.equal(place, root); assert.equal(pressed, opener); return () => restored.push('scroll/focus');
@@ -294,16 +290,16 @@ test('a captured place restores its retained owners before their independent rea
         }, opener);
         state.activePage = 'widgets'; state.settingsPath = ''; state.dashboardActiveSubtab = 'costs';
         const reading = captured.restore();
-        assert.deepEqual(restored, ['settings', 'dashboard', 'skills'].includes(page) ? ['level'] : []);
+        assert.deepEqual(restored, page === 'chat' ? [] : ['level']);
         reading();
         assert.ok(restored.includes('scroll/focus'));
         assert.equal(restored.includes('feed'), page === 'chat');
         assert.equal(restored.includes('logs'), page === 'dashboard');
-        assert.equal(captured.key, ({ settings: 'settings:tools', dashboard: 'dashboard:logs', skills: 'skills:tools/docs', chat: 'chat' })[page]);
-        assert.equal(captured.label, ({ settings: 'Tools', dashboard: 'Logs', skills: 'Docs', chat: 'Main' })[page]);
-        assert.equal(captured.title, ({ settings: 'Settings › Tools', dashboard: 'Dashboard › Logs', skills: 'Extensions › MCP servers › Docs', chat: 'Main' })[page],
+        assert.equal(captured.key, ({ settings: 'settings:tools', dashboard: 'dashboard:logs', chat: 'chat' })[page]);
+        assert.equal(captured.label, ({ settings: 'Tools', dashboard: 'Logs', chat: 'Main' })[page]);
+        assert.equal(captured.title, ({ settings: 'Settings › Tools', dashboard: 'Dashboard › Logs', chat: 'Main' })[page],
             'a section\'s return names the section, then its page');
-        if (page === 'skills') {
+        if (page === 'settings') {
             assert.equal(captured.retains(root), true);
             captured.release();
             assert.equal(restored.at(-1), 'release');
@@ -373,10 +369,9 @@ test('a vetoed asynchronous Back keeps the same return and a second press does n
     layers.destroy();
 });
 
-test('boot accepts only a mounted destination and never adds a jump or reopens the current page', () => {
-    const calls = [], show = (...args) => calls.push(args);
-    const doc = { getElementById: id => ['page-settings', 'page-chat'].includes(id) };
-    for (const hash of ['', '#missing', '#chat', '# settings ']) openInitialPage(show, 'chat', { location: { hash } }, doc);
+test('boot hands the fragment\'s page to the shell once, as a map choice: never a jump, never the current page again', () => {
+    const calls = [], show = (...args) => calls.push(args);  // app.js showPage, which refuses a name it does not know
+    for (const hash of ['', '#', '#chat', '# settings ']) openInitialPage(show, 'chat', { location: { hash } });
     assert.deepEqual(calls, [['settings', { map: true }]]);
 });
 
