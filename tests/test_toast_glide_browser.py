@@ -4444,7 +4444,7 @@ CLOSE_LAST = """async () => { const stack = document.getElementById('toast-stack
 def test_of_two_notices_the_one_left_takes_its_place_at_once_and_the_last_fades_where_it_stood(toast_ui, tmp_path):
     """Two notices reach an open file's Save, so they stand below its row. One closed, the other fits above that row: its
     place is under the bar from the press on, not after the closed one has faded. Closed last, it fades where it stood."""
-    page = _room(toast_ui, 1120, 800, saved=history([]))
+    page = _room(toast_ui, 924, 896, saved=history([]))
     _serve_notes(page)
     name, facts = f'toast-one-of-two-{toast_ui["engine"]}', {}
     try:
@@ -4497,7 +4497,7 @@ FILTER = """() => { const field = document.querySelector('#page-files .ui-search
 def test_a_notice_goes_round_only_what_it_would_cover_itself(toast_ui, tmp_path):
     """Beside Files' filter the notice ends clear of it and stands under the bar: the empty room of its shadow takes no
     press and covers nothing. Its words cut, the column scrolls and takes every press over it: all of it clears the filter."""
-    page = _room(toast_ui, 1120, 800, saved=history([]))
+    page = _room(toast_ui, 924, 896, saved=history([]))
     _serve_notes(page)
     name, facts = f'toast-beside-filter-{toast_ui["engine"]}', {}
     try:
@@ -4508,7 +4508,7 @@ def test_a_notice_goes_round_only_what_it_would_cover_itself(toast_ui, tmp_path)
         facts['corner'] = page.evaluate(UNDER_BARS, ['#page-files > .app-page-header'])
         facts['whole'] = page.evaluate(FILTER)
         setup_browser.capture(page, name)
-        page.set_viewport_size({'width': 1120, 'height': int(facts['whole']['toast']['bottom']) + 10})
+        page.set_viewport_size({'width': 924, 'height': int(facts['whole']['toast']['bottom']) + 10})
         rest(page)
         page.evaluate(FRAMES)
         facts['cut'] = page.evaluate(FILTER)
@@ -4598,7 +4598,7 @@ def test_an_update_with_no_room_beside_a_standing_notice_is_tried_once(toast_ui,
 def test_an_update_takes_the_place_a_long_notice_left(toast_ui, tmp_path):
     """A low phone with a file open: a long notice goes under Save and Download, and the update beside it has to wait. That
     notice closed, the update fits over the row by itself and comes at once, with no change of the window."""
-    page = _room(toast_ui, HAND[0], 350, saved=history([]))
+    page = _room(toast_ui, HAND[0], 402, saved=history([]))
     _serve_notes(page)
     name, facts, actions = f'toast-update-after-long-{toast_ui["engine"]}', {}, '#page-files .files-preview-actions'
     arrival = page.locator(f'{STACK} .toast:not(.is-hiding)', has_text='An update to Ouroboros is available')

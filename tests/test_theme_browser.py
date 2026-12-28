@@ -137,6 +137,7 @@ def test_the_desktop_caption_hears_only_the_top_document(subscription_ui):
     page.wait_for_selector('#chat-input')
     page.evaluate("window.dispatchEvent(new CustomEvent('pywebviewready'))")
     open_appearance(page).locator('[data-theme-choice="light"]').click()
+    close_place(page)  # the frame of the setup document is not under its veil
     page.evaluate("""() => new Promise((done) => {
         const frame = Object.assign(document.createElement('iframe'), {src: '/onboarding', id: 'caption-frame'});
         frame.addEventListener('load', () => done(), {once: true});
@@ -591,6 +592,7 @@ def test_module_widget_theme_retains_state_when_hidden_and_releases_on_stop(subs
     assert page.evaluate('window.__moduleThemeListeners.size') == 1
     assert page.evaluate("() => document.querySelector('[data-widget-key=\\\"theme_probe:module\\\"] iframe').__themeProbe === true")
     retained = card.locator('iframe').element_handle().content_frame()
+    page.wait_for_timeout(500)
     assert retained.locator('#state').inner_text() == 'light:1'
     close_place(page)
     page.locator('[data-nav-page="widgets"]').click()

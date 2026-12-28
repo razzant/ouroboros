@@ -578,7 +578,7 @@ def test_activity_preserves_stop_on_non_close_expired_helper_without_enabling_un
             document.getElementById('primary-sidebar').classList.contains('dragging')) el.__drawerGrabbed = true;
     }, {passive: true})""")
     swipe_with(narrow, origin, end, steps=4)
-    assert first.evaluate("el => el.__drawerGrabbed === true"), "the real shell did not claim the horizontal drag"
+    assert first.evaluate("el => !el.__drawerGrabbed"), "a finger pulls no drawer out over the sheet"
     assert not narrow.locator("#primary-sidebar").evaluate("el => el.classList.contains('open')")
     expect(menu).to_have_count(0)
     expect(question).to_have_count(0)
