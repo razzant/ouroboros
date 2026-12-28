@@ -334,7 +334,7 @@ def test_describe_this_update_then_apply_read_the_description_as_prose(engine, w
                 #    open; the plan pins only the dialog's prose, so Cancel shows the description now saved.
                 current["preflight"] = {**_preflight(large), "letter": _letter(large, "none")}
                 page.locator("#btn-update-primary").click()
-                dialog = page.get_by_role("dialog")
+                dialog = page.locator('[role="dialog"]:not(#place-window):visible')
                 dialog.wait_for()
                 assert f"This update ({large['key']['base_sha'][:8]} → {large['key']['target_sha'][:8]}) has no description yet." in dialog.inner_text()
                 assert dialog.locator("[data-confirm-content] .updates-letter-over").count() == 0, (
@@ -457,7 +457,7 @@ def test_describe_this_update_then_apply_read_the_description_as_prose(engine, w
 
                 # 5. Apply: the large description reads as prose in its own region; evidence stays in Details.
                 page.locator("#btn-update-primary").click()
-                dialog = page.get_by_role("dialog")
+                dialog = page.locator('[role="dialog"]:not(#place-window):visible')
                 dialog.wait_for()
                 region = dialog.locator("[data-confirm-content]")
                 assert region.get_attribute("aria-label") == "What's new"
@@ -1011,7 +1011,7 @@ def test_the_headline_check_of_a_current_install_describes_what_it_finds(door, m
                     for control in (check, rewrite):
                         control.dispatch_event("click")  # Exercise the handler as well as the native disabled gate.
                     primary.click()
-                    dialog = page.get_by_role("dialog")
+                    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
                     dialog.get_by_role("button", name="Cancel", exact=True).click()
                     dialog.wait_for(state="detached")
                     assert calls.count("/api/update/preflight") == 1 and "/api/update/apply" not in calls
@@ -2296,7 +2296,7 @@ def test_a_different_update_found_by_preflight_is_not_given_the_shown_one_s_desc
     path = ul.record_path(door.root)
     ul.atomic_write_json(path, {**b_record, "qualification": c_facts})  # a check recorded C's facts, but no C prose
     page.locator("#btn-update-primary").click()
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     dialog.wait_for()
     said = dialog.inner_text()
     changed = f"The update to install ({BASE[:8]} → {NEWER[:8]}) differs from the one shown when you clicked Update."

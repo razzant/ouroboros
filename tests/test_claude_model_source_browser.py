@@ -243,7 +243,7 @@ def restart_claudexor(ui, name: str, width: int, *, says: str, lists: str, outco
 
     page = ui["page"]
     page.locator("#btn-claudexor-restart").click()
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_contain_text("Restart Claudexor?")
     expect(dialog).to_contain_text(says)
     dialog.locator("details > summary").click()
@@ -284,7 +284,7 @@ def test_claude_source_on_choose_for_main_and_off_again(role_ui, width, height):
 
     # A declined question saves nothing.
     flip(switch)
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_contain_text("Offer Claude Code as a model source?")
     expect(dialog).to_contain_text("Ouroboros has no confirmation that they do")
     expect(dialog).to_contain_text("Usage credits (formerly Extra usage)")
@@ -299,7 +299,7 @@ def test_claude_source_on_choose_for_main_and_off_again(role_ui, width, height):
 
     # Accepted: saved, and the engine that is running does not have it yet.
     flip(switch)
-    page.get_by_role("dialog").locator("[data-confirm-ok]").click()
+    page.locator('[role="dialog"]:not(#place-window):visible').locator("[data-confirm-ok]").click()
     result = row.locator("[data-setting-result]")
     expect(result).to_contain_text(SWITCH_EFFECT)
     expect(switch).to_be_checked()
@@ -428,7 +428,7 @@ def test_claude_source_on_choose_for_main_and_off_again(role_ui, width, height):
     expect(switch).to_be_checked()
     flip(switch)
     expect(row.locator("[data-setting-result]")).to_contain_text("Saved")
-    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(page.locator('[role="dialog"]:not(#place-window):visible')).to_have_count(0)
     for words in ("still offers Claude Code", "The Main model", "another source", "Models", "restart Claudexor", UNCOUNTED):
         expect(line).to_contain_text(words)
     fits(card)

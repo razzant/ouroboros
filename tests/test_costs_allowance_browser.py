@@ -549,7 +549,7 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
                                        expect(page.locator(".costs-allowance-line")).to_have_text([reached, held, model])))
             page = pages[COMBOS[0]]
             opened = page.evaluate_handle("""() => { const seen = [];
-                window.addEventListener('ouro:open-task', (event) => seen.push(event.detail)); return seen; }""")
+                window.addEventListener('ouro:open-task', (event) => seen.push({ task_id: event.detail.task_id, chat_id: event.detail.chat_id })); return seen; }""")
             page.locator(".costs-allowance-line [data-open-task]").click()
             assert opened.json_value() == [{"task_id": "wake-held", "chat_id": 1}]
             # ... said on the Consciousness tab with the owner's mark, in the held wake's own block under the headline

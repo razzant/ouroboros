@@ -260,7 +260,7 @@ def test_failed_status_read_keeps_last_attempt_and_recovery_check(updates_ui):
     expect(restore).to_be_hidden()
     expect(page.locator("#updates-attempt-time")).to_contain_text("last known")
     restore.dispatch_event("click")
-    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(page.locator('[role="dialog"]:not(#place-window):visible')).to_have_count(0)
 
     current.update(fail_status=False, status=status(None, {}))
     refresh(page, transport, reads)

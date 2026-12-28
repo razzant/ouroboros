@@ -752,7 +752,7 @@ def test_activity_row_confirmation_returns_focus_and_only_refreshes_after_action
             page.route("**/*", fixture_route)
             page.goto("http://activity.test/fixture")
             page.wait_for_function("window.ready === true")
-            dialog = page.get_by_role("dialog")
+            dialog = page.locator('[role="dialog"]:not(#place-window):visible')
             cases = (
                 ("weekly", "Delete schedule", "schedule-delete", "/api/schedules/weekly/action"),
                 ("kept", "Stop Local preview", "kept-stop", "/api/services/kept/kept/stop"),
@@ -883,7 +883,7 @@ def test_a_refused_confirmation_returns_to_the_control_a_late_read_drew_again(en
             page.route("**/*", fixture_route)
             page.goto("http://activity.test/fixture")
             page.wait_for_function("window.ready === true")
-            dialog = page.get_by_role("dialog")
+            dialog = page.locator('[role="dialog"]:not(#place-window):visible')
             for index, (selector, question, change) in enumerate(cases):
                 trigger = page.locator(selector)
                 before = trigger.element_handle()
