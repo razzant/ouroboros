@@ -15,7 +15,7 @@ import { heldWake, heldWakeState } from './consciousness_words.js';
 import { fmt, tr, tx } from './i18n.js';
 import { patchMarkupRows, writeText } from './kept_rows.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
-import { DATE_SPACE, datesIn, optionalFiniteNumber, turnsHere } from './limit_words.js';
+import { DATE_SPACE, datesIn, optionalFiniteNumber, overLimit, turnsHere } from './limit_words.js';
 import { openSheet } from './model_sheet.js';
 import { controlIcon, fluentIcon } from './page_icons.js';
 import { bindSettingRows, settingsFailed, settingsSnapshot } from './settings_controls.js';
@@ -31,11 +31,13 @@ const WEEK = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const LAST_DAYS = 7;
 const sentence = (...parts) => parts.filter(Boolean).join(' ').replace(DATE_SPACE, '$1$2\u00a0');
 
-/* ---- Months and days as `2026-12` and `2026-12-08`: names on a calendar, so read in UTC wherever the reader is. ------- */
+/* ---- Months and days as `2026-12` and `2026-12-08`: names on a calendar, so read in UTC wherever the reader is. One outside
+        the running `year` carries its own. ----------------------------------------------------------------------------------- */
 const sayDay = datesIn('UTC');
 const instant = (day) => `${day}T00:00:00Z`;
-const monthName = (key) => sayDay(instant(`${key}-01`), { month: 'long' });
-const dayName = (day) => sayDay(instant(day));
+const dated = (day, year, parts) => sayDay(instant(day), day.startsWith(year) ? parts : { ...parts, year: 'numeric' });
+const monthName = (key, year) => dated(`${key}-01`, year, { month: 'long' });
+const dayName = (day, year) => dated(day, year, { month: 'long', day: 'numeric' });
 const daysIn = (key) => new Date(Date.UTC(Number(key.slice(0, 4)), Number(key.slice(5)), 0)).getUTCDate();
 const weekday = (day) => (new Date(instant(day)).getUTCDay() + 6) % 7;  // Monday first
 const monthAfter = (key, step) => new Date(Date.UTC(Number(key.slice(0, 4)), Number(key.slice(5)) - 1 + step, 1)).toISOString().slice(0, 7);
@@ -47,20 +49,25 @@ export function dayIn(zone, at = Date.now()) {
 
 /** The unit a month's days are said in: whole dollars once a day of it costs a hundred, else cents. */
 const unitFor = (values) => (Math.max(0, ...values) >= 100 ? 1 : 0.01);
-function money(value, unit) {
-    if (value === null) return '—';
-    if (value > 0 && value < unit / 2) return unit === 1 ? '<$1' : '<$0.01';
+function inUnits(steps, unit) {
     const digits = unit === 1 ? 0 : 2;
-    return `$${(Math.round(value / unit) * unit).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+    return `$${(steps * unit).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
 }
-/** Amounts rounded so that their words add up to the rounded total: what rounding down leaves goes to the parts it cut most. */
-export function roundedParts(values, total, unit) {
+const lessThan = (unit) => (unit === 1 ? '<$1' : '<$0.01');
+const money = (value, unit) => (value === null ? '—' : value > 0 && Math.round(value / unit) === 0 ? lessThan(unit) : inUnits(Math.round(value / unit), unit));
+/** Known amounts together; null when all that is known is that some have no price. */
+function together(values) {
+    const sum = values.reduce((all, value) => all + (value || 0), 0);
+    return sum || !values.includes(null) ? sum : null;
+}
+/** The words of a total's parts, rounded so that they add up to the total's own: what rounding down leaves goes to the parts it
+ *  cut most, and a part left with nothing says that it is less than one unit. null for an amount nobody knows. */
+export function partWords(values, total, unit) {
     const steps = values.map((value) => (value || 0) / unit), whole = steps.map((step) => Math.floor(step + 1e-9));
     let owed = Math.round(total / unit) - whole.reduce((sum, step) => sum + step, 0);
     const byLoss = steps.map((step, at) => [step - whole[at], at]).filter(([loss]) => loss > 1e-9).sort((a, b) => b[0] - a[0]);
     for (const [, at] of byLoss) if (owed > 0) { whole[at] += 1; owed -= 1; }
-    // A part too small for the unit keeps its own amount, which `money` says as less than one.
-    return values.map((value, at) => (value === null ? null : whole[at] ? whole[at] * unit : value));
+    return values.map((value, at) => (value === null ? null : value > 0 && !whole[at] ? lessThan(unit) : inUnits(whole[at], unit)));
 }
 
 /** The running month's first lines, from the state's `accounting.month`: `{ state, figure, of, line, tone, side, ends, out,
@@ -76,14 +83,14 @@ export function monthLead(facts) {
     const over = !again ? '' : turnsHere(starts) ? fmt('Starts over on {date}.', { date: { own: again } })
         : fmt('Starts over on {date} ({zone}).', { date: { own: again }, zone });
     if (spent === null || limit === null) return { ...none, state: 'unavailable', figure: tx('Unavailable'), line: sentence(over).replace(/\.$/, '') };
-    const left = Math.max(0, optionalFiniteNumber(facts.left_usd) ?? limit - spent), out = spent >= limit;
+    const left = Math.max(0, optionalFiniteNumber(facts.left_usd) ?? limit - spent), out = spent >= limit, beyond = overLimit(spent, limit);
     const n = Math.trunc(optionalFiniteNumber(facts.waiting) || 0);
     const short = Boolean(lasts) && Date.parse(lasts) < Date.parse(resets);
     const lasting = !lasts || !again ? '' : short ? fmt('Lasts until about {date}.', { date: { own: date(lasts, { month: 'short', day: 'numeric' }) } })
         : fmt('Enough for all of {month}.', { month: { own: date(starts, { month: 'long' }) } });
     const waits = n <= 0 ? '' : out ? plural(n, '{n} paid task waits until then.', '{count} paid tasks wait until then.')
         : plural(n, '{n} stopped task goes on by itself.', '{count} stopped tasks go on by themselves.');
-    const passed = out && spent > limit ? fmt('Over the limit by {amount}.', { amount: formatLimitUsd(spent - limit, limit) }) : '';
+    const passed = beyond ? fmt('Over the limit by {amount}.', { amount: formatLimitUsd(beyond, limit) }) : '';
     const { amount, lessThan } = limitUsdParts(left, limit, 'left'), whole = limitUsdParts(spent, limit);
     const line = sentence(out ? passed : lasting, over, waits);
     return { state: 'available', figure: lessThan ? fmt('Less than {amount}', { amount }) : amount, of: tx('left of'), out, tone: out ? 'warn' : '',
@@ -118,15 +125,16 @@ export function mindRow(snapshot, { out = false, facts = null, key = '', room = 
     return say(fmt('Awake, {amount} left now', { amount: formatLimitUsd(Math.max(0, daily - snapshot.spentUsd), daily, 'left') }));
 }
 
-/** The days of a month to draw: `{ day, n, kind, value, unit, share, words }`. `kind` is spent, none (nothing that day),
- *  today, out (today with nothing left), open (to come), ends (the money runs out) or dry (after that). */
+/** The days of a month to draw: `{ day, n, kind, value, unit, share, words }`. `kind` is spent (or still being counted, or not
+ *  known), none (nothing that day), today, out (today with nothing left), open (to come), ends (the money runs out) or dry (after
+ *  that). A day that is over and missing in the answer was not read: that is not a day without spending. */
 export function monthDays(key, { days = null, today = '', lead = null } = {}) {
     const known = new Map((days || []).map((row) => [row.day, row]));
     const values = [...known.values()].map((row) => optionalFiniteNumber(row.spent_usd) || 0);
     const peak = Math.max(0, ...values), unit = unitFor(values);
     const kindOf = (day, row, value) => {
         if (day === today) return lead?.out ? 'out' : 'today';
-        if (today && day < today) return row && value !== 0 ? 'spent' : 'none';
+        if (today && day < today) return (row ? value !== 0 || row.pending_usd > 0 || row.pressed : days) ? 'spent' : 'none';
         return lead?.out || (lead?.ends && day > lead.ends) ? 'dry' : day === lead?.ends ? 'ends' : 'open';
     };
     return Array.from({ length: daysIn(key) }, (_, at) => {
@@ -137,8 +145,8 @@ export function monthDays(key, { days = null, today = '', lead = null } = {}) {
     });
 }
 
-function cellHtml({ day, n, kind, words, share, value, unit }) {
-    const start = n === 1 ? `--day-start:${weekday(day) + 1};` : '', date = { own: dayName(day) };
+function cellHtml({ day, n, kind, words, share, value, unit }, year) {
+    const start = n === 1 ? `--day-start:${weekday(day) + 1};` : '', date = { own: dayName(day, year) };
     const inside = `<b>${n}</b><span>${esc(words)}</span>`;
     if (!['spent', 'today', 'out'].includes(kind)) return `<div class="costs-day" data-row-key="${day}" data-kind="${kind}" style="${start}">${inside}</div>`;
     const label = kind !== 'spent' ? fmt('{date}, today', { date }) : value === null ? fmt('{date}, no price known', { date }) : fmt('{date}, {amount}', { date, amount: money(value, unit) });
@@ -159,8 +167,8 @@ export function dayRows(view, unit) {
         ...(view.outside ? [{ part: view.outside, icon: REST, say: tx('Outside any task') }] : [])]
         .sort((a, b) => (amount(b.part) ?? -1) - (amount(a.part) ?? -1));
     if (view.more) rows.push({ part: view.more, icon: '', more: true, say: fmt('and {count} more', { n: view.more.works, count: number(view.more.works) }) });
-    const rounded = roundedParts(rows.map(({ part }) => amount(part)), amount(view) || 0, unit);
-    return rows.map((row, at) => ({ ...row, sum: rounded[at] === null ? tx('No price') : money(rounded[at], unit) }));
+    const sums = partWords(rows.map(({ part }) => amount(part)), amount(view) || 0, unit);
+    return rows.map((row, at) => ({ ...row, sum: sums[at] ?? tx('No price') }));
 }
 function dayRowHtml({ icon, name, say, task, chat, more, sum }) {
     const words = `<span class="costs-day-glyph" aria-hidden="true">${icon}</span><span class="costs-day-name"${say ? '' : ' data-i18n-authored'}>${esc(say || name)}</span><b>${esc(sum)}</b>`;
@@ -191,7 +199,7 @@ const PAGE = `
         <div class="costs-calendar">
             <div class="costs-week" aria-hidden="true">${WEEK.map((name) => `<span data-letter="${name[0]}">${name}</span>`).join('')}</div>
             <div class="costs-days" data-costs-days data-i18n-fmt=""></div>
-            <p class="costs-key" aria-hidden="true"><span data-key="spent">spent</span><span data-key="today">today</span><span data-key="covered">covered</span><span data-key="ends">runs out</span><span data-key="out">out since today</span></p>
+            <p class="costs-key" aria-hidden="true"><span data-key="spent">spent</span><span data-key="today">today</span><span data-key="covered">covered</span><span data-key="ends">runs out</span><span data-key="out">limit reached</span></p>
         </div>
         <section class="ui-card costs-last" data-costs-last hidden>
             <div class="costs-last-head"><h3 data-costs-last-name data-i18n-fmt=""></h3><span data-costs-last-sum data-i18n-fmt=""></span></div>
@@ -221,7 +229,8 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     const known = new Map();
     let newest = null;        // the server's last answer of all: its today, and its month while no state has said one
     let out = null;           // the read of a month under way
-    let sheet = null;
+    let cells = [];           // the days as they are drawn
+    let sheet = null;         // a pressed day's (`day`), with its own answer (`said`)
     const facts = () => word.facts || newest?.now || null;
     const running = () => facts()?.key || '';
     const shown = () => chosen || running();
@@ -292,19 +301,22 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     function paint(next = {}) {
         word = { ...word, ...next };
         if (chosen === running()) chosen = '';  // the month to come has begun
+        if (sheet && !sheet.day.startsWith(shown())) sheet.close({ focus: false });  // and this one is over, with its days
         const month = facts(), key = shown(), held = known.get(key), view = held?.view, lead = monthLead(month), limit = optionalFiniteNumber(month?.limit_usd);
         const past = Boolean(key) && key < running(), ahead = Boolean(key) && key > running(), here = !past && !ahead;
         // An answer read before midnight, or by a server a minute behind, calls no old day today.
-        const today = later(newest?.today, clock()), name = key ? { own: monthName(key) } : '', spent = optionalFiniteNumber(view?.spent_usd);
+        const today = later(newest?.today, clock()), year = running().slice(0, 4), name = key ? { own: monthName(key, year) } : '';
+        cells = key ? monthDays(key, { days: view?.days, today, lead: here ? lead : null }) : [];
+        const sum = (days) => money(together(days.map(({ value }) => value)), cells[0].unit);
         const tone = (node, value) => { if (value) node.dataset.tone = value; else delete node.dataset.tone; };
         host.dataset.lead = lead.state;
         host.toggleAttribute('data-elsewhere', !here);
         mindNode.hidden = past;
         [monthNode, mindNode].forEach(sayNumber);
         writeText(parts.name, name && tx(name.own));
-        writeText(parts.figure, here ? lead.figure : ahead ? formatLimitUsd(limit, limit, 'limit') : !held ? tx('Reading…') : formatLimitUsd(spent, 0));
+        writeText(parts.figure, here ? lead.figure : ahead ? formatLimitUsd(limit, limit, 'limit') : !held ? tx('Reading…') : view?.days ? sum(cells) : '—');
         writeText(parts.of, here ? lead.of : ahead ? fmt('for {month}', { month: name }) : fmt('spent in {month}', { month: name }));
-        writeText(parts.line, here ? lead.line : ahead ? fmt('Starts over on {date}, whatever is left before it', { date: { own: dayName(`${key}-01`) } }) : '');
+        writeText(parts.line, here ? lead.line : ahead ? fmt('Starts over on {date}, whatever is left before it', { date: { own: dayName(`${key}-01`, year) } }) : '');
         tone(parts.line, here && lead.tone);
         writeText(parts.side, here ? lead.side : '');
         const since = month?.since || '';
@@ -317,22 +329,22 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         writeText(parts['mind-spent'], mind.spent);
         writeText(parts['mind-share'], mind.share);
         // The days, and on a phone the last of them again with their sums.
-        const days = key ? monthDays(key, { days: view?.days, today, lead: here ? lead : null }) : [];
-        patchMarkupRows(parts.days, days.map(cellHtml));
+        patchMarkupRows(parts.days, cells.map((cell) => cellHtml(cell, year)));
         const keyed = { spent: true, today: here && !lead.out, covered: here && lead.covered, ends: here && Boolean(lead.ends), out: here && lead.out };
         host.querySelectorAll('[data-key]').forEach((node) => { node.hidden = !keyed[node.dataset.key]; });
-        const last = view?.days ? days.filter(({ kind }) => kind === 'spent' || kind === 'none').slice(-LAST_DAYS).reverse() : [];
+        const last = view?.days ? cells.filter(({ kind }) => kind === 'spent' || kind === 'none').slice(-LAST_DAYS).reverse() : [];
         const most = Math.max(0, ...last.map(({ value }) => value || 0));
         parts.last.hidden = !last.length;
         writeText(parts['last-name'], !last.length ? '' : past ? fmt('Last days of {month}', { month: name }) : tx(last.length === LAST_DAYS ? 'Last 7 days' : 'Days before today'));
-        writeText(parts['last-sum'], last.length ? money(last.reduce((sum, { value }) => sum + (value || 0), 0), last[0].unit) : '');
+        writeText(parts['last-sum'], last.length ? sum(last) : '');
         patchMarkupRows(parts['last-days'], last.map((row) => lastDayHtml({ ...row, share: most ? (row.value || 0) / most : 0 })));
+        sheet?.anchor.setAttribute('aria-expanded', 'true');  // its row was written over
         // What the sums leave out, and where the days begin.
-        const unpriced = Math.trunc(optionalFiniteNumber(ahead ? 0 : (past ? view : month)?.unpriced) || 0), earlier = optionalFiniteNumber(view?.earlier_usd);
-        const first = view?.days && key === since;
+        const unpriced = past ? (view?.days || []).reduce((all, row) => all + (row.unpriced || 0), 0) : ahead ? 0 : Math.trunc(optionalFiniteNumber(month?.unpriced) || 0);
+        const earlier = optionalFiniteNumber(view?.earlier_usd), first = view?.days && key === since, begins = first && { own: dayName(`${since}-01`, year) };
         const note = sentence(unpriced > 0 && plural(unpriced, '{n} call without a price.', '{count} calls without a price.'),
-            first && (earlier > 0 ? fmt('Counted by day from {date}, {amount} before.', { date: { own: dayName(`${since}-01`) }, amount: formatLimitUsd(earlier, 0) })
-                : fmt('Counted by day from {date}.', { date: { own: dayName(`${since}-01`) } })));
+            first && (earlier > 0 ? fmt('Counted by day from {date}, {amount} before.', { date: begins, amount: formatLimitUsd(earlier, 0) })
+                : fmt('Counted by day from {date}.', { date: begins })));
         writeText(parts.note, note);
         const reading = !held && Boolean(out), failed = held?.failed === true, locked = here && settingsFailed();
         const status = reading ? 'Reading the days…' : failed ? 'The days could not be read.' : locked ? 'Settings could not be read.'
@@ -357,6 +369,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         if (view?.available === true) {
             newest = view;
             known.set(view.month, { view, failed: false, on: later(view.today, on) });
+            if (sheet?.said) take(sheet.said);
         } else known.set(key, { view: known.get(key)?.view || null, failed: true, on });
         paint();
     }
@@ -375,10 +388,13 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         if (!chosen ? due() : chosen < running() && !known.has(chosen)) void ask();
     }
 
-    /* A pressed day. */
+    /* A pressed day. It was just added up from its own calls, so its answer is its cell too, until the month is read again. */
+    function take({ day, spent_usd, unpriced, pending_usd }) {
+        const held = known.get(day.slice(0, 7)), row = { day, spent_usd, unpriced, pending_usd, pressed: true };
+        if (held?.view?.days) held.view = { ...held.view, days: [...held.view.days.filter((each) => each.day !== day), row] };
+    }
     function openDay(day, anchor) {
         if (sheet?.anchor === anchor) { sheet.close({ focus: true }); return; }
-        const cell = monthDays(shown(), { days: known.get(shown())?.view?.days }).find((each) => each.day === day);
         const [head, body] = ['costs-day-head', 'costs-day-body'].map((name) => Object.assign(document.createElement('div'), { className: name }));
         const control = new AbortController();
         head.tabIndex = -1;
@@ -386,12 +402,12 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         const say = (words) => `<p class="costs-day-note" role="status">${esc(words)}</p>`;
         let answer;
         const paintDay = () => {
-            const view = answer?.available === true ? answer : null, value = view ? optionalFiniteNumber(view.spent_usd) : cell?.value ?? null, unit = cell?.unit || 1;
-            head.innerHTML = `<h3>${esc(`${tx(sayDay(instant(day), { weekday: 'long' }))}, ${tx(dayName(day))}`)}</h3><b>${esc(money(value, unit))}</b>`;
+            const view = answer?.available === true ? answer : null, { value, unit } = cells.find((each) => each.day === day);
+            head.innerHTML = `<h3>${esc(`${tx(sayDay(instant(day), { weekday: 'long' }))}, ${tx(dayName(day, running().slice(0, 4)))}`)}</h3><b>${esc(money(view ? optionalFiniteNumber(view.spent_usd) : value, unit))}</b>`;
             if (!view) { body.innerHTML = say(tx(answer === undefined ? 'Reading this day…' : DAY_REFUSED[answer?.error_code] || 'This day could not be read.')); return; }
             const unpriced = Math.trunc(view.unpriced || 0), pending = optionalFiniteNumber(view.pending_usd) || 0;
             const notes = sentence(unpriced > 0 && plural(unpriced, '{n} call without a price.', '{count} calls without a price.'),
-                pending >= unit && fmt('Still being counted: up to {amount} more.', { amount: money(pending, unit) }));
+                pending > 0 && fmt('Still being counted: up to {amount} more.', { amount: inUnits(Math.ceil(pending / unit - 1e-9), unit) }));
             const listed = dayRows(view, unit);
             body.innerHTML = (listed.length ? `<ul class="costs-day-rows">${listed.map(dayRowHtml).join('')}</ul>` : notes ? '' : say(tx('Nothing was spent.'))) + (notes ? say(notes) : '');
         };
@@ -403,6 +419,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
                 sheet = null;  // a sheet opened over this one closes it first, before it is this module's own
                 host.toggleAttribute('data-day-open', false);
             } });
+        mine.day = day;
         anchor.setAttribute('aria-expanded', 'true');
         host.toggleAttribute('data-day-open', true);
         body.addEventListener('click', (event) => {
@@ -414,6 +431,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         void read(`view=day&day=${encodeURIComponent(day)}`, control.signal).then((said) => said?.cost_day || null, () => null).then((view) => {
             if (!mine.isOpen()) return;
             answer = view;
+            if (view?.available === true) { take(mine.said = view); paint(); }
             paintDay();
             mine.reposition();
         });

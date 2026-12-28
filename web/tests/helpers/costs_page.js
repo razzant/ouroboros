@@ -3,13 +3,17 @@
 import { initCosts } from '../../modules/costs.js';
 import { forgetSettingRows } from '../../modules/settings_controls.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../../modules/state_snapshots.js';
-import { setup } from '../dashboard_dom_fixture.js';
+import { NodeStub, setup } from '../dashboard_dom_fixture.js';
 import { inZone } from './time_zone.js';
 
 export const [MONTH, MIND, TOTAL] = ['OUROBOROS_MONTHLY_BUDGET_USD', 'OUROBOROS_CONSCIOUSNESS_DAILY_USD', 'TOTAL_BUDGET'];
 export const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
 export const settle = async (rounds = 12) => { for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 export const plain = (text) => String(text).replace(/\u00a0/g, ' ');
+
+// No layout here: the sheet of a pressed day measures its anchor and takes a place all the same.
+NodeStub.prototype.getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0 });
+Object.defineProperty(NodeStub.prototype, 'style', { configurable: true, get() { return (this.styles ||= { setProperty() {}, removeProperty() {} }); } });
 
 // Moscow keeps one offset all year: its midnights are three hours before the universal ones.
 const OFFSET = 3 * 3600e3;
@@ -117,6 +121,8 @@ export async function costsPage(t, { now = '2026-12-22T09:00:00Z', device = 'Eur
         turns: calendar.querySelectorAll('[data-costs-turn]'), day: (n) => at('[data-costs-days]').children[n - 1],
         words: (n) => page.day(n).querySelector('span').textContent,
         sheet: () => env.document.body.querySelector('.costs-day-sheet'),
+        /** What a pressed day's sheet says: its sum, then everything under it. */
+        pressed: () => ['.costs-day-head', '.costs-day-body'].map((part) => page.sheet().querySelector(part)).map((part, at) => plain((at ? part : part.querySelector('b')).textContent)),
         clock: (iso) => t.mock.timers.setTime(Date.parse(iso)),
         async press(target) { await calendar.fire('click', { target }); await settle(); },
         async key(target, key, more = {}) { let spent = false; await calendar.fire('keydown', { target, key, preventDefault() { spent = true; }, ...more }); await settle(); return spent; },

@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { dayRows, mindRow, monthDays, monthLead, roundedParts } from '../modules/cost_month.js';
+import { dayRows, mindRow, monthDays, monthLead, partWords } from '../modules/cost_month.js';
+import { monthAnswer } from '../modules/limit_words.js';
 import { homeAnswers } from '../modules/settings_home.js';
 import { MIND, MONTH, costsPage, december, plain, response, settle } from './helpers/costs_page.js';
 import { inZone } from './helpers/time_zone.js';
@@ -25,6 +26,11 @@ test('the month leads with what is left, until when, and what lets the stopped w
     assert.equal(said({ spent_usd: 40000.2, left_usd: 0, waiting: 1 })[1], 'Over the limit by less than $1. Starts over on January 1. 1 paid task waits until then.');
     assert.equal(said({ spent_usd: 40001, left_usd: 0 })[1], 'Over the limit by $1. Starts over on January 1');
     assert.equal(said({ left_usd: 0.4 })[0], 'Less than $1');
+    // Whether a limit is passed is one comparison: a tenth of a cent over is over on the page and in the lists alike, a float's hair is not.
+    for (const [spent_usd, words] of [[40000.001, 'Over the limit by less than $1'], [40000 + 1e-9, '']]) {
+        const month = facts({ spent_usd, left_usd: 0, lasts_until: null }), line = plain(monthLead(month).line);
+        assert.deepEqual([line, monthAnswer(month)], words ? [`${words}. Starts over on January 1`, words] : ['Starts over on January 1', '$0 left of $40,000']);
+    }
     assert.deepEqual(said({ spent_usd: null, left_usd: null }).slice(0, 3), ['Unavailable', 'Starts over on January 1', ''], 'an amount nobody knows is never $0');
     assert.equal(monthLead(null).figure, 'Reading…');
 });
@@ -63,12 +69,18 @@ test('every day of the month stands with its own kind: spent, nothing, no price,
     assert.deepEqual(days.slice(27).map(({ kind, words }) => [kind, words]), [['open', ''], ['ends', 'Runs out'], ['dry', ''], ['dry', '']]);
     assert.equal(days[2].share, 1, 'a day is filled by its share of the dearest');
     assert.deepEqual(monthDays('2026-12', { days: DAYS, today: '2026-12-05', lead: { out: true } }).slice(4, 6).map(({ kind }) => kind), ['out', 'dry']);
+    // Money that is still out is a day to press, whatever is known of it; a day that is over and was not read is not a day without spending.
+    const open = monthDays('2026-12', { days: [row('2026-12-01', 950), row('2026-12-02', 0, { pending_usd: 0.45 })], today: '2026-12-04' });
+    assert.deepEqual(open.slice(0, 4).map(({ kind, words }) => [kind, words]), [['spent', '$950'], ['spent', '$0'], ['spent', '—'], ['today', 'Today']]);
+    assert.equal(monthDays('2026-12', { today: '2026-12-04' })[0].kind, 'none', 'no day of it was read: the status says so once');
     const cents = monthDays('2026-02', { days: [row('2026-02-01', 1.5), row('2026-02-02', 0.004)], today: '2026-02-03' });
     assert.deepEqual([cents.length, cents[0].words, cents[1].words], [28, '$1.50', '<$0.01'], 'an install that spends cents sees cents');
 });
 
 test('a day\'s rows add up to its cell in the words shown, the rest and Consciousness among them', () => {
-    assert.deepEqual(roundedParts([1.4, 1.4, 1.2], 4, 1), [2, 1, 1]);
+    assert.deepEqual(partWords([1.4, 1.4, 1.2], 4, 1), ['$2', '$1', '$1']);
+    assert.deepEqual(partWords([0.6, 0.6], 1.2, 1), ['$1', '<$1'], 'a part that is rounded away never says a dollar more than the day has');
+    assert.deepEqual(partWords([0.006, 0.006, 0, null], 0.012, 0.01), ['$0.01', '<$0.01', '$0.00', null]);
     const work = (task_id, spent_usd, more = {}) => ({ task_id, name: `Work ${task_id}`, chat_id: 1, spent_usd, unpriced: 0, ...more });
     const rows = dayRows({ spent_usd: 3530, unpriced: 1, works: [work('a', 1060.6), work('b', 705.5), work('c', 100.3, { chat_id: null, name: null }), work('d', null)],
         consciousness: { spent_usd: 300.4 }, outside: { spent_usd: 4.2 }, more: { works: 6, spent_usd: 1359 } }, 1);
@@ -229,8 +241,60 @@ test('the key names only the colours the days shown have', async (t) => {
         await page.poll();
         assert.deepEqual(key(), shown);
     }
+    assert.equal(page.at('[data-key="out"]').textContent, 'limit reached', 'the key names no day the money ended on');
     await page.press(page.turns[1]);
     assert.deepEqual(key(), ['spent']);
+});
+
+test('a pressed day\'s answer is its cell too: a late price never leaves two sums on the page', async (t) => {
+    const page = await costsPage(t, { days: { ...december(), '2026-11-03': { usd: 5480 }, '2026-12-04': { usd: 0, unpriced: 1 } } });
+    const head = () => page.pressed()[0];
+    assert.equal(page.words(4), '—');
+    page.server.days['2026-12-04'] = { usd: 975 };  // the provider's price came after the days were read
+    await page.press(page.day(4));
+    assert.deepEqual([page.words(4), head(), page.day(4).getAttribute('aria-expanded')], ['$975', '$975', 'true']);
+    page.server.days['2026-12-04'] = { usd: 980 };  // and the month is read again under the open sheet
+    page.clock('2026-12-22T21:10:00Z');
+    await page.poll();
+    assert.deepEqual([page.words(4), head(), todayIs(page)], ['$975', '$975', ['2026-12-23']]);
+    await page.close();
+    await page.open();
+    assert.equal(page.words(4), '$980', 'read anew each time the page is shown');
+    // A past month's own sum is the sum of the days under it.
+    await page.press(page.turns[0]);
+    page.server.days['2026-11-03'] = { usd: 5500.4, unpriced: 1 };
+    await page.press(page.day(3));
+    assert.deepEqual([page.words(3), page.text('[data-costs-figure]')], ['$5,500', '$5,500']);
+    assert.match(page.text('[data-costs-note]'), /^1 call without a price\./);
+});
+
+test('a day with money still out says so for any amount of it, and a sum of nothing but calls without a price is a dash', async (t) => {
+    const page = await costsPage(t, { days: { '2026-12-20': { usd: 950 }, '2026-12-21': { usd: 0, pending: 0.45 }, '2026-12-22': { usd: 0, pending: 0.35 } } });
+    for (const n of [21, 22]) {
+        await page.press(page.day(n));
+        assert.deepEqual(page.pressed(), ['$0', 'Still being counted: up to $1 more.'], String(n));
+    }
+    page.server.days = { '2026-12-19': { unpriced: 1 }, '2026-12-20': { unpriced: 2 } };
+    await page.close();
+    await page.open();
+    assert.deepEqual([page.text('[data-costs-last-sum]'), page.words(20)], ['—', '—']);
+});
+
+test('small sums keep their cents: a past month is rounded as its days are, never up to a dollar', async (t) => {
+    const page = await costsPage(t, { limit: 20, days: { '2026-11-10': { usd: 1.01 }, '2026-12-01': { usd: 0.4 } } });
+    await page.press(page.turns[0]);
+    assert.deepEqual([page.text('[data-costs-figure]'), page.words(10)], ['$1.01', '$1.01']);
+});
+
+test('a month and a day outside the running year carry their year', async (t) => {
+    const page = await costsPage(t, { now: '2027-01-05T09:00:00Z', lasts: null, days: { ...december(), '2027-01-02': { usd: 100 } } });
+    assert.equal(page.text('[data-costs-name]'), 'January');
+    await page.press(page.turns[0]);
+    assert.deepEqual([page.text('[data-costs-name]'), page.text('[data-costs-of]'), page.text('[data-costs-last-name]')], ['December 2026', 'spent in December 2026', 'Last days of December 2026']);
+    await page.press(page.day(8));
+    assert.deepEqual([page.sheet().querySelector('h3').textContent, page.day(8).getAttribute('aria-label')], ['Tuesday, December 8, 2026', 'December 8, 2026, $3,530']);
+    await page.press(page.turns[0]);
+    assert.match(page.text('[data-costs-note]'), /^Counted by day from November 1, 2026, /);
 });
 
 test('the arrows stop at the first counted month and one month ahead; a past month says what was spent and never of what limit', async (t) => {
@@ -241,8 +305,8 @@ test('the arrows stop at the first counted month and one month ahead; a past mon
     assert.equal(page.text('[data-costs-note]'), '1 call without a price. Counted by day from November 1, $66,133 before.');
     await page.press(on);
     await page.press(on);
-    assert.deepEqual([page.text('[data-costs-name]'), page.text('[data-costs-figure]'), page.text('[data-costs-of]'), on.disabled], ['January', '$40,000', 'for January', true]);
-    assert.equal(page.text('[data-costs-line]'), 'Starts over on January 1, whatever is left before it');
+    assert.deepEqual([page.text('[data-costs-name]'), page.text('[data-costs-figure]'), page.text('[data-costs-of]'), on.disabled], ['January 2027', '$40,000', 'for January 2027', true]);
+    assert.equal(page.text('[data-costs-line]'), 'Starts over on January 1, 2027, whatever is left before it');
     assert.equal(page.asked().length, 2, 'a month to come has nothing to ask for');
 });
 
