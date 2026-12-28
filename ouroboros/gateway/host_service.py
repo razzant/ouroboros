@@ -477,6 +477,7 @@ async def _api_identity(request: Request) -> JSONResponse:
     name, description = await asyncio.to_thread(_identity_facts, ctx)
     from ouroboros.places import WAKE_FACTS
     from ouroboros.presence_continuation import CONTINUATION_VERSION, CONTINUATION_VERSIONS
+    from ouroboros.presence_events import STOP_AFTER
     from ouroboros.presence_history import HISTORY_IMPORT_VERSION, SOURCE_ORDER_VERSION
     from ouroboros.presence_owner_contact import MAIN_CONTACT_VERSION
     from ouroboros.presence_recovery import WORK_OUTPUT_VERSION
@@ -490,6 +491,7 @@ async def _api_identity(request: Request) -> JSONResponse:
                          "presence_delivery_version": DELIVERY_VERSION, "places_version": 1,
                          "presence_continuation_version": CONTINUATION_VERSION,
                          "presence_continuation_versions": list(CONTINUATION_VERSIONS),
+                         "presence_stop_after": list(STOP_AFTER),
                          "presence_main_contact_version": MAIN_CONTACT_VERSION,
                          "presence_work_output_version": WORK_OUTPUT_VERSION,
                          "presence_history_import_version": HISTORY_IMPORT_VERSION,

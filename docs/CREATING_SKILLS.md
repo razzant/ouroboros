@@ -1920,8 +1920,8 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
     refusal, as at version 1, so a FIFO-conforming v2 consumer hands no follower to that author.
     This does not guarantee consumption after a later loop failure or crash.
   - Persist the reference, release the conversation's input FIFO and poll the reference.
-  - Send the conversation's next event only after this answer: it then meets an author that
-    takes it as context.
+  - Ask for the conversation's next event only after this answer: it then meets an author that
+    takes it as context. Recording it ahead (below) may come before.
   - The answer lends nothing. The author keeps its conversation, its active slot and this
     request's in-flight reservation until a real park or its terminal.
 - **No gate wait.** When no live author takes the event and its conversation or every active
@@ -1939,6 +1939,25 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
     the event: do not count it as an attempt or lengthen that conversation's pause. A held store
     can also hide the answer of a turn that has started, so conclude nothing about the turn: the
     same event sent again joins it or gets its saved outcome.
+- **Recording before a turn.** `GET /identity` lists `presence_stop_after: ["record", "hearing"]`. While
+  your events wait for room, send each one once with `stop_after` beside `event`, files included, in its
+  conversation's order: what people wrote is then in the room at once, for the owner and for all other work.
+  - `"record"` writes the event into its room and stops. Use it for an event that stands behind an
+    unfinished one of its conversation.
+  - `"hearing"` also lets the conversation's running author or sole reader take the event, and settles one
+    that needs no turn. Use it for the first unfinished event of a conversation.
+  - Neither starts a turn, reads money, takes room or counts in the request limit. An event settled this way
+    gets its usual answer. Any other gets HTTP 200 `{ok: true, status: "recorded", turn_ref}`: keep it and its
+    files, and send its ordinary request, without `stop_after`, when its place in your queue comes. The room
+    says that it was recorded ahead of its own turn.
+  - Only a 200 says that the event is in the room. After a refusal send it ahead again later, and what stands
+    behind it only after its 200: the room keeps the order in which it recorded them. A refused early request
+    never ends the event; its ordinary request decides.
+- **Followers.** That ordinary request may name `followers`: up to 20 `source_event_id`s of the
+  conversation's next events, in their order. The new author takes those the room already has, up to the first
+  it cannot take, as its first mail, before its first model call, so its first answer can cover them. Send each
+  of them on after the early answer all the same: one that was taken is answered as handed over, any other is
+  offered as usual.
 - **Interrupted turn.** If a carrier ends before answering (Stop, crash or pool stop), expect
   HTTP 503 `{ok: false, error, code: "presence_turn_interrupted", disposition: "retry"}`.
   If the turn cannot start (including before pool startup or after a whole-table stop), expect
@@ -1955,8 +1974,8 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   send exactly to that anchor's envelope and hold, never fall back to another message, when they differ. Covered
   inputs are the turn's own event and arrivals delivered to the model before the answered send
   that selected the answer. After a review park they include the incoming messages its reentry
-  facts carry whole, never those named only by address. "Last" is the greatest
-  `message.source_order`, or delivery order when one lacks it.
+  facts carry whole, never those named only by address or recorded ahead of a turn of their own.
+  "Last" is the greatest `message.source_order`, or delivery order when one lacks it.
   - Arrivals drained after that send, such as at the author's final closure, never move the
     anchor. Nor does a typed reaction (`event.message.reaction`), whenever it arrives.
   - A send refused before dispatch, or answered by nothing, covers nothing.

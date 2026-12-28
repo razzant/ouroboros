@@ -205,6 +205,7 @@ def presence_seed_task(*, admission: PresenceAdmission, event: PresenceTurnEvent
             "fact_labels": dict(admission.fact_labels or {}),
             "delivery_reporting_version": int(event.delivery_reporting_version or 0),
             "continuation_version": int(event.continuation_version or 0),
+            **({"followers": list(admission.followers)} if admission.followers else {}),
             "allowance": dict(admission.allowance) if isinstance(admission.allowance, Mapping) else None,
             "gate_wait": bool(gate_wait), "request_waits": True,  # a Host request waits on this turn's result
             **({"connected_revision": admission.connected_revision}
@@ -356,6 +357,7 @@ def carry_presence_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_r
             admission = replace(admission, allowance=dict(facts["allowance"]))
         if facts.get("fact_labels"):  # the words the Host read for its facts; this process has no registry to ask
             admission = replace(admission, fact_labels=dict(facts["fact_labels"]))
+        admission = replace(admission, followers=tuple(facts.get("followers") or ()))
         event = presence_turn_event(facts.get("event"), admission,
                                     reporting_version=int(facts.get("delivery_reporting_version") or 0),
                                     continuing=int(facts.get("continuation_version") or 0),

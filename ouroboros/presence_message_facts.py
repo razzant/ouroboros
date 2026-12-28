@@ -432,14 +432,20 @@ def revision_note(message: Any) -> str:
                                             "changed at a time not given; a link's preview counts as a change too.")
 
 
-def place_revision_note(row: Mapping[str, Any]) -> str:
-    """``revision_note`` of an inbound place row as memory prints it, else "". Beside the words and not among the row's facts:
-    a repeat of the same words stays one (``memory_inventory``)."""
+AHEAD = "recorded ahead of its own turn, if it gets one"
+
+
+def place_row_notes(row: Mapping[str, Any]) -> str:
+    """What memory prints beside an inbound place row's words, else "": its ``revision_note``, and that its connector had it
+    recorded ahead of its turn (``stop_after``), so other work does not take it for a message nobody took.
+    Not among the row's facts: a repeat of the same words stays one (``memory_inventory``)."""
     from ouroboros.dialogue_provenance import row_provenance
 
-    note = (revision_note(_mapping(row.get("transport")).get("message"))
-            if row.get("direction") == "in" and row_provenance(row) == "place" else "")
-    return note and f"[{note}]"
+    if row.get("direction") != "in" or row_provenance(row) != "place":
+        return ""
+    notes = (revision_note(_mapping(row.get("transport")).get("message")),
+             AHEAD.capitalize() if row.get("recorded_before_turn") else "")
+    return "\n".join(f"[{note}]" for note in notes if note)
 
 
 def sent_by_program(row: Any) -> bool:
@@ -668,9 +674,10 @@ def delivered_mail_event(entry, arrival):
 
 
 def delivered_reentry_events(rows):
-    """Whole incoming rows in the reentry note, never imports, deliveries, or reactions (the latter have no anchor)."""
+    """Whole incoming rows in the reentry note, never imports, deliveries, reactions (the latter have no anchor), or
+    messages recorded ahead of a turn of their own."""
     for row in rows:
-        if (row.get("direction") == "in" and row.get("type") != "presence_delivery"
+        if (row.get("direction") == "in" and row.get("type") != "presence_delivery" and not row.get("recorded_before_turn")
                 and not isinstance(row.get("historical_import"), dict)):
             transport = _mapping(row.get("transport"))
             actor = _mapping(transport.get("actor")) or {"display_name": row.get("sender_label"),

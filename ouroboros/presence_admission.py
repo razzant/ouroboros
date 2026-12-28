@@ -54,6 +54,10 @@ class PresenceAdmission:
     # The connection an owner_bot event arrived under (``telegram_owner_bot``), checked at the event door and again at
     # every re-admission of that event; None for every other place.
     connected_revision: int | None = None
+    # What the event's own request asks (``presence_events.parse_handover``): to stop before a turn, or which later events
+    # of the conversation, already recorded, a new author takes as its first mail (``place_intake.take_followers``).
+    stop_after: str = ""
+    followers: tuple[str, ...] = ()
 
 
 def origin_outside(origin: PresenceEndpoint, provider: str, account_id: str, conversation_id: str, thread_id: str) -> bool:
@@ -145,7 +149,8 @@ def admit_captured_wakes(root: Path, admission: PresenceAdmission, event) -> Pre
                                   account_id=event.account_id, conversation_id=event.conversation_id,
                                   thread_id=event.thread_id, live_event=True,
                                   connected_revision=admission.connected_revision)
-    return replace(current, fact_labels=admission.fact_labels)
+    return replace(current, fact_labels=admission.fact_labels, stop_after=admission.stop_after,
+                   followers=admission.followers)
 
 
 def switch_causes(drive_root: Path, *, include_channel: bool = False) -> tuple[str, str]:
