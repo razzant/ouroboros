@@ -9375,6 +9375,26 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     overscroll-behavior: contain;
 }
 .chat-file-dialog > .toast-stack--room { position: fixed; }
+/* A notice with a way back on a page of Settings (a removed skill, a chat switched off; the section's shell is its host)
+   stands in the middle of that page's foot, in a row of its own: it covers no control, the page ends above it with its own
+   fade. Its words, its Undo and its × share one line, and only words that do not fit wrap; the row stays until it has faded. */
+.section-shell:has(> .toast-stack--room) { grid-template-rows: minmax(0, 1fr) auto; }
+.section-shell > .toast-stack--room {
+    position: relative;
+    inset: auto;
+    box-sizing: border-box;
+    min-height: calc(var(--control-h-sm) + 2 * var(--space-2) + var(--space-3) + var(--space-4));
+    padding: var(--space-3) var(--space-4) var(--space-4);
+}
+.section-shell > .toast-stack--room:empty { display: none; }
+.section-shell > .toast-stack--room > .toast { grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: var(--space-4); }
+.section-shell > .toast-stack--room .toast-action { grid-area: 1 / 2; margin: 0; }
+.section-shell > .toast-stack--room .toast-dismiss { grid-area: 1 / 3; }
+@media (pointer: coarse) { .section-shell > .toast-stack--room > .toast { column-gap: var(--space-5); } }
+@container sectionplace (min-width: 40rem) {
+    .section-shell[data-section-view="page"]:has(> .toast-stack--room) > .section-rail { grid-row: 1 / -1; }
+    .section-shell[data-section-view="page"] > .toast-stack--room { grid-column: 2; }
+}
 /* The words are only words (owner 26.11, A): read and selected, a press on them does nothing. Their padding centres a
    first line on the close. */
 .toast > .toast-words { grid-column: 1; min-width: 0; padding: var(--space-1) 0; -webkit-user-select: text; user-select: text; cursor: text; }

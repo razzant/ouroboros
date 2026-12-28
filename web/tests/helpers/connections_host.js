@@ -91,9 +91,10 @@ export async function connections(t, facts = {}) {
 }
 
 const words = (node) => (node ? node.textContent.replace(/\s+/g, ' ').trim() : '');
-/** One row as a person reads it: its name, its fact (`!` before the owner's move) and its button. */
+const switchWords = (node) => (node ? `${node.getAttribute('aria-checked') === 'true' ? 'on' : 'off'}${node.hasAttribute('disabled') ? ', locked' : node.getAttribute('aria-busy') ? '…' : ''}` : '');
+/** One row as a person reads it: its name, its fact (`!` before the owner's move) and its button or its switch. */
 export const rowWordsOf = (row) => [words(row.querySelector('.connection-name')), `${row.querySelector('[data-owner]') ? '!' : ''}${words(row.querySelector('.connection-fact'))}`,
-    words(row.children.find((node) => node.tagName === 'button' && !node.classList.contains('connection-door')))];
+    words(row.children.find((node) => node.tagName === 'button' && !node.classList.contains('connection-door'))) || switchWords(row.querySelector('[role="switch"]'))];
 /** The sheet as a person reads it: each group's title with its rows. */
 export const groupsOf = (page) => page.find('[data-connection-groups]').querySelectorAll('.section-group').map((group) => [words(group.querySelector('.section-group-title')),
     group.querySelectorAll('.connection-row').map(rowWordsOf)]);

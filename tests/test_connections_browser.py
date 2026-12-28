@@ -2,8 +2,9 @@
 web/modules/extensions_sheet.js, service_page.js): the sheet's columns beside Settings' list and its one column on a phone;
 a server that stopped mended with the keyboard alone, from the gear and back to the chat; two broken servers of one service,
 one mended; a whole service switched off with the window closed at once; a sign-in that was refused, in its row, with the
-rest of the sheet in use; a chat paused and put back. Which parts make one service: web/tests/connections.test.js; what each
-press asks of the host: web/tests/extensions_sheet.test.js, service_page.test.js and service_switch.test.js."""
+rest of the sheet in use; a chat switched off and put back; where the word of what can be undone stands. Which parts make one
+service: web/tests/connections.test.js; what each press asks of the host: web/tests/extensions_sheet.test.js,
+service_page.test.js and service_switch.test.js."""
 from __future__ import annotations
 
 import json
@@ -14,6 +15,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests._shell_navigation import close_place, rest
+from tests._skills_page_harness import open_rows
 from tests.settings_browser_helpers import HOME, SETTINGS, settings_page, top_path
 from tests.settings_section_helpers import EXTENSIONS_ROW, header_back, press_nav
 
@@ -58,8 +60,11 @@ class Host:
         self.skills = [_skill("slack_bot", "Slack bot", connects=["Slack"]), _skill("telegram_bot", "Telegram bot", connects=["Telegram"]),
                        _skill("mail", "Mail tools", connects=["Mail"]), _skill("screen", "This computer", destination="host",
                                                                             catalog_pitch="Screen and keyboard"),
-                       *[_skill(f"skill_{n}", f"Skill {n}") for n in range(4)], {**_skill("weather", "Weather"), "enabled": False}]
+                       *[_skill(f"skill_{n}", f"Skill {n}") for n in range(4)], {**_skill("weather", "Weather"), "enabled": False, "source": "ouroboroshub",
+                                                                                 "removal": "uninstall", "payload_root": "skills/ouroboroshub/weather",
+                                                                                 "install": {"source": {"id": "hub", "name": "Hub", "kind": "hub"}}}]
         self.servers = [_server("slack", "Slack · the team's workspace", destination="vendor:Slack"), _server("jira", "Jira and Confluence"),
+                        _server("datadog", "Datadog · demo team · read only"),
                         *[_server(f"server_{n}", f"Server {n}") for n in range(5)], {**_server("wiki", "Old wiki"), "enabled": False}]
         self.rows = {entry["id"]: dict(id=entry["id"], name=entry["name"], enabled=entry["enabled"], tool_count=11, tools=[],
                                        listed_at="2026-12-28T10:00:00Z", latest_attempt={"ok": True, "error": ""}) for entry in self.servers}
@@ -160,7 +165,7 @@ def _sheet(page):
 
 
 # Each group's box, each row's height and whether a press at the middle of every control reaches it, once scrolled to; the words
-# a row must say whole (the owner's move, the button) and how far the page runs past its box.
+# a row must say whole (its name, the owner's move, the button) and how far the page runs past its box.
 LAYOUT = """sheet => {
     const box = (el) => { const r = el.getBoundingClientRect(); return {x: Math.round(r.x), y: Math.round(r.y + sheet.scrollTop), w: Math.round(r.width), h: Math.round(r.height)}; };
     const shown = (el) => el.getClientRects().length > 0 && !el.closest('details:not([open]) > :not(summary)');  // a closed list keeps its boxes
@@ -170,8 +175,8 @@ LAYOUT = """sheet => {
     sheet.scrollTop = 0;
     return {groups: Object.fromEntries([...sheet.querySelectorAll('[data-group]')].map((el) => [el.dataset.group, box(el)])),
         rows: [...sheet.querySelectorAll('.connection-door')].filter(shown).map((el) => box(el).h), missed,
-        cut: [...sheet.querySelectorAll('[data-owner], .connection-row > .btn, .connection-line-said, .section-group-title')].filter(shown)
-            .filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.textContent),
+        cut: [...sheet.querySelectorAll('.connection-name, [data-owner], .connection-row > .btn, .connection-line-said, .section-group-title')].filter(shown)
+            .filter((el) => el.scrollWidth > el.clientWidth + 1 || (el.matches('.connection-name') && el.scrollHeight > el.clientHeight + 1)).map((el) => el.textContent),
         wide: [sheet, ...sheet.querySelectorAll('.connection-row, .connection-line')].filter((el) => el.scrollWidth > el.clientWidth + 1).length};
 }"""
 
@@ -196,15 +201,15 @@ def test_the_sheet_stands_in_two_columns_where_they_fit_and_in_one_where_they_do
     else:
         assert [name for name, _box in sorted(groups.items(), key=lambda item: item[1]["y"])] == ["talk", "work", "host", "skills"], groups
     assert min(seen["rows"]) >= 44, seen["rows"]
-    # A service's page at the same width: nothing runs past it, and every chat has its Pause in reach.
+    # A service's page at the same width: nothing runs past it, and every chat has its switch in reach.
     sheet.locator('[data-extensions-open="extensions/skill/telegram_bot"]').click()
     service = settings_page(page, "extensions/skill/telegram_bot")
-    service.locator("[data-chat-pause]").first.wait_for()
+    service.locator("[data-chat-switch]").first.wait_for()
     rest(page)
     seen = service.evaluate(LAYOUT)
     setup_browser.capture(page, f"connections-service-{width}x{height}-{theme}-{ui['engine']}")
     assert (seen["cut"], seen["wide"], seen["missed"]) == ([], 0, []), seen
-    assert service.locator("[data-chat-pause]").count() == 9 and service.locator(".connection-lead-words").inner_text() == "Talks in 9 chats"
+    assert service.locator("[data-chat-switch]:checked").count() == 9 and service.locator(".connection-lead-words").inner_text() == "Talks in 9 chats"
     assert host.did == [], "nothing was asked or changed because the pages opened"
     page.close()
 
@@ -335,22 +340,76 @@ def test_a_refused_sign_in_stays_in_its_row_with_the_rest_of_the_sheet_in_use(bo
     page.close()
 
 
-def test_a_chat_is_paused_in_one_press_and_put_back_as_it_was(both_engines_ui):
+def test_a_chat_is_switched_off_in_one_press_and_put_back_as_it_was(both_engines_ui):
     host = Host()
     host.places[2]["state"] = "silent"
     page = _app(both_engines_ui, 390, 844, host)
     _sheet(page).locator('[data-extensions-open="extensions/skill/telegram_bot"]').click()
     service = settings_page(page, "extensions/skill/telegram_bot")
-    service.locator('[data-chat-pause="t1"]').click()
-    service.locator('[data-chat-undo="t1"]').click()
-    service.locator('[data-chat-pause="t1"]').wait_for()
+    switch, row = service.locator('[data-chat-switch="t1"]'), service.locator('[data-place="t1"]')
+    switch.click()
+    row.locator(".connection-fact", has_text="paused").wait_for()
+    assert not switch.is_checked()
+    switch.focus()
+    page.keyboard.press("Space")
+    row.locator(".connection-fact", has_text="silent").wait_for()
+    assert switch.is_checked() and switch.evaluate("node => node === document.activeElement")
     assert host.did == [["place", "t1", "paused", 1], ["place", "t1", "silent", 2]]
-    # The row beside the button is the door to the chat's own sheet, where every choice of it stands.
-    service.locator('[data-place="t1"]').click()
+    # The row beside the switch is the door to the chat's own sheet, where every choice of it stands.
+    row.click()
     page.locator("dialog.place-sheet").wait_for()
     page.keyboard.press("Escape")
     page.locator("dialog.place-sheet").wait_for(state="detached")
     header_back(page).click()
     settings_page(page, "extensions").wait_for(state="visible")
     assert top_path(page) == "extensions" and page.locator(SETTINGS).is_visible()
+    page.close()
+
+
+# The notice that says `words`: its box, the middle of each thing in it, and the boxes of the page's column and of the window.
+FOOT = """(words) => {
+    const box = (el) => { const { left, right, top, bottom } = el.getBoundingClientRect(); return { left, right, top, bottom }; };
+    const notice = [...document.querySelectorAll('.toast:not(.is-hiding)')].find((el) => el.textContent.includes(words));
+    return { notice: box(notice), middles: [...notice.children].map((el) => { const { top, bottom } = box(el); return (top + bottom) / 2; }),
+        page: box(document.querySelector('#page-settings .settings-levels')), window: box(document.getElementById('place-window')) };
+}"""
+
+
+@pytest.mark.parametrize("width,height", [(1440, 900), (390, 844)])
+def test_what_can_be_undone_is_said_in_one_line_at_the_foot_of_the_page_and_covers_nothing(both_engines_ui, width, height):
+    """The word of a chat switched off and of a skill removed stood at the top right over two lines, on the first switches
+    of the page. The page ends above it now, so whatever it holds keeps its place and its press."""
+    host = Host()
+    page = _app(both_engines_ui, width, height, host)
+    _sheet(page).locator('[data-extensions-open="extensions/skill/telegram_bot"]').click()
+    service = settings_page(page, "extensions/skill/telegram_bot")
+
+    def foot(words, name):
+        page.locator(".toast", has_text=words).wait_for()
+        rest(page)
+        seen = page.evaluate(FOOT, words)
+        setup_browser.capture(page, f"connections-{name}-{width}x{height}-{both_engines_ui['engine']}")
+        notice, column, window = seen["notice"], seen["page"], seen["window"]
+        assert max(seen["middles"]) - min(seen["middles"]) <= 1 and notice["bottom"] - notice["top"] < 60, ("one line", seen)
+        assert abs(notice["left"] + notice["right"] - column["left"] - column["right"]) <= 2, ("the middle of the page", seen)
+        assert column["bottom"] <= notice["top"] and 8 <= window["bottom"] - notice["bottom"] <= 28, ("the page ends above it", seen)
+        page.locator(".toast", has_text=words).get_by_role("button", name="Undo").click()
+        page.locator(".toast", has_text=words).wait_for(state="detached")
+        assert page.evaluate("() => document.querySelector('#page-settings .settings-levels').getBoundingClientRect().bottom") == window["bottom"], "and has its room back"
+
+    service.locator('[data-chat-switch="t1"]').click()
+    foot("Chat number 1 is off", "chat-off")
+    service.locator('[data-chat-switch="t1"]:checked').wait_for()
+    assert host.did == [["place", "t1", "paused", 1], ["place", "t1", "active", 2]]
+
+    page.evaluate("() => window.__ouroSettings.open('extensions/skills')")
+    card = page.locator('.skills-installed-card[data-skill="weather"]')
+    if width < 720:
+        page.locator('[data-skills-side="off"]').click()
+    open_rows(page, "weather")
+    card.locator("[data-skill-menu-trigger]").click()
+    page.locator("body > .skills-card-menu-dialog:not([data-leaving]) .skills-uninstall").click()
+    card.wait_for(state="detached")
+    foot("Weather is removed", "removed")
+    card.wait_for()
     page.close()

@@ -576,7 +576,7 @@ export function initSkills(ctx = {}) {
             closeMenus();
             return held;
         } });
-    const removal = createSkillRemoval({ repaint: paintInstalled, read: () => readInstalled({ quiet: true }),
+    const removal = createSkillRemoval({ repaint: paintInstalled, read: () => readInstalled({ quiet: true }), foot: container.closest('.section-shell'),
         forget(name) { if (snapshot?.rawSkills) snapshot.rawSkills = snapshot.rawSkills.filter((skill) => skill.name !== name); },
         land(name) {
             const card = columns.card(name) || columns.heir(name), at = document.activeElement;

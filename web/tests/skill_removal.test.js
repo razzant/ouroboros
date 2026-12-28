@@ -11,7 +11,11 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A list of two skills as the page keeps it: `shown()` is what stands on screen, `log` what happened and in what order. */
 function removalOf(t, { answer = async () => ({ ok: true, name: 'weather' }), life = 0 } = {}) {
-    const { env } = world(t);
+    const { env } = world(t), make = env.document.createElement.bind(env.document);
+    // A notice that leaves is pinned where it stood; the box at the page's foot takes no focus.
+    env.document.createElement = (tag) => Object.assign(make(tag), { style: { setProperty() {} } });
+    const foot = Object.assign(env.document.createElement('div'), { focus: null });
+    env.document.body.appendChild(foot);
     const log = [], requests = [];
     let listed = ['weather', 'notes'];
     const reply = (status, body) => ({ ok: status === 200, status, json: async () => body });
@@ -23,19 +27,20 @@ function removalOf(t, { answer = async () => ({ ok: true, name: 'weather' }), li
         });
     }
     env.window.addEventListener('ouro:skill-lifecycle', ({ detail }) => log.push(`${detail.action} ${detail.name}`));
-    const removal = createSkillRemoval({ repaint: () => log.push(`shows ${shown().join(' ') || 'nothing'}`), land: (name) => log.push(`lands on ${name}`),
+    const removal = createSkillRemoval({ foot, repaint: () => log.push(`shows ${shown().join(' ') || 'nothing'}`), land: (name) => log.push(`lands on ${name}`),
         forget: (name) => { listed = listed.filter((each) => each !== name); }, read: async () => { log.push('read'); },
         // The page's own notice, living shorter than six seconds.
         notify: (message, tone, options) => showToast(message, tone, { ...options, ttl: life }) });
     const shown = () => listed.filter((name) => !removal.gone(name));
     const notices = () => env.document.body.querySelectorAll('.toast').filter((toast) => !toast.classList.contains('is-hiding'));
-    return { env, removal, log, requests, shown, notices, press: (selector) => notices().at(-1).querySelector(selector).fire('click', { stopPropagation() {} }) };
+    return { env, foot, removal, log, requests, shown, notices, press: (selector) => notices().at(-1).querySelector(selector).fire('click', { stopPropagation() {} }) };
 }
 
 test('the row leaves at once and nothing is asked or sent while the notice stands; Undo sends nothing and the row stands again', async (t) => {
-    const { env, removal, log, requests, shown, notices, press } = removalOf(t);
+    const { env, foot, removal, log, requests, shown, notices, press } = removalOf(t);
     removal.start(WEATHER);
     assert.deepEqual([shown(), requests], [['notes'], []]);
+    assert.equal(foot.contains(notices()[0]), true, 'it stands at the foot of the page');
     assert.deepEqual([notices().length, notices()[0].querySelector('.toast-words').textContent, notices()[0].querySelector('.toast-action').textContent], [1, 'Weather is removed', 'Undo']);
     assert.equal(env.document.activeElement?.className?.includes('toast-action') ?? false, false, 'a pointer keeps the keyboard where it was');
     await press('.toast-action');
@@ -82,11 +87,12 @@ test('a refusal brings the row back with the server\'s sentence; a lost connecti
         [() => { throw new TypeError('Failed to fetch'); }, 'Weather: Couldn\'t reach Ouroboros.', ['weather', 'notes']],
         [() => [404, { ok: false, code: 'not_installed', error: 'weather is not installed.' }], null, ['notes']],
     ]) {
-        const { removal, shown, notices, log } = removalOf(t, { answer: async () => answer() });
+        const { foot, removal, shown, notices, log } = removalOf(t, { answer: async () => answer() });
         removal.start(WEATHER);
         await removal.send();
         await settle();
         assert.deepEqual([shown(), notices().map((toast) => toast.querySelector('.toast-words').textContent)], [left, words ? [words] : []]);
+        assert.equal(notices().some((toast) => foot.contains(toast)), false, 'a refusal is said where the closed window cannot hide it');
         assert.ok(log.includes('read'), 'and the list is read again, whatever the answer');
     }
 });

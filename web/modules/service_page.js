@@ -1,7 +1,7 @@
 /** One service of Settings › Extensions (docs/DESIGN.md §10 "A section with pages"): `extensions/skill/<name>` or
  *  `extensions/server/<id>`, whichever of its parts the address names (connections.js). First what it is and does now, with the
  *  one switch for the whole of it; what of it stopped, with the button that mends it; its accounts; its chats by circle, each
- *  with Pause; and what it is made of: its skills' own cards and settings, and Server settings for each MCP server.
+ *  with a switch; and what it is made of: its skills' own cards and settings, and Server settings for each MCP server.
  *
  *  Switch off turns every part off (service_switch.js) and says so in one line, which stands while the page does, with Undo.
  *  Later the page offers Switch on, for every part. A turn that began goes on when the page is left. */
@@ -20,6 +20,7 @@ import { readSettings, settingsSnapshot } from './settings_controls.js';
 import { readSkills, skillForms } from './settings_extension_forms.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { captureSkillQuestion } from './skill_dialogs.js';
+import { showToast } from './toast.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 const list = (value) => (Array.isArray(value) ? value : []);
@@ -83,17 +84,30 @@ function leadHtml(row, turning) {
 const lineHtml = (line) => `<div class="connections-note" data-row-key="turn"${line.tone === 'danger' || line.tone === 'warn' ? ` data-tone="${line.tone}"` : ''}><span data-row-key="words" data-i18n-fmt="connections.turn">${escapeHtml(line.words)}</span>${
     line.again ? pillHtml('again', 'data-service-again', tx('Try again')) : ''}${line.undo ? pillHtml('undo', 'data-service-undo', tx('Undo')) : ''}</div>`;
 
-/** One chat: the door to its sheet, what it does when that is not plainly to answer, and Pause beside it. `held` is what this
- *  page did to it: `{ busy, from, revision, words }`, with `from` the state Undo puts back; `quiet` says that the head of the
- *  page has told why all of them are quiet. */
-export function chatRowHtml(place, circle, held = null, quiet = false) {
-    const title = placeTitle(place, { circle }), paused = place.state === 'paused';
-    const readiness = place.readiness && place.readiness.tone !== 'ok' && !isOwnerBotPair(place) ? tx(place.readiness.text, `places.readiness.${place.readiness.text}`) : '';
+const chosen = new Map();  // what a chat did before its switch here paused it, by its id, for as long as it stays paused: on puts that back
+/** The skill a chat goes through, while it is off: whatever was chosen for the chat, nothing is heard or said there. */
+const skillOff = (row, place) => row.parts.find((part) => part.kind === 'skill' && part.name === place.connector && !part.on);
+const chatsOffId = (row) => `connection-chats-off-${encodeURIComponent(row.path)}`;
+
+/** One chat: the door to its sheet, what it does when that is not plainly to answer, and its switch beside it: on, the chat is
+ *  what was chosen for it, active or silent; off, it is paused. `held` is what this page does to it now: `to`, the state on its
+ *  way, or `words`, what came of it; `quiet` says that the head of the page has told why all of them are quiet; `off` is the id
+ *  of the line that says why the chat cannot be switched now. */
+export function chatRowHtml(place, circle, { held = null, quiet = false, off = '' } = {}) {
+    const title = placeTitle(place, { circle }), paused = place.state === 'paused', on = (held?.to || place.state) !== 'paused';
+    const readiness = !paused && !off && place.readiness && place.readiness.tone !== 'ok' && !isOwnerBotPair(place) ? tx(place.readiness.text, `places.readiness.${place.readiness.text}`) : '';
     const state = place.state === 'active' ? '' : tr(`places.state.${place.state}`, placeStateWord(place.state));
-    const act = held?.from && paused ? ['data-chat-undo', tx('Undo')] : paused ? ['data-chat-resume', tx('Resume…')] : ['data-chat-pause', tx('Pause')];
-    return connectionRowHtml({ key: `place:${place.id}`, attrs: `data-place="${escapeHtml(place.id)}"`, name: authored(title), quiet: paused,
-        fact: held?.words || [place.quiet && !quiet && !paused ? tx(place.quiet.word, place.quiet.word) : state, paused ? '' : readiness].filter(Boolean).join(' · '),
-        button: pillHtml('act', `${act[0]}="${escapeHtml(place.id)}"`, act[1], `${act[1]}: ${title}`, held?.busy, held?.from && paused ? 'default' : 'ghost') });
+    return connectionRowHtml({ key: `place:${place.id}`, attrs: `data-place="${escapeHtml(place.id)}"`, name: authored(title), quiet: paused || Boolean(off),
+        fact: held?.words || [place.quiet && !quiet && !paused && !off ? tx(place.quiet.word, place.quiet.word) : state, readiness].filter(Boolean).join(' · '),
+        button: `<label class="ui-switch" data-row-key="switch"><input type="checkbox" role="switch" data-row-key="input" data-chat-switch="${escapeHtml(place.id)}" aria-label="${escapeHtml(title)}" data-i18n-skip-attrs aria-checked="${on}"${
+            on ? ' checked' : ''}${held?.to ? ' aria-disabled="true" aria-busy="true"' : ''}${off ? ` disabled aria-describedby="${escapeHtml(off)}"` : ''}><span class="ui-switch-track" data-row-key="track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>` });
+}
+
+/** Why the chats below cannot be switched: one line for all of them, '' while each goes through a skill that is on. */
+export function chatsOffHtml(row) {
+    const off = row.places.map((place) => skillOff(row, place)).find(Boolean);
+    return off ? `<p class="connection-chats-off" id="${escapeHtml(chatsOffId(row))}" data-row-key="chats-off" data-i18n-fmt="connections.chats_off">${
+        escapeHtml(fmt('While {name} is off, nothing is heard or said here.', { name: row.on ? partName(off) : row.name }))}</p>` : '';
 }
 
 /** The chats by circle, in the owner's order, in two columns of nearly one height; those of no circle last. */
@@ -104,7 +118,7 @@ export function chatsHtml(row, circles, held = new Map()) {
     let before = 0;
     const cards = drawn.map(({ circle, places }) => {
         const html = `<section class="section-group" data-row-key="circle:${escapeHtml(circle?.id || '')}"><h3 class="section-group-title"${circle ? ` ${authored(circle.name)}` : `>${escapeHtml(tr('circles.none', 'Not in a circle'))}`}</h3>`
-            + `<div class="ui-card connection-rows">${places.map((place) => chatRowHtml(place, circle, held.get(place.id), quiet)).join('')}</div></section>`;
+            + `<div class="ui-card connection-rows">${places.map((place) => chatRowHtml(place, circle, { held: held.get(place.id), quiet, off: skillOff(row, place) ? chatsOffId(row) : '' })).join('')}</div></section>`;
         const right = before + places.length / 2 > all / 2 && before > 0;
         before += places.length;
         return { html, right };
@@ -141,8 +155,8 @@ function mount(el, { path, ctx }) {
     el.innerHTML = '<div class="connections"><p class="connections-said" role="status" data-connections-said></p><p class="ui-status" data-connections-told role="status" hidden></p><div data-service-head></div><div class="connection-lines" data-connection-lines hidden></div>'
         + '<div data-service-accounts hidden></div><div data-service-body></div></div>';
     const [said, told, head, linesEl, accountsEl, body] = ['[data-connections-said]', '[data-connections-told]', '[data-service-head]', '[data-connection-lines]', '[data-service-accounts]', '[data-service-body]'].map((part) => el.querySelector(part));
-    const accounts = new Map(), chats = new Map();  // a skill's sign-ins as they stand, by its name; what this page did to a chat, by its id
-    let now = null, row = null, at = '', wanted = null;
+    const accounts = new Map(), chats = new Map();  // a skill's sign-ins as they stand, by its name; what this page does to a chat, by its id
+    let now = null, row = null, at = '', wanted = null, notice = null;
     const visit = {};
     const ask = () => captureSkillQuestion(() => (el.isConnected && ctx.onScreen(path) ? visit : null));
     // The line of a turn stands while its page does; one under way goes on, and speaks on the page opened meanwhile.
@@ -170,7 +184,9 @@ function mount(el, { path, ctx }) {
         const mended = paintLines(linesEl, row ? facts.lines.filter((each) => each.row === row) : []);
         writeText(said, [line?.words, mended].filter(Boolean).join(' '));  // a reader hears both; they come and go as elements above
         paintAccounts();
-        patchMarkupRows(body, row ? [chatsHtml(row, facts.places?.circles, chats), partsHtml(row, skillForms(), turning)].filter(Boolean) : []);
+        patchMarkupRows(body, row ? [chatsOffHtml(row), chatsHtml(row, facts.places?.circles, chats), partsHtml(row, skillForms(), turning)].filter(Boolean) : []);
+        body.querySelectorAll('[data-chat-switch]').forEach((node) => { node.checked = node.getAttribute('aria-checked') === 'true'; });  // a press moves it by itself
+        row?.places.forEach((place) => { if (place.state !== 'paused') chosen.delete(place.id); });
     }
 
     // The sign-ins of each skill of the service that is on, as its card draws them.
@@ -197,20 +213,35 @@ function mount(el, { path, ctx }) {
         accounts.get(part.name)?.host.scrollIntoView?.({ block: 'nearest' });
     }
 
-    async function setChat(id, state, was = null) {
-        const place = row.places.find((each) => each.id === id);
-        if (!place || chats.get(id)?.busy) return;
-        chats.set(id, { ...chats.get(id), busy: true });
+    const switchOf = (id) => [...body.querySelectorAll('[data-chat-switch]')].find((node) => node.dataset.chatSwitch === id);
+    // `revision` is the one the press was made on: a chat changed elsewhere since is shown as it stands, not overwritten.
+    async function setChat(place, state, revision = place.revision) {
+        const { id, state: from } = place;
+        notice?.dispose();
+        chats.set(id, { to: state });
         paint(now);
         try {
-            const saved = await updatePlace(id, { state, expected_revision: was?.revision ?? place.revision });
-            chats.set(id, was ? null : { from: place.state, revision: saved.revision });
+            const saved = await updatePlace(id, { state, expected_revision: revision });
+            chats.delete(id);
+            if (state === 'paused') { chosen.set(id, from); sayOff(place, saved.revision); }
         } catch (error) {
             const newer = error?.status === 409 && error.body?.place;
             chats.set(id, { words: newer ? tx('Changed elsewhere; this is the current choice') : failureText(error) });
             if (newer) window.dispatchEvent(new CustomEvent(PLACES_CHANGED_EVENT, { detail: {} }));
         }
         paintExtensions();
+    }
+    // The last chat switched off is said at the foot of the page, with Undo on the very revision that made it; the others have
+    // their switches.
+    function sayOff(place, revision) {
+        if (!el.isConnected) return;
+        notice?.dispose();
+        const undo = () => {
+            if (notice.contains(document.activeElement)) switchOf(place.id)?.focus({ preventScroll: true });
+            void setChat({ ...place, state: 'paused' }, place.state, revision);
+        };
+        const circle = now.places?.circles.find((each) => each.id === place.circle?.id);  // named as its row names it
+        notice = showToast(fmt('{name} is off', { name: placeTitle(place, { circle }) }), 'info', { host: el.closest('.section-shell'), action: { label: 'Undo', run: undo } });
     }
 
     const page = { path, ctx, paint, signIn };
@@ -227,26 +258,31 @@ function mount(el, { path, ctx }) {
         'data-service-connect': (node) => openConnectPlace({ returnFocus: node, openSettings: ctx.openSettings, connector: row.connect.connector }),
         'data-part-on': (node) => void turn(row, true, { parts: row.parts.filter((part) => partKey(part) === node.dataset.partOn), ask: ask() }),
         'data-connect-tools': (node) => skillPages().act(node.dataset.connectTools, 'connect_tools', { node }),
-        'data-chat-pause': (node) => setChat(node.dataset.chatPause, 'paused'),
-        'data-chat-undo': (node) => { const held = chats.get(node.dataset.chatUndo); void setChat(node.dataset.chatUndo, held.from, held); },
-        'data-chat-resume': (node) => openChat(node.dataset.chatResume, node),
-        'data-place': (node) => openChat(node.dataset.place, node),
+        'data-place': (node) => openPlaceSheet(row.places.find((place) => place.id === node.dataset.place), { returnFocus: node, circles: now.places.circles }),
         'data-skill': (node) => skillPages().showSkill(node.dataset.skill, node),
         'data-service-door': (node) => ctx.openSettings(node.dataset.serviceDoor, { opener: node }),
     };
-    const openChat = (id, node) => openPlaceSheet(row.places.find((place) => place.id === id), { returnFocus: node, circles: now.places.circles });
     const onClick = (event) => {
         const node = event.target.closest?.('button'), act = node && el.contains(node) && !node.closest('[data-service-accounts]')
             && Object.keys(presses).find((name) => node.hasAttribute(name));
         if (act && node.getAttribute('aria-disabled') !== 'true') presses[act](node);
     };
+    const onChange = (event) => {
+        const node = event.target.closest?.('[data-chat-switch]'), id = node?.dataset.chatSwitch, place = node && row?.places.find((each) => each.id === id);
+        if (!place) return;
+        if (chats.get(id)?.to) { node.checked = !node.checked; return; }  // its last press is still on its way
+        void setChat(place, node.checked ? chosen.get(id) || 'active' : 'paused');
+    };
     el.addEventListener('click', onClick);
+    el.addEventListener('change', onChange);
     const off = standPage(page);
     return { unmount() {
         off();
         leave();
         accounts.forEach((held) => held.off());
+        notice?.dispose();
         el.removeEventListener('click', onClick);
+        el.removeEventListener('change', onChange);
     } };
 }
 

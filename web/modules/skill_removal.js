@@ -13,9 +13,10 @@ import { emitSkillLifecycle } from './utils.js';
 /**
  * `repaint()` draws the list again without the skills that are `gone` (or with one that came back), `forget(name)` takes a
  * removed one out of the listing last read, `read()` reads that listing anew, and `land(name)` shows where that skill stands
- * again, or stood, and puts the keyboard there if the notice held it.
+ * again, or stood, and puts the keyboard there if the notice held it. `foot` holds the notice with `Undo` (style.css); a
+ * refusal is the page's own notice, which outlives the window.
  */
-export function createSkillRemoval({ repaint, forget, read, land = () => {}, api = skillSourcesApi, notify = showToast }) {
+export function createSkillRemoval({ repaint, forget, read, land = () => {}, foot = null, api = skillSourcesApi, notify = showToast }) {
     let waiting = null;       // { name, title, notice }: said to be gone, nothing sent
     const sent = new Map();   // name → the request on its way
 
@@ -56,7 +57,7 @@ export function createSkillRemoval({ repaint, forget, read, land = () => {}, api
         void send();
         const mine = waiting = { name: skill.name, title: skillTitle(skill) };
         repaint();
-        mine.notice = notify(fmt('{name} is removed', { name: mine.title }), 'info', {
+        mine.notice = notify(fmt('{name} is removed', { name: mine.title }), 'info', { host: foot,
             action: { label: 'Undo', run: () => undo(mine) },
             gone() {
                 const held = keyboard && mine.notice?.contains(document.activeElement);  // its × was a key's press too

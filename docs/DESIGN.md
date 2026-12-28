@@ -876,7 +876,8 @@ keyboard-reachable × only hides it, an action (Open, a way back) is its own but
 only while it shows whole, without hover or focus. The page's stack stands `--space-2` under the bar in view or a
 row it would cover (`noticesBelow`), right in an LTR interface, clears a docked room's sidebar and ends above a composer
 it crosses, scrolling there; a blocking surface (the document reader, a file dialog, the Model sheet) shows its own
-notices; the page's wait, their time held, behind it or where a notice's close and first line cannot fit. A toast wears
+notices; the page's wait, their time held, behind it or where a notice's close and first line cannot fit. What a page of
+Settings can undo (a skill removed, a chat switched off) is one line at its foot, with `Undo`: the page ends above it. A toast wears
 the shared float material without a rim; its tone is its words' ink; its × is small and plain, no plate, in its top
 corner, one line of words centred on it, and under a finger the ×'s reach and the action's never meet.
 The problem, needed restart or unconfirmed outcome stays in its authoritative view (a card, Updates record or
@@ -4279,7 +4280,7 @@ state. Panic and × never yield (audit №2, owner 2026-10-28T22:09Z; sidebar na
 Beside Main on a desk, alike in every status, only a name showing fewer than three letters and an ellipsis takes the
 chip's word, then, if needed, the bar takes the scale's smaller gaps and insets, Panic keeping its word, height and
 place (#5001; the three letters are an implementation choice).
-Each page owns its actions: the skill pages keep Refresh and Update all in the header; MCP controls stay with the server.
+Each page owns its actions: `Update N` ends the head of Skills, `Refresh` that of Browse and Sources; MCP controls stay with the server.
 Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
 head the list, which scrolls under the shared fade. In the stack layout, outside Telegram's fullscreen row, two rows
 stand above the list: the actions and the Hidden files switch end the header's row after its name and scroll sideways

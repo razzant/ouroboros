@@ -1,5 +1,5 @@
 // One service's own page, Settings › Extensions › <service> (service_page.js; docs/DESIGN.md §10 "A section with pages"): what it
-// says of the service, the one switch for all its parts with Undo, its chats with Pause, its accounts, and the way to every part.
+// says of the service, the one switch for all its parts with Undo, its chats with a switch each, its accounts, and the way to every part.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -24,7 +24,7 @@ test('the page says what the service does, whose accounts it has, its chats by c
         const page = await w.open(path);
         assert.deepEqual([w.host.title, lead(page)], ['Slack', ['Talks in 3 chats', 'Switch off']]);
         const chats = page.find('[data-service-body]').querySelectorAll('.section-group').map((group) => [words(group.querySelector('.section-group-title')), group.querySelectorAll('.connection-row').map(rowWordsOf)]);
-        assert.deepEqual(chats, [['Home', [['Walks', '', 'Pause']]], ['Team', [['Games', 'silent', 'Pause'], ['Books', '', 'Pause']]]]);
+        assert.deepEqual(chats, [['Home', [['Walks', '', 'on']]], ['Team', [['Games', 'silent', 'on'], ['Books', '', 'on']]]]);
         assert.deepEqual(rows(page, 'data-skill'), [['Slack bot', 'Skill', '']]);
         assert.deepEqual(rows(page, 'data-service-door'), [['Skill settings', '', ''], ['Server settings', 'slack · 11 tools', '']]);
         assert.match(words(page.find('[data-service-accounts]')), /Google.*me@example\.test/);
@@ -161,28 +161,89 @@ test('the servers\' own switch off is said beside a service that has a server on
     assert.deepEqual([opened(w), w.did], [[['page', 'tools']], []], 'nothing here turns it for every server at once');
 });
 
-test('Pause is one press on a chat, and Undo puts back what it did before, on the revision the pause made; a pause from before opens its choices', async (t) => {
+/** A press of a chat's switch, as a browser makes it: the control has moved by itself when it is heard. */
+async function flip(w, page, id) {
+    const node = page.find(`[data-chat-switch="${id}"]`);
+    node.checked = !node.checked;
+    await page.root.fire('change', { target: node });
+    await w.settle();
+    return node;
+}
+const notices = (w) => w.env.document.body.querySelectorAll('.toast').filter((toast) => !toast.classList.contains('is-hiding'));
+const said = (w) => notices(w).map((toast) => [words(toast.querySelector('.toast-words')), words(toast.querySelector('.toast-action'))]);
+
+test('a chat has one switch: off pauses it, on puts back what was chosen for it, on the page opened again too; one paused before is active', async (t) => {
     const w = await connections(t, slack()), page = await w.open('extensions/skill/slack_bot');
-    const button = page.find('[data-chat-pause="p2"]');
-    w.env.document.activeElement = button;
-    await page.press(button);
-    assert.deepEqual([w.did.splice(0), rows(page, 'data-place')[1]], [[['place', 'p2', 'paused', 1]], ['Games', 'paused', 'Undo']]);
-    assert.equal(w.env.document.activeElement, page.find('[data-chat-undo="p2"]'));
-    await page.press(page.find('[data-chat-undo="p2"]'));
-    assert.deepEqual([w.did.splice(0), rows(page, 'data-place')[1]], [[['place', 'p2', 'silent', 2]], ['Games', 'silent', 'Pause']], 'silent before, silent again');
-    await page.press(page.find('[data-chat-pause="p1"]'));
+    page.root.classList.add('section-shell');
+    const node = await flip(w, page, 'p2');
+    assert.deepEqual([w.did.splice(0), rows(page, 'data-place')[1], node.checked], [[['place', 'p2', 'paused', 1]], ['Games', 'paused', 'off'], false]);
+    assert.equal(page.find('[data-chat-switch="p2"]'), node, 'the pressed switch is the same one, and keeps the keyboard');
+    assert.deepEqual([said(w), page.root.contains(notices(w)[0])], [[['Games is off', 'Undo']], true], 'the word of it stands at the foot of this page');
+    await flip(w, page, 'p2');
+    assert.deepEqual([w.did.splice(0), rows(page, 'data-place')[1], said(w)], [[['place', 'p2', 'silent', 2]], ['Games', 'silent', 'on'], []], 'silent before, silent again, and its notice is no longer true');
+    await flip(w, page, 'p2');
+    await flip(w, page, 'p1');
+    assert.deepEqual(said(w), [['Walks is off', 'Undo']], 'one notice, of the last press: the others have their switches');
     page.close();
+    assert.deepEqual(said(w), [], 'it goes with its page');
+    Object.assign(w.host.places[2], { state: 'paused', revision: 5 });
     const again = await w.open('extensions/skill/slack_bot');
-    assert.deepEqual(rows(again, 'data-place')[0], ['Walks', 'paused', 'Resume…'], 'what it did before is not known any more: its sheet has the choice');
+    assert.deepEqual(rows(again, 'data-place').map(([, fact, on]) => [fact, on]), [['paused', 'off'], ['paused', 'off'], ['paused', 'off']]);
+    w.did.length = 0;
+    for (const id of ['p2', 'p3']) await flip(w, again, id);
+    assert.deepEqual(w.did.map(([, id, state]) => [id, state]), [['p2', 'silent'], ['p3', 'active']], 'what p3 did before nobody here knows');
 });
 
-test('a chat changed elsewhere meanwhile is not overwritten: the page says so and shows it as it stands', async (t) => {
+test('Undo of a chat switched off is on the revision that made it: a chat changed elsewhere since is shown as it stands, not overwritten', async (t) => {
+    const w = await connections(t, slack()), page = await w.open('extensions/skill/slack_bot');
+    await flip(w, page, 'p2');
+    let undo = notices(w)[0].querySelector('.toast-action');
+    w.env.document.activeElement = undo;
+    await undo.fire('click', { stopPropagation() {} });
+    await w.settle();
+    assert.deepEqual([w.did.splice(0).at(-1), rows(page, 'data-place')[1]], [['place', 'p2', 'silent', 2], ['Games', 'silent', 'on']]);
+    assert.equal(w.env.document.activeElement, page.find('[data-chat-switch="p2"]'), 'the keyboard goes from the notice to the chat it was about');
+    await flip(w, page, 'p1');
+    undo = notices(w)[0].querySelector('.toast-action');
+    Object.assign(w.host.places[0], { state: 'silent', revision: 7 });
+    await undo.fire('click', { stopPropagation() {} });
+    await w.settle();
+    assert.deepEqual([w.did.at(-1), rows(page, 'data-place')[0], w.host.places[0].state], [['place', 'p1', 'active', 2], ['Walks', 'Changed elsewhere; this is the current choice', 'on'], 'silent']);
+});
+
+test('a chat changed elsewhere before the press is not overwritten either; the next press is on what is shown, and a switch whose write is on its way takes none', async (t) => {
     const w = await connections(t, slack()), page = await w.open('extensions/skill/slack_bot');
     Object.assign(w.host.places[0], { state: 'silent', revision: 7 });
-    await page.press(page.find('[data-chat-pause="p1"]'));
-    assert.deepEqual([w.did, rows(page, 'data-place')[0]], [[['place', 'p1', 'paused', 1]], ['Walks', 'Changed elsewhere; this is the current choice', 'Pause']]);
-    await page.press(page.find('[data-chat-pause="p1"]'));
-    assert.deepEqual([w.did.at(-1), w.host.places[0].state], [['place', 'p1', 'paused', 7], 'paused'], 'the next press is on what is shown');
+    const node = await flip(w, page, 'p1');
+    assert.deepEqual([w.did, rows(page, 'data-place')[0], node.checked, said(w)], [[['place', 'p1', 'paused', 1]], ['Walks', 'Changed elsewhere; this is the current choice', 'on'], true, []]);
+    await flip(w, page, 'p1');
+    assert.deepEqual([w.did.at(-1), w.host.places[0].state], [['place', 'p1', 'paused', 7], 'paused']);
+    const write = w.env.routes.get('/api/places/p3');
+    let go;
+    w.env.routes.set('/api/places/p3', async (...args) => { await new Promise((resolve) => { go = resolve; }); return write(...args); });
+    w.did.length = 0;
+    const busy = await flip(w, page, 'p3');
+    assert.deepEqual(rows(page, 'data-place')[2], ['Books', '', 'off…'], 'the value on its way, and nothing said to be done');
+    await flip(w, page, 'p3');
+    assert.equal(busy.checked, false);
+    go(); await w.settle();
+    assert.deepEqual([w.did, rows(page, 'data-place')[2]], [[['place', 'p3', 'paused', 1]], ['Books', 'paused', 'off']]);
+});
+
+test('while a service is off its chats say so once, muted, and their switches wait; with its skill alone off the line names that skill', async (t) => {
+    const w = await connections(t, slack()), page = await w.open('extensions/skill/slack_bot');
+    const why = () => words(page.find('.connection-chats-off'));
+    assert.equal(why(), '');
+    await page.press(page.find('[data-service-switch]'));
+    assert.deepEqual([lead(page)[0], why()], ['Switched off', 'While Slack is off, nothing is heard or said here.']);
+    assert.deepEqual(rows(page, 'data-place'), [['Walks', '', 'on, locked'], ['Games', 'silent', 'on, locked'], ['Books', '', 'on, locked']], 'each keeps what was chosen for it');
+    assert.deepEqual(page.all('[data-chat-switch]').map((node) => node.getAttribute('aria-describedby')), Array(3).fill(page.find('.connection-chats-off').id));
+    assert.equal(page.all('.connection-row').filter((row) => row.querySelector('[data-place]')).every((row) => row.hasAttribute('data-quiet')), true);
+    await page.press(page.find('[data-service-undo]'));
+    assert.deepEqual([why(), rows(page, 'data-place')[1]], ['', ['Games', 'silent', 'on']]);
+    w.host.skills = w.host.skills.map((row) => ({ ...row, enabled: false }));
+    await w.shown('extensions'); await w.shown('extensions/skill/slack_bot');
+    assert.deepEqual([lead(page)[0], why()], ['Partly on', 'While Slack bot is off, nothing is heard or said here.']);
 });
 
 test('a skill whose tools are not connected yet offers it here, with the question it has; nothing else here turns the client on', async (t) => {
