@@ -99,8 +99,8 @@ export function monthLead(facts) {
 }
 
 /** Consciousness in one row, from the snapshot the same state body carries (consciousness_api.js): its state `{ text, tone }` as the
- *  host has it, the spend of its last 24 hours, and what a full month of such days could take. `out`: the month has nothing left, so
- *  a stop the host put on the month's money is this month's; `room` is the time its allowance has room again, as costs.js says it.
+ *  host has it, the spend of its last 24 hours, and what a full month of such days could take. `out`: the month is not known to have
+ *  anything left, so a stop the host put on its money is this month's; `room` is the time its allowance has room again, by costs.js.
  *  Of a month to come (`ahead`) only its day is said: what it spent and does is today's. */
 export function mindRow(snapshot, { out = false, facts = null, key = '', room = '', ahead = false } = {}) {
     const daily = snapshot?.dailyUsd ?? null, limit = optionalFiniteNumber(facts?.limit_usd);
@@ -117,8 +117,8 @@ export function mindRow(snapshot, { out = false, facts = null, key = '', room = 
     const word = [snapshot.status, snapshot.allowanceStatus];
     if (snapshot.status !== 'thinking') {
         if (daily === 0) return say(tx('Does not wake by itself'));
-        const again = out && snapshot.status === 'month_exhausted' && datesIn(facts?.zone)(facts?.resets_at);
-        if (again) return say(fmt('Rests with the month until {date}', { date: { own: again } }).replace(DATE_SPACE, '$1$2\u00a0'), 'warn');
+        if (out && snapshot.status === 'month_exhausted') return say(facts ? fmt('Rests with the month until {date}',
+            { date: { own: datesIn(facts.zone)(facts.resets_at) } }).replace(DATE_SPACE, '$1$2\u00a0') : tx('Rests with the month'), 'warn');
         if (word.includes('exhausted') || word.includes('allowance_exhausted')) return say(room ? fmt('Resting until about {time}', { time: room }) : tx('Resting: its 24 hours are spent'), 'warn');
     }
     if (daily === null || snapshot.spentUsd === null || word.includes('allowance_unknown')) return say(tx('Not known now'));
@@ -324,7 +324,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         back.disabled = !key || !since || key <= since;
         on.disabled = !key || ahead;
         mindNode.toggleAttribute('data-unread', word.snapshot === null);  // the line of its share comes with the first answer
-        const mind = mindRow(word.snapshot, { out: lead.out, facts: month, key, room: word.room, ahead });
+        const mind = mindRow(word.snapshot, { out: lead.out || lead.state !== 'available', facts: month, key, room: word.room, ahead });
         writeText(parts.mind, mind.text);
         tone(parts.mind, mind.tone);
         writeText(parts['mind-spent'], mind.spent);

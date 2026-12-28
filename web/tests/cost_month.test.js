@@ -473,6 +473,10 @@ test('Consciousness speaks from the same word of the state as the month: another
     Object.assign(page.server, { limit: 27800, mind: { status: 'month_exhausted' } });
     await page.poll();
     assert.equal(row()[0], 'Rests with the month until January 1');
+    page.server.month = { spent_usd: null, left_usd: null, lasts_until: null };  // whether anything is left is not known: the host's word stands
+    await page.poll();
+    assert.equal(row()[0], 'Rests with the month until January 1');
+    page.server.month = {};
     page.clock('2026-12-31T21:00:20Z');
     await page.poll();
     assert.deepEqual([page.text('[data-costs-name]'), row()[0]], ['January', 'Awake, $177 left now']);

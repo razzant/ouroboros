@@ -101,6 +101,20 @@ test('one column peels level by level: Full breakdown, the page, the list; a nar
     assert.deepEqual(w.layers.ids().map((id) => id.replace(/\d+/, 'N')), ['settings-level-N', LIVE_LEVEL]);
 });
 
+test('Settings narrowed with Full breakdown open puts the page\'s own level under it: Back leads to the month before the list', async (t) => {
+    const w = costs(t, { twoPanes: true });
+    await w.settings.open('costs'); await settle();
+    w.press();
+    assert.deepEqual(w.layers.ids(), [LIVE_LEVEL], 'two panes hold no layer for the page itself');
+    w.width(390);
+    w.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'settings' } }));
+    assert.deepEqual(w.layers.ids().map((id) => id.replace(/\d+/, 'N')), ['settings-level-N', LIVE_LEVEL]);
+    w.layers.back();
+    assert.deepEqual([w.page.level(), w.name(), w.state.settingsPath], ['month', 'Costs', 'costs'], 'the month, not the list behind it');
+    w.layers.back(); await settle();
+    assert.equal(w.state.settingsPath, '');
+});
+
 test('a door or a search row that names a row of Costs lands on it in Full breakdown; one that names Costs alone opens the month', async (t) => {
     const w = costs(t);
     for (const [where, open] of [['Dashboard', (row) => w.openDashboardTab('costs', { row })], ['Settings', (row) => w.settings.open('costs', { row })]]) {
