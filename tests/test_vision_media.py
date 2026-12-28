@@ -338,11 +338,14 @@ def test_an_attached_video_reaches_the_receiver_through_the_child_and_its_answer
     original = shell._tracked_subprocess_run
 
     def run(argv, **kwargs):
+        assert kwargs["timeout"] is None
+        assert json.loads(Path(argv[-1]).read_text(encoding="utf-8"))["timeout"] == 900
         child = list(argv)
         child[2] = f"import runpy; runpy.run_path({__file__!r})['_install_child']({str(spec)!r}); " + argv[2]
         return original(child, **kwargs)
 
     monkeypatch.setattr(shell, "_tracked_subprocess_run", run)
+    monkeypatch.setenv("OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC", "900")
     monkeypatch.setattr(safety, "check_safety", lambda *_a, **_k: (True, ""))
     source = tmp_path / "clip.mp4"
     source.write_bytes(MP4)

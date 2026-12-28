@@ -143,7 +143,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_MODEL_HEAVY | "" | Former role, read for old helpers |
 | OUROBOROS_MODEL_DEEP_SELF_REVIEW | (migrated) | As a rule becomes a helper row for deep reviews |
 | OUROBOROS_IMAGE_INPUT_MODE | auto | Pictures in my own work: `auto`, `inline`, `caption`, `off`; a tool that asks about one always sends it. The built-in model and GigaChat never get one |
-| OUROBOROS_VISION_CAPTION_TIMEOUT_SEC | 90 | Describing a picture |
+| OUROBOROS_VISION_CAPTION_TIMEOUT_SEC | 90 | Automatic captions |
 | OUROBOROS_MODEL_MAX_CONCURRENCY | "" | Requests at once to one model or local server; blank: 1 on a local one, else no limit (§6.16) |
 | OUROBOROS_TRANSIENT_RETRY_MAX | 6 | Attempts on one model in a round; can only raise the caller's number (§6.12) |
 | OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL | 1 | Attempts on each fallback, 1–2 |

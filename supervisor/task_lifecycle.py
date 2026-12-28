@@ -1165,6 +1165,7 @@ def _finish_captured_running(
     """
     q = _queue_module()
     from supervisor.worker_pool_lifecycle import kill_worker_tree, remember_launch_groups
+    from supervisor.worker_health import observe_stopping_calls, retire_confirmed_worker_consumers
     from ouroboros.task_results import STATUS_CANCELLED, load_task_result, write_task_result
 
     task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
@@ -1175,16 +1176,17 @@ def _finish_captured_running(
     # worker outside RUNNING, where `task_subtree_is_live` cannot see it and the
     # cascade would report a settled tree.
     try:
-        if worker.proc.is_alive():
-            if worker.proc.pid:
-                remember_launch_groups([worker])  # only a live worker still proves the group of a leader that exited
+        with observe_stopping_calls(q.DRIVE_ROOT, {task_id: meta}, process=worker.proc) as interrupted:
+            if worker.proc.is_alive():
+                if worker.proc.pid:
+                    remember_launch_groups([worker])  # only a live worker still proves the group of a leader that exited
+                    kill_worker_tree(worker.proc.pid, proc=worker.proc, keep_services=True)
+                else:
+                    worker.proc.terminate()
+            worker.proc.join(timeout=5)
+            if worker.proc.is_alive() and worker.proc.pid:
                 kill_worker_tree(worker.proc.pid, proc=worker.proc, keep_services=True)
-            else:
-                worker.proc.terminate()
-        worker.proc.join(timeout=5)
-        if worker.proc.is_alive() and worker.proc.pid:
-            kill_worker_tree(worker.proc.pid, proc=worker.proc, keep_services=True)
-            worker.proc.join(timeout=2)
+                worker.proc.join(timeout=2)
     except Exception:
         log.error("Worker teardown for %s raised; cancellation refused", task_id, exc_info=True)
         _restore_custody(task_id, worker=worker)
@@ -1218,9 +1220,9 @@ def _finish_captured_running(
         _release_intent_claim(q, task_id, intent=intent, waiting_for=wait, error=error)
         return CANCEL_FAILED
 
+    interrupted("app_restart" if (intent or {}).get("source") == "owner_restart" else "cancelled")
     _reconcile_dead_review_owner(q.DRIVE_ROOT, int(getattr(worker.proc, "pid", 0) or 0))
     with q._queue_lock:
-        from supervisor.worker_health import retire_confirmed_worker_consumers
         retire_confirmed_worker_consumers(worker, captured_running)
 
     # A terminal checkpoint can precede split-drive adoption and artifact capture.

@@ -100,11 +100,13 @@ def planned_update_quiz_return() -> tuple[str, bool]:
     """Reuse the assisted Apply's return; obtain the actual resolved tree once, before taking the cut."""
     from ouroboros.server_control import panic_termination_requested
     from ouroboros.server_restart import agent_restart_snapshot
-    from supervisor import git_ops, workers
-    from supervisor.update_merge import read_update_tx_strict
+    from supervisor import git_ops, restart_retention, workers
+    from supervisor.update_merge import assisted_writer_gate_reason, read_update_tx_strict
 
     if panic_termination_requested():
         return "", False
+    batch = restart_retention._update_returns
+    batch.pop("assisted_restart", None)  # a failed final snapshot can leave the same request pending
     gate_id = workers._repo_writer_return_id
     try:
         status, tx = read_update_tx_strict()
@@ -113,6 +115,10 @@ def planned_update_quiz_return() -> tuple[str, bool]:
     restart = agent_restart_snapshot()
     if gate_id or status != "absent":
         own = assisted_quiz_return(status, tx, restart)
+        # Reuse this verified Apply and ready request. A held gate alone can outlive a failed update.
+        if (own and gate_id and batch.get("interrupted_calls")
+                and workers._repo_writer_gate_reason == assisted_writer_gate_reason(tx)):
+            batch["assisted_restart"] = own
         return gate_id or own, bool(own and checkout_reads_quiz_interval(git_ops.DRIVE_ROOT, git_ops.REPO_DIR)
                                    and target_reads_quiz_interval(git_ops.REPO_DIR, tx.get("merge_commit", "")))
     # The bound adoption lands after this process exits. If arming refuses, the

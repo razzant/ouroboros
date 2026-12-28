@@ -153,13 +153,15 @@ types match its encoding. No network work runs in the transaction.
   can point to work-cap control; a reached independent fence (including a request maximum)
   keeps its remedy even if another observed margin is smaller. An exhausted original cap with
   an unverified exported decision calls for verifying that record, not another raise.
-- `Txn.record_evidence` CAS-writes physical failure, its transport fact, account-credit
-  selection and opaque provider bindings in `extra`, without changing money. If a caller leaves or
-  retention, pricing or settlement fails, `Txn.keep_model_response` can still record a known
-  Claudexor outcome on the open bill; `unknown` never replaces it. Before retry, private CAS
-  retains the failure source, including HTTP-200 errors. Administrative closure,
-  answer completeness and final money are separate. Only bound host timings
-  (`physical_timing_fields`) supply `duration_ms`/`ttft_ms`; late receipts keep them.
+- `Txn.record_evidence` checks the revision and saves failure, transport, credit
+  selection and opaque provider bindings in `extra` without changing money. On a
+  `dispatched` row, `interruption_cause` records a witnessed cancellation, Restart
+  or host timeout. A late bill retains `unresolved_reason`. Closure proves no cause,
+  reply or bill. If the caller leaves or
+  retention, pricing or settlement fails,
+  `Txn.keep_model_response` preserves a known Claudexor outcome over unknown.
+  Private CAS keeps failures (even HTTP 200) before retry. Late receipts keep
+  `duration_ms`/`ttft_ms` from bound host timings alone (`physical_timing_fields`).
 - **Send facts** (`net_transport.send_facts_scope`) say how far the attempt's last HTTP
   request got, as this computer saw it. Any end writes them, a release and a late one too;
   a process that died first leaves none. They change no wait, retry, state or price and hold
