@@ -9392,7 +9392,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 .section-shell > .toast-stack--room .toast-dismiss { grid-area: 1 / 3; }
 @media (pointer: coarse) { .section-shell > .toast-stack--room > .toast { column-gap: var(--space-5); } }
 @container sectionplace (min-width: 40rem) {
-    .section-shell[data-section-view="page"]:has(> .toast-stack--room) > .section-rail { grid-row: 1 / -1; }
+    .section-shell[data-section-view="page"] > .section-rail:has(~ .toast-stack--room) { grid-row: 1 / -1; }
     .section-shell[data-section-view="page"] > .toast-stack--room { grid-column: 2; }
 }
 /* The words are only words (owner 26.11, A): read and selected, a press on them does nothing. Their padding centres a
