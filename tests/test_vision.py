@@ -132,14 +132,20 @@ def test_vision_query_with_timeout_returns_without_waiting_for_hung_worker(monke
     assert not registry and not seen["ipc"].exists(), (registry, seen["ipc"])
 
 
-def test_vlm_tool_envelopes_follow_the_supported_timeout_setting(monkeypatch):
+@pytest.mark.parametrize("name", ["analyze_screenshot", "vlm_query"])
+def test_explicit_vision_tools_wait_on_task_time_across_routes(monkeypatch, name):
+    from ouroboros import loop_tool_execution as loop_tools
     from ouroboros.config import NESTED_SETTLEMENT_MARGIN_SEC
-    from ouroboros.tools.vision import get_tools
+    from ouroboros.tools import vision
 
     monkeypatch.setenv("OUROBOROS_VISION_CAPTION_TIMEOUT_SEC", "1000")
-    by_name = {tool.name: tool for tool in get_tools()}
-    assert by_name["analyze_screenshot"].timeout_sec == 1000 + (2 * NESTED_SETTLEMENT_MARGIN_SEC)
-    assert by_name["vlm_query"].timeout_sec == 1000 + (2 * NESTED_SETTLEMENT_MARGIN_SEC)
+    monkeypatch.setattr(loop_tools, "load_settings", lambda: {"OUROBOROS_TOOL_TIMEOUT_SEC": 600})
+    by_name = {tool.name: tool for tool in vision.get_tools()}
+    tools = SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}), get_timeout=lambda key: by_name[key].timeout_sec)
+    monkeypatch.setattr(vision, "_vision_execution_window", lambda: 800)
+    assert loop_tools._get_tool_timeout(tools, name, {"model": "api-model"}) == 800 + 2 * NESTED_SETTLEMENT_MARGIN_SEC
+    monkeypatch.setattr(vision, "_vision_execution_window", lambda: None)
+    assert loop_tools._get_tool_timeout(tools, name, {"model": "api-model"}) is None
     assert by_name["view_image"].timeout_sec == 30
 
 
@@ -184,28 +190,31 @@ def test_vlm_nested_windows_fit_inside_owner_deadline(monkeypatch):
 
     import ouroboros.loop_tool_execution as loop_tools
     from ouroboros.config import NESTED_SETTLEMENT_MARGIN_SEC
-    from ouroboros.tools.vision import _vision_timeout_for_context
+    from ouroboros.tools import vision, vision_process
 
     monkeypatch.setenv("OUROBOROS_FINALIZATION_GRACE_SEC", "0")
     monkeypatch.setenv("OUROBOROS_VISION_CAPTION_TIMEOUT_SEC", "90")
     monkeypatch.delenv("OUROBOROS_TOOL_TIMEOUT_SEC", raising=False)
     monkeypatch.setattr(loop_tools, "load_settings", lambda: {})
-    ctx = SimpleNamespace(task_metadata={
+    ctx = SimpleNamespace(event_queue=None, task_metadata={
         "deadline_at": (datetime.now(timezone.utc) + timedelta(seconds=100)).isoformat(),
     })
-    provider_timeout = _vision_timeout_for_context(ctx)
+    sent = []
+    monkeypatch.setattr(vision_process, "run_vision_child", lambda **kw: sent.append(kw) or ("ok", {}))
+    vision._send_vision_query(ctx, None, "vision-call", prompt="read", images=[], model="api-model")
+    provider_timeout = sent[0]["timeout"]
     tools = SimpleNamespace(_ctx=ctx, get_timeout=lambda _name: 150)
     outer_timeout = loop_tools._get_tool_timeout(tools, "vlm_query")
 
     assert 0 < provider_timeout <= 40
-    assert provider_timeout + NESTED_SETTLEMENT_MARGIN_SEC < outer_timeout <= 100
+    assert provider_timeout + NESTED_SETTLEMENT_MARGIN_SEC <= sent[0]["child_timeout"] < outer_timeout <= 100
 
 
 def test_vlm_does_not_start_inside_nested_settlement_reserve(monkeypatch):
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
 
-    from ouroboros.tools.vision import _vision_timeout_for_context
+    from ouroboros.tools import vision, vision_process
 
     monkeypatch.setenv("OUROBOROS_FINALIZATION_GRACE_SEC", "120")
     monkeypatch.setenv("OUROBOROS_VISION_CAPTION_TIMEOUT_SEC", "90")
@@ -213,8 +222,9 @@ def test_vlm_does_not_start_inside_nested_settlement_reserve(monkeypatch):
         "deadline_at": (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat(),
     })
 
-    with pytest.raises(TimeoutError, match="insufficient owner-deadline window"):
-        _vision_timeout_for_context(ctx)
+    monkeypatch.setattr(vision_process, "run_vision_child", lambda **kw: pytest.fail("spent window started a child"))
+    with pytest.raises(TimeoutError, match="window exhausted"):
+        vision._send_vision_query(ctx, None, "vision-call", prompt="read", images=[], model="api-model")
 
 
 class TestLLMVisionQuery(unittest.TestCase):
@@ -388,7 +398,7 @@ class TestAnalyzeScreenshotTool(unittest.TestCase):
         ctx = self._make_ctx(with_screenshot=True)
 
         with patch("ouroboros.tools.vision._get_llm_client") as mock_get_client, \
-             patch("ouroboros.tools.vision._vision_query_with_timeout") as mock_vlm:
+             patch("ouroboros.tools.vision_process.run_vision_child") as mock_vlm:
             mock_client = MagicMock()
             mock_client.default_model.return_value = "openai/gpt-5.5"
             mock_get_client.return_value = mock_client
@@ -408,7 +418,9 @@ class TestAnalyzeScreenshotTool(unittest.TestCase):
         from ouroboros.provider_models import supports_vision
         self.assertIsNot(supports_vision(call_kwargs[1]["model"]), False)
         self.assertEqual(call_kwargs[1]["reasoning_effort"], "medium")
-        self.assertEqual(call_kwargs[1]["timeout"], 90.0)
+        from ouroboros.deadline_utils import main_transport_timeout_sec
+        self.assertEqual(call_kwargs[1]["timeout"], main_transport_timeout_sec(call_kwargs[1]["model"], None))
+        self.assertIsNone(call_kwargs[1]["child_timeout"])
 
     def test_analyze_screenshot_failure_is_tool_error_prefixed(self):
         from ouroboros.tools.vision import _analyze_screenshot

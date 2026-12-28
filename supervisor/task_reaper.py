@@ -764,7 +764,10 @@ def reap_timed_out_task(job: Dict[str, Any]) -> None:
     deadline_reached = bool(job.get("deadline_reached"))
     ceiling_reached = bool(job.get("ceiling_reached"))
     incident_toast_once = str(job.get("incident_toast_once") or f"{task_id}:{terminal_reason}:{attempt}")
-    confirmed = _kill_and_confirm_worker_dead(proc, worker_id, task_id)
+    from supervisor.worker_health import observe_stopping_calls, _retire_dead_model_consumers
+
+    with observe_stopping_calls(_q.DRIVE_ROOT, {task_id: job.get("meta")} if proc else {}, process=proc) as interrupted:
+        confirmed = _kill_and_confirm_worker_dead(proc, worker_id, task_id)
     if not _timeout_job_is_current(job, _q, workers_mod):
         _recover_replaced_timeout_files(job, _q, workers_mod)
         return
@@ -773,9 +776,10 @@ def reap_timed_out_task(job: Dict[str, Any]) -> None:
                             _incident_chat_id(task, owner_chat_id, _q), task)
         return
 
+    if deadline_reached or ceiling_reached:
+        interrupted("host_timeout")
     workers_mod._reconcile_confirmed_dead_review_owner(int(getattr(proc, "pid", 0) or 0))
     with _q._queue_lock:
-        from supervisor.worker_health import _retire_dead_model_consumers
         _retire_dead_model_consumers(job)
 
     try:

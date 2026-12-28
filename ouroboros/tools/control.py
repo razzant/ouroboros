@@ -360,12 +360,11 @@ def _route_inspection_tool_entries() -> List[ToolEntry]:
         ToolEntry("inspect_route", {
             "name": "inspect_route",
             "description": (
-                "Inspect a model route (acting route by default, or named route, role, or subagent_id): "
-                "serving controls/floors, connection & refusal episodes, dated OpenRouter catalog (price, cache discount, "
-                "quantization, uptime, latency, throughput, context/output limits), bounded empirical usage.sqlite history (per-upstream cost, "
-                "effective $/M, cache %, cache-base provenance, p50/p90 latency/TTFT, accepted/failed/unresolved, "
-                "failure causes), cold/warm counterfactual cost, and passive Claudexor quota/computer facts. "
-                "No OpenRouter HTTP on non-OpenRouter lanes."
+                "Inspect a route (default: acting): controls/floors, connection & refusals, dated OpenRouter catalog "
+                "(prices, cache discount, quantization, uptime, latency, throughput, limits), bounded usage.sqlite history "
+                "by upstream (cost, $/M, cache % & base source, p50/p90 latency/TTFT, accepted/failed/unresolved, "
+                "failures, unresolved_causes, post_response_accounting_failed_calls), cold/warm cost estimates, passive "
+                "Claudexor quotas/computers. OpenRouter HTTP only for OpenRouter."
             ),
             "parameters": {"type": "object", "properties": {
                 "route": {"type": "string", "description": "Exact model route (e.g. openrouter::z-ai/glm-5.3); omit for acting route."},

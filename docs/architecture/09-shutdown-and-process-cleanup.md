@@ -133,7 +133,9 @@ Code: `process_scope.py`.
 
 I keep hold of each process I start until its end is measured, because a forgotten one goes on writing, spending or keeping a folder in use. Before the host signals a process by its recorded number, or holds back task recovery while an earlier server's worker may still write, it compares the measured birth with the record (§1 "Platform substrate"). A port, a number read from a file or a group whose first process is gone helps to find a process and never by itself allows its stop. What cannot be identified gets no signal and stays recorded; such a worker holds recovery back. Before it stops a service the host writes down which processes that could leave behind; if it cannot, only a Panic sends a signal. Rules for a change: DEVELOPMENT "Process Custody Rule".
 
-**The records** are `state/process_ledger.jsonl`, `state/workspace_executor_processes/` for commands, and `state/owned_processes.json`, the index of all of them, with changes waiting in `state/owned_processes.pending/`. After a crash the next start leaves alone a command that nobody had asked to stop: it may go on until its task ends or this server exits.
+**Records:** `state/process_ledger.jsonl`, `state/workspace_executor_processes/` for commands, their index `state/owned_processes.json` and pending changes `state/owned_processes.pending/`. After a crash a command nobody asked to stop can run until its task ends or the next server exits.
+
+**Interrupted requests (§6.2).** Outside Panic, `worker_health.py` matches signals and exits to active calls or a Vision child's unique open send by birth. An update must also reach Restart. Missing proof leaves the cause unknown.
 
 **Kept services** are stopped at every exit of this server, after a crash by the next start, and nothing starts them again. The page Activity stops one, and so can a root task that does not act for an outside chat, once the task that started the service has finished. Their declared outputs are saved then; if that failed or the server ended, Save outputs in Activity still can.
 

@@ -233,7 +233,7 @@ def test_recipient_witnesses_resolve_each_displayed_binding_once(monkeypatch):
     assert len(set(view.values())) == 2
 
 
-def test_a_file_waits_on_the_task_s_cap_only_for_a_claudexor_vision(setup, monkeypatch):
+def test_a_file_and_an_image_share_the_task_window_even_when_their_models_differ(setup, monkeypatch):
     from ouroboros import vision_routing
 
     for key, value in {"OUROBOROS_MODEL_VISION": "", "OUROBOROS_MODEL": MODEL, "USE_LOCAL_MAIN": "false",
@@ -243,12 +243,13 @@ def test_a_file_waits_on_the_task_s_cap_only_for_a_claudexor_vision(setup, monke
     monkeypatch.setattr(vision_routing, "_image_input_verdict", lambda m, **kw: True if m == GEMINI else None)
     monkeypatch.setattr(vision, "_vision_execution_window", lambda: 900)
     assert vision._resolve_vlm_model(None, ctx=ctx) == GEMINI  # an image follows the image chain
-    assert vision._vision_tool_timeout(ctx, {"file_path": "voice.mp3"}) == 0  # no Vision chosen: nothing of ours waits
+    window = 900 + 2 * vision.NESTED_SETTLEMENT_MARGIN_SEC
+    assert vision._vision_tool_timeout(ctx, {"file_path": "voice.mp3"}) == window
     monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
     monkeypatch.setattr(vision, "_resolve_vlm_model", lambda *_a, **_kw: GEMINI)
     monkeypatch.setattr(vision, "_get_llm_client", lambda: None)
-    assert vision._vision_tool_timeout(ctx, {}) == 0
-    assert vision._vision_tool_timeout(ctx, {"file_path": "voice.mp3"}) == 900 + 2 * vision.NESTED_SETTLEMENT_MARGIN_SEC
+    assert vision._vision_tool_timeout(ctx, {}) == window
+    assert vision._vision_tool_timeout(ctx, {"file_path": "voice.mp3"}) == window
     monkeypatch.setattr(vision, "_vision_execution_window", lambda: None)
     assert vision._vision_tool_timeout(ctx, {"file_path": "voice.mp3"}) is None
 

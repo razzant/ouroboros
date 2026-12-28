@@ -56,7 +56,7 @@ from ouroboros.store_connections import remaining_wait
 from ouroboros.store_access import published_usage_reads
 from ouroboros.usage_ledger import (
     HTTP_REFUSED, LEDGER_REL, LOCK_REL, QUARANTINE_REL, USAGE_LOCK_TIMEOUT_SEC, UsageAccountingError, UsageExportInProgress,
-    UsageLedgerCorrupt, UsageLockUnavailable,
+    UsageLedgerCorrupt, UsageLockUnavailable, WAIT_INTERRUPTION_CAUSES,
     _named_lock, _number, corrected_revision, is_one_shot_kind, known_model_outcome, late_receipt_eligible, validate_row_fields,
     validate_transition,
 )
@@ -606,17 +606,26 @@ class Txn(PeriodReads, DayReads):
         if not self.writable or self.committed:
             raise UsageAccountingError("usage store transaction is not writable")
         credit_pair = {"credit_admissions", "credit_operation_id"}
-        supported = {"physical_failure", "provider_receipt_binding", "transport_outcome", "model_response"} | credit_pair
+        supported = {"physical_failure", "provider_receipt_binding", "transport_outcome", "model_response",
+                     "interruption_cause"} | credit_pair
         if not fields or set(fields) - supported:
             raise ValueError("unsupported physical evidence fields")
         if "transport_outcome" in fields and (fields["transport_outcome"] != HTTP_REFUSED or "physical_failure" not in fields):
             raise ValueError("transport refusal requires its physical failure evidence")
-        record = self.conn.execute("SELECT extra, revision FROM attempts WHERE attempt_id=?",
+        record = self.conn.execute("SELECT extra, revision, state FROM attempts WHERE attempt_id=?",
                                    (str(attempt_id),)).fetchone()
         if record is None or record["revision"] != expected_revision:
             return False
         extra = json.loads(record["extra"])
         immutable = set()
+        if "interruption_cause" in fields:
+            if fields["interruption_cause"] not in WAIT_INTERRUPTION_CAUSES:
+                raise ValueError("unknown interruption cause")
+            if (record["state"] != "dispatched" or known_model_outcome(extra)
+                    or "physical_failure" in extra or "interruption_cause" in extra):
+                if len(fields) == 1:
+                    return extra.get("interruption_cause") == fields["interruption_cause"]
+                immutable.add("interruption_cause")  # keep a late answer's own evidence
         if "physical_failure" in extra:
             immutable.update(("physical_failure", "transport_outcome"))
         if credit_pair & extra.keys():
