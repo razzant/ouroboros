@@ -187,9 +187,36 @@ def open_view(page, name: str):
     assert page.evaluate("(name) => window.skillsView.open(name)", name) is not False
 
 
+def open_rows(page, *names: str):
+    """Press the rows of these skills (of all that are listed, without a name) in place: each shows its whole card, and an open
+    card stays as it is. A skill's row is its card folded to its name, its source and its switch (skill_columns.js)."""
+    page.locator("#skills-list .skills-installed-card").first.wait_for(state="attached")
+    page.evaluate("""(names) => {
+        for (const card of document.querySelectorAll('#skills-list .skills-installed-card[data-folded]')) {
+            if (!names.length || names.includes(card.dataset.skill)) card.querySelector('.skills-card-name').click();
+        }
+    }""", list(names))
+
+
+def needs_you(page):
+    """The listed skills that wait for the owner; they stand first in their column."""
+    return page.locator("#skills-list .skills-installed-card[data-needs-you]")
+
+
+def read_again(page):
+    """Skills reads itself as it is shown and after every change; here it is told to, as its own `Try again` tells it."""
+    page.evaluate("() => document.querySelector('#skills-retry').click()")
+
+
 def refresh(page):
-    page.locator("#skills-refresh").click()
-    page.wait_for_function("() => !document.querySelector('#skills-refresh').disabled")
+    """Read the page on screen anew and wait for the answer: Browse and Sources by their Refresh, Skills by `read_again`."""
+    if page.locator("#skills-refresh").is_visible():
+        page.locator("#skills-refresh").click()
+        page.wait_for_function("() => !document.querySelector('#skills-refresh').disabled")
+        return
+    with page.expect_event("requestfinished", lambda request: urlsplit(request.url).path == "/api/extensions"):
+        read_again(page)
+    page.wait_for_timeout(50)  # the page's own turn with the answer; its clock may be a test's, which would not tick here
 
 
 def capture(page, browser_name, width, state):

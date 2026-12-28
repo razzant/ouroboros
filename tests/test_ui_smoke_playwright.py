@@ -21,6 +21,7 @@ from tests.candidate_checkout import (
 from ouroboros.test_environment import isolated_environment, owned_process_temp
 from tests._shared import suite_python
 from ouroboros.test_evidence import diagnostic_directory, keep_startup_log
+from tests._skills_page_harness import open_rows
 from tests.settings_section_helpers import open_extensions
 from tests.fixtures_mock_llm import MockLLMServer
 from tests._task_map_shared import pick_on_map
@@ -2973,6 +2974,7 @@ def test_ui_smoke_v639_skip_review_button(direct_server_with_data):
                 assert market.locator(skip).count() == (1 if attestable else 0), listing["markettool"].get("owner_attestable")
                 # An attested skill: the review sentence and chip say so, and no second Skip.
                 page.wait_for_selector('.skills-card[data-skill="attestedtool"]', timeout=30_000)
+                open_rows(page, "attestedtool")
                 att_card = page.locator('.skills-card[data-skill="attestedtool"]').first
                 att_card.locator(".skills-details > summary").click()
                 assert "You skipped the review; it runs unreviewed." in att_card.inner_text()

@@ -528,7 +528,7 @@ const SCENES = {
                     if (status?.dataset.tone === 'danger' && status.textContent.trim()) {
                         throw new Error(`the Skills page says: ${status.textContent.trim()}`);
                     }
-                    return list?.childElementCount || empty?.hidden === false;
+                    return list?.hidden === false || empty?.hidden === false;
                 }, 'the Skills page to draw its installed list');
             },
         };

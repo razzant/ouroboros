@@ -21,6 +21,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests._room_browser_shared import _nav
+from tests._skills_page_harness import open_rows, read_again
 from tests.settings_browser_helpers import HOME, SETTINGS, open_settings, search_settings, settings_page, top_path
 from tests.settings_section_helpers import EXTENSIONS_ROW, extensions_door as _row, header_back, lead_name
 from tests.ui_way_out import assert_shared_close
@@ -188,7 +189,7 @@ def test_publish_one_returns_to_the_pressed_sources_door(subscription_ui, width,
     door = page.get_by_role("button", name="Publish one to share it", exact=True)
     original = door.element_handle()
     door.click()  # WebKit does not necessarily focus a pointer-pressed button.
-    expect(page.locator('#skills-installed-filters [data-installed-filter="made"]')).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#skills-installed-search"), "the field says what is looked for").to_have_value("Made here")
     expect(page.locator("#skills-pane-installed")).to_be_visible()
     expect(header_back(page)).to_have_attribute("aria-label", "Back to Sources")
     with page.expect_response("**/api/skill-sources"):
@@ -359,10 +360,10 @@ def test_direct_skill_request_uses_a_fresh_listing_once(subscription_ui, answer)
         page.evaluate("count => window.heldSkillReads = count", len(held))
 
     page.route(route_pattern, hold)
-    page.locator("#skills-refresh").click()
+    read_again(page)
     page.wait_for_function("() => window.heldSkillReads === 1")
     page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {skill: 'new_skill'}}))")
-    held[0].fulfill(json=SKILLS)  # Refresh started before the direct request.
+    held[0].fulfill(json=SKILLS)  # This read started before the direct request.
     page.wait_for_function("() => window.heldSkillReads === 2")
     if answer == "left":
         _nav(page, "chat")
@@ -371,14 +372,15 @@ def test_direct_skill_request_uses_a_fresh_listing_once(subscription_ui, answer)
     assert len(held) == 2
     if answer == "found":
         expect(card).to_be_in_viewport()
+        expect(card, "it is shown whole, not as a row").not_to_have_attribute("data-folded", "")
         expect(search).to_have_value("new_skill")
     else:
-        # A later ordinary listing now includes the card. It must respect the filter the owner left.
+        # A later ordinary listing now includes the card. It must respect the search the owner left.
         page.route(route_pattern, lambda route: route.fulfill(json=fresh))
         if answer == "left":
             _nav(page, "settings")
         else:
-            page.locator("#skills-refresh").click()
+            read_again(page)
         expect(card).to_have_count(1)
         expect(card).to_be_hidden()
         expect(search).to_have_value("unrelated")
@@ -447,6 +449,7 @@ def test_accounts_return_to_skill_survives_layout_change(subscription_ui, start_
     _row(page, "extensions/skills").click()
     card = page.locator('.skills-card[data-skill="gate_skill"]')
     card.wait_for(state="visible")
+    open_rows(page, "gate_skill")
     opener = card.locator('[data-skill-action="open_secrets"]')
     original = opener.element_handle()
     opener.click()

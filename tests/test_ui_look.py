@@ -143,7 +143,7 @@ def test_the_plan_reads_the_real_interface_and_no_diff_means_every_place(tmp_pat
     files = stand.place_plan(web, None, ["web/modules/files.js"])
     assert files["pages"] == ["files"] and not files["all"]
     # A Dashboard panel and the skill pages of Settings: app.js mounts them, and they are found on screen.
-    for module, drawn in (("costs.js", "costs-budget"), ("skills.js", "skills-filter-strip")):
+    for module, drawn in (("costs.js", "costs-budget"), ("skills.js", "skills-list-state")):
         plan = stand.place_plan(web, None, [f"web/modules/{module}"])
         assert not plan["pages"] and not plan["all"] and drawn in plan["classes"], plan
     assert stand.place_plan(web, None, ["web/ui.css"])["all"]

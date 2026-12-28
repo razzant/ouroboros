@@ -12,7 +12,7 @@ import pytest
 
 from ouroboros import config, mcp_client, skill_mcp
 from ouroboros.skill_loader import load_skill
-from tests._skills_page_harness import URL, capture, no_overflow, open_skills, open_view
+from tests._skills_page_harness import URL, capture, no_overflow, open_rows, open_skills, open_view
 from tests._skills_page_harness import skills_browser as _skills_browser
 from tests.settings_section_helpers import extensions_door
 from tests.test_skill_mcp import _bound_row, _settings, _write_settings
@@ -83,6 +83,8 @@ def listing_page(request, skills_browser, world, manager, monkeypatch):
         page.goto(URL, wait_until="networkidle")
         page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
         card = page.locator('.skills-card[data-skill="chrome_browser"]')
+        assert "tools not connected" in card.inner_text(), "the row says what waits on the card"
+        open_rows(page)
         card.locator('.skills-details > summary').click()
         capture(page, engine, width, "mcp-connect-offered")
         card.locator('[data-skill-action="connect_tools"]').first.click()
@@ -168,8 +170,9 @@ def test_pending_listing_stops_when_not_visible(listing_page, leave):
             return facts
 
         skills.answers["/api/extensions"] = with_widget
+        page.locator('.skills-card[data-skill="status_widget"]').wait_for(timeout=7000)
+        open_rows(page, "status_widget")
         button = page.get_by_role("button", name="Open widgets", exact=True)
-        button.wait_for(timeout=7000)
         assert "configured · listing its tools" in view.card.inner_text()
         button.click()
         assert page.evaluate("window.shownPage") == "widgets"
@@ -271,6 +274,7 @@ def test_a_queued_connect_follows_its_job_and_never_claims_success_early(
                 if (!window.toastLog.includes(toast.textContent)) window.toastLog.push(toast.textContent); }))
                 .observe(document.body, { childList: true, subtree: true, characterData: true }); }""")
         card = page.locator('.skills-card[data-skill="chrome_browser"]')
+        open_rows(page)
         card.locator('.skills-details > summary').click()
         card.locator('[data-skill-action="connect_tools"]').first.click()
         page.locator('.confirm-dialog [data-confirm-ok]').click()
@@ -313,6 +317,7 @@ def test_a_queued_connect_follows_its_job_and_never_claims_success_early(
             page.reload(wait_until="networkidle")
             page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
             card = page.locator('.skills-card[data-skill="chrome_browser"]')
+            open_rows(page)
             card.locator('.skills-details > summary').click()
             assert "Connect tools failed" in card.inner_text() and result["error"] in card.inner_text()
             assert card.get_attribute("data-needs-you") is not None

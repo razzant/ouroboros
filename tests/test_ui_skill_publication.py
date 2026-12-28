@@ -13,6 +13,7 @@ import pytest
 
 from ouroboros.marketplace.provenance import read_publication_record, write_publication_record, merge_state_record
 from ouroboros.skill_loader import SkillReviewState, compute_content_hash, save_review_state, save_enabled
+from tests._skills_page_harness import open_rows
 from tests.settings_section_helpers import open_extensions
 from tests.test_ui_smoke_playwright import direct_server_with_data as _direct_server_with_data
 
@@ -64,6 +65,7 @@ def test_skills_card_geometry_tracks_card_width_and_keeps_grant_on_card(direct_s
             page.goto(url, wait_until='domcontentloaded')
             open_extensions(page, 'extensions/skills')
             page.wait_for_selector(f'.skills-card[data-skill="{names[1]}"]')
+            open_rows(page)
             measurements = []
             for viewport, sidebar in [(720, 280), (1100, 560), (1440, 280)]:  # 720 = the docked layout's first width (layout.js)
                 page.set_viewport_size({'width': viewport, 'height': 900})
@@ -75,7 +77,7 @@ def test_skills_card_geometry_tracks_card_width_and_keeps_grant_on_card(direct_s
                         const rect = card.getBoundingClientRect();
                         const title = card.querySelector('.skills-head-title').getBoundingClientRect();
                         const row = card.querySelector('.skills-card-head-row').getBoundingClientRect();
-                        const ends = [...card.querySelectorAll('.skills-card-head-row .ui-switch, .skills-card-head-row .skills-card-menu-trigger')]
+                        const ends = [...card.querySelectorAll('.skills-card-head-row .skills-card-menu-trigger, .skills-card-head-row .ui-switch')]
                             .map(control => control.getBoundingClientRect()).map(box => ({middle: box.top + box.height / 2, right: box.right}));
                         const actions = [...card.querySelectorAll('.ui-switch, .skills-card-menu-trigger, .skills-tray-actions button')]
                             .map(control => ({text:control.textContent.trim(), x:control.getBoundingClientRect().x,
@@ -90,16 +92,17 @@ def test_skills_card_geometry_tracks_card_width_and_keeps_grant_on_card(direct_s
                         const railExtra = rail ? Math.max(0, rail.getBoundingClientRect().width + start - end) : 0;
                         const sidebarBox = side.getBoundingClientRect().width;
                         return {card:rect.width, title:title.width, x:rect.x, right:rect.right, actions,
-                            line:{top:title.top, bottom:title.bottom}, ends, rowRight:row.right,
+                            line:{top:title.top, bottom:title.bottom}, ends, row:row.width, rowRight:row.right,
                             sidebar:sidebarBox - railExtra, sidebarBox, railExtra};
                     }''')
                     assert abs(facts['sidebar'] - sidebar) <= 2, facts
-                    assert facts['title'] >= 180, facts
+                    # The controls leave the name the larger part of its line, however narrow the column is.
+                    assert facts['title'] >= 0.55 * facts['row'], facts
                     assert facts['actions'] and all(action['x'] >= facts['x'] and action['right'] <= facts['right']
                                                     for action in facts['actions']), facts
                     assert name != names[1] or 'Grant access' in [action['text'] for action in facts['actions']], facts
-                    # The switch and ⋮ close the name's line at every width (owner decision of 27.11.2026), never a row of
-                    # their own under the text: their middles within the name's box, ⋮ at the head's end.
+                    # ⋮ and the switch close the name's line at every width (owner decision of 27.11.2026), never a row of
+                    # their own under the text: their middles within the name's box, the switch at the head's end.
                     assert len(facts['ends']) == 2 and all(facts['line']['top'] - 1 <= end['middle'] <= facts['line']['bottom'] + 1
                                                          for end in facts['ends']), facts
                     assert abs(facts['ends'][-1]['right'] - facts['rowRight']) <= 1, facts
@@ -144,6 +147,7 @@ def test_forget_publication_record_clears_only_the_record_shown(direct_server_wi
             page.route('https://github.com/**', lambda route: (external.append(route.request.url), route.abort()))
             page.goto(url, wait_until='domcontentloaded')
             open_extensions(page, 'extensions/skills')
+            open_rows(page, name)
             own = page.locator(f'.skills-card[data-skill="{name}"]')
             own.locator('.skills-details > summary').click()
             # The row labelled exactly «Publication» (a folder path may contain the word).

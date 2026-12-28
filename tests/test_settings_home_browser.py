@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
+from tests._skills_page_harness import open_rows
 from tests.settings_browser_helpers import HOME, home_answer, needs, open_settings, search_settings, settings_page, top_path
 from tests.settings_section_helpers import extensions_door, header_back, lead_name, show_card, show_page
 
@@ -265,6 +266,7 @@ def test_a_skill_form_opened_from_skills_leads_back_to_skills(subscription_ui):
     offered = skills.locator('[role="menuitem"][data-skill-action="open_settings"]').evaluate_all(
         "items => items.map((item) => item.dataset.skill)")
     assert offered == ["gate_skill_7"], "only the skill that registered a form offers its settings"
+    open_rows(page, "gate_skill_7")
 
     def open_form():
         card.locator("[data-skill-menu-trigger]").click()

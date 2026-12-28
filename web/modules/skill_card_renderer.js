@@ -7,6 +7,8 @@ import { fmt, tr, tx } from './i18n.js';
 // each one sentence and its actions — the owner's next step is visible text on
 // every surface, never a hover title. Review history, findings, access and the
 // install record live in Details; a connector's place lives on its sheet, not here.
+// The page's list folds a card to one row (skill_columns.js): its name, its source with what waits there, its chip and
+// its switch, all in the head's first line, so nothing in it moves as the card opens.
 import {
     boundedText,
     escapeHtmlAttr as escapeHtml,
@@ -377,7 +379,8 @@ const skipButton = (name, label = 'Skip review') => skipReviewButtonHtml(actionA
 
 /**
  * One installed skill as owner-facing facts: its run state chip, the attention trays (one sentence + actions each),
- * whether it needs the owner, whether an update waits, whether a review of these files runs (`reviewing`, the fact its
+ * whether it needs the owner, whether an update waits, whether its chip says a job under way (`working`), what its folded row
+ * says waits on the card where no chip says it (`waits`), whether a review of these files runs (`reviewing`, the fact its
  * Reviewing… chip is drawn from) and why the switch is locked. Pure over the listing row.
  */
 export function installedSkillModel(skill, { reviewing = false, repairing = false, live = {}, pageModules = {}, signIn = null } = {}) {
@@ -408,6 +411,8 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     let needs = false;
     let jobFailed = false;
     let lockReason = '';
+    let work = '';   // the chip of a job under way
+    let tools = '';  // what a folded row says of the skill's own servers
     const pageTray = (kind, page) => kind === 'fault'
         ? trayHtml({ tone: 'warn', sentence: escapeHtml(fmt('Its page module stopped in this window: {error}.', { error: boundedText(page.reason, 240) || { own: 'unknown error' } })),
             note: 'The skill stays installed; reload or update it to try again.' })
@@ -422,7 +427,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     if (pending) {
         // An owner action's job names its work; it remains autonomous, not an owner warning.
         const message = ['enable', 'grant'].includes(String(skill.lifecycle_kind || '')) ? skill.lifecycle_message : '';
-        chip = chipHtml(message || lifecyclePendingLabel(skill.lifecycle_kind), 'neutral', { work: true });
+        chip = work = chipHtml(message || lifecyclePendingLabel(skill.lifecycle_kind), 'neutral', { work: true });
     } else if (skill.lifecycle_status === 'failed') {
         chip = chipHtml(lifecycleFailedLabel(skill.lifecycle_kind), 'danger');
         // The failed job asks for the owner, but it is no readiness fact: what the owner can do next,
@@ -433,7 +438,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
                 note: skill.lifecycle_name_level ? '' : 'Nothing was installed.', actions: smallButton('Find in Browse', name, 'find_in_browse') })); // a name-level attempt cannot say what the folders of its name hold
         }
     }
-    if (repairing) chip = chipHtml('Asking Ouroboros…', 'neutral', { work: true });
+    if (repairing) chip = work = chipHtml('Asking Ouroboros…', 'neutral', { work: true });
 
     if (skill.lifecycle_virtual) {
         return { chip, trays, overflow: [], needs: jobFailed, update: false, withdrawn: false, lockReason: '', sourceName, modified, install, pending, reviewing: reviewRunning };
@@ -452,12 +457,12 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
             actions: smallButton('Review details', name, 'read_findings') }));
         lockReason = 'The review stopped responding.';
     } else if (install?.pending_update && !otherFiles) {
-        chip = chipHtml('Reviewing…', 'neutral', { work: true });
+        chip = work = chipHtml('Reviewing…', 'neutral', { work: true });
         trays.push(trayHtml({ sentence: `Updating to ${escapeHtml(install.pending_update.version)}: it stays off until the review finishes.`,
             note: escapeHtml(progress) }));
         lockReason = 'Can’t turn on until the review finishes.';
     } else if ((!pending || skill.lifecycle_kind === 'review') && !repairing && reviewRunning) {
-        chip = chipHtml('Reviewing…', 'neutral', { work: true });
+        chip = work = chipHtml('Reviewing…', 'neutral', { work: true });
         trays.push(trayHtml({
             sentence: reviewReady(skill) ? 'Ouroboros is reviewing these files again.'
                 : 'Ouroboros reviews it before it runs or gets your keys.',
@@ -579,6 +584,8 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     if (skill.enabled && !needs && !pending && !untrusted(skill) && runnable && servers.length) {
         const blocked = servers.find((server) => server.conflict);
         const failed = servers.find((server) => server.configured && server.error);
+        tools = blocked || failed ? 'tools unavailable' : servers.every((server) => server.configured) ? ''
+            : servers.every((server) => server.bound) ? 'tools off' : 'tools not connected';
         if (blocked) {
             trays.push(trayHtml({ sentence: escapeHtml(fmt('Settings already has an MCP server named {server} that isn’t this skill’s, so its tools can’t be connected.', { server: blocked.id })),
                 note: 'Remove or rename that server in Extensions → MCP servers.' }));
@@ -644,11 +651,13 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     const requiredTrays = required?.state === 'unmet' ? [requiredTray(required)] : [];
     if (requiredTrays.length) needs = true;
     const allTrays = [...requiredTrays, ...pageTrays, ...trays];
+    const updates = offersChanges(skill) && Boolean(update || withdrawn || install?.update_rejected || install?.pending_update);
     return {
         chip, trays: allTrays.slice(0, 2), overflow: allTrays.slice(2), needs, sourceName, modified, install, pending, reviewingEarlier: otherFiles, reviewing: reviewRunning || Boolean(install?.pending_update && !otherFiles),
         // The switch shows what runs; whether it may be off is the organization's (the toggle refuses it too).
         lockReason: required ? REQUIRED_LOCK : (skill.enabled ? '' : lockReason),
-        update: offersChanges(skill) && Boolean(update || withdrawn || install?.update_rejected || install?.pending_update), withdrawn: Boolean(withdrawn),
+        update: updates, withdrawn: Boolean(withdrawn), required: Boolean(required),
+        working: Boolean(work) && chip === work, waits: chip ? '' : needs ? 'Needs you' : tools || (updates ? 'update available' : ''),
         widgets: skill.enabled && skill.type === 'extension' && skill.live_loaded && hasSkillUiTab(skill, live),
         settings: hasSkillSettings(skill, live),
     };
@@ -693,7 +702,7 @@ export function fillFindingsOnOpen(details, skills = []) {
 /** The findings list a card builds when its block is opened (skills.js), from the row already in memory. */
 export function renderReviewFindingsList(skill) {
     const findings = Array.isArray(skill?.review_findings) ? skill.review_findings : [];
-    if (!findings.length) return '<div class="muted">Findings are not in the current list; Refresh to reload them.</div>';
+    if (!findings.length) return '<div class="muted">Findings are not in the current list. Open this page again to read them.</div>';
     const rows = findings.map((f) => {
         const preflight = preflightFindingText(f);
         const reason = preflight || f.reason || f.message || JSON.stringify(f);
@@ -962,7 +971,7 @@ function submitHubReady(skill, githubTokenConfigured) {
     if (!visible) return { visible: false, disabled: true, reason: '' };
     if (githubTokenConfigured === false) return { visible: true, disabled: true, needs_key: 'GITHUB_TOKEN',
         reason: 'Publishing needs a GitHub token: Settings › Accounts and keys › GitHub.' };
-    if (githubTokenConfigured !== true) return { visible: true, disabled: true, reason: 'GitHub token status unavailable. Refresh to retry.' };
+    if (githubTokenConfigured !== true) return { visible: true, disabled: true, reason: 'GitHub token status unavailable. Try again at the top of the page.' };
     return { visible: true, publication_ready: false, task_start_allowed: true, disabled: false, reason: '' };
 }
 
@@ -1057,6 +1066,15 @@ export function installedSkillRowKey(skill) {
 // A purpose the app, a hub or a registry publishes translates; a skill made or kept here, and a queued job, are described in someone's words.
 const purposeMark = (skill) => ((skill.lifecycle_virtual ? skill.lifecycle_name_level : isBuiltIn(skill) || ['hub', 'registry'].includes(installFacts(skill)?.source?.kind)
     || ['clawhub', 'ouroboroshub'].includes(sourceTag(skill))) ? '' : ' data-i18n-authored');
+/** What a card says beside its name only while it is one row: where the skill came from, and what waits on the card where
+ *  its chip does not say it. Work under way stands in their place, so a row keeps its height while it lasts. */
+function rowWordsHtml(skill, model) {
+    if (skill.lifecycle_virtual || model.working) return '';
+    const more = model.needs ? '' : model.waits || (model.required ? 'required by your organization' : '');  // the reason of a switch locked on
+    return `<span class="skills-card-source">${sourceHtml(installedSourceLabel(skill))}${more ? ` · <span>${escapeHtml(more)}</span>` : ''}</span>`
+        + `${model.waits && model.needs ? chipHtml(model.waits, 'warn') : ''}`;
+}
+
 /** One installed card. `options.githubTokenConfigured` gates Publish; `live` names loaded UI tabs. */
 export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), repairingSkills = new Set(), live = {}, options = {}) {
     const safeName = escapeHtml(skill.name);
@@ -1097,7 +1115,7 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
     const reviewBody = `${reviewHistory(skill)}${reviewFindings(skill)}`;
     // Details: independently updated facts and the review block (kept while its key holds).
     // Its first row holds the whole purpose once the two lines on the card are measured to cut it (foldInstalledPurposes).
-    const details = skill.lifecycle_virtual ? '' : `<details class="ui-disclosure skills-details"><summary>Details</summary><div class="skills-details-body">
+    const details = skill.lifecycle_virtual ? '' : `<div class="skills-card-details"><details class="ui-disclosure skills-details"><summary>Details</summary><div class="skills-details-body">
             <div class="skills-detail-row" data-skill-detail-purpose hidden><span class="skills-detail-label">Purpose</span><span class="skills-detail-value"${purposeMark(skill)}></span></div>
             <div class="skills-details-facts" data-skill-detail-review>${detailRow('Review', `${escapeHtml(reviewSentence(skill))} ${statusBadge(runsOver(skill) === 'no_review_verdict' ? '' : skill.review_status, skill.review_gate, skill.review_profile)}`)}</div>
             <div class="skills-review-block" data-review-key="${escapeHtml(reviewBlockKey(reviewBody))}">${reviewBody}</div>
@@ -1117,14 +1135,15 @@ export function renderInstalledSkillCard(skill, reviewingSkills = new Set(), rep
                 ${submit.visible && submit.disabled && submit.reason ? detailRow('Publishing', escapeHtml(submit.reason)) : ''}
                 ${provenanceRows(skill)}
             </div>
-        </div></details>`;
+        </div></details><button type="button" class="btn btn-ghost btn-sm skills-card-fold" data-skill-fold aria-expanded="true">Show less</button></div>`;
     const title = `<span data-i18n-authored>${escapeHtml(skillTitle(skill))}</span>`;
     const headName = !opensDetail(skill) ? `<span class="skills-card-name" tabindex="-1">${title}</span>`
         : `<button type="button" class="skills-card-name ui-hit-area" ${actionAttrs(skill.name, 'open_detail')}>${skillDoorNameHtml(skill)}</button>`;
-    return `<article class="ui-card skills-card skills-installed-card" data-skill="${safeName}"${safeRowKey ? ` data-skill-row="${safeRowKey}"` : ''}${skill.lifecycle_virtual ? ' data-lifecycle-virtual' : ''}${model.needs ? ' data-needs-you' : ''}${reviewing ? ' data-reviewing="1"' : ''}${repairing ? ' data-repairing="1"' : ''}>
+    const controls = skill.lifecycle_virtual ? '' : `${menuHtml(skill, { reviewing: model.reviewing || model.reviewingEarlier, repairing, submit, settings: model.settings, reasonId: `skill-publish-reason-${idStem}` })}${toggle}`;
+    return `<article class="skills-card skills-installed-card" data-skill="${safeName}"${safeRowKey ? ` data-skill-row="${safeRowKey}"` : ''}${skill.lifecycle_virtual ? ' data-lifecycle-virtual' : ''}${model.needs ? ' data-needs-you' : ''}${reviewing ? ' data-reviewing="1"' : ''}${repairing ? ' data-repairing="1"' : ''}>
         <header class="skills-card-head">
             <div class="skills-card-title">
-                <div class="skills-card-head-row"><div class="skills-head-title">${connectsServices(skill).length ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(skill.icon, 18)}</span>` : ''}${headName}<span class="skills-card-marks">${marks}</span></div><span class="skills-card-status">${model.chip}</span><div class="skills-card-toggle">${toggle}${skill.lifecycle_virtual ? '' : menuHtml(skill, { reviewing: model.reviewing || model.reviewingEarlier, repairing, submit, settings: model.settings, reasonId: `skill-publish-reason-${idStem}` })}</div></div>
+                <div class="skills-card-head-row"><div class="skills-card-words"><div class="skills-head-title">${connectsServices(skill).length ? `<span class="skills-card-icon" aria-hidden="true">${skillIconHtml(skill.icon, 18)}</span>` : ''}${headName}<span class="skills-card-marks">${marks}</span></div><span class="skills-card-row">${rowWordsHtml(skill, model)}</span><span class="skills-card-status">${model.chip}</span></div><div class="skills-card-toggle">${controls}</div></div>
                 ${description ? `<p class="skills-card-purpose"${purposeMark(skill)}>${escapeHtml(description)}</p>` : ''}
                 <div class="skills-card-who">${installedWhoHtml(skill, model)}${signInMetaHtml(skill.name, options.signIn)}</div>
                 ${countsAsYoursText(skill) ? `<p class="skills-card-facts">${escapeHtml(countsAsYoursText(skill))}</p>` : ''}
@@ -1205,7 +1224,7 @@ export function patchInstalledSkillEnrichment(card, skill, reviewing, repairing,
     if (heading && nextHeading && heading.innerHTML !== nextHeading.innerHTML) heading.innerHTML = nextHeading.innerHTML;
     const [more, nextMore] = [card, next].map((node) => node.querySelector('[data-skill-menu-trigger]'));  // its phrase follows the interface's language
     if (nextMore && more?.getAttribute('title') !== nextMore.getAttribute('title')) for (const name of ['aria-label', 'title']) more?.setAttribute(name, nextMore.getAttribute(name));
-    for (const selector of ['.skills-card-status', '[data-skill-trays]', '[data-skill-errors]', '.skills-card-who', '.skills-card-marks', '.skills-card-purpose',
+    for (const selector of ['.skills-card-status', '.skills-card-row', '[data-skill-trays]', '[data-skill-errors]', '.skills-card-who', '.skills-card-marks', '.skills-card-purpose',
         '[data-skill-detail-review]', '[data-skill-detail-overflow]', '[data-skill-detail-contributions]', '[data-skill-detail-facts]', '[data-skill-detail-source-notes]']) {
         const target = card.querySelector(selector), source = next.querySelector(selector);
         if (!target && source) {

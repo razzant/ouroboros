@@ -17,6 +17,7 @@ from tests import _telegram_windows_shared as telegram_windows
 from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_room_shared import shot, tap_center, telegram_page
 from tests._shell_navigation import PROJECTS, open_drawer, open_nav, open_project, rest, settle
+from tests._skills_page_harness import open_rows
 from tests.settings_browser_helpers import open_settings
 from tests.settings_section_helpers import extensions_door, open_extensions
 from tests.test_design_system_gate_browser import save_evidence, seed_page, sidebar_metrics
@@ -385,6 +386,7 @@ def test_a_skills_sheet_shows_telegrams_back_and_one_back_closes_the_sheet_alone
             row.click()
             door = page.locator(title)
             door.wait_for(state='visible')
+            open_rows(page, 'gate_skill')  # a row's name opens its card; the open card's leads to the sheet
             rest(page)
             under[layout] = ids(page)
             seen[layout] = leave_every_way(page, door, 'dialog.skills-detail-sheet [data-sheet-close]',
@@ -830,8 +832,8 @@ def test_the_desktop_title_band_over_a_page_moves_the_window(shell_ui, tmp_path,
     try:
         boot(page, shell_ui)
         page.evaluate("window.__ouroWindowChrome({doc: performance.timeOrigin, top: 52, start: 78})")
-        if page_name == 'skills':  # a page of Settings with commands of its own at the head's end
-            open_extensions(page, 'extensions/skills')
+        if page_name == 'skills':  # a skill page of Settings with a command of its own at the head's end
+            open_extensions(page, 'extensions/browse')
         else:
             open_nav(page, page_name)
         settle(page)

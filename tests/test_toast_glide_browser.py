@@ -4323,19 +4323,23 @@ def test_one_standing_notice_follows_the_bar_in_front_and_covers_none_of_its_con
 
 
 def test_the_answer_to_a_skills_switch_leaves_the_first_card_its_controls(toast_ui, tmp_path):
-    """A skill's switch is answered by a short notice, which stands under the search field. Every read of the page is answered
-    here, so no warning lowers its cards and the first one stands as high as it can: its switch and menu keep their presses."""
+    """A skill's switch is answered by a short notice, which stands under the search field, over the head of the right column.
+    Every read of the page is answered here, so no warning lowers its cards and the first one of each column stands as high as
+    it can: its name and its switch keep their presses."""
     page = _room(toast_ui, *DESK, saved=history([]))
+    page.route('**/api/extensions', lambda route: route.fulfill(json={'live': {}, 'skills': [
+        {'name': name, 'description': 'An installed skill.', 'type': 'instruction', 'enabled': on, 'review_status': 'clean',
+         'review_gate': {'executable_review': True}} for name, on in (('spare_skill', True), ('gate_skill', False))]}))
     page.route('**/api/state', lambda route: route.fulfill(json={
         'sha': '', 'supervisor_ready': True, 'active_chat_activities': [], 'projects': [], 'project_chat_ids': [],
         'github_token_configured': False}))
     page.route('**/api/skills/lifecycle-queue*', lambda route: route.fulfill(json={'events': []}))
     name, facts, card = f'toast-over-skills-{toast_ui["engine"]}', {}, '#page-settings .skills-installed-card'
     try:
-        open_extensions(page, 'extensions/skills')
         with page.expect_response('**/api/skills/lifecycle-queue*'):
-            page.locator('#page-settings > .app-page-header button:visible', has_text='Refresh').first.click()
+            open_extensions(page, 'extensions/skills')
         page.locator(card).first.wait_for()
+        page.wait_for_function("(selector) => document.querySelectorAll(selector).length === 2", arg=card)
         _notice(page, 'gate_skill is off')
         rest(page)
         page.evaluate(FRAMES)

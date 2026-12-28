@@ -504,8 +504,8 @@ project's Initialize Git says what it does in a help line under the box,
 readable before the choice on every surface.
 
 **A search field has one look across the app**: a capsule a row high in the composer field's material, the search
-glyph at its start and a placeholder that names what it searches (`Find a project`, `Search settings`, `Find an
-installed skill`), no hairline; an action that belongs beside it (the sidebar's +) stands beside it at the same
+glyph at its start and a placeholder that names what it searches (`Find a project`, `Search settings`, `Find a
+skill`), no hairline; an action that belongs beside it (the sidebar's +) stands beside it at the same
 height, never inside. What the field matches and what it does with the words is its owner's (Navigation, §7
 "Settings").
 
@@ -2115,7 +2115,7 @@ stands before `Save` (`Save, allow and turn on <skill>` while nothing was chosen
 key; a long name ellipsizes). `Save` keeps primary and Enter. The note names skill, keys, installation and file
 fingerprint. Unadmitted bytes await passing review or explicit acceptance; the press never approves files.
 Other grants and Off stand. Extensions › Skills shows an enabled skill's unset (or unreadable) declared secret as one
-neutral tray with `Open Accounts and keys`; an unset one also lists it under Needs you. The form reads status when it opens and saves with the state it showed: a key set or cleared since is
+neutral tray with `Open Accounts and keys`; an unset one puts it first, marked Needs you. The form reads status when it opens and saves with the state it showed: a key set or cleared since is
 refused, the form re-renders as Replace or Save and keeps the draft and focus. Close, Escape and a click outside hide
 the form, but wait for a save in flight, whose reply settles it (both Close buttons and `Enter secret…` are
 disabled while a save or cancel is in flight, for at most 15 s as on a quiz card: a save with no reply or no readable body by then is shown as unconfirmed (Save blocked, `Check status` offered, Close available, nothing resent), a stalled cancel frees the card's actions and a stalled status read offers `Check status`; the call itself is never abandoned, and its late reply still settles the request but never rewrites a form it was not made for); only the card's `Cancel request` cancels. A finished task's card keeps both actions and says that saving
@@ -3357,8 +3357,8 @@ a server entry):
    rendered at secondary ink reads as disabled: its label is `--text-primary` (a
    capsule's name and an unchosen option take the secondary ink, bible principle 4).
 
-An installed skill's card keeps this anatomy at every width: its name and marks share the first line with the switch
-and ⋯ at its end, and its purpose (two lines, folded on the shared edge only when longer, whole in Details and the
+An installed skill is a row of its column, its name, source, state and switch, that a press opens into its card: marks
+and ⋯ join that line, and its purpose (two lines, folded on the shared edge only when longer, whole in Details and the
 skill's sheet) and provenance run the card's width below.
 
 **A row's words follow bible principle 7.** Its primary choices and owner actions stay
