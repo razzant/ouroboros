@@ -298,8 +298,9 @@ def open_facts(record: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
 
     updated = dict(record)
     if row.get("type") == c.START_LOOKED_UP:
-        updated["start_lookup"] = {key: str(row.get(key) or "") for key in (
-            "store_id", "engine_version", "asked", "reason", "requested_at", "ts")}
+        updated["start_lookup"] = {
+            **{key: str(row.get(key) or "") for key in ("store_id", "engine_version", "asked", "reason", "requested_at", "ts")},
+            **({"row_effort": row["row_effort"]} if isinstance(row.get("row_effort"), str) else {})}  # "" is Auto
     elif row.get("type") == c.REMOTE_START_PHASE:
         _advance_phase(updated, row)
     else:
@@ -400,7 +401,20 @@ _START = re.compile(rb'"invocation_id": ?"([^"]*)"')
 
 
 def backfill_due(root, row, facts, child):
-    return row.get("state") != "done" or not row.get("request_shapes") or "owed" in (row.get("replays") or {})
+    return row.get("state") != "done" or not row.get("request_shapes") or _owed(row.get("replays") or {})
+
+
+def _serving() -> str:
+    """The server process this one belongs to, by the custody session a maintenance child takes over from its parent."""
+    from ouroboros.process_custody import current_custody_session_id
+
+    return current_custody_session_id()
+
+
+def _owed(read: Dict[str, Any]) -> bool:
+    """Whether READ of the history is owed to this server process. One that an earlier process asked for would serve
+    nobody (``replays_read``) and is left as it stands."""
+    return "owed" in read and read["serving"] == _serving()
 
 
 def _replays(txn) -> Dict[str, Any]:
@@ -414,20 +428,18 @@ def replays_read(txn, ordinal: int) -> bool:
 
     This body marks a replay as it records one, an older body did not. Whatever that body was and however it left the
     store, it wrote before this server process began: so each such process has the history read once."""
-    from ouroboros import delegate_recovery
-
     read = _replays(txn)
-    return (read.get("serving") == delegate_recovery._PROCESS_GENERATION and "owed" not in read
+    return (read.get("serving") == _serving() and "owed" not in read
             and read["from"] <= ordinal and read["lost"] < ordinal)
 
 
 def ask_replays(root, ordinal: int) -> None:
     """Have the job read the history (``_read_replays``) for the start requested at ORDINAL: one read a server process,
     for every start then open. None is begun for a start no younger than a row the journal has lost."""
-    from ouroboros import delegate_invocation as inv, delegate_recovery, maintenance_jobs, store
+    from ouroboros import delegate_invocation as inv, maintenance_jobs, store
 
     with store.open_store(root, write=True) as txn:
-        read, serving = _replays(txn), delegate_recovery._PROCESS_GENERATION
+        read, serving = _replays(txn), _serving()
         lost = read.get("lost", 0)
         if ordinal > lost and read.get("serving") != serving:
             opened = ((txn.get_row(inv.INVOCATIONS, key.partition(":")[2]) or {}).get("request_ordinal") or 0
@@ -481,7 +493,7 @@ def _read_replays(root, should_stop) -> bool:
         read, parked = _replays(txn), txn.outbox_rows()  # before the journal: a row leaves the outbox once appended
         opened = {key.partition(":")[2]: facts["request"].get("event_id")
                   for key, facts in txn.set_rows("custody_open").items() if key.startswith("invocation:")}
-    if "owed" not in read:
+    if not _owed(read):
         return True
     if (events := _reduced(root, read["from"], read["to"], should_stop)) is None:
         return False

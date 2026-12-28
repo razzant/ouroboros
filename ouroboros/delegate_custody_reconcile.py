@@ -417,12 +417,15 @@ _LEAVES_UNKNOWN = frozenset({"accepted_start_not_found", "accepted_start_refused
                              "engine_claim_issue_refused"})
 
 
-def _engine_cannot_say(read: Dict[str, Any], store_id: str) -> bool:
-    """Whether READ is the serving engine's own answer that leaves a start unknown: one of the above, or an accepted claim
-    whose command it no longer keeps. A transport fault (beside whatever an earlier read had kept), a body unreadable now,
-    a binding that did not land or another store answering than the one greeted is no answer: the next pass asks again."""
-    unreachable = read["reason"] == "accepted_start_unbound" and bool(read.get("claim_resolution"))
-    return (read["reason"] in _LEAVES_UNKNOWN or unreachable) and read.get("store_id", store_id) == store_id
+def _engine_cannot_say(gateway: Any, serving: Dict[str, Any], read: Dict[str, Any]) -> bool:
+    """Whether READ is the SERVING engine's own answer that leaves a start unknown: an accepted claim whose command it no
+    longer keeps, or one of the above while GATEWAY still names the store and release that were greeted. A transport fault
+    (beside whatever an earlier read had kept), a refusal of the moment, a body unreadable now, a binding that did not land
+    or another store answering than the one greeted is no answer: the next pass asks again."""
+    accepted = read["reason"] == "accepted_start_unbound" and bool(read.get("claim_resolution"))
+    return read.get("store_id", serving["store_id"]) == serving["store_id"] and (accepted or (
+        read["reason"] in _LEAVES_UNKNOWN
+        and (gateway.store_identity, gateway.engine_version) == (serving["store_id"], serving["engine_version"])))
 
 
 def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], admitted: Callable[[], bool]) -> List[Dict[str, Any]]:
@@ -470,7 +473,7 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
                     read = _observe_pending_invocation(drive_root, gateway, record, settle=True, still=still)
                     if read["action"] != "invocation_retained":
                         outcomes.append(read)
-                    elif gateway.store_identity == serving["store_id"] and _engine_cannot_say(read, serving["store_id"]):
+                    elif _engine_cannot_say(gateway, serving, read):
                         held, _runs = snapshot(drive_root, [record["invocation_id"]])[record["invocation_id"]]  # no body
                         _custody().emit(drive_root, _custody().START_LOOKED_UP, {
                             "run_id": "", "invocation_id": record["invocation_id"], "task_id": task_id, **serving,
@@ -979,6 +982,8 @@ def recovered_custody(drive_root: Any, gateway: Any, record: Dict[str, Any], run
     """
     body = record["request"]
     invocation_id, task_id = str(record["invocation_id"]), str(record["task_id"])
+    # What an earlier answer about an ordinary start kept for the run it turns out to have (``delegate_unsent_start``).
+    kept = {} if _custody().review_owned_source(record.get("source")) else record.get("start_lookup") or {}
     execution = body.get("execution") if isinstance(body.get("execution"), dict) else {}
     scope = body.get("scope") if isinstance(body.get("scope"), dict) else {}
     from ouroboros.delegate_plan import plan_facts
@@ -999,7 +1004,8 @@ def recovered_custody(drive_root: Any, gateway: Any, record: Dict[str, Any], run
     custody = _custody().RunCustody(
         engine_ref=engine,
         run_id=run_id, task_id=task_id, daemon_store_id=str(daemon_store_id or ""),
-        window_started_at=str(record.get("requested_at") or ""), row_effort=record.get("row_effort"),
+        window_started_at=str(record.get("requested_at") or kept.get("requested_at") or ""),
+        row_effort=record.get("row_effort", kept.get("row_effort")),
         max_seconds=int(record.get("max_seconds") or body.get("maxSeconds") or 0),
         **plan_facts(record),
         route_id=str(record["route"] or ("peer" if peer else body.get("primaryHarness") or "")),

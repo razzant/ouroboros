@@ -370,6 +370,9 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
 
         grant_found(gateway, receipt["invocation_id"], held.run_id)
     if held is None or not (bound.durable or bound.adopted):
+        from ouroboros.delegate_unsent_start import keep_acceptance
+
+        keep_acceptance(drive_root, gateway, entry, located.outcome)
         return None, {**receipt, "action": "invocation_retained", "reason": "accepted_start_unbound"}
     if not bound.adopted:
         _mark_root_cost(drive_root, held)
@@ -387,6 +390,13 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
     return held, {**{key: value for key, value in receipt.items() if not (apart and key in ("store_id", "lookup_detail"))},
                   "action": action, "run_id": held.run_id, **found, **apart,
                   **({} if bound.durable else {"reason": "start_state_not_recorded"})}
+
+
+def _refuses_request(exc: Any) -> bool:
+    """Whether an engine's refusal is of this very request, for what it says or names, and so would be given again. One of
+    the caller or of the moment (401, 403, 408, 429 and any other), or one the engine calls retryable, is not."""
+    return exc.status_code in (400, 404, 409, 410, 413, 422) and (
+        (getattr(exc, "problem", None) or {}).get("retryable") is not True)
 
 
 def decide_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], read: Dict[str, Any],
@@ -433,7 +443,7 @@ def decide_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], read
         issued = wire.issue(gateway, wire.TURN if thread else wire.RUN, thread or None, body, key)
     except ClaudexorUnavailable as exc:
         return None, {**read, "lookup_detail": f"{exc.code}: {exc}"[:500],
-                      "reason": "engine_claim_issue_refused" if 400 <= exc.status_code < 500 else "engine_claim_unsettled"}
+                      "reason": "engine_claim_issue_refused" if _refuses_request(exc) else "engine_claim_unsettled"}
     claim = {name: issued[name] for name in claims._TUPLE}
     if not permitted():
         return held

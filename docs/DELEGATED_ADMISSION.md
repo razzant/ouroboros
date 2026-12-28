@@ -781,11 +781,13 @@ finds a command that never left. A fresh unclaimed local run or thread turn crea
 credit-bearing too, closes itself if our client could not connect or gave up still writing,
 unless its replay is on record first; any other failure, and any of a replay or review
 Continue, proves nothing. For an old unclaimed run the sweep also needs `scope.ephemeral`,
-the ended sender's receipt of that failure, no later send or run in the journal (read whole,
-once per server process, by `pending_invocations`, and only once the engine could refuse) and,
-after a miss, a refusal from the same store, which keeps it 30 days unless configured
-(`delegate_unsent_start.py`). An engine release that cannot decide is asked once; its word
-that it accepted the start bars this for good. Gaps stay unknown.
+the ended sender's receipt of that failure, no later run or repeat, even a refused one, in the
+journal (read whole, once per server process, by `pending_invocations` or "Reset all data", and
+only once the engine could refuse) and, after a miss, a refusal from the same store, which keeps
+it 30 days unless configured (`delegate_unsent_start.py`). An engine release that cannot decide
+or refuses the request itself is asked once; after a refusal of the moment, again. Its word that
+it accepted the start bars this for good; a later lookup binds a run it named that could not be
+recorded. Gaps stay unknown.
 A fresh credit start checks money outside the launch lock, then controls and the
 frozen cap inside. Contention retries these checks, never the start or the POST.
 Preparation leaves a second of headroom on a narrowing clock when possible;

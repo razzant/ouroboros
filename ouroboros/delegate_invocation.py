@@ -71,16 +71,17 @@ def sealed_later(record: Mapping[str, Any]) -> bool:
 
 
 def replay_outcome(event: Mapping[str, Any]) -> bool:
-    """A sweep sent this start again and its answer proved nothing, or the engine, asked to refuse an old start, said that it
-    had accepted it and named no run (``delegate_unsent_start``; a review's own lookup keeps only the reason, for its
-    panel's rules): a run may be at work, in whichever store was asked."""
+    """A sweep sent this start again and its answer proved nothing, or the engine said that it had accepted an old start whose
+    run is not bound (``delegate_unsent_start``; a review's own lookup keeps only the reason, for its panel's rules): a run
+    may be at work, in whichever store was asked. Before 7.10.2 a sweep took the refusal of its replay for the start's
+    definite end and said so in two rows, either of which may be the only one that was kept."""
     from ouroboros.delegate_custody import RECONCILED, START_FAILED, START_LOOKED_UP
 
     kind, reason = event.get("type"), str(event.get("reason") or "")
-    return (kind == START_FAILED and event.get("definite") is not True and reason.startswith("recovery_refused_")
-            or kind == RECONCILED and (event.get("action") in ("recovery_unreachable", "recovery_pending")
+    return (kind == START_FAILED and reason.startswith("recovery_refused_")
+            or kind == RECONCILED and (event.get("action") in ("recovery_unreachable", "recovery_pending", "invocation_retired")
                                        or reason == "start_refusal_unproven")
-            or kind == START_LOOKED_UP and bool(event.get("claim_resolution")))
+            or kind == START_LOOKED_UP and bool(event.get("claim_resolution") or event.get("accepted_start_lookup")))
 
 
 def operation_key(operation_id: str, slot_id: str) -> str:
@@ -130,7 +131,8 @@ def advance(record: dict, event: dict, ordinal: int) -> dict:
         record.update(state="started", run_id=str(event.get("run_id") or ""), started_ordinal=ordinal)
         if event.get("accepted_start_state") and not record.get("accepted_start_state"):  # the first binding read's
             record["accepted_start_state"] = str(event["accepted_start_state"])
-    elif kind in (START_UNSENT, START_FAILED) and event.get("definite") is True and record["state"] != "started":
+    # Not an ``elif``: an older sweep's definite refusal of its replay marks the start and still ends it.
+    if kind in (START_UNSENT, START_FAILED) and event.get("definite") is True and record["state"] != "started":
         if not (kind == START_FAILED and event.get("pre_admission_rejected") is True
                 and (record["state"] != "pending" or not record.get("request") or record.get("resume_decisions"))):
             record["state"] = "failed_definite"

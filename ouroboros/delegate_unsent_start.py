@@ -282,6 +282,26 @@ def _proof(drive_root: Any, request: Dict[str, Any], ordinal: int) -> Optional[D
     return None
 
 
+def keep_acceptance(drive_root: Any, gateway: Any, entry: Any, lookup: str) -> None:
+    """Keep on a start this module could have refused that its engine named the run of it, where that run's custody, ENTRY,
+    could not be recorded now (``delegate_accepted.recover``). From then on it is never refused
+    (``delegate_invocation.replay_outcome``), and a later LOOKUP binds the run with what this one knew: when the start was
+    asked for and, where its row set one, the effort. If this cannot be recorded either, the engine is asked again."""
+    from ouroboros import delegate_custody as custody, store
+
+    try:
+        with store.open_store(drive_root, write=False) as txn:
+            found = _original(txn, entry.invocation_id)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+        return
+    if found is not None:
+        custody.emit(drive_root, custody.START_LOOKED_UP, {
+            "run_id": "", "invocation_id": entry.invocation_id, "task_id": entry.task_id,
+            "store_id": entry.daemon_store_id, "engine_version": getattr(gateway, "engine_version", ""),
+            "reason": "accepted_start_unbound", "accepted_start_lookup": lookup, "requested_at": found[0]["ts"],
+            **({"row_effort": entry.row_effort} if entry.row_effort is not None else {})})
+
+
 def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any], looked: Dict[str, Any],
                           admitted: Optional[Callable[[], bool]] = None) -> Optional[Tuple[Any, Dict[str, Any]]]:
     """Have the engine decide a pending start whose ended sender was told that its create never arrived whole:
@@ -292,9 +312,11 @@ def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any],
     lock. That very request must still be open, the pass ADMITTED and the history read, each time the engine is asked;
     its one closing row asks for the first and the last again (``unsent_admits``). The history is asked for only here,
     once the engine could refuse this start and no control holds it. Where the engine cannot decide, the start stays
-    pending and nothing is sent; its answer is kept (``start_lookup``), and only another release of it is asked again,
-    for each new asking would cost another read of the history. One that it accepted the start (``claim_resolution``)
-    is a veto for good, whatever a later release says; a run that a lookup finds later is still bound."""
+    pending and nothing is sent. That it refuses this very request, while it still serves that store, is kept
+    (``start_lookup``), and only another release is asked again, for each new asking would cost another read of the
+    history; after any other answer the next pass asks. That it accepted the start is a veto for good, whatever a later
+    release says, whether it named no run (``claim_resolution``) or one that could not be bound (``keep_acceptance``).
+    A run that a lookup finds later is still bound."""
     from ouroboros import delegate_custody as custody, store
     from ouroboros.delegate_accepted import decide_unclaimed
     from ouroboros.delegate_custody_reconcile import _engine_cannot_say
@@ -343,13 +365,14 @@ def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any],
                                 row_processing=record.get("row_processing")), **proven})
     if unread:
         return None, {**read, "reason": "start_history_unread"}
-    if held is None and read["reason"] != looked["reason"] and _engine_cannot_say(read, looked["store_id"]):
+    if held is None and read["reason"] != looked["reason"] and _engine_cannot_say(gateway, serving, read):
         told = {name: read[kept] for name, kept in (("detail", "lookup_detail"), ("claim_resolution", "claim_resolution"))
                 if read.get(kept)}
         custody.emit(drive_root, custody.START_LOOKED_UP, {
             "run_id": "", "invocation_id": key, "task_id": record["task_id"], **serving, "reason": read["reason"],
-            "requested_at": proven["occurred_at"], **told})
+            "requested_at": proven["occurred_at"], **told,
+            **({"row_effort": proven["row_effort"]} if "row_effort" in proven else {})})
     return held, read
 
 
-__all__ = ["settle_answered_start", "unsent_admits"]
+__all__ = ["keep_acceptance", "settle_answered_start", "unsent_admits"]

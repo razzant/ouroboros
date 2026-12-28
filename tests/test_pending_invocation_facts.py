@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from ouroboros import delegate_custody as custody, delegate_pending, delegate_recovery, maintenance, store
+from ouroboros import delegate_custody as custody, delegate_pending, maintenance, process_custody, store
 from ouroboros import delegate_custody_current as current, delegate_invocation as inv
 from ouroboros.jsonl_tail import JsonlChainSnapshot
 from ouroboros.observability import write_blob
@@ -167,13 +167,15 @@ def reads(monkeypatch):
 
 def test_one_journal_read_marks_every_open_start_an_older_build_sent_again(tmp_path, monkeypatch, reads):
     """What the outbox still holds counts too. A read that nobody asked for opens no journal."""
-    names = ["first", "requested", "unreachable", "queued", "refused", "unproven", "parked", "only looked up", "bound", "last"]
+    names = ["first", "requested", "unreachable", "queued", "refused", "unproven", "retired", "parked", "only looked up",
+             "bound", "last"]
     ordinals = requested(tmp_path, *names)
     older(tmp_path, monkeypatch, custody.START_REQUESTED, "requested")
     older(tmp_path, monkeypatch, custody.RECONCILED, "unreachable", action="recovery_unreachable")
     older(tmp_path, monkeypatch, custody.RECONCILED, "queued", action="recovery_pending")
     older(tmp_path, monkeypatch, custody.START_FAILED, "refused", reason="recovery_refused_busy", definite=False)
     older(tmp_path, monkeypatch, custody.RECONCILED, "unproven", action="invocation_retained", reason="start_refusal_unproven")
+    older(tmp_path, monkeypatch, custody.RECONCILED, "retired", action="invocation_retired")
     older(tmp_path, monkeypatch, custody.RECONCILED, "only looked up", action="invocation_retained", reason="accepted_start_not_found")
     older(tmp_path, monkeypatch, custody.RECONCILED, "bound", action="recovery_unreachable")
     assert custody.emit(tmp_path, custody.STARTED, {"invocation_id": "bound", "run_id": "run", "task_id": "owner"})
@@ -181,17 +183,17 @@ def test_one_journal_read_marks_every_open_start_an_older_build_sent_again(tmp_p
         cut.setattr(current, "flush_outbox", lambda _root: 0)
         older(tmp_path, monkeypatch, custody.RECONCILED, "parked", action="recovery_unreachable")
     assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done" and not reads
-    assert known(tmp_path, *ordinals) == [False] * 10 and marked(tmp_path) == set()
+    assert known(tmp_path, *ordinals) == [False] * 11 and marked(tmp_path) == set()
     delegate_pending.ask_replays(tmp_path, ordinals[5])  # one read serves every open start, and those still to come
     delegate_pending.ask_replays(tmp_path, ordinals[0])
-    assert known(tmp_path, *ordinals) == [False] * 10
+    assert known(tmp_path, *ordinals) == [False] * 11
     assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done" and reads == [0]
-    assert known(tmp_path, *ordinals) == [True] * 10
-    assert marked(tmp_path) == {"requested", "unreachable", "queued", "refused", "unproven", "parked"}
+    assert known(tmp_path, *ordinals) == [True] * 11
+    assert marked(tmp_path) == {"requested", "unreachable", "queued", "refused", "unproven", "retired", "parked"}
     delegate_pending.ask_replays(tmp_path, ordinals[3])
     assert maintenance.run_job(tmp_path, "pending_invocations") is None and known(tmp_path, *requested(tmp_path, "new")) == [True]
-    monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", "the next server process")
-    assert known(tmp_path, *ordinals) == [False] * 10
+    monkeypatch.setattr(process_custody, "_SESSION_ID", "the next server process")
+    assert known(tmp_path, *ordinals) == [False] * 11
 
 
 @pytest.mark.parametrize("lost", [None, "delegate_terminal_custody_reconciled", "delegated_runs_unreconciled",
@@ -225,7 +227,10 @@ REPLAY = {"ts": "then", "type": custody.RECONCILED, "event_id": "of 7.7.0", "inv
     (REPLAY, ": "), ({**REPLAY, "event_id": None}, ": "), ({"ts": "then", "type": custody.START_REQUESTED, "invocation_id": "own"}, ":"),
     ({"ts": "then", "type": custody.STARTED, "run_id": "run-1", "invocation_id": "own"}, ": "),
     ({"ts": "then", "type": custody.START_FAILED, "invocation_id": "own", "definite": False, "reason": "recovery_refused_busy"}, ":"),
-], ids=["a replay in no index", "a replay without an id", "a second request", "a run", "a refused replay"])
+    ({"ts": "then", "type": custody.START_FAILED, "invocation_id": "own", "definite": True, "reason": "recovery_refused_busy"}, ": "),
+    ({**REPLAY, "action": "invocation_retired"}, ": "),
+], ids=["a replay in no index", "a replay without an id", "a second request", "a run", "a refused replay",
+        "a refusal taken for the end", "a start called retired"])
 def test_later_copies_of_all_that_is_owed_do_not_end_the_read_before_an_older_replay(tmp_path, monkeypatch, reads, left, colon):
     """Two flushes that overlap append a start's request and what follows it once more, behind a row that no index knows:
     request and answer, replay, request and answer. Nothing was recorded before that request. Builds differ in what they
@@ -351,8 +356,8 @@ def test_a_row_the_journal_lost_leaves_the_starts_up_to_it_unknown_and_is_looked
     delegate_pending.ask_replays(tmp_path, ordinals[3])
     assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done"
     assert known(tmp_path, *ordinals) == [False, False, True, True] and reads == [2, 1, 0]
-    for generation in (delegate_recovery._PROCESS_GENERATION, "the next server process"):
-        monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", generation)
+    for session in (process_custody._SESSION_ID, "the next server process"):
+        monkeypatch.setattr(process_custody, "_SESSION_ID", session)
         for ordinal in ordinals[:2]:
             delegate_pending.ask_replays(tmp_path, ordinal)
         assert maintenance.run_job(tmp_path, "pending_invocations") is None
@@ -362,7 +367,7 @@ def test_a_row_the_journal_lost_leaves_the_starts_up_to_it_unknown_and_is_looked
 
 
 def test_a_read_that_the_next_server_process_asked_for_anew_meanwhile_proves_nothing(tmp_path, monkeypatch, reads):
-    """The child goes by the job's row alone: what it read for a replaced ask is not kept."""
+    """The job's row changed under the read: what was read for the ask it replaced is not kept."""
     ordinals = []
     for number, name in enumerate(["first", "second", "third"]):
         ordinals += requested(tmp_path, name)
@@ -371,13 +376,39 @@ def test_a_read_that_the_next_server_process_asked_for_anew_meanwhile_proves_not
     delegate_pending.ask_replays(tmp_path, ordinals[2])
     def asked_again(number):
         if number == 1:
-            monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", "the next server process")
+            monkeypatch.setattr(process_custody, "_SESSION_ID", "the next server process")
             delegate_pending.ask_replays(tmp_path, ordinals[2])
     reads.on = asked_again
     assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "pending"
     assert known(tmp_path, *ordinals) == [False] * 3 and marked(tmp_path) == set()
     assert maintenance.run_job(tmp_path, "pending_invocations")["state"] == "done"
     assert known(tmp_path, *ordinals) == [True] * 3 and marked(tmp_path) == {"third"}
+
+
+def test_a_read_that_an_earlier_server_process_asked_for_is_not_made(tmp_path, monkeypatch, reads):
+    """It would prove nothing to the next one. The maintenance child is told whose it is: its own server's request alone
+    has it read the journal, while the ordinary pass over the open requests goes on as before."""
+    import os
+
+    ordinals = requested(tmp_path, "sent again", "last")
+    older(tmp_path, monkeypatch, custody.RECONCILED, "sent again", action="recovery_unreachable")
+    delegate_pending.ask_replays(tmp_path, ordinals[0])
+    asked_by = process_custody._SESSION_ID
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", os.environ.get("OUROBOROS_DATA_DIR", ""))
+    monkeypatch.setattr(process_custody, "_SESSION_ID", asked_by)  # both are put back after the child's own ``main``
+    monkeypatch.setattr(process_custody, "start_parent_lifeline", lambda **_kw: None)
+    monkeypatch.setattr(maintenance, "_lower_priority", lambda: None)
+    monkeypatch.setattr(maintenance, "lane_jobs", lambda _lane: ("pending_invocations",))
+    def child(session):
+        assert maintenance.main(["--data-root", str(tmp_path), "--custody-session", session]) == 0
+        with store.open_store(tmp_path, write=False) as txn:
+            return txn.meta("job:pending_invocations")
+    after = child("the next server process")
+    assert (after["state"], after["items"], "owed" in after["replays"]) == ("done", 2, True) and not reads
+    assert maintenance.run_job(tmp_path, "pending_invocations") is None  # and it is due no more
+    assert known(tmp_path, *ordinals) == [False] * 2 and marked(tmp_path) == set()
+    assert "owed" not in child(asked_by)["replays"] and reads == [0]
+    assert known(tmp_path, *ordinals) == [True] * 2 and marked(tmp_path) == {"sent again"}
 
 
 @pytest.mark.parametrize("inline", [None, {}])

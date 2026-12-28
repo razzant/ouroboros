@@ -430,6 +430,9 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
     unreadable state blocks as unknown, never as empty. "Never imported" is the generation record's own
     positive answer, never the store's absence: stamped and gone is lost custody, a torn record unknown."""
     from ouroboros import delegate_custody_reconcile as runs
+    from ouroboros.delegate_pending import backfill
+    from ouroboros.server_control import panic_termination_requested
+    from ouroboros.server_process import _exit_signalled
     from ouroboros.startup_migrations import watermarks
     from ouroboros.store import generation_stamped, store_path
 
@@ -467,8 +470,15 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
         return [f"delegated_runs_unknown:{type(exc).__name__}"]
     try:
         if starts:
-            runs.reconcile_orphaned_runs(drive_root, set(), gateway_factory=runs.attach_only_gateway,
-                                         observe_pending=lambda: True, attach_remote=False)
+            def look() -> list:
+                return runs.reconcile_orphaned_runs(drive_root, set(), gateway_factory=runs.attach_only_gateway,
+                                                    observe_pending=lambda: True, attach_remote=False) or []
+            # An old start is refused only once this process has read the retained history for a repeat of it. The
+            # maintenance child that reads it has been stopped, so the look's own request is answered here, for as long
+            # as neither Panic nor Quit comes, and every start is then looked at afresh.
+            if any(one.get("reason") == "start_history_unread" for one in look()) and backfill(
+                    drive_root, lambda: panic_termination_requested() or _exit_signalled.is_set())["state"] == "done":
+                look()
             # The one start class that sweep leaves to its panel (#1006): a review start the engine may
             # have accepted, whose START_REQUESTED row outlived its worker. An owner Reset stops this
             # generation first, so no recovering seat ever rejoins it (rejoin_recorded_review is a live

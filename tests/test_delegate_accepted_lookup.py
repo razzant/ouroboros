@@ -14,7 +14,6 @@ test that must send nothing proves it sent nothing.
 from __future__ import annotations
 
 import json
-import threading
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -27,7 +26,7 @@ from ouroboros.delegate_custody_usage import run_names
 from ouroboros.workspace_preflight import SCRATCH_UNAVAILABLE
 from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture applies on import)
     _owned_gateway_uses_each_test_transport,
-    Engine, ENQUEUE_ERROR, LOOKUPS, _delegating, _held, _lost_start, _rows, _start, _sweep,
+    Engine, ENQUEUE_ERROR, LOOKUPS, _DecisionHeld, _delegating, _held, _lost_start, _rows, _short_lock_wait, _start, _sweep,
 )
 from tests._delegate_plan_shared import plan_setup  # noqa: F401  (fixture: a found agent start in a Git tree)
 from tests._review_session_route_shared import fake_route as _fake_route_fixture
@@ -596,40 +595,6 @@ def test_a_sweep_that_binds_the_job_while_its_start_waits_converges_with_the_sta
     assert len(_rows(tmp_path, c.SETTLED, run_id=job)) == 1 and len(_rows(tmp_path, c.LEDGER_RECORDED)) == 1
     assert _rows(tmp_path, c.SETTLED, run_id=seen["run"]) == [], "the run's other name holds no second row"
     assert len(engine.creates) == 1
-
-
-def _short_lock_wait(monkeypatch, bound=0.3):
-    """The actor decision lock's real O_EXCL file lock, its contention bound cut from 20 s for a fast test."""
-    from ouroboros import platform_layer
-
-    real = platform_layer.acquire_exclusive_file_lock
-
-    def acquire(path, *args, timeout_sec=4.0, **kwargs):
-        return real(path, *args, timeout_sec=min(float(timeout_sec), bound), **kwargs)
-    monkeypatch.setattr(platform_layer, "acquire_exclusive_file_lock", acquire)
-
-
-class _DecisionHeld:
-    """Another writer of the task still inside its decision, holding the real actor lock until released."""
-
-    def __init__(self, root, task_id):
-        self.root, self.task_id = root, task_id
-        self.held, self.release = threading.Event(), threading.Event()
-        self.thread = threading.Thread(target=self._hold, daemon=True)
-
-    def _hold(self):
-        with c.actor_decision_lock(self.root, self.task_id):
-            self.held.set()
-            self.release.wait(10)
-
-    def __enter__(self):
-        self.thread.start()
-        assert self.held.wait(5)
-        return self
-
-    def __exit__(self, *_exc):
-        self.release.set()
-        self.thread.join(10)
 
 
 @pytest.mark.parametrize("first", ["the_bound_row_settles", "the_in_session_cancel"])
