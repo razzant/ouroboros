@@ -649,11 +649,11 @@ def _successor(root, handle, task, lineage):
     return current, {**task, "id": current, "root_task_id": current}
 
 
-def _assert_update_door_newest(query, *, warm=False):
+def _assert_update_door_newest(query):
     assert query.get("chat_id", "1") == "1" and query.get("mode") == "newest", query
     assert query.get("repair") == "settled", query
     assert {"around", "cursor", "n_human", "n_progress"}.isdisjoint(query), query
-    assert query.get("reason") in ({"resume"} if warm else {"open", "reconnect"}), query
+    assert query.get("reason") in {"open", "reconnect"}, query
 
 
 def _open_update_door_with_history_held(page, button, held):
@@ -661,7 +661,7 @@ def _open_update_door_with_history_held(page, button, held):
         button.click()
     route = held_route(page, lambda: [r for r, _ in held], request.value, "GET")
     page.wait_for_selector("#page-chat.active")
-    page.evaluate(FRAMES)
+    rest(page)  # the sheet has gone: Main takes a word or a press again
     assert not page.get_by_text("This task is unavailable.", exact=True).count()
     [(_, answer)] = held
     return route, answer
@@ -671,7 +671,7 @@ def _open_update_door_with_history_held(page, button, held):
     ("webkit", 390, 844, None, "", "held", False), ("chromium", 390, 844, None, "", "lost", False),
     ("chromium", 390, 844, 1, "", "held", False),
     ("chromium", 390, 844, 1, "retry", "held", False), ("chromium", 390, 844, 1, "continue", "held", False),
-    pytest.param("chromium", 390, 844, 1, "", "held", True, id="chromium-warm-main")])
+    pytest.param("chromium", 1044, 653, 1, "", "held", True, id="chromium-warm-main")])
 def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monkeypatch, engine, width, height,
                                                                       owner_chat, lineage, reply, warm, tmp_path, request):
     """Describe this update pressed before any owner message (the binding known empty) or after the web owner bound
@@ -680,8 +680,8 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     still unanswered; an answer that never arrives is said beside that writer, never taken for it. The request's
     current task (the first one, a host retry or an admitted Continue) calls a tool before it says anything, and
     the note's door waits for the covering newest read and lands on the card, focused under the header, without a second
-    history read (around-history has no row of it yet). Compare a cold Dashboard start with leaving an already drawn Main.
-    On a phone, where Main rests under the sheet; under a desk's window it lives and hears the task as when it is in front.
+    history read (around-history has no row of it yet). That is a cold start on the Dashboard of a phone, where Main rests
+    under the sheet; the warm Main lives under a desk's window, has heard the task there, and is read no more.
     The build's arrival toast stands until Updates opens and does not come back for that build: in Main the landed
     card's Details, which on a phone lies where the toast stood, takes an ordinary press (#5441)."""
     if os.environ.get("OUROBOROS_RUN_UI_SMOKE") != "1":
@@ -797,32 +797,39 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
             **invocation_fields(new_invocation("door-read-1", {"execution_id": "door-exec",
                                                                "round_id": "door-round", "llm_call_id": "door-llm"}, 1))}
     meta = {"root_task_id": task_id, "delegation_role": "root"}
-    for row in ({"type": "tool_call_started", "ts": "2026-10-30T09:59:58Z"},
-                {"type": "tool_call", "status": "ok", "is_error": False, "elapsed_ms": 1,
-                 "result_preview": "material", "ts": "2026-10-30T09:59:59Z"}):
+    rows = ({"type": "tool_call_started", "ts": "2026-10-30T09:59:58Z"},
+            {"type": "tool_call", "status": "ok", "is_error": False, "elapsed_ms": 1,
+             "result_preview": "material", "ts": "2026-10-30T09:59:59Z"})
+    for row in rows:
         assert append_call_row(meta, door.root / "logs", {**call, **row})["task_log"] is True
     around = door.client.get("/api/chat/history", params={"chat_id": 1, "around": f"task:{task_id}"}).json()
     assert around["anchor"]["state"] == "absent", "around-history has no row of it before it speaks"
-    # No live task frame was sent; only the covering history can draw this writer in Main.
+    # Without a live frame of the task only the covering history can draw this writer in Main.
     card = page.locator(f'#page-chat .chat-live-card[data-task-id="{task_id}"]')
-    assert not card.count()
+    for row in rows if warm else ():
+        sockets[-1].send(json.dumps({"type": "log", "chat_id": 1, "data": {**meta, **call, **row, "chat_id": 1}}))
+    card.wait_for(state="attached") if warm else page.evaluate(FRAMES)
+    assert card.count() == int(warm)
     sockets[-1].send(SAVED)
     page.wait_for_function(f"document.querySelector('#updates-letter-note').textContent.includes('{task_id}')")
     assert not [read for read in history_reads if "around" in read], history_reads
     assert len(history_reads) == visible_reads, "Main does not read history while covered by Dashboard"
 
-    hold_history = True
-    route, answer = _open_update_door_with_history_held(page, door_button, held_history)
-    [query] = history_reads[visible_reads:]
-    _assert_update_door_newest(query, warm=warm)
+    expected = []
     if warm:
+        door_button.click()
         assert page.get_by_text(previously_read, exact=True).is_visible()
-    assert not card.count(), "the tool-only writer is absent while the covering response is held"
-    payload = answer.json()
-    if not lineage:
-        assert any(row.get("task_id") == task_id and row.get("system_type") == "task_evidence"
-                   and row.get("tool_evidence") for row in payload["messages"])
-    route.fulfill(status=answer.status_code, json={**payload, "profile_scope": PREVIEW_SCOPE})
+    else:
+        hold_history = True
+        route, answer = _open_update_door_with_history_held(page, door_button, held_history)
+        expected = [query] = history_reads[visible_reads:]
+        _assert_update_door_newest(query)
+        assert not card.count(), "the tool-only writer is absent while the covering response is held"
+        payload = answer.json()
+        if not lineage:
+            assert any(row.get("task_id") == task_id and row.get("system_type") == "task_evidence"
+                       and row.get("tool_evidence") for row in payload["messages"])
+        route.fulfill(status=answer.status_code, json={**payload, "profile_scope": PREVIEW_SCOPE})
     unavailable = page.get_by_text("This task is unavailable.", exact=True)
     page.wait_for_function("document.querySelector('#page-chat .is-quote-target') || document.body.innerText.includes('This task is unavailable.')")
     assert not unavailable.count(), history_reads
@@ -837,7 +844,7 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     assert landing["focused"] and landing["page"] and landing["address"] == f"task:{task_id}", landing
     assert landing["feedTop"] - 2 <= landing["top"] < min(height, landing["feedBottom"]), landing
     shot("main-card")
-    assert history_reads[visible_reads:] == [query] and len(sockets) == 1, history_reads
+    assert history_reads[visible_reads:] == expected and len(sockets) == 1, history_reads
     assert not arrival.count(), "the build's notice came back over Main"
     head = card.locator(":scope > [data-live-summary-button]")
     details = head.locator("[data-live-disclosure]")
