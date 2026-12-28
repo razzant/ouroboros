@@ -40,6 +40,7 @@ import pathlib
 import shutil
 import stat
 import subprocess
+import threading
 import time
 import uuid
 from typing import Any, Dict, List, Mapping, Optional
@@ -49,7 +50,7 @@ from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME, scratch_fact
 from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.review_copy_write import CopyWatch, copy_git, write_files
 from ouroboros.unindexed import SUFFIX, unindexed  # a seat's copy is born as area.noindex; an existing area keeps its name
-from ouroboros.utils import atomic_write_json, utc_now_iso
+from ouroboros.utils import atomic_write_json, in_worker_process, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ def _common_dir(path: pathlib.Path, git: Optional[Mapping[str, Any]]) -> Optiona
     try:
         admin = path / (path / ".git").read_text(encoding="utf-8").strip().removeprefix("gitdir: ")
         return (admin / (admin / "commondir").read_text(encoding="utf-8").strip()).resolve()
-    except OSError:  # a clone's .git folder, or no pointer
+    except (OSError, ValueError):  # a clone's .git folder, no pointer, or a file that is not one
         return None
 
 
@@ -98,17 +99,48 @@ def _worktree(common: Optional[pathlib.Path], *args: str) -> bool:
         return False
 
 
-def _remove_checking_area(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> None:
-    """Reuse read-only-file recovery, requiring deletion proof before git worktree deregistration."""
+def _to_trash(area: pathlib.Path, data_root: Any) -> Optional[pathlib.Path]:
+    """Take a copy out of its place by one rename into the custody trash: its entry there, or None where nothing moved (a
+    link, another volume, a file Windows holds open). The copy lies one level down, in an entry only the host named: the
+    trash remover reads the top of an entry as a drive's own, scratch records included, and a reviewer may have written
+    any name in here."""
+    if delegate_named_evidence.linked(area):
+        return None
+    name = f"review-copy-{area.parent.name[:8]}-{uuid.uuid4().hex[:8]}"  # its seat's home, for a hold that names it
+    entry = pathlib.Path(data_root) / "state" / "custody_trash" / name
+    until = time.monotonic() + (_MOVE_RETRY_SEC if IS_WINDOWS else 0)  # a scanner lets a written file go in a moment
+    while True:
+        try:
+            entry.mkdir(parents=True, exist_ok=True)
+            area.rename(entry / f"area{SUFFIX}")
+            return entry
+        except OSError:
+            if time.monotonic() >= until:
+                with contextlib.suppress(OSError):
+                    entry.rmdir()
+                return None
+            time.sleep(_MOVE_PAUSE_SEC)
+
+
+def _remove_checking_area(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None, data_root: Any = None) -> None:
+    """Reuse read-only-file recovery, requiring deletion proof before git worktree deregistration. With ``data_root`` the
+    copy leaves its place whole and its files go behind the caller: an answer or a next turn waits for it. A worker that
+    ends sooner leaves the rest to the trash lane; any other process (a review script, whose data root nobody sweeps)
+    ends after them."""
     from ouroboros.subagent_worktrees import _force_rmtree
     from ouroboros.work_domain_commands import checkpoint
 
     common = _common_dir(path, git)  # read before the files, and a copy's own pointer, go
     checkpoint()
-    _force_rmtree(path)  # best-effort; its return value is not a deletion receipt
+    moved = None if data_root is None else _to_trash(path, data_root)
+    if moved is None:
+        _force_rmtree(path)  # best-effort; its return value is not a deletion receipt
     if _checking_area_present(path):  # dangling links and unreadable paths are not absence
         raise CheckingAreaUnavailable(f"checking cleanup unverified or residual at {path}")
     _worktree(common, "remove", "--force", "--force", str(path))
+    if moved is not None:
+        threading.Thread(target=_force_rmtree, args=(moved,), name="released-review-copy",
+                         daemon=in_worker_process()).start()
 
 
 def _persist_kept_summary(data_root: Any, summary: Dict[str, Any], area: pathlib.Path, reason: str) -> Dict[str, Any]:
@@ -144,7 +176,7 @@ def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summa
     with gate(data_root, task_id, timeout_sec=0) as why:
         if not why and local_git:
             prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker, receipt=summary)
-        released = summary if why else _release_area(area, summary, marker.get("git"))
+        released = summary if why else _release_area(area, summary, marker.get("git"), data_root)
         if not (why or "cleanup_error" in released):
             released = _clear_kept_summary(data_root, released)
             release_seat_scratch(data_root, task_id, area.parent)
@@ -216,20 +248,21 @@ def _recorded(watch: CopyWatch, source: Mapping[str, Any]) -> Any:
     return contextlib.nullcontext() if source.get("kind") == "workspace" else watch.recorded()
 
 
-def _release_area(area: pathlib.Path, summary: Dict[str, Any],
-                  git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Delete a copy whose receipt is durable (``git``: its marker's facts); a residual is named and retried later.
-    Git takes a linked worktree whole first, in a process of its own: in the server each of a copy's thousands of
-    unlinks waits for the interpreter behind the other threads. Never a link, a Windows junction included: Git would
-    follow it to whatever worktree it names."""
+def _release_area(area: pathlib.Path, summary: Dict[str, Any], git: Optional[Mapping[str, Any]] = None,
+                  data_root: Any = None) -> Dict[str, Any]:
+    """Delete a copy whose receipt is durable (``git``: its marker's facts); a residual is named and retried later. With
+    ``data_root`` somebody waits for the answer, and the copy goes by a rename. In a pass Git takes a linked worktree
+    whole first, in a process of its own: in the server each of a copy's thousands of unlinks waits for the interpreter
+    behind the other threads. Never a link, a Windows junction included: Git would follow it to whatever worktree it
+    names."""
     if not _checking_area_present(area):
         return summary
     try:
         if area.is_symlink():
             area.unlink()  # the link itself, never its target
-        elif delegate_named_evidence.linked(area) or not _worktree(
+        elif data_root is not None or delegate_named_evidence.linked(area) or not _worktree(
                 _common_dir(area, git), "remove", "--force", "--force", str(area)) or _checking_area_present(area):
-            _remove_checking_area(area, git)
+            _remove_checking_area(area, git, data_root)
     except (CheckingAreaUnavailable, OSError) as exc:
         log.warning("captured review checking copy %s was not removed", area, exc_info=True)
         return {**summary, "area": str(area), "cleanup_error": str(exc)}
@@ -563,7 +596,7 @@ def _prepare_locked(data_root: Any, task_id: str, operation_id: str, source: Map
                     atomic_write_json(marker, recorded)
                 return str(area)
             raise CheckingAreaUnavailable("owner keep blocks removal of checking area; copy retained")
-        _remove_checking_area(area, recorded.get("git"))
+        _remove_checking_area(area, recorded.get("git"), data_root)
     # The new copy's own generation is durable before the copy exists.
     capture_id = uuid.uuid4().hex if receipt else str(recorded.get("capture_id") or "")
     fresh = {"schema": 1, "created_at": utc_now_iso(), "task_id": task_id, "operation_id": operation_id,
@@ -1203,9 +1236,9 @@ def _thread_locked(data_root: Any, task_id: str, seat: str, source: Mapping[str,
                     if prev_receipt := _receipt(data_root, task_id, op_id):
                         _persist_kept_summary(data_root, prev_receipt, target, str(why))
                 else:
-                    _remove_checking_area(area, previous.get("git"))
+                    _remove_checking_area(area, previous.get("git"), data_root)
         elif area.exists():
-            _remove_checking_area(area, previous.get("git"))
+            _remove_checking_area(area, previous.get("git"), data_root)
         _install_area(staging, area, facts, watch)
         marker = {"schema": 1, "created_at": utc_now_iso(), "task_id": task_id,
                   "operation_id": operation_id, "thread_seat": seat, "source": dict(source), "area": str(area),
