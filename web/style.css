@@ -9755,6 +9755,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 }
 @media (pointer: coarse) {
     .skills-installed-card { --head-line: 30px; }
+    .skills-card-toggle { gap: var(--space-3); }  /* the reach of ⋯ ends where the switch's begins */
     .skills-card-fold { --fold-line: var(--touch-target-min); }
 }
 

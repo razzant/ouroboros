@@ -132,11 +132,13 @@ def test_a_row_says_one_fact_and_every_row_whose_name_fits_is_one_line_of_one_he
             _skill("research", False, title="Deep research", grants={"all_granted": False, "missing_keys": ["KEY"]}),
             _skill("observer", True, title="Second installation — server observations and alerts")])
         page.goto(URL, wait_until="networkidle")
-        for width in (760, 390):
+        for width, layout in ((760, "docked"), (390, "stack")):
             page.set_viewport_size({"width": width, "height": 900})
+            page.evaluate("layout => { document.documentElement.dataset.layout = layout; }", layout)
             seen = page.evaluate(ROWS)
             capture(page, engine, width, "rows")
-            assert {name: row["fact"] for name, row in seen.items()} == {name: [fact] for name, fact in says.items()}, seen
+            shown = says if layout == "docked" else {name: fact for name, fact in says.items() if name != "research"}  # a phone shows one column
+            assert {name: row["fact"] for name, row in seen.items()} == {name: [fact] for name, fact in shown.items()}, seen
             assert not any(row["cut"] for row in seen.values()) and no_overflow(page), (width, seen)
             long = seen.pop("observer")
             assert long["lines"] >= 2 and {row["lines"] for row in seen.values()} == {1}, (width, seen, long)
@@ -199,7 +201,7 @@ def test_the_keyboard_alone_opens_switches_folds_removes_and_brings_back_a_skill
             page.keyboard.press("Enter")
             expect(card).to_have_count(0)
             expect(page.locator(".confirm-dialog"), "nothing is asked").to_have_count(0)
-            expect(page.locator(".toast", has_text="notes is removed").locator(".toast-action")).to_be_focused()
+            expect(page.locator(".toast:not(.is-hiding)", has_text="notes is removed").locator(".toast-action")).to_be_focused()
 
         uninstall()
         page.keyboard.press("Enter")  # Undo
@@ -208,7 +210,7 @@ def test_the_keyboard_alone_opens_switches_folds_removes_and_brings_back_a_skill
         card.locator("[data-skill-fold]").focus()
         page.keyboard.press("Enter")
         uninstall()
-        page.locator(".toast", has_text="notes is removed").locator(".toast-dismiss").focus()
+        page.locator(".toast:not(.is-hiding)", has_text="notes is removed").locator(".toast-dismiss").focus()
         page.keyboard.press("Enter")
         skills.wait_for_count(("POST", "/api/skills/notes/uninstall"), 1)
         expect(page.locator('[data-skill="weather"] .skills-card-name'), "the row now in its place takes the keyboard").to_be_focused()
