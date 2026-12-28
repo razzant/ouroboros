@@ -47,7 +47,7 @@ from typing import Any, Dict, List, Mapping, Optional
 from ouroboros import delegate_named_evidence
 from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME, scratch_fact
 from ouroboros.platform_layer import IS_WINDOWS
-from ouroboros.review_copy_write import CopyWatch, copy_git, write_files
+from ouroboros.review_copy_write import CopyWatch, copy_git, write_files, wrote_unconverted
 from ouroboros.unindexed import SUFFIX, unindexed  # a seat's copy is born as area.noindex; an existing area keeps its name
 from ouroboros.utils import atomic_write_json, utc_now_iso
 
@@ -86,6 +86,23 @@ def _common_dir(path: pathlib.Path, git: Optional[Mapping[str, Any]]) -> Optiona
         return (admin / (admin / "commondir").read_text(encoding="utf-8").strip()).resolve()
     except OSError:  # a clone's .git folder, or no pointer
         return None
+
+
+def still_registered(area: pathlib.Path, marker: Mapping[str, Any]) -> bool:
+    """Whether the entry Git keeps for a linked-worktree copy still is this copy's: it names the place recorded in its
+    MARKER, or the folder itself, which Git moved since or spells in composed letters. A project deleted and cloned again
+    at the same path has the frozen commit and tree, but no such entry, or another worktree's under its name. One small
+    file is read, never the copy's own ``.git``, unless the marker does not name the entry (none did before December
+    2026): then that pointer does."""
+    from ouroboros.worktree_removal import _worktree_field, worktree_admin_path
+
+    recorded = marker["git"].get("git_dir")
+    try:
+        entry = pathlib.Path(recorded) if recorded else worktree_admin_path(area)
+        named = (entry / _worktree_field(entry / "gitdir")).parent.resolve()
+        return named == pathlib.Path(str(marker.get("area") or area)).resolve() or named.samefile(area)
+    except (FileNotFoundError, NotADirectoryError):  # no entry, or it names no folder; what cannot be read raises
+        return False
 
 
 def _worktree(common: Optional[pathlib.Path], *args: str) -> bool:
@@ -585,7 +602,7 @@ def _prepare_locked(data_root: Any, task_id: str, operation_id: str, source: Map
     return str(area)
 
 
-def _materialize(area: pathlib.Path, source: Mapping[str, Any], watch: Optional[CopyWatch] = None) -> Dict[str, str]:
+def _materialize(area: pathlib.Path, source: Mapping[str, Any], watch: Optional[CopyWatch] = None) -> Dict[str, Any]:
     """A seat's copy (a linked worktree of a frozen tree, a copy of a retained view, or an empty
     folder); the Git facts its marker records, else ``{}``."""
     kind = source.get("kind")
@@ -600,11 +617,13 @@ def _materialize(area: pathlib.Path, source: Mapping[str, Any], watch: Optional[
     return {}
 
 
-def _materialize_git(area: pathlib.Path, source: Mapping[str, Any], watch: Optional[CopyWatch] = None) -> Dict[str, str]:
+def _materialize_git(area: pathlib.Path, source: Mapping[str, Any], watch: Optional[CopyWatch] = None) -> Dict[str, Any]:
     """A linked worktree of the source's repository: HEAD at the frozen parent (an unborn source gets
     one fixed root commit of the empty tree, never a branch), index and files at the frozen tree, so
-    ``git diff --cached`` is the subject, plus the frozen views. Returns where Git keeps it. Only the write of the
-    files has no time limit of its own: ``watch`` ends it (``review_copy_write``)."""
+    ``git diff --cached`` is the subject, plus the frozen views. Returns where Git keeps it, and as ``unconverted`` the
+    digest of the line ending rules Git wrote it by, if it converted nothing else (``wrote_unconverted``): the marker
+    keeps it when the rules are gone. Only the write of the files has no time limit of its own: ``watch`` ends it
+    (``review_copy_write``)."""
     from ouroboros.subagent_worktrees import _SNAPSHOT_IDENTITY, isolated_git_env
 
     evidence_views = _frozen_evidence_views(source)
@@ -619,16 +638,19 @@ def _materialize_git(area: pathlib.Path, source: Mapping[str, Any], watch: Optio
     def git(args: Any, *, env: Any, timeout: Any, stop: Any = None) -> subprocess.CompletedProcess:
         return copy_git([*_GIT, *args], cwd=area, env=env, timeout=timeout, stop=stop)
 
-    written = write_files(git, str(source["tree"]), watch or CopyWatch(), env=isolated_git_env(), checkout=area)
+    env, watch = isolated_git_env(), watch or CopyWatch()
+    written = write_files(git, str(source["tree"]), watch, env=env, checkout=area)
     if written.returncode:
         raise CheckingAreaUnavailable(f"git read-tree failed in {area}: {_err(written) or written.returncode}")
     applied = _out(_git(area, "write-tree"))
     if applied != source["tree"]:
         raise CheckingAreaUnavailable(
             f"checking copy tree {applied[:12]} is not the frozen tree {str(source['tree'])[:12]}")
+    facts = {"common_dir": str(common), "git_dir": str(git_dir), "objects": str(common / "objects"),
+             **({"unconverted": rules} if (rules := wrote_unconverted(git, area, watch, env=env)) else {})}
     for name, view in evidence_views:
         _copy_folder(view, area / name, dirs_exist_ok=True)
-    return {"common_dir": str(common), "git_dir": str(git_dir), "objects": str(common / "objects")}
+    return facts
 
 
 def _frozen_evidence_views(source: Mapping[str, Any]) -> List[tuple]:
@@ -729,7 +751,7 @@ def checking_instructions(area: str, source: Mapping[str, Any], root: str = "", 
 
 
 def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.Path,
-               gaps: List[Dict[str, Any]], git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+               gaps: List[Dict[str, Any]], marker: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     from ouroboros.subagent_worktrees import (
         payload_capture_git_env, payload_git_metadata_refusal, stage_raw_payload_inventory,
     )
@@ -738,9 +760,14 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
         _ANY_SEGMENT_EXCLUDE_DIRS, _TOP_LEVEL_EXCLUDE_DIRS, standing_environments, store_folder_reason,
     )
 
-    # A linked worktree's objects are where its marker recorded them; its own ``.git`` file is never read.
+    # A linked worktree's objects are where its marker recorded them, not where its own ``.git`` may say.
+    git = (marker or {}).get("git")
     if not git and (refusal := payload_git_metadata_refusal(area)):
         raise CheckingAreaUnavailable(refusal)
+    # Another repository at the same address can know the frozen tree, and Git knows the empty one without any: a patch
+    # against it would say nothing of the commits that went with the copy's own, nor of what Git leaves out.
+    if git and not (pathlib.Path(str(git["objects"])).is_dir() and still_registered(area, marker)):
+        raise CheckingAreaUnavailable("the checking copy's repository, or its entry there, is gone")
     excluded = (EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS)
     patch = evidence / "delta.patch"
     # The reviewer owns its config and index. Borrow immutable objects through host-owned
@@ -991,7 +1018,7 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
             from ouroboros.remote_workspace import mirror_seat_result  # a remote seat's host work comes home first
             returned = mirror_seat_result(data_root, task_id, area, evidence / "remote") if physical.get("remote") else {}
             if kind == "git_tree":
-                delta = _git_delta(area, source, evidence, gaps, marker.get("git"))
+                delta = _git_delta(area, source, evidence, gaps, marker)
             elif kind == "directory":
                 delta = _directory_delta(area, source, evidence, gaps)
             elif kind != "workspace":

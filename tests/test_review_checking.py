@@ -724,7 +724,8 @@ def test_a_written_copy_git_does_not_register_in_its_place_is_not_a_copy(author,
 @pytest.mark.skipif(sys.platform != "darwin", reason="only macOS keeps a folder's letters decomposed and lets Git compose them")
 @pytest.mark.parametrize("seat", ["run", "thread"])
 def test_a_copy_reaches_its_place_under_a_folder_whose_letters_are_spelled_in_two_signs(author, tmp_path, seat):
-    """Finder creates such names; Git writes the same folder's name composed, so the two links differ as text."""
+    """Finder creates such names; Git writes the same folder's name composed, so the two links differ as text. The copy is
+    still the one Git's entry names, so its reviewer's work is saved."""
     data = tmp_path / unicodedata.normalize("NFD", "Мой café") / "data"
     assert unicodedata.normalize("NFC", str(data)) != str(data)
     data.mkdir(parents=True)
@@ -737,6 +738,23 @@ def test_a_copy_reaches_its_place_under_a_folder_whose_letters_are_spelled_in_tw
     area = prepare()
     assert _git(area, "write-tree") == source["tree"] and (area / "f.txt").read_bytes() == b"A staged\n"
     assert not list(area.parent.parent.glob(".next-*")) and prepare() == area  # and the same seat finds it again
+    (area / "f.txt").write_bytes(b"edited\n")
+    receipt = rc._capture_locked(data, "task", "op-1", release=False)
+    assert (receipt["status"], receipt.get("changed")) == ("retained", ["M\tf.txt"])
+
+
+def test_the_marker_tells_of_rules_the_copys_own_file_no_longer_says(author, tmp_path):
+    """The marker says ``unconverted`` only of a copy no rule converted. A tree can have ``.gitattributes`` itself written
+    in another encoding: the checkout went by its rules, but Git cannot read them in the copy's file."""
+    data, told = tmp_path / "data", []
+    (tmp_path / "rules").write_bytes(b".gitattributes working-tree-encoding=UTF-16LE\nf.txt ident\n")
+    rules = _git(author, "hash-object", "-w", "--no-filters", str(tmp_path / "rules"))
+    for operation in ("op-1", "op-2"):
+        source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+        area = pathlib.Path(rc.prepare_seat_area(data, "task", operation, source))
+        told.append(json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["git"].get("unconverted"))
+        _git(author, "update-index", "--add", "--cacheinfo", f"100644,{rules},.gitattributes")
+    assert (area / ".gitattributes").read_bytes().startswith(".git".encode("utf-16-le")) and told[0] and told[1] is None
 
 
 @pytest.mark.parametrize("kind", ["git", "directory"])

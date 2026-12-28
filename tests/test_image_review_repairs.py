@@ -87,9 +87,7 @@ def _registered_query(tmp_path, monkeypatch, client, tool, raw, model, *, real_c
 
     # Keep the registered handler and its waitable wrapper. Only the child transport
     # seam is in-process, so the real LLMClient and task wait controller are exercised.
-    def child(**kwargs):
-        kwargs.pop("child_timeout")
-        kwargs.pop("subscription")
+    def child(*, child_timeout, subscription, child_end_ts=None, **kwargs):
         return client.vision_query(**kwargs)
 
     if not real_child:

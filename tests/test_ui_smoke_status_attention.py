@@ -5,7 +5,7 @@ import json
 import pytest
 
 from tests._room_browser_shared import open_empty_project
-from tests._task_map_shared import pick_on_map
+from tests._task_map_shared import pick_on_map, read_root
 from tests.ui_chat_viewport_smoke import _OBSERVE_STATE_READS, _wait_state_reads_quiescent, wait_drawer_closed
 
 pytest_plugins = ("tests.test_ui_smoke_playwright",)
@@ -280,7 +280,7 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         )
         parent.wait_for(state="visible", timeout=30_000)
         child.wait_for(state="attached", timeout=30_000)
-        pick_on_map(page, child_id, within=scope_selector)  # a helper is read under its root's map once picked there
+        pick_on_map(page, child_id, within=scope_selector)  # a helper is read on its root's map once picked there
         child.wait_for(state="visible", timeout=30_000)
         assert phase_text(parent) == "Working"
         assert phase_text(child) == "Working"
@@ -358,8 +358,8 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         wait_for_phase(page, scope_selector, continuing_root, "Done")
         assert parent.get_attribute("data-finished") == "1"
         assert phase_text(parent) == "Done"
-        # The reader's pick keeps the map open through the team's end (DESIGN §5): the settled team's fork stands beside
-        # its root and the helper is still read under it, with no new gesture.
+        # The reader's pick keeps the map open through the team's end (DESIGN §5): the settled team's fork stands in
+        # its root's card and the helper is still read there, with no new gesture.
         scope.locator(f'.chat-live-card[data-task-id="{continuing_root}"][data-task-map="fork"]').wait_for()
         assert child.is_visible()
         assert phase_text(child) == "Stopped"
@@ -422,8 +422,10 @@ def test_task_status_stays_factual_in_main_and_project_chat(
             for manufactured in ("Retry", "Resume", "Repair", "Reconnect", "Grant access"):
                 assert manufactured not in actions
 
-        task_ids = [continuing_root, child_id, failed_root]
-        assert_card_geometry(page, scope_selector, task_ids)
+        # The helper read in its root's place, then the root's own words.
+        assert_card_geometry(page, scope_selector, [child_id, failed_root])
+        read_root(parent)
+        assert_card_geometry(page, scope_selector, [continuing_root, failed_root])
 
     try:
         with sync_playwright() as pw:

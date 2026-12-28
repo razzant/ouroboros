@@ -14,7 +14,6 @@ test that must send nothing proves it sent nothing.
 from __future__ import annotations
 
 import json
-import threading
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -27,7 +26,7 @@ from ouroboros.delegate_custody_usage import run_names
 from ouroboros.workspace_preflight import SCRATCH_UNAVAILABLE
 from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture applies on import)
     _owned_gateway_uses_each_test_transport,
-    Engine, ENQUEUE_ERROR, LOOKUPS, _delegating, _held, _lost_start, _rows, _start, _sweep,
+    Engine, ENQUEUE_ERROR, LOOKUPS, _DecisionHeld, _delegating, _held, _lost_start, _rows, _short_lock_wait, _start, _sweep,
 )
 from tests._delegate_plan_shared import plan_setup  # noqa: F401  (fixture: a found agent start in a Git tree)
 from tests._review_session_route_shared import fake_route as _fake_route_fixture
@@ -598,40 +597,6 @@ def test_a_sweep_that_binds_the_job_while_its_start_waits_converges_with_the_sta
     assert len(engine.creates) == 1
 
 
-def _short_lock_wait(monkeypatch, bound=0.3):
-    """The actor decision lock's real O_EXCL file lock, its contention bound cut from 20 s for a fast test."""
-    from ouroboros import platform_layer
-
-    real = platform_layer.acquire_exclusive_file_lock
-
-    def acquire(path, *args, timeout_sec=4.0, **kwargs):
-        return real(path, *args, timeout_sec=min(float(timeout_sec), bound), **kwargs)
-    monkeypatch.setattr(platform_layer, "acquire_exclusive_file_lock", acquire)
-
-
-class _DecisionHeld:
-    """Another writer of the task still inside its decision, holding the real actor lock until released."""
-
-    def __init__(self, root, task_id):
-        self.root, self.task_id = root, task_id
-        self.held, self.release = threading.Event(), threading.Event()
-        self.thread = threading.Thread(target=self._hold, daemon=True)
-
-    def _hold(self):
-        with c.actor_decision_lock(self.root, self.task_id):
-            self.held.set()
-            self.release.wait(10)
-
-    def __enter__(self):
-        self.thread.start()
-        assert self.held.wait(5)
-        return self
-
-    def __exit__(self, *_exc):
-        self.release.set()
-        self.thread.join(10)
-
-
 @pytest.mark.parametrize("first", ["the_bound_row_settles", "the_in_session_cancel"])
 def test_a_start_whose_decision_lock_a_recovery_holds_publishes_no_rival_row(tmp_path, monkeypatch, first):
     """Recovery first: the periodic read binds the queued job's id and is still inside its decision when the
@@ -874,7 +839,7 @@ def test_retry_keeps_its_recorded_claim_acceptance_when_later_proof_is_unavailab
     from ouroboros import delegate_engine_claims as claims, execution_domain
     from ouroboros.delegate_invocation import RECEIPT
     from ouroboros.delegate_resume import UNREADABLE
-    from tests.test_delegate_engine_claims import ClaimEngine, _tool
+    from tests._claim_engine_shared import ClaimEngine, _tool
 
     registry, engine = _tool(tmp_path, monkeypatch)
     engine.create_result, engine.settle_result = "not_received", (503, {})
@@ -1630,7 +1595,7 @@ def test_only_the_starts_of_ended_reviews_are_asked_for_the_lightest_first(tmp_p
 
 def _claims_engine(root):
     """An engine that keeps start claims and, as the real one, answers a repeated issue with the same claim."""
-    from tests.test_delegate_engine_claims import BASE, ClaimEngine
+    from tests._claim_engine_shared import BASE, ClaimEngine
 
     class Repeating(ClaimEngine):
         def __call__(self, request):
@@ -1801,7 +1766,7 @@ def test_work_the_claim_names_after_a_not_found_is_bound(tmp_path, monkeypatch):
     ("paused", ""), ("issue_lost", ""), ("settlement_lost", ""), ("sealed_but_unheard", "")])
 def test_a_start_its_engine_cannot_decide_stays_unknown(tmp_path, monkeypatch, case, reason):
     """Only the store it was recorded for, by a settled claim, closes it. The engine's own "no" is kept like any answer; a
-    transport fault or a closed Pause is not, and the next pass gets the same claim and its decision."""
+    transport fault or a closed Pause is not, and a later pass gets the claim and its decision."""
     from ouroboros import delegate_engine_claims as claims
 
     engine = _claims_engine(tmp_path)
@@ -1838,7 +1803,7 @@ def test_a_start_its_engine_cannot_decide_stays_unknown(tmp_path, monkeypatch, c
         assert (row.get("start_lookup") or {}).get("reason", "") == reason and len(engine.lookups) == (1 if reason else 2)
         assert _rows(tmp_path, c.START_FAILED, "left") == [] and engine.creates == []
         assert any(claim["sealed"] for claim in engine.pending.values()) is (case == "sealed_but_unheard")
-        if case in ("keeps_no_claims", "another_store", "another_computer", "registered_folder"):
+        if case in ("keeps_no_claims", "another_store", "another_computer", "registered_folder", "paused"):
             assert engine.claim_requests == [], "none of them is asked for a claim"
     engine.settle_result = None
     if not reason:
