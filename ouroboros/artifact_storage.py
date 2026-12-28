@@ -92,7 +92,7 @@ def share_identical(path: pathlib.Path, identity: Dict[str, Any], candidates: It
                     staging: pathlib.Path) -> bool:
     """Put a clone of an equal file in the place of PATH, whose measured ``size`` and ``sha256`` are IDENTITY: two results
     with the same bytes then take the disk once, and each keeps a whole file of its own, to change or remove alone. The
-    first candidate of that size is the one compared. Its clone waits in STAGING, a swept folder of the same volume where
+    first candidate of that size is the one compared (never one that is still uncompressed where PATH is not). Its clone waits in STAGING, a swept folder of the same volume where
     nobody looks for results, until its own bytes were read against IDENTITY. PATH stays as it was written under
     ``FLOOR_BYTES``, on a volume that makes no clones and on any refusal."""
     if identity["size"] < FLOOR_BYTES:
@@ -102,7 +102,8 @@ def share_identical(path: pathlib.Path, identity: Dict[str, Any], candidates: It
             found = candidate.lstat()
         except OSError:
             continue
-        if stat.S_ISREG(found.st_mode) and found.st_size == identity["size"]:
+        if (stat.S_ISREG(found.st_mode) and found.st_size == identity["size"]
+                and (is_compressed(found) or not is_compressed(path.lstat()))):
             break
     else:
         return False

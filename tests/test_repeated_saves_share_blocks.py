@@ -68,10 +68,13 @@ def room(tmp_path, monkeypatch):
 def test_a_repeated_save_takes_the_disk_once_and_each_result_stays_whole(room):
     first = room.work("first")
     assert room.cloned == []
+    for path in first.values():
+        path.chmod(0o600)
     second = room.work("second")
     helper = room.work("helper", parent_task_id="second", root_task_id="second", delegation_role="subagent")
     assert {name for name, _file in room.cloned} == {"first", "second"} and len(room.cloned) == 4
     assert room.inodes == {path.lstat().st_ino for files in (second, helper) for path in files.values()}  # each took its place
+    assert {path.stat().st_mode & 0o777 for path in second.values()} == {(room.repo / "note.txt").stat().st_mode & 0o777}
     for kind in ("workspace_patch", "workspace_file_outputs"):
         assert len({files[kind].read_bytes() for files in (first, second, helper)}) == 1
         if sys.platform == "darwin":
@@ -89,9 +92,27 @@ def test_a_repeated_save_takes_the_disk_once_and_each_result_stays_whole(room):
     assert room.leftovers() == []
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="only macOS both compresses and clones")
+def test_a_patch_that_is_not_compressed_yet_never_replaces_a_compressed_one(room):
+    first = room.work("first")["workspace_patch"]
+    first.write_bytes(first.read_bytes())  # as another work's patch lies between its writing and its compression
+    second = room.work("second")["workspace_patch"]
+    assert artifact_storage.is_compressed(second.lstat()) and not artifact_storage.is_compressed(first.lstat())
+    assert room.work("third")["workspace_patch"].lstat().st_ino in room.inodes  # of the compressed one, past the other
+
+
+def test_a_small_patch_is_not_worth_a_copy(room):
+    (room.repo / "note.txt").write_bytes(b"short\n")
+    (room.repo / "shot.png").unlink()
+    room.work("first")
+    room.work("second")
+    assert room.cloned == []
+
+
 def test_only_equal_bytes_of_the_same_project_are_shared(room):
     for path in room.work("first").values():  # the same names and sizes, other bytes
         path.write_bytes(path.read_bytes()[:-1] + b"?")
+        artifact_storage.compress_in_place(path)  # a patch stands compressed there, where the system can
     room.work("elsewhere", project_id="other")
     second = room.work("second")
     assert {name for name, _file in room.cloned} == {"first"} and len(room.cloned) == 2  # tried by size, refused by its bytes

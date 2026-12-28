@@ -426,6 +426,9 @@ def _capture_file_results(root, base_ref, artifact_dir, file_baseline, output_pa
     return outputs, retained, changes
 
 
+_EARLIER_WORKS = 500  # how far back one save looks, at some 70 µs a work; in a busy week the equal file lay 110 back at most
+
+
 def share_earlier_saves(root, task, rows):
     """Every work of a Project saves what its folder holds beyond the commit, so a later one often writes the very patch
     or ZIP of an earlier one. That file becomes a clone of the earlier (``artifact_storage.share_identical``): the disk
@@ -439,7 +442,7 @@ def share_earlier_saves(root, task, rows):
         return
     try:
         results = task_artifact_dir_path(root, str(task["id"])).parent
-        works = newest_ids(root, where="project_id=?", params=(str(task["project_id"]),))
+        works = newest_ids(root, _EARLIER_WORKS, where="project_id=?", params=(str(task["project_id"]),))
         for row in files:
             path = Path(row["path"])
             earlier = (results / work / row["name"] for work in works)
