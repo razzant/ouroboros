@@ -455,23 +455,20 @@ test('a late status settle invalidates preview on model/account facts, not times
 // A typed completion failure.
 // ---------------------------------------------------------------------------
 
-test('a typed refusal keeps its real reason and offers the escape it was given', () => {
+test('a typed refusal keeps its real reason beside the constant sentence', () => {
     const error = new Error('The agent accounts were connected, but their models could not be verified right now, so nothing was saved.');
     error.code = 'daemon_unavailable';
     error.detail = 'The agent engine is unreachable (connect_failed: boom)';
-    error.canSkip = true;
 
     const notice = completionFailureNotice(error);
     assert.equal(notice.code, 'daemon_unavailable');
-    assert.equal(notice.canSkip, true);
     // BOTH halves reach the owner: the constant sentence AND the engine's own.
     assert.match(notice.text, /could not be verified/);
     assert.match(notice.text, /connect_failed: boom/);
 });
 
-test('an untyped failure is not dressed up as a skippable preset problem', () => {
+test('an untyped failure is said as it is', () => {
     const notice = completionFailureNotice(new Error('HTTP 500'));
-    assert.equal(notice.canSkip, false);
     assert.equal(notice.saved, false);
     assert.equal(notice.text, 'HTTP 500');
 });
@@ -485,8 +482,8 @@ test('setup sends the access level and a limit only when this page changed them,
 
 test('a 503 settings_save_timeout is read as UNKNOWN, never as "nothing was saved"', () => {
     // The shared bounded writer answers `saved: null` when the save body outlives
-    // its bound: the bytes may already be on disk. Collapsing null to false used
-    // to offer the skip (a second write) over a transaction that may have landed.
+    // its bound: the bytes may already be on disk. Collapsing null to false would
+    // offer a second write over a transaction that may have landed.
     const read = readCompletionAnswer({
         status: 503, ok: false, parsed: true,
         data: { error: 'the settings save is still running in the server', code: 'settings_save_timeout', saved: null, can_skip: true },
@@ -495,7 +492,6 @@ test('a 503 settings_save_timeout is read as UNKNOWN, never as "nothing was save
     const notice = completionFailureNotice(read.failure);
     assert.equal(notice.saved, null);
     assert.equal(notice.saveUnknown, true);
-    assert.equal(notice.canSkip, false);
     assert.match(notice.text, /still running in the server/);
     assert.match(notice.text, /unknown/);
     assert.match(notice.text, /Check status/);
@@ -513,16 +509,12 @@ test('a failure AFTER the bytes reached disk never claims nothing was saved', ()
     const error = new Error('Onboarding completion failed.');
     error.saved = true;
     error.stage = 'supervisor_start';
-    error.canSkip = true;
 
     const notice = completionFailureNotice(error);
     assert.equal(notice.saved, true);
     assert.match(notice.text, /settings WERE written/i);
     assert.match(notice.text, /supervisor_start/);
     assert.doesNotMatch(notice.text, /nothing was saved/i);
-    // And the escape hatch is withdrawn: with bytes on disk, "go on without
-    // helpers" would be a SECOND write, not an alternative to the first.
-    assert.equal(notice.canSkip, false);
 
     // The `stage` above was hand-built, so it proved the PROSE and not the
     // reader. This is the envelope `post_commit_failure_response` really sends

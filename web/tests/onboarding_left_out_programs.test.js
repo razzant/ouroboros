@@ -321,10 +321,11 @@ test('while Start is saving nothing is taken back under it, and what is read mea
     assert.equal(page.over()[0][0], 'Claude Code and Cursor listed no models.', 'refused, it can be taken back again');
 });
 
-test('the outcome of a save comes before an older question: saved, or unknown with Check status', async (t) => {
+test('the outcome of a save comes before an older question, and no way on is offered over a save that may stand', async (t) => {
+    const more = { can_skip: true, can_exclude: true, programs: [program('cursor')] };  // whatever else the answer names
     for (const [answer, said, foot] of [
-        [{ status: 500, body: { error: 'The supervisor did not start.', saved: true, post_commit_failed: 'supervisor start' } }, /Your settings WERE written/, FOOT],
-        [{ status: 503, body: { error: 'No answer in time.', code: 'settings_save_timeout', saved: null } }, /The save result is unknown/, ['back-btn', 'next-btn', 'check-save-btn']]]) {
+        [{ status: 500, body: { ...more, error: 'The supervisor did not start.', saved: true, post_commit_failed: 'supervisor start' } }, /Your settings WERE written/, FOOT],
+        [{ status: 503, body: { ...more, error: 'No answer in time.', code: 'settings_save_timeout', saved: null } }, /The save result is unknown/, ['back-btn', 'next-btn', 'check-save-btn']]]) {
         await t.test(String(said), async (sub) => {
             const at = engine({ trouble: {} }), page = await atReview(sub, at);
             let land;

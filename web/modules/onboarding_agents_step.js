@@ -296,14 +296,13 @@ export async function readCompletionAttempt(attemptId, fetchImpl = fetch) {
 }
 
 export function completionFailureNotice(error) {
-    // What the wizard SHOWS when completion did not succeed, and whether the finish-without-agent-defaults escape is
-    // genuinely on offer. A typed refusal (engine unreachable, no seat satisfying a live model id, an install that
-    // stopped being first-run) carries its own sentence in `detail`, and collapsing it into one generic "failed to
-    // save" would leave the owner with a wizard that will not finish and no way to know why.
+    // What the wizard SHOWS when completion did not succeed. A typed refusal (engine unreachable, no seat satisfying a
+    // live model id, an install that stopped being first-run) carries its own sentence in `detail`, and collapsing it
+    // into one generic "failed to save" would leave the owner with a wizard that will not finish and no way to know why.
     //
-    // `saved` is read HONESTLY: a refusal persisted nothing and a post-commit failure did persist, so the escape hatch
-    // is offered only when nothing is on disk. `saved === null` is the third state (503 `settings_save_timeout`, or an
-    // answer that never arrived or was not the endpoint's): the wizard offers "Check status" there rather than a retry — a second write over an unknown first is what it forbids.
+    // `saved` is read HONESTLY: a refusal persisted nothing and a post-commit failure did persist. `saved === null` is
+    // the third state (503 `settings_save_timeout`, or an answer that never arrived or was not the endpoint's): the wizard
+    // offers "Check status" there rather than a retry — a second write over an unknown first is what it forbids.
     const message = String(error?.message || error || tx('Failed to save onboarding settings.'));
     const detail = String(error?.detail || '').trim();
     const saved = error?.saved === null ? null : Boolean(error?.saved);
@@ -319,7 +318,6 @@ export function completionFailureNotice(error) {
         code: String(error?.code || ''),
         saved,
         saveUnknown: saved === null,
-        canSkip: Boolean(error?.canSkip) && saved === false,
         text: saidMetaParts(parts, ' — '),
         authored: parts.filter((part) => typeof part === 'string' || part.raw).length < 2,  // the server's sentence alone
     };
