@@ -9,10 +9,9 @@ from ouroboros.llm_attempt import PhysicalDispatchInterrupted
 from ouroboros.model_wait import ModelWaitInterrupted, task_model_wait_scope
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
 from ouroboros.task_results import write_task_result
-from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
+from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, owner_stop_control_id
 from tests._usage_store_testing import ledger_rows
-from tests.test_billing_authority_unavailable import _loop_driver
-
+from tests.test_billing_authority_unavailable import _loop_driver, _run, _task_scope
 
 
 @pytest.mark.parametrize("stop,pooled", [(False, False), (True, False), (True, True)])
@@ -88,6 +87,82 @@ def test_tool_gate_after_response_keeps_original_stop_without_another_send(tmp_p
         assert not any("read once" in str(row) or "Completed." in str(row) for row in outputs)
     attempts = {row["attempt_id"] for row in ledger_rows(tmp_path) if row.get("kind") == "attempt"}
     assert len(attempts) == len(sends)  # original settled sends remain; no replacement generation
+
+
+@pytest.mark.parametrize("wrap_up", [False, True], ids=["store-free-again", "owner-says-wrap-up"])
+def test_a_batch_cut_by_a_busy_store_goes_on_and_a_wrap_up_met_meanwhile_ends_the_work(tmp_path, monkeypatch, wrap_up):
+    """The wait after the closed batch hears the owner: its terminal is the loop's, never one more ordinary round."""
+    tid = "author"
+    write_task_result(tmp_path, tid, "running", root_task_id=tid)
+    loop, registry, rounds = _loop_driver(tmp_path, monkeypatch, tid)
+
+    def model(call):
+        rounds.append("ordinary")
+        assert len(rounds) <= (1 if wrap_up else 2), "an ordinary round after the owner's last turn"
+        content = None if len(rounds) == 1 else "Went on."
+        calls = [{"id": "read-1", "type": "function", "function": {"name": "knowledge_read", "arguments": "{}"}}]
+        return {"role": "assistant", "content": content, **({"tool_calls": calls} if len(rounds) == 1 else {})}, 0.0, (
+            call.active_context_mode)
+
+    def refused(*_args, **_kwargs):
+        raise ModelWaitInterrupted("owner_launch_authority_unavailable", role="safety")
+
+    save = loop.working_checkpoint.save_or_log
+
+    def closed_batch(ctx, boundary, *args, **kwargs):
+        if wrap_up and boundary == "post_batch" and not cancel_intents.active_intent(tmp_path, tid):
+            cancel_intents.request_cancel(tmp_path, tid, requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
+            assert owner_mailbox.write_owner_message(
+                tmp_path, REASON_OWNER_REQUESTED_FINALIZATION, tid, kind=owner_mailbox.KIND_FINALIZE_NOW,
+                msg_id=owner_stop_control_id(cancel_intents.active_intent(tmp_path, tid)))
+        return save(ctx, boundary, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "_call_round_model", model)
+    monkeypatch.setattr(loop, "_forced_final_answer",
+                        lambda ctx, **_kw: (rounds.append("last"), ("Wrapped up.", ctx.accumulated_usage, {}))[1])
+    monkeypatch.setattr(loop.working_checkpoint, "save_or_log", closed_batch)
+    monkeypatch.setattr(registry, "execute_result", refused)
+    with (ua.usage_scope(_task_scope(tmp_path, tid, tid)),
+          task_model_wait_scope(task={"id": tid, "_attempt": 1}, drive_root=tmp_path, event_queue=None,
+                                worker_slot_held=False) as owner):
+        registry._ctx.model_wait_context, owner.tool_context = owner, registry._ctx
+        text = _run(loop, registry, tmp_path, tid)[0]
+    assert (text, rounds) == (("Wrapped up.", ["ordinary", "last"]) if wrap_up else ("Went on.", ["ordinary", "ordinary"]))
+
+
+@pytest.mark.parametrize("began", [False, True], ids=["before-the-handler", "inside-the-handler"])
+def test_a_tool_whose_own_model_call_was_refused_says_whether_its_handler_had_started(tmp_path, monkeypatch, began):
+    """Its author decides by this line whether a message may have left and must not be sent again."""
+    tid = "author"
+    write_task_result(tmp_path, tid, "running", root_task_id=tid)
+    loop, registry, _ = _loop_driver(tmp_path, monkeypatch, tid)
+    seen = []
+
+    def refused(*_args, **_kwargs):
+        raise ModelWaitInterrupted("owner_launch_authority_unavailable", role="safety")
+
+    if began:
+        registry.override_handler("knowledge_read", refused)
+    else:
+        monkeypatch.setattr("ouroboros.tools.registry_core.check_safety", refused, raising=False)
+        monkeypatch.setattr("ouroboros.safety.check_safety", refused)
+
+    def model(call):
+        seen.append([dict(row) for row in call.messages])
+        content = None if len(seen) == 1 else "Read it."
+        calls = [{"id": "read-1", "type": "function", "function": {
+            "name": "knowledge_read", "arguments": '{"topic":"fixture"}'}}]
+        return {"role": "assistant", "content": content, **({"tool_calls": calls} if len(seen) == 1 else {})}, 0.0, (
+            call.active_context_mode)
+
+    monkeypatch.setattr(loop, "_call_round_model", model)
+    with (ua.usage_scope(_task_scope(tmp_path, tid, tid)),
+          task_model_wait_scope(task={"id": tid, "_attempt": 1}, drive_root=tmp_path, event_queue=None,
+                                worker_slot_held=False) as owner):
+        registry._ctx.model_wait_context, owner.tool_context = owner, registry._ctx
+        assert _run(loop, registry, tmp_path, tid)[0] == "Read it."
+    line, = [row["content"] for row in seen[1] if row.get("tool_call_id") == "read-1"]
+    assert ("NOT STARTED" in str(line)) is not began and ("may have happened" in str(line)) is began, line
 
 
 @pytest.mark.parametrize("kind", ["generic", "lookalike", "already_routed"])

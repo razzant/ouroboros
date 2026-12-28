@@ -1936,7 +1936,9 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   - The same `capacity` answer, at every version, means that this connector already runs as many
     turns as the Host's door lets in (`OUROBOROS_PRESENCE_MAX_ACTIVE`, at least five), or that
     another writer holds the Host's store at this moment. It is a lack of room, not a failure of
-    the event: do not count it as an attempt or lengthen that conversation's pause.
+    the event: do not count it as an attempt or lengthen that conversation's pause. A held store
+    can also hide the answer of a turn that has started, so conclude nothing about the turn: the
+    same event sent again joins it or gets its saved outcome.
 - **Interrupted turn.** If a carrier ends before answering (Stop, crash or pool stop), expect
   HTTP 503 `{ok: false, error, code: "presence_turn_interrupted", disposition: "retry"}`.
   If the turn cannot start (including before pool startup or after a whole-table stop), expect

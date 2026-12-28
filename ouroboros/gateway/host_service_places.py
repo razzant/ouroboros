@@ -276,7 +276,7 @@ def presence_wake(ctx: Any, skill_name: str, admission: Any, event: Any, event_p
     )
     if execution is None:
         raise PresenceIntakeRefused("too many in-flight presence requests", 429, "presence_capacity_full",
-                                    field="capacity", retry_after=CAPACITY_RETRY_SEC)
+                                    field="capacity", retry_after=CAPACITY_RETRY_SEC, attachment_manifest=[])
     return None, execution
 
 
@@ -327,6 +327,17 @@ def _presence_error(message: str, status: int, code: str, disposition: str, **fa
         log.info("Presence door: %s (%s), retry_after=%s", code, status, facts.get("retry_after"))
     return JSONResponse({"ok": False, "error": message, "code": code,
                          "disposition": disposition, **facts}, status_code=status)
+
+
+def _store_held(exc: BaseException | None) -> JSONResponse | None:
+    """The answer while another writer holds a store: no room this moment, not a failure of the event. It says nothing
+    about the turn; the same event sent again finds whatever was saved or started. None for any other cause."""
+    from ouroboros.presence_carrier import CAPACITY_RETRY_SEC
+
+    if not isinstance(exc, store.StoreBusy) or exc.reason != "contention":
+        return None
+    return _presence_error(str(exc), 429, "presence_capacity_full", "retry", field="capacity",
+                           retry_after=CAPACITY_RETRY_SEC, attachment_manifest=[])
 
 
 async def _unofficial_owner_bot(ctx: "host.HostServiceContext", admission: Any, token_payload: Any, *,
@@ -515,7 +526,6 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
         return _presence_error("the task store is importing; retry shortly", 503, "migrating", "retry")
     from ouroboros.places import PlaceError
     from ouroboros.presence_admission import PresenceAdmissionError, WakeImportPending
-    from ouroboros.presence_carrier import CAPACITY_RETRY_SEC
     from ouroboros.presence_continuation import continuation_version
     from ouroboros.presence_events import (
         PresenceEventInvalid,
@@ -601,8 +611,9 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
     except WakeImportPending as exc:
         return _presence_error(str(exc), 429, exc.code, "retry", retry_after=exc.retry_after)
     except (PresenceAdmissionError, PresenceTurnError) as exc:
-        return _presence_exception(exc, 403 if exc.code == "presence_origin_mismatch"
-                                   else 429 if exc.code in {"presence_capacity_full", WakeImportPending.code} else 409)
+        return _store_held(exc.__cause__) or _presence_exception(
+            exc, 403 if exc.code == "presence_origin_mismatch"
+            else 429 if exc.code in {"presence_capacity_full", WakeImportPending.code} else 409)
     except PresenceTurnNotStarted as exc:
         return _presence_error(str(exc), 503, "presence_turn_not_started", "retry")
     except PresenceTurnInterrupted as exc:  # its carrier ended unreported: the resend reads the durable row
@@ -612,11 +623,7 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
     except PlaceError as exc:  # a place read after capture (attention's current choices) answers as admission's does
         return _presence_exception(exc, 409)
     except store.StoreBusy as exc:
-        if exc.reason != "contention":
-            return _presence_error(str(exc), 500, "presence_turn_unavailable", "retry")
-        # Another writer holds a store: no room this moment, and the resend finds what was saved.
-        return _presence_error(str(exc), 429, "presence_capacity_full", "retry", field="capacity",
-                               retry_after=CAPACITY_RETRY_SEC)
+        return _store_held(exc) or _presence_error(str(exc), 500, "presence_turn_unavailable", "retry")
     except ValueError as exc:
         return _presence_error(str(exc), 400, "presence_payload_invalid", "rejected")
     except Exception as exc:

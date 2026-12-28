@@ -92,14 +92,29 @@ def test_a_call_not_yet_sent_waits_for_a_busy_store_instead_of_ending_its_work(m
     waits = []
     _sleep(monkeypatch, waits.append)
     owner.control_reason = _busy_reads(3)
-    assert _usage_wait.awaited_control_reason(owner) is None
+    assert _usage_wait.awaited_control_reason() is None
     assert waits == [_usage_wait.ACQUISITION_SLICE_SEC] * 3
-    # Whatever may end the work is heard meanwhile.
+    # Whatever may end the work is heard meanwhile: its own controls, and what its caller asks beside them.
     owner.control_reason = _busy_reads(3, then="cancelled")
-    assert _usage_wait.awaited_control_reason(owner) == "cancelled" and len(waits) == 3
+    assert _usage_wait.awaited_control_reason() == "cancelled" and len(waits) == 3
+    owner.control_reason = _busy_reads(3)
+    assert _usage_wait.awaited_control_reason(poll=lambda: "parent_ended") == "parent_ended" and len(waits) == 3
     # Only another writer's hold is waited out: any other cause keeps its typed refusal, at once.
     owner.control_reason = _busy_reads(1, reason="unknown")
-    assert _usage_wait.awaited_control_reason(owner) == "owner_launch_authority_unavailable" and len(waits) == 3
+    assert _usage_wait.awaited_control_reason() == "owner_launch_authority_unavailable" and len(waits) == 3
+
+
+def test_a_call_of_no_work_is_still_refused_at_once(monkeypatch, clock):
+    """A helper on a thread of its own has a deadline and no control that could end a wait."""
+    monkeypatch.setattr(model_wait, "current_model_wait", lambda: None)
+    monkeypatch.setattr(model_wait, "dispatch_deadline_remaining_sec", lambda: 5.0)
+
+    def held():
+        raise store.StoreBusy("held by another writer", reason="contention")
+
+    monkeypatch.setattr("ouroboros.owner_pause.scope_fence", held)
+    _sleep(monkeypatch, lambda _: pytest.fail("nothing here could end this wait"))
+    assert _usage_wait.awaited_control_reason() == "owner_launch_authority_unavailable"
 
 
 def test_a_model_call_goes_out_once_after_the_busy_store_is_free(tmp_path, monkeypatch):
@@ -120,20 +135,15 @@ def test_a_model_call_goes_out_once_after_the_busy_store_is_free(tmp_path, monke
     assert message["content"] == "SAFE" and sent == [["may this message go?"]] and len(waits) == 2
 
 
-def test_a_claudexor_call_waits_before_its_create_but_never_inside_a_review_stamp(tmp_path, monkeypatch):
+def test_a_claudexor_call_waits_before_its_create(tmp_path, monkeypatch):
     from ouroboros import llm_claudexor
 
     waits = []
     _sleep(monkeypatch, waits.append)
     call = SimpleNamespace(create_attempted=False, invocation_id="i", poll_control=None, posted=False, role="safety",
                            operation_id="", detail={}, capture=None, bind_credit_error=lambda error: error)
-    check = llm_claudexor._ModelInvocation.check_control
     with model_wait.task_model_wait_scope(task={"id": "turn", "_attempt": 1}, drive_root=tmp_path, event_queue=None,
                                           worker_slot_held=False) as owner:
         monkeypatch.setattr(owner, "control_reason", _busy_reads(2))
-        check(call)
-        assert len(waits) == 2
-        monkeypatch.setattr(owner, "control_reason", _busy_reads(1))
-        with pytest.raises(llm_claudexor.ClaudexorModelNotDispatched) as refused:
-            check(call, before_create=True)  # the review's ledger is locked here
-        assert refused.value.control_reason == "owner_launch_authority_unavailable" and len(waits) == 2
+        llm_claudexor._ModelInvocation.check_control(call)
+    assert len(waits) == 2

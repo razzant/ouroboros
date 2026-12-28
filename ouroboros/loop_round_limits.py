@@ -1044,8 +1044,8 @@ def _handle_model_wait_control(
         from ouroboros.compatible_profiles import drain_owed_custody; drain_owed_custody()
         return None  # a refused call's wait or a granted repeat yielded; the next drain applies the primary or the words
     if reason == "owner_launch_authority_unavailable":
-        # Met inside a tool batch (``post_batch``) the wait ends at that batch's own closed results: no call of it runs
-        # again by itself, its author reads which one did not start.
+        # Met inside a tool batch (``post_batch``), the work goes on from that batch's closed results: no call of it runs
+        # again by itself, and its author reads of each whether it had started.
         # Only the positively unsent handoff waits, and only on positive lock contention;
         # sent effects never retry. Reuse this task's live stack and control/deadline
         # checks, no scheduler. Any other physical cause (permission, identity, kernel)

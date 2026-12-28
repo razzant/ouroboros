@@ -306,9 +306,9 @@ async def admit_configured_gate(drive_root: Path, conversation_key: str, *, wait
         return await gate.admit(conversation_key)
     lease, busy = gate.try_admit(conversation_key)
     if lease is None:
-        error = PresenceTurnError("presence_capacity_full", busy, disposition="retry")
-        error.retry_after = 1 if busy == "conversation" else 5
-        raise error
+        from ouroboros.presence_carrier import capacity_full
+
+        raise capacity_full(busy)
     return lease
 
 

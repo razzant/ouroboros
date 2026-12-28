@@ -353,9 +353,9 @@ def _finish_tool_tail(limit_ctx, tools, emit_progress, *budget):
 
 
 def _dispatch_tool_batch(limit: _RoundLimitContext, tools: ToolRegistry, tool_calls: list,
-                         executor: StatefulToolExecutor, transport_wait: Any, ended_by: Any = None) -> None:
+                         executor: StatefulToolExecutor, transport_wait: Any, ended_by: Any = None) -> Optional[tuple]:
     """Run the batch (``ended_by``: a control met before it closes it unstarted); a typed park keeps its closed
-    results, and a warm return rejoins the tail."""
+    results, and a warm return rejoins the tail. A control that ends the work there returns its terminal."""
     try:
         handle_tool_calls(
             tool_calls, tools, limit.drive_logs, limit.task_id, executor,
@@ -371,7 +371,7 @@ def _dispatch_tool_batch(limit: _RoundLimitContext, tools: ToolRegistry, tool_ca
             raise
         # Call IDs are closed. Save this batch on the selected rail or wait out a busy
         # store, never retry a tool's work as if Main were still before its own model send.
-        _handle_model_wait_control(limit, error, transport_episode=transport_wait, post_batch=True)
+        return _handle_model_wait_control(limit, error, transport_episode=transport_wait, post_batch=True)
 
 
 # D18a: `context_fit` owns the transcript seal; re-exported here because the
@@ -1313,9 +1313,10 @@ def run_llm_loop(
             append_ordinary_tool_reply(ctx, messages, msg)
             limit_ctx.budget_tail = "tool"
             working_checkpoint.save_before_effects(limit_ctx)  # no tool starts over an unsaved batch
-            show_round(limit_ctx, content, msg, emit_progress, transport_wait=transport_wait, emit=_emit_round_progress,
-                       batch=functools.partial(_dispatch_tool_batch, limit_ctx, tools, tool_calls, stateful_executor,
-                                               transport_wait))  # a control its optional repair met: the batch unstarted
+            if ended := show_round(limit_ctx, content, msg, emit_progress, transport_wait=transport_wait, emit=_emit_round_progress,
+                                   batch=functools.partial(_dispatch_tool_batch, limit_ctx, tools, tool_calls, stateful_executor,
+                                                           transport_wait)):  # its optional repair's control: the batch unstarted
+                return _forced_end(limit_ctx, ended)
             round_starts(ctx)  # the next round's preparation starts at this batch's end
             working_checkpoint.save_or_log(limit_ctx, "post_batch")  # BEFORE any owner-wait park
             stopped = finish_completed_stop(tools, limit_ctx, emit_progress, budget_remaining_usd, cost_ceiling)

@@ -155,7 +155,7 @@ def _error_from_payload(payload: Mapping[str, Any]) -> BaseException:
 CAPACITY_RETRY_SEC = 5  # when a transport asks again after "no room for another turn", at the gate and at the Host's door
 
 
-def _capacity_full(busy: str) -> PresenceTurnError:
+def capacity_full(busy: str) -> PresenceTurnError:
     """Version 2's typed refusal of a busy gate: the busy resource named; a conversation retries after 1 s,
     the active-turn cap after ``CAPACITY_RETRY_SEC``."""
     error = PresenceTurnError("presence_capacity_full", busy, disposition="retry")
@@ -232,7 +232,7 @@ def dispatch_presence_turn(execution: PresenceTurnExecution, *, drive_root: Path
         # spare claimed, no carrier spawned): one non-blocking pass of the carrier's own acquisition, released.
         probe, busy = _configured_gate(Path(drive_root)).try_admit(event.conversation_key)
         if probe is None:
-            raise _capacity_full(busy)
+            raise capacity_full(busy)
         probe.release()
     task = presence_seed_task(admission=admission, event=event, skill_name=skill_name, event_payload=event_payload,
                               staged_files=staged_files, gate_wait=gate_wait)
@@ -369,7 +369,7 @@ def carry_presence_turn(task: dict[str, Any], out_q: Any, repo_dir: Any, drive_r
         else:  # version 2 never waits: a slot taken since the Host's probe is the same typed refusal
             lease, busy = gate.try_admit(event.conversation_key)
             if lease is None:
-                raise _capacity_full(busy)
+                raise capacity_full(busy)
         lease.execution = FrameExecution(turn_id, out_q, frame_owner)
         try:
             def factory(**kwargs):

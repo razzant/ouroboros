@@ -449,12 +449,14 @@ def test_preparing_originals_stops_before_the_next_read_or_publishing_the_projec
 @pytest.mark.parametrize("phase", ["between-catalog-reads", "at-cutoff-after-catalog-timeout", "busy-catalog-control"])
 def test_inline_catalog_reads_hear_pause_without_the_main_loop(live_wait, monkeypatch, phase):
     from datetime import datetime, timezone
-    from ouroboros import deadline_utils
+    from ouroboros import deadline_utils, queue_observation
     from ouroboros.store import StoreBusy
 
     root, gateway, *_ = live_wait
     serve(gateway)
     expires = phase == "at-cutoff-after-catalog-timeout"
+    waits = []
+    monkeypatch.setattr(queue_observation, "_sleep", waits.append)
     answer, now = gateway._request, [100.0]
     clock = SimpleNamespace(monotonic=lambda: now[0])
     for module in (transport, inputs):
@@ -464,7 +466,7 @@ def test_inline_catalog_reads_hear_pause_without_the_main_loop(live_wait, monkey
     def fence():
         if now[0] == 100:
             return {}
-        if phase == "busy-catalog-control":
+        if phase == "busy-catalog-control" and len(waits) < 2:  # another writer holds the store: waited out, then Pause is read
             raise StoreBusy("control lookup failed after reading the source catalog", reason="contention")
         return {"state": "requested"}
 
@@ -486,7 +488,7 @@ def test_inline_catalog_reads_hear_pause_without_the_main_loop(live_wait, monkey
             deadline_utils.caller_calendar_scope(105, dispatch_only=True):
         with pytest.raises(transport.ClaudexorModelNotDispatched) as ended:
             transport.observe_inline_inputs(route)
-    assert ended.value.control_reason == ("owner_launch_authority_unavailable" if phase == "busy-catalog-control" else "owner_pause")
+    assert ended.value.control_reason == "owner_pause" and len(waits) == (2 if phase == "busy-catalog-control" else 0)
     assert gateway.queries == ([S, M] if expires else [S])
     assert not gateway.uploads and not gateway.creates and ledger_rows(root) == []
 

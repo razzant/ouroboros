@@ -280,8 +280,8 @@ def held(event, step):
 
 
 def post(h, number, text="hello", *, facts=("mention",), version=2, room="r", actor="person", order=None,
-         conversation=None, message=None, staged=None):
-    body = {"event": {
+         conversation=None, message=None, staged=None, extra=None):
+    body = {**(extra or {}), "event": {
         "source_event_id": f"chat:a:{number}", "provider": "chat", "account_id": "a", "conversation_id": room,
         "thread_id": "", "conversation_key": "ignored", "actor": {"platform_actor_id": actor, "username": actor},
         "conversation": conversation or {},
@@ -594,7 +594,8 @@ def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch, c
     assert settled(h, turn_ref(h, 2))["text"] == "Second."
 
 
-NO_ROOM = {"ok": False, "code": "presence_capacity_full", "disposition": "retry", "field": "capacity", "retry_after": 5}
+NO_ROOM = {"ok": False, "code": "presence_capacity_full", "disposition": "retry", "field": "capacity", "retry_after": 5,
+           "attachment_manifest": []}
 
 
 @pytest.mark.parametrize("setting,door", [("1", 5), ("8", 8)])
@@ -638,6 +639,40 @@ def test_a_store_held_by_another_writer_is_no_room_this_moment_and_the_same_even
     h.script = [finish_call("Answer.")]
     assert post(h, 1).json()["status"] == "continuing"
     assert settled(h, turn_ref(h, 1))["text"] == "Answer." and len(h.agents) == 1
+
+
+@pytest.mark.parametrize("where", ["recording", "reading-the-turn", "answering"])
+def test_wherever_the_store_is_held_the_door_says_no_room_and_the_event_gets_its_one_turn(v2, monkeypatch, where):
+    """The two hottest reads of the door typed the held store as a refusal of the event (409), and an answer already
+    earned was lost behind a 500."""
+    from ouroboros import dialogue_store, presence_continuation, task_results
+    from ouroboros.store import StoreBusy
+
+    h, held_once = v2, []
+
+    def holding(module, name, only=lambda *_a: True):
+        real = getattr(module, name)
+
+        def call(*args, **kwargs):
+            if not held_once and only(*args):
+                held_once.append(name)
+                raise StoreBusy("database is locked", reason="contention")
+            return real(*args, **kwargs)
+        monkeypatch.setattr(module, name, call)
+
+    if where == "recording":
+        holding(dialogue_store, "append", lambda _root, stream, *_a: stream == "chat")
+    elif where == "reading-the-turn":
+        holding(task_results, "load_task_result")
+        monkeypatch.setattr("ouroboros.presence_runner.load_task_result", task_results.load_task_result)
+    else:
+        holding(presence_continuation, "turn_response")
+    h.script = [finish_call("Answer.")]
+    body = {"attention_version": 1} if where == "answering" else {}
+    held_up = post(h, 1, extra=body)
+    assert held_once and held_up.status_code == 429 and held_up.json() == {**NO_ROOM, "error": "database is locked"}
+    assert post(h, 1, extra=body).status_code == 200
+    assert settled(h, turn_ref(h, 1))["text"] == "Answer." and len(h.agents) == 1 and len(h.calls) == 1
 
 
 def test_distinct_conversations_run_their_own_authors_side_by_side(v2, monkeypatch):
