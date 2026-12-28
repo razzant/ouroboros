@@ -196,6 +196,25 @@ def test_schedule_never_reads_dialogue_and_a_render_reads_the_room_once(tmp_path
         ow.task_owner_words(tmp_path, ROOT, task={"id": ROOT})
 
 
+@pytest.mark.parametrize("facts, shown", [
+    ({"kind": "file", "unavailable": "missing"}, "notes.txt (unavailable)"),
+    ({"mime": "text/plain", "unavailable": "missing"}, "notes.txt (text/plain, unavailable)"),
+    ({"size": 0}, "notes.txt (0 bytes)"),
+    ({}, "notes.txt"),
+])
+def test_a_file_recorded_without_its_type_or_size_stays_named_and_the_words_still_render(tmp_path, facts, shown):
+    """A missing upload can leave just a name and an unavailable marker (#6740).
+    Keep the message and show only the attachment facts the host recorded."""
+    from ouroboros.chat_uploads import retained_attachments_note
+
+    file = {"name": "notes.txt", **facts}
+    line = f"[Host-retained attachments: {shown}]"
+    assert retained_attachments_note([file]) == line
+    ctx = _ctx(tmp_path, directives=[{"source": "owner_mailbox", "content": "See the file", "attachments": [file]}])
+    text = ow.render_owner_words(ow.directive_owner_rows(ctx), audience="child", root_task_id=ROOT, gaps=[])
+    assert f"\nSee the file\n{line}" in text
+
+
 def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_every_ingress_branch(tmp_path, monkeypatch):
     """The set a handoff renders, in order: the tree's rows, the rows held as context, the bound room's rows read
     here, the Project's origin row, the rows marks in force target — each under its reference and the time its room
