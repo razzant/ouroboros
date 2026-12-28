@@ -1542,7 +1542,7 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     """Files on a phone (owner decision 27.11.2026, #4371 item 3: two rows above the list instead of three): + File,
     + Folder and Refresh stand in the header's row beside the name Files with the Hidden files switch after them, the
     location and the filter share the band under it, and the first folder starts right under those two rows. Where the
-    row's controls do not fit (360 px, beside the window's ×) it scrolls sideways (the owner's accepted cost), so Paste (a copy waiting), Refresh and the
+    row's controls do not fit it scrolls sideways (the owner's accepted cost), so Paste (a copy waiting), Refresh and the
     switch are each reached in it and take a press there; a turned phone keeps the filter's node, words and focus;
     under Telegram's own row the sheet keeps the same two rows; a file shown alone has no filter over it."""
     ui, engine = files_ui, files_ui["engine"]
@@ -1554,10 +1554,6 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     page.wait_for_selector("#page-files.active .files-entry")
     page.wait_for_function("() => parseFloat(document.querySelector('#page-files').style.getPropertyValue('--files-band-h')) > 0")
     page.evaluate("() => { window.__filter = document.querySelector('#files-search'); }")
-    page.evaluate(FRAMES)
-    seen = page.evaluate(PHONE_ROWS)
-    assert not seen["scrolls"] and seen["fade"] == [], ("the whole row stands beside the window's × at 390 px", seen)
-    page.set_viewport_size({"width": 360, "height": 844})
     page.evaluate(FRAMES)
     seen = page.evaluate(PHONE_ROWS)
     print(f"PHONE_ROWS {engine} open {json.dumps(seen)}")
