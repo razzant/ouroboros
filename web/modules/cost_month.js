@@ -5,7 +5,7 @@
  *  typed is saved, refused and undone by settings_controls.js, as in Full breakdown. A pressed day opens a sheet with its
  *  largest works.
  *
- *  The amounts of the running month and its limit are the word of the app's state (costs.js hands them over); the days are
+ *  The running month's amounts, its limit and Consciousness are one word of the app's state (costs.js hands it over); the days are
  *  this module's own read (`GET /api/cost-breakdown?view=month`, one day `?view=day`), asked when the page is shown, when
  *  another month is turned to and once when a new day has begun (`heed`). Nothing is polled, and painting never reads. Every
  *  date is said in the zone the month turns in, and an amount nobody knows is never $0. Every sentence is composed here, so a
@@ -91,26 +91,30 @@ export function monthLead(facts) {
         side: fmt(whole.lessThan ? 'Less than {amount} spent so far' : 'Spent {amount} so far', { amount: whole.amount }) };
 }
 
-/** Consciousness in one row, from its own snapshot (consciousness_api.js): its state `{ text, tone }`, the spend of its last
- *  24 hours, and what its day can take of a month. `room` is the time its allowance has room again, as costs.js says it. */
-export function mindRow(snapshot, { out = false, facts = null, key = '', room = '' } = {}) {
+/** Consciousness in one row, from the snapshot the same state body carries (consciousness_api.js): its state `{ text, tone }` as the
+ *  host has it, the spend of its last 24 hours, and what a full month of such days could take. `out`: the month has nothing left, so
+ *  a stop the host put on the month's money is this month's; `room` is the time its allowance has room again, as costs.js says it.
+ *  Of a month to come (`ahead`) only its day is said: what it spent and does is today's. */
+export function mindRow(snapshot, { out = false, facts = null, key = '', room = '', ahead = false } = {}) {
     const daily = snapshot?.dailyUsd ?? null, limit = optionalFiniteNumber(facts?.limit_usd);
-    const spent = snapshot && snapshot.spentUsd !== null ? formatLimitUsd(snapshot.spentUsd, daily) : '—';
+    const spent = ahead ? '' : fmt('{amount} of', { amount: snapshot && snapshot.spentUsd !== null ? formatLimitUsd(snapshot.spentUsd, daily) : '—' });
     const most = daily && limit && key ? daily * daysIn(key) : 0, of = formatLimitUsd(limit, limit, 'limit');
     const share = !most || snapshot.enabled === false ? '' : most >= limit ? fmt('Could take all of the {limit} a month', { limit: of })
-        : fmt('At most {most} of the {limit} a month', { most: formatLimitUsd(most, daily, 'limit'), limit: of });
+        : fmt('At most {most} of the {limit} in a full month', { most: formatLimitUsd(most, daily, 'limit'), limit: of });
     const say = (text, tone = '') => ({ spent, share, text, tone });
+    if (ahead) return say('');
     if (!snapshot) return say(tx('Not checked'));
     if (snapshot.enabled === false) return say(tx('Off'));
     if (snapshot.enabled === null) return say(tr('task.phase.unknown', 'State unknown'));
-    if (out || snapshot.status === 'month_exhausted') {
-        const again = datesIn(facts?.zone)(facts?.resets_at);
-        return say(facts && again ? fmt('Rests with the month until {date}', { date: { own: again } }).replace(DATE_SPACE, '$1$2\u00a0') : tx('Rests with the month'), 'warn');
-    }
-    if (daily === 0) return say(tx('Does not wake by itself'));
     if (heldWake(snapshot)) { const { word, mark } = heldWakeState(snapshot); return say(word, mark.hue === 'owner' ? 'warn' : ''); }
-    if (snapshot.allowanceStatus === 'exhausted' || snapshot.status === 'allowance_exhausted') return say(room ? fmt('Resting until about {time}', { time: room }) : tx('Resting: its 24 hours are spent'), 'warn');
-    if (daily === null || snapshot.spentUsd === null) return say(tx('Awake'));
+    const word = [snapshot.status, snapshot.allowanceStatus];
+    if (snapshot.status !== 'thinking') {
+        if (daily === 0) return say(tx('Does not wake by itself'));
+        const again = out && snapshot.status === 'month_exhausted' && datesIn(facts?.zone)(facts?.resets_at);
+        if (again) return say(fmt('Rests with the month until {date}', { date: { own: again } }).replace(DATE_SPACE, '$1$2\u00a0'), 'warn');
+        if (word.includes('exhausted') || word.includes('allowance_exhausted')) return say(room ? fmt('Resting until about {time}', { time: room }) : tx('Resting: its 24 hours are spent'), 'warn');
+    }
+    if (daily === null || snapshot.spentUsd === null || word.includes('allowance_unknown')) return say(tx('Not known now'));
     return say(fmt('Awake, {amount} left now', { amount: formatLimitUsd(Math.max(0, daily - snapshot.spentUsd), daily, 'left') }));
 }
 
@@ -307,10 +311,10 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         back.disabled = !key || !since || key <= since;
         on.disabled = !key || ahead;
         mindNode.toggleAttribute('data-unread', word.snapshot === null);  // the line of its share comes with the first answer
-        const mind = mindRow(word.snapshot, { out: lead.out, facts: month, key, room: word.room });
+        const mind = mindRow(word.snapshot, { out: lead.out, facts: month, key, room: word.room, ahead });
         writeText(parts.mind, mind.text);
         tone(parts.mind, mind.tone);
-        writeText(parts['mind-spent'], fmt('{amount} of', { amount: mind.spent }));
+        writeText(parts['mind-spent'], mind.spent);
         writeText(parts['mind-share'], mind.share);
         // The days, and on a phone the last of them again with their sums.
         const days = key ? monthDays(key, { days: view?.days, today, lead: here ? lead : null }) : [];

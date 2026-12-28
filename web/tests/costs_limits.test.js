@@ -47,10 +47,10 @@ function costsPage(t, values = {}, meta = {}, app = {}) {
         Object.assign(stored, body);
         return response({ status: 'saved', changes });
     });
-    initCosts({ mount: env.mount, state: { activePage: 'dashboard' }, ...app });
+    const handle = initCosts({ mount: env.mount, state: { activePage: 'dashboard' }, ...app });
     const card = env.mount.querySelector('.costs-budget');
     return {
-        ...env, stored, posts, card,
+        ...env, stored, posts, card, handle,
         field: (key) => env.mount.querySelector(`#setting-${key}`),
         line: (key) => env.mount.querySelector(`#setting-${key}-result`).textContent,
         async refresh() {
@@ -509,6 +509,8 @@ test('beside the month stands what its spend leaves out, and a held wake speaks 
     page.server.month = monthFacts(RULES);
     page.server.accounting = { unresolved_upper_bound_usd: 15.2 };
     await page.poll();
+    page.handle.showLevel('breakdown');  // what it alone shows is read there
+    await settle();
     assert.match(page.text('#cost-total-state'), /Raising the limit alone does not resume it/);
     assert.equal(page.text('#cost-open'), 'For 2 usage records without a complete price, only known amounts count. '
         + 'Not counted: up to $16 in tracked unresolved charges');
@@ -633,6 +635,7 @@ test('a reached month counts the work that goes on by itself, and says it of a h
         live_wake_task_id: 'wake-1', live_wake_held: true, live_wake_hold: { cause: 'total_budget', ceiling_usd: null, ...hold } }));
     held({ returns_on: '2026-12-31T21:00:00+00:00' });
     await page.poll();
+    page.handle.showLevel('breakdown');
     await page.refresh();
     assert.equal(page.when(), 'Starts over on January 1 (Europe/Moscow). 7 stopped tasks go on by themselves then, or as soon as you raise the limit above what is spent.');
     assert.match(page.text('#cost-total-state'), /It goes on by itself when the month starts over, or as soon as you raise the limit above what is spent\./);

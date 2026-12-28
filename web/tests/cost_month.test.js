@@ -37,15 +37,25 @@ test('the zone is named only to a reader whose own month turns at another midnig
     assert.deepEqual([plain(lead.line), lead.ends], ['Lasts until about Dec 31. Starts over on January 1 (Europe/Moscow)', '2026-12-31']);
 });
 
-test('Consciousness says its state, its day and what that day can take of the month', () => {
+test('Consciousness says the state the host has it in, its day and what a full month of such days could take', () => {
     const say = (more, context = {}) => { const mind = mindRow({ ...awake, ...more }, { facts: facts(), key: '2026-12', room: '10:51', ...context }); return [mind.text, mind.tone, mind.spent, mind.share]; };
-    assert.deepEqual(say({}), ['Awake, $177 left now', '', '$123', 'At most $9,300 of the $40,000 a month']);
-    assert.deepEqual(say({ spentUsd: 322.4, allowanceStatus: 'exhausted' }).slice(0, 3), ['Resting until about 10:51', 'warn', '$323']);
+    assert.deepEqual(say({}), ['Awake, $177 left now', '', '$123 of', 'At most $9,300 of the $40,000 in a full month']);
+    assert.deepEqual(say({ spentUsd: 322.4, allowanceStatus: 'exhausted' }).slice(0, 3), ['Resting until about 10:51', 'warn', '$323 of']);
     assert.equal(say({ spentUsd: 322.4, allowanceStatus: 'exhausted' }, { room: '' })[0], 'Resting: its 24 hours are spent', 'no time is guessed');
-    assert.equal(say({}, { out: true })[0], 'Rests with the month until January\u00a01');
     assert.equal(say({ dailyUsd: 2000 })[3], 'Could take all of the $40,000 a month');
     assert.deepEqual([say({ dailyUsd: 0 })[0], say({ enabled: false })[0], say({ enabled: false })[3]], ['Does not wake by itself', 'Off', '']);
-    assert.deepEqual([mindRow(null, { facts: facts(), key: '2026-12' }).text, mindRow(null).spent], ['Not checked', '—']);
+    assert.deepEqual([mindRow(null, { facts: facts(), key: '2026-12' }).text, mindRow(null).spent], ['Not checked', '— of']);
+    // The month's money stops only what the host stopped for it: a wake on a plan or a local model goes on, thinks or is held.
+    const rests = { status: 'month_exhausted' }, held = { status: 'wake_paused', liveWakeHeld: true, liveWakeTaskId: 'wake-1' };
+    assert.equal(say(rests, { out: true })[0], 'Rests with the month until January\u00a01');
+    assert.deepEqual([say({}, { out: true })[0], say({ status: 'thinking', dailyUsd: 100 }, { out: true })[0], say({ ...held, holdCause: 'owner' }, { out: true })[0]],
+        ['Awake, $177 left now', 'Awake, $0 left now', 'Paused']);
+    assert.equal(say(rests)[0], 'Awake, $177 left now', 'a stop of the month before is not this month\'s');
+    // What the host could not read is not known, whatever it spent.
+    assert.deepEqual([say({ allowanceStatus: 'allowance_unknown', spentUsd: null }), say({ status: 'allowance_unknown' })[0]],
+        [['Not known now', '', '— of', 'At most $9,300 of the $40,000 in a full month'], 'Not known now']);
+    // Of a month to come only its day is said: what it spent and does is today's.
+    assert.deepEqual(say({ spentUsd: 322.4, allowanceStatus: 'exhausted' }, { ahead: true, key: '2027-02' }), ['', '', '', 'At most $8,400 of the $40,000 in a full month']);
 });
 
 test('every day of the month stands with its own kind: spent, nothing, no price, today, to come, the day the money runs out and after', () => {
@@ -354,6 +364,26 @@ test('Try again reads the settings and the state that failed beside the days, an
         assert.deepEqual(page.calls.slice(from).sort(), [...reads].sort());
         assert.equal(page.at('.costs-month-status').hidden, true);
     }
+});
+
+test('Consciousness speaks from the same word of the state as the month: another window\'s day and a new month reach it with their own limit', async (t) => {
+    const page = await costsPage(t), row = () => [page.text('[data-costs-mind]'), page.text('[data-costs-mind-spent]'), page.text('[data-costs-mind-share]')];
+    assert.equal(page.calls.includes('/api/consciousness'), false, 'no second reading beside it');
+    page.server.other({ [MIND]: 0 });
+    await page.close();
+    await page.open();  // the settings are read first: another sum than the state's is asked about at once
+    assert.deepEqual(row(), ['Does not wake by itself', '$123 of', '']);
+    page.server.other({ [MIND]: 300 });
+    page.server.mind = { allowance_status: 'allowance_unknown', spent_24h_usd: null };
+    await page.poll();
+    assert.deepEqual(row().slice(0, 2), ['Not known now', '— of']);
+    // December stopped it for its money. On January 1 the clock may not have looked yet: the old month's stop is not the new one's.
+    Object.assign(page.server, { limit: 27800, mind: { status: 'month_exhausted' } });
+    await page.poll();
+    assert.equal(row()[0], 'Rests with the month until January 1');
+    page.clock('2026-12-31T21:00:20Z');
+    await page.poll();
+    assert.deepEqual([page.text('[data-costs-name]'), row()[0]], ['January', 'Awake, $177 left now']);
 });
 
 test('a limit another window moved reaches the number, an open field once it is left', async (t) => {
