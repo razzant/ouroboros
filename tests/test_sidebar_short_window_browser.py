@@ -829,6 +829,7 @@ def test_extensions_keeps_its_addresses_and_stands_under_settings(shell_ui, tmp_
         page.locator('#page-skills').wait_for(state='visible')
         settle(page)
         facts['event'] = page.evaluate(CHOSEN)
+        close_place(page)
         page.locator('#primary-sidebar [data-nav-page="settings"]').click()
         page.locator('#page-settings').wait_for(state='visible')
         settle(page)

@@ -4198,7 +4198,8 @@ UNDER_BARS = """(bars) => {
     const rows = bars.flatMap((bar) => [...document.querySelectorAll(bar)]).filter((el) => el.offsetHeight > 1 && el.getClientRects().length);
     const stack = document.getElementById('toast-stack').getBoundingClientRect();
     const toast = document.querySelector('#toast-stack .toast').getBoundingClientRect();
-    const controls = rows.flatMap((row) => [...row.querySelectorAll('button, a[href], input, [role="tab"]')]).filter((el) => {
+    const cross = document.documentElement.dataset.placeOpen ? [...document.querySelectorAll('.place-close')] : [];  // the window's own, over the bar's end
+    const controls = [...cross, ...rows.flatMap((row) => [...row.querySelectorAll('button, a[href], input, [role="tab"]')])].filter((el) => {
         const r = el.getBoundingClientRect(); return r.width > 1 && r.height > 1 && !el.closest('[inert]'); });
     return { end: rows.length ? Math.max(...rows.map((row) => row.getBoundingClientRect().bottom)) : null, controls: controls.length,
         step: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--space-2')),
@@ -4304,8 +4305,7 @@ def test_one_standing_notice_follows_the_bar_in_front_and_covers_none_of_its_con
         page.close()
     for place, seen in facts.items():
         assert seen['end'] is not None, ('the case: every place draws its bar', place, facts)
-        # On the desktop the bars of Dashboard and Widgets hold the place's name alone.
-        assert seen['controls'] or (place in ('dashboard', 'widgets') and not phone), ('the case: a bar with its controls', place, facts)
+        assert seen['controls'], ('the case: a bar with its controls', place, facts)
         assert seen['toast']['top'] == pytest.approx(seen['end'] + seen['step'], abs=1.5), ('NOTICE_UNDER_THE_BAR', place, facts)
         assert not seen['covered'], ('NOTICE_LEAVES_THE_BAR_ITS_PRESSES', place, facts)
     assert facts['main']['toast']['top'] < UNMEASURED - 5, ('nearer than the one old height', facts)

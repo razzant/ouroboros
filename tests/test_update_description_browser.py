@@ -33,6 +33,7 @@ from urllib.parse import parse_qsl, urlparse
 import pytest
 
 from ouroboros.test_evidence import diagnostic_directory
+from tests._shell_navigation import close_place, open_nav, rest
 from tests.test_subscription_setup_browser import subscription_ui as subscription_ui  # pytest fixture: the real SPA
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, held_route
 from tests.test_update_letter_browser import WEB
@@ -667,10 +668,10 @@ def _open_update_door_with_history_held(page, button, held):
 
 
 @pytest.mark.parametrize(("engine", "width", "height", "owner_chat", "lineage", "reply", "warm"), [
-    ("webkit", 1044, 653, None, "", "held", False), ("chromium", 1044, 653, None, "", "lost", False),
-    ("webkit", 390, 844, None, "", "held", False), ("chromium", 1044, 653, 1, "", "held", False),
-    ("chromium", 1044, 653, 1, "retry", "held", False), ("chromium", 1044, 653, 1, "continue", "held", False),
-    pytest.param("chromium", 1044, 653, 1, "", "held", True, id="chromium-warm-main")])
+    ("webkit", 390, 844, None, "", "held", False), ("chromium", 390, 844, None, "", "lost", False),
+    ("chromium", 390, 844, 1, "", "held", False),
+    ("chromium", 390, 844, 1, "retry", "held", False), ("chromium", 390, 844, 1, "continue", "held", False),
+    pytest.param("chromium", 390, 844, 1, "", "held", True, id="chromium-warm-main")])
 def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monkeypatch, engine, width, height,
                                                                       owner_chat, lineage, reply, warm, tmp_path, request):
     """Describe this update pressed before any owner message (the binding known empty) or after the web owner bound
@@ -680,6 +681,7 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     current task (the first one, a host retry or an admitted Continue) calls a tool before it says anything, and
     the note's door waits for the covering newest read and lands on the card, focused under the header, without a second
     history read (around-history has no row of it yet). Compare a cold Dashboard start with leaving an already drawn Main.
+    On a phone, where Main rests under the sheet; under a desk's window it lives and hears the task as when it is in front.
     The build's arrival toast stands until Updates opens and does not come back for that build: in Main the landed
     card's Details, which on a phone lies where the toast stood, takes an ordinary press (#5441)."""
     if os.environ.get("OUROBOROS_RUN_UI_SMOKE") != "1":
@@ -741,7 +743,7 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
         feed.get_by_text(previously_read, exact=True).wait_for()
         assert history_reads and len(sockets) == 1
         visible_reads = len(history_reads)
-        page.click('[data-nav-page="dashboard"]')
+        open_nav(page, "dashboard")
     else:
         page.goto(ui["url"] + "/#dashboard")
     arrival = page.locator(ARRIVAL)
@@ -825,8 +827,9 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     page.wait_for_function("document.querySelector('#page-chat .is-quote-target') || document.body.innerText.includes('This task is unavailable.')")
     assert not unavailable.count(), history_reads
     card.wait_for(state="attached")
-    landed = page.locator(f'#page-chat .chat-live-card[data-task-id="{task_id}"].is-quote-target')
-    landing = landed.evaluate("""el => {
+    page.locator(f'#page-chat .chat-live-card[data-task-id="{task_id}"].is-quote-target').wait_for(state="attached")
+    rest(page)  # the focus goes to it once the sheet has gone
+    landing = card.evaluate("""el => {
         const card = el.getBoundingClientRect(), feed = el.closest('#chat-messages').getBoundingClientRect();
         return { focused: document.activeElement === el, top: card.top, feedTop: feed.top,
                  feedBottom: feed.bottom, page: document.getElementById("page-chat").classList.contains("active"), address: el.dataset.rowAddress };
@@ -849,9 +852,11 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
 
 @pytest.mark.parametrize("choice", ["missing", "leave", "write", "scroll"])
 def test_update_task_door_waits_for_a_return_without_stealing_a_later_choice(subscription_ui, door, choice):
-    """A genuinely absent task takes one exact lookup. Leaving, writing or reading while Main catches up cancels it."""
+    """A genuinely absent task takes one exact lookup. Leaving, writing or reading while Main catches up cancels it. On a
+    phone, where Main rested under the sheet and has something to catch up."""
     case = FIXTURE["small"]
     page = subscription_ui["page"]
+    page.set_viewport_size({"width": 390, "height": 844})
     reads, held = [], []
 
     def history(route):
@@ -873,8 +878,7 @@ def test_update_task_door_waits_for_a_return_without_stealing_a_later_choice(sub
     [covering] = reads
     _assert_update_door_newest(covering)
     if choice == "leave":
-        page.click('[data-nav-page="dashboard"]')
-        page.wait_for_selector("#page-dashboard.active")
+        open_nav(page, "dashboard")
     elif choice == "write":
         page.fill("#chat-input", "still writing")
     elif choice == "scroll":
@@ -1149,8 +1153,7 @@ def test_read_all_follows_a_description_saved_while_the_dashboard_is_away(letter
         print(f"UPDATE_DESCRIPTION_SCREENSHOT={path}")
 
     def show(where):
-        page.click(f'[data-nav-page="{where}"]')
-        page.wait_for_selector(f"#page-{where}.active")
+        close_place(page) if where == "chat" else open_nav(page, where)
         page.evaluate(FRAMES)
 
     def letter(step):
