@@ -15,14 +15,14 @@ const reviewer = (id, target_id, more = {}) => ({ subagent_id: id, enabled: true
 const ROSTER = { enabled: true, items: [reviewer('review-1', 'claudexor::codex=gpt-test')] };
 
 /** Review on a page of its own. `read` is what the wizard has read; `refused` what the last Start answered. */
-function reviewOf(t, { read = {}, agents = {}, state = {}, refused = null, said = {} } = {}) {
+function reviewOf(t, { read = {}, agents = {}, state = {}, refused = null, said = {}, bootstrap = BOOTSTRAP } = {}) {
     const dom = installCardDom();
     t.after(() => dom.restore());
     const body = dom.doc.createElement('div'), went = [], pressed = [];
     dom.doc.body.append(body);
     const facts = { thinks: PLAN, quota: true, api: false, catalog: ROSTER, draft: {}, ...read,
         agents: { snapshot: null, catalogKnown: false, previewError: '', refusal: null, without: WITH_HELPERS, asking: false, ready: true, ...agents } };
-    const env = { bootstrap: BOOTSTRAP, contract: BOOTSTRAP.contract, state: { agentsConnected: ['codex'], runtimeMode: 'advanced', ...state }, facts: () => facts, localSlot: () => false, edited() {} };
+    const env = { bootstrap, contract: BOOTSTRAP.contract, state: { agentsConnected: ['codex'], runtimeMode: 'advanced', ...state }, facts: () => facts, localSlot: () => false, edited() {} };
     const answer = { failure: refused };
     const step = createSummaryStep({ ...env, reads: env.facts, limitsRows: createLimitsStep(env).summaryRows, go: (id) => went.push(id), keySaid: (key) => said[key] || '', failure: () => answer.failure,
         recover: { allowNoReviewers(on) { env.state.allowNoReviewers = on; answer.failure = null; pressed.push(on); }, mainAtDefaultSpeed: () => pressed.push('speed'),
@@ -37,7 +37,7 @@ function reviewOf(t, { read = {}, agents = {}, state = {}, refused = null, said 
 test('each choice is one row in the order of the steps, with what holds it, and its Change goes to its step', (t) => {
     const page = reviewOf(t, { state: { agentsConnected: ['codex', 'cursor', 'claude'] } });
     assert.deepEqual(page.rows(), [['Sign-in', 'ChatGPT', 'helpers: Cursor, Claude Code'], ['Access', 'Advanced', 'Also my own skills and outer code'],
-        ['Consciousness', 'On', 'Your ChatGPT plan is the limit'], ['Spending limit', '$200 a month', 'Only for paid keys, if you add one']]);
+        ['Consciousness', 'On', 'I find work myself while you’re away. Your ChatGPT plan is the limit.'], ['Spending limit', '$200 a month', 'Only for paid keys, if you add one']]);
     page.body.querySelectorAll('[data-review-change]').forEach((button) => button.click());
     assert.deepEqual(page.went, ['accounts', 'budget', 'budget', 'budget']);
     assert.ok(page.body.querySelector('[data-starter-skills="row"]'), 'the skills step paints its own rows between');
@@ -176,6 +176,11 @@ test('a press that is gone leaves the focus to the words that stand there now; o
     page.step.refresh(page.body);
     page.step.lead(page.body);
     assert.equal(at(), page.body.querySelector('.step-title'), 'nothing waits any more');
+});
+
+test('a new install is told who writes first; one in use owes no first conversation', (t) => {
+    const copy = (offered) => reviewOf(t, { bootstrap: { ...BOOTSTRAP, consciousnessOffer: { ...BOOTSTRAP.consciousnessOffer, offered } } }).body.querySelector('.step-copy').textContent;
+    assert.deepEqual([copy(true), copy(false)], ['Change any line, or start. I’ll write to you first.', 'Change any line, or start.']);
 });
 
 test('a kind whose key is served by other companies says so once more before Start', (t) => {

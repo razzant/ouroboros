@@ -79,12 +79,18 @@ export function createLimitsStep(env) {
     const spare = () => Boolean(trim(state.fallbackModel)) || env.localSlot('fallback');
     const lives = () => (offered ? on : offer.enabled !== false);
 
-    function lifeWords() {
+    /** What it does while nobody asks, and what holds it: the step says it whole, Review (`short`) in two short sentences. */
+    function lifeWords(short = false) {
         if (!offered && offer.enabled === false) return tx('Off now. Dashboard › Consciousness turns it on.');
         if (!lives()) return tx('I do only what you asked for.');
         if (value('day') === 0) return tx('At $0 a day I don’t wake on my own.');
-        const doing = { own: offer.autonomy === 'observe' || offer.maxTasks === 0 ? 'While you’re away I study on my own and start no work' : 'While you’re away I find work myself' };
-        const { kind, name, claude } = thinks();
+        const studies = offer.autonomy === 'observe' || offer.maxTasks === 0, { paid, kind, name, claude } = thinks();
+        if (short) {
+            const holds = kind === 'local' ? tx(here() ? 'It runs on this computer, free.' : 'It runs on this server, free.')
+                : !paid && ['subscription', 'membership'].includes(kind) && fmt(spare() ? 'Your {name} plan comes first, then the Fallback models.' : 'Your {name} plan is the limit.', { name: claude ? 'Claude' : name });
+            return [tx(studies ? 'I study on my own and start no work.' : 'I find work myself while you’re away.'), holds].filter(Boolean).join(' ');
+        }
+        const doing = { own: studies ? 'While you’re away I study on my own and start no work' : 'While you’re away I find work myself' };
         if (kind === 'local') return fmt(here() ? '{doing}, right on this computer. It costs nothing.' : '{doing}, right on this server. It costs nothing.', { doing });
         if (claude) return fmt('{doing}, on your Claude plan. Its limit stops me, unless usage credits are on.', { doing });
         // The Fallback models are asked before any wait, and they can cost money (loop_model_call.py).
@@ -197,11 +203,8 @@ export function createLimitsStep(env) {
 
     /** The rows Review shows of this step. */
     function summaryRows() {
-        const { paid, kind, name, claude } = thinks();
-        const mode = modes.find((entry) => entry.value === level());
-        const life = !offered ? null : !on ? { value: tx('Off') } : value('day') === 0 ? { value: tx('On'), note: tx('At $0 a day I don’t wake on my own.') }
-            : paid ? { value: words('day') } : { value: tx('On'), note: kind === 'local' ? tx(here() ? 'Runs on this computer, free' : 'Runs on this server, free')
-                : kind === 'subscription' ? fmt(spare() ? 'Your {name} plan, then the Fallback models' : 'Your {name} plan is the limit', { name: claude ? 'Claude' : name }) : '' };
+        const { paid } = thinks(), mode = modes.find((entry) => entry.value === level());
+        const life = !offered ? null : !on ? { value: tx('Off') } : { value: paid && value('day') !== 0 ? words('day') : tx('On'), note: lifeWords(true) };
         return [{ icon: 'shield-checkmark', title: 'Access', value: tx(mode?.label || 'Advanced'), note: levelWords(mode) && tx(levelWords(mode)), step: 'budget' },
             ...(life || moved('day') ? [{ icon: 'pulse', title: 'Consciousness', step: 'budget', ...(life || { value: words('day') }) }] : []),
             { icon: 'wallet', title: 'Spending limit', value: words('all'), note: [paid ? '' : tx('Only for paid keys, if you add one'), gaps()].filter(Boolean).join(' · '), step: 'budget' }];

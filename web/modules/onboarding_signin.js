@@ -172,14 +172,14 @@ export function createSigninStep(env) {
             : here() ? fmt('I live on this computer, do the work you give me and remember what we did.') : fmt('I live on this server, do the work you give me and remember what we did.');
         return `${hello(fmt('Hi, I’m Ouroboros.'), copy)}<div class="sheet-act">
             ${press('Continue with ChatGPT', 'data-sign-in="codex"', { primary: true })}${press('Continue with Claude Code', 'data-sign-in="claude"')}
-            <p class="sheet-note signin-note" role="status" data-i18n-fmt>${escapeHtml(note || fmt('Your ChatGPT plan is enough. No key needed.'))}</p>
+            <p class="sheet-note signin-note" role="status" data-i18n-fmt>${escapeHtml(note || fmt('ChatGPT is enough to start, no key needed. Claude Code runs my helpers.'))}</p>
             <div class="signin-alt"><span class="sheet-note">No plan?</span>${keyDoor(false)}${localDoor(false)}</div></div>`;
     }
     const keyDoor = (big) => press('API key', 'data-turn="key"', { icon: fluentIcon('key', big ? 18 : 16), big });
     const localDoor = (big) => press('Local model', 'data-turn="local"', { icon: controlIcon('monitor', big ? 18 : 16), big });
 
     // Signed in, and still nobody to think: what the program is good for, and the three ways that are left.
-    const helpersHtml = () => `${hello(fmt('{name} can run my helpers.', { name: state.agentsConnected.some((harness) => harness !== 'claude') ? nameOf(state.agentsConnected.find((harness) => harness !== 'claude')) : 'Claude' }), fmt('To think myself I need ChatGPT, a key or a local model.'))}
+    const helpersHtml = () => `${hello(fmt('{name} can run my helpers.', { name: state.agentsConnected.some((harness) => harness !== 'claude') ? nameOf(state.agentsConnected.find((harness) => harness !== 'claude')) : 'Claude' }), fmt('It’s signed in. To think myself I need ChatGPT, a key or a local model.'))}
         <div class="sheet-act">${press('Continue with ChatGPT', 'data-sign-in="codex"', { primary: true })}${keyDoor(true)}${localDoor(true)}</div>`;
 
     // The controller paints the sign-in into its host; until it has something to show the line under it says what is awaited.

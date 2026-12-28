@@ -41,7 +41,7 @@ export function reviewRowHtml({ icon, title, value, note = '', authored = false,
  * The step over the wizard's `env` (onboarding_wizard.js). `limitsRows()`: the rows of the limits step;
  * `keySaid(stateKey)`: what a provider answered instead of taking its key; `reads()`: what the wizard has read.
  */
-export function createSummaryStep({ contract = {}, state, limitsRows, keySaid = () => '', reads, go = () => {},
+export function createSummaryStep({ bootstrap = {}, contract = {}, state, limitsRows, keySaid = () => '', reads, go = () => {},
     recover = {}, failure = () => null }) {
     const meta = (contract.steps || []).find((step) => step.id === 'summary') || {};
     let confirmedFor = '';  // the helpers' list «without reviewers» was ticked for; another list asks again
@@ -118,7 +118,7 @@ export function createSummaryStep({ contract = {}, state, limitsRows, keySaid = 
         html() {
             shown = parts(reads());
             return `<h2 class="step-title">${escapeHtml(meta.title || 'Review')}</h2>
-                ${meta.copy ? `<p class="step-copy">${escapeHtml(meta.copy)}</p>` : ''}
+                ${meta.copy ? `<p class="step-copy">${escapeHtml(meta.copy)}${bootstrap.consciousnessOffer?.offered ? ' I’ll write to you first.' : ''}</p>` : ''}
                 <div class="review-rows">
                     <div data-review-part="above">${shown.above}</div>
                     <div data-starter-skills="row"></div>

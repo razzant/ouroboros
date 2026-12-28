@@ -14,7 +14,7 @@ test('the first face asks one thing: two buttons in words, the quiet doors, and 
     assert.match(page.copy(), /^I live on this computer, /, 'a page on this computer');
     assert.deepEqual([page.one(GPT).textContent, page.one(CLAUDE).textContent], ['Continue with ChatGPT', 'Continue with Claude Code']);
     assert.doesNotMatch(page.one(GPT).innerHTML + page.one(CLAUDE).innerHTML, /<svg/, 'names, not marks');
-    assert.match(page.words(), /Your ChatGPT plan is enough\. No key needed\..*No plan\?.*API key.*Local model/);
+    assert.match(page.words(), /ChatGPT is enough to start, no key needed\. Claude Code runs my helpers\..*No plan\?.*API key.*Local model/);
     assert.deepEqual([page.shown(), page.fact('accounts')], [[], ''], 'nothing to continue with yet');
 });
 
@@ -129,7 +129,7 @@ test('Claude Code alone runs the helpers: the three ways to a mind stand there, 
     at.end = ['succeeded', 'ok'];
     at.signed = ['claude'];
     await page.later();
-    assert.deepEqual([page.title(), page.copy()], ['Claude can run my helpers.', 'To think myself I need ChatGPT, a key or a local model.']);
+    assert.deepEqual([page.title(), page.copy()], ['Claude can run my helpers.', 'It’s signed in. To think myself I need ChatGPT, a key or a local model.']);
     assert.ok(page.one(GPT) && page.one('[data-turn="key"]') && page.one('[data-turn="local"]'));
     await page.rail('skills');
     assert.equal(page.step(), 'accounts');

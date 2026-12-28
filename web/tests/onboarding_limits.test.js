@@ -43,7 +43,7 @@ test('on a plan the plan is the limit: dollars wait folded for a key that may co
     assert.deepEqual(page.body.querySelectorAll('[data-limits-sum]').map((field) => [field.dataset.limitsSum, field.value]), [['day', '15'], ['all', '200']]);
     assert.equal(page.at('[data-limits-fold]').getAttribute('aria-expanded'), 'true');
     assert.deepEqual([page.step.rail(), page.rows()], ['Advanced, Consciousness on', [['Access', 'Advanced', 'Also my own skills and outer code'],
-        ['Consciousness', 'On', 'Your ChatGPT plan is the limit'], ['Spending limit', '$200 a month', 'Only for paid keys, if you add one']]]);
+        ['Consciousness', 'On', 'I find work myself while you’re away. Your ChatGPT plan is the limit.'], ['Spending limit', '$200 a month', 'Only for paid keys, if you add one']]]);
 });
 
 test('a Claude plan may charge beyond its limit, a membership key waits for the person, a local model costs nothing', (t) => {
@@ -52,14 +52,15 @@ test('a Claude plan may charge beyond its limit, a membership key waits for the 
     Object.assign(page.read, { ...PLAN, thinks: { kind: 'key', source: 'moonshot@kimi', name: 'Kimi Code' } });
     page.step.sync();
     assert.match(page.say('life'), /on your Kimi Code quota\. When it ends, I wait until you tell me to go on\.$/);
+    assert.equal(page.rows()[1][2], 'I find work myself while you’re away. Your Kimi Code plan is the limit.');
     Object.assign(page.read, LOCAL);
     page.step.sync();
     assert.equal(page.say('life'), 'While you’re away I find work myself, right on this computer. It costs nothing.');
-    assert.deepEqual(page.rows()[1], ['Consciousness', 'On', 'Runs on this computer, free']);
+    assert.deepEqual(page.rows()[1], ['Consciousness', 'On', 'I find work myself while you’re away. It runs on this computer, free.']);
     globalThis.window.location.hostname = 'box.example';  // read from elsewhere: he lives there, not here
     page.step.sync();
     assert.match(page.say('life'), /right on this server\./);
-    assert.equal(page.rows()[1][2], 'Runs on this server, free');
+    assert.match(page.rows()[1][2], /It runs on this server, free\.$/);
 });
 
 test('the role the host writes out on Main\'s own source is Main\'s way; one on another source is its own', (t) => {
@@ -69,12 +70,26 @@ test('the role the host writes out on Main\'s own source is Main\'s way; one on 
     assert.equal(other.say('life'), 'While you’re away I find work myself.');
 });
 
+test('Review says what Consciousness does before what holds it: somebody who skipped the step reads it there', (t) => {
+    const row = (facts, more) => limitsOf(t, facts, more).rows()[1];
+    assert.deepEqual(row(KEY), ['Consciousness', 'Up to $15 a day', 'I find work myself while you’re away.']);
+    for (const offer of [{ autonomy: 'observe' }, { maxTasks: 0 }]) {
+        assert.deepEqual(row(PLAN, { offer }), ['Consciousness', 'On', 'I study on my own and start no work. Your ChatGPT plan is the limit.']);
+    }
+    assert.equal(row({ ...PLAN, quota: false, api: true })[2], 'I find work myself while you’re away.', 'beside a key that bills the sum of the day holds it too');
+    const page = limitsOf(t, KEY);
+    page.type('day', '0');
+    assert.deepEqual(page.rows()[1], ['Consciousness', 'On', 'At $0 a day I don’t wake on my own.']);
+    page.turn(false);
+    assert.deepEqual(page.rows()[1], ['Consciousness', 'Off', '']);
+});
+
 test('a key that bills opens both sums, and what a day is and how the two add up is said', (t) => {
     const page = limitsOf(t, KEY);
     assert.equal(page.at('[data-limits-fold]'), null);
     assert.equal(page.say('stop'), 'At $200 paid calls stop and I tell you.');
     assert.match(page.say('both'), /The daily one covers the last 24 hours and is part of the monthly one\.$/);
-    assert.deepEqual([page.step.rail(), page.rows().slice(1)], ['Advanced, $15 a day', [['Consciousness', 'Up to $15 a day', ''], ['Spending limit', '$200 a month', '']]]);
+    assert.deepEqual([page.step.rail(), page.rows().slice(1)], ['Advanced, $15 a day', [['Consciousness', 'Up to $15 a day', 'I find work myself while you’re away.'], ['Spending limit', '$200 a month', '']]]);
     // The plan beside it: its own sentence, and the sums stay open, for they hold that key.
     Object.assign(page.read, { ...PLAN, quota: false, api: true });
     page.step.sync();
@@ -163,7 +178,7 @@ test('a sum that is none holds every way forward, says why, and the folded row o
 test('a plan with Fallback models does not promise that it only waits', (t) => {
     const page = limitsOf(t, PLAN, { state: { fallbackModel: 'z-ai/glm-5.3-flash' } });
     assert.equal(page.say('life'), 'While you’re away I find work myself, on your ChatGPT plan. When its limit is reached, I try the Fallback models, then wait for the reset.');
-    assert.equal(page.rows()[1][2], 'Your ChatGPT plan, then the Fallback models');
+    assert.match(page.rows()[1][2], /Your ChatGPT plan comes first, then the Fallback models\.$/);
     Object.assign(page.read, { ...PLAN, thinks: { kind: 'key', source: 'moonshot@kimi', name: 'Kimi Code' } });
     page.step.sync();
     assert.match(page.say('life'), /When it ends, I try the Fallback models, then wait until you tell me to go on\.$/);
