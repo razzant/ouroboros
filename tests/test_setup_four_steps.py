@@ -201,7 +201,7 @@ def test_a_second_setup_that_moves_main_moves_what_follows_from_it_and_nothing_e
     assert after == _facts({**before, MAIN: PLAN, "USE_LOCAL_MAIN": False, "USE_LOCAL_LIGHT": False})
 
 
-@pytest.mark.parametrize("left,sessions", [({"skipSubscriptionPresetsFor": ["claude"]}, ["codex"]), ({"skipSubscriptionPresets": True}, [])],
+@pytest.mark.parametrize("left,sessions", [({"skipSubscriptionPresetsFor": ["claude"]}, {"codex"}), ({"skipSubscriptionPresets": True}, set())],
                          ids=["without-one-program", "without-helpers"])
 @pytest.mark.parametrize("used", [False, True], ids=["newcomer", "in-use-no-saved-list"])
 def test_the_list_made_without_a_program_is_the_one_start_saves(onboarding, used, left, sessions):
@@ -223,7 +223,7 @@ def test_the_list_made_without_a_program_is_the_one_start_saves(onboarding, used
     _start(onboarding, {**body, **left, SUBAGENTS_SETTING: shown, "generatedSubagents": True})
     saved = json.loads(onboarding.saved()[SUBAGENTS_SETTING])
     assert [row["subagent_id"] for row in saved["items"]] == [row["subagent_id"] for row in shown["items"]]
-    assert [row["route"]["target_id"].partition("=")[0] for row in saved["items"] if row["route"]["kind"] == "agent_session"] == sessions
+    assert {row["route"]["target_id"].partition("=")[0] for row in saved["items"] if row["route"]["kind"] == "agent_session"} == sessions
     assert [row for row in saved["items"] if row.get("review_eligible") is True], "somebody checks the work"
     assert not before.get(SUBAGENTS_SETTING)
 

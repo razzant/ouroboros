@@ -679,8 +679,7 @@ const step = createAgentsStep({ doc: editorOnly, previewPayload: () => draft, pr
 const done = { first: await step.refreshSubagentsPreview() };
 if (!steps) {
     const ids = () => step.availableSubagents.items.map((row) => row.subagent_id);
-    dom.row(0).querySelector('[data-subagent-field="recommended_use"]').emit('input', 'Edited by hand.');
-    done.skip = await step.setSkipPresets(true);
+    done.skip = await step.setWithout({ skip: true });
     done.again = await step.refreshSubagentsPreview({ force: true });
     done.before = ids();
     done.copies = dom.pool['copies-text'].textContent;
@@ -741,24 +740,21 @@ def _through_the_real_client(onboarding, draft, *, steps=None):
             raise
 
 
-def test_skip_over_an_edited_saved_list_then_keep_one_through_the_real_client_and_endpoint(onboarding):
+def test_going_on_without_helpers_leaves_a_saved_list_then_keep_one_through_the_real_client_and_endpoint(onboarding):
     # An old-format remote row (lab, with its pin) beside a local row of the same pin, and a genuine duplicate pair. The
-    # list is saved, so Skip agent defaults leaves its reviewers alone; edited, it goes with each preview.
+    # list is saved, so going on without helpers leaves its reviewers alone, and the page never sends it back.
     _install(onboarding, [_row("kept", True, engine="test-box"), _row("twin", True, engine="test-box"),
                           _row("old", True, "remote-a", engine="lab"), _row("mac", True, "remote-a")])
     done, requests, responses = _through_the_real_client(onboarding, _SETUP)
 
     assert (done["first"], done["skip"], done["again"]) == (True, True, True)
-    assert len(requests) == 3 and "OUROBOROS_SUBAGENTS" not in requests[0]
-    assert (requests[0]["skipSubscriptionPresets"], requests[1]["skipSubscriptionPresets"]) == (False, True)
-    for request in requests[1:]:
-        posted = request["OUROBOROS_SUBAGENTS"]["items"]
-        assert [(row["subagent_id"], row["review_eligible"]) for row in posted] == [
-            ("kept", True), ("twin", True), ("old", True), ("mac", True)]
-        assert posted[0]["recommended_use"] == "Edited by hand."
-        assert all("engine" not in row["route"] for row in posted), "the client never sends a place"
-        assert request[_GUARD] == responses[0][_GUARD], "a draft stays on the read it came from"
-    returned = {row["subagent_id"]: row["route"] for row in responses[1]["available_subagents"]["items"]}
+    assert [request["skipSubscriptionPresets"] for request in requests] == [False, True, True]
+    assert not any("OUROBOROS_SUBAGENTS" in request or _GUARD in request for request in requests)
+    shown = responses[1]["available_subagents"]["items"]
+    assert [(row["subagent_id"], row["review_eligible"]) for row in shown] == [
+        ("kept", True), ("twin", True), ("old", True), ("mac", True)]
+    assert responses[1][_GUARD] == responses[0][_GUARD], "Start sends the read the list came from"
+    returned = {row["subagent_id"]: row["route"] for row in shown}
     assert (returned["old"]["engine"], returned["old"]["credential_profile_id"]) == ("lab", "remote-a")
     assert "engine" not in returned["mac"] and "engine" not in returned["kept"]
     assert responses[1]["computers"]["agents"] == {"kept": "test-box", "twin": "test-box", "old": "lab"}

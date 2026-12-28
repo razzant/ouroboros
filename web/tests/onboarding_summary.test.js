@@ -159,23 +159,23 @@ test('going on without helpers names who checks the work only from the answer St
 
 test('a press that is gone leaves the focus to the words that stand there now; one that stays keeps it', (t) => {
     const page = reviewOf(t, { agents: { refusal: refusal(['cursor', 'empty']) } });
-    const out = page.body.querySelector('[data-review-part="out"]'), at = () => page.body.ownerDocument.activeElement;
+    const at = (selector) => page.body.ownerDocument.activeElement === page.body.querySelector(selector), out = '[data-review-part="out"]';
     page.body.querySelector('[data-review-again]').focus();
     page.facts.agents = { ...page.facts.agents, asking: true };
     page.step.refresh(page.body);
-    assert.equal(at(), out);
+    assert.ok(at(out));
     page.facts.agents = { ...page.facts.agents, asking: false };
     page.step.refresh(page.body);
     page.body.querySelector('[data-review-without]').focus();
     page.facts.agents.refusal = refusal(['cursor', 'unreadable']);
     page.step.refresh(page.body);
-    assert.equal(at(), page.body.querySelector('[data-review-without]'));
+    assert.ok(at('[data-review-without]'));
     page.step.lead(page.body);
-    assert.equal(at(), out);
+    assert.ok(at(out));
     page.facts.agents.refusal = null;
     page.step.refresh(page.body);
     page.step.lead(page.body);
-    assert.equal(at(), page.body.querySelector('.step-title'), 'nothing waits any more');
+    assert.ok(at('.step-title'), 'nothing waits any more');
 });
 
 test('a new install is told who writes first; one in use owes no first conversation', (t) => {
