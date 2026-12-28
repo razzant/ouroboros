@@ -122,8 +122,8 @@ _OWNER_WORDS_PARAM = (
 _START_TASK_DESCRIPTION = (
     "Start separate independent work with its own task id and card. This request's work already exists: "
     "move_to_project places it, with the same id. Memory of past work is not evidence that an artifact still exists; one "
-    "cheap probe (list_skills, list_files) shows it. The work starts in this room, in the one that project_id names, or "
-    "by project_name in the active room that was made under that name and still has it, else in a new one. "
+    "cheap probe (list_skills, list_files) shows it. By default it starts in this work's Project, else in this room; "
+    "project_id names another room, project_name the active one made under that name and still so named, else a new one. "
     "A room that was renamed, converted or made otherwise needs its id: its title as project_name would make a second room. "
     "A room this start creates begins on the model I name too, unless model_scope='work'; 'new_room' says the words I cite are "
     "about that room, which keeps it as my human's choice. A room that exists keeps its own. "

@@ -293,19 +293,17 @@ def _source_note(ctx: ToolContext, evt: Dict[str, Any], selected: str) -> str:
 def _inherited_project_scope(ctx: ToolContext) -> str:
     """The Project separate new work starts in when its start names none; ``""`` when the caller has none to give.
 
-    The nearest binding names it: the caller's own, its parent's or its root's (a move binds the root alone). Without one
-    it is the Project registered under the id the caller runs with; admission judges one being deleted. An id that no
-    Project has, taken from a folder or named through the task API, only scopes memory and lane: passed on, it would
-    register a Project nobody asked for, with the folder of the new work."""
+    The caller's own binding names it, else its root's (a move binds the root alone), else the id the caller runs with,
+    where a Project has that id. An id that none has, taken from a folder or named through the task API, only scopes
+    memory: passed on, it would register a Project nobody asked for, with the folder of the new work. A bound Project
+    that the registry lost raises; one being deleted is left to admission."""
     from ouroboros.project_admission import lineage_project, project_admission_view
 
     root, metadata = canonical_data_root(ctx), getattr(ctx, "task_metadata", None)
-    metadata = metadata if isinstance(metadata, dict) else {}
-    bound = lineage_project(root, [getattr(ctx, "task_id", ""), metadata.get("parent_task_id"), metadata.get("root_task_id")])
-    scope = str(getattr(ctx, "project_id", "") or "")
-    if bound or not scope:
-        return bound
-    return scope if project_admission_view(root, scope, allow_unregistered=True)["project"] else ""
+    tree_root = metadata.get("root_task_id") if isinstance(metadata, dict) else ""
+    bound = lineage_project(root, [getattr(ctx, "task_id", ""), tree_root])
+    pid = bound or str(getattr(ctx, "project_id", "") or "")
+    return pid if pid and project_admission_view(root, pid, allow_unregistered=not bound)["project"] else ""
 
 
 def _attach_client_surface(ctx: ToolContext, evt: Dict[str, Any]) -> None:
@@ -699,7 +697,7 @@ def _start_task(
                 "ordinary task over it — no separate workspace)"
             )
     elif not (room_id or workspace_sentinel) and getattr(ctx, "workspace_root", None):
-        repo_root_note = " (no folder was named, and this work's own is not passed on)"
+        repo_root_note = " (no folder was named: as from Main, it starts on Ouroboros's own repository, not in this work's folder)"
     tid = new_task_id()
     routing_token = uuid.uuid4().hex
     disabled_reason = _promotion_pool_disabled_from_snapshot(ctx)

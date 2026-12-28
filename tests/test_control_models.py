@@ -770,7 +770,7 @@ def test_main_role_cannot_be_saved_as_a_route_but_room_follow_main_remains(confi
 @pytest.mark.parametrize("caller", ["the id of its folder", "a Project", "a store that is busy"])
 def test_a_room_switch_that_names_no_project_reaches_only_a_project_the_caller_has(configured_model_start, monkeypatch, caller):
     from ouroboros.composer_cognition import read_model_choice
-    from ouroboros.projects_registry import create_project
+    from ouroboros.projects_registry import create_project, list_projects
     from ouroboros.store import StoreBusy
     from ouroboros.tools.control_runtime import _switch_model
 
@@ -789,6 +789,7 @@ def test_a_room_switch_that_names_no_project_reaches_only_a_project_the_caller_h
             "a store that is busy": "room could not be read (StoreBusy: "}[caller]
     assert said in text and ("Nothing was saved." in text) is (caller == "a store that is busy")
     assert read_model_choice(ctx.drive_root, "orchard")["model"] == ("vendor/fast-one" if caller == "a Project" else before)
+    assert [row["id"] for row in list_projects(ctx.drive_root)] == ["orchard"]
 
 
 def test_words_about_everything_new_reach_the_main_chats_own_writer_and_never_mains_role(model_start, tmp_path, monkeypatch):

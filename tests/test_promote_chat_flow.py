@@ -909,9 +909,9 @@ def test_a_confirmed_start_names_a_room_only_where_it_is_bound(swarm_host, monke
 ])
 def test_a_start_that_names_no_project_joins_only_a_project_its_caller_belongs_to(
         swarm_host, tmp_path, caller, folder, joins):
-    """An id that no Project has, taken from a folder or named through the API, scopes the caller's memory and lane.
-    Passed on, it would register a Project nobody asked for, with the folder of the new work. The default is the Project
-    that a binding of the caller's tree names, else the one that has the caller's id, though its card is in Main. A
+    """An id that no Project has, taken from a folder or named through the API, only scopes the caller's memory. Passed
+    on, it would register a Project nobody asked for, with the folder of the new work. The default is the Project that a
+    binding of the caller or of its root names, else the one that has the caller's id, though its card is in Main. A
     retry label, which any client may write into a task's metadata, names no room."""
     from ouroboros import projects_registry as registry
     from ouroboros.tools.control import _start_task
@@ -952,6 +952,23 @@ def test_a_start_that_names_no_project_joins_only_a_project_its_caller_belongs_t
     assert queued.get("workspace_root") == (str(folders[folder or "garden"]) if folder or room else None)
     assert registry.project_id_for_task(host.root, queued["id"], strict=True) == room
     assert {row["id"] for row in registry.list_projects(host.root)} == before
+
+
+def test_a_start_whose_bound_project_the_registry_lost_makes_no_other_one(tmp_path):
+    """The binding still names the room, so its missing row is a loss and never the absence a new Project starts from."""
+    import json
+
+    from ouroboros import projects_registry as registry
+    from ouroboros.tools.control import _start_task
+
+    for room in ("garden", "orchard"):
+        registry.create_project(tmp_path, room)
+    registry.bind_task_to_project(tmp_path, "caller", "garden", origin={"absent": "system"})
+    path = registry._registry_path(tmp_path)
+    kept = [row for row in json.loads(path.read_text(encoding="utf-8"))["projects"] if row["id"] == "orchard"]
+    registry._save(tmp_path, {"projects": kept})
+    ctx = _managed_swarm_ctx(tmp_path, project_id="garden", task_id="caller")
+    assert "The registered Project is missing." in _start_task(ctx, "Work", title="Work") and not ctx.pending_events
 
 
 @pytest.mark.parametrize("asked,read", [
