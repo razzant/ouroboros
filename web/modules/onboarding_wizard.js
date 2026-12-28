@@ -352,11 +352,12 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         each('leave');
         resetSecretReveals(root);
         const face = here().face?.() || {};
-        sheet.show(state.completedRestartMode ? restartHtml() : here().html(), { move, back, hero: Boolean(face.hero || state.completedRestartMode),
+        const over = state.completedRestartMode ? restartHtml() : state.receipt ? '<h2 class="step-title">Setup is saved</h2>' : '';  // nothing here is edited any more
+        sheet.show(over || here().html(), { move, back, hero: Boolean(face.hero || over),
             top: back ? scrolled.get(state.currentStep) || 0 : 0,
             mount() {
                 if (state.completedRestartMode) document.getElementById('open-app-btn')?.addEventListener('click', () => { window.location.replace('/'); });
-                else here().mount(sheet.body);
+                else if (!over) here().mount(sheet.body);
             } });
         sync();
     }
@@ -381,7 +382,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const text = state.error || (unknown ? 'The last save did not return a confirmed result.' : awaited);
         const foot = state.completedRestartMode ? {} : state.receipt ? {
             next: { disabled: busy, primary: true, label: 'Try again' },
-            check: { disabled: busy, label: 'Open without it' },
+            check: { disabled: busy, primary: false, label: 'Open without it' },
         } : {
             back: (index > 0 || face.back) && { disabled: busy },
             skip: forward && index < ORDER.length - 2 && { disabled: busy || waits },
@@ -389,7 +390,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             reloadAgents: last && assignmentsMoved() && { disabled: busy },
             next: forward && { disabled: busy || waits, primary: !unknown,
                 label: !last ? 'Continue' : state.saving ? 'Saving...' : unknown ? 'Retry save' : 'Start Ouroboros' },
-            check: unknown && { disabled: state.saving, label: 'Check status' },
+            check: unknown && { disabled: state.saving, primary: true, label: 'Check status' },
         };
         sheet.paint({ current: currentStep, foot,
             mood: state.completedRestartMode ? 'awake' : index > 0 ? currentStep : face.mood || (reached ? 'in' : 'home'),
@@ -567,7 +568,8 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         say('');
         if (language && !(await applyStagedLanguage())) {
             state.saving = false;
-            return say('Setup is saved. My settings are busy, so I could not switch the language yet.');
+            show('rise');
+            return say('My settings are busy, so I could not switch the language yet.');
         }
         await finish(receipt);
     }

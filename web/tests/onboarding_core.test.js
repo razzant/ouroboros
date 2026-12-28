@@ -466,7 +466,8 @@ test('an ordinary Start whose language finds the writer busy keeps the choice an
             : busy-- > 0 ? { status: 503, body: { error: 'busy' } } : { body: { language: 'de', entries: {} } }) });
         shown.env.state.languageChoice = 'de';
         await shown.press('next-btn');
-        assert.equal(shown.said(), 'Setup is saved. My settings are busy, so I could not switch the language yet.');
+        assert.deepEqual([shown.root.querySelector('.sheet-body').textContent.trim(), shown.said()], ['Setup is saved', 'My settings are busy, so I could not switch the language yet.']);
+        assert.deepEqual(['next-btn', 'check-save-btn'].map((id) => shown.button(id).classList.contains('btn-primary')), [true, false]);
         assert.deepEqual([shown.shown().sort(), shown.button('next-btn').textContent, shown.button('check-save-btn').textContent], [['check-save-btn', 'next-btn'], 'Try again', 'Open without it']);
         assert.ok(shown.root.querySelectorAll('.wizard-step').filter((row) => !row.hasAttribute('aria-current')).every((row) => row.disabled), 'what is saved is not edited here');
         assert.deepEqual([shown.left, shown.env.state.languageChoice], [[], 'de']);
