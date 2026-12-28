@@ -933,7 +933,7 @@ def test_ui_smoke_widget_retain_keeps_running_across_pages(direct_server_with_da
                 page.wait_for_timeout(300)
                 assert frame_count(page, "kept") == 1, "the read is still held; nothing may stop yet"
                 shown_page = """() => {
-                    const box = document.querySelector('#content > .page.active').getBoundingClientRect();
+                    const box = document.querySelector('.page.active').getBoundingClientRect();
                     return [box.left, box.top, box.width, box.height];
                 }"""
                 beside_kept = page.evaluate(shown_page)
