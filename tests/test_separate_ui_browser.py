@@ -42,6 +42,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._wizard_walk import sign_in_by_server
 from tests.settings_browser_helpers import commit_row, open_settings
 from tests.settings_section_helpers import show_card
 from tests.separate_ui_support import (
@@ -1003,18 +1004,9 @@ def test_a_fresh_install_is_set_up_without_a_key_through_the_proxy(tmp_path, req
             page.wait_for_url(stack.url + "/", timeout=30_000)
             before = session.api("GET", "/api/onboarding/bootstrap", None)
             wizard = page.frame_locator("#onboarding-overlay iframe.onboarding-frame")
-            wizard.locator('[data-collapse="api-access"] > summary').click(timeout=30_000)
-            # A keyless endpoint is the compatible card's own Default key (docs/DESIGN.md §7: a key is a row of its
-            # provider's card), and the card opens by its own head, apart from the "More options" disclosure.
-            wizard.locator('[data-provider-card="compatible"] [data-provider-toggle]').click()
-            wizard.locator("#s-openai-compatible-base-url").fill(core.model.base_url)
-            session.shot("1-setup-provider")
-            wizard.locator("#next-btn").click()
-            wizard.locator('[data-model-role="main"] [data-model-role-model]').fill("openai-compatible::mock-model")
-            # Models to Summary: every step the rail shows after Models (Consciousness only on a root with no state).
-            for _step in range(wizard.locator(".wizard-step").count() - 2):
-                wizard.locator("#next-btn").click()
-            wizard.locator(".summary-card").first.wait_for(timeout=30_000)
+            sign_in_by_server(wizard, core.model.base_url, shot=lambda: session.shot("1-setup-provider"))
+            wizard.locator("#skip-btn").click()
+            wizard.locator(".review-row").first.wait_for(timeout=30_000)
             session.shot("2-setup-summary")
             with page.expect_response(lambda r: r.url.endswith("/api/onboarding/complete")) as completed:
                 wizard.locator("#next-btn").click()

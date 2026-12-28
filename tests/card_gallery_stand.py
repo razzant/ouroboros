@@ -65,13 +65,13 @@ CORPORA = {
     "card_gallery": REPO / "tests" / "fixtures" / "card_gallery.json",
     "work_projection_cases": WEB / "tests" / "fixtures" / "work_projection_cases.json",
     "consciousness_contract": WEB / "tests" / "fixtures" / "consciousness_contract.json",
+    "setup_bootstrap": WEB / "tests" / "fixtures" / "onboarding_bootstrap.json",
 }
 STAND_FILES = {"stand.js": "text/javascript; charset=utf-8", "stand.css": "text/css; charset=utf-8"}
 # The card corpus's families whose scenes read their own recorded answers.
-RECORDED = ("quiz", "living_card", "reviews", "widgets", "login", "skills", "task_card", "agents", "share", "connection",
-            "provider_card")
+RECORDED = ("quiz", "living_card", "reviews", "widgets", "login", "skills", "task_card", "agents", "share", "connection")
 # Families drawn in the setup wizard's document: its head (its sheets: onboarding.css too), not the app's.
-SETUP = ("connection", "provider_card")
+SETUP = ("connection", "signin")
 STATIC_PREFIXES = ("/static/", "/onboarding/static/")  # both are web/, as server_web.py serves them
 DEFAULT_VIEWPORTS = ((1440, 900), (390, 844))
 # Frames that read the same on every machine: the recorded data's language and clock, not the host's.

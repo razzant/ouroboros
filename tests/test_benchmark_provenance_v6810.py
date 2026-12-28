@@ -276,6 +276,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "capability_profile_mismatch": (False, "control_delegation.py:81 rejected delegate call"),
     "option_index_required": (False, "gateway/task_decision.py quiz-answer HTTP 400 validation; an owner-UI refusal, never a trial rail"),
     "action_invalid": (False, "gateway/task_decision.py rejects an unknown owner decision action (HTTP 400); no task transition"),
+    "reply_excerpt_invalid": (False, "gateway/task_decision.py refuses a malformed quoted part of a card, or one sent with anything but a quiz answer (HTTP 400), before any answer is recorded; no task transition"),
     "close_payload_invalid": (False, "gateway/task_decision.py rejects answer fields or a non-quiz target for closure (HTTP 400); no task transition"),
     "close_reason_invalid": (False, "gateway/task_decision.py refuses a closure reason that is not text (HTTP 400); a blank one records the owner's standard sentence; the question remains unanswered, no task transition"),
     "quiz_close_failed": (False, "gateway/task_decision.py closure ingress failed (HTTP 503); question delivery may remain owed, but no task attempt was truncated"),

@@ -2429,12 +2429,17 @@ html[data-layout="stack"] .chat-find {
     outline: none;
 }
 
+/* The sheet's own calm ground (onboarding_sheet.css), up to the window's edges: nothing under setup works yet, so
+   nothing of it shows. */
 .onboarding-overlay-backdrop {
     position: absolute;
     inset: 0;
-    background: rgba(var(--media-rgb), 0.78);
-    backdrop-filter: var(--scrim-filter);
-    -webkit-backdrop-filter: var(--scrim-filter);
+    background: rgb(var(--media-rgb));
+}
+
+/* Fullscreen in Telegram its own controls lie over the page's edges; the frame inside cannot know of them. */
+html[data-telegram-fullscreen="active"] .onboarding-overlay {
+    padding: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left);
 }
 
 .onboarding-surface {
@@ -2458,7 +2463,6 @@ html[data-layout="stack"] .chat-find {
     display: flex;
     justify-content: flex-end;
     padding: 8px;
-    background: var(--bg-primary);
 }
 
 .onboarding-restart-card {
@@ -12365,9 +12369,8 @@ html[data-layout="stack"] .project-panel {
 :root[data-theme="light"] .harness-account-row.harness-exhausted { background: var(--status-warn-bg); }
 /* "Checking…" keeps the inspect button's width, so a press resizes nothing (DESIGN principle 6). */
 .harness-maintenance-actions [data-maintenance-action="inspect"] { min-width: 7.5em; }
-/* The login card frames itself: .panel-card is an onboarding.css class the
-   settings pages never load, so leaning on it rendered a bare, frameless
-   card (finding #4). Same ui-card tokens as every other panel surface. */
+/* The login card frames itself: setup's own sheet (onboarding.css) is never loaded by the Settings pages. Same ui-card
+   tokens as every other panel surface. */
 .harness-login-card {
     margin-top: 8px;
     display: flex;

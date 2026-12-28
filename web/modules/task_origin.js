@@ -4,12 +4,12 @@
 // origin, and an absent fact adds no word. A root card and a Main portal say it in one meta line under their name,
 // without the place while the name already is it; a nested child's origin is its parent's. Details keep it whole.
 // The same facts decide two things of a card in Main: whether it offers a Project, and whether it stays once it ended.
-import { tr } from './i18n.js';
+import { listWords, tr } from './i18n.js';
 import { escapeHtmlText as escapeHtml } from './utils.js';
 import { META_PART_SEPARATOR } from './harness_presentation.js';
 import { placeLabelOnce } from './chat_media.js';
 import { writeTextInPlace } from './selection_lifecycle.js';
-import { capitalized, heardFactWord, listWords, sameWords, wakeFactWord } from './consciousness_words.js';
+import { capitalized, heardFactWord, sameWords, wakeFactWord } from './consciousness_words.js';
 import { historyNodeIsHeld } from './chat_history_replay.js';
 import { reviewGroupCounts } from './review_presentation.js';
 

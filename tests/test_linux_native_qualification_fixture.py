@@ -187,7 +187,7 @@ const parent = {pywebview:{api}, postMessage:(...args) => posted.push(args)};
 const inside = vm.createContext({parent, location:{href:'http://127.0.0.1:1234/onboarding', origin:'http://127.0.0.1:1234'}});
 inside.Function = vm.runInContext('Function', inside);
 const frame = {getBoundingClientRect:() => box, contentWindow:inside,
-    contentDocument:{readyState:'complete', body:{innerText:'Welcome'}, querySelector:selector => selector === '#next-btn' ? next : null}};
+    contentDocument:{readyState:'complete', body:{innerText:'Welcome'}, querySelector:selector => selector === '.wizard-step' ? next : null}};
 const context = {
     document: {readyState:'complete', title:'Ouroboros', body:{innerText:''}, fonts:{ready:Promise.resolve()},
         querySelector: selector => selector === '#onboarding-overlay iframe' ? frame : selector === '#onboarding-overlay' ? {} : null},

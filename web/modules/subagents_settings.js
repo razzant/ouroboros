@@ -37,7 +37,7 @@ import {
 import { bindRecheckMarks, recheckMarkHtml, syncRecheckState } from './safety_recheck.js';
 import { CODECS, CONFIRMS, bindSettingRows, landed, paintWithRow, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
-import { agentShowsEngine, awayAccountHtml, awayEngine, awayModels, bindComputerField, comparisonRow, computerFieldHtml, draftedComputerSettings, fieldComputers, keepLegacyEngine, legacyPins, patchModelNote, readFieldEngines, sameAgentEngineAs as sameEngineAs, saveAgentSettings, startSeat, withoutLegacyPin } from './agent_computer_field.js';
+import { agentShowsEngine, awayAccountHtml, awayEngine, awayModels, bindComputerField, comparisonRow, computerFieldHtml, draftedComputerSettings, fieldComputers, keepLegacyEngine, patchModelNote, readFieldEngines, sameAgentEngineAs as sameEngineAs, saveAgentSettings, withoutLegacyPin } from './agent_computer_field.js';
 import { AGENT_COMPUTERS_KEY, NEW_SESSIONS_KEY } from './computers.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { rowById, rowsOf } from './settings_rows.js';
@@ -226,15 +226,6 @@ const atLimit = (state) => Boolean(state?.loaded) && (state.setting?.items?.leng
 const held = (state) => (atLimit(state) ? ' aria-disabled="true"' : '');
 
 export { reviewPoolRows, reviewPoolCopies, reviewCopiesText };
-
-/** `subagent_runtime.PACKET_ONLY_POOL_WARNING`, the save warning of a pool no row of which reads the repository. */
-export const PACKET_ONLY_POOL_WARNING = 'Every reviewer is a Packet row, so none reads the repository and the coupling question (how the change fits the rest of the code) goes unanswered: every review of a commit to Ouroboros itself ends without a verdict. Mark a reviewer that reads the work itself.';
-
-/** A non-empty pool whose every row is Packet (`subagent_runtime.coupling_unanswerable`). */
-export function packetOnlyReviewPool(setting) {
-    const pool = reviewPoolRows(setting);
-    return pool.length > 0 && pool.every((row) => row?.route?.kind === ROUTE_KIND_API_MODEL && row?.delivery === 'packet');
-}
 
 /** The empty-pool refusal of a judged catalog draft (the server applies the same rule). */
 export function reviewPoolErrors(setting, { judged = false, allowEmpty = false } = {}) {
@@ -1214,14 +1205,14 @@ export function createAvailableSubagentsEditor({
         return true;
     }
 
-    // At the limit each held Add and Duplicate carries the one hint (ui_hint.js) in its host, all saying the one fact, inside the box that clips it: the Settings page's scroller, or onboarding's collapse (overflow hidden).
+    // At the limit each held Add and Duplicate carries the one hint (ui_hint.js) in its host, all saying the one fact, inside the scroller that clips it.
     function bindFullHints(container) {
         disposeHints();
         if (!atLimit(state)) return;
         const said = { text: `The list holds at most ${MAX_AVAILABLE_SUBAGENTS} ${page ? 'agents' : 'subagents'}, including those switched off.`,
             rule: 'Remove one to add another.' };
         for (const host of container.querySelectorAll?.('[data-full-hint]') || []) {
-            const hint = createHint(host, { doc: getDoc(), boundary: host.closest?.('.settings-page, .wizard-collapse'), dismissOutside: true });
+            const hint = createHint(host, { doc: getDoc(), boundary: host.closest?.('.settings-page'), dismissOutside: true });
             hint.say(said);
             host.querySelector('button')?.setAttribute('aria-describedby', hint.el.id);
             for (const type of ['pointerenter', 'focusin', 'click']) host.addEventListener(type, () => hint.show());
@@ -1288,20 +1279,17 @@ export function createAvailableSubagentsEditor({
         if (!page) {
             state.computers = response?.computers;  // only the assignment map; Settings' engine catalogue is not in setup
             state.processingPreference = String(response?.processing_preference || '');
-            if (response?.assignments_if_unchanged) Object.assign(state, { assignmentsRead: response.assignments_if_unchanged, savedPins: legacyPins(response.available_subagents) });  // only a read of the saved roster carries one, with its old pins
+            if (response?.assignments_if_unchanged) Object.assign(state, { assignmentsRead: response.assignments_if_unchanged });  // only a read of the saved roster carries one
         }
     }
-
-    // An answer that brings the very list shown keeps its rows as drawn.
-    const sameRows = (setting) => Boolean(setting) && state.loaded && sameSaved(setting, state.setting)
-        && setting.items.every((row, index) => row.route.engine === state.setting.items[index].route.engine);
 
     function applyGeneratedPreview(response) {
         const parsed = parseAvailableSubagentsSetting(response?.available_subagents);
         state.source = String(response?.source || state.source || 'onboarding_default');
         state.diagnostics = response?.diagnostics || [];
         const canApply = generatedPreviewCanReplace({ dirty: state.dirty || state.choice?.open, parsedSetting: parsed.setting });
-        const sameAssignment = sameRows(parsed.setting);
+        const sameAssignment = parsed.setting && state.loaded && sameSaved(parsed.setting, state.setting)
+            && parsed.setting.items.every((row, index) => row.route.engine === state.setting.items[index].route.engine);
         if (canApply) {
             adoptPreviewComparison(response);
             Object.assign(state, { loaded: true, parseError: '', saveAttempted: false, allowEmptyReviewPool: sameAssignment && state.allowEmptyReviewPool });
@@ -1414,16 +1402,6 @@ export function createAvailableSubagentsEditor({
         },
         refreshGeneratedPreview: maybeRefreshGeneratedPreview,
         applyGeneratedPreview,
-        applyOwnerPreview(response) {
-            const parsed = parseAvailableSubagentsSetting(response?.available_subagents);
-            if (!parsed.setting) return { applied: false, error: parsed.error };
-            const same = sameRows(parsed.setting), confirmed = state.allowEmptyReviewPool && sameSaved(parsed.setting, state.setting);  // the tick holds for the list it was given for
-            adoptPreviewComparison(response);
-            if (!same) load(parsed.setting, { source: 'configured_by_owner' });
-            Object.assign(state, { allowEmptyReviewPool: confirmed, diagnostics: response?.diagnostics || [] });
-            markDirty({ structural: true }); paint({ discoveryOnly: same });
-            return { applied: true, error: '' };
-        },
         /** Settings: the document just read. A never-saved roster shows the candidate the server proposes. */
         adopt(settings) {
             state.supportsScopes = settings?._meta?.setup_contract?.scopedModelCatalogs === true;
@@ -1458,8 +1436,6 @@ export function createAvailableSubagentsEditor({
         get allowEmptyReviewPool() { return ALLOW_EMPTY_REVIEW_POOL in availableSubagentsSavePayload(state); },
         get setting() { return buildAvailableSubagentsSetting(state.setting); },
         get assignmentsRead() { return state.assignmentsRead; },
-        get seats() { return new Map(state.setting.items.map((row) => [row.subagent_id, startSeat(canonicalRow(row), state.computers, state.savedPins?.get(row.subagent_id))])); },  // Setup's Summary: each row's seat as Start saves it
-        discardDraft() { Object.assign(state, { dirty: false, signature: '', allowEmptyReviewPool: false }); },  // Reload drops the draft and its confirmation
         get loaded() { return state.loaded; }, get destroyed() { return state.destroyed; },
         get dirty() { return state.dirty; }, get parseError() { return state.parseError; },
         get unsavedChoice() { return Boolean(reviewers?.changed); },
@@ -1469,10 +1445,6 @@ export function createAvailableSubagentsEditor({
 }
 
 const LOADING_AGENTS = '<div class="available-subagents-empty">Loading Available subagents…</div>';
-export function availableSubagentsEditorHost(hostId = 'available-subagents-editor') {
-    return `<div id="${escapeHtml(hostId)}" class="available-subagents-editor">${LOADING_AGENTS}</div>`;
-}
-
 // What the Reviewer tick means under the SAVED Access, one line each (IMPL_SPEC §5): Cyber Pro
 // composes freely (review_helpers.cyber_review_authority).
 export const REVIEWER_TICK_CAPTIONS = Object.freeze({

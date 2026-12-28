@@ -2,6 +2,12 @@
  *  diagnostics and GPU probe output are inserted locally into translation-excluded status nodes. */
 import { fmt, tx } from './i18n.js';
 
+// Asked before an install that updates an installed runtime: pip then takes the newest llama-cpp-python release. That
+// may be the verified one itself (`runtime_verified_version`, which Ouroboros's checks run against); only a newer
+// one is unchecked, so the question says what follows in that case and claims nothing of the release it cannot see.
+export const UPDATE_QUESTION = { title: 'Update the local runtime?', confirmLabel: 'Update',
+    body: 'This installs the newest llama-cpp-python release pip finds. Installed now: {installed}. Verified with Ouroboros: {verified}. If it is newer than {verified}, Ouroboros has not checked it, and checks that depend on the version (the tool test’s reading in Setup, the loaded-model status) may be unavailable until an Ouroboros release names it.' };
+
 const STATES = { offline: 'Offline', loading: 'Loading', downloading: 'Downloading', ready: 'Ready', error: 'Error',
     stopping: 'Stopping. Waiting for the current step to end.' };
 // An install's own record outranks the last start's error, in its word, its text and its Details.

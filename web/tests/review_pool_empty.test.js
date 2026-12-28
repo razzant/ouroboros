@@ -127,8 +127,8 @@ test('an editor whose first preview has not answered states no count and no fail
 });
 
 // "Save without reviewers" answers the list it was given for: a generated preview that replaces the list asks again,
-// the same list keeps it, and an explicit discard (Reload saved agents) takes it with the draft.
-test('a replaced or discarded list asks again for Save without reviewers; the same list keeps it', () => {
+// the same list keeps it.
+test('a replaced list asks again for Save without reviewers; the same list keeps it', () => {
     const dom = accessEditorDom();
     const editor = createAvailableSubagentsEditor({ doc: dom.doc, win: null, baseline: 'generated' });
     const preview = (items) => editor.applyGeneratedPreview({ available_subagents: setting(items) });
@@ -140,10 +140,5 @@ test('a replaced or discarded list asks again for Save without reviewers; the sa
     dom.row(0).querySelector('[data-subagent-field="enabled"]').toggle(false);
     assert.deepEqual([editor.allowEmptyReviewPool, dom.toolbar.allowEmpty.checked], [false, false], 'a replaced list asks again');
     assert.match(editor.validate().join(' '), /Save without reviewers/);
-    dom.toolbar.allowEmpty.toggle(true);
-    editor.discardDraft();
-    assert.equal(editor.allowEmptyReviewPool, false, 'a discarded draft takes its confirmation');
-    preview([apiRow({ review_eligible: true, enabled: false }), sessionRow()]);  // the saved list read back
-    assert.deepEqual([editor.allowEmptyReviewPool, dom.toolbar.allowEmpty.checked], [false, false]);
     editor.destroy();
 });

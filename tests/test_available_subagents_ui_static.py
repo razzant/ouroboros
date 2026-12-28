@@ -38,7 +38,7 @@ def test_every_list_editor_reveals_its_added_entry_through_the_shared_helper() -
 
 def test_a_fresh_subagent_row_invites_and_only_a_save_attempt_makes_it_red() -> None:
     """docs/DESIGN.md "List editors": the section-level line and the row-local
-    tint appear only after the owner tried to save; Save and Finish say so
+    tint appear only after the owner tried to save; Save says so
     through `noteSaveAttempt`, which judges the rows that existed then (a row
     added afterwards is fresh again), and `validate()` stays pure."""
     editor = _read(MODULES / "subagents_settings.js")
@@ -48,7 +48,6 @@ def test_a_fresh_subagent_row_invites_and_only_a_save_attempt_makes_it_red() -> 
     assert "row._uiAttempted = true" in editor
     assert "Boolean(row._uiAttempted) && " in editor
     assert "row._uiAttempted && errors.length" in primitives
-    assert "agentsStep?.noteSaveAttempt?.();" in _read(MODULES / "onboarding_wizard.js")
 
 
 def test_the_review_pool_is_a_catalog_mark_and_the_route_primitives_stay_reviewer_free() -> None:
@@ -91,9 +90,8 @@ def test_onboarding_previews_and_commits_the_visible_owner_draft() -> None:
     assert "'/api/onboarding/subagents/preview'" in client
     assert "response?.available_subagents" in _read(MODULES / "subagents_settings.js")
     assert "refreshSubagentsPreview" in step
-    assert "OUROBOROS_SUBAGENTS: catalogDraft()," in wizard
-    assert "function catalogDraft() { return agentsStep?.availableSubagents || state.availableSubagents; }" in wizard
-    assert "Heavy', trim(state.heavyModel)" not in wizard
+    # What Start sends of the list, and when, is held by web/tests/onboarding_core.test.js.
+    assert "OUROBOROS_SUBAGENTS: roster()" in wizard
     assert "OUROBOROS_MODEL_HEAVY" not in wizard
 
 
@@ -113,7 +111,7 @@ def test_preview_contract_and_task_only_agy_copy_are_explicit() -> None:
     # compiles its families from it and lets familyLabel resolve each product name.
     assert "export const BOOTSTRAP_HARNESSES = ['codex', 'claude', 'cursor', 'agy'];" in harnesses
     assert "AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }))" in step
-    assert "familyLabel(family.harness" in step
+    assert "familyLabel(harness, snapshot, { catalogKnown })" in step
     assert "{ harness: 'agy', label:" not in step
     status = schemas["ClaudexorStatusResponse"]
     assert status["properties"]["subagent_last_delegation"]["type"] == "object"
@@ -125,8 +123,8 @@ def test_generated_preview_is_background_and_whole_draft_clean_gated() -> None:
     editor = _read(MODULES / "subagents_settings.js")
     wizard = _read(MODULES / "onboarding_wizard.js")
     assert "void maybeRefreshGeneratedPreview({ force: true });" in editor
-    assert "void agentsStep.refreshSubagentsPreview({ force: true });" in wizard
-    assert "agentsStep?.invalidateGeneratedPreview();" in wizard
+    assert "void agents()?.refreshSubagentsPreview({ force: true });" in wizard
+    assert "agents()?.invalidateGeneratedPreview();" in wizard
 
 
 def test_status_refresh_and_active_task_copy_keep_the_frozen_semantics() -> None:

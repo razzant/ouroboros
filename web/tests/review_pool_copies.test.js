@@ -129,14 +129,12 @@ test('reopened setup Keep one compares the preview computers and accounts in bot
         pinned('duplicate', 'mac-a'), pinned('other-account', 'mac-b')]),
         computers: { agents: { home: 'local', duplicate: 'local', 'other-account': 'local' }, new_sessions: 'test-box' },
         source: 'configured_by_owner' };
-    for (const receive of ['applyGeneratedPreview', 'applyOwnerPreview']) {
-        const dom = accessEditorDom(), changes = [];
-        const editor = createAvailableSubagentsEditor({ doc: dom.doc, win: null, onChange: (value) => changes.push(value) });
-        assert.equal(editor[receive](preview).applied, true);
-        dom.toolbar.keepOne.emit('click');
-        assert.deepEqual(changes.at(-1).items.map((row) => row.subagent_id), ['inherit', 'home', 'other-account']);
-        editor.destroy();
-    }
+    const dom = accessEditorDom(), changes = [];
+    const editor = createAvailableSubagentsEditor({ doc: dom.doc, win: null, onChange: (value) => changes.push(value) });
+    assert.equal(editor.applyGeneratedPreview(preview).applied, true);
+    dom.toolbar.keepOne.emit('click');
+    assert.deepEqual(changes.at(-1).items.map((row) => row.subagent_id), ['inherit', 'home', 'other-account']);
+    editor.destroy();
 });
 
 // The setup step over the real editor, answered like the endpoint: where each id runs is what is saved for it, and a
@@ -189,20 +187,14 @@ test('an edited old row and Keep one: its genuine copy still leaves, and nothing
     step.detach();
 });
 
-test('a draft stays on the read it came from: a moved read refuses it, and Reload shows the moved agent', async () => {
+test('a list goes to Start with the read it came from; asked for again it shows the moved agent and carries the new read', async () => {
     const world = { agents: {}, read: 'before' };
     const { dom, step, requests, ids } = reopenedSetup([session('a'), session('b')], world);
     assert.equal(await step.refreshSubagentsPreview(), true);
-    assert.equal(requests[0].assignments_if_unchanged, undefined, 'a read of the saved agents carries no guard');
-    dom.toolbar.keepOne.emit('click');
-    assert.deepEqual(ids(), ['a']);
     Object.assign(world, { agents: { b: 'test-box' }, read: 'after' });  // another window moves b
-    assert.equal(await step.refreshSubagentsPreview({ force: true }), false);
-    assert.equal(step.previewFailure.code, 'settings_changed_elsewhere');
-    assert.deepEqual(requests.at(-1).assignments_if_unchanged, { read: 'before' }, 'the draft keeps the read it came from');
-    assert.deepEqual(ids(), ['a'], 'the draft stays until Reload is pressed');
-    assert.equal(await step.reloadSavedAgents(), true);
-    assert.equal(requests.at(-1).OUROBOROS_SUBAGENTS, undefined);
+    assert.deepEqual(step.assignmentGuard, { assignments_if_unchanged: { read: 'before' } }, 'Start is refused with it');
+    assert.equal(await step.setWithout(), true);
+    assert.deepEqual(requests.map((request) => ['OUROBOROS_SUBAGENTS' in request, 'assignments_if_unchanged' in request]), [[false, false], [false, false]], 'a read of the saved agents carries no guard');
     assert.deepEqual(step.assignmentGuard, { assignments_if_unchanged: { read: 'after' } });
     assert.deepEqual(ids(), ['a', 'b']);
     dom.toolbar.keepOne.emit('click');
@@ -230,56 +222,6 @@ test('a review seat is said as Keep one reads it: its own computer, its pin ther
     const alike = catalog([worker('a', 'mac-a'), worker('b', 'mac-b')]), there = { agents: { a: 'test-box', b: 'test-box' } };
     assert.deepEqual(alike.items.map((row) => reviewSeat(row, there)), [{ engine: 'test-box', pin: '' }, { engine: 'test-box', pin: '' }]);
     assert.deepEqual(reviewPoolCopies(alike, '', there), [{ keep: 0, copies: [1] }]);
-});
-
-test('the setup editor says each seat as Start saves it: the pin saved beside an old computer leaves with it', async () => {
-    const worker = (id, pin, route = {}) => session(id, { route: { kind: ROUTE_KIND_AGENT_SESSION, target_id: 'codex=gpt-6', credential_profile_id: pin, ...route } });
-    const items = [worker('saved', 'srv-pin', { engine: 'test-box' }), worker('moved', 'mac-pin'), worker('home', 'mac-pin'),
-        api('key', { route: { kind: ROUTE_KIND_API_MODEL, target_id: 'openai/gpt-5.6-sol' } })];
-    const { step } = reopenedSetup(items, { agents: { saved: 'test-box', moved: 'test-box' }, read: 'before' });
-    assert.equal(await step.refreshSubagentsPreview(), true);
-    assert.equal(step.availableSubagents.items[0].route.engine, undefined, 'the roster Start sends names no computer');
-    assert.deepEqual([...step.seats], [['saved', { engine: 'test-box', pin: '' }], ['moved', { engine: 'test-box', pin: '' }],
-        ['home', { engine: '', pin: 'mac-pin' }], ['key', null]]);
-    step.detach();
-});
-
-test('an old row placed on this computer: Start saves Auto for its old pin, even picked again, keeps a pin picked anew, and Reload takes the pin saved since', async () => {
-    const legacy = session('legacy', { route: { kind: ROUTE_KIND_AGENT_SESSION, target_id: 'codex=gpt-6', credential_profile_id: 'srv-pin', engine: 'test-box' } });
-    const { dom, step } = reopenedSetup([legacy], { agents: { legacy: 'local' }, read: 'before' });  // saved on test-box, placed here now
-    const pick = (pin) => dom.row(0).querySelector('[data-subagent-field="account"]').emit('change', pin);
-    assert.equal(await step.refreshSubagentsPreview(), true);
-    assert.deepEqual(step.seats.get('legacy'), { engine: '', pin: '' }, 'untouched: the old pin left with test-box');
-    pick('mac-pin');
-    assert.deepEqual(step.seats.get('legacy'), { engine: '', pin: 'mac-pin' }, 'a pin picked anew stays');
-    pick('srv-pin');
-    assert.deepEqual(step.seats.get('legacy'), { engine: '', pin: '' }, 'the old pin picked again is the one Start drops');
-    assert.equal(step.availableSubagents.items[0].route.credential_profile_id, 'srv-pin', 'the Summary reads a copy: the draft Start sends stays as picked');
-    legacy.route.credential_profile_id = 'srv-pin-2';  // another window saved a different pin beside test-box
-    assert.equal(await step.reloadSavedAgents(), true);
-    assert.deepEqual(step.seats.get('legacy'), { engine: '', pin: '' }, 'Reload reads the pin saved now');
-    pick('srv-pin');
-    assert.deepEqual(step.seats.get('legacy'), { engine: '', pin: 'srv-pin' }, 'and the earlier one is a pin picked anew');
-    step.detach();
-});
-
-test('a row that names its computer in its target loses its pin at Start, and that old pin stays dropped after its Source changes', async () => {
-    const target = (id) => api(id, { route: { kind: ROUTE_KIND_API_MODEL, target_id: 'claudexor@test-box::codex=gpt-6', credential_profile_id: 'srv-pin' } });
-    const { dom, step } = reopenedSetup([target('named'), target('moved')], { agents: { named: 'test-box', moved: 'local' }, read: 'before' });
-    assert.equal(await step.refreshSubagentsPreview(), true);
-    assert.deepEqual([...step.seats], [
-        ['named', { engine: 'test-box', pin: '', target: 'claudexor::codex=gpt-6' }],
-        ['moved', { engine: '', pin: '', target: 'claudexor::codex=gpt-6' }],
-    ]);
-    const emit = (name, type, value) => dom.row(1).querySelector(`[data-subagent-field="${name}"]`).emit(type, value);
-    emit('route', 'change', 'subscription:codex');  // a plain subscription, placed on this computer
-    emit('model', 'input', 'gpt-6');
-    emit('account', 'change', 'srv-pin');
-    assert.equal(step.availableSubagents.items[1].route.credential_profile_id, 'srv-pin', 'the draft Start sends holds the pin as picked');
-    assert.deepEqual(step.seats.get('moved'), { engine: '', pin: '' }, 'it is still the pin saved with test-box: Start drops it');
-    emit('account', 'change', 'mac-pin');
-    assert.deepEqual(step.seats.get('moved'), { engine: '', pin: 'mac-pin' });
-    step.detach();
 });
 
 test('diverse rows, one row, unmarked or switched-off look-alikes and another effort are no copies', () => {

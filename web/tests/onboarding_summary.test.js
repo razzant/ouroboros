@@ -1,375 +1,241 @@
-// The first-run Summary (owner 2026-11-23, after the side-by-side: both screens as proposed): the choices that shape
-// the first hour lead, one row each in the rail's order, and every assignment Start saves waits behind one disclosure.
-// The rows are built from the real setup contract and the subscription fixture the wizard walks use; the wizard's own
-// walks (onboarding_wizard_render.test.js) prove the same rows reach the page and the completion request.
+// The Review step of first-run setup: six quiet rows, each with its Change, and under them a way out of a refused
+// Start only while it is needed. The bodies are the product's own; what the wizard has read is given.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { createConsciousnessStep } from '../modules/onboarding_consciousness.js';
-import { onboardingSettingsDraft } from '../modules/onboarding_agents_step.js';
-import { startSeat } from '../modules/agent_computer_field.js';
+import { WITH_HELPERS } from '../modules/onboarding_agents_step.js';
+import { createLimitsStep } from '../modules/onboarding_limits.js';
+import { createStarterSkillsStep } from '../modules/onboarding_starter_skills.js';
 import { createSummaryStep } from '../modules/onboarding_summary.js';
-import { overlaid } from './helpers/overlay_page.js';
+import { installCardDom } from './helpers/card_dom.js';
+import { BOOTSTRAP, settle, signedIn } from './helpers/setup_page.js';
 
-const BOOTSTRAP = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
-const SUBSCRIPTION = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
-const SOURCES = SUBSCRIPTION.catalog.model_sources;
-const CODEX = 'claudexor::codex=gpt-test';
-const CODEX_WAIT = 'In Auto, Ouroboros tries accounts with subscription quota for the same model first. Where supported, it can then use available Codex credits for that model with your permission. If no account can run the model, it waits for the reset.';
-const ACCESS = Object.fromEntries(BOOTSTRAP.contract.runtimeModes.map((mode) => [mode.value, mode.label]));
-const PACKET = { enabled: true, items: [{ subagent_id: 'packet', review_eligible: true, delivery: 'packet',
-    route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } }] };
+const PLAN = { kind: 'subscription', source: 'codex', name: 'ChatGPT', state: 'ready', error: '', before: null };
+const reviewer = (id, target_id, more = {}) => ({ subagent_id: id, enabled: true, review_eligible: true, effort: 'high', route: { kind: 'api_model', target_id }, ...more });
+const helper = (harness, more = {}) => ({ subagent_id: harness, route: { kind: 'agent_session', target_id: `${harness}=${harness}-model` }, ...more });
+const listOf = (...harnesses) => ({ enabled: true, items: [...harnesses.map((harness) => helper(harness)), reviewer('review-1', 'claudexor::codex=gpt-test')] });
+const ROSTER = listOf();
 
-const seatsOf = (catalog, computers) => new Map((catalog?.items || []).map((row) => [row.subagent_id, startSeat(row, computers)]));
-
-/** A Summary over a draft: by default a fresh Codex-only setup (no API key), as Review & start reaches it. */
-function summaryOf(draft = {}, read = {}, { offer = BOOTSTRAP.consciousnessOffer, local = [], computers, answered = {} } = {}) {
-    const state = { agentsConnected: ['codex'], runtimeMode: 'advanced', modelAccounts: {}, modelContextWindows: {},
-        mainModel: CODEX, lightModel: CODEX, totalBudget: 10, perTaskCostUsd: 5, ...draft };
-    const reads = () => {
-        const held = { api: false, subscription: true, local: false, profile: 'openrouter', connected: SOURCES, sources: SOURCES,
-            draft: onboardingSettingsDraft({ state, providerFields: BOOTSTRAP.contract.providerFields, modelSlots: BOOTSTRAP.contract.modelSlots }),
-            catalog: SUBSCRIPTION.preview.available_subagents, agents: { snapshot: null, catalogKnown: false }, ...read };
-        return { ...held, agents: { ...held.agents, seats: seatsOf(held.catalog, computers) } };  // as the wizard reads them from the editor
-    };
-    const step = createSummaryStep({ contract: BOOTSTRAP.contract, state, consciousness: createConsciousnessStep(offer),
-        localSlot: (slot) => local.includes(slot), accessLabel: (mode) => ACCESS[mode] || 'Advanced',
-        keyWords: (key) => (key === 'openaiKey' ? ['Responses'] : []), keySaid: (key) => answered[key] || '', reads });
-    return { step, state };
+/** Review on a page of its own. `read` is what the wizard has read; `refused` what the last Start answered. */
+function reviewOf(t, { read = {}, agents = {}, state = {}, refused = null, said = {}, bootstrap = BOOTSTRAP } = {}) {
+    const dom = installCardDom();
+    t.after(() => dom.restore());
+    const body = dom.doc.createElement('div'), went = [], pressed = [];
+    dom.doc.body.append(body);
+    const facts = { thinks: PLAN, quota: true, api: false, catalog: ROSTER, draft: {}, ...read,
+        agents: { snapshot: null, catalogKnown: false, previewError: '', unchecked: false, question: null, without: WITH_HELPERS, asking: false, ready: true, ...agents } };
+    const env = { bootstrap, contract: BOOTSTRAP.contract, state: { agentsConnected: ['codex'], runtimeMode: 'advanced', ...state }, facts: () => facts, localSlot: () => false, edited() {} };
+    const answer = { failure: refused };
+    const step = createSummaryStep({ ...env, reads: env.facts, limitsRows: createLimitsStep(env).summaryRows, go: (id) => went.push(id), keySaid: (key) => said[key] || '', failure: () => answer.failure,
+        recover: { allowNoReviewers(on) { env.state.allowNoReviewers = on; answer.failure = null; pressed.push(on); }, mainAtDefaultSpeed: () => pressed.push('speed'),
+            askAgain: () => pressed.push('again'), goWithout: (change) => pressed.push(change) } });
+    body.innerHTML = step.html();
+    step.bind(body);
+    return { step, body, went, pressed, facts, answer, state: env.state,
+        rows: () => body.querySelectorAll('.review-row').map((row) => [row.querySelector('.review-row-title').textContent,
+            row.querySelector('b').textContent, row.querySelector('small')?.textContent || '']) };
 }
 
-/** One part's rows as `[label, value]`, from the host that holds them; `null` when the page has no such part. */
-function rows(html, part) {
-    const body = html.match(new RegExp(`data-summary-part="${part}">((?:<div class="summary-kv">[\\s\\S]*?</div>)*)</div>`))?.[1];
-    return body === undefined ? null : [...body.matchAll(/<strong>([^<]*)<\/strong><span(?: data-i18n-authored)?>([^<]*)<\/span>/g)].map(([, label, value]) => [label, value]);
-}
-const labels = (list) => list.map(([label]) => label);
-
-test('the choices lead in the rail\'s order, then the Skills row and the limits; every assignment waits behind one closed disclosure', () => {
-    const html = summaryOf().step.html();
-    assert.deepEqual(rows(html, 'choices'), [['Connected access', 'Codex subscription · no API key'], ['Main model', 'Codex · gpt-test'],
-        ['Access level', 'Advanced'], ['Consciousness', 'On · Also on its own']]);
-    assert.deepEqual(rows(html, 'limits'), [['When quota runs out', CODEX_WAIT]]);
-    const assignments = rows(html, 'assignments');
-    assert.deepEqual(labels(assignments), ['Main', 'Light', 'Safety Supervisor', 'Vision', 'Consciousness model', 'Fallback', 'Agents', 'Reviewers'],
-        'every role Start saves, then the agents and the reviewers');
-    assert.deepEqual(assignments[0], ['Main', 'Codex · gpt-test · Auto rotation · Processing: Route default (inherited)'], 'Main whole');
-    assert.equal(assignments[2][1], 'Uses Light · Codex · gpt-test · Auto rotation · Processing: Route default (inherited)');
-    assert.equal(assignments[7][1], 'codex=gpt-test · Computer: This computer · Auto rotation · Effort: Auto · Processing: Route default (inherited)');
-    // The parts stand in that order in one card: the Skills row (the starter list's own) between the choices and the
-    // limits, the disclosure last, closed, with a summary a keyboard reaches and a screen reader names.
-    assert.match(html, /<div class="summary-card">\s*<div class="summary-card-rows" data-summary-part="choices">[\s\S]*<\/div>\s*<div data-starter-skills="row"><\/div>\s*<div class="summary-card-rows" data-summary-part="limits">[\s\S]*<details class="ui-disclosure summary-assignments" data-summary-assignments>\s*<summary>Models, agents and reviewers<\/summary>/);
-    assert.match(html, /<\/details>\s*<\/div>[\s\S]*?<div class="form-section" data-i18n-settings/, 'then the Language control');
+test('each choice is one row in the order of the steps, with what holds it, and its Change goes to its step', (t) => {
+    const page = reviewOf(t, { read: { catalog: listOf('codex', 'cursor', 'claude') } });
+    assert.deepEqual(page.rows(), [['Sign-in', 'ChatGPT', 'helpers: Cursor, Claude Code'], ['Access', 'Advanced', 'Also my own skills and outer code'],
+        ['Consciousness', 'On', 'I find work myself while you’re away. Your ChatGPT plan is the limit.'], ['Spending limit', '$200 a month', 'Only for paid keys, if you add one']]);
+    page.body.querySelectorAll('[data-review-change]').forEach((button) => button.click());
+    assert.deepEqual(page.went, ['accounts', 'budget', 'budget', 'budget']);
+    assert.ok(page.body.querySelector('[data-starter-skills="row"]'), 'the skills step paints its own rows between');
+    assert.deepEqual(page.body.querySelectorAll('.review-out').map((part) => part.innerHTML), ['', ''], 'nothing over the rows and nothing under them while nothing is wrong');
+    assert.doesNotMatch(page.body.innerHTML, /model-source-mark|setup-language/, 'words, no logos, and the language has its chip');
 });
 
-test('the step says Start begins the first conversation only where a first state is still to come', () => {
-    const first = summaryOf().step.html();
-    const lead = BOOTSTRAP.consciousnessOffer.words.summaryLead;
-    assert.match(lead, /begins your first conversation/);
-    assert.ok(first.includes(`<p class="step-copy">${lead.replace(/'/g, '&#39;')}</p>`), first.match(/<p class="step-copy">[^<]*/)?.[0]);
-    const summaryStep = BOOTSTRAP.contract.steps.find((step) => step.id === 'summary');
-    for (const offer of [{ ...BOOTSTRAP.consciousnessOffer, offered: false }, null]) {
-        const later = summaryOf({}, {}, { offer }).step.html();  // a state exists (or an older host): no promise, no row
-        assert.ok(later.includes(`<p class="step-copy">${summaryStep.copy}</p>`));
-        assert.doesNotMatch(later, /first conversation/);
-        assert.equal(labels(rows(later, 'choices')).includes('Consciousness'), false);
-    }
+test('the sign-in row says what is known of the way: ChatGPT as a helper, the way before, a key not answered yet', (t) => {
+    const key = { ...PLAN, kind: 'key', source: 'openrouter', name: 'OpenRouter' };
+    const page = reviewOf(t, { read: { thinks: { ...key, before: { name: 'ChatGPT' } }, catalog: listOf('codex') }, state: { openrouterKey: 'sk-or-x' }, said: { openrouterKey: 'Could not reach OpenRouter.' } });
+    assert.deepEqual(page.rows()[0], ['Sign-in', 'OpenRouter', 'Could not reach OpenRouter. · before: ChatGPT · helpers: ChatGPT']);
+    page.facts.thinks = { ...key, state: 'failed', error: 'OpenRouter is not connected here.' };
+    page.step.refresh(page.body);
+    assert.match(page.rows()[0][2], /^OpenRouter is not connected here\./);
 });
 
-test('Main among the choices names its source, its model and a pinned account; its whole row keeps the rest', () => {
-    const pinned = summaryOf({ modelAccounts: { main: 'work' }, modelContextWindows: { main: 200000 } }).step.html();
-    assert.deepEqual(rows(pinned, 'choices')[1], ['Main model', 'Codex · gpt-test · Account: work']);
-    assert.deepEqual(rows(pinned, 'assignments')[0],
-        ['Main', 'Codex · gpt-test · Account: work · Processing: Route default (inherited) · 200,000 tokens, set by you']);
-    // An API Main, with its key: the connection rows say the key, the limits say the money.
-    const api = summaryOf({ mainModel: 'google/gemini-3.8-flash', lightModel: '', openaiKey: 'sk-test-not-a-secret', openrouterKey: 'sk-or-test' },
-        { api: true, subscription: false, profile: 'openrouter' }).step.html();
-    assert.deepEqual(rows(api, 'choices').slice(0, 4), [['Connected access', 'OpenRouter'], ['OpenAI', 'configured · Responses'],
-        ['OpenRouter', 'configured'], ['Main model', 'OpenRouter · google/gemini-3.8-flash']]);
-    assert.deepEqual(rows(api, 'limits'), [['Total API budget', '$10.00'], ['Per-task API cap', '$5.00']]);
-    // A key its provider did not take is not "configured": the row says what was heard, beside what the key would use.
-    const unproven = summaryOf({ mainModel: 'zai::glm-5.3', zaiKey: 'zai-test', zaiPlan: 'coding', openaiKey: 'sk-test', anthropicKey: 'sk-ant-test' },
-        { api: true, subscription: false }, { answered: { zaiKey: 'This key has no credits', openaiKey: 'Could not reach OpenAI' } }).step.html();
-    assert.deepEqual(rows(unproven, 'choices').slice(1, 4), [['Anthropic', 'configured'], ['Z.ai (GLM)', 'This key has no credits · coding plan'],
-        ['OpenAI', 'Could not reach OpenAI · Responses']]);
-    // GigaChat has one row, for the way of signing in that is active; a user without a password is none.
-    const gigachat = { mainModel: 'gigachat::GigaChat-3-Ultra', gigachatUser: 'user' };
-    for (const [typed, said] of [[{}, null], [{ gigachatPassword: 'x' }, 'No access'], [{ gigachatPassword: 'x', gigachatCredentials: 'y' }, 'This key has no credits']]) {
-        const html = summaryOf({ ...gigachat, ...typed }, { api: true, subscription: false },
-            { answered: { gigachatPassword: 'No access', gigachatCredentials: 'This key has no credits' } }).step.html();
-        assert.deepEqual(rows(html, 'choices').filter(([label]) => label === 'GigaChat'), said ? [['GigaChat', said]] : []);
-    }
-    // A blank budget is said as unknown, never $0.00.
-    assert.deepEqual(rows(summaryOf({ totalBudget: '' }, { api: true }).step.html(), 'limits')[0], ['Total API budget', '—']);
+test('the sign-in row names who is saved as a helper: the programs of the list Start would save, and nobody while there is none', (t) => {
+    // Claude Code is signed in with an API key, so the host made no helper of it.
+    const page = reviewOf(t, { read: { catalog: listOf('codex', 'cursor', 'agy') }, state: { agentsConnected: ['codex', 'cursor', 'agy', 'claude'] } });
+    const helpers = (agents, catalog = page.facts.catalog) => { page.facts.agents = { ...page.facts.agents, question: null, previewError: '', unchecked: false, without: WITH_HELPERS, ...agents }; page.facts.catalog = catalog; page.step.refresh(page.body); return page.rows()[0][2]; };
+    assert.equal(helpers({}), 'helpers: Cursor, Antigravity');
+    assert.equal(helpers({ without: { skip: false, leftOut: ['cursor'] } }), 'helpers: Antigravity');
+    for (const none of [{ without: { skip: true, leftOut: ['cursor', 'agy'] } }, { previewError: 'The agent engine is not running.' }, { question: question(['cursor', 'empty']) }]) assert.equal(helpers(none), '');
+    assert.equal(helpers({ previewError: 'The agent engine is not running.', unchecked: true }), 'accounts not checked', 'no word is made of a read that did not come');
+    assert.equal(helpers({}, { enabled: true, items: [helper('cursor', { enabled: false }), helper('agy')] }), 'helpers: Antigravity');
+    assert.equal(helpers({}, { ...listOf('cursor'), enabled: false }), '');
 });
 
-test('accounts nobody could read are said as not checked: neither "API/local access only" nor a provider stands in for them', () => {
-    const said = (accountsKnown, read = {}, draft = {}) => {
-        const html = summaryOf({ agentsConnected: [], ...draft }, { subscription: false, ...read, agents: { snapshot: null, catalogKnown: false, accountsKnown } }).step.html();
-        return [rows(html, 'choices')[0][1], rows(html, 'assignments')[6][1]];
-    };
-    assert.deepEqual(said(false), ['Not checked', '1 Available subagent · accounts not checked']);
-    assert.deepEqual(said(false, { api: true }), ['OpenRouter', '1 Available subagent · accounts not checked'], 'a key is known all the same');
-    assert.deepEqual(said(false, { api: true }, { skipSubscriptionPresets: true }), ['OpenRouter', '1 Available subagent · accounts not checked · agent defaults skipped']);
-    assert.deepEqual(said(true, { api: true }), ['OpenRouter', '1 Available subagent · API/local access only'], 'read, and none is connected');
+test('a late read rewrites only the row whose words moved', (t) => {
+    const page = reviewOf(t);
+    const [signin, access] = page.body.querySelectorAll('.review-row');
+    page.step.refresh(page.body);
+    assert.equal(page.body.querySelectorAll('.review-row')[0], signin);
+    page.facts.thinks = { ...PLAN, name: 'Claude Code', source: 'claude' };
+    page.step.refresh(page.body);
+    assert.notEqual(page.body.querySelectorAll('.review-row')[0], signin);
+    assert.equal(page.rows()[0][1], 'Claude Code');
+    assert.ok(access);
 });
 
-test('a repository model beside a subscription names the GGUF, not the cloud id, and does not use its quota', () => {
-    const { step } = summaryOf({ localSource: 'fixture-labs/Local-GGUF', localFilename: 'quant/repository-test.gguf',
-        localRoutingMode: 'all', mainModel: CODEX, lightModel: '', fallbackModel: CODEX },
-        { local: true }, { local: ['main', 'light', 'consciousness', 'fallback'] });
-    const html = step.html();
-    assert.deepEqual(rows(html, 'choices').slice(0, 3), [['Connected access', 'Codex subscription · no API key'],
-        ['Local source', 'fixture-labs/Local-GGUF / quant/repository-test.gguf'], ['Main model', 'Local · repository-test.gguf']]);
-    const assignments = Object.fromEntries(rows(html, 'assignments'));
-    assert.equal(assignments['Local routing'], 'All active models local');
-    assert.match(assignments.Fallback, /^Local · repository-test\.gguf · Processing:/);
-    assert.deepEqual(rows(html, 'limits'), [], 'no subscription serves a role and no API is set: no limit row');
-    assert.match(html, /data-summary-part="limits"><\/div>/, 'an empty part is empty (its CSS takes no gap)');
+test('a list that leaves nobody to review asks once, for that list alone', (t) => {
+    const page = reviewOf(t);
+    const box = () => page.body.querySelector('[data-review-alone]');
+    assert.equal(box(), null);
+    page.answer.failure = { code: 'empty_review_pool', text: 'no reviewers marked' };
+    page.step.refresh(page.body);
+    box().checked = true;
+    box().dispatch('change');
+    page.step.refresh(page.body);
+    assert.deepEqual([page.pressed, box().hasAttribute('checked')], [[true], true], 'the answer stands while Start is pressed again');
+    page.facts.catalog = { enabled: true, items: [] };  // another list
+    page.step.refresh(page.body);
+    assert.deepEqual([page.pressed, box()], [[true, false], null]);
 });
 
-test('every local or inherited role ignores the leftover repository filename for direct paths', () => {
-    for (const source of ['/fixtures/example.gguf', '~/fixtures/example.gguf', 'W:/fixtures/example.gguf',
-        String.raw`W:\fixtures\example.gguf`, String.raw`\\fixture-host\share\example.gguf`]) {
-        const html = summaryOf({ agentsConnected: [], localSource: source, localFilename: 'quant/old-repo.gguf',
-            localRoutingMode: 'all', mainModel: '', lightModel: '' }, { local: true, subscription: false, profile: 'local' },
-        { local: ['main', 'light', 'consciousness', 'fallback'] }).step.html();
-        assert.deepEqual(rows(html, 'choices').slice(0, 3), [['Connected access', 'Local-first'],
-            ['Local source', source], ['Main model', 'Local · example.gguf']]);
-        const assignments = Object.fromEntries(rows(html, 'assignments'));
-        assert.match(assignments.Main, /^Local · example\.gguf/);
-        for (const role of ['Light', 'Vision', 'Consciousness model']) assert.match(assignments[role], /^Uses Main · Local · example\.gguf/);
-        assert.match(assignments['Safety Supervisor'], /^Uses Light · Local · example\.gguf/);
-        assert.equal(assignments.Fallback, 'None');
-        assert.doesNotMatch(html, /old-repo\.gguf/);
-    }
+test('Main that was on Ultrafast and moved elsewhere may take the default speed; no other refusal offers it', (t) => {
+    const page = reviewOf(t, { refused: { code: 'invalid_onboarding_settings', text: 'Confirm Ultrafast for this model and account in Settings → Models, or choose Standard or Default for Main first.' } });
+    page.body.querySelector('[data-review-speed]').click();
+    assert.deepEqual(page.pressed, ['speed']);
+    page.answer.failure = { code: 'invalid_onboarding_settings', text: 'Total budget must be a number.' };
+    page.step.refresh(page.body);
+    assert.equal(page.body.querySelector('[data-review-speed]'), null);
 });
 
-test('the built-in OpenAI key names its legacy destination even when the compatible endpoint has its own address', () => {
-    const legacy = 'https://legacy.example.invalid/v1';
-    for (const compatibleBaseUrl of ['', 'https://dedicated.example.invalid/v1']) {
-        const html = summaryOf({ openaiKey: '[fixture-key]', compatibleApiKey: '[fixture-compatible-key]',
-            legacyCompatibleBaseUrl: legacy, compatibleBaseUrl }).step.html();
-        assert.equal(Object.fromEntries(rows(html, 'choices')).OpenAI, `configured for the legacy address ${legacy} · Responses`);
-        assert.doesNotMatch(html, /dedicated\.example|\[fixture-(?:compatible-)?key\]/);
-    }
+const question = (...programs) => ({ programs: programs.map(([harness, reason]) => ({ harness, reason, detail: `The engine listed no models for ${harness}.` })), detail: 'The engine listed no models for cursor.',
+    way: { names: programs.map(([harness]) => harness), change: { leftOut: programs.map(([harness]) => harness) } } });
+const words = (node) => node.textContent.replace(/\s+/g, ' ').trim();
+/** What stands over the rows, in reading order: the words, then each press. */
+const over = (page) => page.body.querySelectorAll('.review-ways').map((row) => [words(row.querySelector('span[data-i18n-fmt="review"]') || row), ...row.querySelectorAll('button').map(words)]);
+
+test('a program that lists no models is asked about over the rows, Try again first and one way on; the host\'s words wait folded', (t) => {
+    const page = reviewOf(t, { agents: { question: question(['cursor', 'empty']) } });
+    const order = page.body.querySelectorAll('[data-review-part], .step-copy').map((node) => node.dataset.reviewPart || 'copy');
+    assert.deepEqual(order, ['copy', 'ask', 'above', 'below', 'out'], 'what waits for the person comes before what is settled');
+    assert.deepEqual(over(page), [['Cursor listed no models.', 'Try again', 'Go on without Cursor']]);
+    const details = page.body.querySelector('details');
+    assert.deepEqual([details.hasAttribute('open'), words(details.querySelector('pre')), details.querySelector('pre').hasAttribute('data-i18n-server')], [false, 'The engine listed no models for cursor.', true]);
+    page.body.querySelector('[data-review-again]').click();
+    page.body.querySelector('[data-review-without]').click();
+    assert.deepEqual(page.pressed, ['again', { leftOut: ['cursor'] }]);
+    page.facts.agents = { ...page.facts.agents, asking: true };
+    page.step.refresh(page.body);
+    assert.deepEqual(over(page), [['Cursor listed no models.']], 'nobody is left out while the answer is out');
+    assert.equal(words(page.body.querySelector('.signin-wait')), 'Asking again');
 });
 
-test('Empty following roles inherit ordinary tier and user-set window along their effective chain while keeping account scope', () => {
-    const draft = { lightModel: '', safetyModel: '',
-        modelAccounts: { main: 'fixture-studio' }, modelContextWindows: { main: 200000 },
-        modelProcessingPreferences: { main: 'fast' } };
-    const assignments = (state) => Object.fromEntries(rows(summaryOf(state).step.html(), 'assignments'));
-    const throughMain = assignments(draft);
-    assert.match(throughMain['Safety Supervisor'], /^Uses Light · Codex · gpt-test · Account: fixture-studio · Processing: Fast .* · 200,000 tokens, window setting from Main$/);
-    assert.match(throughMain.Light, /Auto rotation · Processing: Fast \(from Models\) · 200,000 tokens, window setting from Main/,
-        'Light keeps Auto rotation while inheriting Main ordinary tier and manual window');
-    assert.match(assignments({ ...draft, lightModel: CODEX })['Safety Supervisor'],
-        /^Uses Light · Codex · gpt-test · Auto rotation · Processing: Route default \(inherited\)$/, 'an explicit Light cuts off Main');
-    assert.match(assignments({ ...draft, modelAccounts: { ...draft.modelAccounts, safety: 'checker' } })['Safety Supervisor'],
-        /Account: checker · Processing: Fast/, 'a Safety pin wins without changing the inherited tier');
+test('each cause is said once, in the order of the names in the press; a refusal that names nobody has words of its own, and no way where the host offers none', (t) => {
+    const named = question(['cursor', 'empty'], ['agy', 'empty'], ['claude', 'unreadable'], ['codex', 'incompatible']);
+    const page = reviewOf(t, { read: { thinks: { ...PLAN, kind: 'key', source: 'openrouter', name: 'OpenRouter' } }, state: { agentsConnected: ['claude', 'cursor'] }, agents: { question: named } });
+    const now = (agents) => { page.facts.agents = { ...page.facts.agents, ...agents }; page.step.refresh(page.body); return over(page); };
+    assert.deepEqual(over(page), [['Cursor and Antigravity listed no models. I could not read the models of Claude Code. ChatGPT does not list a model my helpers need.',
+        'Try again', 'Go on without Cursor, Antigravity, Claude Code and ChatGPT']]);
+    assert.deepEqual(now({ question: { ...question(['cursor', 'empty']), way: null }, without: { skip: false, leftOut: ['claude'] }, ready: false, previewError: 'No.' }), [['Cursor listed no models.', 'Try again'],
+        ['I start without Claude Code. It stays signed in; you can add it later in Settings › Agents. I could not choose who checks my work yet.', 'Take it back']]);
+    assert.deepEqual(now({ question: { programs: [], detail: 'The agent engine is not running.', way: { names: ['cursor'], change: { skip: true, leftOut: ['cursor'] } } }, without: WITH_HELPERS }),
+        [['I could not get my helpers ready.', 'Try again', 'Go on without Cursor']]);
+    page.body.querySelector('[data-review-without]').click();
+    assert.deepEqual(page.pressed, [{ skip: true, leftOut: ['cursor'] }]);
 });
 
-test('a named subscription shows its computer, model and account before Start', () => {
-    const main = 'claudexor@studio-server::codex=gpt-remote';
-    const html = summaryOf({ mainModel: main, lightModel: '', modelAccounts: { main: 'work' } }).step.html();
-    const assignments = Object.fromEntries(rows(html, 'assignments'));
-    assert.equal(Object.fromEntries(rows(html, 'choices'))['Main model'], 'studio-server · Codex · gpt-remote · Account: work');
-    assert.match(assignments.Light, /^Uses Main · studio-server · Codex · gpt-remote · Auto rotation/);
-    assert.match(assignments['Safety Supervisor'], /^Uses Light · studio-server · Codex · gpt-remote · Account: work/);
-    assert.deepEqual(rows(html, 'limits'), [['When quota runs out', 'Waits for the reset, then continues']]);
+test('the plan that thinks goes on thinking: only its helper is left out, and the words say so', (t) => {
+    const page = reviewOf(t, { agents: { question: question(['codex', 'incompatible']) } });
+    assert.deepEqual(over(page), [['ChatGPT does not list a model my helpers need.', 'Try again', 'Go on without ChatGPT as a helper']]);
+    page.facts.agents = { ...page.facts.agents, question: null, without: { skip: false, leftOut: ['codex'] } };
+    page.step.refresh(page.body);
+    assert.match(over(page)[0][0], /^I start without ChatGPT as a helper\. It stays signed in;/);
 });
 
-test('each reviewer names the computer its seat runs on and its account or Auto, as the Agents editor reads the row', () => {
-    const entry = (id, route, extra = {}) => ({ subagent_id: id, review_eligible: true, route, ...extra });
-    const worker = (id, pin) => entry(id, { kind: 'agent_session', target_id: 'codex=gpt-test', ...(pin ? { credential_profile_id: pin } : {}) });
-    const catalog = { enabled: true, items: [worker('home', 'mac-pin'), worker('moved', 'mac-pin'), worker('auto'),
-        entry('key', { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' }, { effort: 'high' }),
-        entry('lane', { kind: 'api_model', target_id: 'claudexor@test-box::codex=gpt-test (local)', credential_profile_id: 'mac-pin' }),
-        entry('legacy', { kind: 'api_model', target_id: 'claudexor@old-box::codex=a::b', credential_profile_id: 'old-pin' })] };
-    const computers = { agents: { moved: 'test-box', legacy: 'kept-box' }, new_sessions: 'other-box' };
-    const tail = 'Effort: Auto · Processing: Route default (inherited)';
-    assert.equal(rows(summaryOf({}, { catalog }, { computers }).step.html(), 'assignments').at(-1)[1], [
-        `codex=gpt-test · Computer: This computer · Account: mac-pin · ${tail}`,  // its own pin, on this computer
-        `codex=gpt-test · Computer: test-box · Auto rotation · ${tail}`,  // a pin of this computer asks Auto on another
-        `codex=gpt-test · Computer: This computer · Auto rotation · ${tail}`,  // the default for new sessions seats no reviewer
-        'openai/gpt-5.6-sol · Effort: high · Processing: Route default (inherited)',  // a key names no computer and no account
-        `claudexor@test-box::codex=gpt-test (local) · ${tail}`,  // a local lane has neither facet, despite the head
-        `claudexor::codex=a::b · Computer: kept-box · Auto rotation · ${tail}`].join('; '));
+test('what is left out is said with who checks the work, only from the answer Start would save, and is taken back whole', (t) => {
+    const page = reviewOf(t, { state: { agentsConnected: ['codex', 'cursor', 'claude'] }, agents: { without: { skip: true, leftOut: ['cursor', 'claude'] }, asking: true, ready: false } });
+    const LEFT = 'I start without Cursor and Claude Code. They stay signed in; you can add them later in Settings › Agents.';
+    assert.deepEqual(over(page), [[LEFT, 'Take it back']], 'the list of before is no answer');
+    assert.equal(words(page.body.querySelector('.signin-wait')), 'Choosing who checks my work');
+    const say = (agents, catalog = page.facts.catalog) => { page.facts.agents = { ...page.facts.agents, ...agents }; page.facts.catalog = catalog; page.step.refresh(page.body); return over(page)[0][0]; };
+    assert.equal(say({ asking: false, previewError: 'No answer.' }), `${LEFT} I could not choose who checks my work yet.`);
+    assert.equal(say({ previewError: '', ready: true }), `${LEFT} My work is checked by gpt-test.`);
+    const panel = ['google/gemini-4-hydrogen', 'openai/gpt-6.1-sol', 'anthropic/claude-opus-5.5'].map((model, index) => reviewer(`review-${index + 1}`, model));
+    assert.equal(say({}, { enabled: true, items: panel }), `${LEFT} My work is checked by gemini-4-hydrogen, gpt-6.1-sol and claude-opus-5.5.`);
+    assert.equal(say({}, { enabled: true, items: [] }), `${LEFT} My main model checks its own work.`);
+    assert.match(say({ without: { skip: false, leftOut: ['cursor'] } }, listOf('codex', 'claude')), /^I start without Cursor\. It stays .+ My work is checked by gpt-test\.$/, 'a named omission says it too');
+    page.state.agentsConnected = [];  // no read says so now
+    assert.match(say({}), /^I start without Cursor\. You can add it later in Settings › Agents\. My/);
+    page.state.saving = true;
+    page.step.refresh(page.body);
+    assert.ok(page.body.querySelector('[data-review-back]').disabled, 'nothing is taken back under a save');
+    page.state.saving = false;
+    page.step.refresh(page.body);
+    page.body.querySelector('[data-review-back]').click();
+    assert.deepEqual(page.pressed, [WITH_HELPERS]);
 });
 
-test('Setup summary shows the effort named by a saved Cursor context selector', () => {
-    const target = 'cursor=context/1m/gemini-4-neon-xhigh';
-    const catalog = { enabled: true, items: [{ subagent_id: 'cursor-1m', review_eligible: true,
-        route: { kind: 'agent_session', target_id: target } }] };
-    const summary = Object.fromEntries(rows(summaryOf({}, { catalog }).step.html(), 'assignments'));
-    assert.match(summary.Reviewers, /cursor=context\/1m\/gemini-4-neon-xhigh .*Effort: X-High/);
-    assert.doesNotMatch(summary.Reviewers, /Effort: Auto/);
+test('a press that is gone leaves the focus to the words that stand there now; one that stays keeps it', (t) => {
+    const page = reviewOf(t, { agents: { question: question(['cursor', 'empty']) } });
+    const at = (selector) => page.body.ownerDocument.activeElement === page.body.querySelector(selector), ask = '[data-review-part="ask"]';
+    const now = (agents) => { page.facts.agents = { ...page.facts.agents, ...agents }; page.step.refresh(page.body); };
+    page.body.querySelector('[data-review-again]').focus();
+    now({ asking: true });
+    assert.ok(at(ask));
+    now({ asking: false });
+    page.body.querySelector('[data-review-without]').focus();
+    now({ question: question(['cursor', 'unreadable']) });
+    assert.ok(at('[data-review-without]'));
+    page.body.scrollTop = 200;
+    page.step.lead(page.body);
+    assert.deepEqual([at(ask), page.body.scrollTop], [true, 0], 'the eye goes there too');
+    now({ question: null });
+    assert.ok(at('.step-title') && page.body.querySelector('.step-title').getAttribute('tabindex') === '-1', 'nothing waits any more');
 });
 
-test('the assignments open by themselves when a note starts asking to check them, and otherwise stay as the owner left them', () => {
-    const owner = { open: true, isConnected: true, listener: null, addEventListener(type, fn) { if (type === 'toggle') this.listener = fn; } };
-    const root = { querySelector: (selector) => (selector === '[data-summary-assignments]' ? owner : null) };
-    // A packet-only pool: its warning asks to check the reviewers, so they open once, the warning under the card.
-    const packet = summaryOf({}, { catalog: PACKET }).step;
-    let html = packet.html();
-    assert.match(html, /data-summary-assignments open>/);
-    assert.match(html, /<\/details>\s*<\/div>\s*<div class="wizard-inline-note" data-tone="warn" data-review-pool-warning>Every reviewer is a Packet row/);
-    packet.bind(root);
-    owner.open = false;
-    owner.listener();  // the owner closes them
-    html = packet.html();
-    assert.doesNotMatch(html, /data-summary-assignments open/, 'the same note asking again does not reopen what the owner closed');
-    assert.match(html, /data-review-pool-warning/, 'the warning itself stays');
-    // Setup without agent defaults, or without one program's, asks to check the list it leaves; the assignments open with it.
-    for (const [choice, agents] of [[{ skipSubscriptionPresets: true }, /Codex, Cursor connected · agent defaults skipped$/],
-        [{ leftOut: ['cursor'] }, /Codex, Cursor connected · no agents added for Cursor$/]]) {
-        const { step, state } = summaryOf({ agentsConnected: ['codex', 'cursor'] });
-        assert.doesNotMatch(step.html(), /data-summary-assignments open|data-recovery-note>/);
-        Object.assign(state, choice);
-        html = step.html();
-        assert.match(html, /data-summary-assignments open>/);
-        assert.match(html, /<div class="wizard-inline-note" data-recovery-note>Check the agents and reviewers above\. Start saves them as shown\.</);
-        assert.match(html, /data-recovery-note>[\s\S]*<div class="form-section" data-i18n-settings/, 'before the Language control');
-        assert.match(rows(html, 'assignments').at(-2)[1], agents);
-        // The rows that name the programs, with the way on and the way back, stand above the card.
-        assert.match(html, /id="onboarding-programs-row"[\s\S]*id="onboarding-left-out-row"[\s\S]*<div class="summary-card">/);
-    }
-    const { step } = summaryOf({ agentsConnected: ['codex'], leftOut: ['cursor'] });
-    assert.match(step.html(), /no agents added for Cursor/, 'the choice stands independently of the latest poll');
+test('taken back, what was left out is asked about where it stood: the place and the focus stay until the question returns', (t) => {
+    const page = reviewOf(t, { agents: { without: { skip: false, leftOut: ['cursor'] } } }), ask = page.body.querySelector('[data-review-part="ask"]');
+    const now = (agents) => { page.facts.agents = { ...page.facts.agents, ...agents }; page.step.refresh(page.body); return [over(page), page.body.ownerDocument.activeElement === ask]; };
+    page.body.querySelector('[data-review-back]').focus();
+    assert.deepEqual(now({ without: WITH_HELPERS, asking: true, ready: false }), [[['Asking again']], true]);
+    assert.deepEqual(now({ asking: false, question: question(['cursor', 'empty']) }), [[['Cursor listed no models.', 'Try again', 'Go on without Cursor']], true]);
+    assert.equal(ask.getAttribute('aria-live'), 'polite', 'and each of these words is heard');
+    page.facts.agents.question = null;
+    page.body.innerHTML = page.step.html();
+    assert.deepEqual(now({ asking: true })[0], [], 'an answer that is only awaited is no question');
 });
 
-test('late reads paint the live warning and its rows without re-opening a manually closed disclosure', () => {
-    const read = {}, { step, state } = summaryOf({}, read);
-    step.html();
-    const details = { open: false }, warning = { hidden: true, textContent: '' };
-    const hosts = Object.fromEntries(['choices', 'limits', 'assignments'].map((part) => [part, { innerHTML: '' }]));
-    const nodes = { '[data-summary-assignments]': details, '[data-review-pool-warning]': warning,
-        ...Object.fromEntries(Object.entries(hosts).map(([part, host]) => [`[data-summary-part="${part}"]`, host])) };
-    const root = { querySelector: (selector) => nodes[selector] };
-    read.catalog = PACKET;
-    state.fallbackModel = 'openai/gpt-5.6-luna';
-    step.refresh(root);
-    assert.equal(details.open, true);
-    assert.equal(warning.hidden, false);
-    assert.match(warning.textContent, /Every reviewer is a Packet row/);
-    assert.match(hosts.assignments.innerHTML, /openai\/gpt-5\.6-sol/);
-    assert.match(hosts.limits.innerHTML, /When quota runs out<\/strong><span>In Auto, .* available Codex credits .* with your permission\. .*tries the Fallback models before waiting for the reset/);
-    assert.match(hosts.assignments.innerHTML, /<strong>Fallback<\/strong><span>OpenRouter · openai\/gpt-5\.6-luna · Processing/);
-    assert.match(hosts.choices.innerHTML, /<strong>Main model<\/strong><span>Codex · gpt-test<\/span>/);
-    details.open = false;
-    step.refresh(root);
-    assert.equal(details.open, false);
-    assert.equal(warning.hidden, false);
-    delete read.catalog;
-    step.refresh(root);
-    assert.equal(warning.hidden, true);
-    assert.equal(warning.textContent, '');
-    assert.equal(details.open, false);
-    details.open = true;
-    step.refresh(root);
-    assert.equal(details.open, true, 'a fresh read never closes a manually opened disclosure');
+test('Details come into sight when they are opened, and only then', (t) => {
+    const page = reviewOf(t, { agents: { question: question(['cursor', 'empty']) } }), details = page.body.querySelector('details'), seen = [];
+    details.scrollIntoView = (how) => seen.push(how);
+    for (const open of [true, false]) { details.open = open; details.dispatch('toggle'); }
+    assert.deepEqual(seen, [{ block: 'nearest' }]);
 });
 
-test('a Main on a Kimi Code key is named by its key and how it is paid, with no OpenRouter in the setup', () => {
-    const route = 'openai-compatible@kimi-code::k3.1-pro';
-    const html = summaryOf({ agentsConnected: [], mainModel: route, lightModel: '', fallbackModel: '',
-        connections: [{ kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', profile: 'kimi-code',
-            base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture-membership-key' }] },
-    { api: true, subscription: false, profile: 'openai-compatible', connected: [] }).step.html();
-    const choices = Object.fromEntries(rows(html, 'choices'));
-    assert.equal(choices['Main model'], 'OpenAI-compatible endpoint · Kimi Code · membership key · k3.1-pro');
-    assert.equal(Object.keys(choices).some((label) => label === 'OpenRouter'), false, 'no OpenRouter key row');
-    assert.match(rows(html, 'assignments')[0][1], /^OpenAI-compatible endpoint · Kimi Code · membership key · k3\.1-pro · Processing/);
+test('a new install is told who writes first; one in use owes no first conversation', (t) => {
+    const copy = (offered) => reviewOf(t, { bootstrap: { ...BOOTSTRAP, consciousnessOffer: { ...BOOTSTRAP.consciousnessOffer, offered } } }).body.querySelector('.step-copy').textContent;
+    assert.deepEqual([copy(true), copy(false)], ['Change any line, or start. I’ll write to you first.', 'Change any line, or start.']);
 });
 
-// R4: a membership key is quota, not a bill by use. Where it is the only access the API budget rows are not asked; the
-// wait is said as it is (the owner tries again after the reset), never as an automatic continuation.
-test('Kimi Code alone hides the API budget and says the owner tries again; a Fallback goes first; a subscription keeps its own wording', () => {
-    const route = 'openai-compatible@kimi-code::k3.1-pro';
-    const kimi = { kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', profile: 'kimi-code',
-        base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture-membership-key' };
-    const only = { api: true, subscription: false, profile: 'openai-compatible', connected: [], quota: true };
-    const kimiDraft = { agentsConnected: [], mainModel: route, lightModel: '', fallbackModel: '', connections: [kimi] };
-    const limits = (draft, read) => rows(summaryOf(draft, read).step.html(), 'limits');
-    assert.deepEqual(limits(kimiDraft, only), [['When quota runs out', 'Waits for you to try again after the reset']]);
-    assert.deepEqual(limits({ ...kimiDraft, fallbackModel: 'openrouter::fixture/owner-fallback' }, only),
-        [['When quota runs out', 'Tries the Fallback, then waits for you to try again after the reset']]);
-    for (const [, text] of limits(kimiDraft, only)) assert.doesNotMatch(text, /continues/, 'no automatic continuation is claimed for a membership key');
-    // Kimi beside a real API key: metered, so the budget rows stay and no quota line is claimed for the paid roles.
-    const mixed = { ...only, quota: false };
-    assert.deepEqual(labels(limits(kimiDraft, mixed)), ['Total API budget', 'Per-task API cap', 'When quota runs out']);
-    // Claude Code alone still keeps the subscription wait; no Codex credit language.
-    assert.deepEqual(limits({ agentsConnected: ['claude'], mainModel: 'claudexor::claude=claude-test', lightModel: '' }, {}),
-        [['When quota runs out', 'Waits for the reset, then continues']]);
-    // A subscription Main and a Kimi key on the Light role: each is said as it is.
-    const both = limits({ ...kimiDraft, mainModel: CODEX, lightModel: route },
-        { ...only, subscription: true, connected: SOURCES, catalog: SUBSCRIPTION.preview.available_subagents });
-    assert.deepEqual(both, [['When quota runs out',
-        `Subscriptions: ${CODEX_WAIT.replace('In Auto', 'in Auto')} Kimi Code key: waits for you to try again after the reset`]]);
+test('a kind whose key is served by other companies says so once more before Start', (t) => {
+    const note = BOOTSTRAP.contract.providerFields.find((field) => field.settingKey === 'AIMLAPI_API_KEY').note;
+    const page = reviewOf(t, { read: { draft: { AIMLAPI_API_KEY: 'key' } } });
+    assert.equal(page.body.querySelector('[data-routing-notice]').textContent, note);
+    page.facts.draft = {};
+    page.step.refresh(page.body);
+    assert.equal(page.body.querySelector('[data-routing-notice]'), null);
 });
 
-// A reviewer on a Kimi key, here the key's only use: named by the key and what pays, as a role on it is, and its effort
-// as the Agents editor says it (the setup contract's table): what its call sends, an older pin kept in view.
-test('a reviewer on a Kimi key names its plan and the effort its call sends, keeping an older pin in view', () => {
-    const kimi = { kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', profile: 'kimi-code',
-        base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture-membership-key' };
-    const entry = (id, model, extra = {}) => ({ subagent_id: id, review_eligible: true,
-        route: { kind: 'api_model', target_id: `openai-compatible@kimi-code::${model}` }, ...extra });
-    const catalog = { enabled: true, items: [entry('older', 'k3', { effort: 'medium' }), entry('auto', 'k3.1-pro'),
-        entry('fixed', 'kimi-for-coding-highspeed'), entry('level', 'k3', { effort: 'max' }), entry('lane', 'k3 (local)', { effort: 'medium' })] };
-    const plan = 'OpenAI-compatible endpoint · Kimi Code · membership key';
-    const tail = 'Processing: Route default (inherited)';
-    assert.equal(rows(summaryOf({ connections: [kimi] }, { catalog }).step.html(), 'assignments').at(-1)[1], [
-        `${plan} · k3 · Effort: Medium (saved; sends High) · ${tail}`,
-        `${plan} · k3.1-pro · Effort: Auto · ${tail}`,
-        `${plan} · kimi-for-coding-highspeed · Effort: Fixed by the model · ${tail}`,
-        `${plan} · k3 · Effort: Max · ${tail}`,
-        `openai-compatible@kimi-code::k3 (local) · Effort: medium · ${tail}`,  // the local lane is not the key's
-    ].join('; '));
-});
-
-// Before the first preview answers, or once it was refused, the list is a placeholder: no count and no "reviews alone",
-// as the Access note says. A read list, empty included, is said as before; a late read repaints the rows in place.
-test('a list not read yet is said in words on Summary, never as a zero', () => {
-    const empty = { enabled: true, items: [] };
-    const refused = 'Automatic assignments unavailable.';
-    const assignments = (agents) => Object.fromEntries(rows(summaryOf({}, { catalog: empty,
-        agents: { snapshot: null, catalogKnown: false, ...agents } }).step.html(), 'assignments'));
-    for (const [agents, said] of [[{ loaded: false }, /being prepared/i], [{ loaded: false, previewError: refused }, /could not be prepared/i]]) {
-        const { Agents, Reviewers } = assignments(agents);
-        assert.match(Agents, said);
-        assert.match(Reviewers, said);
-        assert.doesNotMatch(`${Agents} ${Reviewers}`, /\d+ Available subagent|reviews alone/);
-    }
-    for (const agents of [{ loaded: true }, { loaded: true, previewError: refused }, {}]) {  // read; a later preview refused; a caller without it
-        const { Agents, Reviewers } = assignments(agents);
-        assert.match(Agents, /^0 Available subagents /);
-        assert.match(Reviewers, /reviews alone/);
-    }
-    const read = { catalog: empty, agents: { snapshot: null, catalogKnown: false, loaded: false } };
-    const { step } = summaryOf({}, read);
-    step.html();
-    const hosts = Object.fromEntries(['choices', 'limits', 'assignments'].map((part) => [part, { innerHTML: '' }]));
-    const nodes = { '[data-summary-assignments]': { open: false },
-        ...Object.fromEntries(Object.entries(hosts).map(([part, host]) => [`[data-summary-part="${part}"]`, host])) };
-    read.agents = { ...read.agents, previewError: refused };
-    step.refresh({ querySelector: (selector) => nodes[selector] });
-    assert.match(hosts.assignments.innerHTML, /<strong>Reviewers<\/strong><span>Could not be prepared/);
-    read.agents = { ...read.agents, loaded: true, previewError: '' };
-    step.refresh({ querySelector: (selector) => nodes[selector] });
-    assert.match(hosts.assignments.innerHTML, /<strong>Agents<\/strong><span>0 Available subagents /);
-    assert.match(hosts.assignments.innerHTML, /<strong>Reviewers<\/strong><span>[^<]*reviews alone/);
-});
-
-test('a path, an account and a model on Summary are never asked of the translator; the words beside them are', () => {
-    const { step } = summaryOf({ skillsRepoPath: 'Settings', modelAccounts: { main: 'quill@private.test' }, mainModel: 'claudexor::codex=quill-1', fallbackModel: 'openai::quill-2, openai::quill-3',
-        openaiKey: 'sk-test', legacyCompatibleBaseUrl: 'https://quill.test/v1' }, { api: true });
-    const { page, asked } = overlaid(() => step.html());
-    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
-    const value = (label) => page.querySelectorAll('.summary-kv').find((row) => row.querySelector('strong').textContent === label).querySelector('span').textContent;
-    assert.equal(value('Skills repo'), 'Settings', 'a folder may be called Settings');
-    assert.equal(value('Main model'), 'Codex · quill-1 · Account: quill@private.test');
-    for (const key of ['Skills repo', 'Account: {name}', 'configured for the legacy address {address}', 'Uses Main', 'Processing: Route default (inherited)']) assert.ok(asked.includes(key), `${key} is asked for`);
+test('through the core with every body its own: six rows, and Telegram\'s Change opens its card', async (t) => {
+    const card = { skill: 'telegram', title: 'Phone via Telegram', token: 'botToken', steps: [{ text: 'Paste it here' }], pairing: { link: 'https://t.me/{username}?start={code}' } };
+    const list = { groups: [{ category: 'builtin', label: 'Built in', items: [{ id: 'b/telegram', name: 'telegram', title: 'Telegram', recommended: true, builtin: true, connection: card, needs: '' },
+        { id: 'b/council', name: 'council', title: 'Council', recommended: true, builtin: true, needs: '' }] }], hub_rows: [], sources: [] };
+    const shown = await signedIn({ server: (call) => (call === 'GET /api/onboarding/starter-skills' ? { body: list } : undefined),
+        bodies: { limits: createLimitsStep, summary: createSummaryStep, skills: createStarterSkillsStep } });
+    t.after(() => shown.close());
+    assert.equal(shown.fact('skills'), '2 of 2 on');
+    await shown.press('skip-btn');
+    const rows = () => shown.root.querySelectorAll('.review-row').map((row) => row.querySelector('.review-row-title').textContent + ': ' + row.querySelector('b').textContent);
+    assert.deepEqual(rows(), ['Sign-in: OpenRouter', 'Skills: 2 of 2 on', 'Telegram: Not connected', 'Access: Advanced', 'Consciousness: Up to $15 a day', 'Spending limit: $200 a month']);
+    shown.root.querySelector('[data-starter-change="card"]').click();
+    await settle();
+    assert.equal(shown.step(), 'skills');
+    assert.equal(shown.root.querySelector('[data-connection-toggle]').getAttribute('aria-expanded'), 'true');
+    assert.ok(shown.root.querySelector('[data-starter-show]'), 'the list waits folded under the open card');
 });
