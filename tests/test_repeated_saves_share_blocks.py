@@ -124,7 +124,7 @@ def test_only_equal_bytes_of_the_same_project_are_shared(room):
 
 def test_one_file_of_the_same_size_is_read_and_no_more(room):
     room.work("first")
-    (room.repo / "note.txt").write_bytes(TEXT[::-1])
+    (room.repo / "note.txt").write_bytes(TEXT.replace(b"line", b"LINE"))
     room.work("second")
     room.cloned.clear()
     (room.repo / "note.txt").write_bytes(TEXT)
