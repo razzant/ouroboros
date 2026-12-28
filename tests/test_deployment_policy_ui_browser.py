@@ -251,25 +251,16 @@ def test_managed_settings_and_updates_say_what_the_organization_fixes(direct_ser
                 assert not page.locator("#btn-update-replace").is_visible()
                 _shot(page, evidence, f"managed-updates-{theme}-{width}")
                 page.close()
-            # The wizard draws the same contract: the Supervisor fixed in Models, Access capped with its bound.
+            # Setup draws the same contract: Access is capped with its bound.
             page = browser.new_page(viewport={"width": 390, "height": 844})
             page.add_init_script("localStorage.setItem('ouroboros.theme', 'dark')")
             page.goto(fixture["url"] + "/onboarding", wait_until="domcontentloaded")
-            page.locator("#next-btn").click()
-            fixed = page.locator('[data-model-role-group="safety"][data-model-role-fixed]')
-            fixed.wait_for(state="visible")
-            assert "Set by your organization" in fixed.inner_text() and page.locator("#safety-model").count() == 0
-            fixed.scroll_into_view_if_needed()
-            _shot(page, evidence, "managed-wizard-models-dark-390")
-            for field in page.locator("[data-model-role-model]").all():
-                if not field.input_value():
-                    field.fill("mock-model")
-            page.locator("#next-btn").click()
+            page.locator(".wizard-step[data-step=\"budget\"]:not([disabled])").click()
             choices = page.locator("[data-runtime-mode]")
             choices.last.wait_for(state="visible")
             assert choices.evaluate_all("nodes => nodes.map(n => n.dataset.runtimeMode)") == ["light", "advanced", "pro"]
             assert page.locator("[data-access-bound]").inner_text() == "Your organization allows up to Pro"
-            page.locator(".runtime-mode-card").scroll_into_view_if_needed()
+            page.locator("[data-access-bound]").scroll_into_view_if_needed()
             _shot(page, evidence, "managed-wizard-access-dark-390")
             page.close()
             # Nothing the browser did wrote a fixed value or touched the organization's connection.
@@ -331,18 +322,16 @@ def test_managed_settings_and_updates_say_what_the_organization_fixes(direct_ser
             page = browser.new_page(viewport={"width": 390, "height": 844})
             page.add_init_script("localStorage.setItem('ouroboros.theme', 'dark')")
             page.goto(fixture["url"] + "/onboarding", wait_until="domcontentloaded")
-            key = page.locator('#openai-key')  # the wizard's own key field, the same flat setting
-            key.wait_for(state="visible")
-            assert key.evaluate("node => node.readOnly") and page.locator('[data-clear="openai-key"]').count() == 0
-            assert page.locator('#openai-key-help').inner_text() == (
-                "OpenAI API Key: set by your organization, its Safety Supervisor uses it.")
+            page.locator('[data-turn="home"]').click()
+            page.locator('[data-turn="key"]').click()
             assert not page.locator('#openrouter-key').evaluate("node => node.readOnly"), "a key it does not read stays free"
-            compatible = page.locator('[data-settings-panel="providers"] [data-connection-row][data-builtin="1"]')
-            assert compatible.locator('[data-connection-fixed]').is_visible()
-            key.scroll_into_view_if_needed()
+            page.locator("[data-provider]").click()
+            page.get_by_role("menuitemradio", name="OpenAI", exact=True).click()
+            key = page.locator('#openai-key')  # setup's own field of the same flat setting
+            assert key.evaluate("node => node.readOnly") and page.locator('[data-clear="openai-key"]').count() == 0
+            assert page.locator("[data-checker-field]").first.inner_text() == (
+                "OpenAI API Key: set by your organization, its Safety Supervisor uses it.")
             _shot(page, evidence, "managed-legacy-wizard-keys-dark-390")
-            compatible.scroll_into_view_if_needed()
-            _shot(page, evidence, "managed-legacy-wizard-compatible-dark-390")
             page.close()
         finally:
             browser.close()

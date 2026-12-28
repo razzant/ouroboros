@@ -138,12 +138,12 @@ const FAMILIES = [
         },
     },
     {
-        id: 'provider_card', label: 'Setup: provider card',
-        source: 'settings_provider_cards.js providerSettingsCard and settings_connections.js createConnectionsEditor, as the setup wizard\'s providers panel composes and loads them, over its bootstrap',
-        corpus: 'card_gallery.provider_card',
+        id: 'signin', label: 'Setup: sign-in forms',
+        source: 'onboarding_wizard.js startSetup, the setup page itself, over the bootstrap of an empty install; its reads of accounts have no answer here',
+        corpus: 'setup_bootstrap',
         states: {
-            closed: 'No compatible server yet: the card stays closed, with Add key.',
-            saved: 'A compatible server with its key saved: the card open on its Default key, the key never shown.',
+            key: 'An API key: the provider by name and the field its key goes to.',
+            server: 'A server of one\'s own: its address, a key if it asks for one, and the model by name.',
         },
     },
     {
@@ -634,38 +634,20 @@ const SCENES = {
             },
         };
     },
-    async provider_card(stage, entry) {
-        const { PROVIDER_CARDS, providerSettingsCard } = await import('/static/modules/settings_provider_cards.js');
-        const { createConnectionsEditor } = await import('/static/modules/settings_connections.js');
-        const { onboardingSettingsDraft } = await import('/static/modules/onboarding_agents_step.js');
-        const { bindSecretInputs } = await import('/static/modules/settings_secrets.js');
-        const bootstrap = entry.responses?.[0] || {};
-        const state = bootstrap.initialState || {};
-        const contract = bootstrap.contract || {};
-        const compatible = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
-        // The setup wizard's providers panel and its one provider card (onboarding_wizard.js renderProvidersStep). The
-        // wizard keeps the wiring below to itself (its lines after createConnectionsEditor): the same calls, in its order.
-        const root = element('div', { class: 'gallery-setup', 'data-gallery-subject': '' });
-        root.innerHTML = `<div data-settings-panel="providers">${providerSettingsCard({ ...compatible,
-            title: 'Custom OpenAI-compatible servers',
-            open: Boolean(state.compatibleBaseUrl || state.legacyCompatibleBaseUrl || state.connections?.length) })}</div>`;
+    async signin(stage, entry, state, corpora) {
+        const { startSetup } = await import('/static/modules/onboarding_wizard.js');
+        // The page's own node and its own script: the sheet sizes itself by `#root`.
+        const root = element('div', { id: 'root', 'data-gallery-subject': '' });
         stage.append(root);
         return {
             frames: 1,
-            apply() {
-                const panel = root.querySelector('[data-settings-panel="providers"]');
-                const fields = contract.providerFields || [];
-                const draft = onboardingSettingsDraft({ state, providerFields: fields,
-                    budgetFields: contract.budgetFields || [], modelSlots: contract.modelSlots || [] });
-                const editor = createConnectionsEditor({ root });
-                for (const field of compatible.fields) {  // the built-in key's fields: the draft, and what is saved
-                    const input = panel.querySelector(`#${field.id}`);
-                    input.value = draft[field.settingKey] || '';
-                    input.dataset.appliedValue = state[fields.find((each) => each.settingKey === field.settingKey)?.stateKey] || '';
+            async apply() {
+                startSetup({ bootstrap: corpora.setup_bootstrap, root });
+                for (const turn of { key: ['key'], server: ['local', 'server'] }[state]) {
+                    (await until(() => root.querySelector(`[data-turn="${turn}"]`), `the way to ${turn}`)).click();
                 }
-                bindSecretInputs(panel);
-                editor.load({ ...draft, _meta: { policy_state: { deployment: bootstrap.deployment } } },
-                    { modelSlots: contract.modelSlots || [] });
+                await until(() => root.querySelector('.signin-form [data-form]'), 'the form');
+                if (root.contains(document.activeElement)) document.activeElement.blur();
             },
         };
     },
@@ -738,7 +720,7 @@ async function boot() {
     if (pick.faults.length) throw new Error(pick.faults.join('; '));
     const { family, state } = pick;
     signReads(pick.scene);
-    const corpora = Object.fromEntries(await Promise.all(['card_gallery', 'work_projection_cases', 'consciousness_contract']
+    const corpora = Object.fromEntries(await Promise.all(['card_gallery', 'work_projection_cases', 'consciousness_contract', 'setup_bootstrap']
         .map(async (name) => [name, await corpus(name)])));
     const entry = family.corpus.startsWith('card_gallery.') ? corpora.card_gallery[family.id]?.[state] : {};
     if (!entry || typeof entry !== 'object') throw new Error(`the card corpus records no ${family.corpus}.${state}`);

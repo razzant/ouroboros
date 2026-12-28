@@ -185,7 +185,8 @@ _WORKER_LIFECYCLE_LOCK = threading.RLock()
 # Stopped slots whose end no update has proven yet, out of the pool; the held Process keeps a Windows number theirs.
 _UNENDED_SLOTS: List[Any] = []
 # POSIX, by the worker's number: whom of its tree nobody has seen end since its stop, with the birth last read. Its own
-# number there: the process table could not be read, so others may be missing (``kill_measured_tree``, ``_left_running``).
+# number there: the process table could not be read (``kill_measured_tree``) or, without a birth, nothing proved the
+# worker (``kill_worker_tree``), so others may be missing (``_left_running``).
 _LEFT_RUNNING: Dict[int, Dict[int, str]] = {}
 _LEFT_SETTLE_SEC = 2.0  # how long an update looks for the end of whom it asked, as ``windows_end_tree`` does
 
@@ -642,8 +643,9 @@ def _open_ready_slot(
                  and _births_agree(slot, row)
                  and slot.proc.is_alive())
         if owned:
-            # A birth the parent could not measure is adopted from the child, which measured it alive.
+            # A birth the parent has no proof of is adopted from the child, which measured its own.
             slot.process_birth = str(slot.process_birth or row.get("process_birth") or "")
+            slot.kernel_birth = str(getattr(slot, "kernel_birth", "") or row.get("kernel_birth") or "")
             slot.ready_identity = (pid, slot.process_birth)
             slot.booting = False
             slot.reaping = False
@@ -773,11 +775,15 @@ def kill_worker_tree(pid: int, *, proc: Any = None, keep_services: bool = False,
     Windows ends each process there through the handle that proved it (``windows_end_tree``), the worker through its
     ``proc``'s own: a number alone ends nobody. True: the tree ended whole.
 
-    POSIX signals only while ``proc`` lives, and each process of its tree by that process's own birth
-    (``kill_measured_tree``): a child can exit and its number pass on while the tree is being asked. Where the worker's
-    birth cannot be read, or its signal was refused, its ``proc`` alone is ended. An ended worker's number may be a
-    stranger's by now: nobody is asked, and whom an earlier stop left is looked at again. An ``is_alive`` that raises
-    goes to the caller with nobody signalled. None: nobody is known to be left, and the caller reads the exit.
+    POSIX signals only while the worker itself runs (``child_runs``; a forkserver tells ``is_alive`` of an end late),
+    and each process of its tree by that process's own birth (``kill_measured_tree``): a child can exit and its number
+    pass on while the tree is being asked. Where the worker's birth cannot be read, or its signal was refused, its
+    ``proc`` alone is ended. On Linux the worker is held since its launch (``held_child``) and its tree is asked through
+    descriptors alone: where the system gives none, its ``proc`` alone is ended too. A worker that its launch could not
+    prove gets no signal, only the word over its channel to end itself; its tree was never seen, so it stays on record
+    for as long as this server runs, whoever has that number later. An ended worker's number may be a stranger's by now:
+    nobody is asked, and whom an earlier stop left is looked at again. An ``is_alive`` that raises goes to the caller
+    with nobody signalled. None: nobody is known to be left, and the caller reads the exit.
     """
     from ouroboros import platform_layer
     from supervisor import queue as _q
@@ -788,22 +794,32 @@ def kill_worker_tree(pid: int, *, proc: Any = None, keep_services: bool = False,
     if force is None:
         force = _pool()._WORKER_POOL_DISABLED_REASON != "managed_update"
     if not platform_layer.IS_WINDOWS:
-        birth = "" if proc is None else platform_layer.process_start_time(pid)  # read first: alive after it, it is its own
-        if proc is not None and proc.is_alive() and pid not in spared:
+        if (child := platform_layer.held_child(proc)) is not None:
+            birth = platform_layer.child_births(proc)[0]  # its launch's; nobody looks at its number for that
+        else:  # read first: alive after it, it is its own
+            birth = "" if proc is None else platform_layer.process_start_time(pid)
+        runs, sent = proc is not None and platform_layer.child_runs(proc), None
+        if runs is None:
+            _LEFT_RUNNING.setdefault(pid, {})[pid] = ""  # an empty birth is nobody's: no later look clears it
+            if not force:
+                log.warning("Nothing proves that process %s is the worker launched under it: it is not asked", pid)
+                return False
+        if runs and pid not in spared:
             left = _LEFT_RUNNING.get(pid, {})
             try:
-                sent = platform_layer.kill_pid_tree(pid, exclude_pids=spared, birth=birth, left=left, force=force)
+                sent = platform_layer.kill_pid_tree(pid, exclude_pids=spared, birth=birth, left=left, force=force,
+                                                    child=child)
             finally:
                 if left:
                     _LEFT_RUNNING.setdefault(pid, left).update(left)
             if sent is False and not force and _left_running(pid, spared):
                 log.warning("Worker process %s runs on, the last proof of what it started: %s", pid, sorted(left))
                 return False
-            if sent is False:
-                try:
-                    proc.kill()
-                except OSError:
-                    log.warning("Worker process %s took no signal", pid, exc_info=True)
+        if runs is None or sent is False:
+            try:
+                proc.kill()
+            except OSError:
+                log.warning("Worker process %s took no signal", pid, exc_info=True)
         return False if _left_running(pid, spared) else None
     return platform_layer.windows_end_tree(pid, "", spared, force=force, own=proc)
 
@@ -935,25 +951,19 @@ def _replace_or_park_unready_slot(wid: int, slot: Any, owner_chat_id: int, start
 
 
 def _measure_worker_births(slots: Dict[int, Any]) -> None:
-    """Measure each fresh child's births between two answers that it lives, for ``_births_agree`` and the exit door
-    (``worker_health``). They admit or refuse a row and never allow a signal.
-
-    The ledger row that does is the child's own (``worker_process._register_own_process``): ``is_alive()`` can learn
-    of an end after the system has given the number away, so a row written from here could name a stranger.
-    """
+    """Give each fresh slot the births that are surely its child's (``child_births``), for ``_births_agree`` and the
+    exit door (``worker_health``). They admit or refuse a row and never allow a signal: the ledger row that does is the
+    child's own (``worker_process._register_own_process``). Without them the child's ``worker_ready`` row tells them."""
     try:
-        from ouroboros.platform_layer import process_start_time
-        from ouroboros.process_identity import process_kernel_birth
+        from ouroboros.platform_layer import child_births
 
         for slot in slots.values():
-            pid = _slot_pid(slot)
-            if pid <= 0 or getattr(slot, "process_birth", "") or not slot.proc.is_alive():
+            if _slot_pid(slot) <= 0 or getattr(slot, "process_birth", ""):
                 continue
-            birth, kernel = process_start_time(pid), process_kernel_birth(pid) or ""
-            if slot.proc.is_alive():
-                with _queue_lock:
-                    slot.process_birth = slot.process_birth or birth
-                    slot.kernel_birth = getattr(slot, "kernel_birth", "") or kernel
+            birth, kernel = child_births(slot.proc)
+            with _queue_lock:
+                slot.process_birth = getattr(slot, "process_birth", "") or birth
+                slot.kernel_birth = getattr(slot, "kernel_birth", "") or kernel
     except Exception:
         log.warning("Failed to measure worker births; readiness falls back to the child's birth or pid", exc_info=True)
 
@@ -996,8 +1006,12 @@ def kill_workers_for_update(
     workers are its last proof. A first line ``services: …`` then says no work was touched; what an earlier stop left is
     named after it. ``goes_on``: this door only discloses the names and returns the files beside them, so what doubt spared
     above is ended by force first."""
+    from supervisor.worker_health import retire_confirmed_worker_consumers
+
     with _queue_lock:
         fenced = list(_pool().WORKERS.values())
+        for worker in fenced:  # the stop below forgets its row, and an end seen later is owed to that task's store too
+            worker.last_row = _pool().RUNNING.get(getattr(worker, "busy_task_id", None))
     left = [slot for slot in _UNENDED_SLOTS if all(slot is not pooled for pooled in fenced)]
     unnamed = remember_launch_groups([*fenced, *left])
     refused = bool(unnamed) and not goes_on
@@ -1041,6 +1055,8 @@ def kill_workers_for_update(
                 named = f"worker:{worker.proc.pid or worker.wid}"
             else:
                 dead_review_pids.add(int(getattr(worker.proc, "pid", 0) or 0))
+                # it may have outlived the stop above, which settled only whom it saw dead
+                retire_confirmed_worker_consumers(worker, getattr(worker, "last_row", None))
                 if getattr(worker, "tree_unproven", False):
                     named = f"worker:{worker.proc.pid}: ended, but what it started is not proven ended"
         except Exception as exc:
@@ -1079,7 +1095,8 @@ def _left_running(root: int, spared: Any = None, *, until: float = 0.0) -> bool:
     """Whether somebody whom the stops of this POSIX worker left may still run, outside the branches of the ``spared``
     roots (by default the daemons'); ``until`` then it looks again. Once the worker is gone nothing proves them its own,
     so nobody is asked: each is forgotten when seen to end, and so is a worker of any earlier stop with nobody left. Its
-    own number there is no process to wait for: the table was not read, and only a whole look at its tree clears that."""
+    own number there is no process to wait for, whoever has it now: its tree was not seen whole, and only a whole look at
+    that very worker clears it (``kill_measured_tree``)."""
     from ouroboros import platform_layer
     from supervisor import queue as _q
 
@@ -1093,9 +1110,11 @@ def _left_running(root: int, spared: Any = None, *, until: float = 0.0) -> bool:
             if not people:
                 _LEFT_RUNNING.pop(owner, None)
         left = set(_LEFT_RUNNING.get(root, ()))
+        if root in left:
+            return True
         if left:
             left -= {*spared, *(pid for kept in spared for pid in platform_layer.collect_descendant_pids(kept))}
-        if not left or root in left or time.monotonic() >= until:
+        if not left or time.monotonic() >= until:
             return bool(left)
         time.sleep(0.05)
 

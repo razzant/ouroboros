@@ -1387,11 +1387,10 @@ def _emergency_process_cleanup() -> dict:
                          exc_info=True)
     owned_stop = stop_owned_work(DATA_DIR)  # the same one stop: joined until it completes or its deadline
     import multiprocessing
-    from ouroboros.platform_layer import force_kill_pid
     for child in multiprocessing.active_children():
         try:
-            force_kill_pid(child.pid)
-        except (ProcessLookupError, PermissionError):
+            child.kill()  # by its own Process: a number alone may be another program's by now
+        except OSError:
             pass
         try:  # reap it: a zombie would keep active_children non-empty past this exit
             child.join(timeout=2)

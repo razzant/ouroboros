@@ -43,6 +43,7 @@ import pathlib
 import time
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
+from supervisor.program_turn import interrupted, program_issue, run_step, verify_late_turn as _verify_late_turn
 from supervisor.state import append_jsonl
 from ouroboros.host_notice import budget_spent, carried, fixed_source, phrase, with_notice
 from ouroboros.consciousness_authority import wake_cause
@@ -729,31 +730,14 @@ class ConversationRefusal(Exception):
                       **({"wake_silent": True} if quiet else {}), "host_notice_row": {"text": self.owner_text, "record": self.owner_text, **meta}}
 
 
-def _verify_late_turn(root: pathlib.Path, task: dict, report_ref: str, *, admit: bool = False, settling=()) -> None:
-    """Verify the actual local note and the source allowance before publishing/taking this turn."""
-    from ouroboros.dialogue_provenance import agent_note_text, declared_author
-    from ouroboros.extension_late_result import (LateResultUnavailable, _return_source_scopes, preview_return_execution,
-                                                return_time_owned)
-    from supervisor.message_ingress import accepted_chat_message
-
-    binding, source, scopes = _return_source_scopes(root, task, report_ref, settling=settling)
-    row = accepted_chat_message(root, binding["chat_id"], report_ref) or {}
-    if (not row.get("late_report_sha256") or agent_note_text(row) != task.get("text")
-            or declared_author(row) != (task.get("admission_author") or {}).get("author")):
-        raise LateResultUnavailable("the retained letter did not match")
-    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    if admit:
-        if (left := preview_return_execution(root, source, scopes, settling=settling)) is not None:
-            task["execution_timeout_sec"] = metadata["execution_timeout_sec"] = left
-        elif task.get("execution_timeout_sec") is not None or metadata.get("execution_timeout_sec") is not None:
-            raise LateResultUnavailable("source execution window changed")
-        return
-    bound, meta_bound = task.get("execution_timeout_sec"), metadata.get("execution_timeout_sec")
-    if isinstance(bound, bool) or isinstance(meta_bound, bool) or bound != meta_bound:
-        raise LateResultUnavailable("the original execution window changed")
-    if not return_time_owned(source, scopes, task["id"], report_ref, bound):
-        if not scopes or preview_return_execution(root, source, scopes) != bound:
-            raise LateResultUnavailable("the original execution window was not reserved for this turn")
+def _program_refusal(task: dict, stage: str) -> ConversationRefusal:
+    if (task.get("admission_author") or {}).get("late_report_ref"):
+        code = "late_result_source_unavailable" if stage == "late_result_source" else "late_result_room_unavailable"
+        return ConversationRefusal(code, "The letter was kept without starting a turn.")
+    if (task.get("metadata") or {}).get("act_refused"):
+        return ConversationRefusal("act_refused_room_closed", "This Project closed before the turn could start.", quiet=True)
+    return ConversationRefusal("agent_note_room_unavailable",
+                               "This Project could not take the agent's note. It was kept without starting a turn.")
 
 
 def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any, *,
@@ -776,10 +760,7 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     report_ref = (task.get("admission_author") or {}).get("late_report_ref")
     if report_ref:
         task["_skip_post_task_synthesis"] = True  # recover the restriction even from an older saved seed
-        try:
-            _verify_late_turn(root, task, report_ref)
-        except (OSError, ValueError, RuntimeError) as exc:
-            raise ConversationRefusal("late_result_source_unavailable", "The letter was kept without starting a turn.") from exc
+        run_step(root, task, "late_result_source", lambda: _verify_late_turn(root, task, report_ref), _program_refusal)
     if task.get("_wake_prepare") is not None:
         from ouroboros.consciousness_wake import prepare_wake
 
@@ -872,58 +853,67 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     from ouroboros.answer_facts import WAITING_ANSWER_SEQ
     from ouroboros.project_admission import admitted_folder
 
-    # A basis the turn already carries (an earlier attempt's bind, restored with its saved work) is its
-    # admission authority: a resumed or retried first step never recaptures it from the room's current
-    # row (#2547: a sibling's later folder must not move folderless work). Placement replaces the basis.
+    program = bool(task.get("admission_author") or task_metadata.get("act_refused"))
     basis = task.get("_project_admission")
-    deferred_quiz = WAITING_ANSWER_SEQ in task_metadata
-    if pid and (deferred_quiz or admitted_folder(basis, pid) is None):
-        # Only my human's words make or reopen a room: a program's turn binds the open Project it was sent to,
-        # or ends here.
-        program = bool(task.get("admission_author") or task_metadata.get("act_refused"))
-        try:
-            from ouroboros.project_admission import direct_turn_basis, project_admission_view
-            from ouroboros.projects_registry import bind_task_to_project
+    deferred_quiz = not program and WAITING_ANSWER_SEQ in task_metadata
 
-            if deferred_quiz:
-                # Its queue admission already chose the resources, not the carrier picking up the row.
-                if (admitted_folder(basis, pid) is None or basis.get("frozen") is not True
-                        or basis["project"].get("chat_id") != task.get("chat_id")):
-                    raise ValueError("No verified Project basis for the saved answer")
+    def publish(facts):
+        if broadcast is None:
+            return
+        try:
+            broadcast({"type": "direct_turn_bound", "task_id": str(task["id"]),
+                       "task_attempt": int(task.get("_attempt") or 1), "facts": facts})
+        except Exception as exc:
+            if interrupted(exc):
+                raise
+            if program:
+                program_issue(root, task, "broadcast", exc, "bound" if "_project_admission" in facts else "choice_captured")
+            elif "_project_admission" in facts:
+                log.warning("Failed to publish the committed Project binding of turn %s", task["id"])
             else:
-                basis = project_admission_view(root, pid, frozen=True) if program else direct_turn_basis(root, pid)
+                raise
+
+    # Resume keeps even a folderless basis (#2547). A saved quiz answer has its queue's frozen resources
+    # but still owes the binding. Only my human's words make or reopen a room.
+    if pid and (deferred_quiz or admitted_folder(basis, pid) is None):
+        from ouroboros.project_admission import direct_turn_basis, project_admission_view
+        from ouroboros.projects_registry import bind_task_to_project
+
+        def bind():
             bind_task_to_project(
                 root, task["id"], pid, int(task.get("chat_id") or 0),
                 origin=_pool()._origin_from_mapping(task_metadata, absent="mid_task_no_origin"),
                 admission_basis=basis, reopen_closed="after_admission" if deferred_quiz else not program,
             )
+
+        if program:
+            basis = run_step(root, task, "project_read", lambda: project_admission_view(root, pid, frozen=True),
+                             _program_refusal)
+            run_step(root, task, "project_bind", bind, _program_refusal)
+        else:
+            try:
+                if not deferred_quiz:
+                    basis = direct_turn_basis(root, pid)
+                elif (admitted_folder(basis, pid) is None or basis.get("frozen") is not True
+                      or basis["project"].get("chat_id") != task.get("chat_id")):
+                    raise ValueError("No verified Project basis for the saved answer")
+                bind()
+            except Exception as exc:
+                if deferred_quiz:
+                    raise ConversationRefusal("update_quiz_project_unavailable",
+                        "The saved answer could not start in its original Project. Check its folder, then write your "
+                        "current instructions in the chat.") from exc
+                _pool()._report_binding_failure(task["id"], pid, exc, path="direct_project_turn")
+                basis = None
+        if basis is not None:
             task["_project_admission"] = basis
             task.pop("_project_scope_none", None)
-            if broadcast is not None and not deferred_quiz:  # the queue of an ordinary first turn learns its basis
-                broadcast({"type": "direct_turn_bound", "task_id": str(task["id"]), "task_attempt": int(task.get("_attempt") or 1),
-                           "facts": {"_project_admission": basis, "project_id": pid}})
-        except Exception as exc:
-            if report_ref:
-                raise ConversationRefusal("late_result_room_unavailable", "The letter was kept without starting a turn.") from exc
-            if task_metadata.get("act_refused"):  # the program opened this turn and nobody waits for it: no word is said
-                raise ConversationRefusal("act_refused_room_closed", "This Project closed before the turn could start.", quiet=True) from exc
-            if program:
-                raise ConversationRefusal("agent_note_room_unavailable",
-                    "This Project could not take the agent's note. It was kept without starting a turn.") from exc
-            if deferred_quiz:
-                raise ConversationRefusal("update_quiz_project_unavailable",
-                    "The saved answer could not start in its original Project. Check its folder, then write your "
-                    "current instructions in the chat.") from exc
-            _pool()._report_binding_failure(task["id"], pid, exc, path="direct_project_turn")
+            if not deferred_quiz:
+                publish({"_project_admission": basis, "project_id": pid})
     if not task.get("text") and not (uploads and failures):
         from ouroboros.chat_uploads import attachment_placeholder
         task["text"] = attachment_placeholder(task.get("image_source_ref") or task.get("image_base64"), task_metadata)
-    # A Main turn is named lazily: the turn queue fires the namer on the first
-    # non-addressing tool call (owner decision Q7=A, 16.09), so a greeting costs
-    # no naming call and a working turn gets a title as its block becomes the
-    # task card. A Project-room turn is named by its room. A consciousness
-    # wake-up derives its level's disabled_tools and mode cap here, before the
-    # contract reads them (consciousness_authority), and publishes its cause as its title.
+    # The contract must see the wake's disabled tools and mode cap.
     apply_consciousness_authority(task)
     from ouroboros.settings_integrity import record_subagents_admission
     record_subagents_admission(task, root)
@@ -934,14 +924,9 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     stamped = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     admitted = {key: stamped[key] for key in (LEAD_KEY, PROCESSING_KEY, STARTED_KEY)
                 if key not in carried and isinstance(stamped.get(key), dict)}
-    if broadcast is not None and admitted:
-        # An owner turn carries both from its admission (``_stamp_admitted_choice``). Where that stamped nothing,
-        # or for a turn admitted another way, what is captured now reaches the row by frame as a room's basis
-        # does: the card says it, and a turn rebuilt from its row (a Pause and its Resume, a park, a restore) keeps
-        # it, the decided Default and the Main chat's own choice included. A step that carries them admits nothing.
-        broadcast({"type": "direct_turn_bound", "task_id": str(task["id"]), "task_attempt": int(task.get("_attempt") or 1),
-                   "facts": admitted})
-    if (WAITING_ANSWER_SEQ in task_metadata and isinstance(draft := task.get("task_contract"), dict)
+    if admitted:  # Only choices missing on the seed need a frame for the card and restore, including Default.
+        publish(admitted)
+    if (deferred_quiz and isinstance(draft := task.get("task_contract"), dict)
             and draft.get("source") == "host_draft" and not task.get("_working_recovery")):
         # The queue's provisional contract predates card rendering and attachment staging.
         task["task_contract"] = task["metadata"]["task_contract"] = {

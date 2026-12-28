@@ -166,9 +166,10 @@ def test_one_ancestry_index_per_queue_lock_hold_spares_unrelated_children(assign
     monkeypatch.setattr(task_lifecycle, "_queue_module", lookup)
     workers.RUNNING["middle"] = {"task": child("middle", "stopped")}
     workers.PENDING.extend(child(f"held-{i}", "middle") for i in range(80))
-    free = child("next", "owner")
-    workers.PENDING.append(free)
-    assert dispatch_choice.choose(queue, 100) == [free]
+    # Revalidate several children so rebuilding the index per row would fail in either pass.
+    free = [child(f"next-{i}", "owner") for i in range(8)]
+    workers.PENDING.extend(free)
+    assert dispatch_choice.choose(queue, 100, limit=len(free)) == free
     assert lookup.call_count <= 2, "the walk and its revalidation each see their own live ancestry"
     workers.RUNNING["middle"] = {"task": child("middle", "owner")}
     assert dispatch_choice.choose(queue, 100) == [workers.PENDING[0]]

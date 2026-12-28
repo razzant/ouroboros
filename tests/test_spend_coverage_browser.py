@@ -278,15 +278,7 @@ def test_the_setup_limits_step_says_the_same_line_for_its_draft(subscription_ui,
     page.on("response", lambda response: previews.append(response.json())
             if response.url.endswith("/api/onboarding/subagents/preview") else None)
     page.goto(ui["url"] + "/onboarding")
-    page.click("#next-btn")
-    main = page.locator('[data-model-role-group="main"] [data-model-role-status]').first
-    expect(main).to_have_text(f"{CONDITION} · 1M window", timeout=30_000)
-    page.evaluate("document.documentElement.dataset.theme = 'light'")
-    _capture_onboarding(page, "spend-coverage-onboarding-models-1360-light")
-    for _ in range(4):
-        if page.locator("#budget-gaps").count():
-            break
-        page.click("#next-btn")
+    page.locator('.wizard-step[data-step="budget"]:not([disabled])').click()  # the key of its launch thinks at once
     gaps = page.locator("#budget-gaps")
     expect(gaps).to_have_text("Not counted: Vision (price unknown). Partly counted: Main, Light, Safety Supervisor, "
                               "Consciousness, Fallback, Agents (text only, off-peak, USD only).", timeout=30_000)

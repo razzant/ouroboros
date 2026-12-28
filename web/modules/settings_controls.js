@@ -87,23 +87,6 @@ export function settingsWriteFailure(error, label = 'Settings') {
     return { unknown: true, text: `${label} outcome is unknown: ${detail}` };
 }
 
-/* The one Settings section recipe (DESIGN.md principle 7; the 06.11 convergence): a title, one authored lead in
-   owner words, right under it the one Details disclosure that holds the section's former copy unchanged (so it opens
-   next to the line it explains, not screens below in a long section), then the controls. Quiet actions dock in the title row. Every page's sections come from here, so they
-   read as one scheme. `titleId` lets a lone control name itself by the title; `card: false` is a section
-   that already sits inside a card (setup's step), which a second card would outline (DESIGN principle 2). */
-export function settingsSection({ title, lead = '', details = '', body = '', actions = '', id = '', titleId = '', className = '', attrs = '', card = true }) {
-    const h3 = `<h3${titleId ? ` id="${titleId}"` : ''}>${title}</h3>`;
-    const head = actions ? `<div class="settings-section-head">${h3}<div class="settings-toolbar">${actions}</div></div>` : h3;
-    return `
-        <div class="form-section${card ? ' ui-card' : ''}${className ? ` ${className}` : ''}"${id ? ` id="${id}"` : ''}${attrs ? ` ${attrs}` : ''}>
-            ${head}
-            ${lead ? `<p class="settings-section-lead">${lead}</p>` : ''}
-            ${details ? `<details class="ui-disclosure settings-section-details"><summary>Details</summary><div class="settings-section-copy">${details}</div></details>` : ''}
-            ${body}
-        </div>`;
-}
-
 /* ---- Rows that save themselves (settings_rows.js describes a row; this draws it and is its one writer) ------------
    A row's write in flight, the value waiting behind it and its last outcome live here, keyed by row id, never in the
    page's DOM: a page torn down before the answer and bound again shows what happened and sends nothing twice. */

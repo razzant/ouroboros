@@ -300,7 +300,10 @@ def target(conversation_id: str, state_dir: pathlib.Path) -> tuple[Optional[dict
     if not _ID.fullmatch(conv):
         return None, c.SESSION_NOT_FOUND, ""
     at = _file(transcript(conv))
-    row = c.first(_summaries("AND conversation_id = ?", (conv,), 1))
+    try:
+        row = c.first(_summaries("AND conversation_id = ?", (conv,), 1, report_errors=True))
+    except (OSError, sqlite3.Error) as exc:  # unread, which says nothing about whether the chat exists
+        return None, c.FAILED, f"the Antigravity chat index could not be read ({type(exc).__name__}); nothing was sent"
     if not row:
         return None, c.SESSION_NOT_FOUND, ""
     if row.get("killed"):

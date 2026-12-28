@@ -243,6 +243,15 @@ def test_the_finder_never_reads_the_custody_ledger():
 # Reap: kill mechanics
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def synthetic_tree(monkeypatch):
+    # No live table or process descriptors, including on the native Linux path.
+    monkeypatch.setattr(reaper._pl, "linux_process_children", lambda: {})
+    monkeypatch.setattr(reaper._pl.HeldPid, "acquire", lambda target: target)
+    monkeypatch.setattr(reaper._pl.HeldPid, "runs", lambda target: True)
+    monkeypatch.setattr(reaper._pl, "deliver_signal", lambda *_a, **_kw: pytest.fail("unexpected native signal"))
+
+
 def _spy_kill(monkeypatch):
     killed = []
     # The enforcement gate needs a byte-exact env source; the test host may
@@ -252,7 +261,7 @@ def _spy_kill(monkeypatch):
         "ouroboros.platform_layer.collect_descendant_pids", lambda pid: [],
     )
     # The proven root and the descendants captured before it are signalled directly.
-    monkeypatch.setattr(reaper, "_signal_pid", lambda pid: killed.append(pid))
+    monkeypatch.setattr(reaper, "_signal_pid", lambda pid: killed.append(pid) or True)
     # Confirmed-dead follows the signal: liveness is answered from the spy so
     # no test outcome depends on which real pids exist on this machine.
     monkeypatch.setattr(reaper, "_pid_gone", lambda pid: pid in killed)
@@ -330,6 +339,7 @@ def test_a_fork_between_passes_is_caught_by_the_rescan(monkeypatch):
         live.pop(pid, None)
         if pid == 9990801:
             live[9990802] = OURS  # the fork inherits everything
+        return True
 
     monkeypatch.setattr(reaper, "_signal_pid", forking_signal)
     survivors = reaper.reap_same_install_strays(REPO, DATA)
@@ -498,7 +508,7 @@ def test_a_signalled_pid_still_alive_is_a_survivor_not_a_kill(monkeypatch, caplo
     monkeypatch.setattr(
         "ouroboros.platform_layer.collect_descendant_pids", lambda pid: [],
     )
-    monkeypatch.setattr(reaper, "_signal_pid", lambda pid: signalled.append(pid))
+    monkeypatch.setattr(reaper, "_signal_pid", lambda pid: signalled.append(pid) or True)
     monkeypatch.setattr(reaper, "_pid_gone", lambda pid: False)
     monkeypatch.setattr(reaper, "_SETTLE_SEC", 0)
     monkeypatch.setattr(reaper, "_CONFIRM_DEADLINE_SEC", 0)
@@ -552,11 +562,92 @@ def test_without_proc_a_same_install_candidate_is_named_and_never_signalled(monk
     assert signalled == [] and listings == ["ps", "ps"], "nothing proven: no second pass lists again"
 
 
+@pytest.mark.parametrize("case", ["launch", "already reaped", "unheld", "recorded", "root reused", "table unreadable"])
+def test_linux_server_stop_uses_only_the_launch_and_held_descendants(monkeypatch, case):
+    """A PID that changed parents between enumeration and hold is never asked. Refusing a hold
+    spares its whole branch. The captured stop does not poll a Popen that may be in wait()."""
+    from ouroboros import launcher_bootstrap
+
+    pl = reaper._pl
+    server, child, stranger, missing, below = range(9991111, 9991116)
+    opened, sent, released = [], [], []
+    monkeypatch.setattr(pl, "IS_LINUX", True)
+    monkeypatch.setattr(pl, "IS_WINDOWS", False)
+    monkeypatch.setattr(launcher_bootstrap, "stop_bootstrap_commands", lambda: [])
+    monkeypatch.setattr(pl, "linux_process_children", lambda: None if case == "table unreadable" else {
+        server: [child, stranger, missing], missing: [below]})
+    monkeypatch.setattr(pl, "linux_process_stat", lambda pid: (1, [b"S", 1 if pid == stranger else server]))
+
+    def acquire(target):
+        opened.append(int(target))
+        target.held = None if target == missing else int(target)
+        return target
+
+    def request(target, *, graceful):
+        if target != server or case == "recorded":
+            assert isinstance(target, pl.HeldPid) and target.held == target
+        sent.append(int(target))
+        return pl.SIGNAL_SENT
+
+    monkeypatch.setattr(pl.HeldPid, "acquire", acquire)
+    monkeypatch.setattr(pl.HeldPid, "runs", lambda target: target.held is not None and
+                        not (target == server and case == "root reused"))
+    monkeypatch.setattr(pl.HeldPid, "__exit__", lambda target, *_: released.append(int(target)))
+    monkeypatch.setattr(pl, "deliver_signal", request)
+    notes = []
+    if case in {"recorded", "root reused"}:
+        assert reaper.stop_recorded_linux_server(server, set(), lambda: server in opened) is (case == "recorded")
+    else:
+        raw = types.SimpleNamespace(pid=server, stdin=None, stdout=None, returncode=0 if case == "already reaped" else None)
+        proc = raw if case == "unheld" else pl.LinuxChild(raw)
+        reaper.request_captured_stops(lambda: (proc, None), notes)
+        assert any("unconfirmed" in line for line, _ in notes)
+    assert sent == ([] if case in {"root reused", "already reaped", "unheld"} else
+                    [server] if case == "table unreadable" else [server, child])
+    assert below not in opened
+    assert sorted(released) == sorted(opened)
+
+
+@pytest.mark.parametrize("exited", [False, True])
+def test_linux_panic_during_a_poll_without_pidfds_or_wnowait(monkeypatch, exited):
+    """Panic in the gap between waitpid and returncode neither waits nor signals a recycled number."""
+    import launcher
+
+    pl = reaper._pl
+    raw = types.SimpleNamespace(pid=9991151, returncode=None, stdin=None, stdout=None, args=["server"])
+    sent, notes = [], []
+    for module in (launcher, pl):
+        monkeypatch.setattr(module, "IS_LINUX", True)
+        monkeypatch.setattr(module, "IS_WINDOWS", False)
+    monkeypatch.delattr(os, "WNOWAIT", raising=False)
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda *a, **kw: raw)
+    monkeypatch.setattr(pl, "deliver_signal", lambda pid, **kw: sent.append((pid, kw["graceful"])) or pl.SIGNAL_SENT)
+    proc = launcher._hidden_popen(raw.args)
+
+    def poll():
+        assert not proc.owns_pid()
+        reaper.stop_linux_server(proc, set(), notes)
+        assert not sent
+        if exited:
+            raw.returncode = 42
+
+    raw.poll = poll
+    assert proc.poll() == (42 if exited else None)
+    assert sent == ([] if exited else [(raw.pid, False)])
+    assert notes and "unconfirmed" in notes[0][0]
+    raw.poll = lambda: setattr(raw, "returncode", 42)
+    assert proc.wait() == 42
+    proc.terminate()
+    reaper.stop_linux_server(proc, set(), notes)
+    assert sent == ([] if exited else [(raw.pid, False)])
+
+
 def test_descendants_are_captured_before_the_root_signal(monkeypatch):
     """SIGKILLing the root reparents its children to init, after which no
     parent-walk can find them: capture must precede the signal, and the
     captured children must be signalled too."""
     order = []
+    monkeypatch.setattr(reaper._pl, "IS_LINUX", False)  # Linux parent and descriptor proof is exercised above
     monkeypatch.setattr(
         "ouroboros.platform_layer.collect_descendant_pids",
         lambda pid: order.append(("enum", pid)) or [9990902],
@@ -605,6 +696,8 @@ def _saved_panic_watch(monkeypatch, tmp_path, *, at_start, server=None, lifecycl
     monkeypatch.setattr(reaper, "SAVED_PANIC_GRACE_SEC", 0.05)
     monkeypatch.setenv("OUROBOROS_PANIC_AT_START", at_start(flag))
     monkeypatch.setattr(platform_layer, "kill_process_tree", lambda proc: done.append(("server", proc.pid)))
+    monkeypatch.setattr(reaper, "stop_linux_server", lambda proc, *args: done.append(("server", proc.pid))
+                        if proc.poll() is None else None)
     monkeypatch.setattr(platform_layer, "request_process_tree_kill", lambda proc, **_kw: done.append(("server", proc.pid)))
     monkeypatch.setattr(launcher_bootstrap, "stop_bootstrap_commands", lambda **_kw: done.append("bootstrap") or [])
     monkeypatch.setattr(server_control, "_PANIC_INPUTS", {})

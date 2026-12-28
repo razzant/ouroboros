@@ -543,7 +543,7 @@ def test_contract_modules_name_typed_dicts_only():
 
 
 def test_the_setup_bootstrap_types_mirror_the_producer_rows():
-    from ouroboros import settings_setup_contract as producer
+    from ouroboros import setup_bootstrap as producer
     from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
     from ouroboros.settings_launch_inputs import role_map_layer_key
 
@@ -569,6 +569,8 @@ def test_the_setup_bootstrap_types_mirror_the_producer_rows():
         assert set(rules) == set(typing.get_type_hints(client_contracts.SetupKimiEffortProfile))
     for preset in bootstrap["localPresets"].values():
         assert set(preset) == set(typing.get_type_hints(client_contracts.SetupLocalPreset))
+    assert set(bootstrap["spendingLimit"]) == set(typing.get_type_hints(client_contracts.SetupSpendingLimit))
+    assert bootstrap["localPresets"]["qwen36-35b-a3b"]["memoryGb"] is None  # not measured is said, never guessed
     fixed = set(typing.get_type_hints(client_contracts.SetupInitialState))
     keyed = {row["stateKey"] for name in ("providerFields", "budgetFields", "modelSlots") for row in contract[name]}
     # A wizard built without a document has no read tokens.

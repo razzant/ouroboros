@@ -29,11 +29,18 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Iterator, Optional
+from collections import Counter
+from itertools import pairwise
+from typing import Any, Callable, Optional
 
 from ouroboros.secret_masking import MaskingFailed
 
 from . import common as c
+from .claude_turns import (
+    _advance, _after_note, _answers, _assistant_groups, _block, _calls, _closes, _compact_summary, _engine_error,
+    _fragment, _id, _input, _matched_result, _message, _node, _parts, _program_prompt, _program_source,
+    _prompt_id, _result_of,
+)
 
 PROGRAM = "claude_code"
 REASON_CODE = "claude_mods_unavailable"
@@ -46,9 +53,10 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 _RESULT = re.compile(r"^ouroboros-letter: (\{.*\})\s*$", re.M)
 _PEER_PROMPT = re.compile(r"(?:Another Claude session sent a message:\r?\n)?"
                           r"<cross-session-message(?: [^<>\r\n]*)?>(.*)</cross-session-message>", re.DOTALL)
-_WINDOW = 4_000_000  # the forward read bound of c.jsonl_after
+_WINDOW = 4_000_000  # one forward read or the single look behind a send or old checkpoint
 _ANCHOR_BYTES = 512  # digest immediately behind an offset; the file may be rewritten in place
-_HISTORY_TEXT = "__masked_assistant_text__"  # set by _history only, never trusted from a transcript
+_HISTORY_TEXT = object()  # only _history can set this key, never JSON from the transcript
+_INCOMPLETE = "a Claude message could not be read whole for masking"
 
 
 def carrier_unavailable(run=None) -> str:
@@ -92,21 +100,8 @@ def sending_off(root: pathlib.Path) -> str:
 def config_roots() -> list[pathlib.Path]:
     """The person's Claude profiles: ``CLAUDE_CONFIG_DIR`` as this process names it (outside an engine's scoped
     home) and ``~/.claude``. An engine's own account profile is never one."""
-    roots: list[pathlib.Path] = []
-    for path in (c.program_dir("CLAUDE_CONFIG_DIR", ".claude"), c.operator_home() / ".claude"):
-        if not _engine_profile(path) and path not in roots:
-            roots.append(path)
-    return roots
-
-
-def _engine_profile(path: pathlib.Path) -> bool:
-    parts = pathlib.Path(path).expanduser().parts
-    return any(a == "claudexor" and b == "profiles" for a, b in zip(parts, parts[1:]))
-
-
-def _env(root: pathlib.Path) -> dict:
-    """One Claude profile: ``claude agents`` lists, and SendMessage reaches, sessions of one config dir."""
-    return c.child_env(CLAUDE_CONFIG_DIR=str(root))
+    roots = dict.fromkeys((c.program_dir("CLAUDE_CONFIG_DIR", ".claude"), c.operator_home() / ".claude"))
+    return [path for path in roots if ("claudexor", "profiles") not in pairwise(path.expanduser().parts)]
 
 
 def binary() -> str:
@@ -114,13 +109,14 @@ def binary() -> str:
 
 
 def live_sessions(root: pathlib.Path, run=None) -> tuple[list[dict], str]:
-    """``(sessions, error)`` from Claude Code's own non-generating registry of one profile's running sessions."""
+    """``(sessions, error)`` from Claude Code's own non-generating registry.
+    ``claude agents`` lists, and SendMessage reaches, running sessions of one config dir."""
     exe = binary()
     if not exe:
         return [], "not_installed"
     try:
-        done = (run or c.run)([exe, "agents", "--json"], timeout=20, env=_env(root))
-        rows = json.loads(done.stdout or "[]") if done.returncode == 0 else None
+        done = (run or c.run)([exe, "agents", "--json"], timeout=20, env=c.child_env(CLAUDE_CONFIG_DIR=str(root)))
+        rows = json.loads(done.stdout or "") if done.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         return [], f"claude agents --json failed: {exc}"
     if not isinstance(rows, list):
@@ -183,6 +179,7 @@ def discover(run=None, select: Optional[Callable[..., tuple[list[dict], Optional
         out.append({"program": PROGRAM, "session_id": item["session_id"],
                     "title": c.redact(item["_row"].get("name"), 200), "workspace_path": item["workspace_path"],
                     "live": True, "send_capable": not why, **({"send_unavailable": why} if why else {}),
+                    **({"send_unavailable_detail": item["_off"]} if item["_off"] else {}),
                     "transport": "claude_mod", "state": str(item["_row"].get("status") or "unknown"),
                     "profile": str(item["_root"]), "last_active_at": _mtime(path),
                     "preview": _preview(path, item["session_id"]),
@@ -215,7 +212,7 @@ def _turns(rows: list[dict], latest: bool = True) -> list[dict]:
     and each ``AskUserQuestion`` card: answered, where its answer is, with its questions and the answers recorded
     (``toolUseResult``); else, where it was asked, its questions alone. When ``rows`` hold no result for it and do not
     end at the transcript's end (``latest``), its answer may stand on a later page, and the card says so."""
-    rows = [row for row in rows if not row.get("isSidechain")]  # a subagent's records are not this chat's
+    rows = [row for row in rows if not c.is_gap(row) and not row.get("isSidechain")]  # exclude a subagent's records
     answered = {part.get("tool_use_id") for row in rows if _answers(row) for part in _parts(row)}
     results = {part.get("tool_use_id") for row in rows if row.get("type") == "user" for part in _parts(row)
                if part.get("type") == "tool_result"}
@@ -224,18 +221,15 @@ def _turns(rows: list[dict], latest: bool = True) -> list[dict]:
         where = {"at": row.get("timestamp", ""), c.OFFSET: row.get(c.OFFSET)}
         queued = row.get("attachment") if row.get("type") == "attachment" else None
         if isinstance(queued, dict) and queued.get("type") == "queued_command" and queued.get(
-                "commandMode") == "prompt" and c.text_of(queued.get("prompt")).strip():
-            turns.append({**_author(queued.get("origin"), "unattributed"),
-                          "text": c.redact(c.text_of(queued["prompt"]), None), **where})
+                "commandMode") == "prompt" and (text := c.text_of(queued.get("prompt"))).strip():
+            turns.append({**_author(queued.get("origin"), "unattributed"), "text": c.redact(text, None), **where})
         if row.get("type") not in ("user", "assistant"):
             continue
-        message = row.get("message") if isinstance(row.get("message"), dict) else {}
         masked = _HISTORY_TEXT in row
-        text = row[_HISTORY_TEXT] if masked else c.text_of(message.get("content"))
+        text = row[_HISTORY_TEXT] if masked else c.text_of(_message(row).get("content"))
         if text.strip():
-            who = (_author(row.get("origin"), "system" if row.get("isMeta") or row.get("isCompactSummary") else "user")
-                   if row["type"] == "user"
-                   else {"role": "assistant"})
+            role = "system" if row.get("isMeta") or row.get("isCompactSummary") else "user"
+            who = _author(row.get("origin"), role) if row["type"] == "user" else {"role": "assistant"}
             turns.append({**who, "text": text if masked else c.redact(text, None), **where})
         if result := _answers(row):
             answers = result["answers"] if isinstance(result.get("answers"), dict) else {}
@@ -262,50 +256,6 @@ def _author(origin: Any, unknown: str) -> dict:
     return {"role": {"human": "user"}.get(kind, kind) if kind else unknown, **({"from": str(name)} if name else {})}
 
 
-def _parts(row: dict) -> list:
-    content = row.get("message", {}).get("content") if isinstance(row.get("message"), dict) else None
-    return [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
-
-
-def _answers(row: dict) -> Optional[dict]:
-    """The recorded result of an answered question card on its user row (``toolUseResult``), else None."""
-    result = row.get("toolUseResult") if row.get("type") == "user" else None
-    return result if isinstance(result, dict) and isinstance(result.get("questions"), list) else None
-
-
-def _assistant_groups(rows: list[dict], left_whole: bool) -> Iterator[tuple[list[dict], bool]]:
-    """Claude records blocks of one message separately, sometimes with tool results and other metadata in between.
-    A physical gap, a missing initial block, or a skipped block leaves the entire visible group unmaskable."""
-    group, whole, message_id, index = [], left_whole, None, None
-    for row in rows:
-        gap = c.is_gap(row)
-        assistant = row.get("type") == "assistant"
-        mid = _message(row).get("id") if assistant else None
-        if group and (gap or (assistant and mid != message_id)):
-            yield group, whole and not gap
-            group, message_id, index = [], None, None
-        if gap:
-            whole = left_whole = False
-        elif assistant:
-            if not isinstance(mid, str) or not mid:
-                left_whole = True
-                continue  # an older, self-contained row without a message id
-            block = row.get("apiBlockIndex")
-            if not group:
-                whole = block == 0 if type(block) is int else left_whole
-            elif type(index) is int and type(block) is int:
-                whole = whole and block == index + 1
-            group.append(row)
-            message_id, index, left_whole = mid, block, True
-        elif group and _boundary(row, "", group[-1].get("uuid"), group[-1].get("promptId"),
-                                 _message(group[-1]).get("stop_reason") in ("end_turn", "stop_sequence")
-                                 and _prompt_input(row)):
-            yield group, whole
-            group, message_id, index = [], None, None
-    if group:
-        yield group, False  # another block can follow even a stop_reason of end_turn
-
-
 def _history(path: pathlib.Path, before: Optional[int], *, session_id: str = "", max_bytes: Optional[int] = None
              ) -> tuple[list[dict], int]:
     """Mask whole assistant messages before history pagination or preview truncation. Anchor one message at its
@@ -314,40 +264,33 @@ def _history(path: pathlib.Path, before: Optional[int], *, session_id: str = "",
     limit = c.TAIL_BYTES if max_bytes is None else max_bytes
     with path.open("rb") as handle:
         rows, start = c.jsonl_window_on(handle, before, limit)
+        end, size = handle.tell(), os.fstat(handle.fileno()).st_size
         future = []
         if before is not None and rows:
-            end = max(0, int(before))
-            following, _ = _window(handle, end, min(os.fstat(handle.fileno()).st_size, end + limit))
+            following, end = _window(handle, end, min(size, end + limit))
             future = [{**(r if r is not None else {c.GAP: "a split record"}), c.OFFSET: at}
                       for r, at, _ in following]
+        handle.seek(max(0, end - 1))
+        caught_up = end == size and handle.read(1) == b"\n"
 
-    def relevant(r):
-        return not r.get("isSidechain") and (not session_id or r.get("sessionId") in (None, "", session_id))
-
-    rows = [r for r in rows if relevant(r)]
-    visible = {r[c.OFFSET] for r in rows}
-    for row in rows:
-        row.pop(_HISTORY_TEXT, None)
-    groups = list(_assistant_groups([*rows, *(r for r in future if relevant(r))], start == 0))
-    seen, repeated = set(), set()
-    for group, _ in groups:
-        mid = _message(group[0])["id"]
-        if mid in seen:
-            repeated.add(mid)
-        seen.add(mid)
+    context = [r for r in rows + future if not r.get("isSidechain")
+               and (not session_id or r.get("sessionId") in (None, "", session_id))]
+    rows = [r for r in context if before is None or r[c.OFFSET] < int(before)]
+    groups = list(_assistant_groups(context, start == 0, caught_up))
+    counts = Counter(_id(_message(group[0]).get("id")) for group, _ in groups)
     for group, complete in groups:
         first = group[0]
-        if first[c.OFFSET] not in visible:
+        if before is not None and first[c.OFFSET] >= int(before):
             break  # right-hand context is never emitted or masked on its own
         text = "".join(_fragment(row, kinds=("text", "input_text", "output_text")) for row in group)
-        if not text:  # keep tool cards and non-outputs as they were
-            continue
         for row in group:
             row[_HISTORY_TEXT] = ""
-        if complete and _message(first)["id"] not in repeated:
+        if not text:  # keep tool cards and non-outputs as they were
+            continue
+        if complete and counts[_message(first)["id"]] == 1:
             first[_HISTORY_TEXT] = c.redact(text, None)
         else:
-            rows.append({c.GAP: "a Claude message could not be read whole for masking", c.OFFSET: first[c.OFFSET]})
+            rows.append({c.GAP: _INCOMPLETE, c.OFFSET: first[c.OFFSET]})
     return rows, start
 
 
@@ -367,17 +310,21 @@ def read(session_id: str, last_n: int, run=None, before: Optional[int] = None, p
     answer is read where it was sent (``watermark``), whatever this shows."""
     if not _UUID.fullmatch(session_id or ""):
         return {"state": "unknown", "turns": [], "note": "a Claude session is addressed by its full session id"}
-    found = _sessions(session_id, profile, run, reading=True)
+    unread = []
+    found = _sessions(session_id, profile, run, reading=True, unread=unread)
     if len(found) > 1:
         return {"state": "unknown", "turns": [], "note": "this session id is in more than one profile; none is read"}
     _, row, path = c.first(found, (None, None, None))
-    state = str(row.get("status") or "unknown") if row else "closed"
+    state = str(row.get("status") or "unknown") if row else ("unknown" if unread else "closed")
+    info = {"state": state}
+    if not row and unread:
+        info["registry"] = "unavailable"
     if not path:
-        return {"state": state, "turns": [], "note": "transcript not found"}
+        return {**info, "turns": [], "note": "transcript not found"}
     # The file was checked as this session's by its last rows; a row further back that names another session (a
     # copied history) is not this session's turn.
-    return {"state": state, **c.transcript(path, lambda rows: _turns(rows, before is None), last_n, before,
-                                          read_window=lambda log, at: _history(log, at, session_id=session_id))}
+    return {**info, **c.transcript(path, lambda rows: _turns(rows, before is None), last_n, before,
+                                   read_window=lambda log, at: _history(log, at, session_id=session_id))}
 
 
 def _profiles(profile: str = "") -> list[pathlib.Path]:
@@ -389,12 +336,31 @@ def _profiles(profile: str = "") -> list[pathlib.Path]:
     return [root for real, root in kept.items() if profile in ("", real)]
 
 
-def _sessions(session_id: str, profile: str, run, *, reading: bool = False) -> list[tuple]:
+def bound_transcript(record: dict) -> Optional[dict]:
+    """Read a late take for a follow-up through the original profile's canonical path, never a drifting alias."""
+    mark, profile, sid = record.get("pre_send_watermark") or {}, record.get("profile"), record["session_id"]
+    if not profile or not mark.get("path") or mark.get("session_id") != sid or not mark.get("letter_sha256"):
+        return None
+    try:
+        path = pathlib.Path(mark["path"]).resolve(strict=True)
+        if (path.name == f"{sid}.jsonl" and path.parent.parent == pathlib.Path(profile) / "projects"
+                and _profiles(profile)):
+            return {**record, "pre_send_watermark": {**mark, "path": str(path)}}
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
+def _sessions(session_id: str, profile: str, run, *, reading: bool = False,
+              unread: Optional[list] = None) -> list[tuple]:
     """Find the id in live registries and, where needed, transcripts. History proves a distinct candidate,
-    not a live recipient; looking for an answer never substitutes another profile."""
+    not a live recipient; looking for an answer never substitutes another profile. ``unread`` collects the
+    registries that could not be read: an id missing from the rest is then not known to be closed."""
     found = []
     for root in _profiles(profile):
-        sessions, _ = live_sessions(root, run)
+        sessions, error = live_sessions(root, run)
+        if error and unread is not None:
+            unread.append(error)
         row = c.first(r for r in sessions if r.get("sessionId") == session_id)
         path = transcript_path(root, session_id, str((row or {}).get("cwd") or "")) if reading or not row else None
         if row or path:
@@ -406,23 +372,31 @@ def target(session_id: str, run=None, profile: str = "") -> tuple[Optional[dict]
     """The one live session of this exact id in one of the person's profiles, or why there is none: an id found in
     two profiles is ambiguous, even if only one is live. ``profile`` (``canonical`` of the target the referenced
     letter went to) binds a follow-up to that profile: a session of the same id that is live in
-    another one is not that chat, whether or not the first still runs. The target names its profile as the person
-    does (``profile``) and by its real path (``canonical``)."""
+    another one is not that chat, whether or not the first still runs. A follow-up keeps the canonical
+    path for both the settings check and the carrier, even when the registry was found through an alias."""
     if not _UUID.fullmatch(session_id or ""):
         return None, c.SESSION_NOT_FOUND, "a Claude session is addressed by its full session id"
     reason = carrier_unavailable(run)
     if reason:
         return None, c.TRANSPORT_UNVERIFIED, reason
-    found = _sessions(session_id, profile, run)
+    unread: list = []
+    found = _sessions(session_id, profile, run, unread=unread)
     if len(found) > 1:
         return None, c.FAILED, "this session id is in more than one profile; nothing sent"
     root, row, _ = c.first(found, (None, None, None))
+    if not row and unread:
+        return None, c.FAILED, f"Claude Code's list of running sessions could not be read ({unread[0]}); nothing sent"
     if not row:
         return None, c.SESSION_NOT_RUNNING, "Claude Code delivers only to a running session" + (
             " (the one in the profile the earlier letter went to)" if profile else "") + "; nothing sent"
+    canonical = os.path.realpath(root)
+    if profile:
+        if canonical != profile:
+            return None, c.FAILED, "the Claude profile changed during lookup; nothing sent"
+        root = pathlib.Path(profile)
     if reason := sending_off(root):
         return None, c.TRANSPORT_UNVERIFIED, reason
-    return {"sessionId": session_id, "profile": str(root), "canonical": os.path.realpath(root),
+    return {"sessionId": session_id, "profile": str(root), "canonical": canonical,
             "cwd": str(row.get("cwd") or ""), "title": str(row.get("name") or ""), "status": row.get("status")}, "", ""
 
 
@@ -431,14 +405,16 @@ def watermark(row: dict) -> dict:
     root, sid, cwd = pathlib.Path(row["profile"]), str(row["sessionId"]), str(row.get("cwd") or "")
     path = transcript_path(root, sid, cwd) or (root / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / f"{sid}.jsonl")
     state = row.get("status")
-    mark = {"path": str(path), "offset": 0, "session_id": sid,
+    mark = {"path": str(path), "offset": 0, "session_id": sid, "prior_prompt": None,
             "pre_send_state": state if isinstance(state, str) and re.fullmatch(r"[a-z_]{1,40}", state) else "unknown"}
     try:
         with path.open("rb") as handle:
-            return {**mark, "offset": (end := os.fstat(handle.fileno()).st_size), "file": _witness(handle, end)}
+            end = os.fstat(handle.fileno()).st_size
+            _look_back(handle, end, mark, at_send=True)
+            return {**mark, "offset": end, "file": _witness(handle, end)}
     except FileNotFoundError:
         return mark
-    except OSError:
+    except (OSError, ValueError):
         return {**mark, "before_unreadable": True}
 
 
@@ -570,74 +546,30 @@ def send(row: dict, text: str, *, cwd: str, opener=None,
                  sending_off_now=lambda: sending_off(pathlib.Path(row["profile"])))
 
 
-def _compact_summary(row: dict, sid: Optional[str]) -> bool:
-    """The transcript-only user row Claude writes during compaction, not a prompt or a turn boundary."""
-    message = _message(row)
-    content = message.get("content")
-    return bool(sid and row.get("sessionId") == sid and row.get("type") == "user"
-                and row.get("isSidechain") is False and row.get("isCompactSummary") is True
-                and row.get("isVisibleInTranscriptOnly") is True and "origin" not in row and "isMeta" not in row
-                and "toolUseResult" not in row and message.get("role") == "user"
-                and isinstance(content, str) and content.strip())
-
-
-def _prompt_input(row: dict) -> bool:
-    """A person's prompt (including standalone media) or a peer message recorded as a meta row."""
-    if row.get("type") != "user" or row.get("isSidechain"):
-        return False
-    origin = row.get("origin") if isinstance(row.get("origin"), dict) else {}
-    if origin.get("kind") == "peer":
-        return True
-    if row.get("isMeta"):
-        return False
-    # Media nested inside a tool result is still tool output, not input from the person.
-    return bool(c.text_of(_message(row).get("content")).strip()) or any(
-        part.get("type") in ("image", "document") for part in _parts(row)
-    )
-
-
-def _queued(row: dict) -> bool:
-    """Input Claude took into a turn already running: a ``queued_command`` attachment, not a user row. A
-    ``task-notification`` one is the chat's own background work reporting back, so nobody's words."""
-    attachment = row.get("attachment") if isinstance(row.get("attachment"), dict) else {}
-    return (row.get("type") == "attachment" and attachment.get("type") == "queued_command"
-            and attachment.get("commandMode") != "task-notification")
-
-
-def _ours(row: dict, mark: dict) -> bool:
-    """A standalone user row with peer provenance, not the visible wrapper somebody can quote."""
-    return row.get("type") == "user" and _peer_letter(row.get("origin"), mark)
-
-
 def _peer_letter(origin, mark: dict) -> bool:
+    """Only peer provenance identifies our letter. Anybody can quote the visible wrapper."""
     return (isinstance(origin, dict) and origin.get("kind") == "peer" and origin.get("plugin") == COMMAND
             and origin.get("verifiedLocal") is not False and isinstance(origin.get("body"), str)
             and c.is_our_letter(origin["body"], mark))
 
 
-def _command_key(source, delivery, prompt, mark: dict) -> Optional[list]:
-    """Keep only the IDs and digest of the exact prompt bytes shared by both transcript rows."""
-    if (all(isinstance(key, str) and _UUID.fullmatch(key) for key in (source, delivery))
-            and isinstance(prompt, str) and _exact_prompt(prompt, mark)):
-        return [source, delivery, _digest(prompt.encode("utf-8"))]
-    return None
-
-
-def _queued_letter(attachment: dict, mark: dict) -> Optional[list]:
-    """The attachment supplies peer provenance; only a matching native receipt proves absorption."""
-    origin = attachment.get("origin")
-    if not _peer_letter(origin, mark) or attachment.get("commandMode") != "prompt":
+def _command_key(row: dict, queued: Optional[dict], mark: dict) -> Optional[list]:
+    """A verified peer attachment and a native mid-turn receipt must name the same command and exact prompt
+    bytes. Either can come first (Desktop, 16 Dec 2026). Keep only their ids and digest."""
+    if queued and row.get("isSidechain") is False:
+        origin = queued.get("origin")
+        pid = origin.get("verifiedPeerPid") if _peer_letter(origin, mark) else None
+        if type(pid) is not int or pid <= 0 or queued.get("commandMode") != "prompt":
+            return None
+        source, delivery, prompt = queued.get("source_uuid"), queued.get("delivery_id"), queued.get("prompt")
+    elif (row.get("type") == "queue-operation" and row.get("operation") == "remove"
+          and row.get("reason") == "absorbed_mid_turn"):
+        source, delivery, prompt = row.get("commandUuid"), row.get("deliveryId"), row.get("content")
+    else:
         return None
-    pid = origin.get("verifiedPeerPid")
-    return (_command_key(attachment.get("source_uuid"), attachment.get("delivery_id"), attachment.get("prompt"), mark)
-            if type(pid) is int and pid > 0 else None)
-
-
-def _absorption(row: dict, mark: dict) -> Optional[list]:
-    """The native mid-turn receipt may precede the attachment (observed in Desktop, 16 Dec 2026)."""
-    if (row.get("type") == "queue-operation" and row.get("operation") == "remove"
-            and row.get("reason") == "absorbed_mid_turn"):
-        return _command_key(row.get("commandUuid"), row.get("deliveryId"), row.get("content"), mark)
+    if (all(isinstance(key, str) and _UUID.fullmatch(key) for key in (source, delivery))
+            and _exact_prompt(prompt, mark)):
+        return [source, delivery, _digest(prompt.encode("utf-8"))]
     return None
 
 
@@ -678,71 +610,253 @@ def _window(handle, offset: int, size: int) -> tuple[list[tuple], int]:
     return rows, offset + end
 
 
+_RIVAL = ("peer_rival", "rival_answer", "rival_leaf", "rival_gap", "rival_chain", "rival_pending", "gap_prompt")
+_OPEN = (*_RIVAL, "prior_prompt", "answer", "chain", "peer_command", "peer_absorption", "peer_input_uuid")
+
+
+def _checkpoint(mark: dict, discard=_OPEN, **facts) -> dict:
+    return {**{key: value for key, value in mark.items() if key not in discard}, **facts}
+
+
 def _ambiguous(mark: dict) -> tuple[str, None, dict]:
-    for key in ("answer", "peer_command", "peer_absorption", "peer_rival", "rival_leaf", "rival_gap"):
-        mark.pop(key, None)
-    if mark.get("took") and mark.get("turn_effect") != "separate":
-        mark["turn_effect"] = "unknown"
-    return "ambiguous", None, mark
+    unknown = mark.get("took") and mark.get("turn_effect") != "separate"
+    return "ambiguous", None, _checkpoint(mark, **({"turn_effect": "unknown"} if unknown else {}))
 
 
-def _steered(mark: dict) -> tuple[str, None, dict]:
-    for key in ("peer_command", "peer_absorption", "peer_rival", "rival_leaf", "rival_gap", "answer"):
-        mark.pop(key, None)
-    return "steered", None, {**mark, "seen": True, "took": True, "turn_effect": "steered"}
+def _gap(mark: dict) -> dict:
+    """Forget links and unpaired receipts. A known prompt can still rule out a match, never prove a change."""
+    prior, rival = mark.get("gap_prompt"), mark.get("peer_rival")
+    if rival is not None:
+        prior = rival if prior in (None, rival) else ""
+    return _checkpoint(mark, (*_RIVAL, "peer_absorption"), rival_gap=True, gap_prompt=prior)
 
 
-def _message(row: dict) -> dict:
-    value = row.get("message")
-    return value if isinstance(value, dict) else {}
+def _excluded(mark: dict, prompt: Optional[str]) -> bool:
+    excluded = (mark.get("prior_prompt"), mark.get("gap_prompt"))
+    return "" in excluded or bool(prompt and prompt in excluded)
 
 
-def _fragment(row: dict, *, kinds: tuple[str, ...] = ("text",)) -> str:
-    content = _message(row).get("content")
-    if isinstance(content, list):
-        return "".join(p["text"] for p in content if isinstance(p, dict) and p.get("type") in kinds
-                       and isinstance(p.get("text"), str))
-    return content if isinstance(content, str) else ""
+def _has_rival(mark: dict) -> bool:
+    # A present but null id means we saw the input and cannot identify its prompt.
+    return "peer_rival" in mark or bool(mark.get("rival_gap"))
 
 
-def _track_answer(mark: dict, row: dict, at: int, line: bytes) -> bool:
-    """Track one assistant message's successive blocks, never their raw text. A tool step can precede the final
-    message; a different message after a terminal fragment without a boundary cannot complete that fragment."""
-    message = _message(row)
-    mid, ref, index = message.get("id"), row.get("requestRef"), row.get("apiBlockIndex")
-    parent, leaf = row.get("parentUuid"), row.get("uuid")
-    answer = mark.get("answer") or {}
-    # For a window with compaction, adjacency alone cannot tie the final to the letter. Carry only links
-    # proved by the exact peer row and assistant blocks; no summary UUID can advance this chain.
-    anchor = mark.get("peer_input_uuid")
-    if answer:
-        anchor = answer.get("leaf") if answer.get("peer_linked") else None
+def _rival_end(mark: dict) -> tuple[dict, list]:
+    # Before 1.1.7 only the last terminal leaf was saved.
+    leaf = mark.get("rival_leaf")
+    final = mark.get("rival_answer") or {"leaf": leaf, "terminal": bool(leaf)}
+    return final, mark.get("rival_chain") or [final.get("leaf"), None]
+
+
+def _separate(mark: dict, row: dict) -> bool:
     sid = mark.get("session_id")
-    linked = bool(anchor and parent == anchor and leaf != anchor and all(isinstance(v, str) and v for v in (mid, leaf))
-                  and sid and row.get("sessionId") == sid)
-    if not mid or mid != answer.get("id"):
-        if answer.get("terminal") or (type(index) is int and index != 0):
-            return False
-        answer = {"id": mid, "request": ref, "parts": []}
-    elif ((ref and answer.get("request") and ref != answer["request"])
-          or parent != answer.get("leaf")
-          or (type(index) is int and type(answer.get("index")) is int and index != answer["index"] + 1)):
+    incoming = _prompt_id(row)
+    if (sid and sid != row.get("sessionId")) or incoming == "" or _excluded(mark, incoming):
         return False
-    answer["index"] = index
-    answer["leaf"] = leaf
-    answer["peer_linked"] = linked
-    answer["terminal"] = message.get("stop_reason") in ("end_turn", "stop_sequence")
-    if _fragment(row):
-        answer["parts"].append([at, len(line), _digest(line)])
-    mark["answer"] = answer
+    final, chain = _rival_end(mark)
+    if not _has_rival(mark) and final.get("stopped") is not False:
+        return True
+    prompt = mark.get("peer_rival", mark.get("prior_prompt"))
+    return _closes(row, sid, final, prompt, True, chain[0], gap=bool(mark.get("rival_gap")))
+
+
+def _record_prompt(mark: dict, prompt: Optional[str]) -> None:
+    """The exact peer row proves a take. Until we can compare a known earlier prompt,
+    calling the take separate would permanently report a miss in a busy chat."""
+    mark["prompt_id"] = prompt
+    if mark.get("session_id") and not mark.get("peer_absorption"):
+        mark["turn_effect"] = "unknown" if prompt is None and mark.get("prior_prompt") else "separate"
+
+
+def _after_result(row: dict, sid: Optional[str], answer: dict) -> Optional[dict]:
+    calls = answer.get("calls") or {}
+    if call := _matched_result(row, sid, calls):
+        return {**answer, "calls": {key: value for key, value in calls.items() if key != call}}
+    return None
+
+
+def _earlier(mark: dict, row: dict, incoming: str) -> None:
+    """Read the turn before the letter, on either side of the send. A new input after the send needs
+    its own end. A prompt already there can veto a match, but its id alone cannot identify a later queue."""
+    sid, parent = mark.get("session_id"), row.get("parentUuid")
+    final, chain = _rival_end(mark)
+    prior = not _has_rival(mark)
+    key = "prior_prompt" if prior else "peer_rival"
+    prompt = mark.get(key)
+    if incoming:
+        # A fresh prompt may replace cancelled work. A card or a queue within a turn keeps its numbering.
+        fresh = incoming == "prompt" or (incoming == "queued" and final.get("stopped"))
+        anchor = _id(row.get("uuid")) if sid == row.get("sessionId") else None
+        mark.pop("rival_pending", None)
+        if fresh:
+            mark.pop("gap_prompt", None)
+        elif (prior and incoming == "queued" and prompt and row.get("promptId") is None
+              and chain[0] and parent == chain[0] and (node := _node(row, sid))):
+            mark["rival_pending"] = [node, prompt]  # the next block must also name this queue
+        linked_card = incoming == "card" and _matched_result(row, sid, final.get("questions", {}))
+        previous = prompt if not fresh and (not prior or linked_card) else None
+        mark.update(peer_rival=_prompt_id(row, previous), rival_gap=False,
+                    rival_leaf=None, rival_chain=[anchor or None, None],
+                    rival_answer=None if fresh else {**final, "terminal": False, "stopped": False})
+    elif row.get("type") == "assistant":
+        block = _block(row, final)
+        pending = mark.pop("rival_pending", None)
+        if program := _program_prompt(row, sid, final):
+            key, prompt = "peer_rival", program
+        elif (pending and block and block["id"] and parent == pending[0] and _node(row, sid)
+              and (prompt is None or block["id"] != final.get("id"))):
+            key, prompt = "peer_rival", pending[1]
+        if block and chain[0] and parent == chain[0] and _node(row, sid):
+            # A question may hang on the result of an earlier call in this turn.
+            previous = final if block["id"] and block["id"] == final.get("id") else {}
+            if calls := {**previous.get("calls", {}), **_calls(row)}:
+                block["calls"] = calls
+            if questions := _calls(row, _ASK):
+                block["questions"] = questions
+        mark[key] = _prompt_id(row, prompt)
+        mark.update(rival_answer=block, rival_leaf=None, rival_chain=[(block or {}).get("leaf"), None])
+    elif _result_of(row):
+        mark[key] = _prompt_id(row, prompt)
+        if mark[key] != "" and (linked := _after_result(row, sid, final)):
+            mark.update(rival_answer=linked, rival_chain=[row["uuid"], None])
+    else:
+        if _closes(row, sid, final, prompt, False, chain[0]):
+            mark["rival_answer"] = {**final, "stopped": True}
+        elif final.get("terminal"):
+            mark["rival_answer"] = _after_note(row, sid, final, prompt, chain[0])
+        mark["rival_chain"] = _advance(chain, row, sid, prompt, final["terminal"])
+
+
+def _follow(mark: dict, row: dict) -> None:
+    """Follow our prompt and retire each call only on its own result."""
+    if not (chain := mark.get("chain")):
+        return
+    sid, prompt, answer = mark.get("session_id"), mark.get("prompt_id"), mark.get("answer") or {}
+    if prompt and row.get("promptId") == prompt and (linked := _after_result(row, sid, answer)):
+        mark["answer"] = linked
+        mark["chain"] = [row["uuid"], None]
+    else:
+        if answer:
+            mark["answer"] = _after_note(row, sid, answer, prompt, chain[0])
+        mark["chain"] = _advance(chain, row, sid, prompt, bool(answer.get("terminal")))
+
+
+def _track_answer(mark: dict, row: dict, at: int = 0, line: Optional[bytes] = None) -> bool:
+    """Keep offsets for one message. A new one can follow a nonterminal step once every call has its result.
+    Only older letters without an id can take unlinked blocks."""
+    answer, (tip, _), parent = mark.get("answer") or {}, mark.get("chain") or (None, None), row.get("parentUuid")
+    block = _block(row, answer)
+    prompt = _prompt_id(row, mark.get("prompt_id"))
+    if _excluded(mark, prompt):
+        mark["turn_effect"] = "unknown"  # only this block identified the prompt shared across the send
+        return False
+    if not block or prompt == "":
+        return False
+    if not block["id"] or block["id"] != answer.get("id"):
+        if answer.get("terminal") or answer.get("calls"):
+            return False
+        answer = {}
+    elif (block["full"] and (source := _program_source(row, mark.get("session_id"), answer))
+          and source[1] == mark.get("chain")):
+        tip = parent  # Follow the named link without changing this message's prompt.
+    elif parent != answer.get("leaf") and not (tip and parent == tip):
+        return False
+    linked = bool(tip and parent and parent in (tip, answer.get("leaf")) and block["id"]
+                  and _node(row, mark.get("session_id")))
+    if not linked and (tip or parent is not None and parent != answer.get("leaf")):
+        return False
+    calls = _calls(row) if linked else {}
+    part = [[at, len(line), _digest(line)]] if line is not None and _fragment(row) else []
+    _record_prompt(mark, prompt)
+    mark["answer"] = {**block, "peer_linked": linked, "calls": {**answer.get("calls", {}), **calls},
+                      "parts": [*answer.get("parts", []), *part]}
+    if linked:
+        mark["chain"] = [row["uuid"], None]
+    return True
+
+
+def _look_back(handle, end: int, mark: dict, *, at_send: bool = False) -> bool:
+    """Read one bounded prefix at send or at an older watcher's saved offset. Before 1.1.7 a last-prompt
+    could erase a rival. With an already observed letter, stop *before* that input to avoid matching itself."""
+    rows, start = c.jsonl_window_on(handle, end, _WINDOW)
+    sid, cut, letter = mark["session_id"], bool(start), None
+    prior = {"session_id": sid, "rival_gap": cut, "prior_prompt": None}
+    for i, row in enumerate(rows):
+        if c.is_gap(row) or row.get("sessionId") not in (None, "", sid):
+            prior = _gap(prior)
+            if at_send:
+                mark.pop("bypass_seen_before_send", None)
+            cut = True
+        elif not row.get("isSidechain"):
+            # A historical clue only. The live registry names no inbound policy. Never infer one or change the send.
+            if at_send and row.get("type") == "user" and "permissionMode" in row:
+                if row.get("sessionId") == sid and row["permissionMode"] == "bypassPermissions":
+                    mark["bypass_seen_before_send"] = True
+                else:
+                    mark.pop("bypass_seen_before_send", None)
+            incoming = _input(row)
+            if mark.get("seen") and incoming == "prompt" and _peer_letter(row.get("origin"), mark):
+                letter = row
+                break
+            _earlier(prior, row, incoming)
+            # Only the ordinary prompt already in the chat is our baseline. A queue, another
+            # letter or a card still needs its own boundary, even when its prompt id is missing.
+            origin = row.get("origin")
+            if incoming == "prompt" and not (isinstance(origin, dict) and origin.get("kind") == "peer"):
+                candidate = prior["peer_rival"]
+                if candidate or candidate is None and not cut:
+                    prior["prior_prompt"] = prior.pop("peer_rival")
+    mark["prior_prompt"] = prior["prior_prompt"]
+    if not mark.get("seen"):
+        if not _has_rival(mark):
+            mark.update(prior)
+        elif "peer_rival" in prior:
+            # The old watcher could keep one prompt's id and a later queue's leaf. Keep its
+            # link, but the replayed rival can also veto separation, even if its id was lost.
+            mark["gap_prompt"] = _gap(prior)["gap_prompt"] if prior["peer_rival"] else ""
+        elif "gap_prompt" in prior:
+            mark["gap_prompt"] = prior["gap_prompt"]
+        return True
+    if letter is None or not _separate(prior, letter) or _excluded(prior, mark.get("prompt_id")):
+        mark["turn_effect"] = "unknown"
+        return False
+    prompt = _prompt_id(letter, mark.get("prompt_id"))
+    if prompt == "":
+        mark["turn_effect"] = "unknown"
+        return False
+    _record_prompt(mark, prompt)
+    if mark.get("answer"):
+        # The old offsets name only text. Even a linked, non-text step could identify a shared
+        # prompt. Recover that evidence without upgrading the old proof, offsets or open calls.
+        check = {"session_id": sid, "prompt_id": prompt, "prior_prompt": prior["prior_prompt"]}
+        if anchor := _id(letter.get("uuid")):
+            check["chain"] = [anchor, None]
+        for part in rows[i + 1:]:
+            if part.get("isSidechain"):
+                continue
+            if c.is_gap(part) or part.get("sessionId") not in (None, "", sid) or _input(part):
+                return False
+            if part.get("type") == "assistant":
+                if not _track_answer(check, part):
+                    return False
+            else:
+                _follow(check, part)
+        if not (last := check.get("answer")) or last["leaf"] != mark["answer"].get("leaf"):
+            return False
+        _record_prompt(mark, check["prompt_id"])
+        if last.get("calls"):
+            return False  # A proven separate start still counts for timing, even without a returnable reply.
+        mark["answer"] = {**mark["answer"], "full": False}
     return True
 
 
 def _answer(handle, mark: dict) -> tuple[str, Optional[str], dict]:
     """Read the selected parts from the same file and mask a whole answer, including secrets split across blocks."""
-    answer = mark.pop("answer")
-    if mark.get("compact_summary_seen") and not answer.get("peer_linked"):
+    answer = mark["answer"]
+    if (mark.get("turn_effect") != "separate" or mark.get("peer_absorption") or not mark.get("session_id")
+            or answer.get("calls") or (mark.get("compact_summary_seen") and not answer.get("peer_linked"))):
         return _ambiguous(mark)
+    mark = _checkpoint(mark)
     parts = []
     for at, length, digest in answer["parts"]:
         handle.seek(at)
@@ -759,106 +873,84 @@ def _answer(handle, mark: dict) -> tuple[str, Optional[str], dict]:
         return "unmasked", None, mark  # progress verifies the take and rewinds before handing this to Service
 
 
-def _boundary(row: dict, sid: str, leaf: str, prompt_id: str, new_input: bool) -> bool:
-    """Only an explicit close or a new prompt linked to the terminal block separates two inputs."""
-    return bool(leaf and ((row.get("type") == "last-prompt" and row.get("leafUuid") == leaf
-                           and (not sid or row.get("sessionId") == sid))
-                          or (new_input and not row.get("isCompactSummary") and row.get("parentUuid") == leaf
-                              and row.get("promptId") and row["promptId"] != prompt_id)))
-
-
-def _observe(handle, rows: list[tuple], mark: dict) -> tuple[str, Optional[str], dict]:
+def _observe(handle, rows: list[tuple], mark: dict, caught_up: bool) -> tuple[str, Optional[str], dict]:
+    """Replace, never mutate, the links in the previous checkpoint. A pre-1.1.7 anchor restores only the link it proved."""
     sid = mark.get("session_id")
-    if answer := mark.get("answer"):
-        mark["answer"] = {**answer, "parts": list(answer["parts"])}  # do not mutate the last committed mark
+    if "peer_input_uuid" in mark:
+        anchor, prior = mark.pop("peer_input_uuid"), mark.get("answer")
+        if prior:
+            anchor = prior.get("leaf") if prior.get("peer_linked") is True else None
+        if not isinstance(anchor, str) or not anchor:
+            return _ambiguous(mark)
+        mark["chain"] = [anchor, None]
     for row, at, line in rows:
-        command = mark.get("peer_command")
-        absorption = mark.get("peer_absorption")
+        command, absorption = mark.get("peer_command"), mark.get("peer_absorption")
+        answer = mark.get("answer") or {}
+        if row and c.is_gap(row) and answer.get("stopped") and caught_up and at == rows[-1][1]:
+            break  # an unreadable tail after Stop cannot bridge to any later block
         if row is None or c.is_gap(row) or (sid and row.get("sessionId") not in (None, "", sid)):
             if mark.get("seen") or command:
                 return _ambiguous(mark)
-            mark.pop("peer_absorption", None)  # an unpaired receipt cannot bridge a transcript gap
-            mark.pop("peer_rival", None)
-            mark.pop("rival_leaf", None)
-            mark["rival_gap"] = True  # the missing prefix can contain a competing input
+            mark = _gap(mark)
             continue
         if row.get("isSidechain"):
             continue
         if _compact_summary(row, sid):
             mark["compact_summary_seen"] = True
-            continue
-        if sid and row.get("sessionId") == sid and (receipt := _absorption(row, mark)):
-            if receipt == command:
-                return _steered(mark)
-            mark["peer_absorption"] = receipt
-        if _queued(row):
-            attachment = row["attachment"]
-            if (sid and row.get("sessionId") == sid and row.get("isSidechain") is False
-                    and (candidate := _queued_letter(attachment, mark))):
-                if candidate == absorption:
-                    return _steered(mark)
-                mark["peer_command"] = candidate
+        incoming = _input(row)
+        queued = row["attachment"] if incoming == "queued" else None
+        if sid and row.get("sessionId") == sid and (key := _command_key(row, queued, mark)):
+            if key == (absorption if queued else command):
+                return "steered", None, _checkpoint(mark, seen=True, took=True, turn_effect="steered")
+            mark["peer_command" if queued else "peer_absorption"] = key
+            if queued:
                 mark.pop("answer", None)
-            elif (mark.get("seen") or _peer_letter(attachment.get("origin"), mark)
-                  or _exact_prompt(attachment.get("prompt"), mark)):
-                return _ambiguous(mark)
             continue
-        prompt_input = _prompt_input(row)
-        answered = _answers(row)  # a person's answer on a question card is their input, not an ordinary tool result
-        # A claimed summary with conflicting or missing fields is not the recognized transcript-only row above.
-        possible_input = prompt_input or bool(row.get("type") == "user" and row.get("isCompactSummary"))
-        if command and (possible_input or row.get("type") == "assistant"):
-            # a card's answer is not among these: it keeps the turn a queued letter waits in, where the native
-            # receipt may still arrive and prove the take
-            if _ours(row, mark):
+        if queued and (mark.get("seen") or _peer_letter(queued.get("origin"), mark)
+                       or _exact_prompt(queued.get("prompt"), mark)):
+            return _ambiguous(mark)
+        ours = incoming == "prompt" and _peer_letter(row.get("origin"), mark)
+        if command and (incoming in ("prompt", "uncertain") or row.get("type") == "assistant"):
+            # A card answer stays in the turn where the native receipt may still prove our queued letter's take.
+            if ours:
                 mark.update(seen=True, took=True)  # exact alternative record, but not a proven standalone reply
             return _ambiguous(mark)
         if not mark.get("seen"):
-            rival = mark.get("peer_rival")
-            # After a gap, an apparent change of promptId is not a boundary unless the earlier id was read too.
-            new_input = prompt_input and (not mark.get("rival_gap") or bool(rival))
-            if _boundary(row, sid, mark.get("rival_leaf"), rival, new_input):
-                for key in ("peer_rival", "rival_leaf", "rival_gap"):
-                    mark.pop(key, None)
-            if _ours(row, mark):
-                mark.update(seen=True, took=True, prompt_id=row.get("promptId"))
-                if "peer_rival" in mark or mark.get("rival_gap"):
-                    return _ambiguous(mark)  # a different or missing prompt id alone is not a boundary
-                if sid and row.get("sessionId") == sid and isinstance(row.get("uuid"), str):
-                    mark["peer_input_uuid"] = row["uuid"]
-                if not absorption and sid:
-                    mark["turn_effect"] = "separate"
-            elif possible_input or answered:
-                mark["peer_rival"] = row.get("promptId")
-                mark.pop("rival_leaf", None)
-            elif ("peer_rival" in mark or mark.get("rival_gap")) and row.get("type") == "assistant":
-                mark["rival_leaf"] = (row.get("uuid") if _message(row).get("stop_reason") in
-                                      ("end_turn", "stop_sequence") and not row.get("isApiErrorMessage")
-                                      and _message(row).get("model") != "<synthetic>" else None)
-            continue
-        answer = mark.get("answer") or {}
-        if answer.get("terminal") and _boundary(row, sid, answer.get("leaf"), mark.get("prompt_id"),
-                                                prompt_input and not _ours(row, mark)):
-            return _ambiguous(mark) if absorption or not sid else _answer(handle, mark)
-        if possible_input or answered:  # a competing or unclassified input means the final is not ours
-            return _ambiguous(mark)
-        if row.get("type") == "assistant":
-            if row.get("isApiErrorMessage") or _message(row).get("model") == "<synthetic>":
-                why = str(row.get("error") or "")
-                closed = why if re.fullmatch(r"[a-z_]{1,40}", why) else "engine_error"
-                mark.pop("answer", None)
-                return "interrupted", None, {**mark, "closed": closed}
-            if not _track_answer(mark, row, at, line):
+            if not ours:
+                _earlier(mark, row, incoming)
+                continue
+            mark.update(seen=True, took=True)
+            if not _separate(mark, row):
                 return _ambiguous(mark)
+            _record_prompt(mark, _prompt_id(row))
+            mark = _checkpoint(mark, _RIVAL)
+            if sid and _id(row.get("uuid")):
+                mark["chain"] = [row["uuid"], None]
+            continue
+        tip = (mark.get("chain") or [None])[0]
+        if _closes(row, sid, answer, mark.get("prompt_id"), incoming == "prompt" and not ours, tip):
+            return _answer(handle, mark)
+        if incoming:  # a competing or unclassified input means the final is not ours
+            return _ambiguous(mark)
+        if row.get("type") != "assistant":
+            _follow(mark, row)
+        elif _program_prompt(row, sid, answer):
+            return _answer(handle, mark)
+        elif _engine_error(row):
+            why = str(row.get("error") or "")
+            closed = why if re.fullmatch(r"[a-z_]{1,40}", why) else "engine_error"
+            return "interrupted", None, _checkpoint(mark, closed=closed)
+        elif not _track_answer(mark, row, at, line):
+            return _ambiguous(mark)
+    # A further block replaces the Stop candidate, even across windows. Read all available rows before taking it.
+    if caught_up and (mark.get("answer") or {}).get("stopped"):
+        return _answer(handle, mark)
     return ("running" if mark.get("seen") else "queued"), None, mark
 
 
 def progress(mark: dict, corr_id: str) -> tuple[str, Optional[str], dict]:
-    """Observe the exact recipient transcript. A native absorption proves steering, not a separate response.
-    A standalone reply with matching terminal blocks still needs a boundary that names their last node: on
-    Claude Code 2.1.348 several consecutive rows of the same message can each say ``end_turn``. Someone else's
-    input that shares the prompt our letter takes leaves the take proven but the one final shared, so it is
-    withheld; an earlier prompt's input stops competing at a proven turn boundary."""
+    """Observe the exact recipient. Absorption proves steering. Only a separate prompt can yield a reply, after
+    a proven boundary: Claude Code 2.1.348 can mark several blocks of one message ``end_turn``."""
     if mark.get("closed"):
         return "interrupted", None, mark
     if mark.get("turn_effect") == "steered" and mark.get("took") is True:
@@ -874,9 +966,17 @@ def progress(mark: dict, corr_id: str) -> tuple[str, Optional[str], dict]:
             witness = _witness(handle, start)
             if size < start or (mark.get("file") and mark["file"] != witness):
                 return _ambiguous(dict(mark))
+            if mark.get("session_id") and "prior_prompt" not in mark:  # new watches record even a missing id
+                mark = dict(mark)
+                try:
+                    restored = _look_back(handle, start, mark)
+                except ValueError:  # the file shrank past the saved position after the witness check
+                    return _ambiguous(mark)
+                if not restored:
+                    return _ambiguous(mark)
             rows, offset = _window(handle, start, size)
             after = _witness(handle, offset)
-            result = _observe(handle, rows, {**mark, "offset": offset, "file": after})
+            result = _observe(handle, rows, {**mark, "offset": offset, "file": after}, offset == size)
             info = path.stat()
             if [info.st_dev, info.st_ino] != after[:2] or info.st_size < offset or _witness(handle, offset) != after:
                 return _ambiguous(dict(mark))

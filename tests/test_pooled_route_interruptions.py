@@ -72,6 +72,7 @@ def pool(root, monkeypatch):
     monkeypatch.setattr(workers, "RUNNING", host.RUNNING)
     monkeypatch.setattr(workers, "PENDING", host.PENDING)
     # Simulate the tree and signals, leaving real dispatch locks on the host OS.
+    monkeypatch.setattr(platform, "IS_LINUX", False)  # synthetic numbers, no kernel handles
     monkeypatch.setattr(platform, "_tree_kill_targets", lambda *_: (host.targets, set()))
     monkeypatch.setattr(platform, "process_start_time", _birth)
     monkeypatch.setattr(process_identity, "observe_process", lambda pid: (_birth(pid), True))

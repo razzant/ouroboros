@@ -137,12 +137,85 @@ class PanicExit(threading.Event):
         return run
 
 
+def _linux_tree(root, spared, request_root, notes):
+    """Hold descendants before root exit breaks the chain. Check each link under its own pidfd and
+    check the root last. A missing table or descriptor never withholds the root request."""
+    if spared and root in spared:
+        notes.append((f"Linux server {int(root)} is excluded, stop unconfirmed", None))
+        return False
+    targets, unknown, ready = {}, [], []
+    try:
+        try:
+            children = _pl.linux_process_children() if spared is not None else None
+            if children is None:
+                unknown.append("process table or daemon roots unavailable")
+            pending = [root]
+            while pending:
+                parent = pending.pop()
+                for pid in (children or {}).get(parent, ()):
+                    if pid in spared or pid in targets or pid in (1, os.getpid(), root):
+                        continue
+                    target = targets[pid] = _pl.HeldPid(pid).acquire()
+                    try:
+                        if (target.runs() and int(_pl.linux_process_stat(pid)[1][1]) == parent
+                                and (parent == root or parent.runs())):
+                            ready.append(target)
+                            pending.append(target)
+                            continue
+                    except (OSError, ValueError, IndexError):
+                        pass
+                    unknown.append(pid)
+        except Exception as exc:
+            unknown.append(type(exc).__name__)
+        asked = request_root()  # proof through the last parent read, before the root can be reaped
+        if asked is None:
+            notes.append((f"Linux server {int(root)} and descendants unconfirmed", None))
+            return False
+        if not asked:
+            unknown.append(int(root))
+        for target in ready:
+            if not _signal_pid(target):
+                unknown.append(int(target))
+        if unknown:
+            notes.append((f"Linux server tree stop unconfirmed for {unknown}", None))
+        return True
+    finally:
+        for target in targets.values():
+            target.__exit__()
+
+
+def stop_linux_server(proc, spared, notes=None):
+    """Only the owner that coordinates signals with reap can vouch for the launcher's child."""
+    report = [] if notes is None else notes
+    if isinstance(proc, _pl.LinuxChild) and proc.returncode is None:
+        _linux_tree(proc.pid, spared, proc.request, report)
+    else:
+        report.append((f"Linux server {proc.pid} no longer held, tree stop unconfirmed", None))
+    if notes is None:
+        for line, _ in report:
+            log.warning(line)
+
+
+def stop_recorded_linux_server(pid, spared, proven):
+    notes = []
+    with _pl.HeldPid(pid) as target:
+        def request_root():
+            return _signal_pid(target) if proven() and target.runs() else None
+
+        asked = _linux_tree(pid, spared, request_root, notes)
+    for line, _ in notes:
+        log.warning(line)
+    return asked
+
+
 def request_captured_stops(child, notes: list) -> None:
     """Panic's stop requests for what this launcher itself started: its server's tree, then its bootstrap commands. Each
     is asked whatever became of the other; ``notes`` takes the lines to log later."""
     try:
         proc, job = child()
-        if proc is not None and proc.poll() is None:
+        if proc is not None and _pl.IS_LINUX and not _pl.IS_WINDOWS:
+            stop_linux_server(proc, set(), notes)
+        elif proc is not None and proc.poll() is None:
             if _pl.IS_WINDOWS:
                 stopped = _pl.request_process_tree_kill(proc, job_handle=job)
                 notes.append((f"Panic captured server stop: {stopped}", None))
@@ -525,10 +598,8 @@ def _env_proof_available() -> bool:
     return os.path.isdir("/proc/self")
 
 
-def _signal_pid(pid: int) -> None:
-    """Force-kill one pid via the platform layer; every failure mode is answered by the
-    liveness read that follows (the primitive swallows per-pid errors)."""
-    _pl.force_kill_pid(pid)
+def _signal_pid(pid: int) -> bool:
+    return _pl.deliver_signal(pid, graceful=False) in (_pl.SIGNAL_SENT, _pl.SIGNAL_ABSENT)
 
 
 def _pid_gone(pid: int) -> bool:
@@ -542,27 +613,21 @@ def _revalidate_and_kill(
     pid: int, server_paths: Set[str], data_dir_values: Set[str],
     retained_descendant_roots: "Optional[Set[int]]" = None,
 ) -> bool:
-    """Re-prove ``pid`` from live state and signal the PROVEN ROOT with NOTHING in between: any
-    lookup in that gap is a window for the pid to exit and be recycled onto a stranger —
-    descendants are therefore captured before revalidation, then the root is signalled directly
-    before those captured children. Trees, never process groups: server workers hold their own
-    sessions and a reused pgid reaches bystanders.
+    """Only kernel-proven strays. Linux holds the root before proof and every descendant before signalling."""
+    def proven():
+        return _runs_our_server(pid, server_paths) and _is_launcher_managed(pid, data_dir_values)
 
-    True means CONFIRMED DEAD, not merely signalled: the kill primitives swallow per-pid errors,
-    so only a liveness read after the signal can say what it achieved — a pid logged as reaped
-    while it survived would contradict the survivor report from the same generation."""
-    # Descendants are captured BEFORE the root signal: SIGKILLing the root
-    # reparents its children to init, after which no parent-walk finds them. A
-    # fork landing after this capture is the next pass's job — that is what the
-    # bounded rescans exist for.
-    descendants = _pl.collect_descendant_pids(pid, **(
-        {"exclude_pids": retained_descendant_roots} if retained_descendant_roots else {}
-    ))
-    if not _runs_our_server(pid, server_paths) or not _is_launcher_managed(pid, data_dir_values):
-        return False
-    _signal_pid(pid)
-    for child in descendants:
-        _signal_pid(child)
+    if _pl.IS_LINUX:
+        if not stop_recorded_linux_server(pid, retained_descendant_roots or set(), proven):
+            return False
+    else:
+        descendants = _pl.collect_descendant_pids(pid, **(
+            {"exclude_pids": retained_descendant_roots} if retained_descendant_roots else {}))
+        if not proven():
+            return False
+        _signal_pid(pid)
+        for child in descendants:
+            _signal_pid(child)
     deadline = time.time() + _CONFIRM_DEADLINE_SEC
     while True:
         if _pid_gone(pid):

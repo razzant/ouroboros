@@ -9,12 +9,22 @@ is started, read or signalled here.
 
 from __future__ import annotations
 
+import builtins
+import contextlib
 import errno
+import gc
+import importlib
 import io
+import itertools
 import json
+import multiprocessing
 import os
+import signal
+import socket
 import sys
+import threading
 import time
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +35,7 @@ from ouroboros import (
     maintenance,
     owned_shutdown,
     platform_layer,
+    platform_linux_abi,
     platform_process_target,
     process_census,
     process_containment,
@@ -570,7 +581,7 @@ def test_what_a_service_started_apart_is_named_before_its_worker_ends(tmp_path, 
     assert (str(_OTHER) in failed) is not written and unproven == "" and world.signals == []
     if written:
         del world.rows[_PID]  # the worker and its service ended; the chain is broken
-        world.rows[_OTHER] = _row(_OTHER, group=_OTHER)
+        world.rows[_OTHER].ppid = 1  # the same process, reparented: its kernel birth stays
         assert _update(tmp_path) == (True, []) and [pid for pid, _birth in world.signals] == [_OTHER]
 
 
@@ -1032,7 +1043,7 @@ def _windows_custody(monkeypatch, windows):
     monkeypatch.setattr(process_containment, "pid_is_zombie", lambda _pid: False)
     monkeypatch.setattr(process_identity, "observe_process", lambda pid: (windows.birth(pid) or None, pid in windows.table))
     monkeypatch.setattr(workspace_executor, "process_group_id", lambda _pid, **_kw: 0)
-    monkeypatch.setattr(process_scope, "_pl", SimpleNamespace(IS_WINDOWS=True))
+    monkeypatch.setattr(process_scope, "_pl", SimpleNamespace(IS_WINDOWS=True, IS_LINUX=False))
 
 
 def _windows_launch(tmp_path, monkeypatch, table, *, drive=None, **more):
@@ -1690,7 +1701,8 @@ class _Posix:
         self.failed = ()
         monkeypatch.setattr(worker_pool_lifecycle, "_LEFT_SETTLE_SEC", 0.0)
         for name, answer in {
-                "IS_WINDOWS": False, "_process_children": self.look, "force_kill_pid": self.kill,
+                "IS_WINDOWS": False, "IS_LINUX": False,  # Darwin births below. Linux pidfds have their own witness.
+                "_process_children": self.look, "force_kill_pid": self.kill,
                 "_collect_descendants": lambda _pid, _found: None,  # the fallback finds nobody either
                 "process_start_time": lambda pid: "" if pid in self.unread or pid not in self.table else self.born[pid],
                 "pid_provably_gone": lambda pid: pid not in self.table}.items():
@@ -1887,6 +1899,54 @@ def test_an_unread_table_of_an_ended_worker_is_not_cleared_by_whoever_gets_its_n
     assert pool.kill_workers_for_update(result_reason="update") == owed
 
 
+@pytest.mark.parametrize("force", [True, False])
+def test_a_worker_its_launch_could_not_prove_blocks_every_update_whoever_has_its_number_later(monkeypatch, force):
+    """``force``: an ordinary stop, whose slot is gone after it. The worker obeys and leaves a child nobody has looked
+    at, for a look at its number could show a stranger's. Neither its end nor a later worker read whole clears that."""
+    from supervisor import workers
+
+    world, pool = _posix_worker(monkeypatch, {_PID: 1, _CHILD: _PID})
+    proc, asked = workers.WORKERS.pop(1).proc, []
+
+    def kill():
+        asked.append(_PID)
+        raise OSError("it was only asked, on its channel, to end")
+
+    with monkeypatch.context() as launch:
+        launch.setattr(platform_layer, "child_runs", lambda _proc: None)
+        launch.setattr(proc, "kill", kill)
+        assert pool.kill_worker_tree(_PID, proc=proc, force=force) is False
+    assert asked == [_PID] * force and world.asked == [] and world.looks == 0
+    owed = [f"process:{_PID}: what it started is not proven ended"]
+    world.leave(_PID)
+    assert pool.kill_workers_for_update(result_reason="update") == owed and set(world.table) == {_CHILD}
+    world.pass_on(_PID)
+    assert pool.kill_worker_tree(_PID, proc=proc, force=True) is False and world.asked == [_PID]
+    assert pool.kill_workers_for_update(result_reason="update") == owed
+
+
+def test_an_end_only_the_update_itself_sees_is_owed_to_the_tasks_own_store_too(monkeypatch):
+    """The stop before it has let the task's row go, and that row alone names the store."""
+    from supervisor import worker_health, workers
+
+    world, pool = _posix_worker(monkeypatch, {_PID: 1})
+    slot, stop, owed = workers.WORKERS[1], workers.kill_workers, []
+    running = {"t": {"task": {"id": "t", "budget_drive_root": "/its/own/store"}}}
+
+    def kill_workers(**how):
+        stopped = stop(**how)  # both kills of this stop are slow to act
+        running.clear()
+        world.slow = set()
+        return stopped
+
+    slot.busy_task_id, world.slow = "t", {_PID}
+    monkeypatch.setattr(workers, "RUNNING", running)
+    monkeypatch.setattr(workers, "kill_workers", kill_workers)
+    monkeypatch.setattr(worker_health, "owe_worker_exit", lambda worker, root=None: owed.append((worker is slot, root)))
+    assert pool.kill_workers_for_update(result_reason="update") == [] and world.table == {}
+    assert owed == [(True, None), (True, "/its/own/store")]
+
+
 def test_a_number_whose_unproven_bearer_ended_is_not_asked_for_whoever_has_it_next(monkeypatch):
     world, pool = _posix_worker(monkeypatch, {_PID: 1, _CHILD: _PID})
     world.unread = {_CHILD}
@@ -1919,3 +1979,732 @@ def test_one_odd_byte_in_somebodys_command_line_does_not_void_the_marker_table(m
     monkeypatch.setattr(process_containment, "os", SimpleNamespace(path=SimpleNamespace(isdir=lambda _path: False)))
     monkeypatch.setattr(process_containment, "subprocess", SimpleNamespace(run=ps))
     assert process_containment.pids_with_env_marker(_MARK_A) == [_PID]
+
+
+# --- a Linux worker held since its launch: a forkserver gives its number away before it tells the end ---
+
+_BOOT = "ab" * 16
+_LAUNCH = (f"4242.{_BOOT}",) * 2  # the births of the child launched below
+
+
+class _Launched:
+    """One child of a multiprocessing start method with nobody behind it: the library's own Process and Popen, of which
+    ``_launch`` alone is replaced. ``bearer`` is who has its number (start ticks, starter), None: nobody; ``hidden``:
+    ``/proc`` does not show who (hidepid). A forkserver tells the exit on a pipe of this test. Another child's end
+    closes that pipe, and ``status`` is what ``waitpid`` reads, None: another thread has read it and not stored it yet.
+    ``lives`` stand in for the child and one process below it: a pipe each, readable from that process's end on, as its
+    descriptor (pidfd) is. ``why``: what is wrong with the launch, or what happens while its number is being looked at.
+    ``descriptor``: "libc" is a Python without the two wrappers, "missing" a kernel without the two calls. ``asked``
+    tells whose descriptor took which signal, ``numbered`` what a direct child took by its number while nobody had read
+    its status (to ask any other number fails the test; ``meanwhile`` happens inside that call), ``shut`` what was done
+    to the child's channel, ``looks`` which numbers were looked at. ``held`` False: a system where nobody holds it."""
+
+    def __init__(self, monkeypatch, method="forkserver", *, descriptor="open", why="", held=True, manager=None):
+        from multiprocessing import forkserver, process
+
+        self.told, self.teller = os.pipe()
+        self.lives = {pid: os.pipe() for pid in (_PID, _CHILD)}
+        self.bearer = {"another starter": (4242, 1), "nobody has the number": None}.get(why, (4242, 880001))
+        self.corpse, self.hidden, self.status, self.children, self.looks = False, False, 0, set(), []
+        self.numbered, self.meanwhile, self.freed = [], lambda: None, False
+        self.method = method
+        self.unopened = {_PID} if descriptor == "refused" else set()  # numbers of which no descriptor can be had
+        self.held, self.opened, self.asked, self.shut = {}, [], [], []  # ``held``: those still open here, by whose
+        library = importlib.import_module("multiprocessing.popen_" + ("spawn_posix" if method == "spawn" else method))
+        close = os.close
+
+        def launch(popen, starting):
+            assert "_Popen" not in vars(starting), "the child is sent this whole object from here on"
+            popen.pid, popen.sentinel = _PID, self.told
+
+        def stat(pid):
+            self.looks.append(pid)
+            shown = self.bearer if pid == _PID else (1, 1)  # this process's own is never hidden from it
+            if shown is None or why == "no /proc" or self.hidden and pid == _PID:
+                raise FileNotFoundError(errno.ENOENT, "nobody has the number, or nobody here may see who does")
+            return shown[0], [b"Z" if self.corpse else b"S", str(shown[1]).encode(), *[b"0"] * 15, b"1"]
+
+        def gone(pid):
+            self.looks.append(pid)
+            return pid == _PID and self.bearer is None
+
+        def waitpid(pid, _flag):
+            if self.status is None:
+                raise ChildProcessError(errno.ECHILD, "its status was read")
+            self.freed = bool(self.status)
+            return pid if self.status else 0, self.status
+
+        def waitid(_kind, pid, _flags):  # the same look, with the status left in place
+            if self.status is None:
+                raise ChildProcessError(errno.ECHILD, "its status was read")
+            return SimpleNamespace(si_pid=pid) if self.status else None
+
+        def number(pid, sig):
+            if method == "forkserver" or pid != _PID or self.freed or self.status is None:
+                pytest.fail("a number was asked that may be anybody's by now")
+            self.numbered.append((pid, sig))
+            self.meanwhile()
+
+        def pidfd_open(pid):
+            if pid in self.unopened or pid == _PID and self.bearer is None:
+                raise OSError(errno.ENOSYS, "an old kernel, too many open files, or nobody has the number")
+            fd = os.dup(self.lives[pid][0])
+            self.held[fd] = pid
+            self.opened.append(pid)
+            return fd
+
+        def closing(fd):
+            self.held.pop(fd, None)
+            close(fd)
+
+        def send(fd, sig):
+            if descriptor == "takes no signal":
+                raise OSError(errno.ENOSYS, "a container that refuses it")
+            if platform_process_target._ready(fd):
+                raise ProcessLookupError(errno.ESRCH, "it is over, whoever has its number now")
+            self.asked.append((self.held[fd], sig))
+
+        def call(which, *args):
+            if descriptor == "missing":
+                raise OSError(errno.ENOSYS, "an old kernel")
+            assert descriptor == "libc", "this Python has the wrappers"
+            return pidfd_open(args[0]) if which == platform_linux_abi._PIDFD_OPEN else send(*args[:2])
+
+        def has_open(_pid, _link):
+            if why == "it ends during the look":
+                self.end()
+            elif why == "its number passes on during the look":
+                self.bearer = (5000, 880001)
+            return why != "no private channel"
+
+        for owner, name, value in (
+                (library.Popen, "_launch", launch), (process, "_children", self.children),
+                (forkserver._forkserver, "_forkserver_pid", 880001), (platform_layer, "IS_LINUX", held),
+                (platform_process_target, "linux_process_stat", stat), (platform_process_target, "_has_open", has_open),
+                (platform_layer, "pid_provably_gone", gone), (platform_layer, "_proc_boot_id", lambda: _BOOT),
+                (os, "waitpid", waitpid), (os, "waitid", waitid), (os, "kill", number),
+                *((os, name, getattr(os, name, 1)) for name in ("P_PID", "WEXITED", "WNOWAIT")),  # macOS may lack them
+                (os, "pidfd_open", pidfd_open), (os, "close", closing), (signal, "pidfd_send_signal", send),
+                (platform_linux_abi, "_call", call),
+                *((os, name, lambda *_a: pytest.fail("a group was asked")) for name in ("killpg", "getpgid"))):
+            monkeypatch.setattr(owner, name, value, raising=False)
+        if descriptor in ("libc", "missing"):
+            monkeypatch.delattr(os, "pidfd_open")
+            monkeypatch.delattr(signal, "pidfd_send_signal")
+        if why == "no forkserver known":
+            monkeypatch.delattr(forkserver._forkserver, "_forkserver_pid")
+        if manager is None:
+            self.process = multiprocessing.get_context(method).Process(target=print, daemon=True)
+            platform_layer.hold_child(self.process, SimpleNamespace(fileno=lambda: self.teller),
+                                      SimpleNamespace(shutdown=self.shut.append))
+        else:
+            self.process = manager._process = manager._ctx.Process(target=print)
+        self.process.start()
+
+    def end(self, heir=(5000, 1), *, corpse=False):
+        """The child is over and its number is the heir's; nobody has told of it yet."""
+        os.write(self.lives[_PID][1], b"!")
+        self.bearer, self.corpse = self.bearer if corpse else heir, corpse
+        if self.method != "forkserver":
+            self.close_pipe()  # the child itself had the other end
+
+    def tell(self, code):
+        from multiprocessing import forkserver
+
+        forkserver.write_signed(self.teller, code)
+
+    def close_pipe(self):
+        """Nobody is left who could write there: also what a lost forkserver leaves behind."""
+        os.close(self.teller)
+        self.teller = None
+
+    def forget(self):
+        """Drop the Process, as a pool does. Its finalizer closes the descriptor through ``closing`` above."""
+        self.process = None
+        self.children.clear()
+
+    def release(self):
+        self.forget()
+        for fd in filter(None, (self.told, self.teller, *itertools.chain(*self.lives.values()))):
+            os.close(fd)
+
+
+@pytest.fixture
+def launched(monkeypatch):
+    worlds = []
+    yield lambda *args, **how: worlds.append(_Launched(monkeypatch, *args, **how)) or worlds[-1]
+    for world in worlds:
+        world.release()
+
+
+def _asks(world, *, reached):
+    """``kill`` of a child that a signal can reach is quiet; of any other it says that the child was only asked. Panic
+    ends with this very call: whatever was lost by then, it looks at no number."""
+    world.looks.clear()
+    with contextlib.nullcontext() if reached else pytest.raises(OSError):
+        world.process.kill()
+    assert world.looks == []
+
+
+def test_the_pool_holds_its_worker_from_the_launch_by_the_workers_own_end_of_the_channel(monkeypatch):
+    from supervisor import worker_process
+
+    done = []
+
+    class Process(SimpleNamespace):
+        def start(self):
+            done.append("started")
+
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)  # Panic can list this started child between any two of these
+            assert "_ouroboros_stop_socket" not in vars(self) or callable(self._ouroboros_stop_request)
+
+    monkeypatch.setattr(platform_layer, "hold_child", lambda process, witness, channel: done.append(
+        (witness is process.args[6], witness.fileno() >= 0, channel)))
+    proc = worker_process.spawn_worker_process(SimpleNamespace(Process=Process), 0, None, None, "/repo", "/data")
+    assert done == [(True, True, proc._ouroboros_stop_socket), "started"]
+    worker_process.close_worker_stop_channel(proc)
+
+
+@posix_only
+@pytest.mark.parametrize("why, descriptor, runs", [
+    ("", "open", True), ("", "libc", True), ("", "missing", True), ("", "refused", True), ("", "takes no signal", True),
+    ("another starter", "open", None), ("no private channel", "open", None), ("it ends during the look", "open", None),
+    ("its number passes on during the look", "missing", None), ("no forkserver known", "open", None),
+    ("no /proc", "open", None), ("nobody has the number", "open", None)])
+def test_a_forkservers_child_is_asked_only_once_its_number_is_proven_its_own(launched, why, descriptor, runs):
+    """The number may have passed on before it is first read here, and nobody is asked by it even when it is proven. A
+    child without that proof, or without a descriptor that takes signals, is asked over its channel to end itself, and
+    without that proof no birth is told for it either."""
+    world, reached = launched(descriptor=descriptor, why=why), bool(runs) and descriptor in ("open", "libc")
+    assert platform_layer.child_runs(world.process) is runs
+    world.process.terminate()  # quiet whatever it could do
+    _asks(world, reached=reached)
+    assert world.asked == ([(_PID, signal.SIGTERM), (_PID, signal.SIGKILL)] if reached else [])
+    assert world.shut == ([] if reached else [socket.SHUT_WR] * 2)
+    assert len(world.held) == (reached or descriptor == "takes no signal"), "none of an unproven child"
+    assert platform_layer.child_births(world.process) == (_LAUNCH if runs else ("", "")) and world.looks == []
+
+
+@posix_only
+@pytest.mark.parametrize("why, descriptor, admitted", [
+    ("", "open", True), ("no private channel", "open", False), ("", "refused", False),
+    ("", "takes no signal", False)])
+def test_forkserver_entry_waits_for_its_own_hold(launched, why, descriptor, admitted):
+    world = launched(descriptor=descriptor, why=why)
+    entered = []
+    with contextlib.ExitStack() as sockets:
+        parent, child = map(sockets.enter_context, socket.socketpair())
+        launch = platform_layer.held_child(world.process)
+        launch.channel = parent
+        assert launch.admit() is admitted
+        parent.close()
+        platform_process_target._admitted(child, entered.append, "ready")
+    assert entered == ["ready"] * admitted and world.numbered == []
+
+
+@posix_only
+@pytest.mark.parametrize("method", ["fork", "spawn"])
+@pytest.mark.parametrize("descriptor", ["open", "libc", "missing", "takes no signal"])
+def test_a_child_this_process_reaps_itself_needs_no_such_proof(launched, method, descriptor):
+    """Its number stays its own until its status is read here, whatever a look at that number would say. Where no
+    descriptor takes a signal the number does, so a child that hangs, or never came to read its channel, still ends."""
+    world, held = launched(method, descriptor=descriptor, why="another starter"), descriptor in ("open", "libc")
+    assert platform_layer.child_runs(world.process) is True
+    _asks(world, reached=True)
+    once = [(_PID, signal.SIGKILL)]
+    assert (world.asked, world.numbered, world.shut) == ((once, [], []) if held else ([], once, []))
+    world.end()
+    world.status = int(signal.SIGKILL)
+    assert platform_layer.child_runs(world.process) is False and not world.process.is_alive()
+    _asks(world, reached=True)
+    assert world.asked + world.numbered == once and world.process.exitcode == -signal.SIGKILL
+
+
+@posix_only
+@pytest.mark.parametrize("observed", [(_LAUNCH[0], False), (_LAUNCH[0], None), ("another", True), (None, None)])
+def test_direct_child_delivery_needs_live_launch_evidence_for_interruption(launched, monkeypatch, observed):
+    world = launched("spawn", descriptor="missing")
+    looks = []
+    monkeypatch.setattr(process_identity, "observe_process", lambda pid: looks.append(pid) or observed)
+    with platform_layer.capture_tree_signals({_CHILD}) as unrelated:
+        world.process.kill()
+    assert not looks and unrelated == {_CHILD: {}}
+    with platform_layer.capture_tree_signals({_PID}) as delivered:
+        world.process.kill()
+    assert looks == [_PID] and delivered == {_PID: {}}
+    assert world.numbered == [(_PID, signal.SIGKILL)] * 2
+
+
+@posix_only
+@pytest.mark.parametrize("error", [errno.ESRCH, errno.EPERM, errno.EIO])
+def test_direct_child_stop_preserves_refusal_and_absence(launched, monkeypatch, error):
+    world = launched("spawn", descriptor="missing")
+
+    def refused(pid, sig):
+        assert pid == _PID and sig == signal.SIGKILL
+        raise OSError(error, "refused")
+
+    monkeypatch.setattr(os, "kill", refused)
+    expected = PermissionError if error == errno.EPERM else OSError
+    monkeypatch.setattr(process_identity, "observe_process", lambda pid: (_LAUNCH[0], True))
+    with platform_layer.capture_tree_signals({_PID}) as delivered:
+        with contextlib.nullcontext() if error == errno.ESRCH else pytest.raises(expected):
+            world.process.kill()
+    assert delivered == {_PID: {}} and not world.process._popen.sending
+
+
+@posix_only
+@pytest.mark.parametrize("method", ["fork", "spawn"])
+@pytest.mark.parametrize("descriptor", ["open", "missing"])
+def test_an_end_whose_status_another_thread_has_read_is_seen_before_that_thread_stores_it(launched, method, descriptor):
+    """``waitpid`` has freed the number by then, and ``is_alive`` still says yes. The births stay those of the launch,
+    whoever has the number now."""
+    world = launched(method, descriptor=descriptor)
+    world.end()
+    world.status = None
+    assert world.process.is_alive() and platform_layer.child_runs(world.process) is False
+    _asks(world, reached=True)
+    assert platform_layer.child_births(world.process) == _LAUNCH
+    assert world.asked == world.numbered == world.shut == world.looks == []
+
+
+@posix_only
+@pytest.mark.parametrize("method, waitid", [("fork", True), ("spawn", True), ("spawn", False)])
+def test_a_signal_to_a_direct_childs_number_and_the_reading_of_its_status_never_cross(launched, monkeypatch, method, waitid):
+    """That reading frees the number, and any thread does it: whoever lists this process's children. The child ends while
+    a signal to its number is on the way and another thread looks: the end is seen and the status left for the next look.
+    That look reads it while another stop comes: nobody asks the number any more."""
+    world, looked, read = launched(method, descriptor="missing"), [], os.waitpid
+    if not waitid:
+        def denied(*args):
+            raise PermissionError("container refuses waitid")
+
+        monkeypatch.setattr(os, "waitid", denied)
+        assert world.process.is_alive() and not world.freed
+
+    def another_thread_looks():
+        world.end()
+        world.status = int(signal.SIGKILL)
+        looked.append((world.process.is_alive(), world.freed))
+
+    def waitpid(*asked):
+        answer = read(*asked)
+        _asks(world, reached=True)  # the number is free by now, and nothing has stored the status yet
+        return answer
+
+    monkeypatch.setattr(os, "waitpid", waitpid)
+    world.meanwhile = another_thread_looks
+    _asks(world, reached=True)
+    assert looked == [(True, False)] and not world.process.is_alive() and world.process.exitcode == -signal.SIGKILL
+    assert world.freed and world.numbered == [(_PID, signal.SIGKILL)]
+
+
+@posix_only
+@pytest.mark.parametrize("panic", [True, False], ids=["active children", "manager teardown"])
+def test_event_manager_is_held_even_when_reaped_during_the_stop(launched, monkeypatch, panic):
+    from supervisor import workers
+    from supervisor.event_observation import EventQueueManager
+
+    manager = EventQueueManager(ctx=multiprocessing.get_context("spawn"))
+    world = launched("spawn", descriptor="missing", manager=manager)
+    assert multiprocessing.active_children() == [world.process]
+    assert platform_layer.held_child(world.process) is not None
+    monkeypatch.setattr(workers, "append_jsonl", lambda *_: None)
+    monkeypatch.setattr(manager, "shutdown", lambda: None, raising=False)
+    read = os.waitpid
+
+    def exit_during_delivery():
+        world.end()
+        world.status = int(signal.SIGKILL)
+        assert multiprocessing.active_children() == [world.process] and not world.freed
+
+    def reap(*args):
+        result = read(*args)
+        assert world.freed
+        platform_layer.request_process_tree_kill(world.process)  # status not yet stored, number already free
+        return result
+
+    monkeypatch.setattr(os, "waitpid", reap)
+    world.meanwhile = exit_during_delivery
+    if panic:
+        assert platform_layer.request_process_tree_kill(world.process)["requested"]
+        assert not multiprocessing.active_children()
+    else:
+        assert workers._end_manager(manager, "test")
+    assert world.freed and world.numbered == [(_PID, signal.SIGKILL)]
+
+
+@posix_only
+@pytest.mark.parametrize("method", ["fork", "spawn"])
+def test_an_older_look_takes_back_no_end_that_another_has_seen(launched, monkeypatch, method):
+    """Of two threads that look at once, the one that was told first that the child runs goes on last."""
+    world, look, told = launched(method, descriptor="missing"), os.waitid, []
+
+    def waitid(*asked):
+        answer = look(*asked)
+        if not told:
+            told.append(answer)
+            world.end()
+            world.status = None
+            assert world.process.is_alive()  # the other look: its status was read, and is not stored yet
+        return answer
+
+    monkeypatch.setattr(os, "waitid", waitid)
+    assert world.process.is_alive()
+    _asks(world, reached=True)
+    assert told == [None] and world.numbered == [] and platform_layer.child_runs(world.process) is False
+
+
+@posix_only
+@pytest.mark.parametrize("descriptor", ["open", "missing"])
+@pytest.mark.parametrize("method", ["fork", "spawn", "forkserver"])
+def test_listing_the_children_imports_nothing_and_looks_at_no_number(launched, monkeypatch, method, descriptor):
+    """Panic lists them, whatever the other threads are at: an import can wait for one of them."""
+    world, imported = launched(method, descriptor=descriptor), []
+    real, here = builtins.__import__, threading.get_ident()
+
+    def importing(name, *how, **more):
+        if threading.get_ident() == here:
+            imported.append(name)
+        return real(name, *how, **more)
+
+    world.looks.clear()
+    with monkeypatch.context() as listing:
+        listing.setattr(builtins, "__import__", importing)
+        listed = multiprocessing.active_children()
+    assert listed == [world.process] and imported == world.looks == []
+
+
+@posix_only
+@pytest.mark.parametrize("opens, signals, shown", [
+    (False, True, True), (True, False, True), (True, True, False), (True, True, True)])
+def test_a_linux_shows_on_this_very_process_whether_a_forkservers_child_can_be_held(monkeypatch, opens, signals, shown):
+    """Asked before a launch. The descriptor, the signal through it and ``/proc`` are each refused somewhere."""
+    asked = []
+
+    def pidfd_open(pid):
+        asked.append(pid)
+        if not opens:
+            raise OSError(errno.ENOSYS, "an old kernel")
+        return os.open(os.devnull, os.O_RDONLY)
+
+    def send(_held, sig):
+        asked.append(sig)
+        if not signals:
+            raise OSError(errno.EPERM, "a container that refuses it")
+
+    for owner, name, value in (
+            (platform_layer, "IS_LINUX", True), (os, "pidfd_open", pidfd_open), (signal, "pidfd_send_signal", send),
+            (platform_process_target, "proc_start_ticks", lambda _pid: 4242 * shown)):
+        monkeypatch.setattr(owner, name, value, raising=False)
+    assert platform_layer.can_hold_children() is (opens and signals and shown)
+    assert asked == [os.getpid(), 0][:1 + opens]
+
+
+@posix_only
+@pytest.mark.parametrize("method, ends, told", [
+    ("fork", "", True), ("spawn", "", True), ("spawn", "before", False), ("spawn", "meanwhile", False),
+    ("forkserver", "", False)])
+def test_a_child_nobody_holds_is_measured_only_while_its_own_end_of_the_pipe_is_open(
+        launched, monkeypatch, method, ends, told):
+    """macOS has no descriptor for a process. ``is_alive`` says yes throughout, for another thread has read the status
+    and not stored it, and what is read by then is a stranger's birth. A forkserver frees the number unseen."""
+    world, measured = launched(method, held=False), []
+
+    def end():
+        world.end()
+        world.status = None
+
+    def birth(pid):
+        measured.append(pid)
+        if ends == "meanwhile":
+            end()
+        return "whoever's birth"
+
+    monkeypatch.setattr(platform_layer, "process_start_time", birth)
+    monkeypatch.setattr(process_identity, "process_kernel_birth", lambda _pid: "whoever's kernel birth")
+    if ends == "before":
+        end()
+    births = platform_layer.child_births(world.process)
+    assert births == (("whoever's birth", "whoever's kernel birth") if told else ("", "")) and world.process.is_alive()
+    assert measured == [_PID] * (told or ends == "meanwhile")
+
+
+@posix_only
+@pytest.mark.parametrize("descriptor", ["open", "missing"])
+@pytest.mark.parametrize("bearer", [{}, {"heir": None}, {"corpse": True}], ids=["a stranger", "nobody", "its corpse"])
+def test_nobody_is_asked_for_a_child_whose_end_the_forkserver_has_not_told_yet(launched, descriptor, bearer):
+    """Its own descriptor shows the end. Without one its channel is shut, which reaches nobody any more, and a number
+    that ``/proc`` does not show may be a hidden process's: that answer is open until the forkserver tells."""
+    world, held = launched(descriptor=descriptor), descriptor == "open"
+    world.end(**bearer)
+    unseen = not held and bearer == {"heir": None}
+    assert world.process.is_alive() and platform_layer.child_runs(world.process) is (None if unseen else False)
+    _asks(world, reached=held)
+    world.process.terminate()
+    assert world.asked == world.looks == [] and world.shut == ([] if held else [socket.SHUT_WR] * 2)
+    world.tell(-9)
+    world.process.join(timeout=60)
+    assert not world.process.is_alive() and world.process.exitcode == -9 and multiprocessing.active_children() == []
+
+
+@posix_only
+def test_an_exit_with_255_that_was_told_is_an_exit(launched):
+    world = launched()
+    world.tell(255)
+    assert not world.process.is_alive() and world.process.exitcode == 255
+    assert platform_layer.child_runs(world.process) is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="macOS shows a pipe without writers as readable")
+@pytest.mark.parametrize("descriptor, why, hidden", [
+    ("open", "", False), ("open", "", True), ("missing", "", False), ("missing", "", True),
+    ("open", "no private channel", False), ("open", "no private channel", True)])
+def test_a_lost_forkserver_ends_no_child(launched, descriptor, why, hidden):
+    """multiprocessing takes its closed pipe for an exit with 255. Slot, work and custody hang on that answer: the child
+    counts as alive while it runs, and an unproven or ``hidden`` one while anybody has its number; that ``/proc`` shows
+    this process and not the child says nothing. After that 255 is all there is."""
+    world, reached = launched(descriptor=descriptor, why=why), descriptor == "open" and not why
+    world.hidden = hidden
+    world.close_pipe()
+    started = time.monotonic()
+    world.process.join(timeout=0.1)
+    assert time.monotonic() - started >= 0.1 and world.process.is_alive() and world.process.exitcode is None
+    _asks(world, reached=reached)
+    assert (world.asked, world.shut) == (([(_PID, signal.SIGKILL)], []) if reached else ([], [socket.SHUT_WR]))
+    assert multiprocessing.active_children() == [world.process]
+    if not reached:
+        world.end(heir=None)
+        assert not world.process.is_alive() and world.process.exitcode == 255  # health polls without joining
+        return
+    ending = threading.Timer(0.1, world.end, kwargs={"heir": None})
+    ending.start()
+    world.process.join(timeout=60)
+    ending.join(timeout=60)
+    assert not world.process.is_alive() and world.process.exitcode == 255 and multiprocessing.active_children() == []
+
+
+@posix_only
+def test_a_child_that_can_only_be_asked_holds_up_neither_the_next_nor_this_exit(launched, monkeypatch):
+    """The library's own exit asks each daemon child to end, with nothing around it that would catch a refusal, and then
+    awaits each without a limit. This child hangs: it is given up a few seconds after it was asked."""
+    from multiprocessing import util
+
+    world, after, clock = launched(descriptor="refused"), [], itertools.count(100, 10)
+    other = SimpleNamespace(name="the next", daemon=True, join=lambda: after.append("awaited"),
+                            _popen=SimpleNamespace(terminate=lambda: after.append("asked")))
+    monkeypatch.setattr(util, "_exiting", False)
+    monkeypatch.setattr(platform_process_target, "monotonic", lambda: next(clock))
+    util._exit_function(_run_finalizers=lambda *_a: None, active_children=lambda: [world.process, other])
+    assert after == ["asked", "awaited"] and world.asked == [] and world.shut == [socket.SHUT_WR]
+    assert world.process.is_alive()
+
+
+@posix_only
+@pytest.mark.parametrize("state", ["runs", "ended", "unproven", "without a descriptor", "by its number"])
+def test_the_delayed_stop_keeps_to_the_child_it_was_armed_for(launched, monkeypatch, state):
+    """Panic's backstop fires 750 ms after its request, whoever has the number by then and whatever the pool forgot. A
+    direct child's status is read by nobody once it is forgotten, so its number stays its own."""
+    from supervisor import worker_process
+
+    held, reached, armed = state in ("runs", "ended"), state in ("runs", "ended", "by its number"), []
+    world = launched("spawn" if state == "by its number" else "forkserver", descriptor="missing" if state in (
+        "without a descriptor", "by its number") else "open", why="no private channel" if state == "unproven" else "")
+    monkeypatch.setattr(threading, "Timer", lambda *timer: SimpleNamespace(start=lambda: armed.append(timer)))
+    world.process._ouroboros_stop_socket = SimpleNamespace(send=lambda _word: None)
+    answer, forgotten = worker_process.request_worker_stop(world.process), weakref.ref(world.process)
+    world.forget()
+    gc.collect()
+    assert forgotten() is None and world.asked == world.shut == world.numbered == [] and len(world.held) == held
+    if state == "ended":
+        world.end()
+    (delay, stop), = armed
+    world.looks.clear()
+    stop()
+    once = [(_PID, signal.SIGKILL)]
+    assert delay == 0.75 and world.asked == once * (state == "runs") and world.looks == []
+    assert world.numbered == once * (state == "by its number") and world.shut == [socket.SHUT_WR] * (not reached)
+    native = answer["native_request"]
+    assert answer["confirmation"] == "unconfirmed" and native["requested"] is reached
+    assert bool(native.get("error")) is (not reached)
+
+
+@posix_only
+@pytest.mark.parametrize("method, descriptor, by", [
+    ("forkserver", "open", "asked"), ("forkserver", "missing", ""), ("spawn", "missing", "numbered")])
+def test_panic_reaches_a_worker_whose_stop_channel_is_not_attached_yet(launched, method, descriptor, by):
+    """multiprocessing lists a child from its start on, and the pool attaches the channel a moment later. No number is
+    looked at, and only a direct child's is asked."""
+    world, once = launched(method, descriptor=descriptor), [(_PID, signal.SIGKILL)]
+    world.looks.clear()
+    answer = platform_layer.request_process_tree_kill(world.process)
+    assert (world.asked, world.numbered, world.looks) == (once * (by == "asked"), once * (by == "numbered"), [])
+    assert answer["requested"] is bool(by) and bool(answer.get("error")) is (not by)
+
+
+@posix_only
+@pytest.mark.parametrize("reused", [False, True])
+def test_a_recorded_linux_worker_is_held_before_the_birth_and_tree_are_checked(launched, monkeypatch, reused):
+    """After restart there is no Process. The recorded worker and each descendant still need a descriptor."""
+    world = launched()
+    walks = []
+
+    def walk(*args):
+        walks.append(True)
+        if reused and len(walks) == 2:
+            world.end()
+        return [_CHILD, _PID], set()
+
+    monkeypatch.setattr(platform_layer, "_tree_kill_targets", walk)
+    monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: _OLD_BIRTH)
+    monkeypatch.setattr(platform_layer, "force_kill_pid", lambda pid: pytest.fail("raw PID"))
+    monkeypatch.setattr(custody, "IS_LINUX", True)
+    monkeypatch.setattr(custody, "kill_process_group_id", lambda *_: pytest.fail("a saved group was asked"))
+    monkeypatch.setattr(custody, "_fingerprint_matches", lambda *_a, **_kw: True)
+    monkeypatch.setattr(custody, "process_start_time", lambda pid: _OLD_BIRTH)
+    assert custody.signal_recorded({"pid": _PID, "pgid": _PID, "purpose": "worker:3"}) is not reused
+    assert [pid for pid, _ in world.asked] == ([] if reused else [_CHILD, _PID])
+    assert world.opened == [_PID, _PID, _CHILD] and len(world.held) == 1
+
+
+@posix_only
+@pytest.mark.parametrize("force", [True, False])
+@pytest.mark.parametrize("why, stopping, updating", [
+    ("", [_CHILD, _PID], [_CHILD, _PID]), ("the root ends", [], []), ("the child ends", [_PID], []),
+    ("the child cannot be opened", [_PID], []), ("the root could not be opened", [], []), ("takes no signal", [], [])])
+def test_the_tree_of_a_held_child_is_asked_through_descriptors_alone(
+        launched, monkeypatch, why, stopping, updating, force):
+    """Whoever ends does so during the last look, and its number passes on within the same clock tick: the birth shown
+    for it stays. The root is asked through the descriptor of its launch and its number is not opened again, even where
+    that failed only once. ``force`` False: an update, in which one doubt spares everybody."""
+    world = launched(descriptor={"the root could not be opened": "refused", "takes no signal": why}.get(why, "open"))
+    world.unopened = {_CHILD} if why == "the child cannot be opened" else set()
+    births, looks, left = {_PID: _OLD_BIRTH, _CHILD: _NEW_BIRTH}, [], {}
+
+    def look(*_a):
+        looks.append(why)
+        if len(looks) == 2 and why.endswith("ends"):
+            os.write(world.lives[_PID if why == "the root ends" else _CHILD][1], b"!")
+        return [_CHILD, _PID], set()
+
+    for name, value in {"_tree_kill_targets": look, "process_start_time": births.get, **dict.fromkeys(
+            ("kill_process_group_id", "force_kill_pid"), lambda *_a, **_kw: pytest.fail("a number was asked"))}.items():
+        monkeypatch.setattr(platform_layer, name, value)
+    monkeypatch.setattr(platform_process_target, "seen_ended", lambda *_a: False)
+    monkeypatch.setattr(platform_process_target, "_live_target", lambda *_: True)
+    with platform_layer.capture_tree_signals({_PID}) as delivered:
+        answer = platform_layer.kill_pid_tree(
+            _PID, birth=_OLD_BIRTH, include_process_group=True, left=left, force=force,
+            child=platform_layer.held_child(world.process))
+    asked, launch = stopping if force else updating, [_PID] * (why != "the root could not be opened")
+    assert [pid for pid, _sig in world.asked] == asked and answer is (_PID in asked)
+    assert delivered[_PID] == {pid: births[pid] for pid in asked}
+    assert len(looks) == 2 and left == {_CHILD: _NEW_BIRTH}
+    assert world.opened == launch + [_CHILD] * (why != "the child cannot be opened")
+    assert list(world.held.values()) == launch, "whatever this kill opened is closed again"
+
+
+@posix_only
+@pytest.mark.parametrize("below", [False, True])
+def test_an_update_ends_a_worker_no_signal_can_reach_only_while_nobody_is_below_it(monkeypatch, below):
+    """Its shut channel makes it end itself, beside whatever it started: with a child it runs on and is named."""
+    from supervisor import workers
+
+    world, pool = _posix_worker(monkeypatch, {_PID: 1, **({_CHILD: _PID} if below else {})})
+    proc = workers.WORKERS[1].proc
+
+    def refuse(*_a):
+        raise OSError(errno.ENOSYS, "no descriptors here")
+
+    def kill():
+        world.leave(_PID)
+        refuse()
+
+    monkeypatch.setattr(os, "pidfd_open", refuse, raising=False)
+    monkeypatch.setattr(platform_layer, "child_births", lambda _proc: (world.born[_PID],) * 2)
+    proc._popen = type("Popen", (platform_process_target.HeldChild,), {"runs": lambda _self: _PID in world.table})()
+    proc.kill = kill
+    assert pool.kill_workers_for_update(result_reason="update") == ([f"worker:{_PID}"] if below else [])
+    assert world.asked == [] and set(world.table) == ({_PID, _CHILD} if below else set())
+
+
+@posix_only
+@pytest.mark.parametrize("below", [False, True])
+def test_a_stop_ends_a_hung_worker_where_no_descriptor_can_be_had_and_names_what_it_started(
+        launched, monkeypatch, below):
+    """Such a system gets a direct child (``spawn_worker_process``): the stop goes to its number, still its own then. A
+    process below it has nothing that would name it for sure, so it is not asked and blocks the next update."""
+    from supervisor import queue, worker_pool_lifecycle
+
+    child = launched("spawn", descriptor="missing")
+    world = _Posix(monkeypatch, {_PID: 1, **({_CHILD: _PID} if below else {})})
+    world.born[_PID] = _LAUNCH[0]
+    monkeypatch.setattr(platform_layer, "IS_LINUX", True)
+
+    def ends():
+        child.end()
+        child.status = int(signal.SIGKILL)
+        world.leave(_PID)
+
+    child.meanwhile = ends
+    monkeypatch.setattr(queue, "_retained_daemon_pids", lambda: set())
+    monkeypatch.setattr(process_identity, "observe_process", lambda pid: (world.born.get(pid), True))
+    with platform_layer.capture_tree_signals({_PID}) as delivered:
+        answer = worker_pool_lifecycle.kill_worker_tree(_PID, proc=child.process, force=True)
+    assert delivered == {_PID: {_PID: _LAUNCH[0]}}
+    assert answer is (False if below else None) and child.numbered == [(_PID, signal.SIGKILL)] and world.asked == []
+    assert worker_pool_lifecycle._LEFT_RUNNING == ({_PID: {_CHILD: world.born[_CHILD]}} if below else {})
+    assert not child.process.is_alive() and child.process.exitcode == -signal.SIGKILL
+
+
+@posix_only
+@pytest.mark.parametrize("door", ["the scope's pass", "a set of births"])
+@pytest.mark.parametrize("why, said", [
+    ("", "accepted"), ("nothing holds it", "signal_failed"), ("the signal is refused", "signal_failed"),
+    ("another account's", "signal_denied"), ("it ends behind the look", "gone"), ("another has the number", "gone")])
+def test_on_linux_a_number_is_read_only_while_held_and_asked_only_through_that_hold(monkeypatch, door, why, said):
+    """Panic's own pass is one of these doors. Whoever ends right behind the look gives its number away, within the same
+    clock tick too: the signal stays with the process that was read. Where nothing holds one it is not asked, and the
+    scope says so."""
+    order, outcome = [], {"unverified": [], "already_gone": []}
+
+    def pidfd_open(pid):
+        if pid == os.getpid():
+            return os.open(os.devnull, os.O_RDONLY)
+        order.append(("held", pid))
+        if why == "nothing holds it":
+            raise OSError(errno.ENOSYS, "an old kernel")
+        return os.open(os.devnull, os.O_RDONLY)
+
+    def look(pid):
+        order.append(("read", pid))
+        return _NEW_BIRTH if why == "another has the number" else _OLD_BIRTH
+
+    def send(held, sig):
+        os.fstat(held)  # still open
+        if sig == 0:  # self probe distinguishes a refusal for this target alone
+            return
+        order.append(("asked", sig))
+        if code := {"the signal is refused": errno.ENOSYS, "another account's": errno.EPERM,
+                    "it ends behind the look": errno.ESRCH}.get(why):
+            raise OSError(code, why)
+
+    for owner, name, value in (
+            (platform_layer, "IS_LINUX", True), (platform_layer, "IS_WINDOWS", False),
+            (platform_layer, "process_start_time", look),
+            (process_scope, "_read_identities", lambda pids: {
+                pid: process_scope._Identity(process_scope.IDENTITY_ALIVE, look(pid)) for pid in pids}),
+            (os, "pidfd_open", pidfd_open), (signal, "pidfd_send_signal", send),
+            (os, "kill", lambda *_a: pytest.fail("a number was asked"))):
+        monkeypatch.setattr(owner, name, value, raising=False)
+    if door == "a set of births":
+        platform_layer.end_measured({_PID: _OLD_BIRTH}, force=True)
+    else:
+        accepted = process_scope._signal_pass({_PID: _OLD_BIRTH}, outcome, set(), graceful=False,
+                                              gone_bucket="already_gone")
+        assert accepted == ({_PID: _OLD_BIRTH} if said == "accepted" else {})
+        assert outcome["already_gone"] == [_PID] * (said == "gone")
+        assert [item["reason"] for item in outcome["unverified"]] == [said] * said.startswith("signal")
+    unasked = why in ("nothing holds it", "another has the number")
+    assert order == [("held", _PID), ("read", _PID), ("asked", signal.SIGKILL)][:3 - unasked]

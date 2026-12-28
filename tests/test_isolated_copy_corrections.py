@@ -1543,12 +1543,10 @@ def test_ordinary_decision_then_late_capture_is_undecided_for_continue(case, mon
     assert marks(case[2], "parent")["patch_verdicts"][-1]["child_result_sha256"] == consumed
 
 
-@pytest.mark.parametrize("helper_ended_first", [False, True])
-def test_a_run_its_engine_proves_absent_does_not_hold_the_helper_capture(case, monkeypatch, helper_ended_first):
-    """The engine's own store does not know the run, so no terminal observation of it will ever come: its proven absence
-    is its end, as ``live_direct_writers`` reads it. Its closure brings the ended helper's owed capture up to date, holding
-    no decision lock meanwhile; a later look at the closed run makes no second capture."""
-    from contextlib import contextmanager
+@pytest.mark.parametrize("when", ["before_helper_end", "after_helper_end", "after_bill"])
+def test_a_run_its_engine_proves_absent_does_not_hold_the_helper_capture(case, monkeypatch, when):
+    """An owning-store miss ends the run or just its missing read. Both refresh the ended helper's capture once,
+    outside the actor lock, even when that capture was waiting before the bill arrived."""
     from types import SimpleNamespace
 
     from ouroboros import delegate_custody as custody, headless
@@ -1564,32 +1562,26 @@ def test_a_run_its_engine_proves_absent_does_not_hold_the_helper_capture(case, m
         run_id="gone", task_id="native", route_id="fake", invocation_id="gone-start", execution_root=str(folder),
         target_root=str(folder), resource_ref={"workspace_kind": "git", "strategy": "in_place"}))
     (folder / "run.txt").write_text("the run's edit\n")
-    if helper_ended_first:
+    if when != "before_helper_end":
         write_task_result(data, "native", "completed")
         headless.finalize_task_artifacts(data, task)
         assert load_task_result(data, "native")["native_capture_pending"] and live_direct_writers(data, "native", folder)
-    locked, under, refresh, decision = [], [], headless.refresh_in_place_native_capture, custody.actor_decision_lock
+    if when == "after_bill":
+        assert custody.emit(data, custody.SETTLED, {"run_id": "gone", "task_id": "native", "state": "succeeded",
+                                                   "terminal_read_owed": True})
+    unlocked, refresh = [], headless.refresh_in_place_native_capture
 
-    @contextmanager
-    def decided(*args, **kwargs):
-        with decision(*args, **kwargs):
-            locked.append(True)
-            try:
-                yield
-            finally:
-                locked.pop()
+    def refreshed(root, entry):
+        with custody.actor_decision_lock(root, entry.task_id, wait=False):
+            unlocked.append(entry.run_id)  # a held lock raises, which the best-effort refresh swallows
+        return refresh(root, entry)
 
-    def refreshed(*args):
-        under.append(bool(locked))  # best effort swallows a raise, so it is recorded
-        return refresh(*args)
-
-    monkeypatch.setattr(custody, "actor_decision_lock", decided)
     monkeypatch.setattr(headless, "refresh_in_place_native_capture", refreshed)
     custody.close_absent_run(data, SimpleNamespace(store_identity="", remove_project=lambda _project: None),
                              custody.replay(data)["gone"], "no such run",
                              absence=run_absent_in(""))
-    assert under == [False] and live_direct_writers(data, "native", folder) == []
-    if not helper_ended_first:
+    assert unlocked == ["gone"] and live_direct_writers(data, "native", folder) == []
+    if when == "before_helper_end":
         assert not load_task_result(data, "native").get("native_capture_pending")  # a helper at work owes no capture yet
         write_task_result(data, "native", "completed")
         headless.finalize_task_artifacts(data, task)

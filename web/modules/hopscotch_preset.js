@@ -9,8 +9,6 @@ export const HOPSCOTCH = {
 
 export const isHopscotchRow = (row) => String(row?.kind ?? '').trim() === HOPSCOTCH.kind
     && String(row?.profile ?? '').trim().toLowerCase() === HOPSCOTCH.profile;
-const ZAI_MODELS = ['z-ai/glm-5.3', 'z-ai/glm-5.3-flash'];  // ouroboros/hopscotch.py
-export const isHopscotchGlm = (row, model) => isHopscotchRow(row) && ZAI_MODELS.includes(model);
 
 const FIELDS = {
     api_key: { label: 'API key', placeholder: '...' },
@@ -19,7 +17,7 @@ const FIELDS = {
 const TEST_RULE = 'Test makes one request with the first model chosen on this key. Provider charges may apply.';
 const MORE = `<details class="ui-disclosure" data-hopscotch-more><summary>More: effort, cache and Test order</summary>
     <p class="settings-card-note">For GLM-5.3 and GLM-5.3-Flash we omit cache markers and send Low for None or Minimal, High for Medium, and Max for X-High or Ultra. For other models we shorten one-hour markers to five minutes, even with your own provider key.</p>
-    <p class="settings-card-note">Test looks in this order: ${CHOSEN_MODEL_TEST_PRIORITY} The result names the model tested, for example <code>${ZAI_MODELS[0]}</code>.</p>
+    <p class="settings-card-note">Test looks in this order: ${CHOSEN_MODEL_TEST_PRIORITY} The result names the model tested, for example <code>z-ai/glm-5.3</code>.</p>
 </details>`;
 
 /** A Hopscotch key's form on its own key page, and in setup's card once saved. */

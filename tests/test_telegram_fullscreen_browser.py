@@ -199,6 +199,16 @@ TOAST = """async () => {
     return {toast: document.getElementById('toast-stack').getBoundingClientRect().top,
         headerBottom: document.querySelector('#page-chat .app-page-header').getBoundingClientRect().bottom};
 }"""
+# The frame setup runs in, where onboarding_overlay.js puts it.
+SETUP = """() => {
+    const overlay = document.createElement('div');
+    overlay.className = 'onboarding-overlay';
+    overlay.innerHTML = '<div class="onboarding-overlay-backdrop"></div><div class="onboarding-surface"><iframe class="onboarding-frame"></iframe></div>';
+    document.body.append(overlay);
+    const frame = overlay.querySelector('iframe').getBoundingClientRect();
+    overlay.remove();
+    return {top: frame.top, bottom: innerHeight - frame.bottom, width: frame.width};
+}"""
 DIALOG = """async () => {
     const {openConfirmDialog} = await import('/static/modules/confirm_dialog.js');
     openConfirmDialog({title: 'Rename the file', body: 'A new name for it.', input: true});
@@ -225,6 +235,7 @@ def test_overlays_at_the_top_clear_telegrams_fullscreen_band_and_stay_put_in_a_b
     if host == 'telegram':
         page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
     band, bottom = (93, 34) if host == 'telegram' else (0, 0)
+    assert page.evaluate(SETUP) == {'top': band, 'bottom': bottom, 'width': 390}
     name = f'fullscreen-overlays-{host}-{shell_ui["engine"]}'
     measured = {'reader': page.evaluate(READER, ['markdown', PNG])}
     shot(page, f'{name}-reader')

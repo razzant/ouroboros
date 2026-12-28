@@ -119,6 +119,26 @@ def reply_targets(message: Any) -> tuple[dict[str, str], ...] | None:
     return tuple({json.dumps(entry, sort_keys=True): entry for entry in found}.values())
 
 
+STOP_AFTER = ("record", "hearing")
+MAX_FOLLOWERS = 20  # each costs its new author three locked writes before its first model call
+
+
+def parse_handover(payload: Mapping[str, Any], event: PresenceTurnEvent) -> dict[str, Any]:
+    """How far this request takes its event, for its admission: ``stop_after`` one of ``STOP_AFTER``, else all the way to
+    a turn, whose request may name ``followers``."""
+    stop_after, followers = payload.get("stop_after", ""), payload.get("followers", [])
+    if stop_after and stop_after not in STOP_AFTER or not isinstance(stop_after, str):
+        raise PresenceEventInvalid("presence_payload_invalid", "stop_after",
+                                   message=f"stop_after is {' or '.join(map(repr, STOP_AFTER))}")
+    if (not isinstance(followers, list) or len(followers) > MAX_FOLLOWERS or len(set(map(str, followers))) != len(followers)
+            or any(not isinstance(item, str) or not item.strip() or item == event.source_event_id for item in followers)
+            or followers and (stop_after or event.continuation_version != 2)):
+        raise PresenceEventInvalid("presence_payload_invalid", "followers", message=(
+            f"followers names up to {MAX_FOLLOWERS} other events of the conversation, once each, in a request for a turn "
+            "at continuation_version 2"))
+    return {"stop_after": stop_after, "followers": tuple(followers)}
+
+
 def parse_event_wire(payload: Any, *, staged_files: Any = None, reporting_version: int = 0,
                      continuing: int = 0) -> PresenceTurnEvent:
     """Validate the wire and derive its conversation key. A new intake also needs its connector's declaration."""

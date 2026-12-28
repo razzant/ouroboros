@@ -69,7 +69,7 @@ def _exercise(mode, surface="tray"):
     state.update_state(lambda st: st.update(bg_consciousness_enabled=True, evolution_mode_enabled=True))
     from ouroboros.process_custody import record_process, spawn_supervised
     from ouroboros.launcher_bootstrap import spawn_bootstrap_command
-    from ouroboros.platform_layer import process_start_time
+    from ouroboros.platform_layer import IS_LINUX, LinuxChild, process_start_time
     from ouroboros.process_scope import plant_installation_scope
     plant_installation_scope(root)
     # Held listening child and worker are known Popen objects, never a port/PID search.
@@ -77,6 +77,8 @@ def _exercise(mode, surface="tray"):
     server = spawn_supervised([sys.executable, '-I', '-S', '-c', code],
                               drive_root=root, purpose='test_hung_server', scope='session',
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if IS_LINUX:
+        server = LinuxChild(server)
     shutdown = threading.Event()
     work_command = [sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)']
     # Actual launcher-owned work has a captured bootstrap owner. A generic cold

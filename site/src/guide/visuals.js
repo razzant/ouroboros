@@ -72,16 +72,15 @@ export const VISUALS = {
   },
   start: {
     card: {
-      w: 5, tone: "red", art: [windowArt("wizard/models")],
-      play: [[0, "wizard/accounts", 900], [0, "wizard/signed", 1100], [0, "wizard/models", 1300], [0, "wizard/review", 1300], [0, "main/morning", 2600]],
+      w: 5, tone: "red", art: [windowArt("wizard/accounts")],
+      play: [[0, "wizard/accounts", 1100], [0, "wizard/signed", 1100], [0, "wizard/skills", 1300], [0, "wizard/review", 1300], [0, "main/morning", 2600]],
     },
     v: [
       screen("wizard/accounts"),
-      screen("wizard/accounts", { ring: "text:Connect#0", do: [["press", "text:Connect#0"], ["show", "wizard/signed", { ring: "#next-btn" }]] }),
-      screen("wizard/models", { ring: '[data-model-role="main"]' }),
-      screen("wizard/access", { m: { aim: "text:Advanced" } }),
-      screen("wizard/consciousness", { do: [["wait", 1700], ["show", "wizard/skills"]], m: { aim: "text:Also on its own" } }),
-      screen("wizard/limits", { do: [["wait", 1700], ["show", "wizard/review", { ring: "#next-btn" }], ["wait", 900], ["press", "#next-btn"], ["show", "main/morning", { aim: "body" }]] }),
+      screen("wizard/accounts", { ring: "text:Continue with ChatGPT", do: [["press", "text:Continue with ChatGPT"], ["show", "wizard/signed", { ring: "#next-btn" }]] }),
+      screen("wizard/skills", { m: { aim: "text:Phone via Telegram" } }),
+      screen("wizard/limits", { m: { aim: "text:Advanced" } }),
+      screen("wizard/review", { ring: "#next-btn", do: [["wait", 900], ["press", "#next-btn"], ["show", "main/morning", { aim: "body" }]] }),
       screen("wizard/server"),
     ],
   },

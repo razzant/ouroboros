@@ -84,10 +84,12 @@ def _real_controls(probe: UIProbe, page, theme: str) -> dict[str, str]:
     """What a person sees of the accent on real controls, in one theme of both documents."""
     probe.color_scheme(theme)
     probe.goto("/onboarding", ready_selector=".wizard-shell")
+    # The step takes its tone through a transition too.
+    page.wait_for_function("() => document.querySelector('.wizard-step[aria-current] .wizard-step-index')?.getAnimations().length === 0")
     paints = {"primary action": probe.computed_property("#next-btn", "background-color"),
               "primary ink": probe.computed_property("#next-btn", "color"),
-              "current step": probe.computed_property(".wizard-step.active", "background-color"),
-              "current step index": probe.computed_property(".wizard-step.active .wizard-step-index", "color")}
+              "current step": probe.computed_property(".wizard-step[aria-current] .wizard-step-index", "background-color"),
+              "current step index": probe.computed_property(".wizard-step[aria-current] .wizard-step-index", "color")}
     probe.goto("/")
     # The chosen row takes its tone through a transition: read the color it settles on.
     page.wait_for_function("() => document.querySelector('.nav-row-main.active')?.getAnimations().length === 0")

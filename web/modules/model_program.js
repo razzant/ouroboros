@@ -1,8 +1,7 @@
 // Catalog provenance and maintenance inside the shared model chooser. No model
 // entitlement rule lives here: the catalog names its producer, inventory its actions.
 import { byHandHtml, createHarnessMaintenanceController, currentMissing, maintenanceLatestLine, maintenanceOperationLine,
-    maintenanceOperationPending, maintenanceProblemText, maintenanceVersionLine, missingProgram, programsUnknownHtml,
-    wakeWords } from './harness_maintenance.js';
+    maintenanceOperationPending, maintenanceProblemText, maintenanceVersionLine, missingProgram, programsUnknownHtml } from './harness_maintenance.js';
 import { claudexorStatus, enginePhase, familyLabel } from './claudexor_status_store.js';
 import { daemonAnswered } from './harness_accounts.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
@@ -248,22 +247,6 @@ export function bindFamilyPrograms({ harnesses = [], store = claudexorStatus, vi
             && !view.inspectionError && !view.inventoryError;
         return !installed;
     };
-    let finding = false, findError = '';  // the owner's press that starts the agent daemon to list the programs
-    async function find() {
-        if (finding) return;
-        finding = true; findError = ''; onChange();
-        // An engine that already answers is only read again; a start is the owner's own, separately labelled act.
-        if (!serving()) {
-            const woke = await store.wake();
-            if (!woke?.ok) {
-                if (!woke?.recovering) findError = fmt('Could not start the agent daemon: {error}', { error: woke?.error || { own: 'request failed' } });
-                finding = false; onChange();
-                return;
-            }
-        }
-        await read();
-        finding = false; onChange();
-    }
     const controller = createHarnessMaintenanceController({ ...(api ? { api } : {}), store, visible, onChange,
         onSettled: (harness, operation) => { void onSettled(harness, operation); void read(); } });
     async function read() {
@@ -330,15 +313,14 @@ export function bindFamilyPrograms({ harnesses = [], store = claudexorStatus, vi
         /** One line for the engine's other programs (no subscription family) it lacks or this session installs: each its
          *  own Install, no sign-in or model promised; the press's operation then speaks there. */
         others({ waitSaid = false } = {}) {
-            // Stopped, the engine is asked nothing until the owner's press; a refused inventory keeps the engine's words.
+            // Stopped, the engine is asked nothing; a refused inventory keeps the engine's words.
             if (!store.snapshot) return '';  // nothing heard of the engine yet: nothing to say
             const row = (harness, view) => modelProgramMarkup({ harness }, view,
                 `${harnessPresentation(harness).label} · ${maintenanceVersionLine(view.entry)}`);
             if (!serving()) {
-                // The deliberate start says what it does: a reading the owner may ask again lives on the answered
-                // engine's own refusal row, never behind a start.
-                const notice = waitSaid ? '' : `<div class="agent-other-programs" data-programs-unknown>${programsUnknownHtml({ recovering: recovering(),
-                    starts: wakeWords(store.snapshot), busy: finding, error: findError })}</div>`;
+                // Connect starts the engine and installs what is missing; the programs without a subscription are listed
+                // once it runs, and in Settings › Accounts and keys.
+                const notice = waitSaid ? '' : `<div class="agent-other-programs" data-programs-unknown>${programsUnknownHtml({ recovering: recovering() })}</div>`;
                 // A stopped engine hides nothing of the owner's own: an unresolved press and an operation under
                 // way keep their row and their receipt.
                 const items = controller.harnesses.filter((harness) => !harnesses.includes(harness)).map((harness) => {
@@ -368,7 +350,6 @@ export function bindFamilyPrograms({ harnesses = [], store = claudexorStatus, vi
         },
         bind(host) {
             host.querySelectorAll?.('[data-program-action]').forEach((control) => control.addEventListener('click', () => {
-                if (control.dataset.programAction === 'find') return void find();
                 // The whole list's way back: one fresh inventory read. It starts nothing and sends nothing.
                 if (control.dataset.programAction === 'check-inventory') return void checkInventory();
                 const harness = control.closest('[data-program]').dataset.program;

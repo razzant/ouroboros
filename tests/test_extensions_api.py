@@ -556,11 +556,20 @@ def test_extensions_index_rows_carry_publication_receipt_fields(tmp_path, monkey
         assert row["published_malformed"] is False
         assert "left_running" not in row
         with monkeypatch.context() as patch:  # what a stopped companion had set apart is this row's while it runs
-            patch.setattr("ouroboros.extension_liveness.left_running", lambda name: {"812": "node"} if name == "alpha" else {})
-            assert _row()["left_running"] == {"812": "node"}
+            def survivors(name, pending):
+                if name == "alpha":
+                    pending["bridge"] = "stop_unconfirmed"
+                    return {"812": "node"}
+                return {}
+
+            patch.setattr("ouroboros.extension_liveness.left_running", survivors)
+            listing = _row()
+            assert listing["left_running"] == {"812": "node"}
+            assert listing["retained_companions"]["bridge"] == "stop_unconfirmed"
 
         write_publication_record(drive_root, "alpha", published)
         row = _row()
+        assert "retained_companions" not in row
         assert row["published"] == published
         assert row["published_malformed"] is False
 

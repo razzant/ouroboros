@@ -78,6 +78,7 @@ def test_every_retirer_is_a_real_function():
 SERVER_RETIRERS = {
     "ouroboros.task_custody.settle_child_drive": "drive_settlement",
     "ouroboros.subagent_worktrees.prune_orphans": "copy_retirement",
+    "ouroboros.ready_copy.retire_ready_copies": "copy_retirement",  # a step of the same pass
     "ouroboros.review_checking_prune.prune_review_checkouts": "review_checkout_prune",
     "ouroboros.workspace_preflight.release_finished_scratch": "session_scratch_release",
     "ouroboros.claudexor_runtime_retention.prune_unpinned_runtimes": "engine_runtime_prune",

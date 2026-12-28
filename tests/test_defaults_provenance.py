@@ -1022,7 +1022,7 @@ def test_the_zero_key_preset_replaces_only_todays_shipped_main_never_a_saved_for
 
 
 def test_the_wizard_proposes_no_router_ids_for_several_direct_providers():
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     defaults = build_setup_bootstrap({}, fresh_install=True)["modelDefaults"]
     assert defaults["direct-multi"]["main"] == "" and not any(defaults["direct-multi"].values())
@@ -1269,7 +1269,8 @@ LOCAL_ALL = {"LOCAL_MODEL_SOURCE": "/models/m.gguf", "USE_LOCAL_MAIN": True, "US
 
 def test_a_local_only_setup_proposes_blank_light_and_fallbacks_at_boot_wizard_and_colab(install, monkeypatch):
     from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
-    from ouroboros.settings_setup_contract import build_setup_bootstrap, derive_provider_profile
+    from ouroboros.settings_setup_contract import derive_provider_profile
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     _write(install, LOCAL_ALL)
     boot = _slots(_task_start())

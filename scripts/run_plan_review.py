@@ -227,6 +227,7 @@ def _run(args: argparse.Namespace) -> str:
 
 
 def main() -> int:
+    os.environ.pop("OUROBOROS_WORK_ROOT_BASIS", None)  # a parent server's pin for its own data root, not for this drive
     parser = argparse.ArgumentParser(
         description="Write one plan revision and ask the configured council over it (the planning organ plan_task uses).",
     )

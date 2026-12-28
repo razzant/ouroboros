@@ -978,7 +978,7 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
             settled_refusal(f"isolated checkout registration could not be recorded ({exc!r})")
     step("isolated checkout files could not be written", lambda: write_files(
         lambda args, **options: _checkout_git(checkout, args, **options), frozen.tree_sha, watch,
-        env=host_git_env(), parallel=not work_domain.is_work(checkout)))
+        env=host_git_env(), checkout=checkout, parallel=not work_domain.is_work(checkout)))
     applied_tree = step("isolated checkout tree could not be written",
                         lambda: _checkout_git(checkout, ["write-tree"], stop=watch)).decode("ascii", "replace").strip()
     if applied_tree != frozen.tree_sha:

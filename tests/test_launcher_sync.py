@@ -570,6 +570,7 @@ def test_recorded_server_cleanup_kills_verified_process_group(monkeypatch, tmp_p
     monkeypatch.setattr(launcher, "DATA_DIR", data_dir)
     monkeypatch.setattr(launcher, "REPO_DIR", repo_dir)
     monkeypatch.setattr(launcher, "pid_provably_gone", lambda _pid: ("pid", 33333) in killed)  # dies when killed
+    monkeypatch.setattr(launcher, "IS_LINUX", False)  # POSIX group path. Linux requires live pidfds.
     monkeypatch.setattr(launcher, "process_group_id", lambda _pid: 33333)
     monkeypatch.setattr(launcher, "process_command", lambda _pid: f"{sys.executable} {server_py}")
     monkeypatch.setattr(launcher, "current_process_group_id", lambda: 99999)

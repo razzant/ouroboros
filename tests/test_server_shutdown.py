@@ -1232,6 +1232,27 @@ def _quiet_cleanup(monkeypatch):
     return server, local_model
 
 
+@pytest.mark.parametrize("refused", [False, True])
+def test_the_last_sweep_ends_a_child_by_its_own_process_and_never_by_its_number(monkeypatch, refused):
+    """By now that number may be another program's. A refusal skips neither the reaping nor what follows it."""
+    from ouroboros import platform_layer
+
+    server, _local_model = _quiet_cleanup(monkeypatch)
+    calls = []
+
+    def kill():
+        calls.append("kill")
+        if refused:
+            raise OSError("no descriptor takes a signal to process 4321")
+
+    child = SimpleNamespace(pid=4321, kill=kill, join=lambda timeout: calls.append(("join", timeout)))
+    monkeypatch.setattr("multiprocessing.active_children", lambda: [child])
+    monkeypatch.setattr(platform_layer, "force_kill_pid", lambda _pid: pytest.fail("a number was asked"))
+    monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: calls.append("companions"))
+    assert child in server._emergency_process_cleanup()["live_children"]
+    assert calls == ["kill", ("join", 2), "companions"]
+
+
 def _model_child(*code):
     """A sleeping child in its own group, as the model's server and an install are; ``code`` runs first."""
     import subprocess

@@ -266,7 +266,8 @@ def subscription_ui():
                         'review_eligible': True, 'minted_from': 'factory_default'}] if main else []}
             elif path == "/api/onboarding/complete":
                 assert "OUROBOROS_REVIEWER_SLOTS" not in payload, "the wizard never authors review lanes"
-                assert isinstance(payload["OUROBOROS_SUBAGENTS"], dict)
+                if bootstrap["freshInstall"]:  # a used install names its list only where this run changed it
+                    assert isinstance(payload["OUROBOROS_SUBAGENTS"], dict)
                 if backend.get("client"):
                     result = backend["client"].post(path, json=payload)
                     route.fulfill(status=result.status_code, content_type="application/json", body=result.text)
