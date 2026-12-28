@@ -265,6 +265,9 @@ with stand.Stand(engine=row["engine"], executable_path=row.get("executable_path"
         window.__ouroSettings = { open }; }''')
     s.page.evaluate(stand._JS)
     views, listed = s.tabs(), s.inner()
+    s.page.evaluate('''() => { const [skills, , servers] = document.querySelectorAll("[data-extensions-open]");   // the live page draws two of them again: one in place, one anew
+        for (const name of skills.getAttributeNames()) if (name.startsWith("data-look")) skills.removeAttribute(name);
+        servers.replaceWith(servers.cloneNode(true)); }''')
     print(json.dumps({"views": [view["target"] for view in views], "listed": [(page["name"], page["target"]) for page in listed],
                       "distinct": len({each["i"] for each in views + listed}),
                       "pressed": [s.tab(page["i"], wait_ms=50)[0] for page in listed], "places": s.places(),

@@ -141,27 +141,29 @@ _JS = r"""
     if (page) return vis(page) ? '' : 'did not open';
     return (placeRow(id) || document.body).getAttribute('aria-current') === 'page' ? '' : 'did not open'; };
   const shownPage = () => ['.page.active', '.page:not([hidden])'].flatMap((s) => [...document.querySelectorAll(s)]).find(vis) || document;   // Main shows under a place's window
-  // A place's views: its tabs and the rows of its section list (a Dashboard view, a page of Settings). Each is marked
-  // once with data-look-tab, named by its title and keyed by what it opens (its panel or page), so a list a phone hides
-  // after the first press, a row whose answer line changes or a renamed tab still reaches the same view.
-  const tabName = (t) => { const title = t.querySelector('.section-row-title');
+  // A place's views: its tabs and the rows of its section list (a Dashboard view, a page of Settings). Each has a number,
+  // named by its title and keyed by what it opens (its panel or page), so a list a phone hides after the first press, a row
+  // the live page draws again or a renamed tab still reaches the same view.
+  const held = window.__lookViews = window.__lookViews || new Map();
+  const tabName = (t) => { const title = t.querySelector('.section-row-title, .connection-name');
     return ((title && title.textContent) || t.getAttribute('aria-label') || ownText(t) || t.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 32); };
   const opens = (t) => t.getAttribute('aria-controls') || t.dataset.settingsOpen || t.dataset.extensionsOpen || '';
-  const marked = (nodes, from) => [...nodes].filter((t) => vis(t) && !t.disabled).map((t, n) => { const i = from + n;
-    t.setAttribute('data-look-tab', String(i)); return { i, name: tabName(t) || String(i), target: opens(t) }; });
-  const tabs = () => { const page = shownPage();
-    document.querySelectorAll('[data-look-tab]').forEach((n) => n.removeAttribute('data-look-tab'));   // a page left before
-    return marked(page.querySelectorAll('[role="tab"], .section-rail .section-row:not([data-section-out])'), 0); };
-  const inner = (kinds = new Set()) => marked([...shownPage().querySelectorAll('.section-pane [data-extensions-open]')].filter((t) => vis(t)
-    && kinds.size < kinds.add(opens(t).split('/').slice(0, 2).join('/')).size), document.querySelectorAll('[data-look-tab]').length);
+  const numbered = (nodes) => [...nodes].filter((t) => vis(t) && !t.disabled).map((t) => { const i = held.size;
+    held.set(i, { node: t, target: opens(t) }); return { i, name: tabName(t) || String(i), target: opens(t) }; });
+  const control = (i) => { const { node, target } = held.get(i) || {};
+    return !node || node.isConnected ? node : target && [...document.querySelectorAll('[aria-controls], [data-settings-open], [data-extensions-open]')].find((t) => opens(t) === target); };
+  const tabs = () => { held.clear();   // a page left before
+    return numbered(shownPage().querySelectorAll('[role="tab"], .section-rail .section-row:not([data-section-out])')); };
+  const inner = (kinds = new Set()) => numbered([...shownPage().querySelectorAll('.section-pane [data-extensions-open]')].filter((t) => vis(t)
+    && kinds.size < kinds.add(opens(t).split('/').slice(0, 2).join('/')).size));
   // The list a place stands on before any of its pages is chosen (a phone's Settings or Dashboard list).
   const landing = () => [...shownPage().querySelectorAll('.section-shell')].some((s) => {
     const rail = s.querySelector(':scope > .section-rail'), pane = s.querySelector(':scope > .section-pane');
     return Boolean(rail && vis(rail) && !(pane && vis(pane))); });
-  const press = (i) => { const t = document.querySelector(`[data-look-tab="${i}"]`); if (t) t.click(); return Boolean(t); };
+  const press = (i) => { const t = control(i); if (t) t.click(); return Boolean(t); };
   // "" when the view a press asked for is on screen: the panel it declares shown (a panel that does not exist is not),
   // else its row chosen beside (or over) its page.
-  const shown = (i) => { const t = document.querySelector(`[data-look-tab="${i}"]`); if (!t) return 'its control is gone';
+  const shown = (i) => { const t = control(i); if (!t) return 'its control is gone';
     const id = t.getAttribute('aria-controls');
     if (id) { const panel = document.getElementById(id); return !panel ? `its panel ${id} does not exist` : vis(panel) ? '' : 'its panel is not shown'; }
     if (t.getAttribute('role') === 'tab') return t.getAttribute('aria-selected') === 'true' ? '' : 'it is not selected';
