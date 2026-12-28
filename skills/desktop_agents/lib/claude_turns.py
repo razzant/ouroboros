@@ -235,6 +235,7 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
     """Group blocks across results and notes. A missing block prevents masking. The last group needs a boundary
     even after end_turn. A Stop at a window edge can still have a continuation just outside the window."""
     group, final, prompt, pending = [], {}, None, None
+    notes = final
     calls, chain = {}, [None, None]
     whole = closed = False
     for row in rows:
@@ -245,9 +246,15 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
             mid = _id(_message(row).get("id"))
             ended = closed or final.get("stopped")
             yield group, whole and bool(block or ended and (gap or mid and mid != final["id"]))
-            if (whole and block and block["full"] and pending and pending[1] == chain
-                    and pending == _program_source(row, group[-1].get("sessionId"), final)):
-                pending = pending[0], [row["parentUuid"], None]
+            if final["terminal"]:
+                # A different message cannot inherit this terminal's prompt through a superseded note.
+                # Only the still-pending input (or the new block itself) can name its prompt.
+                prompt = None
+                if pending and not pending[1][0]:
+                    pending = None
+                elif (whole and block and block["full"] and pending and pending[1] == chain
+                      and pending == _program_source(row, group[-1].get("sessionId"), notes)):
+                    pending = pending[0], [row["parentUuid"], None]
             group, final, calls = [], {}, {}
         if gap or (assistant and not block):
             if not gap:
@@ -272,6 +279,7 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
             whole = whole and prompt != ""
             group.append(row)
             final, closed, left_whole = block, False, True
+            notes = block
             chain = [block["leaf"], None]
             if _node(row, row.get("sessionId")):
                 calls.update(_calls(row))
@@ -279,8 +287,10 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
             incoming = _input(row)
             if group:
                 sid = group[-1].get("sessionId")
+                # Follow links even on an earlier page. Stop alone needs a complete forward read.
+                notes = _after_note(row, sid, notes, prompt, chain[0])
                 if caught_up:
-                    final = _after_note(row, sid, final, prompt, chain[0])
+                    final = notes
                 closed = closed or _closes(row, sid, final, prompt, incoming == "prompt", chain[0])
                 chain = _advance(chain, row, sid, prompt, final["terminal"])
             meta = not incoming and row.get("type") == "user" and row.get("isMeta") is True and _prompt_id(row)

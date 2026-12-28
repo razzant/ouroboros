@@ -3714,6 +3714,8 @@ def test_claude_a_linked_program_turn_preserves_the_stopped_reply(
 @pytest.mark.parametrize(("parent", "next_id", "queued", "shown"), [
     ("notice", "new", False, "Other reply."), ("info", "new", False, "Other reply."),
     ("unrelated", "new", False, None), ("notice", "program", False, None), ("notice", "new", True, None),
+    ("info", "program", False, None), ("info", "program", True, None), ("info", "new", True, None),
+    ("notice", "program", "no-id", None), ("queued", "program", True, "Other reply."),
 ])
 def test_claude_history_follows_the_program_note_or_its_tip_only_while_pending(
         skill, tmp_path, monkeypatch, parent, next_id, queued, shown):
@@ -3723,7 +3725,10 @@ def test_claude_history_follows_the_program_note_or_its_tip_only_while_pending(
     _append_peer_rows(log, _claude_our_peer_user(), *_claude_short_answer(), _claude_stop_record("final-1"), note,
                       _claude_linked("system", "info", "notice", subtype="informational"))
     if queued:
-        _append_peer_rows(log, _claude_human_queue("info", promptId="queued-input"))
+        queue = _claude_human_queue("info", promptId="queued-input")
+        if queued == "no-id":
+            del queue["uuid"]
+        _append_peer_rows(log, queue)
     _append_peer_rows(log, _claude_linked_block("program-0", parent, "Other reply.", "end_turn"))
     before = log.stat().st_size
     _append_peer_rows(log, _claude_peer_media("image", uuid="image-id", isSidechain=False,
@@ -3731,6 +3736,9 @@ def test_claude_history_follows_the_program_note_or_its_tip_only_while_pending(
     for end in (None, before):
         assert _claude_shown(cc.read(SID, last_n=20, before=end)) == ["Done: [masked].", shown]
     assert cc._preview(log, SID) == (shown or ("Also this." if queued else "System update."))
+    # The image is visible across the page edge, but the reader cannot reach the end of the file.
+    _append_peer_rows(log, {"type": "metadata", "padding": "_" * (skill.common.TAIL_BYTES + 1)})
+    assert _claude_shown(cc.read(SID, last_n=20, before=before)) == ["Done: [masked].", shown]
 
 
 @pytest.mark.parametrize("later", [
