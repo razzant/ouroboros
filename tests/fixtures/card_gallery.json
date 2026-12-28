@@ -2994,7 +2994,8 @@
               "attempts": [],
               "known_final_usd": 0.0,
               "total_usd": null,
-              "unknown_attempts": 0
+              "unknown_attempts": 0,
+              "unpriced_starts": 0
             },
             "coverage": {
               "actors_observed": 1,
@@ -3890,7 +3891,8 @@
               "attempts": [],
               "known_final_usd": 0.0,
               "total_usd": null,
-              "unknown_attempts": 0
+              "unknown_attempts": 0,
+              "unpriced_starts": 0
             },
             "coverage": {
               "actors_observed": 1,
@@ -4963,7 +4965,8 @@
               "attempts": [],
               "known_final_usd": 0.0,
               "total_usd": null,
-              "unknown_attempts": 0
+              "unknown_attempts": 0,
+              "unpriced_starts": 0
             },
             "coverage": {
               "actors_observed": 1,
@@ -6099,7 +6102,8 @@
               "attempts": [],
               "known_final_usd": 0.0,
               "total_usd": null,
-              "unknown_attempts": 0
+              "unknown_attempts": 0,
+              "unpriced_starts": 0
             },
             "coverage": {
               "actors_observed": 1,
@@ -7007,7 +7011,8 @@
               "attempts": [],
               "known_final_usd": 0.0,
               "total_usd": null,
-              "unknown_attempts": 0
+              "unknown_attempts": 0,
+              "unpriced_starts": 0
             },
             "coverage": {
               "actors_observed": 1,
