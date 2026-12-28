@@ -366,7 +366,9 @@ def _hold_writer(holders: Dict[tuple, Set[str]], item: Any, folder: str) -> None
 
 def add_chosen_root(holders: Dict[tuple, Set[str]], task: dict, rebuild_on: set[str]) -> bool:
     """Extend this Q hold's projection after a leasable root was chosen. Its folder was free under every
-    alias, so no queued tree loses its turn. A child or a tree with other claims needs a fresh projection."""
+    alias, so no queued tree loses its turn. A writing child or a tree with other claims needs a fresh projection."""
+    if _reads_only(task):
+        return True  # neither holds a folder nor makes a sleeping tree a writer
     tree = _tree(task)
     if not _is_lane_occupant(task) or tree in rebuild_on:
         return False

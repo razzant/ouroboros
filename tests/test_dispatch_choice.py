@@ -342,6 +342,7 @@ def test_rejected_prefix_does_not_restart_the_queue_walk_per_screen(assigning, m
 @pytest.mark.parametrize("prefix, paired, preview", [
     pytest.param(128, False, False, id="128"), pytest.param(512, False, False, id="512"),
     pytest.param(512, True, False, id="paired"), pytest.param(512, True, True, id="paired-preview"),
+    pytest.param(128, "reader", False, id="read-only-helpers"),
 ])
 def test_busy_schedule_table_does_not_rebuild_lanes_per_deferred_root(assigning, monkeypatch, prefix, paired, preview):
     """A later writer passes screening but cannot take the deferred root's folder or delay the helper."""
@@ -359,7 +360,10 @@ def test_busy_schedule_table_does_not_rebuild_lanes_per_deferred_root(assigning,
     for i in range(prefix):
         folder = dict(workspace_mode="external", workspace_root=str(assigning.root / f"folder-{i}"))
         waiting.append(task(f"root-{i}", metadata={"schedule_id": f"s-{i}"}, **folder))
-        if paired:
+        if paired == "reader":
+            waiting.append(task(f"reader-{i}", metadata={"schedule_id": f"r-{i}"}, delegation_role="subagent",
+                                parent_task_id="owner", root_task_id="owner", depth=1, tool_profile="local_readonly_subagent"))
+        elif paired:
             waiting.append(task(f"writer-{i}", **folder))
     child = task("helper", delegation_role="subagent", root_task_id="owner", parent_task_id="owner", depth=1)
     pending = CountingPending([*waiting, child])
@@ -620,6 +624,40 @@ def test_late_busy_batch_cannot_replace_the_sleep_grant_read_for_repair(assignin
     assert ("sleeper" in dispatch_choice._ADMITTED) == (not stale)
     if not stale:
         assert dispatch_choice.choose(queue, 100) == [sleeper]
+
+
+@pytest.mark.parametrize("prefix", [46, 47])
+def test_unreadable_actor_does_not_reserve_a_child_place_across_batches(assigning, monkeypatch, prefix):
+    from ouroboros import cancel_intents, config, store, store_hot_facts
+    from supervisor import worker_assignment
+
+    monkeypatch.setattr(worker_assignment, "_PAID_AT_LIMIT", {"blocked": False})  # funded on another drive
+    monkeypatch.setattr(config, "get_max_active_subagents_per_root", lambda: 1)
+    monkeypatch.setattr(cancel_intents, "_validated_single_cancel_target", lambda drive, root: "owner")
+    actor, busy = assigning.root / "actor", assigning.root / "busy"
+    assigning.meta["task"]["budget_drive_root"] = str(actor)
+    fields = dict(delegation_role="subagent", root_task_id="owner", parent_task_id="owner", depth=1)
+    selection = {"selected_by": "owner"}
+    blocked = task("blocked", budget_drive_root=str(busy), _resume_selection=selection, **fields)
+    free = task("free", **fields)
+    workers.PENDING.extend([*(task(f"held-{i}") for i in range(prefix)), blocked, free])
+    monkeypatch.setattr(dispatch_choice, "_own_refusal",
+                        lambda q, row, held: "schedule_control" if row["id"].startswith("held-") else "")
+    read = store_hot_facts.read_ahead
+
+    def mixed(requests):
+        errors = {busy: "contention", actor: "uninspectable"}
+        return {**read([(d, t) for d, t in requests if d not in errors]),
+                **{(str(d), t): store.StoreBusy("failed", reason=errors[d]) for d, t in requests if d in errors}}
+
+    monkeypatch.setattr(store_hot_facts, "read_ahead", mixed)
+    decide = Mock(wraps=dispatch_choice._decide)
+    monkeypatch.setattr(dispatch_choice, "_decide", decide)
+    choice = dispatch_choice.choose(queue, 100)
+    decisions = [args[3]["refused"].get(id(blocked)) for args, _ in decide.call_args_list if blocked in args[1]]
+    assert decisions == ["unreadable"]
+    assert choice == [free]
+    assert blocked["_resume_selection"] is selection
 
 
 def test_screening_never_chases_arrivals_past_the_initial_queue(assigning, monkeypatch):

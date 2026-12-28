@@ -777,6 +777,10 @@ def _screen_window(queue, collected, limit, unseen, schedules, failed, min_batch
     for start in range(0, len(rows), size):
         batch = rows[start:start + size]
         part = _screen(queue, batch, [] if start else undecided, plans, schedules, failed)
+        # A busy launch store cannot turn an unreadable selection in another store into demand.
+        for key, reason in part["refused"].items():
+            if reason == "deferred" and screened.get("refused", {}).get(key) == "unreadable":
+                part["refused"][key] = "unreadable"
         for key, values in part.items():
             screened.setdefault(key, {}).update(values)
         end = start + size

@@ -87,8 +87,7 @@ def agent_restart_holds(task: dict) -> bool:
     from supervisor import queue, task_admission
 
     allowed = _AGENT_RESTART.get("started") or {}
-    governing = task_admission.governing_continuation(task)
-    if governing:
+    if governing := task_admission.governing_continuation(task):
         try:
             with acquisition_budget(0):
                 root_path = task.get("budget_drive_root") or queue.DRIVE_ROOT
@@ -105,8 +104,7 @@ def agent_restart_holds(task: dict) -> bool:
     rows = {str(row.get("id") or ""): row for row in queue.PENDING}
     rows.update({tid: meta.get("task") or {} for tid, meta in queue.RUNNING.items()})
     seen = set()
-    while task and str(task.get("id") or "") not in seen:
-        tid = str(task.get("id") or "")
+    while task and (tid := str(task.get("id") or "")) not in seen:
         if allowed.get(tid) == root:
             return False
         seen.add(tid)
