@@ -5,7 +5,7 @@ import { sendingTimeZone } from './client_surface.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { escapeHtmlAttr } from './ui_primitives.js';
 import { fmt, translateString } from './i18n.js';
-import { CODECS, GUARDED_WRITERS, HIDDEN_WHEN, WRITERS, bindSettingRows, paintWithRow, readSettings, settingsRow, settingsSnapshot, shownToken } from './settings_controls.js';
+import { CODECS, GUARDED_WRITERS, HIDDEN_WHEN, WRITERS, bindSettingRows, inTurn, paintWithRow, readSettings, settingsRow, settingsSnapshot, shownToken } from './settings_controls.js';
 import { rowById, rowsOf } from './settings_rows.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { statusMarkHtml } from './status_mark.js';
@@ -735,7 +735,10 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     function toMonthRow({ reveal = false } = {}) {
         const field = budgetCard.querySelector(`#setting-${MONTH_KEY}`);
         if (reveal || field.getClientRects().length) field.closest('[data-setting-row]').scrollIntoView?.({ block: 'center' });
+        // The row is held while its own save is out: the keyboard comes when it can stand there, unless it has gone elsewhere.
+        const stand = () => { const at = document.activeElement; if (!at || at === document.body) field.focus({ preventScroll: true }); };
         field.focus({ preventScroll: true });
+        void inTurn(MONTH_KEY, stand);
     }
     /** Shows the level that stands now and reads what it needs. One page becoming two, or two one, takes a keyboard left in what
      *  went to the same limit in what came; a level turned by its door leaves focus and scroll to that door (cost_levels.js). */

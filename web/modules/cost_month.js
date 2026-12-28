@@ -137,7 +137,8 @@ function cellHtml({ day, n, kind, words, share, value, unit }) {
     const inside = `<b>${n}</b><span>${esc(words)}</span>`;
     if (!['spent', 'today', 'out'].includes(kind)) return `<div class="costs-day" data-row-key="${day}" data-kind="${kind}" style="${start}">${inside}</div>`;
     const label = kind !== 'spent' ? fmt('{date}, today', { date }) : value === null ? fmt('{date}, no price known', { date }) : fmt('{date}, {amount}', { date, amount: money(value, unit) });
-    return `<button type="button" class="costs-day" data-row-key="${day}" data-day="${day}" data-kind="${kind}"${kind === 'spent' && share < 0.42 ? ' data-low' : ''}`
+    // A day that begins to be pressed is another element, not the same one with a button's attributes: its key says so.
+    return `<button type="button" class="costs-day" data-row-key="press:${day}" data-day="${day}" data-kind="${kind}"${kind === 'spent' && share < 0.42 ? ' data-low' : ''}`
         + ` style="${start}--share:${share.toFixed(3)}" aria-haspopup="dialog" aria-label="${esc(label)}">${kind === 'spent' ? '<i aria-hidden="true"></i>' : ''}${inside}</button>`;
 }
 const lastDayHtml = ({ day, n, value, unit, share }) => `<button type="button" class="costs-last-day" data-row-key="${day}" data-day="${day}" aria-haspopup="dialog">`
@@ -269,7 +270,7 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
         turnField(nodeOf(event), false);
     });
     // The act beside an open field is pressed before the field is left, which would take it away under the press.
-    host.addEventListener('pointerdown', (event) => { if (event.target?.closest?.('[data-costs-lift]')) event.preventDefault(); });
+    host.addEventListener('mousedown', (event) => { if (event.target?.closest?.('[data-costs-lift]')) event.preventDefault(); });
 
     /* The month. */
     const facts = () => word.facts || views.get('')?.now || null;

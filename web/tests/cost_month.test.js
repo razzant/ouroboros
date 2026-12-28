@@ -131,6 +131,8 @@ test('under a monthly limit the page opens on the month and asks for its own vie
     assert.deepEqual([page.text('[data-costs-figure]'), page.text('[data-costs-of]'), page.now(MONTH).textContent, page.text('[data-costs-name]')], ['$12,200', 'left of', '$40,000', 'December']);
     assert.deepEqual([page.text('[data-costs-mind]'), page.text('[data-costs-mind-spent]'), page.now(MIND).textContent], ['Awake, $177 left now', '$123 of', '$300']);
     assert.equal(page.at('[data-costs-days]').children.length, 31);
+    assert.deepEqual(page.at('[data-costs-days]').children.slice(0, 6).map((day) => day.tagName), ['button', 'div', 'button', 'button', 'button', 'div'],
+        'the days drawn before their sums were known are buttons once they can be pressed');
     assert.match(page.at('[data-costs-days]').children[0].getAttribute('style'), /--day-start:2;/, 'December 2026 begins on a Tuesday');
     assert.equal(page.text('[data-costs-note]'), '3 calls without a price.');
     await page.poll();
