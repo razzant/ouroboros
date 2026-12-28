@@ -1,5 +1,4 @@
-/** Skill forms and skill sources, pages of Extensions (docs/DESIGN.md "Settings"; extensions.js opens them, their old
- * Settings addresses lead there).
+/** Skill forms and skill sources, pages of Settings › Extensions (docs/DESIGN.md "Settings").
  *
  * `skill` lists the skills that registered a settings form, one door each; search lands on it by the names this
  * list had ("Extension Settings", under Advanced). `skill/<id>` is the form a skill registered (its reviewed,
@@ -330,7 +329,7 @@ const SKILL_READERS = new Set();
 
 /** The installed skills as the newest answer lists them, whichever surface read them. */
 export const installedSkills = () => skillsHeard.skills;
-/** Hear each newer answer; returns the disposer. */
+/** Hear each newer answer, whichever surface read it (`listener(data)`); returns the disposer. */
 export function onSkillsRead(listener) {
     SKILL_READERS.add(listener);
     return () => SKILL_READERS.delete(listener);
@@ -352,7 +351,7 @@ export async function readSkills({ signal } = {}) {
         if (!FORMS.has(skill)) FORMS.set(skill, { skill, name: String((known && skillTitle(known)) || skill), sections: [] });
         FORMS.get(skill).sections.push(section);
     }
-    SKILL_READERS.forEach((listener) => listener());
+    SKILL_READERS.forEach((listener) => listener(data));
     return data;
 }
 

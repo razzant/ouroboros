@@ -1769,7 +1769,7 @@ test('the row of a page Settings shows says what that page says, as its Dashboar
     const level = (path) => {
         state.settingsPath = path;
         settingsShows(path, 'opened');
-        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'settings' } }));
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     };
     const own = answer('costs');
     assert.equal(own, 'Unavailable', 'the home\'s own answer: no spend is known to this state');
@@ -2091,7 +2091,7 @@ test('the Updates row keeps the restart its page owes or asked for while Setting
     const level = (path) => {
         state.settingsPath = path;
         settingsShows(path, 'opened');
-        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'settings' } }));
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     };
     const pageSays = (phase) => dashboard.setTabAnswer('updates', updateReadingForDashboard(found, updateVerdict(found, phase), phase));
     const OFFER = '7.13.3 → 7.14.0', OWED = 'The update needs a restart that could not be requested automatically';
@@ -2188,7 +2188,7 @@ test('Consciousness turned off and on by its page beside either list: the row sa
     const level = async (path) => {
         state.settingsPath = path;
         settingsShows(path, 'opened');
-        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'settings' } }));
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
         await settle();
     };
     await level('consciousness');

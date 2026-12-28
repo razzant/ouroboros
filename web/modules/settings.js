@@ -370,7 +370,7 @@ export function initSettings(ctx = {}) {
                 const body = () => {
                     if (document.activeElement === opened.el) opened.el.firstElementChild?.focus({ preventScroll: true });
                 };
-                if (opened.own && !landLivePages(opened.el, body)) body();
+                if (isLivePage(opened.path) && !landLivePages(opened.el, body)) body();
             } else if (returned) {
                 const opener = typeof returned.opener === 'function' ? returned.opener() : returned.opener;
                 const to = visible(opener) ? opener

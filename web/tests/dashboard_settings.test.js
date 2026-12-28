@@ -1002,10 +1002,10 @@ test('returning to a Settings level preserves its history entry, including a ref
                 } }) });
             sub.after(() => nav.destroy());
             const panel = new NodeStub('section'); mount.append(panel);
-            panel.innerHTML = renderPageHeader({ page: 'skills' }) + '<input data-setting-control>';
+            panel.innerHTML = renderPageHeader({ page: 'widgets' }) + '<input data-setting-control>';
             const off = bindPageBack({ layers, currentHeader: () => panel.querySelector('.app-page-header'), doc: document, win: window });
             sub.after(off);
-            await nav.go('skills', () => {});
+            await nav.go('widgets', () => {});
             returning = true;
             const field = panel.querySelector('input');
             field.blur = () => { order.push('blur'); document.activeElement = document.body; };

@@ -41,7 +41,7 @@ import { PAGE_ICONS, SHELL_ICONS, controlIcon, fluentIcon } from './page_icons.j
 import { openSkillsFor } from './place_sheet.js';
 import { onAutostartRead, readAutostart } from './settings_autostart.js';
 import { modelNeedsRead, onSettingsRead, settingsReadMessage, settingsReadSnapshot, settingsSnapshot } from './settings_controls.js';
-import { readSkills, skillForms } from './settings_extension_forms.js';
+import { onSkillsRead, readSkills, skillForms } from './settings_extension_forms.js';
 import { isDoorId, leadsToRoom, settingsDoorName, settingsPageFor, settingsParent, settingsRoot } from './settings_pages.js';
 import { installedPackage, policyValueLabel } from './settings_policy.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS, SEARCH_DOORS } from './settings_rows.js';
@@ -474,6 +474,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     facts.modelSources = heldModelSources();
     seenFacts = facts;
     let current = '';
+    let beside = '';  // the page on top beside the list
     let needs = [];
     let shownQuery = '';
     let shownPackage = false;  // the same query can lead to different rows after a read or a restart
@@ -666,6 +667,9 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         if (name === 'tools') return READS.tools();
         // The shared reader publishes both the accepted answer and the latest failure, whoever requested it.
         if (name === 'settings') return READS.settings().catch(() => {});
+        // Skills, Browse, Sources and the page with their rows read the installed skills themselves: beside them the list
+        // hears that one answer (onSkillsRead below).
+        if (name === 'skills' && beside.split('/')[0] === 'extensions') return null;
         const flight = flights.get(name);
         if (flight) { flight.again = true; return flight.done; }
         const mine = { controller: new AbortController(), again: false };
@@ -826,6 +830,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     // The host's answers about its startup entry (settings_autostart.js) and the page's speech engines are followed as
     // they change, whoever asked: the row beside a page says what that page has just learned.
     const offs = [getContributions().onLifecycle(() => renew(['skills'])),
+        onSkillsRead((data) => { facts.skills = data; if (!hidden) paintSoon(); }),
         onAutostartRead((snapshot) => { facts.autostart = snapshot; if (!hidden) paintSoon(); }),
         getSpeech().onChange(() => { if (!hidden) { readDevice(); paintSoon(); } }),
         ...['update_status_ready', 'update_progress_changed'].map((type) => ctx.ws?.on?.(type, () => renew(['update']))),
@@ -857,6 +862,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         // The row of the page that is open: of the open levels (top first), the first whose page the list has a row for.
         mark(paths) {
             const heads = [paths].flat().map(settingsRoot);
+            beside = String([paths].flat()[0] || '');
             current = heads.find((head) => HOME_ROWS.some((row) => row.to === head)) ?? heads[0] ?? '';
             paintRows();
         },

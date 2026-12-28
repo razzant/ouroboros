@@ -30,6 +30,7 @@ import { grantItemLabel, manifestUnread, nameMatch, opensDetail, plural, popular
 import { runSkillPublishFlow } from './skill_publish_flow.js';
 import { installedTime, modalSurfaces } from './ui_helpers.js';
 import { readConnectedServers } from './mcp_settings.js';
+import { readSkills } from './settings_extension_forms.js';
 import { applyStandingSnapshot, handleStandingToggle } from './skill_standing_tools.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
@@ -380,7 +381,7 @@ async function postWithFeedback(url, body) {
 }
 
 async function fetchSkills(signal) {
-    const extResp = await apiClient.extensions({ signal });
+    const extResp = await readSkills({ signal });  // the list, the forms' titles and search hear the same answer
     if (!Array.isArray(extResp?.skills)) throw new Error(tx('Installed skills response is unavailable.'));
     return { skills: extResp.skills, live: extResp.live || {}, deployment: extResp.deployment || null };
 }

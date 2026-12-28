@@ -1,4 +1,4 @@
-// Extensions › MCP servers and Settings › Models (docs/DESIGN.md "Settings"), against a fake settings server that answers
+// Settings › Extensions › MCP servers and Settings › Models (docs/DESIGN.md "Settings"), against a fake settings server that answers
 // like the real one (`changes` with a token per key, `_meta.effects`, `_meta.tokens`, a 409 for a stale list).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -282,13 +282,13 @@ for (const [flag, on, kept = on] of [[true, true], [undefined, false], [false, f
 }
 
 test('a server\'s page is drawn again only while it is the page on screen: a read that lands after it was left or covered draws nothing', async (t) => {
-    let top = 'tools/files';  // the page Extensions shows on top, '' while another place is shown
+    let top = 'tools/files';  // the page Settings shows on top, '' while another place is shown
     const page = await open(t, 'tools/files', { onScreen: (path) => top === path });
     const card = () => page.container.querySelector('[data-mcp-card]');
     const name = () => card().querySelectorAll('[data-mcp-field]').find((node) => node.dataset.mcpField === 'name').getAttribute('value');
     assert.equal(name(), 'Files');
     const real = page.routes.get('/api/settings');
-    const shown = async () => { page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/files', place: 'skills' } })); await settle(); };
+    const shown = async () => { page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/files' } })); await settle(); };
     const late = async (away) => {
         const held = deferred();
         page.routes.set('/api/settings', async (url, init = {}) => { if (!init.method) await held.promise; return real(url, init); });
@@ -323,7 +323,7 @@ test('an open MCP editor keeps its live client ID control across a neighbouring 
     let top = path;
     const page = await open(t, path, { onScreen: (candidate) => candidate === top });
     const markShown = async () => {
-        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } }));
+        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
         await settle();
     };
     const list = new NodeStub();
@@ -441,7 +441,7 @@ test('removing a neighbouring MCP row keeps the open server’s public client ID
 
     page.server.values.MCP_SERVERS.shift();
     page.server.tokens.MCP_SERVERS = 1;
-    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } }));
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     await settle();
     assert.equal(card().dataset.mcpIndex, '0', 'the editor is rendered and bound at its current slot');
     assert.equal(card().dataset.entryId, 'notes');
@@ -5617,7 +5617,7 @@ for (const endpoint of ['/api/settings', '/api/mcp/status']) test(`503 from ${en
     const retry = page.container.querySelector('[data-mcp-status-retry]');
 
     page.routes.set(endpoint, () => response({}, 503));
-    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } }));
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     await settle();
     const issue = endpoint === '/api/settings' ? 'The MCP server settings could not be read.' : 'MCP status unavailable';
     assert.deepEqual([state.textContent, retry.hidden, finish.hidden], [issue, false, true]);
@@ -5683,7 +5683,7 @@ test('a server\'s sign-in says its state: signed in keeps Sign in again beside S
     // Switched off, its sign-in waits and says why; nothing to press.
     page.server.values.MCP_SERVERS[0].enabled = false;
     page.server.tokens.MCP_SERVERS = (page.server.tokens.MCP_SERVERS || 0) + 1;
-    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } }));
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     await settle();
     await show({ enabled: false, sign_in: { state: 'sign_in_required', reason: 'expired' } });
     assert.deepEqual(view(), { fact: 'Sign-in needed: the sign-in expired', actions: [['complete', 'Finish sign-in']], details: true,
@@ -5912,7 +5912,7 @@ test('what a sign-in step answered stays in its slot this visit when the status 
     assert.equal(page.container.querySelector('[data-mcp-field="command"]')?.getAttribute('value'), 'fixture-shelf');
     assert.deepEqual(seen(), ['Earlier request: The sign-in finished. Listing failed. The previous tool list was kept.', 'warn', false, false]);
     // The next visit starts without it.
-    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive', place: 'skills' } }));
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive' } }));
     await settle();
     assert.deepEqual([line()._text || '', line().hidden], ['', true]);
     assert.deepEqual(page.server.posts, []);
@@ -5961,7 +5961,7 @@ for (const duplicates of [false, true]) {
             ['Earlier request: The connection or its access changed while it was listing, so that list was set aside.', false],
         ]);
         assert.ok(page.container.querySelector('[data-mcp-to-list]'));
-        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive', place: 'skills' } }));
+        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive' } }));
         await settle();
         assert.deepEqual(lines().map(node => [node._text || '', node.hidden]), [['', true], ['', true]]);
     });
@@ -6011,7 +6011,7 @@ function shellOf(page) {
     page.ctx.onScreen = (path) => path === shell.top && !shell.hidden;
     shell.show = async (passive = true) => {
         shell.hidden = false;
-        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: shell.top, place: 'skills', passive } }));
+        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: shell.top, passive } }));
         await settle();
     };
     return shell;
@@ -6969,7 +6969,7 @@ test('returning to the same mounted page retires both progress and late answers,
         await settle();
         assert.deepEqual(sent, ['sign-in', 'refresh', 'test']);
         assert.ok(lines().every(Boolean));
-        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive', place: 'skills' } }));
+        page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive' } }));
         await settle();
         assert.deepEqual(lines(), ['', '', '']);
     } finally { responseGate.resolve(); await Promise.all([first, second, third]); await settle(); }
@@ -7160,7 +7160,7 @@ test('a server that stopped leads its page with the cause and Reconnect: one que
     await refreshStatus();
     assert.deepEqual(says(), ['Stopped · the server could not be reached or refused the call', 'warn', 'Reconnect', '']);
     page.routes.set('/api/mcp/status', statusOfArchive(healthyRow));
-    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } }));
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
     await settle();
     assert.match(says()[0], /^4 tools · listed/);
     assert.deepEqual([says()[2], sent.length, page.server.posts], ['', 4, []]);
@@ -7226,7 +7226,7 @@ test('an answer to Reconnect says nothing of another server saved under that ID 
     assert.match(words(), /^4 tools · listed/, 'its own state, and no word of an answer it did not give');
     page.routes.set('/api/mcp/status', statusOfArchive(stoppedRow));
     await refreshStatus();
-    await pressed(async () => { page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } })); await settle(); });
+    await pressed(async () => { page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } })); await settle(); });
     assert.match(words(), /^4 tools · listed/, 'the visit that asked is over');
 });
 
@@ -7263,7 +7263,7 @@ test('the lead offers a sign-in only from reads made for this visit, and a press
     assert.deepEqual([act.textContent, act.hidden], ['Sign in again', false]);
     const good = page.routes.get('/api/mcp/status');
     page.routes.set('/api/mcp/status', async () => { await status.promise; return good(); });
-    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive', place: 'skills' } }));
+    page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/archive' } }));
     await settle();
     assert.equal(act.hidden, true, 'while the page is checked anew no old sign-in is offered');
     status.resolve();
@@ -7328,7 +7328,7 @@ test('a sign-in\'s or a Refresh\'s words: what its status offered goes with that
         await settle();
     };
     const refresh = async () => { await page.container.querySelector('[data-mcp-refresh]').fire('click'); await settle(); };
-    const shown = async () => { page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path, place: 'skills' } })); await settle(); };
+    const shown = async () => { page.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } })); await settle(); };
 
     await finish();
     assert.equal(receipt(), said);

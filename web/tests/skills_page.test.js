@@ -14,10 +14,11 @@ import { settle, Stub, world } from './helpers/settings_dom.js';
 import { countedFilterFaults } from './helpers/shared_parts.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
 import { overlayPage } from './helpers/overlay_page.js';
+import { mountSkillPages } from './helpers/skill_pages.js';
 import { fmt, pendingMisses, tx } from '../modules/i18n.js';
 
 import {
-    buildHealPrompt, carryAnsweredFailures, destinationFromChoice, inFlightCount, initSkills, installedFilterCounts, lifecycleEventsFromQueue,
+    buildHealPrompt, carryAnsweredFailures, destinationFromChoice, inFlightCount, installedFilterCounts, lifecycleEventsFromQueue,
     listedReadyOn, matchesInstalledFilter, mergeLifecycleEvents, publishDestinations, readAnsweredFailures, tickFailures,
     updateAllCandidates, skillsViewsTemplate, visibleJobIds, writeAnsweredFailures,
     SKILLS_ACTIONS,
@@ -28,26 +29,26 @@ const SOURCES = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/skill_sour
 const rows = () => structuredClone(LISTING.skills);
 const byName = (name) => rows().find((skill) => skill.name === name);
 
-test('search and chips stay above the one scroller; the views\' actions belong to the band', () => {
-    const page = new Stub('div');
-    page.innerHTML = skillsViewsTemplate();
-    const scroll = page.querySelector('.skills-scroll');
-    for (const selector of ['#skills-pane-installed', '#skills-pane-browse', '#skills-pane-sources']) {
-        assert.ok(scroll.contains(page.querySelector(selector)), selector);
+test('each skill page is a page of Settings with its own address: its search and chips stay above its own scroller, the actions belong to the band', () => {
+    const drawn = new Stub('div');
+    drawn.innerHTML = skillsViewsTemplate();
+    const pages = drawn.children.map((page) => [page.dataset.settingsPage, page.getAttribute('aria-label'), page.hidden, page.querySelectorAll('.scroll-fade-y').length]);
+    assert.deepEqual(pages, [['extensions/skills', 'Skills', true, 1], ['extensions/browse', 'Browse', true, 1], ['extensions/sources', 'Sources', true, 1]]);
+    for (const [at, pane, ...chromes] of [[0, 'skills-pane-installed', 'skills-installed-search', 'skills-installed-filters'], [1, 'skills-pane-browse', 'skills-browse-chrome'], [2, 'skills-pane-sources']]) {
+        const page = drawn.children[at], scroll = page.querySelector('.skills-scroll');
+        assert.ok(scroll.contains(page.querySelector(`#${pane}`)), pane);
+        for (const id of chromes) {
+            const chrome = page.querySelector(`#${id}`);
+            assert.ok(chrome, id);
+            assert.equal(scroll.contains(chrome), false, `${id} stays above the scroller`);
+        }
     }
-    // Each view's search row stands over the scroller, never inside it (skills.js: "each view's search
-    // row, then their one scroller").
-    for (const selector of ['#skills-installed-search', '#skills-installed-filters', '#skills-browse-chrome']) {
-        const chrome = page.querySelector(selector);
-        assert.ok(chrome, selector);
-        assert.equal(scroll.contains(chrome), false, `${selector} stays above the scroller`);
-    }
-    // Update all and Refresh are the band's end (extensions.js draws them there from SKILLS_ACTIONS);
-    // the views block keeps no action of its own, and no tab strip of the retired page survives.
+    // Update all and Refresh are the band's end (settings.js draws them there from SKILLS_ACTIONS);
+    // the pages keep no action of their own, and no tab strip of the retired page survives.
     assert.match(SKILLS_ACTIONS, /id="skills-update-all"/);
     assert.match(SKILLS_ACTIONS, /id="skills-refresh"/);
     for (const selector of ['#skills-update-all', '#skills-refresh', '.skills-tabs']) {
-        assert.equal(page.querySelector(selector), null, `${selector} is not part of the views`);
+        assert.equal(drawn.querySelector(selector), null, `${selector} is not part of the pages`);
     }
 });
 
@@ -83,7 +84,7 @@ test('Update counts trusted candidates briefly in the band and keeps the full sc
     const context = vm.createContext({ snapshot: { rawSkills: true }, projected: () => [], paintFilters() {},
         updateAllCandidates: () => Array.from({ length: context.count }), cache: {}, activeTab: 'installed',
         updateAllBtn: button, document: { getElementById: () => null }, lifecycleEventsFromQueue: () => [], inFlightCount: () => 0,
-        section: { paintAnswers() {} } });
+        paintExtensions() {} });
     vm.runInContext(source.match(/    function paintChrome\(\) \{[\s\S]+?\n    \}/)[0], context);
     for (const count of [4, 0]) {
         context.count = count; context.paintChrome();
@@ -93,12 +94,12 @@ test('Update counts trusted candidates briefly in the band and keeps the full sc
     }
 });
 
-test('a skill opens Widgets as a jump; another view is the section\'s page, never a private tab', async () => {
+test('a skill opens Widgets as a jump; what it needs in Settings and Browse open over its card, with Back to the control that was pressed', async () => {
     const source = readFileSync(new URL('../modules/skills.js', import.meta.url), 'utf8');
     const shown = [], gone = [];
     const opener = {};
     const context = vm.createContext({ ctx: { showPage: (...args) => shown.push(args) }, activeTab: 'installed', visible: true,
-        section: { async open(view, options) { gone.push([view, options.opener]); context.activeTab = view; return true; } },
+        go: (path, { row = '', opener, view = '' }) => { gone.push([path, row, view, opener]); },
         browse: { searchFor: (name) => gone.push(['search', name]) } });
     vm.runInContext(source.match(/    async function runInstalledAction\([\s\S]+?\n    \}/)[0], context);
     await context.runInstalledAction('example', 'open_widgets');
@@ -107,7 +108,13 @@ test('a skill opens Widgets as a jump; another view is the section\'s page, neve
     assert.equal(shown[1][0], 'widgets');
     assert.equal(shown[1][1].opener, opener, 'the sheet hands the same jump its underlying Browse control');
     await context.runInstalledAction('example', 'find_in_browse', { node: opener });
-    assert.deepEqual(gone, [['browse', opener], ['search', 'example']], 'Find in Browse jumps from its pressed action');
+    assert.deepEqual(gone.splice(0), [['extensions/browse', '', '', opener], ['search', 'example']]);
+    // A menu's item is gone by then: its menu's button takes the focus back.
+    const trigger = {}, item = { closest: () => ({ querySelector: () => trigger }) }, button = { closest: () => null };
+    await context.runInstalledAction('example', 'open_secrets', { node: button, keys: 'DEMO_KEY, OTHER' });
+    await context.runInstalledAction('example', 'open_reviewers', { node: item });
+    await context.runInstalledAction('example', 'open_engines', { node: item });
+    assert.deepEqual(gone, [['accounts', 'DEMO_KEY', '', button], ['agents', '', 'reviewers', trigger], ['engines', '', '', trigger]]);
 });
 
 test('the page polls while a review of a skill runs, by the review\'s own facts, never by its chip\'s words', () => {
@@ -573,7 +580,7 @@ test('the filter strip counts facts of the loaded list', () => {
     assert.equal(matchesInstalledFilter({ name: 'v', lifecycle_virtual: true, enabled: false }, 'off'), false);
 });
 
-test('Sources Publish one filters the retained Installed cards even while the refresh is pending and if it fails', async (t) => {
+test('Sources Publish one opens Skills on the retained cards, filtered even while the refresh is pending and if it fails; Back is Sources, on the control pressed', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
     const initial = reply({ skills: [
@@ -586,7 +593,7 @@ test('Sources Publish one filters the retained Installed cards even while the re
     env.routes.set('/api/skills/lifecycle-queue', reply({ events: [] }));
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
     env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         const { document } = env;
         document.getElementById('skills-installed-search').value = '';
@@ -599,9 +606,8 @@ test('Sources Publish one filters the retained Installed cards even while the re
         await settle(); // Let optional facts arrive before the first list; this fixture does not model template enrichment.
         finish(initial);
         await settle();
-        const answer = document.getElementById('page-skills').querySelector('[data-extensions-open="installed"]')
-            .querySelector('[data-extensions-answer]');
-        const good = answer.textContent;
+        const answer = () => controls.page.querySelector('[data-extensions-open="extensions/skills"]').querySelector('[data-extensions-answer]').textContent;
+        const good = answer();
         assert.match(good, /^2 installed/);
         const local = list.querySelector('[data-skill="local-example"]');
         const downloaded = list.querySelector('[data-skill="downloaded-example"]');
@@ -613,10 +619,10 @@ test('Sources Publish one filters the retained Installed cards even while the re
         finish = undefined;
         let finishState;
         env.routes.set('/api/state', () => new Promise(resolve => { finishState = resolve; }));
-        const pane = document.getElementById('skills-pane-sources');
-        await pane.fire('click', { target: pane.querySelector('[data-source-action="made_here"]') });
+        const pane = document.getElementById('skills-pane-sources'), publish = pane.querySelector('[data-source-action="made_here"]');
+        await pane.fire('click', { target: publish });
         assert.equal(typeof finish, 'function', 'the fresh listing has started but has not answered');
-        assert.equal(document.getElementById('skills-pane-installed').hidden, false);
+        assert.equal(state.settingsPath, 'extensions/skills');
         assert.equal(document.getElementById('skills-installed-filters').querySelector('[data-installed-filter="made"]')
             .getAttribute('aria-pressed'), 'true');
         assert.equal(document.getElementById('skills-installed-filters').querySelector('[data-installed-filter="made"]')
@@ -633,7 +639,7 @@ test('Sources Publish one filters the retained Installed cards even while the re
         finishState(reply({ github_token_configured: false }));
         await settle();
         assert.match(document.getElementById('skills-status').textContent, /Showing the previous list/);
-        assert.equal(answer.textContent, `Last known: ${good}`);
+        assert.equal(answer(), `Last known: ${good}`);
         assert.equal(list.querySelector('[data-skill="local-example"]'), local);
         assert.equal(list.querySelector('[data-skill="downloaded-example"]'), downloaded);
         assert.equal(local.hidden, false);
@@ -643,7 +649,10 @@ test('Sources Publish one filters the retained Installed cards even while the re
         finish(reply({ skills: [] }));
         await retry;
         await settle();
-        assert.equal(answer.textContent, 'None yet');
+        assert.equal(answer(), 'None yet');
+        layers.back('escape');
+        await settle();
+        assert.deepEqual([state.settingsPath, document.activeElement === publish], ['extensions/sources', true]);
     } finally {
         controls.destroy();
     }
@@ -666,7 +675,7 @@ test('Find an installed skill finds a card by every name it is shown by: its own
     env.routes.set('/api/skills/lifecycle-queue', reply({ events: [] }));
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
     env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         const { document } = env;
         const search = document.getElementById('skills-installed-search');
@@ -700,7 +709,7 @@ test('Find an installed skill finds a card by every name it is shown by: its own
     }
 });
 
-test('Sources arrival and Refresh use one authoritative list for both the rail and page', async (t) => {
+test('Sources arrival and Refresh use one authoritative list for both its row and page', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
     const reads = [];
@@ -712,11 +721,10 @@ test('Sources arrival and Refresh use one authoritative list for both the rail a
     env.routes.set('/api/skill-catalog', catalog);
     let finishCatalog;
     env.routes.set('/api/skill-catalog?refresh=1', () => new Promise(resolve => { finishCatalog = resolve; }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         env.document.getElementById('skills-installed-search').value = '';
-        const page = env.document.getElementById('page-skills');
-        const answer = page.querySelector('[data-extensions-open="sources"]').querySelector('[data-extensions-answer]');
+        const answer = () => controls.page.querySelector('[data-extensions-open="extensions/sources"]').querySelector('[data-extensions-answer]').textContent;
         const pane = env.document.getElementById('skills-pane-sources');
         const refresh = env.document.getElementById('skills-refresh');
         const status = () => pane.querySelector('.skills-sources-id')?.textContent || '';
@@ -725,10 +733,10 @@ test('Sources arrival and Refresh use one authoritative list for both the rail a
         await controls.open('sources');
         await settle();
         assert.equal(reads.length, 1, 'the arriving page and place share one request');
-        assert.equal(answer.textContent, '');
+        assert.equal(answer(), '');
         assert.doesNotMatch(status(), /0 sources/);
         await settleRead(reads[0], fail);
-        assert.equal(answer.textContent, 'Could not read');
+        assert.equal(answer(), 'Could not read');
         assert.match(status(), /couldn’t be read:/);
         assert.equal(reads.length, 1, 'a first-start check does not retry a failed arrival');
 
@@ -740,11 +748,11 @@ test('Sources arrival and Refresh use one authoritative list for both the rail a
         await settle();
         assert.equal(reads.length, 3, 'an explicit Refresh supersedes the arrival read');
         await settleRead(reads[2], reply({ sources: [{ id: 'one', kind: 'git', name: 'Fresh list' }] }));
-        assert.equal(answer.textContent, '1 connected');
+        assert.equal(answer(), '1 connected');
         assert.match(status(), /1 source connected/);
         assert.match(pane.querySelector('[data-source-row="one"]').textContent, /Fresh list/);
         await settleRead(reads[1], fail);
-        assert.equal(answer.textContent, '1 connected');
+        assert.equal(answer(), '1 connected');
         assert.match(status(), /1 source connected/, 'an obsolete failure cannot repaint the view, even with catalog health pending');
         finishCatalog(catalog);
         await pending;
@@ -753,7 +761,7 @@ test('Sources arrival and Refresh use one authoritative list for both the rail a
         await settle();
         assert.equal(reads.length, 4);
         await settleRead(reads[3], fail);
-        assert.equal(answer.textContent, 'Last known: 1 connected');
+        assert.equal(answer(), 'Last known: 1 connected');
         assert.match(status(), /couldn’t be read:/);
         assert.match(pane.querySelector('[data-source-row="one"]').textContent, /Fresh list/);
         finishCatalog(catalog);
@@ -764,61 +772,64 @@ test('Sources arrival and Refresh use one authoritative list for both the rail a
     }
 });
 
-test('the tab shown again and the socket reopened are each read once, for the list of pages and the open view together', async (t) => {
-    const { env, state, layers, showPage } = world(t);
-    const reply = (body) => ({ ok: true, status: 200, json: async () => body });
-    env.routes.set('/api/extensions', reply({ skills: [] }));
-    env.routes.set('/api/state', reply({ github_token_configured: false }));
-    env.routes.set('/api/skills/lifecycle-queue', reply({ events: [] }));
-    env.routes.set('/api/skill-sources', reply({ sources: [] }));
-    env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    // As with the real socket, the section and the views hear the same event object, in registration order.
-    const heard = new Map();
-    const ws = { ...env.ws, on(type, fn) {
-        if (!heard.has(type)) heard.set(type, new Set());
-        heard.get(type).add(fn);
-        return () => heard.get(type).delete(fn);
-    } };
-    const emit = (type, event = {}) => [...(heard.get(type) || [])].forEach((fn) => fn(event));
-    const controls = initSkills({ state, layers, showPage, ws });
-    try {
-        const { document } = env;
-        document.getElementById('skills-installed-search').value = '';
-        document.getElementById('page-skills').querySelector('.section-rail').getClientRects = () => [{}];  // beside the view
-        await controls.open('installed');
-        const listings = () => env.calls.filter((url) => url === '/api/extensions').length;
-        // Past the 300 ms a hint waits for its one read, and that read's answer.
-        const quiet = async () => { await settle(); await new Promise((resolve) => setTimeout(resolve, 400)); await settle(); };
-        await quiet();
-        const arrived = listings();
-        assert.ok(arrived >= 1, 'the arriving view read the listing');
+for (const [on, address, list] of [['a skill page', 'installed', false], ['the page with their rows', 'extensions', false], ['a skill page beside Settings\' list', 'installed', true]]) {
+    test(`the tab shown again and the socket reopened are each read once: ${on}`, async (t) => {
+        const { env, state, layers, showPage } = world(t);
+        const reply = (body) => ({ ok: true, status: 200, json: async () => body });
+        env.routes.set('/api/extensions', reply({ skills: [{ name: 'one' }, { name: 'two' }] }));
+        env.routes.set('/api/state', reply({ github_token_configured: false }));
+        env.routes.set('/api/skills/lifecycle-queue', reply({ events: [] }));
+        env.routes.set('/api/skill-sources', reply({ sources: [] }));
+        env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
+        // As with the real socket, Settings and the views hear the same event object, in registration order.
+        const heard = new Map();
+        const ws = { ...env.ws, on(type, fn) {
+            if (!heard.has(type)) heard.set(type, new Set());
+            heard.get(type).add(fn);
+            return () => heard.get(type).delete(fn);
+        } };
+        const emit = (type, event = {}) => [...(heard.get(type) || [])].forEach((fn) => fn(event));
+        const controls = mountSkillPages({ env, state, layers, showPage, ws, list });
+        try {
+            const { document } = env;
+            document.getElementById('skills-installed-search').value = '';
+            await controls.open(address);
+            const listings = () => env.calls.filter((url) => url === '/api/extensions').length;
+            // Past the 300 ms a hint waits for its one read, and that read's answer.
+            const quiet = async () => { await settle(); await new Promise((resolve) => setTimeout(resolve, 400)); await settle(); };
+            await quiet();
+            const arrived = listings();
+            assert.equal(arrived, 1, 'one read as it opens');
+            const row = controls.page.querySelector('[data-settings-open="extensions"]').querySelector('[data-settings-answer]').textContent;
+            if (list) assert.equal(row, '2 skills · No MCP servers', 'the list hears the page\'s read');
 
-        document.hidden = true;
-        document.dispatchEvent({ type: 'visibilitychange' });
-        await quiet();
-        assert.equal(listings(), arrived, 'a hidden tab reads nothing');
-        document.hidden = false;
-        document.dispatchEvent({ type: 'visibilitychange' });
-        await quiet();
-        assert.equal(listings(), arrived + 1, 'the return starts one read, not one for the rows and another for the hint');
+            document.hidden = true;
+            document.dispatchEvent({ type: 'visibilitychange' });
+            await quiet();
+            assert.equal(listings(), arrived, 'a hidden tab reads nothing');
+            document.hidden = false;
+            document.dispatchEvent({ type: 'visibilitychange' });
+            await quiet();
+            assert.equal(listings(), arrived + 1, 'the return starts one read, not one for the rows and another for the hint');
 
-        emit('open', { previouslyConnected: true });
-        await quiet();
-        assert.equal(listings(), arrived + 2, 'the reopened socket starts one read');
+            emit('open', { previouslyConnected: true });
+            await quiet();
+            assert.equal(listings(), arrived + 2, 'the reopened socket starts one read');
 
-        emit('extension_health_changed');
-        emit('extension_lifecycle', { action: 'enable', skill: 'example' });
-        await quiet();
-        assert.equal(listings(), arrived + 3, 'hints of one burst share a read');
+            emit('extension_health_changed');
+            emit('extension_lifecycle', { action: 'enable', skill: 'example' });
+            await quiet();
+            assert.equal(listings(), arrived + 3, 'hints of one burst share a read');
 
-        emit('extension_lifecycle', { skill: 'ouroboros', action: 'place_changed', data: { place_id: 'p-velm' } });
-        await quiet();
-        assert.equal(listings(), arrived + 3, 'a place notice reads no listing');
-    } finally {
-        env.document.hidden = false;
-        controls.destroy();
-    }
-});
+            emit('extension_lifecycle', { skill: 'ouroboros', action: 'place_changed', data: { place_id: 'p-velm' } });
+            await quiet();
+            assert.equal(listings(), arrived + 3, 'a place notice reads no listing');
+        } finally {
+            env.document.hidden = false;
+            controls.destroy();
+        }
+    });
+}
 
 // Browse through the real page: the test answers the place's shared reads. Observers don't deliver layout events.
 function browsePage(t) {
@@ -841,6 +852,8 @@ function browsePage(t) {
     const pane = () => document.getElementById('skills-pane-browse');
     const card = (id) => pane().querySelectorAll('.marketplace-card').find((node) => node.dataset.item === id);
     return { ...page, document, reply, card,
+        // The same answer a moment later: the board is drawn with the installed listing known (this fixture patches no card).
+        late: (body) => () => new Promise((resolve) => setImmediate(() => resolve(reply(body)))),
         says: (id) => card(id).querySelector('.skills-status-text').textContent,
         // A press as the page hears it: every listener from the pressed node up, the document's last.
         async press(node) {
@@ -858,7 +871,7 @@ function browsePage(t) {
 }
 
 test('Browse Update uses the card provenance and digest, including a cold listing without a detail link', async (t) => {
-    const { env, state, layers, showPage, document, reply, card, press, entry } = browsePage(t);
+    const { env, state, layers, showPage, document, reply, late, card, press, entry } = browsePage(t);
     const hub = { id: 'hub', name: 'Example hub', kind: 'hub', url: 'https://example.test/hub', trust: 'trusted' };
     const name = 'weather';
     const digest = 'a'.repeat(64);
@@ -867,12 +880,12 @@ test('Browse Update uses the card provenance and digest, including a cold listin
         source_key: 'git-a', catalog_id: null, content_hash: 'b'.repeat(64),
         install: { source: { id: 'hub', kind: 'hub' }, release: { version: '0.9.0' }, update_available: { digest, version: '1.0.0' } } };
     let row = listing;
-    env.routes.set('/api/skill-catalog', reply({ items: [candidate], sources: [hub], categories: [] }));
+    env.routes.set('/api/skill-catalog', late({ items: [candidate], sources: [hub], categories: [] }));
     env.routes.set('/api/skill-sources', reply({ sources: [hub] }));
     env.routes.set('/api/extensions', () => reply({ skills: [row] }));
     env.routes.set('/api/skill-catalog/item/hub/weather', () => new Promise(() => {}));
     env.routes.set('/api/skills/weather/update', reply({ ok: true }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const updates = () => env.calls.filter((path) => path === '/api/skills/weather/update').length;
     const action = (verb) => card(candidate.id).querySelector(`[data-browse-action="${verb}"]`);
     try {
@@ -901,19 +914,19 @@ test('Browse Update uses the card provenance and digest, including a cold listin
 });
 
 test('a ClawHub copy of unknown author is updated from the author whose card is pressed, once the person says so', async (t) => {
-    const { env, state, layers, showPage, document, reply, card, press, entry } = browsePage(t);
+    const { env, state, layers, showPage, document, reply, late, card, press, entry } = browsePage(t);
     const registry = { id: 'clawhub', name: 'ClawHub', kind: 'registry', trust: 'review' };
     const byAuthor = (author) => entry(registry, 'weather', { id: `clawhub/${author}/weather`, registry_slug: `${author}/weather`,
         source_key: 'registry-a', owner: author, digest: '' });
     const copy = { name: 'weather', version: '0.9.0', enabled: true, review_status: 'clean', source: 'clawhub', source_key: 'registry-a',
         registry_slug: 'weather', content_hash: 'b'.repeat(64),
         install: { source: { id: 'clawhub', kind: 'registry' }, base_known: true, modified: false, release: { version: '0.9.0' } } };
-    env.routes.set('/api/skill-catalog', reply({ items: [byAuthor('steipete'), byAuthor('thcjp')], sources: [registry], categories: [] }));
+    env.routes.set('/api/skill-catalog', late({ items: [byAuthor('steipete'), byAuthor('thcjp')], sources: [registry], categories: [] }));
     env.routes.set('/api/skill-sources', reply({ sources: [registry] }));
     env.routes.set('/api/extensions', () => reply({ skills: [copy] }));
     const sent = [];
     env.routes.set('/api/skills/weather/update', (_path, options) => { sent.push(JSON.parse(options.body)); return reply({ ok: true }); });
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         await controls.open('browse');
@@ -954,7 +967,7 @@ test('an installed skill\'s sheet is named as its card, before and after Browse 
         description: 'Balances of provider keys.', version: '1.0.0', source: 'ouroboroshub', enabled: true,
         install: { source: { id: 'hub', name: 'Example hub', kind: 'hub' }, official: true, release: { version: '1.0.0' } } }] }));
     env.routes.set('/api/skill-catalog/item/hub/provider_keys', () => new Promise(() => {}));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const sheetTitle = async () => {
         await press(document.getElementById('skills-list').querySelector('[data-skill="provider_keys"]').querySelector('.skills-card-name'));
         const sheet = document.body.querySelectorAll('.skills-detail-sheet').at(-1);
@@ -999,7 +1012,7 @@ test('Installed keeps its own version, Official state and access when the catalo
     env.routes.set('/api/skill-sources', reply({ sources: [hub] }));
     env.routes.set('/api/skill-catalog', reply({ categories: [], sources: [hub], items: [other] }));
     env.routes.set('/api/skill-catalog/item/hub/weather', () => reply(detail));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         const list = document.getElementById('skills-list');
@@ -1048,7 +1061,7 @@ test('an installed skill\'s sheet reads and borrows the entry its catalog_id con
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
     env.routes.set('/api/skill-catalog', reply({ categories: [], sources: [], items: catalog }));
     for (const { id } of catalog) env.routes.set(`/api/skill-catalog/item/${id}`, () => new Promise(() => {}));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         const list = document.getElementById('skills-list');
@@ -1188,7 +1201,7 @@ test('Find an installed skill uses its listing aliases and qualified identifiers
         { id: 'j', target: 'calendar', kind: 'install', status: 'running', source: 'skills', message: 'Installing calendar' }] }));
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
     env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         const { document } = env;
         const search = document.getElementById('skills-installed-search');
@@ -1238,7 +1251,7 @@ test('Browse says how an entry installs only while its source’s setting holds:
     env.routes.set('/api/skill-catalog', async () => reply(catalog));
     env.routes.set('/api/skill-catalog/item/shared/labels', () => new Promise(() => {}));
     env.routes.set('/api/skill-sources/hub', async (_url, init) => { posts.push(JSON.parse(init.body)); return reply({ ok: true }); });
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const settleSources = async (...rows) => { sourceReads.at(-1)(reply({ sources: rows })); await settle(); };
     const firstStart = () => document.body.querySelector('.skills-dialog');
     const reviewOf = (sheet) => sheet.querySelectorAll('.skills-sheet-section')
@@ -1318,7 +1331,7 @@ test('a waiting Installed Grant cannot replace a newer Browse Compare or keep it
     env.routes.set('/api/skill-sources', reply({ sources: [shared] }));
     env.routes.set('/api/skill-catalog', reply({ sources: [{ ...shared, state: 'ready' }], items: [entry(shared, 'notes')] }));
     env.routes.set('/api/skills/alpha/grants', (_url, init) => { sent.push(JSON.parse(init.body)); return reply({ ok: true }); });
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const grantButton = () => document.getElementById('skills-list').querySelector('[data-skill-action="grant"]');
     try {
         document.getElementById('skills-installed-search').value = '';
@@ -1384,7 +1397,7 @@ test('Grant, Delete and a blocked Publish still ask once the browser tab is back
     env.routes.set('/api/skills/alpha/publish-preflight', held);
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
     env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const action = (name) => document.getElementById('skills-list').querySelector(`[data-skill-action="${name}"]`);
     const question = () => document.body.querySelector('.confirm-dialog')?.querySelector('h3').textContent;
     const dismiss = () => press(document.body.querySelector('[data-confirm-cancel], [data-dialog-cancel], [data-confirm-ok]'));
@@ -1436,7 +1449,7 @@ test('the first-start question opens by itself only in a tab on screen, also whe
     env.routes.set('/api/extensions', reply({ skills: [] }));
     env.routes.set('/api/skill-sources', () => new Promise((resolve) => { finishSources = resolve; }));
     env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     const firstStart = () => document.body.querySelector('.skills-dialog');
     const settleSources = async () => { finishSources(reply({ sources: [hub] })); await settle(); };
     try {
@@ -1470,7 +1483,7 @@ test('Compare… promises no review and no absence of one: the replacement insta
     env.routes.set('/api/extensions', () => new Promise((resolve) => { finishListing = resolve; }));
     env.routes.set('/api/skill-sources', () => new Promise((resolve) => { finishSources = resolve; }));
     env.routes.set('/api/skill-catalog', reply({ categories: [], sources: [{ ...shared, state: 'ready' }], items: [entry(shared, 'notes')] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         await controls.open('browse');
@@ -1710,7 +1723,7 @@ test('the detail sheet keeps a source, an author, a hash, a folder and key names
     env.routes.set('/api/extensions', reply({ skills: [{ name: 'quill', title: 'Settings', description: 'Quill’s own words', version: '1.0.0', content_hash: 'quillhash', source: 'external',
         payload_root: 'skills/external/quill', grants: { requested_keys: ['QUILL_TOKEN'] }, install: { source: { id: 'q', name: 'Quill source', kind: 'git' }, check: { notes: 'quill notes' } } }] }));
     env.routes.set('/api/skill-catalog/item/q/quill', () => new Promise(() => {}));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         await controls.open('installed');
@@ -1735,7 +1748,7 @@ test('Browse names a registry, a source and what was typed as written in its sta
     env.routes.set('/api/extensions', reply({ skills: [] }));
     env.routes.set('/api/skill-sources', reply({ sources: [hub, registry, { id: 'builtin', name: 'Built in', kind: 'builtin' }] }));
     env.routes.set('/api/skill-catalog', reply({ categories: [], items: [entry(hub, 'quill')], sources: [{ ...hub, state: 'error', error: 'quill is offline' }] }));
-    const controls = initSkills({ state, layers, showPage });
+    const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         document.getElementById('skills-installed-search').value = '';
         const page = overlayPage(t, { doc: document });
