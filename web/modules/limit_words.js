@@ -90,3 +90,19 @@ export function returnClause(on, now = Date.now()) {
     const month = new Date(at + 864e5).toLocaleDateString('en-US', { month: 'long', timeZone: 'UTC' });
     return fmt('goes on by itself on {date}', { date: { own: `${month} 1` } });
 }
+
+/** The month's money in the one short line a list says beside `Costs`: until when it lasts, else what is left of it or by
+ *  how much it is over. '' while no monthly sum is the limit or its spend is not known: the list then says what it said. */
+export function monthAnswer(facts) {
+    const [limit, spent] = [facts?.limit_usd, facts?.spent_usd].map(optionalFiniteNumber);
+    if (limit === null || spent === null) return '';
+    const over = Math.round((spent - limit) * 100) / 100;
+    if (over > 0) return fmt('Over the limit by {amount}', { amount: formatLimitUsd(over, limit) });
+    const { zone, starts_at: starts, resets_at: resets, lasts_until: lasts } = facts, date = datesIn(zone);
+    const enough = Boolean(lasts) && Date.parse(lasts) >= Date.parse(resets);
+    const day = lasts && spent < limit && date(enough ? starts : lasts, enough ? { month: 'long' } : { month: 'short', day: 'numeric' });
+    if (day) return enough ? fmt('Enough for all of {month}', { month: { own: day } })
+        : fmt('Lasts until about {date}', { date: { own: day } }).replace(DATE_SPACE, '$1$2\u00a0');
+    const left = optionalFiniteNumber(facts.left_usd) ?? Math.max(0, limit - spent);
+    return fmt('{left} left of {limit}', { left: formatLimitUsd(left, limit, 'left'), limit: formatLimitUsd(limit, limit, 'limit') });
+}

@@ -1,5 +1,5 @@
 import { formatLimitUsd, formatUsd, number } from './storage_format.js';
-import { coverageLine, leftLine, limitFigures, monthPresentation, optionalFiniteNumber } from './limit_words.js';
+import { coverageLine, leftLine, limitFigures, monthAnswer, monthPresentation, optionalFiniteNumber } from './limit_words.js';
 import { apiFetch, withinRequestLifetime } from './api_client.js';
 import { sendingTimeZone } from './client_surface.js';
 import { openConfirmDialog } from './confirm_dialog.js';
@@ -552,8 +552,9 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         // The page's line for its row, under either list. The row says it in the dictionary of the moment, as the overlay
         // says the headline above (`say`: a row of Settings is kept out of the overlay's walk, and a held line is said
         // again when the dictionary changes, with no read).
-        const text = available && view.of ? `${headline} ${view.of}` : headline;
-        onTabAnswer?.({ text, say: (node) => translateString(text, node) });
+        // While a monthly limit rules it is the words the closed page's row says of the month, so opening the page changes nothing.
+        const text = available && view.of ? `${headline} ${view.of}` : headline, composed = lead ? monthAnswer(month) : '';
+        onTabAnswer?.(composed ? { text: composed, composed: true } : { text, say: (node) => translateString(text, node) });
     }
 
     let sayAdvice = null;
