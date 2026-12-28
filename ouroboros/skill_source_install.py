@@ -1187,9 +1187,11 @@ def _update_registry(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
     return out
 
 
-def uninstall_installed(drive_root: pathlib.Path, name: str, *, explicit: bool = False) -> Dict[str, Any]:
+def uninstall_installed(drive_root: pathlib.Path, name: str, *, explicit: bool = False,
+                        expected_content_hash: str = "") -> Dict[str, Any]:
     """One uninstall for every source (inside the lane). Grants and the publication receipt survive. An ``explicit``
-    one (the person's, not a built-in the product retires) waits until no other program's settings run the skill."""
+    one (the person's, not a built-in the product retires) waits until no other program's settings run the skill.
+    ``expected_content_hash``: the revision the person saw; another copy that took the name since stays."""
     from ouroboros.config import get_skills_repo_path
     from ouroboros.deployment_extensions import change_refusal
     from ouroboros.marketplace.isolated_deps import DEPS_STATE_FILENAME
@@ -1213,6 +1215,8 @@ def uninstall_installed(drive_root: pathlib.Path, name: str, *, explicit: bool =
         if loaded.location == "user_repo":
             raise SkillInstallError("local_folder", f"{name} lives in your local skills folder; remove it there.")
         raise SkillInstallError("not_from_source", f"{name} was made on this computer; use Delete to remove it.")
+    if expected_content_hash and loaded.content_hash != expected_content_hash:
+        raise SkillInstallError("local_changed", f"The local copy of {name} changed; look at it again.")
 
     def connected(places: List[str]) -> SkillInstallError:
         return SkillInstallError("still_connected", connected_refusal(places, "uninstall"))

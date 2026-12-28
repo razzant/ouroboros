@@ -746,7 +746,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         "SkillUpdateRequest",
         note=f"replace answers the started job; keep and merge answer when done; {_IN_LANE}"),
     "POST /api/skills/{skill}/uninstall": Shape("200:SkillUninstallResponse 404,409:SkillUninstallResponse",
-                                                note=_IN_LANE),
+                                                "SkillRevisionRequest", note=_IN_LANE),
     "GET /api/onboarding/starter-skills": Shape("200:StarterSkillsResponse 500:ErrorResponse",
                                                 note="local data; may start a background fetch of the hub"),
     "GET /api/schedules": Shape("200:ScheduledTasksResponse 503:ErrorResponse"),

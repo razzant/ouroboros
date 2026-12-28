@@ -155,7 +155,8 @@ class SkillToggleRequest(TypedDict):
 
 
 class SkillRevisionRequest(TypedDict, total=False):
-    """A body naming the skill revision the owner saw (``POST /api/owner/skills/{skill}/attest-review``)."""
+    """A body naming the skill revision the owner saw (``POST /api/owner/skills/{skill}/attest-review``,
+    ``POST /api/skills/{skill}/uninstall``)."""
 
     expected_content_hash: str
 
