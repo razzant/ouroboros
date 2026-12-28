@@ -893,6 +893,7 @@ def _log_dialogue(
     historical_import: Mapping[str, Any] | None = None,
     delivery: Mapping[str, Any] | None = None,
     version_of: Mapping[str, Any] | None = None,
+    before_turn: bool = False,
 ) -> Any:
     """Write one room row; an inbound one returns its store receipt. ``delivery``: an outgoing row's own receipt
     when it has one (a call's playback), else ``authored``; ``version_of``: the row it is a later version of (a call's
@@ -943,6 +944,7 @@ def _log_dialogue(
         **({"historical_import": dict(historical_import)} if historical_import is not None else {}),
         **({"source_order": block} if block is not None else {}),
         **({"version_of": dict(version_of)} if version_of else {}),
+        **({"recorded_before_turn": True} if before_turn else {}),  # said by place_row_notes
     }
     if direction == "in" and (identity := getattr(event, "identity", None)) is not None:
         row["transport"]["identity"] = identity
@@ -1159,7 +1161,8 @@ def capture_presence_event(admission: PresenceAdmission, event: PresenceTurnEven
         if prior is None:
             _log_dialogue(drive_root, direction="in", chat_id=task["chat_id"],
                           user_id=_stable_numeric_id("presence-actor-log", str(task["actor_id"])),
-                          text=event.text, event=event, task=task, task_id=task_id)
+                          text=event.text, event=event, task=task, task_id=task_id,
+                          before_turn=bool(admission.stop_after))
         return task
 
 
@@ -1418,6 +1421,11 @@ def run_presence_turn(
 
         bind_review_wait(agent, lease=lease, event=event, task_id=task_id, identity=identity,
                          drive_root=Path(drive_root))
+        if admission.followers:
+            from ouroboros.place_intake import first_mail
+
+            agent.intake_opened_callback = first_mail(
+                Path(drive_root), admission, event, then=getattr(agent, "intake_opened_callback", None))
         if carrier_owner:
             task["_execution_owner"] = dict(carrier_owner)  # the lane's carrier facts ride the presence record
         # Read back RUNNING before execution: absence could authorize a duplicate after a crash.

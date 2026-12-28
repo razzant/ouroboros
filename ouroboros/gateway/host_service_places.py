@@ -127,6 +127,8 @@ def presence_hearing(ctx: Any, skill_name: str, admission: Any, event: Any, capt
     root = ctx.data_dir
     _, _, result, execution, started = _intake_facts(ctx, admission, event, continuing)
     if execution is not None:  # a retry joins its live turn here: it reserves nothing, so it never waits on money
+        if admission.stop_after:
+            return None, None, admission, False  # recorded: its ordinary request is the one that joins
         _rate(ctx, skill_name)
         return None, execution, admission, False
     # A captured resend may finish an owed legacy import even when its answer is already settled.
@@ -531,6 +533,7 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
         connector_fact_labels,
         outside_origin,
         parse_event_wire,
+        parse_handover,
         settled_resend,
     )
     from ouroboros.presence_executions import PresenceTurnInterrupted
@@ -545,7 +548,7 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
         payload = await request.json()
         if not isinstance(payload, dict) or set(payload) - {
             "binding_id", "event", "staged_files", "delivery_reporting_version", "continuation_version",
-            "attention_version", "connected_revision",
+            "attention_version", "connected_revision", "stop_after", "followers",
         }:
             return _presence_error("invalid presence payload", 400, "presence_payload_invalid", "rejected")
         # The connection an owner_bot event arrived under (telegram_owner_bot); -1 when the sender named none.
@@ -561,6 +564,7 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
         event = await host._bounded_intake(ctx, functools.partial(
             parse_event_wire, event_payload,
             staged_files=payload.get("staged_files"), reporting_version=reporting_version, continuing=continuing))
+        handover = parse_handover(payload, event)
         admission = await host._bounded_intake(ctx, functools.partial(
             host._admit_presence, ctx, skill_name, binding_id, persist_import=False,
             provider=event.provider, account_id=event.account_id, conversation_id=event.conversation_id,
@@ -585,14 +589,19 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
             if settled is None:
                 raise
             return JSONResponse(await _turn_body(ctx, settled, continuing, attending))
-        admission = replace(admission, fact_labels=declared)
+        admission = replace(admission, fact_labels=declared, **handover)
         # Hearing precedes allowance, wake and capacity; cached custody remains the replay authority.
         captured, saved = await _capture_with_group_membership(ctx, admission, event, staged_files, turn_id,
                                                                identity, continuing)
         if saved is not None:
             return JSONResponse(await _turn_body(ctx, saved, continuing, attending))
+        recorded = {"ok": True, "status": "recorded", "turn_ref": turn_id}  # its ordinary request is still to come
+        if admission.stop_after == "record":
+            return JSONResponse(recorded)
         result, execution, admission, routed = await host._bounded_intake(ctx, functools.partial(
             presence_hearing, ctx, skill_name, admission, event, captured, continuing=continuing))
+        if admission.stop_after and result is None and execution is None:
+            return JSONResponse(recorded)
         if result is None and execution is None:  # a wake: its money, late holder and dispatch (#5597)
             result, execution = await host._bounded_wake(ctx, functools.partial(
                 presence_wake, ctx, skill_name, admission, event, event_payload, captured,
