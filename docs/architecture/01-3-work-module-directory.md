@@ -60,7 +60,7 @@ plan_record.py, plan_intention_ledger.py, ouroboros/tools/plan_spec.py, plan_rev
 deep_self_review.py — `/review` of my whole self by one reviewer (§6.5)
 commit_admission.py, preflight_runner.py, preflight_lanes.py, preflight_whose.py, preflight_case_facts.py, preflight_diagnosis.py — tests before a commit, and whose a red one is (§6.4)
 preflight_inventory.py, preflight_node.py, preflight_packages.py, preflight_probe.py, preflight_qualification.py, preflight_receipts.py — web tests, packages and proof of what a gate ran (§6.4)
-test_selection.py, test_environment.py, test_bytecode.py, test_evidence.py, safe_test_supervisor.py — choose tests, run them isolated and time-limited (§9)
+test_selection.py, test_environment.py, test_bytecode.py, test_evidence.py, safe_test_supervisor.py, test_scratch_custody.py — choose tests, run them isolated and time-limited (§9)
 review.py — size limits of my code and the summary of a change (§6.4)
 ```
 

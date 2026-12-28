@@ -60,18 +60,17 @@ CONNECT_SCHEMA = {"type": "object", "required": ["program", "action"], "properti
 
 LIST_DESCRIPTION = ("List the person's local Claude Code, Codex, Cursor and Antigravity chats: id, title, folder, "
                     "state and available message routes, not readiness to send now. Read-only.")
-READ_DESCRIPTION = ("Read a chat's turns a page at a time (program, session_id; earlier.next reads back), with its "
-                    "question cards and the answers recorded, or an earlier send's state and, in the room that sent "
-                    "it, turn effect, reply status and its answer (correlation_id; a long one in parts). Only looks; secrets masked.")
+READ_DESCRIPTION = ("Read a chat's turns by page (program, session_id; earlier.next reads back) with question cards and "
+                    "answers, or a send's state and, in its own room, fate, sending work and answer (correlation_id; "
+                    "long ones in parts). For a note on another task's letter, match program and session_id (no proof "
+                    "of author), then tell_task that work's current root if still needed. Only looks; secrets masked.")
 SEND_DESCRIPTION = (
-    "Send a signed letter now to an exact chat. For busy Cursor, if already authorized to interrupt, take "
-    "running_turn_id from a fresh list or read and pass cursor_send_now_for on the first send, without waiting "
-    "or asking for a manual click. session_busy means unsent. Codex now needs an exact active turn with the local "
-    "Codex receiver. current_turn_only asserts that same requirement. offered_current_turn is pending; read that ref. "
-    "Do not retry a now send with next_turn. "
-    "letter_taken, turn_effect and reply_status are separate; a steer owes no separate reply. "
-    "Report interruption, missed timing or an uncertain handoff now; read the same ref, never resend. "
-    "A separate proven answer may return later.")
+    "Send a signed letter now to an exact chat. For busy Cursor, if authorized to interrupt, pass a fresh "
+    "running_turn_id (list or read) as cursor_send_now_for on the first send, without waiting or asking for a manual "
+    "click. session_busy means unsent. Codex now needs an active turn with the local Codex receiver; "
+    "current_turn_only asserts that. Do not retry a now send with next_turn. Only letter_fate=taken confirms receipt, "
+    "even if ok is false. Timing and reply_status are separate; a steer owes no reply. Read the same ref, never "
+    "resend. Report interruption or a significant missed or unconfirmed delivery in Main now.")
 CONNECT_DESCRIPTION = ("Status, enable, disable or verify Cursor's next-turn hook or Antigravity's sidecar. Cursor "
                        "can connect automatically only for explicit deferral without a socket route; Antigravity can connect on first use "
                        "if allowed.")

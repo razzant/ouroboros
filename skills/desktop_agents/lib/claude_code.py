@@ -116,7 +116,7 @@ def live_sessions(root: pathlib.Path, run=None) -> tuple[list[dict], str]:
         return [], "not_installed"
     try:
         done = (run or c.run)([exe, "agents", "--json"], timeout=20, env=c.child_env(CLAUDE_CONFIG_DIR=str(root)))
-        rows = json.loads(done.stdout or "[]") if done.returncode == 0 else None
+        rows = json.loads(done.stdout or "") if done.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         return [], f"claude agents --json failed: {exc}"
     if not isinstance(rows, list):
@@ -179,6 +179,7 @@ def discover(run=None, select: Optional[Callable[..., tuple[list[dict], Optional
         out.append({"program": PROGRAM, "session_id": item["session_id"],
                     "title": c.redact(item["_row"].get("name"), 200), "workspace_path": item["workspace_path"],
                     "live": True, "send_capable": not why, **({"send_unavailable": why} if why else {}),
+                    **({"send_unavailable_detail": item["_off"]} if item["_off"] else {}),
                     "transport": "claude_mod", "state": str(item["_row"].get("status") or "unknown"),
                     "profile": str(item["_root"]), "last_active_at": _mtime(path),
                     "preview": _preview(path, item["session_id"]),
@@ -309,17 +310,21 @@ def read(session_id: str, last_n: int, run=None, before: Optional[int] = None, p
     answer is read where it was sent (``watermark``), whatever this shows."""
     if not _UUID.fullmatch(session_id or ""):
         return {"state": "unknown", "turns": [], "note": "a Claude session is addressed by its full session id"}
-    found = _sessions(session_id, profile, run, reading=True)
+    unread = []
+    found = _sessions(session_id, profile, run, reading=True, unread=unread)
     if len(found) > 1:
         return {"state": "unknown", "turns": [], "note": "this session id is in more than one profile; none is read"}
     _, row, path = c.first(found, (None, None, None))
-    state = str(row.get("status") or "unknown") if row else "closed"
+    state = str(row.get("status") or "unknown") if row else ("unknown" if unread else "closed")
+    info = {"state": state}
+    if not row and unread:
+        info["registry"] = "unavailable"
     if not path:
-        return {"state": state, "turns": [], "note": "transcript not found"}
+        return {**info, "turns": [], "note": "transcript not found"}
     # The file was checked as this session's by its last rows; a row further back that names another session (a
     # copied history) is not this session's turn.
-    return {"state": state, **c.transcript(path, lambda rows: _turns(rows, before is None), last_n, before,
-                                          read_window=lambda log, at: _history(log, at, session_id=session_id))}
+    return {**info, **c.transcript(path, lambda rows: _turns(rows, before is None), last_n, before,
+                                   read_window=lambda log, at: _history(log, at, session_id=session_id))}
 
 
 def _profiles(profile: str = "") -> list[pathlib.Path]:
@@ -331,12 +336,31 @@ def _profiles(profile: str = "") -> list[pathlib.Path]:
     return [root for real, root in kept.items() if profile in ("", real)]
 
 
-def _sessions(session_id: str, profile: str, run, *, reading: bool = False) -> list[tuple]:
+def bound_transcript(record: dict) -> Optional[dict]:
+    """Read a late take for a follow-up through the original profile's canonical path, never a drifting alias."""
+    mark, profile, sid = record.get("pre_send_watermark") or {}, record.get("profile"), record["session_id"]
+    if not profile or not mark.get("path") or mark.get("session_id") != sid or not mark.get("letter_sha256"):
+        return None
+    try:
+        path = pathlib.Path(mark["path"]).resolve(strict=True)
+        if (path.name == f"{sid}.jsonl" and path.parent.parent == pathlib.Path(profile) / "projects"
+                and _profiles(profile)):
+            return {**record, "pre_send_watermark": {**mark, "path": str(path)}}
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
+def _sessions(session_id: str, profile: str, run, *, reading: bool = False,
+              unread: Optional[list] = None) -> list[tuple]:
     """Find the id in live registries and, where needed, transcripts. History proves a distinct candidate,
-    not a live recipient; looking for an answer never substitutes another profile."""
+    not a live recipient; looking for an answer never substitutes another profile. ``unread`` collects the
+    registries that could not be read: an id missing from the rest is then not known to be closed."""
     found = []
     for root in _profiles(profile):
-        sessions, _ = live_sessions(root, run)
+        sessions, error = live_sessions(root, run)
+        if error and unread is not None:
+            unread.append(error)
         row = c.first(r for r in sessions if r.get("sessionId") == session_id)
         path = transcript_path(root, session_id, str((row or {}).get("cwd") or "")) if reading or not row else None
         if row or path:
@@ -348,23 +372,31 @@ def target(session_id: str, run=None, profile: str = "") -> tuple[Optional[dict]
     """The one live session of this exact id in one of the person's profiles, or why there is none: an id found in
     two profiles is ambiguous, even if only one is live. ``profile`` (``canonical`` of the target the referenced
     letter went to) binds a follow-up to that profile: a session of the same id that is live in
-    another one is not that chat, whether or not the first still runs. The target names its profile as the person
-    does (``profile``) and by its real path (``canonical``)."""
+    another one is not that chat, whether or not the first still runs. A follow-up keeps the canonical
+    path for both the settings check and the carrier, even when the registry was found through an alias."""
     if not _UUID.fullmatch(session_id or ""):
         return None, c.SESSION_NOT_FOUND, "a Claude session is addressed by its full session id"
     reason = carrier_unavailable(run)
     if reason:
         return None, c.TRANSPORT_UNVERIFIED, reason
-    found = _sessions(session_id, profile, run)
+    unread: list = []
+    found = _sessions(session_id, profile, run, unread=unread)
     if len(found) > 1:
         return None, c.FAILED, "this session id is in more than one profile; nothing sent"
     root, row, _ = c.first(found, (None, None, None))
+    if not row and unread:
+        return None, c.FAILED, f"Claude Code's list of running sessions could not be read ({unread[0]}); nothing sent"
     if not row:
         return None, c.SESSION_NOT_RUNNING, "Claude Code delivers only to a running session" + (
             " (the one in the profile the earlier letter went to)" if profile else "") + "; nothing sent"
+    canonical = os.path.realpath(root)
+    if profile:
+        if canonical != profile:
+            return None, c.FAILED, "the Claude profile changed during lookup; nothing sent"
+        root = pathlib.Path(profile)
     if reason := sending_off(root):
         return None, c.TRANSPORT_UNVERIFIED, reason
-    return {"sessionId": session_id, "profile": str(root), "canonical": os.path.realpath(root),
+    return {"sessionId": session_id, "profile": str(root), "canonical": canonical,
             "cwd": str(row.get("cwd") or ""), "title": str(row.get("name") or ""), "status": row.get("status")}, "", ""
 
 
@@ -378,7 +410,7 @@ def watermark(row: dict) -> dict:
     try:
         with path.open("rb") as handle:
             end = os.fstat(handle.fileno()).st_size
-            _look_back(handle, end, mark)
+            _look_back(handle, end, mark, at_send=True)
             return {**mark, "offset": end, "file": _witness(handle, end)}
     except FileNotFoundError:
         return mark
@@ -743,7 +775,7 @@ def _track_answer(mark: dict, row: dict, at: int = 0, line: Optional[bytes] = No
     return True
 
 
-def _look_back(handle, end: int, mark: dict) -> bool:
+def _look_back(handle, end: int, mark: dict, *, at_send: bool = False) -> bool:
     """Read one bounded prefix at send or at an older watcher's saved offset. Before 1.1.7 a last-prompt
     could erase a rival. With an already observed letter, stop *before* that input to avoid matching itself."""
     rows, start = c.jsonl_window_on(handle, end, _WINDOW)
@@ -752,8 +784,16 @@ def _look_back(handle, end: int, mark: dict) -> bool:
     for i, row in enumerate(rows):
         if c.is_gap(row) or row.get("sessionId") not in (None, "", sid):
             prior = _gap(prior)
+            if at_send:
+                mark.pop("bypass_seen_before_send", None)
             cut = True
         elif not row.get("isSidechain"):
+            # A historical clue only. The live registry names no inbound policy. Never infer one or change the send.
+            if at_send and row.get("type") == "user" and "permissionMode" in row:
+                if row.get("sessionId") == sid and row["permissionMode"] == "bypassPermissions":
+                    mark["bypass_seen_before_send"] = True
+                else:
+                    mark.pop("bypass_seen_before_send", None)
             incoming = _input(row)
             if mark.get("seen") and incoming == "prompt" and _peer_letter(row.get("origin"), mark):
                 letter = row
