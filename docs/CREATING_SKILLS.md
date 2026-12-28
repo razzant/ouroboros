@@ -424,7 +424,7 @@ capability a later version adds is absent from an older context, never a stub.
 | `providers.register(kind, impl)` | Registers the client provider this contribution declares (`provides` equal to `kind`, `runtime: client`) and returns its unregister. Any other kind throws. |
 | `notice(text)` | One line in the page, prefixed with the skill's name. |
 | `draft.insert(text)` | Puts words into the visible room's draft at the caret, never sends; answers false when there is no draft. |
-| `style(path)` | Puts a stylesheet of the skill's own `ui/` folder on the page until the module is disposed; `path` is relative to the module, as an import's. Resolves once it applies, rejects when it cannot load or the module is let go first, throws for a file outside the folder. |
+| `style(path)` | Puts a stylesheet of the skill's own `ui/` folder on the page until the module is disposed; `path` is relative to the module, as an import's. Resolves once it applies, rejects when it cannot load or the module is let go first, throws for a file outside the folder. Charts, diagrams and app cards on screen repaint when it comes and when it goes. |
 | `theme.dark`, `theme.reducedMotion` | The painted theme and the motion preference, read when asked. |
 | `origin.secure`, `origin.loopback` | The page is a secure context; it is served from this computer. |
 
@@ -462,6 +462,11 @@ the skill's next revision starts as usual. A page opened with `?hold=all` holds
 every module (and every widget and app frame) for that load. Declarative
 contributions stay available in both cases. A hang that begins later than that
 second is not held; the Skills switch turns the skill's code off live.
+
+Await `ctx.style` in `mount`. On ordinary exit, mounted modules pass their loaded
+sheets to one reload. Before paint `web/early_looks.js` skips held modules and waits
+up to a second. `ctx.style` reuses loaded sheets. Unclaimed sheets leave when the
+start ends or the initial contributions read fails.
 
 ## Lifecycle: install → review → enable → execute
 

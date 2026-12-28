@@ -9,7 +9,9 @@ import test from 'node:test';
 import { applyPayload, pendingMisses, tx } from '../modules/i18n.js';
 import { createContributionsStore } from '../modules/contributions.js';
 import { createHolds, HOLDS_KEY } from '../modules/holds.js';
-import { createHostModules, originFacts, pageModuleCases } from '../modules/host_modules.js';
+import { createHostModules, LOOKS_KEY, originFacts, pageModuleCases } from '../modules/host_modules.js';
+import { mountCardApp } from '../modules/card_frames.js';
+import { installCardDom } from './helpers/card_dom.js';
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -26,10 +28,14 @@ function events() {
     };
 }
 
-function storage({ refuse = false } = {}) {
+function storage({ refuse = false, capacity = Infinity } = {}) {
     const map = new Map();
     return { map, getItem: (key) => (map.has(key) ? map.get(key) : null),
-        setItem(key, value) { if (refuse) throw new Error('QuotaExceededError'); map.set(key, String(value)); },
+        setItem(key, value) {
+            const used = [...map.values()].join('').length - (map.get(key)?.length || 0);
+            if (refuse || used + value.length > capacity) throw new Error('QuotaExceededError');
+            map.set(key, String(value));
+        },
         removeItem: (key) => map.delete(key) };
 }
 
@@ -47,24 +53,24 @@ const seeded = (entries) => {
 };
 
 async function setup({ items = [], modules = {}, href = 'http://127.0.0.1:8765/#chat', local = storage(),
-    session = storage(), now = 1_000_000, start = true } = {}) {
+    session = storage(), now = 1_000_000, start = true, page = {}, ws, read } = {}) {
     let payload = { contributions: items };
     const reads = [];
-    const store = createContributionsStore({ client: { uiContributions: async () => { reads.push(1); return payload; } } });
+    const store = createContributionsStore({ client: { uiContributions: async () => { reads.push(1); return read ? read() : payload; } } });
     const clock = { now };
     const win = Object.assign(events(), {
         location: { href, hostname: new URL(href).hostname, replace: (url) => win.navigations.push(url) },
         navigations: [], localStorage: local, sessionStorage: session, isSecureContext: true,
         matchMedia: (query) => ({ matches: query.includes('reduce') }),
     });
-    const doc = Object.assign(events(), { documentElement: { dataset: { theme: 'dark' } } });
+    const doc = Object.assign(events(), { documentElement: { dataset: { theme: 'dark' } } }, page);
     const imported = [];
     const ledgerAtImport = [];
     const notices = [];
     const drafts = [];
     // The ledger's own page-lifetime listener sits on a window of its own: the runtime's listeners are counted below.
     const holds = createHolds({ win: { location: win.location, localStorage: local, sessionStorage: session }, now: () => clock.now });
-    const runtime = createHostModules({ store, win, doc, holds, mountTimeoutMs: 40, settleMs: 10,
+    const runtime = createHostModules({ store, win, doc, holds, ws, mountTimeoutMs: 40, settleMs: 10,
         draft: { insert: (text) => { drafts.push(text); return true; } },
         notice: (text, tone, options = {}) => {
             const entry = { text, tone, ...options, disposed: false, dispose() { entry.disposed = true; } };
@@ -78,7 +84,7 @@ async function setup({ items = [], modules = {}, href = 'http://127.0.0.1:8765/#
             if (found instanceof Error) throw found;
             return typeof found === 'function' ? found() : found;
         } });
-    await store.refresh();
+    if (!read) await store.refresh();
     if (start) runtime.start();
     await tick();
     return { store, runtime, holds, win, doc, local, session, clock, imported, ledgerAtImport, notices, drafts, reads,
@@ -160,6 +166,234 @@ test('a page module\'s stylesheet is on the page with it and gone with it; only 
         assert.deepEqual([left, notices.length], [0, 1], path);
         assert.ok(notices[0].includes(reason), notices[0]);
     }
+});
+
+// The page a look lives in: its links in order, how often the host told the charts, and the record its next page gets.
+async function lookPage({ early = [], local = storage(), session = storage(), href, items = [hostItem('my-look:look')], mount,
+    loads = () => true, holdsStore = local, ws, read } = {}) {
+    const sheets = [], page = { repaints: 0, sheets, hrefs: () => sheets.map(file) };
+    const node = (init = {}) => ({ dataset: {}, pending: false, ...init,
+        hasAttribute(name) { return name === 'blocking' && this.pending; },
+        before(link) { sheets.splice(sheets.indexOf(this), 0, link); asked(link); },
+        remove() { if (sheets.includes(this)) sheets.splice(sheets.indexOf(this), 1); } });
+    // `loads(file)`: it comes (true), is refused (false), or the test answers it by hand (null).
+    const asked = (link) => {
+        const answer = loads(file(link));
+        if (answer !== null) setTimeout(() => (answer ? link.onload() : link.onerror()));
+    };
+    for (const [key, name, pending = false] of early) sheets.push(node({ dataset: { look: key }, pending, href: look(name).href }));
+    const h = await setup({ items, local, session, ws, read, ...(href ? { href } : {}), start: false,
+        page: { querySelectorAll: (selector) => sheets.filter((link) => selector === 'link' || 'look' in link.dataset),
+            createElement: () => node(), head: { append(link) { sheets.push(link); asked(link); } } },
+        modules: Object.fromEntries(items.map((item) => [item.render.url,
+            { mount: (ctx) => (mount ? mount(ctx) : ctx.style('./look.css')) }])) });
+    Object.assign(h.win, { ouroHoldsStore: holdsStore, ouroTheme: { repainted: () => { page.repaints += 1; } } });
+    h.runtime.start();
+    await tick(5);
+    return Object.assign(page, h, {
+        looks: () => JSON.parse(session.map.get(LOOKS_KEY) || 'null'),
+        leave() { h.win.emit('pagehide'); return this.looks(); },
+    });
+}
+const file = ({ href }) => href.split('/ui/').pop();
+/** One row of the record, by the module's id: `web/early_looks.js` reads exactly these. */
+const look = (name, id = 'look') => ({ key: `module:my-look:${id}`, rev: 'r1',
+    href: `http://127.0.0.1:8765/api/extensions/my-look/ui/r1/ui/${name}` });
+
+test('a stylesheet that comes or goes tells the charts once, and one that never applied tells nothing', async () => {
+    const page = await lookPage();
+    assert.equal(page.repaints, 1, 'it came');
+    await page.publish([]);
+    assert.deepEqual([page.repaints, page.sheets.length], [2, 0], 'it went');
+    assert.equal((await lookPage({ loads: () => false })).repaints, 0);
+    const leaving = await lookPage();
+    leaving.win.emit('pagehide');
+    assert.deepEqual([leaving.repaints, leaving.sheets.length], [1, 0], 'a page that goes away redraws nothing');
+    const stopped = await lookPage();
+    stopped.win.emit('ouro:panic');
+    assert.equal(stopped.repaints, 2, 'Panic leaves the page on screen');
+});
+
+test('a start the page outlived leaves the stylesheets that came to the next page; a failed or a later one does not', async () => {
+    const page = await lookPage();
+    assert.equal(page.looks(), null, 'not before the start settled');
+    await tick(20);
+    assert.equal(page.looks(), null, 'nor while editable');
+    page.win.emit('pagehide', { persisted: true });
+    assert.equal(page.looks(), null, 'a cached page keeps its sheets in place');
+    page.session.setItem(LOOKS_KEY, JSON.stringify([look('other.css')]));
+    page.win.emit('pageshow', { persisted: true });
+    assert.equal(page.looks(), null, 'Back discards the handoff and keeps the cached sheets');
+    assert.deepEqual(page.hrefs(), ['look.css']);
+    assert.deepEqual(page.leave(), [look('look.css')]);
+    assert.deepEqual(JSON.parse(page.local.map.get(HOLDS_KEY)), { v: 1, entries: {} }, 'the start ledger holds no look');
+    const failed = await lookPage({ mount: async (ctx) => { await ctx.style('./look.css'); throw new Error('broke'); } });
+    await tick(20);
+    assert.equal(failed.leave(), null);
+    const without = await lookPage({ loads: () => false, mount: (ctx) => ctx.style('./look.css').catch(() => {}) });
+    await tick(20);
+    assert.deepEqual([without.runtime.mounted(), without.leave()], [['my-look:look'], null], 'a sheet that never came is no look');
+    let late;
+    const slow = await lookPage({ mount: (ctx) => { late = ctx; } });
+    await late.style('./look.css');
+    await tick(20);
+    assert.deepEqual([slow.sheets.length, slow.leave()], [1, null], 'a sheet asked for after the start is no part of it');
+});
+
+test('neither a sheet still on its way nor a start still going is in the record, at another start\'s settle and when the page leaves', async () => {
+    const page = await lookPage({ items: [hostItem('my-look:over'), hostItem('my-look:going')],
+        loads: (name) => (['late.css', 'pending.css'].includes(name) ? null : true),
+        mount: async (ctx) => {
+            if (ctx.key === 'my-look:going') { await ctx.style('./going.css'); return new Promise(() => {}); }
+            ctx.style('./late.css');  // the start ends before any of its sheets arrive
+            ctx.style('./over.css');
+            ctx.style('./pending.css').catch(() => {});  // still pending at pagehide
+            return null;
+        } });
+    assert.deepEqual(page.hrefs(), ['late.css', 'over.css', 'pending.css', 'going.css']);
+    await tick(20);
+    assert.equal(page.looks(), null);
+    page.sheets[0].onload();
+    page.win.emit('pagehide');
+    assert.deepEqual(page.looks(), [look('late.css', 'over'), look('over.css', 'over')], 'it came late, at its place');
+});
+
+test('a sheet is remembered at its place among the looks, not at the moment its start settled', async () => {
+    const page = await lookPage({ items: [hostItem('my-look:slow'), hostItem('my-look:quick')], mount: async (ctx) => {
+        await ctx.style(`./${ctx.key.split(':')[1]}.css`);
+        if (ctx.key === 'my-look:slow') await tick(5);
+    } });
+    await tick(45);
+    assert.deepEqual(page.hrefs(), ['slow.css', 'quick.css']);
+    assert.deepEqual(page.leave(), [look('slow.css', 'slow'), look('quick.css', 'quick')]);
+});
+
+test('the module takes over the sheet the page opened with: no second one, no repaint; off removes it as usual', async () => {
+    const page = await lookPage({ early: [['module:my-look:look', 'look.css']] });
+    assert.deepEqual([page.runtime.mounted(), page.sheets.length, page.repaints], [['my-look:look'], 1, 0]);
+    await tick(20);
+    await page.publish([]);
+    assert.deepEqual([page.sheets.length, page.repaints], [0, 1]);
+    assert.equal(page.leave(), null, 'off leaves no handoff');
+});
+
+test('no start waits for an early sheet that has not come: the module brings its own', async () => {
+    const page = await lookPage({ early: [['module:my-look:look', 'look.css', true]] });
+    assert.deepEqual([page.runtime.mounted(), page.sheets.map((link) => [link.href, link.dataset.look]), page.repaints],
+        [['my-look:look'], [[look('look.css').href, undefined]], 1]);
+});
+
+test('the looks of two modules stand as the last page left them, whichever sheet came in time and whoever asks first', async () => {
+    const files = ['a1.css', 'b1.css', 'a2.css'], rows = files.map((name) => look(name, name[0]));
+    for (const late of [[], ['a1.css'], ['b1.css'], ['a1.css', 'b1.css'], files]) {
+        for (const first of ['a', 'b']) {
+            const page = await lookPage({ items: [hostItem('my-look:a'), hostItem('my-look:b')],
+                early: rows.map(({ key }, idx) => [key, files[idx], late.includes(files[idx])]),
+                mount: async (ctx) => {
+                    const own = ctx.key.split(':')[1];
+                    if (own !== first) await tick(1);
+                    await Promise.all(files.filter((name) => name[0] === own).map((name) => ctx.style(`./${name}`)));
+                } });
+            await tick(25);
+            assert.deepEqual([page.hrefs(), page.leave(), page.repaints], [files, rows, late.length], `late: ${late}; ${first} first`);
+        }
+    }
+});
+
+test('a start\'s own sheets stand in the order it asks for them, also where the last page had another', async () => {
+    for (const late of [[], ['b.css'], ['a.css', 'b.css', 'c.css']]) {
+        for (const asks of [['b.css', 'x.css', 'c.css'], ['b.css', 'a.css'], ['c.css', 'b.css', 'a.css']]) {
+            const page = await lookPage({ early: ['a.css', 'b.css', 'c.css'].map((name) => [look(name).key, name, late.includes(name)]),
+                mount: (ctx) => Promise.all(asks.map((name) => ctx.style(`./${name}`))) });
+            assert.deepEqual(page.hrefs(), asks, `late: ${late}`);
+        }
+    }
+});
+
+test('an early sheet no module asks for leaves the page: another file, a skill that is off, a held module, Panic', async () => {
+    const early = [['module:my-look:look', 'old.css']];
+    assert.deepEqual((await lookPage({ early })).hrefs(), ['look.css'], 'the module asked for another file');
+    assert.deepEqual((await lookPage({ early, items: [] })).hrefs(), [], 'the skill is off');
+    const held = await lookPage({ early, href: 'http://127.0.0.1:8765/?hold=all#chat' });
+    assert.deepEqual([held.hrefs(), held.imported], [[], []]);
+    const stopped = await lookPage({ early, mount: () => new Promise(() => {}) });
+    assert.deepEqual(stopped.hrefs(), ['old.css'], 'it stays while its module starts');
+    stopped.win.emit('ouro:panic');
+    assert.deepEqual(stopped.hrefs(), []);
+});
+
+test('a failed initial read retires orphan sheets and placeholders; a failed reconnect keeps the mounted look', async () => {
+    const item = hostItem('my-look:look');
+    let offline = true;
+    const key = `module:${item.key}`;
+    const page = await lookPage({ early: [[key, 'look.css'], [key, 'slow.css', true]], read() {
+        if (offline) throw new Error('offline');
+        return { contributions: [item] };
+    } });
+    assert.deepEqual(page.hrefs(), ['look.css', 'slow.css']);
+    assert.equal(await page.store.refresh(), false);
+    assert.deepEqual([page.hrefs(), page.repaints], [[], 1]);
+    offline = false;
+    await page.store.refresh();
+    await tick(20);
+    const mounted = page.sheets[0];
+    offline = true;
+    assert.equal(await page.store.refresh(), false);
+    assert.deepEqual(page.hrefs(), ['look.css']);
+    assert.equal(page.sheets[0], mounted);
+    assert.deepEqual(page.leave(), [look('look.css')]);
+});
+
+test('Panic and held starts leave nothing; only a successful Start it hands off its own sheets', async () => {
+    const stopped = await lookPage();
+    await tick(20);
+    stopped.win.emit('ouro:panic');
+    assert.equal(stopped.leave(), null);
+    for (const [mount, left] of [[null, null], [(ctx) => ctx.style('./new.css'), [look('new.css', 'one')]],
+        [() => null, null], [async (ctx) => { await ctx.style('./new.css'); throw new Error('broke'); }, null]]) {
+        const page = await lookPage({ mount, items: [hostItem('my-look:one'), hostItem('my-look:two')],
+            href: 'http://127.0.0.1:8765/?hold=all#chat' });
+        if (mount) assert.equal(page.runtime.startHeldModule('my-look:one'), true);
+        await tick(25);
+        assert.deepEqual(page.leave(), left, String(mount));
+    }
+});
+
+test('a growing card edit fits up to the session quota even when a look could have filled it', async (t) => {
+    const key = 'ouro_card_state:quiz:abc', state = JSON.stringify({ text: 'x'.repeat(256) });
+    const session = storage({ capacity: state.length });
+    session.setItem(key, '{"text":"x"}');
+    const page = await lookPage({ session });
+    await tick(20);
+    const dom = installCardDom();
+    t.after(() => dom.restore());
+    const host = document.createElement('div');
+    const dispose = mountCardApp(host, { cardId: 'quiz', sha256: 'abc', html: '', storage: session });
+    const frame = host.querySelector('iframe');
+    frame.contentWindow = {};
+    const nonce = frame.srcdoc.match(/const nonce = "([^"]+)"/)[1];
+    window.emit('message', { source: frame.contentWindow, data: { nonce, type: 'ouro-card-state', state } });
+    dispose();
+    assert.equal(page.leave(), null);
+    assert.equal(session.getItem(key), state);
+});
+
+test('a profile change leaves room for the Settings return', async () => {
+    const changing = await lookPage({ ws: { foreignProfile: () => true } });
+    assert.equal(changing.leave(), null);
+});
+
+test('a look never takes the room of a hold: none is kept in a session that is full or keeps the start ledger itself', async () => {
+    const session = storage(), full = storage({ refuse: true });
+    full.map.set(LOOKS_KEY, JSON.stringify([look('old.css')]));
+    const page = await lookPage({ session: full });
+    for (const holdsStore of [session, null]) {  // null: neither store took a byte when the page opened
+        const moved = await lookPage({ local: storage({ refuse: true }), session, holdsStore });
+        await tick(20);
+        moved.win.emit('pagehide');
+        assert.deepEqual([[...session.map.keys()], moved.repaints], [[HOLDS_KEY], 1]);
+    }
+    assert.deepEqual([page.leave(), page.repaints], [null, 1], 'no stale record either');
 });
 
 test('page-module facts stay observable after a producer failure', async () => {
