@@ -1499,6 +1499,13 @@ confirmed owner account, so neither the owner Safety occasion nor promotion to o
 Absent retains the existing authenticated-platform behavior. A bad shape returns 400 `presence_actor_invalid`.
 Send identity and this actor fact only after the host advertises `presence_identity: 1`.
 
+A connector's tool that could cut a person off (a block, a mute) must never do it to the owner. In the turn that a message
+woke, and only there (`ctx.task_metadata["wake_cause"] == "focus"`; later work keeps `focus` without it), the tool reads two
+facts of the speaker. `ctx.task_metadata["focus"]["actor"]["owner_confirmed"]`: their words here are the owner's.
+`ctx.task_metadata["speaker_owner_account"]`: this account is the owner's anywhere on the provider, confirmed for another
+bot or app or, on Telegram, paired with the owner's own bot; `null` means it could not be read, and an older host has no such
+key. Neither true nor `null` is a stranger. The second fact gives no authority.
+
 ### Places and focus transport ingress
 
 A reviewed connector declares `permissions: [presence]` and `provides: place`.

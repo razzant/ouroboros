@@ -214,6 +214,25 @@ def owner_bridge_bot_id(root: Any, *, settings: Mapping[str, Any] | None = None,
         return ""
 
 
+def owner_account_anywhere(root: Any, provider: str, actor_id: str) -> bool | None:
+    """Whether this account is my human's anywhere on ``provider``: confirmed in a place of any bot or app, or, on
+    Telegram, the private chat paired with their own bot (a private chat's id is its person's). ``None``: that could
+    not be read. Wider than what makes words theirs (``places.counted_owner_accounts``) and granting nothing: it only
+    keeps them from being taken for a stranger."""
+    from ouroboros.places import PlaceError, place_rows
+    from ouroboros.utils import read_json_strict
+
+    try:
+        if any(row.provider == provider and any(account.platform_actor_id == actor_id for account in row.owner_accounts)
+               for row in place_rows(root).values()):
+            return True
+        paired = (read_json_strict(Path(root) / "state" / "skills" / NATIVE_SKILL / "settings.json") or {}
+                  if provider == "telegram" else {})
+        return bool(actor_id) and str(paired.get("TELEGRAM_CHAT_ID") or "").strip() == actor_id
+    except (PlaceError, OSError):
+        return None
+
+
 def owner_bot_of(root: Any, connector: str) -> str:
     """The ``owner_bot`` fence a place lookup of ``connector`` passes (``places._owner_bot_eligible``): A's id for
     ``telegram-bot`` while the bridge may run here, else ``""``; other connectors read nothing."""
@@ -474,5 +493,5 @@ __all__ = [
     "connected_owner_bot_place",
     "current_bridge", "declaring_place", "hand_settings",
     "exact_owner_bot_identity", "is_owner_bot_place", "official_connector", "owner_bot_binding", "owner_bot_offered",
-    "owner_bridge_bot_id", "register_bridge", "with_owner_bot",
+    "owner_account_anywhere", "owner_bridge_bot_id", "register_bridge", "with_owner_bot",
 ]
