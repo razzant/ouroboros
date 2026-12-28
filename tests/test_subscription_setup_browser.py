@@ -206,7 +206,8 @@ def test_going_on_without_helpers_names_those_who_check_the_work_and_saves_them(
     page.wait_for_url(ui['url'] + '/')
     assert starts(ui)[0]['skipSubscriptionPresets'] is True
     saved = json.loads(onboarding.saved()['OUROBOROS_SUBAGENTS'])['items']
-    assert [row['route']['target_id'] for row in saved if row.get('review_eligible')] == checkers == [row['route']['target_id'] for row in saved]
+    assert [row['route']['target_id'] for row in saved if row.get('review_eligible')] == checkers
+    assert {row['route']['kind'] for row in saved} == {'api_model'}, 'no signed-in program runs one'
 
 
 def test_a_program_that_only_runs_helpers_is_no_mind_and_a_key_goes_on(subscription_ui):
