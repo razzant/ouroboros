@@ -315,8 +315,9 @@ def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any],
     pending and nothing is sent. That it refuses this very request, while it still serves that store, is kept
     (``start_lookup``), and only another release is asked again, for each new asking would cost another read of the
     history; after any other answer the next pass asks. That it accepted the start is a veto for good, whatever a later
-    release says, whether it named no run (``claim_resolution``) or one that could not be bound (``keep_acceptance``).
-    A run that a lookup finds later is still bound."""
+    release says, whether it named no run or no legible one (``claim_resolution``) or one that could not be bound
+    (``keep_acceptance``). A run that a lookup finds later is still bound, with what the proof told of the start: that is
+    kept beside each such answer and once where the engine's word on the claim was lost, as no answer (``asked`` empty)."""
     from ouroboros import delegate_custody as custody, store
     from ouroboros.delegate_accepted import decide_unclaimed
     from ouroboros.delegate_custody_reconcile import _engine_cannot_say
@@ -365,13 +366,15 @@ def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any],
                                 row_processing=record.get("row_processing")), **proven})
     if unread:
         return None, {**read, "reason": "start_history_unread"}
-    if held is None and read["reason"] != looked["reason"] and _engine_cannot_say(gateway, serving, read):
+    facts = {"requested_at": proven["occurred_at"], **({"row_effort": proven["row_effort"]} if "row_effort" in proven else {})}
+    answered = read["reason"] != looked["reason"] and _engine_cannot_say(gateway, serving, read)
+    lost = read["reason"] == "engine_claim_unsettled" and not facts.items() <= (record.get("start_lookup") or {}).items()
+    if held is None and (answered or lost or read["reason"] == "engine_claim_malformed_handle"):
         told = {name: read[kept] for name, kept in (("detail", "lookup_detail"), ("claim_resolution", "claim_resolution"))
                 if read.get(kept)}
         custody.emit(drive_root, custody.START_LOOKED_UP, {
-            "run_id": "", "invocation_id": key, "task_id": record["task_id"], **serving, "reason": read["reason"],
-            "requested_at": proven["occurred_at"], **told,
-            **({"row_effort": proven["row_effort"]} if "row_effort" in proven else {})})
+            "run_id": "", "invocation_id": key, "task_id": record["task_id"], **serving, **({} if answered else {"asked": ""}),
+            "reason": read["reason"], **facts, **told})
     return held, read
 
 

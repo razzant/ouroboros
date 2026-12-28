@@ -302,15 +302,21 @@ def _requested_again(sender):
     return custody.record_start_requested(sender.root, **again)
 
 
-def _untouched(sender, rows, *, asked=0, claims=True, **sweep):
+def _untouched(sender, rows, *, asked=0, claims=True, learns=False, **sweep):
     """A sweep that settles nothing: the start stays pending, no row is written and nothing is sent. The engine, which
-    would refuse it if it keeps ``claims``, was not even asked to, or ``asked`` that many times."""
+    would refuse it if it keeps ``claims``, was not even asked to, or ``asked`` that many times. The first pass that does
+    not get its answer ``learns`` one thing: what the proof told of the start is kept in a row that is no answer."""
     before = len(sender.engine.claim_requests)
     outcomes = transport._sweep(sender.root, sender.engine, **sweep)
     assert "invocation_closed" not in {outcome["action"] for outcome in outcomes}, outcomes
     assert (len(sender.engine.claim_requests) - before, sender.engine.support) == (asked, claims), sender.engine.claim_requests
-    assert custody.invocation_record(sender.root, sender.key)["state"] == "pending"
-    assert custody.custody_rows(sender.root) == rows and not _sent(sender)
+    assert custody.invocation_record(sender.root, sender.key)["state"] == "pending" and not _sent(sender)
+    now = custody.custody_rows(sender.root)
+    if learns:
+        now, kept = now[:-1], now[-1]
+        assert (kept["type"], kept["reason"], kept["asked"]) == (custody.START_LOOKED_UP, "engine_claim_unsettled", "")
+        assert not invocation.replay_outcome(kept) and not _marked(sender)
+    assert now == rows
     return outcomes
 
 
@@ -1104,8 +1110,8 @@ def test_a_start_nobody_can_decide_now_waits_for_a_later_pass(tmp_path, monkeypa
             engine.after_issue = lambda key: engine.pending[key]["echo"].update(storeId="store-b")
         else:
             now.setattr(custody, "emit", lambda *_a, **_kw: False)
-        [held] = _untouched(sender, rows, claims=cause != "no claims", asked={
-            "no claims": 0, "a lost decision": 2, "a lost row": 2}.get(cause, 1))
+        [held] = _untouched(sender, rows, claims=cause != "no claims", learns=cause in ("a lost decision", "another store"),
+                            asked={"no claims": 0, "a lost decision": 2, "a lost row": 2}.get(cause, 1))
     assert (held["action"], held["reason"]) == ("invocation_retained", {
         "no claims": "accepted_start_not_found", "a lost decision": "engine_claim_unsettled",
         "another store": "engine_claim_unsettled", "a lost row": "engine_claim_close_not_recorded"}[cause])
@@ -1152,9 +1158,10 @@ def test_a_refusal_that_may_not_be_given_again_is_not_kept(subtests, tmp_path, m
     for status, retryable in ((401, False), (403, False), (408, True), (429, True), (409, True)):
         with subtests.test(f"HTTP {status}"):
             engine.refuse_issue = lambda: (status, retryable)
-            for _pass in range(2):
-                [held] = _untouched(sender, rows, asked=1)
+            for again in range(2):
+                [held] = _untouched(sender, rows, asked=1, learns=(status, again) == (401, 0))
                 assert (held["action"], held["reason"]) == ("invocation_retained", "engine_claim_unsettled")
+                rows = custody.custody_rows(tmp_path)
     with subtests.test("another process serves by now"):
         engine.refuse_issue = lambda: engine.restarted() or (400, False)
         assert _untouched(sender, rows, asked=1)[0]["reason"] == "engine_claim_issue_refused"
@@ -1162,19 +1169,44 @@ def test_a_refusal_that_may_not_be_given_again_is_not_kept(subtests, tmp_path, m
     _closed_once(sender, unsent.STARTUP)
 
 
-@pytest.mark.parametrize("answer", ["accepted_unretained", "accepted_unavailable"])
+@pytest.mark.parametrize(("lost", "effort"), [("its claim", "low"), ("its decision", "")])
+def test_a_run_found_after_the_engines_word_was_lost_is_bound_as_it_was_asked_for(tmp_path, monkeypatch, lost, effort):
+    """No pass gets the reply on ``lost``, so each asks the same release again, and only the first keeps what the proof
+    told of the start, in the journal too. The engine then turns out to have taken a late send: the lookup that finds the
+    run binds it with the time of its request and its row's effort, which may leave the level to the host."""
+    sender = _ended(_sender(tmp_path, monkeypatch, effort=effort))
+    engine, body = sender.engine, custody.invocation_record(tmp_path, sender.key)["request"]
+    [request] = transport._rows(tmp_path, custody.START_REQUESTED, sender.key)
+    if lost == "its claim":
+        engine.refuse_issue = lambda: _lost(None)
+    else:
+        engine.before_settle_reply = _lost
+    for learns in (True, False):
+        _untouched(sender, custody.custody_rows(tmp_path), asked=1 if lost == "its claim" else 2, learns=learns)
+    current.rebuild(tmp_path, replace=True)
+    engine.accept(sender.key, body)
+    transport._sweep(tmp_path, engine)
+    _bound_as_asked(sender, request, effort)
+
+
+@pytest.mark.parametrize("answer", ["accepted_unretained", "accepted_unavailable", "accepted"])
 def test_a_start_its_engine_says_it_accepted_is_left_to_its_run(tmp_path, monkeypatch, answer):
-    """The engine took some send of it, whatever the first met, and can name no run. That outlasts the process and the
-    release that said so and any rebuild, also one by an older build, which does not know such a row. A run its lookup
-    finds later is bound with the time and the row's effort that were kept beside that answer."""
+    """The engine took some send of it, whatever the first met, and can name no run, or names one in words this body does
+    not know. That outlasts the process and the release that said so and any rebuild, also one by an older build, which does
+    not know such a row. A run its lookup finds later is bound with the time and the row's effort that were kept beside
+    that answer."""
     sender = _ended(_sender(tmp_path, monkeypatch))
     engine, body = sender.engine, custody.invocation_record(tmp_path, sender.key)["request"]
     [request] = transport._rows(tmp_path, custody.START_REQUESTED, sender.key)
     engine.before_settle_reply = lambda _observe: engine.restarted()
-    engine.settle_result = (200, {"status": answer, "acceptedAs": {"kind": "job", "id": "job-1"}, **(
-        {"reason": "generation_unavailable"} if answer == "accepted_unavailable" else {})})
+    named = {"acceptedAs": {"kind": "job", "id": "job-1"}}
+    engine.settle_result = (200, {"status": answer, **{
+        "accepted_unretained": named, "accepted_unavailable": {**named, "reason": "generation_unavailable"},
+        "accepted": {"handle": {"jobId": "job-1", "runId": "run-1", "state": "a later release's"}}}[answer]})
     [held] = [outcome for outcome in transport._sweep(tmp_path, engine) if "invocation_id" in outcome]
-    assert (held["action"], held["reason"]) == ("invocation_retained", "accepted_start_unbound")
+    assert (held["action"], held["reason"], held["claim_resolution"]["status"]) == (
+        "invocation_retained", "engine_claim_malformed_handle" if answer == "accepted" else "accepted_start_unbound", answer)
+    assert not {"run_id", "job_id"} & held.keys() and not transport._rows(tmp_path, custody.STARTED, sender.key)
     rows, engine.settle_result, engine.version = custody.custody_rows(tmp_path), None, "9.9.9"
     engine.pending.clear()  # the next release remembers nothing of it, and would refuse it if asked
     engine.restarted()
@@ -1259,23 +1291,36 @@ def test_a_run_found_while_its_start_cannot_be_read_ends_no_pass_and_is_bound_la
     assert custody.invocation_record(tmp_path, sender.key)["state"] == "started" and not engine.creates
 
 
-@pytest.mark.parametrize("meets", ["nothing", "an older replay", "Panic", "Quit"])
+@pytest.mark.parametrize("meets", ["nothing", "an older replay", "Panic", "Quit", "Panic as the read ends", "Quit after the claim"])
 def test_an_owners_reset_has_the_history_read_for_an_old_start_by_itself(tmp_path, monkeypatch, meets):
-    """The maintenance child has been stopped by then. The Reset's own look asks for the read, makes it and looks afresh;
-    a replay on record and a stop that comes first still leave the start to hold the Reset."""
+    """The maintenance child has been stopped by then. The Reset's own look asks for the read, makes it and looks afresh.
+    A replay on record, a stop that comes first and one that comes as late as after the claim still leave the start to
+    hold the Reset: from that moment the engine is asked for nothing more."""
     from ouroboros import server_control, server_process
     from supervisor.state_initialization import _delegated_run_blockers
 
-    sender = _ended(_sender(tmp_path, monkeypatch), read=False)
+    sender, exiting, read = _ended(_sender(tmp_path, monkeypatch), read=False), threading.Event(), delegate_pending._read_replays
+    monkeypatch.setattr(server_process, "_exit_signalled", exiting)
+
+    def ends(*args):
+        assert read(*args) is True
+        monkeypatch.setattr(server_control, "_restart_stop_requested", True)
+        return True
+
     if meets == "an older replay":
         _older_build(sender, monkeypatch, "before the store", _refused_again(sender)["retired"])
     elif meets == "Panic":
         monkeypatch.setattr(server_control, "_restart_stop_requested", True)
     elif meets == "Quit":
-        monkeypatch.setattr(server_process, "_exit_signalled", SimpleNamespace(is_set=lambda: True))
+        exiting.set()
+    elif meets == "Panic as the read ends":
+        monkeypatch.setattr(delegate_pending, "_read_replays", ends)
+    elif meets == "Quit after the claim":
+        sender.engine.after_issue = lambda _key: exiting.set()
     assert _delegated_run_blockers(tmp_path, cleared=False) == ([] if meets == "nothing" else ["delegated_starts_unknown:1"])
     asked = maintenance_jobs.job(tmp_path, delegate_pending.JOB)["replays"]
     assert ("owed" in asked, _marked(sender)) == (meets in ("Panic", "Quit"), meets == "an older replay")
+    assert len(sender.engine.claim_requests) == {"nothing": 2, "Quit after the claim": 1}.get(meets, 0)
     assert sender.engine.settle_requests == [(sender.key, None)] * (meets == "nothing") and not _sent(sender)
     assert custody.invocation_record(tmp_path, sender.key)["state"] == ("failed_definite" if meets == "nothing" else "pending")
 

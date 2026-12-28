@@ -677,6 +677,7 @@ def _build(tmp: pathlib.Path, tier: str, root: pathlib.Path, records: List[Recor
            sets_baseline: Optional[Dict[str, Any]] = None, chain_offset: int = 0,
            occupied: Optional[Dict[str, str]] = None, lock_tier_record: Optional[dict] = None) -> None:
     from ouroboros.delegate_custody_current import CHAIN_BOUNDARY, write_fold
+    from ouroboros.delegate_invocation import EVENTS, ORDINAL
 
     with contextlib.closing(store.connect(tmp, tier, create=True)) as conn:
         conn.execute("PRAGMA synchronous = FULL")
@@ -689,6 +690,8 @@ def _build(tmp: pathlib.Path, tier: str, root: pathlib.Path, records: List[Recor
             txn.store_task(document, pending_drive=bool(o.pending_drive(root, task_id, document)))
         for name, rows in sets.items():
             txn.replace_set(name, rows)
+        # An exported index may name rows that the journal has lost since: no later row takes the place of one.
+        txn.set_meta(ORDINAL, max((int(row.get("ordinal") or 0) for row in sets.get(EVENTS, {}).values()), default=0))
         if folded:
             write_fold(txn, folded, replace=False)  # the sets above already hold the fold's open rows
         for key, value in (("schema_version", store.SCHEMA_VERSION), ("lock_tier", lock_tier_record or tier), ("generation", GENERATION),

@@ -292,7 +292,7 @@ OPEN_FACT_TYPES = ("delegate_run_containment_fault", "delegate_run_containment_r
 def open_facts(record: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
     """An open invocation's record after one of its own rows (``OPEN_FACT_TYPES``, no run id yet): a start's incident
     (``_invocation_fault``, ``remote_stops``), how far its remote start got (``_advance_phase``, ``remote_engines``) or
-    the engine's last answer about it (``start_lookup``: one that leaves it unknown, never its end).
+    the engine's last answer about it (``start_lookup``: one that leaves it unknown or was lost, never its end).
     The pending reader, the live store and the fold all apply it, so the three agree."""
     from ouroboros import delegate_custody as c
 
@@ -444,14 +444,14 @@ def ask_replays(root, ordinal: int) -> None:
         if ordinal > lost and read.get("serving") != serving:
             opened = ((txn.get_row(inv.INVOCATIONS, key.partition(":")[2]) or {}).get("request_ordinal") or 0
                       for key in txn.set_rows("custody_open") if key.startswith("invocation:"))
-            first, last = min((one for one in opened if one > lost), default=ordinal), int(txn.meta(inv.ORDINAL) or 0)
             maintenance_jobs.record_in(txn, JOB, state="pending", replays={
-                "serving": serving, "from": first, "to": last, "lost": lost, "owed": [[first, last]]})
+                "serving": serving, "from": min((one for one in opened if one > lost), default=ordinal), "lost": lost,
+                "owed": None})  # every row from there on: an import may have left the count below one the journal lost
 
 
-def _reduced(root, first: int, last: int, should_stop) -> Optional[Dict[str, int]]:
-    """``{event id: ordinal}``, by ordinal, of the rows of every type this store reduced from FIRST to LAST, or None
-    when stopped."""
+def _reduced(root, first: int, last: Optional[int], should_stop) -> Optional[Dict[str, int]]:
+    """``{event id: ordinal}``, by ordinal, of the rows of every type this store reduced from FIRST on, to LAST where it
+    is given, or None when stopped."""
     from ouroboros import store
     from ouroboros.delegate_invocation import EVENTS
 
@@ -462,7 +462,7 @@ def _reduced(root, first: int, last: int, should_stop) -> Optional[Dict[str, int
         with store.open_store(root, write=False) as txn:
             page = txn.conn.execute("SELECT id, json_extract(facts,'$.ordinal') FROM obligations WHERE set_name=? "
                                     "AND id>? ORDER BY id LIMIT ?", (EVENTS, after, _INDEX_PAGE)).fetchall()
-        found += ((ordinal, key) for key, ordinal in page if first <= ordinal <= last)
+        found += ((ordinal, key) for key, ordinal in page if first <= ordinal and (last is None or ordinal <= last))
         after = page[-1][0] if page else after
     return {key: ordinal for ordinal, key in sorted(found)}
 
@@ -476,13 +476,13 @@ def _own_id(raw: bytes) -> str:
 def _read_replays(root, should_stop) -> bool:
     """Mark the open starts an older body sent again, from the rows it left of those sends. Whether all is read.
 
-    The outbox is read, then the journal, back from its end to its very beginning: an older body may have indexed no
-    row of a replay, and may have appended a start's request once more behind it. An open start is marked by any row
-    that asks for it a second time, tells of a replay or its acceptance (``delegate_invocation.replay_outcome``) or
-    names a run, and by one cut short that names it or, naming no start, stands after its request. Every row reduced
-    since the earliest open start was asked for, whatever its type, has to be met too: nothing is known of the starts up
-    to one the journal lacks (``lost``). What is still owed and the oldest segment read are kept every ``_READ_BYTES``,
-    for a child that is stopped."""
+    The index is read, then the outbox, which a row leaves once it is appended, then the journal, back from its end to
+    its very beginning: an older body may have indexed no row of a replay, and may have appended a start's request once
+    more behind it. An open start is marked by any row that asks for it a second time, tells of a replay or its
+    acceptance (``delegate_invocation.replay_outcome``) or names a run, and by one cut short that names it or, naming no
+    start, stands after its request. Every row reduced since the earliest open start was asked for, whatever its type,
+    has to be met too: nothing is known of the starts up to one the journal lacks (``lost``). What is still owed, the
+    last row it began with and the oldest segment read are kept every ``_READ_BYTES``, for a child that is stopped."""
     from itertools import groupby
 
     from ouroboros import delegate_invocation as inv, maintenance_jobs, store
@@ -490,14 +490,17 @@ def _read_replays(root, should_stop) -> bool:
     from ouroboros.jsonl_tail import JsonlChainSnapshot
 
     with store.open_store(root, write=False) as txn:
-        read, parked = _replays(txn), txn.outbox_rows()  # before the journal: a row leaves the outbox once appended
+        read = _replays(txn)
         opened = {key.partition(":")[2]: facts["request"].get("event_id")
                   for key, facts in txn.set_rows("custody_open").items() if key.startswith("invocation:")}
     if not _owed(read):
         return True
-    if (events := _reduced(root, read["from"], read["to"], should_stop)) is None:
+    if (events := _reduced(root, read["from"], read.get("to"), should_stop)) is None:
         return False
-    owed = {key for key, ordinal in events.items() if any(first <= ordinal <= last for first, last in read["owed"])}
+    with store.open_store(root, write=False) as txn:
+        parked = txn.outbox_rows()
+    owed = {key for key, ordinal in events.items()
+            if read["owed"] is None or any(first <= ordinal <= last for first, last in read["owed"])}
     starts = {key: own for key, own in opened.items() if own in events}
     journal, sent, torn, size = JsonlChainSnapshot(event_log_path(root)), set(), bool(read.get("torn")), 0
     names = [entry[0].name for entry in journal.entries]
@@ -531,7 +534,8 @@ def _read_replays(root, should_stop) -> bool:
         nonlocal read
         left = [[run[0], run[-1]] for run in ([ordinal for _key, ordinal in group] for unmet, group in
                                               groupby(events.items(), lambda item: item[0] in owed) if unmet)]
-        now = ({**read, "owed": left, "torn": torn, **({"before": names[at]} if at < len(names) else {})} if at else
+        now = ({**read, "to": max(events.values(), default=read["from"]), "owed": left, "torn": torn,
+                **({"before": names[at]} if at < len(names) else {})} if at else
                {"serving": read["serving"], "from": read["from"], "lost": left[-1][1] if left else read["lost"]})
         with store.open_store(root, write=True) as txn:
             if _replays(txn) != read:

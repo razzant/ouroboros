@@ -468,17 +468,22 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
             return []
         log.warning("Reset could not read the delegated-run custody", exc_info=True)
         return [f"delegated_runs_unknown:{type(exc).__name__}"]
+
+    def stopping() -> bool:
+        return panic_termination_requested() or _exit_signalled.is_set()
+
+    def look(admitted, **handles) -> list:
+        return runs.reconcile_orphaned_runs(drive_root, set(), gateway_factory=runs.attach_only_gateway,
+                                            observe_pending=admitted, attach_remote=False, **handles) or []
+
+    def stop(found) -> None:
+        for tree in sorted({runs.run_tree_id(run) for run in found}):
+            runs.stop_tree_runs(drive_root, tree, gateway_factory=runs.attach_only_gateway)
+
     try:
+        unread = False
         if starts:
-            def look() -> list:
-                return runs.reconcile_orphaned_runs(drive_root, set(), gateway_factory=runs.attach_only_gateway,
-                                                    observe_pending=lambda: True, attach_remote=False) or []
-            # An old start is refused only once this process has read the retained history for a repeat of it. The
-            # maintenance child that reads it has been stopped, so the look's own request is answered here, for as long
-            # as neither Panic nor Quit comes, and every start is then looked at afresh.
-            if any(one.get("reason") == "start_history_unread" for one in look()) and backfill(
-                    drive_root, lambda: panic_termination_requested() or _exit_signalled.is_set())["state"] == "done":
-                look()
+            unread = any(one.get("reason") == "start_history_unread" for one in look(lambda: True))
             # The one start class that sweep leaves to its panel (#1006): a review start the engine may
             # have accepted, whose START_REQUESTED row outlived its worker. An owner Reset stops this
             # generation first, so no recovering seat ever rejoins it (rejoin_recorded_review is a live
@@ -490,8 +495,15 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
             # no answer about a review start reads as absence of work.
             runs.observe_review_pending_starts(drive_root)
             held = runs.open_runs(drive_root)
-        for tree in sorted({runs.run_tree_id(run) for run in held}):
-            runs.stop_tree_runs(drive_root, tree, gateway_factory=runs.attach_only_gateway)
+        stop(held)
+        # An old start is refused only once this process has read the retained history for a repeat of it. The
+        # maintenance child that reads it has been stopped, so the look's own request is answered here, after the Stop
+        # of the known runs, which must not wait for a long read. The starts alone are then looked at afresh. Panic and
+        # Quit end the read and bar every engine claim and decision that would follow, also in the middle of that look.
+        if unread and backfill(drive_root, stopping)["state"] == "done" and not stopping():
+            known = {(run.task_id, run.run_id, "") for run in runs.open_runs(drive_root)}
+            look(lambda: not stopping(), recoverable_handles=known)
+            stop(run for run in runs.open_runs(drive_root) if (run.task_id, run.run_id, "") not in known)
         left, unsettled = runs.open_runs(drive_root), runs.pending_invocations(drive_root) if starts else []
     except Exception as exc:  # work a readable store records stays unknown, also on a repeat
         log.warning("Reset could not confirm that delegated runs stopped", exc_info=True)

@@ -454,9 +454,13 @@ def decide_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], read
                                      basis="a claim issued for this start after the engine did not know it", **proof)
     if receipt.get("status") in claims._NO_HANDLE:
         return None, {**read, "reason": "accepted_start_unbound", "claim_resolution": claims.resolution(receipt)}
-    if receipt.get("status") == "accepted" and (looked := claims._looked(gateway, claim, decision)).bindable:
+    if receipt.get("status") != "accepted":
+        return None, {**read, "reason": "engine_claim_unsettled"}
+    if (looked := claims._looked(gateway, claim, decision)).bindable:
         return recover(drive_root, gateway, record, located=looked)
-    return None, {**read, "reason": "engine_claim_unsettled"}
+    # The store took the start, and such a handle binds nothing: the caller is told of that acceptance alone.
+    return None, {**read, "reason": "engine_claim_malformed_handle", "lookup_detail": looked.detail,
+                  "claim_resolution": {"status": "accepted", "decided_at": receipt["decided_at"], "cost_kind": "unknown"}}
 
 
 def close_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], reason: str, receipt: Optional[Dict[str, Any]] = None,

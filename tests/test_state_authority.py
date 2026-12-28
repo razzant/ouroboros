@@ -1260,6 +1260,66 @@ def test_a_delegated_start_its_own_custody_has_not_settled_holds_the_reset(root,
                        ["attach_remote", "gateway_factory", "observe_pending"])]
 
 
+@pytest.mark.parametrize("meets", ["nothing", "a journal that cannot be read", "Panic", "Quit", "Quit in the last look"])
+def test_a_resets_long_read_of_the_history_holds_up_no_stop_and_an_exit_during_it_asks_no_engine(root, monkeypatch, meets):
+    from ouroboros import delegate_custody_reconcile as runs, delegate_pending, server_control, server_process
+
+    # Passive doubles: a start that may be decided only once the retained journal is read back to it, a run already
+    # open, whose engine is slow to end it, and a run that the look after that read binds. The review starts are read
+    # and the open run gets its one Stop before the long read, also when that read fails. A Panic or Quit that comes
+    # while it runs, or later, leaves the start to hold the Reset. No engine, journal or signal is real.
+    _write(root / "state/current.sqlite", b"")
+    known, bound = (SimpleNamespace(task_id=f"{name}-task", root_task_id=f"{name}-root", run_id=f"{name}-run")
+                    for name in ("known", "bound"))
+    pending, open_now, steps, exiting = [{"invocation_id": "invented-start"}], [known], [], threading.Event()
+
+    def look(_root, _live, *, gateway_factory, observe_pending, attach_remote, recoverable_handles=()):
+        steps.append(("look", observe_pending(), sorted(recoverable_handles)))
+        if "read" not in steps:
+            return [{"invocation_id": "invented-start", "action": "invocation_retained", "reason": "start_history_unread"}]
+        if meets == "Quit in the last look":
+            exiting.set()
+            steps.append(("before its decision", observe_pending()))
+        else:
+            pending.clear()
+            open_now.append(bound)
+        return []
+
+    def read(_root, should_stop):
+        steps.append("read")
+        assert should_stop() is False
+        if meets == "a journal that cannot be read":
+            raise OSError("the invented journal cannot be read")
+        if meets == "Panic":
+            monkeypatch.setattr(server_control, "_restart_stop_requested", True)
+        elif meets == "Quit":
+            exiting.set()
+        assert should_stop() is (meets in ("Panic", "Quit"))
+        return {"state": "done"}  # its last segment was read before it could ask again
+
+    def stop_tree(_root, tree, *, gateway_factory):
+        steps.append(("stop", tree))
+        if tree == "bound-root":
+            open_now.remove(bound)
+        return []
+
+    monkeypatch.setattr(server_process, "_exit_signalled", exiting)
+    monkeypatch.setattr(delegate_pending, "backfill", read)
+    monkeypatch.setattr(runs, "pending_invocations", lambda _root: list(pending))
+    monkeypatch.setattr(runs, "open_runs", lambda _root: list(open_now))
+    monkeypatch.setattr(runs, "reconcile_orphaned_runs", look)
+    monkeypatch.setattr(runs, "observe_review_pending_starts", lambda _root: steps.append("review starts"))
+    monkeypatch.setattr(runs, "stop_tree_runs", stop_tree)
+    blockers = state_initialization._delegated_run_blockers(root, cleared=False)
+    last_look = ("look", True, [("known-task", "known-run", "")])  # the run that has its Stop is not judged again
+    after = {"nothing": [last_look, ("stop", "bound-root")],
+             "Quit in the last look": [last_look, ("before its decision", False)]}.get(meets, [])
+    assert steps == [("look", True, []), "review starts", ("stop", "known-root"), "read", *after]
+    assert blockers == {"nothing": ["delegated_runs_unconfirmed:1"],
+                        "a journal that cannot be read": ["delegated_runs_unknown:OSError"]}.get(
+                            meets, ["delegated_runs_unconfirmed:1", "delegated_starts_unknown:1"])
+
+
 def test_a_review_start_the_reset_read_bound_gets_the_normal_owner_stop(root, monkeypatch):
     from ouroboros import delegate_custody_reconcile as runs
 

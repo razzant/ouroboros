@@ -1406,8 +1406,11 @@ def fold(rows) -> Dict[str, Any]:
 
 
 def _merge_claim_import(txn, inv, identity, row, held, incoming):
-    """Join exact pending claims without replacing a fresher slot, receipt or unrelated open row."""
+    """Join exact pending claims without replacing a fresher slot, receipt or unrelated open row. A start once marked as
+    sent again or accepted stays marked: the journal may have lost the row that told of it."""
     prior = txn.get_row(inv.INVOCATIONS, identity)
+    if (prior or {}).get(inv.REPLAYED):
+        row = {**row, inv.REPLAYED: True}
     if not (row.get("request") or {}).get(inv.MODE) or not incoming or not prior:
         return row, {}
     if prior.get("state") != "pending":
