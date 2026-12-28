@@ -129,9 +129,14 @@ def test_extensions_is_a_page_of_settings_by_every_name_and_address_it_had(subsc
     header_back(page).click()
     settings_page(page, "extensions").wait_for(state="visible")
     assert top_path(page) == "extensions"
+    if not wide:
+        header_back(page).click()
+    search_settings(page, "")
+    row.click()
 
     # The two old Tools links diverge at their rows; each Back returns to the page they were asked from.
     for key, path in [("OUROBOROS_TOOL_TIMEOUT_SEC", "computer/advanced"), ("MCP_TOOL_TIMEOUT_SEC", "tools")]:
+        settings_page(page, "extensions").focus()
         assert page.evaluate("row => window.__ouroSettings.open('tools', {row})", key)
         field = settings_page(page, path).locator(f'[data-setting-row="{key}"]')
         field.wait_for(state="visible")
