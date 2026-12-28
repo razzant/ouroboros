@@ -1832,12 +1832,15 @@ including those of owner work an answer began (`manage_schedules`
 already started. `notify=true` and the owner-wide schedule table are separate
 capabilities.
 
-A turn's source identity uses its first legacy binding id (otherwise its place id), source event ID, provider/account,
-conversation/thread, actor ID and text. Keep those facts stable on retry;
-`staged_files` paths and delivery-reporting negotiation may change. A collision
-returns HTTP 409 `presence_event_identity_conflict` with `disposition: rejected`,
-not another room's answer. Admitted attempts with an unknown outcome, lost local
-stack or cancellation return `disposition: retained`, `turn_ref` for the original,
+Keep the turn's identity fixed on retry. It uses the first legacy binding ID (else place ID),
+source event ID, provider/account, conversation/thread, actor ID and text. `staged_files` paths and
+delivery-reporting negotiation may change. A mismatch is `presence_event_identity_conflict`.
+`presence_event_identity_unproven` means a readable `completed` or `failed` result cannot
+identify its event. Both return HTTP 409 with `disposition: rejected` and no reply.
+Advance the FIFO without retrying.
+
+Admitted attempts with an unknown outcome, lost local stack or cancellation return
+`disposition: retained`, `turn_ref` for the original,
 optional `work_ref` for a real child, queued or admitted, and `delivery_reporting_version`.
 Persist the full receipt and source event, release the input FIFO, and observe
 both references independently through `/presence/work`; never resubmit the event
@@ -1930,12 +1933,11 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   its FIFO, retry it unchanged after `retry_after` seconds (1 for `conversation`, 5 for
   `capacity`; back off as you see fit), and serve other conversations meanwhile. Versions 0 and 1
   keep waiting in the gate.
-- **Interrupted turn.** A turn whose carrier ended before it answered (a Stop's kill, a crash, a
-  pool stop) answers HTTP 503 `{ok: false, error, code: "presence_turn_interrupted", disposition:
-  "retry"}`; one that could not start at all (a server whose worker pool has not started yet, at
-  boot or after a whole-table stop, included) answers 503 `presence_turn_not_started`, also
-  `retry`. Resend the same event unchanged: the Host answers it from the turn's durable record (a
-  replay, or the retained refusal), never by regenerating an ended attempt.
+- **Interrupted turn.** If a carrier ends before answering (Stop, crash or pool stop), expect
+  HTTP 503 `{ok: false, error, code: "presence_turn_interrupted", disposition: "retry"}`.
+  If the turn cannot start (including before pool startup or after a whole-table stop), expect
+  503 `presence_turn_not_started`, also `retry`. Resend unchanged. The Host checks the record
+  for replay or refusal and never reruns an ended attempt.
 - **Polls.** A version-2 turn's poll echoes `continuation_version: 2`; turns admitted at other
   versions keep `1`. Its terminal adds `reply_anchor: {source_event_id, message}`, where `message`
   is the exact captured `event.message` of the last input the selected answer covers. An event may name the
