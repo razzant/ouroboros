@@ -16,7 +16,7 @@ import pytest
 from ouroboros import dialogue_store as ds
 from ouroboros.chat_references import reference_from_row
 from tests import test_room_work_browser as room_work
-from tests._shell_navigation import close_place, open_nav
+from tests._shell_navigation import close_place, open_nav, rest
 from tests._store_shared import seed_result
 from tests._task_map_shared import pick_on_map
 from tests.test_room_work_browser import Transport, activity, open_app, quiz_detail, settle_frames, trigger, waited
@@ -219,6 +219,7 @@ def test_a_silent_wake_has_no_card_after_a_reload_and_its_diary_door_stands_it_a
         page.locator(f'[data-cx-wakes] [data-open-task="{task_id}"]').click()
         card = page.locator(f'{FEED} > .chat-live-card[data-task-id="{task_id}"]')
         card.wait_for(state="visible")
+        rest(page)  # the Dashboard's window has gone, and the focus is free to come to the card
         _rest(page)
         seen = page.evaluate(_SEEN)
         at = seen["rows"].index(task_id)
