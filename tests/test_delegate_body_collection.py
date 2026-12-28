@@ -9,12 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests._delegate_capture_child import capture_child  # noqa: F401
+from tests._delegate_capture_child import capture_child, driven_runtime as _driven_runtime, terminal  # noqa: F401
 from tests._run_wait_shared import wake_now
 
 from ouroboros import delegate_collection as body
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_custody_current as current
+
+driven_runtime = _driven_runtime
 
 
 def started(root, rid="run-one", tid="task-one", **kwargs):
@@ -22,12 +24,6 @@ def started(root, rid="run-one", tid="task-one", **kwargs):
         route_id="test", model="test", access="readonly", mode="ask", ledger_root=str(root), **kwargs)
     assert custody.record_started(root, entry)
     return current.run(root, rid)
-
-
-def terminal(rid="run-one", text="complete answer", seq=4):
-    return {"summary": {"runId": rid, "state": "succeeded", "spendUsd": 0.25,
-        "spendEstimated": False, "effectiveAccess": "readonly"}, "lastSeq": seq,
-        "primaryOutput": {"text": text, "bytes": len(text.encode()), "truncated": False}}
 
 
 @pytest.fixture
@@ -62,6 +58,8 @@ def test_background_retains_small_output_without_eof_or_retirement(tmp_path, mon
     now = current.run(tmp_path, entry.run_id)
     assert result["status"] == "collected"
     assert now.settled and now.ledger_recorded and len(money) == 1
+    [bill] = [row for row in custody.custody_rows(tmp_path) if row["type"] == custody.SETTLED]
+    assert "terminal_read_owed" not in bill
     assert now.output_source and now.output_complete and not now.output_consumed
     assert now.project_owned and not now.unread_disclosed
     assert body.retained_payload(tmp_path, now)["primary_output"]["text"] == "complete answer"
@@ -313,6 +311,238 @@ def refusing(monkeypatch, kind):
         False if row == kind else emit(root, row, facts, **kwargs)))
 
 
+def test_a_settled_adopter_keeps_its_registration_until_the_body_recovers_the_answer(
+        tmp_path, monkeypatch, driven_runtime, money):
+    from ouroboros.delegate_custody_reconcile import retire_registrations
+    from tests._bound_registration import ROOT, STORE, StartRegistry, owner_facts
+    from tests._store_shared import seed_result
+
+    runtime, _, tick = driven_runtime
+    gateway, reads = StartRegistry(), []
+    gateway.canonical_root, gateway.removals = ROOT, []
+    gateway.handshake = lambda: {}
+    gateway.close = lambda: None
+    gateway.get_run = lambda rid, **kw: reads.append(rid) or terminal(rid)
+    runtime.gateway_factory = lambda: gateway
+    runtime._compact_wait = True  # the end is known already, even if a wait sees no change
+
+    def sweep():
+        retire_registrations(tmp_path, lambda: (set(), set()), gateway_factory=runtime.gateway_factory)
+
+    owner = started(tmp_path, "run", "owner", project_id="project", project_owned=True, **owner_facts())
+    assert custody.settle_run(tmp_path, gateway, owner, terminal(owner.run_id))["settled"]
+    body.collect_terminal(tmp_path, owner.run_id, gateway=gateway)
+    entry = started(tmp_path, project_id="project", daemon_store_id=STORE)
+    for tid in (owner.task_id, entry.task_id):
+        seed_result(tmp_path, tid, {"status": "completed"})
+    with monkeypatch.context() as busy:
+        refusing(busy, custody.TERMINAL_OBSERVED)
+        assert custody.settle_run(tmp_path, gateway, entry, terminal())["settled"]
+    assert custody.record_started(tmp_path, entry)
+    billed = current.run(tmp_path, entry.run_id)
+    assert billed.settled and billed.ledger_recorded and billed.cost_usd == 0.25 and not billed.terminal_source
+    assert not custody.open_runs(tmp_path)
+    sweep()
+    assert gateway.removals == [] and reads == []
+    assert entry.run_id in current.held_runs(tmp_path) and current.collection_pending(billed)
+    assert current.fold(custody.custody_rows(tmp_path))["runs"][entry.run_id][1] == current.HELD
+    tick()
+    sweep()
+    assert gateway.removals == []  # the source is back, its answer still needs the engine
+    tick()
+    recovered = current.run(tmp_path, entry.run_id)
+    assert body.retained_payload(tmp_path, recovered)["primary_output"]["text"] == "complete answer"
+    assert not current.collection_pending(recovered) and entry.run_id not in current.held_runs(tmp_path)
+    sweep()
+    tick()
+    assert gateway.removals == ["project"] and reads == [entry.run_id]
+    assert [args[0] for args, _ in money] == ["run", entry.run_id]
+    assert sum(row["type"] == custody.SETTLED and row.get("run_id") == entry.run_id
+               for row in custody.custody_rows(tmp_path)) == 1
+
+
+def test_only_the_owning_store_can_end_a_settled_runs_missing_read(
+        tmp_path, monkeypatch, driven_runtime, money):
+    from ouroboros import artifacts, delegate_result_taken, review_thread_retention
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.utils import utc_now_iso
+    from tests._shared import run_absent_in, write_queue_document
+    from tests._store_shared import seed_result
+
+    runtime, _, tick = driven_runtime
+    entry = started(tmp_path, daemon_store_id="home", snapshot_id="copy", execution_root=str(tmp_path / "copy"))
+    seed_result(tmp_path, entry.task_id, {"status": "completed"})
+    retirement = review_thread_retention._Pass(tmp_path, utc_now_iso(), engine=object(),
+        live=lambda _task: False, census=set, stop=lambda: False)
+    reads = []
+
+    def missing(rid, **kw):
+        reads.append(rid)
+        raise run_absent_in("foreign" if len(reads) == 1 else "home")
+
+    def no_space(*args, **kwargs):
+        raise OSError("terminal file not saved")
+
+    runtime.gateway_factory = lambda: SimpleNamespace(store_identity="home", get_run=missing, close=lambda: None)
+    with monkeypatch.context() as disk:
+        disk.setattr(artifacts, "write_bytes_atomic", no_space)
+        assert custody.settle_run(tmp_path, None, entry, terminal())["settled"]
+    billed = current.run(tmp_path, entry.run_id)
+    assert not billed.terminal_source and billed.settled
+    write_queue_document(tmp_path / "state" / "queue_snapshot.json", {"ts": utc_now_iso(), "pending": [], "running": []})
+    assert delegate_result_taken.tell_engine(retirement, entry.task_id) == review_thread_retention.WAIT
+    assert retirement.report["holds"] == {"result_collection_owed": 1}
+    with pytest.raises(ClaudexorUnavailable):
+        tick()
+    waiting = current.run(tmp_path, entry.run_id)
+    assert not waiting.containment_fault and current.collection_pending(waiting)
+    tick()
+    assert len(reads) == 1
+    runtime._drop_observer_gateway()
+    tick()
+    rows = list(custody.custody_rows(tmp_path))
+    assert not any(row["type"] == custody.CLOSED_ABSENT for row in rows)
+    assert rows[-1]["daemon_store_id"] == "home" and rows[-1]["run_id"] == entry.run_id
+    [bill] = [row for row in rows if row["type"] == custody.SETTLED]
+    assert custody.emit(tmp_path, custody.SETTLED, {k: v for k, v in bill.items() if k not in ("event_id", "ts")})
+    tick()
+    final = current.held_runs(tmp_path)[entry.run_id]  # the undisposed copy still holds the run
+    assert len(reads) == 2 and not current.collection_pending(final)
+    assert delegate_result_taken.tell_engine(retirement, entry.task_id) == review_thread_retention.DONE
+    assert final.terminal_state == "succeeded" and final.settled and final.ledger_recorded and final.cost_usd == 0.25
+    assert not final.closed_absent_store_id and not final.terminal_source and len(money) == 1
+    assert current.fold(custody.custody_rows(tmp_path))["runs"][entry.run_id][0] == vars(final)
+
+
+def test_settlement_between_absence_check_and_publication_keeps_only_the_read_owed(
+        tmp_path, monkeypatch, driven_runtime, money):
+    from tests._shared import run_absent_in
+
+    runtime, _, tick = driven_runtime
+    entry = started(tmp_path, daemon_store_id="home", project_id="project", project_owned=True)
+    detail = terminal()  # the sweep saw the final before the body's 404
+    publish, retirements = current.publish, []
+
+    def absent(rid, **kwargs):
+        raise run_absent_in("home")
+
+    gateway = SimpleNamespace(store_identity="home", get_run=absent, close=lambda: None)
+    runtime.gateway_factory = lambda: gateway
+
+    def interleave(root, event, **kwargs):
+        if event["type"] == custody.CLOSED_ABSENT:
+            custody.settle_run(root, gateway, entry, detail)
+        return publish(root, event, **kwargs)
+
+    refusing(monkeypatch, custody.TERMINAL_OBSERVED)
+    monkeypatch.setattr(current, "publish", interleave)
+    monkeypatch.setattr(custody, "retire_project", lambda *args: retirements.append(args))
+    tick()
+    billed = current.run(tmp_path, entry.run_id)
+    assert billed.settled and billed.terminal_read_owed and not billed.closed_absent_store_id
+    tick()
+    final = current.run(tmp_path, entry.run_id)
+    assert not final.terminal_read_owed and final.ledger_recorded and final.cost_usd == 0.25
+    assert final.terminal_state == "succeeded" and not final.closed_absent_store_id
+    assert not retirements and len(money) == 1
+    kinds = [row["type"] for row in custody.custody_rows(tmp_path)]
+    assert custody.CLOSED_ABSENT not in kinds and kinds.count(custody.TERMINAL_READ_ABSENT) == 1
+
+
+def test_peer_settlement_keeps_the_failed_read_until_a_source_wins(tmp_path, monkeypatch, money):
+    entry = started(tmp_path, engine_ref={"kind": "peer", "place_id": "there", "link_id": "link"})
+    with monkeypatch.context() as busy:
+        refusing(busy, custody.TERMINAL_OBSERVED)
+        result = custody.settle_run(tmp_path, None, entry, terminal())
+    assert result["settled"] and result["peer_billed"] and not result["ledger_recorded"]
+    assert entry.run_id in current.held_runs(tmp_path)
+    assert body.observe_run(tmp_path, entry, terminal())
+    body.collect_terminal(tmp_path, entry.run_id)
+    assert not money and not current.held_runs(tmp_path)
+    rows = list(custody.custody_rows(tmp_path))
+    [bill] = [r for r in rows if r["type"] == custody.SETTLED]
+    assert bill["billed_by"] == "peer"
+    # The same failed writer can land after another observer has already saved and collected the source.
+    saved, status = current.fold([r for r in rows if r is not bill] + [bill])["runs"][entry.run_id]
+    assert status == current.CLOSED and saved["terminal_source"] and not saved["terminal_read_owed"]
+
+
+@pytest.mark.parametrize("case", ["legacy_no_terminal", "invalid", "nothing_new", "review_substrate", "deep_self_review"])
+def test_a_settlement_alone_never_requests_an_ordinary_read(tmp_path, monkeypatch, money, case):
+    from ouroboros.delegate_capture_attempt import answer_unread
+
+    entry = started(tmp_path, source=case, snapshot_id="held-copy")
+    if case == "legacy_no_terminal":
+        assert custody.emit(tmp_path, custody.SETTLED, {"run_id": entry.run_id, "task_id": entry.task_id})
+    else:
+        detail = terminal()
+        if case == "invalid":
+            detail["lastSeq"] = True
+        elif case == "nothing_new":
+            monkeypatch.setattr(body, "observe_run", lambda *_: False)
+        else:
+            refusing(monkeypatch, custody.TERMINAL_OBSERVED)
+        assert custody.settle_run(tmp_path, None, entry, detail)["settled"]
+        bill, = (r for r in custody.custody_rows(tmp_path) if r["type"] == custody.SETTLED)
+        assert bill.get("terminal_read_owed") is False
+    held = current.held_runs(tmp_path)[entry.run_id]
+    assert not held.terminal_source and not current.collection_pending(held) and not answer_unread(held)
+    runtime = SimpleNamespace(runtime_id="body")
+    assert body.BodyRuntime._owing(runtime, None, held).observe is (case == "deep_self_review")
+
+
+def test_a_late_stop_read_cannot_replace_a_whole_answer_at_the_same_sequence(tmp_path, monkeypatch, money):
+    entry = started(tmp_path, engine_ref={"kind": "peer", "place_id": "there", "link_id": "link"})
+    stub = terminal(text="")
+    stub["summary"]["contentWithheld"] = "stop"
+    retain = body._retain
+
+    def race(root, row, detail, suffix):
+        if detail is stub:
+            assert body.observe_run(root, entry, terminal())
+        return retain(root, row, detail, suffix)
+
+    monkeypatch.setattr(body, "_retain", race)
+    assert custody.settle_run(tmp_path, None, entry, stub)["settled"]
+    body.collect_terminal(tmp_path, entry.run_id)
+    kept = current.run(tmp_path, entry.run_id)
+    assert body._read_source(tmp_path, kept, kept.terminal_source) == terminal()
+    assert body.retained_payload(tmp_path, kept)["primary_output"]["text"] == "complete answer"
+    replayed = current.fold(custody.custody_rows(tmp_path))["runs"][entry.run_id][0]
+    assert replayed["terminal_source"] == kept.terminal_source and not money
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_a_stop_upgrade_changes_the_attempt_only_when_the_new_source_was_read(
+        tmp_path, monkeypatch, money, unreadable):
+    entry = started(tmp_path, engine_ref={"kind": "peer", "place_id": "there", "link_id": "link"})
+    stub = terminal(text="")
+    stub["summary"]["contentWithheld"] = "stop"
+    assert body.observe_run(tmp_path, entry, stub)
+    original = current.run(tmp_path, entry.run_id).terminal_source
+    read = body._read_source
+    gateway = SimpleNamespace(engine_ref=entry.engine_ref, get_run=lambda *a, **kw: terminal())
+
+    def reread(root, row, ref):
+        if unreadable and ref != original:
+            raise OSError("new observation temporarily unreadable")
+        return read(root, row, ref)
+
+    with monkeypatch.context() as disk:
+        disk.setattr(body, "_read_source", reread)
+        body.collect_terminal(tmp_path, entry.run_id, gateway=gateway)
+    kept = current.run(tmp_path, entry.run_id)
+    assert kept.terminal_source != original
+    expected = (original if unreadable else kept.terminal_source)["sha256"]
+    assert kept.output_terminal_sha == kept.collection_attempt["inputs"]["terminal_sha"] == expected
+    assert body.collection_due(kept) is unreadable
+    if unreadable:
+        body.collect_terminal(tmp_path, entry.run_id, gateway=gateway)
+    latest = current.run(tmp_path, entry.run_id)
+    assert body.retained_payload(tmp_path, latest)["primary_output"]["text"] == "complete answer"
+    assert not body.collection_due(latest) and not money
+
+
 def test_a_refused_late_journal_cannot_lose_the_folder_the_answer_was_published_with(tmp_path, monkeypatch, money):
     """The folder of the engine's facts rides the row that publishes the answer, so the attempt's own record (the late
     journal) can be refused without losing it: the finished task's stored result, read as ``get_task_result`` reads it,
@@ -530,6 +760,51 @@ def read_with_its_facts(text, seq, snapshot, run="run-one"):
     detail["summary"].update(remoteRunDir="/synthetic/run", runDir=folder,
                              remoteArtifacts={"state": "mirrored", "snapshot": snapshot, "files": {}})
     return detail, folder
+
+
+@pytest.mark.parametrize("answer_already_saved", [False, True])
+def test_a_new_final_during_collection_earns_its_own_pass_at_the_same_sequence(
+        tmp_path, monkeypatch, driven_runtime, money, answer_already_saved):
+    from ouroboros import delegate_capture_attempt as capture
+    from ouroboros.tools import delegate_integration
+
+    runtime, _, tick = driven_runtime
+    entry = started(tmp_path, engine_ref=dict(REMOTE))
+    first, folder = read_with_its_facts("first", 4, "a" * 64)
+    second, other = read_with_its_facts("second answer", 4, "b" * 64)
+    gateway = remote_shell(entry, tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway, "close", lambda: None)
+    monkeypatch.setattr(body, "run_gateway", lambda *_: gateway)
+    assert body.observe_run(tmp_path, entry, first)
+    sha = current.run(tmp_path, entry.run_id).terminal_source["sha256"]
+    if answer_already_saved:  # only the capture pass remains, with no output attempt to take a digest from
+        with monkeypatch.context() as busy:
+            refusing(busy, custody.COLLECTION_ATTEMPTED)
+            tick()
+        assert current.run(tmp_path, entry.run_id).output_complete
+
+    prepare = delegate_integration.capture_terminal_patch_for_drive
+
+    def during_capture(*args, **kwargs):
+        assert body.observe_run(tmp_path, entry, second)
+        return prepare(*args, **kwargs)
+
+    with monkeypatch.context() as race:
+        race.setattr(delegate_integration, "capture_terminal_patch_for_drive", during_capture)
+        tick()
+    between = current.run(tmp_path, entry.run_id)
+    assert between.output_terminal_sha == sha != between.terminal_source["sha256"]
+    assert body._read_source(tmp_path, between, between.output_source)["primary_output"]["text"] == "first"
+    assert between.collection_attempt["inputs"] == {**capture.inputs(between), "terminal_sha": sha}
+    assert between.collection_attempt["fact_snapshot"] == {"terminal_sha": sha, "run_dir": folder}
+    assert capture.answer_unread(between) and capture.collection_due(between, generation=runtime.runtime_id)
+    tick()  # no explicit wait or new generation
+    final = current.run(tmp_path, entry.run_id)
+    assert body.retained_payload(tmp_path, final)["primary_output"]["text"] == "second answer"
+    assert final.collection_attempt["inputs"] == capture.inputs(final) and final.output_run_dir == other
+    assert not current.collection_pending(final) and not capture.collection_due(final, generation=runtime.runtime_id)
+    tick()
+    assert not runtime.collections and len(money) == 1
 
 
 def published_text(root, task_id, sha):

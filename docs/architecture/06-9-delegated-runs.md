@@ -8,7 +8,7 @@ What the engine and a nanny are: §6.3. The host talks to an engine on this comp
 
 If no engine of mine runs, the host starts the build that belongs to my release, or a newer one that has already served my data (§9). `OUROBOROS_CLAUDEXOR_BIN` names another program to start, `OUROBOROS_CLAUDEXOR_ATTACH_HOME` the engine of another installation of mine; the host then only joins that one, starts none and never turns to one that my human runs for themselves. A run stays with the engine that started it: every later look, answer, continuation and Stop goes there or fails.
 
-**Custody** is the host's record of the runs it answers for. The server goes through it every ten minutes (the sweep).
+The server sweeps **custody**, the host's record of its runs, every ten minutes.
 
 Code: `gateways/claudexor.py` (finding and starting the engine), `gateways/claudexor_observation.py` (reading runs), `execution_domain.py` (which engine holds a run).
 
@@ -46,15 +46,17 @@ Code: `delegate_accepted.py`.
 
 ### Collecting results
 
-The server saves the answer, the cost and the changed files of an ended run without waiting for the task that started it. Reviewers' runs are collected by their review. The collector never starts a run, answers its question or applies a result, but it asks a run with wider rights than it was given to stop. It closes only results that leave nothing to decide, such as a saved investigation or an unchanged copy; changes that may be applied wait for me.
+The server collects replies, costs and changed files even while the starter sleeps. Reviews collect their own. If saving a reply fails, the host books the cost once. A recorded duty to retry keeps the registration until saved or the owning store confirms absence. A Stop receipt cannot replace a saved reply. Each attempt names the final it read.
 
-Saving is not reading: my context shows `DELEGATED RESULT AVAILABLE` until the whole answer has reached the task that judges it, or `DELEGATED RESULT NEVER READ` if only a part did or that task's attempt has ended.
+The collector asks runs exceeding their grant to stop. It starts no runs, answers no questions and applies no changes. It closes only results needing no decision. I decide on changes.
 
-Code: `delegate_collection.py`, `delegate_capture_job.py`, `delegate_capture_attempt.py` (copying files), `delegate_named_evidence.py` (`.review-evidence/`).
+My context shows `DELEGATED RESULT AVAILABLE` until the judging task gets the full answer, or `DELEGATED RESULT NEVER READ` if it got only part or its attempt ended.
+
+Code: `delegate_collection.py`, `delegate_capture_job.py`, `delegate_capture_attempt.py`, `delegate_named_evidence.py` (`.review-evidence/`).
 
 ### Ending a run
 
-A decision that ends a task asks its runs to stop too. An accident that ends the task for good spares them: healthy, paid runs must not be lost.
+A deliberate end asks the task's runs to stop. An accident that ends the task for good spares healthy, paid runs.
 
 | What happened | The task's own runs | Its reviewers' runs |
 |---|---|---|
