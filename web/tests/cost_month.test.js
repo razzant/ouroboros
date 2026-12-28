@@ -189,16 +189,35 @@ test('Remove the monthly limit gives today\'s page back at once, at the limit\'s
     assert.deepEqual([page.full.hidden, page.calendar.hidden, page.now(MONTH).textContent, page.document.activeElement === page.now(MONTH)], [true, false, '$30,000', true]);
 });
 
-test('what was typed before Remove was pressed is no sum: the field that goes away with it saves nothing', async (t) => {
-    const page = await costsPage(t, { tokens: false });
-    let heard = true;
-    const change = () => page.node(MONTH).fire('change', { target: page.field(MONTH), stopPropagation() { heard = false; } });
+test('Remove is the next stop after the field, and the editor stays open between the two: what was typed is saved as both are left', async (t) => {
+    const page = await costsPage(t), lift = page.at('[data-setting-no-limit]'), head = page.node(MONTH);
+    const stops = head.querySelectorAll('button').concat(head.querySelectorAll('input'));
+    const order = (node) => { const all = []; const walk = (at) => { all.push(at); at.children.forEach(walk); }; walk(head); return all.indexOf(node); };
+    const after = stops.filter((stop) => order(stop) > order(page.field(MONTH))).sort((a, b) => order(a) - order(b));
+    assert.equal(after[0], lift);
+    const go = async (from, to) => { page.document.activeElement = to; await page.calendar.fire('focusout', { target: from, relatedTarget: to }); await settle(); };
+    const seen = () => [page.now(MONTH).hidden, page.at('[data-costs-lift]').hidden, page.server.posts.length];
     await page.type(MONTH, '5');
-    await change();
-    assert.equal(heard, true, 'a field left by itself says its change to the rows');
-    await page.press(page.at('[data-setting-no-limit]'));
-    await change();
-    assert.deepEqual([heard, page.server.posts], [false, [{ [MONTH]: 'unlimited' }]]);
+    await go(page.field(MONTH), lift);
+    assert.deepEqual(seen(), [true, false, 0], 'on the way to Remove nothing is saved and nothing closes');
+    await go(lift, page.field(MONTH));
+    assert.deepEqual([...seen(), page.field(MONTH).value], [true, false, 0, '5']);
+    // Escape on Remove gives the old number back, as in the field, and the window does not hear it.
+    await go(page.field(MONTH), lift);
+    assert.equal(await page.key(lift, 'Escape'), true);
+    assert.deepEqual([...seen(), page.now(MONTH).textContent, page.document.activeElement === page.now(MONTH)], [false, true, 0, '$40,000', true]);
+    // Passed by, Remove changes nothing: the typed sum is saved as the pair is left.
+    await page.type(MONTH, '50000');
+    await go(page.field(MONTH), lift);
+    await go(lift, page.turns[0]);
+    assert.deepEqual([...seen(), page.server.limit], [false, true, 1, 50000]);
+    // Pressed, it lifts the limit, and what its field held is no sum.
+    await page.type(MONTH, '7');
+    await go(page.field(MONTH), lift);
+    assert.equal(await page.key(lift, 'Enter'), false, 'Enter presses the button');
+    await page.press(lift);
+    await go(lift, page.document.body);
+    assert.deepEqual([page.server.posts.length, page.server.posts.at(-1)[MONTH], page.server.limit], [2, 'unlimited', null]);
 });
 
 test('without a monthly limit, and beside a server that knows none, the page is today\'s and never asks for the month', async (t) => {

@@ -185,8 +185,8 @@ const turnHtml = (step, label) => `<button type="button" class="btn btn-default 
 const PAGE = `
         <header class="costs-month-head" data-setting-row="${MONTH_KEY}">
             <p class="costs-month-sum"><b class="costs-month-figure" data-costs-figure data-i18n-fmt=""></b> <span class="costs-month-of" data-costs-of data-i18n-fmt=""></span> ${numberHtml(MONTH_KEY, 'Change the monthly limit', 'Limit for each month')}</p>
+            <div class="costs-month-line"><span data-costs-lift hidden><button type="button" class="consciousness-inline-link ui-hit-area" data-setting-no-limit>Remove the monthly limit</button></span><p class="ui-status" data-costs-line data-i18n-fmt=""></p>${resultHtml(MONTH_KEY)}</div>
             <div class="costs-month-turns">${turnHtml(-1, 'Previous month')}<h3 class="costs-month-name" data-costs-name data-i18n-fmt="" aria-live="polite"></h3>${turnHtml(1, 'Next month')}</div>
-            <div class="costs-month-line"><p class="ui-status" data-costs-line data-i18n-fmt=""></p>${resultHtml(MONTH_KEY)}<span data-costs-lift hidden><button type="button" class="consciousness-inline-link ui-hit-area" data-setting-no-limit>Remove the monthly limit</button></span></div>
             <p class="costs-month-side" data-costs-side data-i18n-fmt=""></p>
         </header>
         <section class="costs-mind" data-setting-row="${MIND_KEY}" aria-label="Consciousness, limit for a day">
@@ -246,7 +246,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
        by the same word as the amount beside it. What was typed and is not confirmed stays in the field and in the row's line. */
     const rows = [MONTH_KEY, MIND_KEY].map((key) => { const row = rowById(key); return { ...row, control: { ...row.control, blankKeeps: true } }; });
     const refused = (node) => rowRefused(node.dataset.settingRow);
-    let lifting = false;  // Remove was pressed: what its field held is no sum to save any more
+    let lifting = false;  // Remove was the last thing pressed here
     const pieces = (node) => ({ now: node.querySelector('[data-costs-number]'), field: node.querySelector('[data-costs-field]'),
         input: node.querySelector('[data-setting-control]'), lift: node.querySelector('[data-costs-lift]') });
     function sayNumber(node) {
@@ -256,9 +256,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         now.disabled = shown() > running() || Boolean(input.disabled && !input.dataset.settingBusy);
     }
     function turnField(node, open) {
-        const { now, field, input, lift } = pieces(node);
-        if (field.hidden === !open) return;
-        const at = document.activeElement;
+        const { now, field, input, lift } = pieces(node), at = document.activeElement;
         // WebKit gives a pressed button no focus: the page around it holds the keyboard then.
         const free = !at || at === document.body || node.contains(at) || Boolean(at.contains?.(node));
         now.hidden = open;
@@ -268,30 +266,35 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         if (open && free) { input.focus({ preventScroll: true }); input.select?.(); }
     }
     const nodeOf = (event) => event.target?.closest?.('[data-setting-row]');
-    const inField = (event) => Boolean(event.target?.matches?.('[data-setting-control]'));
-    const limits = bindSettingRows(host, { rows, onPaint: (_settings, _row, node) => sayNumber(node), onTyped(row, outcome) {
+    // Remove stands beside the field, so the editor is both: what was typed is saved, and the number comes back, as both are left.
+    const editorOf = (at) => (at?.matches?.('[data-setting-control], [data-setting-no-limit]') ? at.closest('[data-setting-row]') : null);
+    const limits = bindSettingRows(host, { rows, saves: true, onPaint: (_settings, _row, node) => sayNumber(node), onTyped(row, outcome) {
         // The text stands in its field again, with why it was not saved beside it.
         if (outcome?.state === 'refused') turnField(row.id === MONTH_KEY ? monthNode : mindNode, true);
     } });
-    host.addEventListener('input', (event) => { if (inField(event)) lifting = false; });
-    monthNode.addEventListener('change', (event) => { if (lifting) event.stopPropagation(); });  // before the rows hear it
+    host.addEventListener('input', () => { lifting = false; });
     function closeField(node) {
         const { now } = pieces(node);
         now.hidden = false;
-        now.focus({ preventScroll: true });  // leaving the field saves what was typed in it
+        now.focus({ preventScroll: true });
         turnField(node, false);
     }
-    // After settings_controls.js, which takes an unsaved text back at Escape: that press is spent on the number.
+    // After settings_controls.js, which takes an unsaved text back at Escape in its field: that press is spent on the number.
     host.addEventListener('keydown', (event) => {
-        if (!inField(event) || event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
-        const node = nodeOf(event);
+        const node = editorOf(event.target), onRemove = event.target?.matches?.('[data-setting-no-limit]');
+        if (!node || event.isComposing || (event.key !== 'Escape' && (onRemove || event.key !== 'Enter'))) return;
         event.preventDefault();
+        if (onRemove) limits.takeBack(pieces(node).input);
         if (!refused(node)) closeField(node);
     });
     host.addEventListener('focusout', (event) => {
-        if (!inField(event) || refused(nodeOf(event))) return;
+        const node = editorOf(event.target);
+        if (!node || editorOf(event.relatedTarget) === node) return;
+        const { input } = pieces(node);
+        if (input.dataset.settingDirty === '1') limits.save(input);
+        if (refused(node)) return;
         limits.paint();  // left, a field shows what stands: the limit may have moved elsewhere meanwhile
-        turnField(nodeOf(event), false);
+        turnField(node, false);
     });
     // The act beside an open field is pressed before the field is left, which would take it away under the press.
     host.addEventListener('mousedown', (event) => { if (event.target?.closest?.('[data-costs-lift]')) event.preventDefault(); });

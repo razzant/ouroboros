@@ -1428,8 +1428,9 @@ function commitPair(row, inputs, target, { ask }) {
  * key's field goes over (`commitSetting`) and `ctx.onTyped(row, outcome)` hears what became of a typed value;
  * `ctx.openDoor(row, opener)` takes a door's press; `ctx.onPaint(settings, row, node)` paints the row's own control and
  * words from the document whenever it holds no pending custom choice or draft. Answers
- * `{ paint, leave, dispose }`: `paint()` after a fresh read (it never touches a focused or typed field), `leave()` when the
- * page is left (a result the owner saw ends there, but for a secret still unsaved), `dispose()` when it is torn down.
+ * `{ paint, leave, dispose, save, takeBack }`: `paint()` after a fresh read (it never touches a focused or typed field), `leave()`
+ * when the page is left (a result the owner saw ends there, but for a secret still unsaved), `dispose()` when it is torn down. With
+ * `ctx.saves` the page knows itself when a field is left: it says so (`save(input)`), or that what was typed goes (`takeBack(input)`).
  */
 export function bindSettingRows(container, ctx = {}) {
     const find = (id) => ctx.rows?.find((row) => row.id === id) || rowById(id);
@@ -1535,7 +1536,7 @@ export function bindSettingRows(container, ctx = {}) {
         next?.focus?.();
     };
     container.addEventListener('input', onInput);
-    container.addEventListener('change', onChange);
+    if (!ctx.saves) container.addEventListener('change', onChange);
     container.addEventListener('focusout', onFocusout);
     container.addEventListener('click', onClick);
     container.addEventListener('keydown', onKeydown);
@@ -1548,6 +1549,8 @@ export function bindSettingRows(container, ctx = {}) {
     return {
         paint: () => bindings.forEach(({ paint }) => paint()),
         leave,
+        save: (input) => onChange({ target: input }),
+        takeBack: (input) => takeBack({ target: input, preventDefault() {} }),
         dispose() {
             leave();
             bindings.forEach(({ row, paint }) => BOUND.get(row.id)?.delete(paint));

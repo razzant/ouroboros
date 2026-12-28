@@ -8211,10 +8211,10 @@ html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .s
 .costs-month:not([data-lead="available"]):not([data-elsewhere]) .costs-month-figure { font-size: var(--type-page); letter-spacing: 0; }
 .costs-month-of { color: var(--text-meta); font-size: var(--sum-words); font-weight: 600; }
 .costs-month[data-elsewhere] .costs-month-sum > .costs-number { display: none; }  /* another month's limit is not changed here */
-.costs-month-turns { display: flex; align-items: center; gap: var(--space-2); justify-self: end; }
+.costs-month-turns { display: flex; grid-area: 1 / 2; align-items: center; gap: var(--space-2); justify-self: end; }
 .costs-month-turn { --control-pad-x: 0; width: var(--control-h); }
 .costs-month-name { min-width: 5.75rem; color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; text-align: center; }
-.costs-month-line { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-3); min-height: 2rem; min-width: 0; color: var(--text-meta); font-size: var(--type-section); line-height: var(--line-title); }
+.costs-month-line { display: flex; grid-area: 2 / 1; flex-wrap: wrap; align-items: center; gap: 0 var(--space-3); min-height: 2rem; min-width: 0; color: var(--text-meta); font-size: var(--type-section); line-height: var(--line-title); }
 .costs-month-line > .ui-status { font-size: inherit; line-height: inherit; }
 .costs-month-side { justify-self: end; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); font-variant-numeric: tabular-nums; }
 .costs-month-side:empty { display: none; }
@@ -8225,6 +8225,7 @@ html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .s
     box-shadow: 0 0 0 1px var(--focus-accent-border), 0 0 0 4px var(--focus-accent-ring); color: var(--text-primary); font-size: var(--sum-words); font-weight: 600; }
 .costs-number-field > input { width: 5.5em; min-width: 0; padding: 0; border: 0; outline: 0; background: none; color: inherit; font: inherit; font-variant-numeric: tabular-nums; }
 .costs-number-result, .costs-month-line > [data-costs-lift] { font-size: var(--type-body); line-height: var(--line-body); }
+.costs-month-line > [data-costs-lift] { order: 1; }  /* the keyboard finds it right after the field, the eye after the line */
 .costs-number-result:empty { display: none; }
 .costs-mind { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; column-gap: var(--space-3); row-gap: 2px; align-items: center; padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
     border-radius: var(--radius-object); background: var(--surface-tray); }
@@ -8332,6 +8333,7 @@ button.costs-day-row { cursor: pointer; }
 @container dashboard (max-width: 30rem) {
     .costs-month { gap: var(--space-3); padding-top: 0; }
     .costs-month-head { grid-template-columns: minmax(0, 1fr); row-gap: var(--space-1); }
+    .costs-month-head > * { grid-area: auto; }
     .costs-month-turns { order: -1; justify-self: stretch; justify-content: space-between; margin-bottom: var(--space-1); }
     .costs-month-name { font-size: var(--type-page); }
     .costs-month-line { min-height: 0; line-height: var(--line-body); }
