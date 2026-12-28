@@ -353,7 +353,7 @@ export function createChatInstance({
     let leaving = false;
     let visit = 0, historyReadAbort = null, outageAway = null;
     const roomVisit = () => { const at = visit; return () => !destroyed && !leaving && at === visit; };
-    const isInstanceVisible = () => !leaving && Boolean(messagesDiv) && messagesDiv.offsetParent !== null && !document.hidden;
+    const isInstanceVisible = () => !leaving && messagesDiv.offsetParent !== null && !document.hidden;
     // A visible but unfocused window can paint arrivals without crediting reads.
     const attended = () => isInstanceVisible() && document.hasFocus?.() !== false;
     const isProtected = (node) => historyNodeIsProtected(node, messagesDiv);
@@ -653,8 +653,8 @@ export function createChatInstance({
     const { captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor, serializeTimelineAnchor, anchorOwnersReady } =
         createTimelineAnchors({ messagesDiv, liveCardRecords, band, flowTop, surface: replies.earlier?.surface });
     // Far rows skipped once laid out (style.css); a restyle may change every row's size at once, and the reading owner
-    // places the passage again. Main away keeps its feed laid out (style.css), so its rows keep their sleep (`suspend`);
-    // a Project put away is hidden, and its rows are laid out anew on its return.
+    // places the passage again. A room only covered stays laid out and its rows keep their sleep (`suspend`); a Project
+    // put away is hidden and laid out anew on its return.
     let rowSleep = createRowSleep({ feed: messagesDiv, onRestyle: () => reading.reflow() });
     // Text fitting changes layout a frame later; a follower lands again.
     const offRefit = onRefit((els) => { if (reading.stick && els.some((el) => messagesDiv.contains(el))) reading.reflow(); });
@@ -2330,8 +2330,7 @@ export function createChatInstance({
                 // Later hydration joins this successful source read.
                 roomProfile.settleInitialHydration(historySyncPromise);
                 syncLoadOlderControl();
-                // A first opening follows the newest message (owner 2026-07-10,
-                // 2026-10-05); an in-room intent still awaiting data lands first.
+                // A first opening follows the newest message (owner 2026-10-05); an in-room intent still awaiting data lands first.
                 if (reading.pending) {
                     updateMessagesPadding(false);
                     reading.position();
@@ -2438,10 +2437,10 @@ export function createChatInstance({
     // Dynamic CSS reserve keeps the absolute composer from covering messages.
 
     // A scroll is read on its frame (reading.observe); only navigation changes follow intent.
-    messagesDiv?.addEventListener('scroll', reading.observe, { passive: true });
+    messagesDiv.addEventListener('scroll', reading.observe, { passive: true });
     // An image's load reflows next frame, once its scrolls were read, unless the place holds (reading.held).
     let loadReflowQueued = false;
-    messagesDiv?.addEventListener('load', () => {
+    messagesDiv.addEventListener('load', () => {
         if (loadReflowQueued || reading.held) return;
         loadReflowQueued = true;
         requestAnimationFrame(() => { loadReflowQueued = false; if (!destroyed) reading.reflow(); });
@@ -2554,10 +2553,7 @@ export function createChatInstance({
     function scheduleReflow() {
         if (reflowQueued) return;
         reflowQueued = true;
-        requestAnimationFrame(() => {
-            reflowQueued = false;
-            reflowViewport();
-        });
+        requestAnimationFrame(() => { reflowQueued = false; reflowViewport(); });
     }
 
     function installChatResizeObservers() {
@@ -3053,9 +3049,7 @@ export function createChatInstance({
                     const finished = activeDirectActivities.get(explicitTaskId);
                     activeDirectActivities.delete(explicitTaskId);
                     if (!REUSABLE_TASK_IDS.has(explicitTaskId)) recordConcludedActivity(explicitTaskId, taskTerminalPhase(msg));
-                    if (finished?.clientMessageId) {
-                        pendingSubmissions.delete(finished.clientMessageId);
-                    }
+                    if (finished?.clientMessageId) pendingSubmissions.delete(finished.clientMessageId);
                 } else if (addressedBubble(() => [...messagesDiv.querySelectorAll('.chat-bubble')], msg)) {
                     // A repeat of a row already shown (kept while hidden, or delivered again) ends no later turn.
                 } else if (unkeyedFrameEndsTurn(msg)) {  // a legacy model final
@@ -3336,10 +3330,7 @@ export function createChatInstance({
             emptyWelcome?.dispose();
             readReceipt.cancel();
             sharedRead.dispose();
-            for (const dispose of wsDisposers) {
-                try { dispose(); } catch {}
-            }
-            wsDisposers.length = 0;
+            for (const dispose of wsDisposers) try { dispose(); } catch {}
             historyControls.endRecent();
             historyControls.destroy(); coverWatch?.disconnect();
             window.removeEventListener('ouro:language-changed', handleHistoryLanguage);
@@ -3359,7 +3350,6 @@ export function createChatInstance({
             focusPanel?.removeEventListener('keydown', showFocus);
             inputArea?.removeEventListener('ouro:composer-reserve', syncComposerReserve);
             chatResizeObserver?.disconnect();
-            chatResizeObserver = null;
             unwatchEdges();
             historyResyncScheduler.cancel();
             preview.destroy();
@@ -3372,7 +3362,6 @@ export function createChatInstance({
                 seenMessageKeys, pageHistoryIds, historicalTerminals, pendingHistoryEvictions,
                 pendingHistoryUpserts, pendingLiveEvictions, pendingCardLanes]) held.clear();
             messageKeyOrder.length = 0;
-            recentCoverage = null;
             try { destroyChatMarkdown(page); page.remove(); } catch {}
         },
     };
