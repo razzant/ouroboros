@@ -4071,8 +4071,7 @@ Update indicator (§4) ending it, and the update check (no Check button): beside
 glyph turns as it checks, its answer a tick or a warning in that glyph's place, a failure's reason its tooltip and
 description (on touch Updates' check); the Update indicator (§4) or an install with no check leaves it plain. A version too long for
 the column ellipsizes, the check's name whole. Where the rail's controls do not fit, the rail scrolls with the sidebar
-so keyboard focus can reach its foot. Extensions opens through Settings › Extensions (the Connections group), Settings
-chosen meanwhile. A Project row is two
+so keyboard focus can reach its foot. Extensions is a page of Settings (the Connections group). A Project row is two
 lines within equal insets: the name and its time, then one line with the row's mark (a name with no such line may
 take both, centred if markless): the opening words of the question that waits for the owner, or the sentence that
 says what waits where it has no words of its own (an action only the owner can take, an answer whose delivery is
@@ -4113,14 +4112,15 @@ are this row; a list groups it under a quiet group name, on a phone one card of 
 
 ### A section with pages
 
-Settings, Dashboard and Extensions share a list and page layout. From a 40rem section box, the list is a rail
-(`--section-rail-w`) beside its page; in Settings, Dashboard and MCP servers its first card stands level with the rail's first row.
+Settings and Dashboard share a list and page layout. From a 40rem section box, the list is a rail
+(`--section-rail-w`) beside its page, whose first card stands level with the rail's first row.
 The band holds list controls (Settings' search; on phones, in the list) and
 page controls. The chosen row names its page; the heading stays for readers, deeper levels keep their names, and a page reached by a
 jump from another place shows its name after the named Back.
-A page is always open: initially Models in Settings, Skills in Extensions; later the device's last choice.
+A page is always open: initially Models in Settings; later the device's last choice, never one of Extensions after a reload.
 Dashboard lists Activity first, open until another page is chosen, and Logs second; both say under their names what they hold.
-Extensions holds Skills, MCP servers, Browse and Sources; its rows carry the owner's mark for what waits on their page. Editors open over their lists; Sources’ Publish one jumps to Skills with Back.
+Extensions opens Skills, MCP servers, Browse and Sources over itself; its rows carry the owner's mark for what waits on their page.
+An address deep in a section lies over the pages it belongs to; Back goes one page at a time, to the control pressed.
 Narrower, the list stands under the section name, or the page under Back and its name.
 Choosing a row keeps the list's position; the page arrives on `--motion-fade`. Section pages are never tabs (§3).
 
@@ -4175,7 +4175,7 @@ it. Reduced motion keeps the finger tracking and drops the rest.
 
 ### Moving between places
 
-Settings, the Dashboard, Circles, Files, Widgets and Extensions open in one window over everything, the icons included:
+Settings, the Dashboard, Circles, Files and Widgets open in one window over everything, the icons included:
 at most 1104 × 900 px (the board 1408 wide) over a blurred veil, on a phone and in Telegram a sheet from below that a
 finger pulls down by its head (`web/modules/place_window.js`). Nothing outside it can be used; ×, Escape, Back or a
 press outside closes it, and the room, its draft, caret, marked words and everything opened stand as they were. It
@@ -4246,7 +4246,7 @@ and More use the shared glyphs (`web/modules/page_icons.js`).
 ### Page header
 
 The shared header (`web/modules/page_header.js`) draws one row, without decorative icons. Its first control is Back,
-its destination in its name: the top layer's, peeled one by one (“Back to Extensions › Skills”). A return to another
+its destination in its name: the top layer's, peeled one by one (“Back to Settings › Models”). A return to another
 place shows that destination after the arrow on a desk, in the same capsule (`‹ Settings`), and the page's own name
 follows it (Telegram draws that Back: the page's name stands alone). The page's name and controls win the row: the return yields first, its words ending in an ellipsis, and a
 narrow row keeps the round arrow, as do a level's Back, a move inside one place and the stack layout. Two panes put it over the page column. A model role names its destination (Consciousness model), distinct from its
@@ -4272,7 +4272,7 @@ state. Panic and × never yield (audit №2, owner 2026-10-28T22:09Z; sidebar na
 Beside Main on a desk, alike in every status, only a name showing fewer than three letters and an ellipsis takes the
 chip's word, then, if needed, the bar takes the scale's smaller gaps and insets, Panic keeping its word, height and
 place (#5001; the three letters are an implementation choice).
-In Extensions, Back names the return. Each page owns its actions: Skills keeps Refresh and Update all in the header; MCP controls stay with the server.
+Each page owns its actions: the skill pages keep Refresh and Update all in the header; MCP controls stay with the server.
 Files keeps location and actions in the band, its divider at the window top; the filter and the Hidden files switch
 head the list, which scrolls under the shared fade. In the stack layout, outside Telegram's fullscreen row, two rows
 stand above the list: the actions and the Hidden files switch end the header's row after its name and scroll sideways

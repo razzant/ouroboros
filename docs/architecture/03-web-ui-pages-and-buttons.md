@@ -1,6 +1,6 @@
 # 3. Web UI Pages & Buttons
 
-My human sees and steers me on one web page, in the desktop app, browsers, Docker, Telegram and on phones: Main, Projects, Circles, Files, Widgets, Extensions, Dashboard (logs, costs) and Settings. It has no build step. What it shows, the host decides: where a message belongs, how a work ended and whether it still runs.
+My human sees and steers me on one web page, in the desktop app, browsers, Docker, Telegram and on phones: Main, Projects, Circles, Files, Widgets, Dashboard (logs, costs) and Settings. It has no build step. What it shows, the host decides: where a message belongs, how a work ended and whether it still runs.
 
 ```
 web/modules/ — the browser modules by what they do; my tool `query_code` gives the complete list (`module_map`)
@@ -107,7 +107,7 @@ Code: `files.js`, `files_say.js`.
 
 ### Extensions and Widgets
 
-**Extensions** holds Skills, MCP servers, Browse and Sources. *Browse* shows a saved catalog and live registries. Install checks that a catalog's release is still the one on the card and refuses files that do not match its digest; a registry gives none. Why an MCP server does not work is judged once, from its status, so its page, the list and Ouroboros's card in Settings show the same cause and the same button.
+**Extensions** in Settings holds Skills, MCP servers, Browse and Sources. *Browse* shows a saved catalog and live registries. Install checks that a catalog's release is still the one on the card and refuses files that do not match its digest; a registry gives none. Why an MCP server does not work is judged once, from its status, so its page, the list and Ouroboros's card in Settings show the same cause and the same button.
 
 Merge, Replace and Keep (answers to a skill's update), Skip review, a grant of access and the deletion of a skill made here apply only to the exact files that were shown; if these have changed, the server refuses. Enable and Uninstall name only the skill, Repair also its folder (CLIENT_CONTRACT §11–12). Changes to skills wait in a queue; a later Off from my human wins over a waiting turn-on, not over an installation and its grants.
 
