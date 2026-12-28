@@ -1,7 +1,8 @@
 """Running works shaped like an owner's install, through the real roster producers (task store, queue, fences).
 
 Synthetic words only: what each kind of row records (a dated focus with its retained source, an owner question, an
-owner's Pause with its words, a model wait, a sleep, a held Continue, a project-bound work) at its real field sizes.
+owner's Pause with its words, one word that paused several, a model wait, a sleep, a held Continue, a project-bound work)
+at its real field sizes.
 """
 from __future__ import annotations
 
@@ -12,6 +13,9 @@ from tests._shared import write_queue_document
 # Kinds in the proportions a long-running install keeps them; 39 rows in all (the owner's count on 25.11.2026).
 KINDS = ("focused",) * 20 + ("paused",) * 6 + ("question",) * 4 + ("model",) * 3 + ("sleep",) * 2 + ("held",) * 2 + (
     "project",) * 2
+
+
+TOGETHER = "make room on this computer for my call; I bring them back a few at a time"  # one word that stops several works
 
 
 def _words(seed: str, size: int) -> str:
@@ -28,6 +32,16 @@ def focus(task_id: str, n: int) -> dict:
                               "size": 1200 + n, "sha256": f"{n:064x}"}}
 
 
+def pause(row: dict, day: int) -> None:
+    """Give a roster row the facts it has while one word of the owner holds it (``peer_roster``), said on this day."""
+    by, said = {"actor": "owner", "text": TOGETHER, "at": f"2026-12-{day}T09:00:00Z"}, {"state": "paused", "release": "resume"}
+    row.update(stop={**said, "by": by, "cause": "pause", "scope": "tree", "ui_code": "owner_paused", "fence_id": f"f{day}",
+                     "generation": 1, "request_id": f"r{day}", "requested_at": f"2026-12-{day}T09:00:01Z",
+                     "paused_at": f"2026-12-{day}T09:01:00Z"},
+               waiting=[{**said, "kind": "owner_pause", "reason": "paused_by_owner", "text": "You paused it",
+                         "since": by["at"], "by": f"owner: {TOGETHER}"}], release="resume", refusal={})
+
+
 def build(root, kinds=KINDS) -> list:
     """Write every row's task result and one queue snapshot; returns the root ids in queue order."""
     from ouroboros.projects_registry import bind_task_to_project, create_project
@@ -40,12 +54,12 @@ def build(root, kinds=KINDS) -> list:
         title = _words(f"Work {n}: {kind} on the owner's request", 70)
         task = {"id": task_id, "chat_id": 1, "title": title, "focus": focus(task_id, n)}
         stored = {}
-        if kind == "paused":
-            by = {"actor": "owner", "text": _words(f"wait until I answer about the budget {n}", 90),
-                  "at": f"2026-11-2{n % 6}T09:00:00Z"}
+        if kind in ("paused", "together"):
+            by = {"actor": "owner", "at": f"2026-11-2{n % 6}T09:00:00Z",
+                  "text": TOGETHER if kind == "together" else _words(f"wait until I answer about the budget {n}", 90)}
             stored["owner_pause"] = {"state": "paused", "requested_by": "owner", "by": by, "fence_id": f"f{n}",
-                                     "generation": 1, "request_id": f"r{n}", "requested_at": by["at"],
-                                     "paused_at": by["at"], "root_task_id": task_id,
+                                     "generation": 1, "request_id": f"r{n}", "requested_at": f"2026-11-2{n % 6}T09:00:01Z",
+                                     "paused_at": f"2026-11-2{n % 6}T09:01:00Z", "root_task_id": task_id,
                                      "requests": {f"r{n}": {"by": by, "fence_id": f"f{n}", "generation": 1}}}
         elif kind == "question":
             stored["owner_quiz"] = {f"q{n}": {"state": "open", "question": _words(f"Which option for step {n}?", 120),

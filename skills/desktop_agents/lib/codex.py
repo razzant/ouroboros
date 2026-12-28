@@ -50,7 +50,7 @@ import subprocess
 from typing import Any, Callable, Optional
 
 from . import common as c
-from .store import EXPIRED, FAILED, PENDING_SEND, Outbox, expired
+from .store import EXPIRED, FAILED, PENDING_SEND, UNKNOWN, Outbox, expired
 
 PROGRAM = "codex"
 QUEUE_TIMEOUT_SEC = 30
@@ -65,8 +65,7 @@ _ENDS = ("task_complete", "turn_aborted")
 _PEER_SERVER, _PEER_TOOL = "ouroboros_peer_inbox", "read_letter"  # codex_receiver
 NUL_LETTER = "a Codex letter cannot contain a NUL character; nothing queued"
 _INBOX_HINT = ("No letter was sent or queued. This turn needs a live watcher and a signal from the trusted "
-               "local Codex receiver. Check that both hooks and read_letter are available in this turn. "
-               "Report the undelivered correction now.")
+               "local Codex receiver. Check that both hooks and read_letter are available in this turn.")
 PEER_RECEIVER_PLATFORM = ("the peer receiver is not supported on this platform, so a running Codex turn cannot "
                           "take a current-turn letter here; nothing was sent or queued")
 
@@ -342,9 +341,10 @@ def target(session_id: str, *, for_live: bool = False) -> tuple[Optional[dict], 
         return None, c.SESSION_NOT_FOUND, _FULL_UUID_REQUIRED
     try:
         row = c.first(threads(session_id=session_id, include_closed=True, limit=1, include_exec=True,
-                              report_errors=for_live))
-    except (OSError, sqlite3.Error):
-        return None, c.CURRENT_TURN_UNAVAILABLE, "The stored Codex thread could not be verified; nothing was sent."
+                              report_errors=True))
+    except (OSError, sqlite3.Error):  # unread, which says nothing about whether the thread exists
+        return None, c.CURRENT_TURN_UNAVAILABLE if for_live else c.FAILED, (
+            "The stored Codex thread could not be verified; nothing was sent.")
     if not row or row["id"] != session_id:
         return None, c.SESSION_NOT_FOUND, ""
     if row["archived"]:
@@ -531,8 +531,7 @@ def send(row: dict, text: str, *, run=c.run, delivery: str = c.SEND_NOW) -> tupl
     receipt = _RECEIPT.search(done.stdout or "")
     if done.returncode == 0 and receipt and receipt.group(2) == thread:
         return c.QUEUED_NEXT_TURN, (f"queued as Codex message {receipt.group(1)}; "
-                                    "Codex has not confirmed a take. Even an idle thread may have to be opened. "
-                                    "Report the delay now; check by reference and do not resend.")
+                                    "Codex has not confirmed a take. Even an idle thread may have to be opened.")
     return c.SENT_UNCONFIRMED, (f"codex queue exited {done.returncode} without a receipt for this thread: {out}; "
                                 "the outcome is uncertain, not resent")
 
@@ -869,7 +868,15 @@ def _look_for_take(source: dict, saved: Optional[dict], thread: str, budget: int
 def observe_take(record: dict) -> bool:
     """An ended watch may have stopped just before the native take. Read one more window for that fact alone."""
     source = record.get("pre_send_watermark") or {}
-    if record.get("state") != EXPIRED and not (record.get("state") == FAILED and (
+    if record.get("codex_offer") or "steer_turn_id" in source:
+        return False
+    if record.get("state") == UNKNOWN:
+        # A dead sender left no submission receipt. Start at the witnessed native queue reservation only.
+        if (record.get("program") != PROGRAM or record.get("delivery") != c.NEXT_TURN
+                or not source.get("file") or type(source.get("offset")) is not int
+                or not source.get("thread") or source["thread"] != record.get("session_id")):
+            return False
+    elif record.get("state") != EXPIRED and not (record.get("state") == FAILED and (
             record.get("status") == c.REPLY_AMBIGUOUS or source.get("closed") in ("turn_aborted", "no_text"))):
         return False
     mark, _ = _look_for_take(source, record.get("queue_observation"), record["session_id"], 1, forward_only=True)
