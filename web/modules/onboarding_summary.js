@@ -115,6 +115,8 @@ export function createSummaryStep({ bootstrap = {}, contract = {}, state, limits
 
     const parts = (read) => ({ above: above(read), below: below(), out: wayOutHtml(read) });
     let shown = {};
+    // Where the focus goes when its control is gone: the words under the rows, else the step's title.
+    const standing = (root) => root.querySelector(shown.out ? '[data-review-part="out"]' : '.step-title');
 
     return {
         html() {
@@ -144,24 +146,22 @@ export function createSummaryStep({ bootstrap = {}, contract = {}, state, limits
                 recover.allowNoReviewers?.(target.checked);
             }));
         },
-        /** What waits for an answer comes into view and has the focus; without any, the step's title. */
+        /** What waits for an answer comes into view and has the focus. */
         lead(root) {
-            const out = root.querySelector('[data-review-part="out"]');
-            out?.scrollIntoView?.({ block: 'nearest' });
-            (shown.out ? out : root.querySelector('.step-title'))?.focus?.({ preventScroll: true });
+            if (shown.out) standing(root)?.scrollIntoView?.({ block: 'nearest' });
+            standing(root)?.focus?.({ preventScroll: true });
         },
-        /** Rewrites only what now reads otherwise, so a late read takes no press and no focus: a control that is gone
-         *  leaves it to the words that stand there now. */
+        /** Rewrites only what now reads otherwise, so a late read takes no press and no focus. */
         refresh(root) {
             const read = reads();
             if (state.allowNoReviewers && JSON.stringify(read.catalog ?? null) !== confirmedFor) recover.allowNoReviewers?.(false);
             for (const [name, markup] of Object.entries(parts(read))) {
                 const part = root.querySelector(`[data-review-part="${name}"]`);
                 if (!part || shown[name] === markup) continue;
-                const at = part.ownerDocument.activeElement, held = at !== part && part.contains(at);
-                const press = held && at.getAttributeNames().find((attribute) => attribute.startsWith('data-review-'));
+                const at = part.ownerDocument.activeElement, held = part.contains(at);
+                const press = held && at !== part && at.getAttributeNames().find((attribute) => attribute.startsWith('data-review-'));
                 part.innerHTML = shown[name] = markup;
-                if (held) (press && part.querySelector(`[${press}="${at.getAttribute(press)}"]`) || part).focus({ preventScroll: true });
+                if (held) (press && part.querySelector(`[${press}="${at.getAttribute(press)}"]`) || standing(root))?.focus({ preventScroll: true });
             }
         },
     };

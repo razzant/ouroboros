@@ -174,7 +174,6 @@ test('a press that is gone leaves the focus to the words that stand there now; o
     assert.ok(at(out));
     page.facts.agents.refusal = null;
     page.step.refresh(page.body);
-    page.step.lead(page.body);
     assert.ok(at('.step-title'), 'nothing waits any more');
 });
 
