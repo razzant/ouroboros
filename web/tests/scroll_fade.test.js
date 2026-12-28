@@ -294,6 +294,10 @@ test('keyboard focus clears the fade, while pointer focus and focus handed back 
     f.listeners.get('focusin')({ target: row });
     assert.equal(f.scroller.scrollTop, 200, 'pointer focus, or focus a closed menu hands back, does not move the list');
     keyboard = true;
+    row.hasAttribute = (name) => name === 'data-layer-landing';
+    f.listeners.get('focusin')({ target: row });
+    assert.equal(f.scroller.scrollTop, 200, 'a level the keyboard begins at is no row to reveal');
+    row.hasAttribute = () => false;
     f.listeners.get('focusin')({ target: row });
     assert.equal(f.scroller.scrollTop, 188, 'the row clears the 32px top fade before focus is visible');
 });

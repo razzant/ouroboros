@@ -369,7 +369,7 @@ Code: `files.py`.
 | POST | `/api/mcp/import/preview` | Pasted configuration into drafts |
 | GET | `/auth/mcp-client.json` | My public client document, if set up (§7) |
 
-Code: `control.py`, `cost_breakdown.py`, `storage.py`, `kept_services.py`, `logs.py`, `models.py`, `mcp.py`.
+Code: `control.py`, `cost_breakdown.py`, `cost_month.py`, `storage.py`, `kept_services.py`, `logs.py`, `models.py`, `mcp.py`.
 
 ### Routes for skills: the Host Service
 

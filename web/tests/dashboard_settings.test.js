@@ -10,7 +10,8 @@ import { STATUS_READ_LIFETIME_MS, accountRows } from '../modules/claudexor_statu
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { AUTONOMY_LEVELS } from '../modules/consciousness_autonomy.js';
 import { cardWords, initConsciousnessDashboard, waitWords } from '../modules/consciousness_dashboard.js';
-import { allowancePresentation, costDashboardPresentation, initCosts, subscriptionDoors } from '../modules/costs.js';
+import { allowancePresentation, costDashboardPresentation, initCosts } from '../modules/costs.js';
+import { subscriptionDoors } from '../modules/costs_subscriptions.js';
 import { focusSettingRow, initDashboard, mountTabSettings } from '../modules/dashboard.js';
 import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_pages.js';
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
@@ -2215,7 +2216,8 @@ test('Costs › Subscriptions resumes an unfinished read when Dashboard is shown
 
     state.activePage = 'dashboard';
     window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'dashboard' } }));
-    assert.equal(pending.length, 2, 'the page return starts one fresh read without a subtab event');
+    await settle();
+    assert.equal(pending.length, 2, 'the page return starts one fresh read as it ends, without a subtab event');
     pending[1].resolve(passive({ profiles: { profiles: [] }, quota: [] }));
     await settle();
     assert.deepEqual(doors(), ['accounts']);
@@ -2343,7 +2345,8 @@ test('Costs › Subscriptions resumes at once when Dashboard returns with Costs 
     assert.equal(pending[0].signal.aborted, true, 'leaving the Dashboard releases the read');
     state.activePage = 'dashboard';
     window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'dashboard' } }));
-    assert.equal(pending.length, 2, 'the page keeps its box beside the list: the return reads at once');
+    await settle();
+    assert.equal(pending.length, 2, 'the page keeps its box beside the list: the return reads as it ends');
     assert.deepEqual(announced, ['costs'], 'and no tab was announced for it');
     pending[1].resolve(passive({ profiles: { profiles: [] }, quota: [] }));
     pending[0].resolve(passive());
@@ -2677,8 +2680,8 @@ test('Costs gives back what it took when its owner destroys it: its socket, its 
 
 test('the app that mounts Costs destroys it with its other pages when the window goes', () => {
     const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
-    assert.ok(/const costs = initCosts\(\{ \.\.\.ctx, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls, onTabAnswer: tabAnswer\('costs'\) \}\);/.test(app),
-        'the owner keeps what initCosts answers, and hands it the band as it hands Logs');
+    assert.ok(/const costs = initCostsPage\(\{ \.\.\.ctx, layers, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls, onTabAnswer: tabAnswer\('costs'\) \}\);/.test(app),
+        'the owner keeps what initCostsPage answers, and hands it the band as it hands Logs');
     assert.ok(/costs\.destroy\(\);/.test(app.slice(app.indexOf("window.addEventListener('pagehide'"))), 'and gives it back where the other pages are');
 });
 

@@ -15,6 +15,10 @@ export const leftLine = (remaining, limit) => {
     return `${money.charAt(0).toUpperCase()}${money.slice(1)} left`;
 };
 
+/** By how much a limit is passed, 0 while it is not: the one comparison of every place that says so. To the millionth of a dollar
+ *  the ledger keeps, so a call that goes a hair over is said and an error of the arithmetic is not. */
+export const overLimit = (spent, limit) => Math.max(0, Math.round((spent - limit) * 1e6) / 1e6);
+
 /** A limit card's figures: the known spend beside its limit (0: none), what is left of it and the share its bar fills. */
 export function limitFigures(known, limit, remaining) {
     const reached = limit > 0 && known >= limit;
@@ -36,12 +40,15 @@ export const coverageLine = (unpriced, unresolved, limit) => [incompletePriceCov
 
 /** Dates in the zone a month's money turns in, wherever they are read: `January 1`, or the parts asked for. '' when this
  *  engine does not know the zone: a date of another one could be a day off. */
-const datesIn = (timeZone) => (iso, parts = { month: 'long', day: 'numeric' }) => {
+export const datesIn = (timeZone) => (iso, parts = { month: 'long', day: 'numeric' }) => {
     try { return new Date(iso).toLocaleDateString('en-US', { ...parts, timeZone }); } catch { return ''; }
 };
 
+/** Whether the month that starts at this instant starts at this device's midnight too, so its dates need no zone beside them. */
+export const turnsHere = (starts) => { const at = new Date(starts); return at.getDate() === 1 && !at.getHours() && !at.getMinutes(); };
+
 // A narrow card breaks the sentence between words, never a date between its month and its day.
-const DATE_SPACE = /(\p{L}) (?=\d)|(\d) (?=\p{L})/gu;
+export const DATE_SPACE = /(\p{L}) (?=\d)|(\d) (?=\p{L})/gu;
 
 /** This month's money from the page's state body (`accounting.month`); null from a server that sends none. `lead` is the first
  *  card's view while a monthly sum is the limit, null while none is; `line` is what the monthly row says before there is one,
@@ -57,8 +64,7 @@ export function monthPresentation(facts, unresolved = 0) {
         const counting = spent === null && facts.counting === true;
         const { amount, lessThan } = limitUsdParts(spent, limit);
         // The first sum turns the month at this device's midnight: money counted from another one is not what it would count.
-        const own = new Date(starts), ownMonth = own.getDate() === 1 && !own.getHours() && !own.getMinutes();
-        return { counting, lead: null, line: counting ? 'Counting this month…' : spent === null || !since || !ownMonth ? ''
+        return { counting, lead: null, line: counting ? 'Counting this month…' : spent === null || !since || !turnsHere(starts) ? ''
             : fmt(lessThan ? 'Less than {amount} spent since {date}' : '{amount} spent since {date}', { amount, date: { own: since } }) };
     }
     // The server's forecast never passes the reset: standing there, the rest is enough.
@@ -87,4 +93,20 @@ export function returnClause(on, now = Date.now()) {
     if (at <= now) return tr('work.returns.soon', 'goes on by itself soon');
     const month = new Date(at + 864e5).toLocaleDateString('en-US', { month: 'long', timeZone: 'UTC' });
     return fmt('goes on by itself on {date}', { date: { own: `${month} 1` } });
+}
+
+/** The month's money in the one short line a list says beside `Costs`: until when it lasts, else what is left of it or by
+ *  how much it is over. '' while no monthly sum is the limit or its spend is not known: the list then says what it said. */
+export function monthAnswer(facts) {
+    const [limit, spent] = [facts?.limit_usd, facts?.spent_usd].map(optionalFiniteNumber);
+    if (limit === null || spent === null) return '';
+    const over = overLimit(spent, limit);
+    if (over) return fmt('Over the limit by {amount}', { amount: formatLimitUsd(over, limit) });
+    const { zone, starts_at: starts, resets_at: resets, lasts_until: lasts } = facts, date = datesIn(zone);
+    const enough = Boolean(lasts) && Date.parse(lasts) >= Date.parse(resets);
+    const day = lasts && spent < limit && date(enough ? starts : lasts, enough ? { month: 'long' } : { month: 'short', day: 'numeric' });
+    if (day) return enough ? fmt('Enough for all of {month}', { month: { own: day } })
+        : fmt('Lasts until about {date}', { date: { own: day } }).replace(DATE_SPACE, '$1$2\u00a0');
+    const left = optionalFiniteNumber(facts.left_usd) ?? Math.max(0, limit - spent);
+    return fmt('{left} left of {limit}', { left: formatLimitUsd(left, limit, 'left'), limit: formatLimitUsd(limit, limit, 'limit') });
 }

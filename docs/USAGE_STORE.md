@@ -866,7 +866,8 @@ and pre-ledger history, rows without a readable time. All `day` rows together eq
   wrote for longer than that, it begins with the month of the newest stored day. One
   short write adds to each day what the calls say minus what was stored, and gives the
   empty key the rest of `global`. So a writer in between loses nothing and is counted
-  once, and of two counts at a time only one lands. Older days stay as they are, and
+  once, and of two counts at a time only one lands. Older days stay as they are unless the
+  zone changes: then every kept month is read, for each of its midnights has moved.
   `since` never moves forward. A count that fails or is cut short changes nothing that
   was counted and is owed to the save of a first monthly sum or to the next start. The
   page says "Counting" only while one runs in the server's process (`count_runs`).
@@ -879,6 +880,9 @@ and pre-ledger history, rows without a readable time. All `day` rows together eq
   processor time, once, nearly all of it inside SQLite with the interpreter free, and
   8 MB of memory. In WAL writers go on meanwhile; with a rollback journal (§1) a COMMIT
   waits for that one read. A write carries one summary row more.
+- **One day by work** (`gateway/cost_month.py`, the Costs page) is read from that day's calls
+  alone, in short reads by their place in the ledger, under the same rule of whose day it
+  is; so its rows add up to the stored day. 10,000 calls of 300,000 take under a second.
 - **An older version** does not read the scope and leaves its rows alone. The journal of
   §7 does not carry them; the import that follows counts its days as it builds the
   store, so a new ledger is counted from its birth.

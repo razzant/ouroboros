@@ -29,6 +29,10 @@
  * is done once, when the page has arrived and is shown; a list that names the page no longer ends the move and what
  * rode on it, so nothing comes late to a page the person has left.
  *
+ * A page may have one level of its own over its first (Costs' Full breakdown, cost_levels.js). The page's own owner opens
+ * and closes it (`partLivePage`); the lists only say that a door names the page, with a row of it or none (`doorLivePage`),
+ * ask what the band says there (`livePart`), hear it turn (`turned`) and keep their own layers under its layer (`LIVE_LEVEL`).
+ *
  * What a page says for its row is kept where it was (dashboard.js `setTabAnswer`) and handed over here
  * (`sayLivePage`), so the row of the list that shows the page says the same answer (`liveAnswer`). */
 
@@ -36,6 +40,8 @@ import { markPageControls } from './page_header.js';
 
 export const LIVE_PAGES = Object.freeze(['consciousness', 'evolution', 'costs', 'updates', 'storage']);
 export const isLivePage = (name) => LIVE_PAGES.includes(name);
+/** The layer of a page's own level: one page is on screen at a time. */
+export const LIVE_LEVEL = 'live-page-level';
 
 const pages = new Map();  // name → { name, state, body, control, settle, hosts, tops, at, shown, coming, answer, watchers }
 let heard = null;         // the window these pages stand in: another document holds nothing of this one
@@ -81,7 +87,7 @@ function page(name, state) {
         bound = false;
     }
     if (!pages.has(name)) {
-        pages.set(name, { name, state: null, body: null, control: null, settle: null, hosts: {}, tops: {}, at: '', shown: '', coming: null, answer: null, watchers: new Set() });
+        pages.set(name, { name, state: null, body: null, control: null, settle: null, part: null, hosts: {}, tops: {}, at: '', shown: '', coming: null, answer: null, watchers: new Set() });
     }
     const held = pages.get(name);
     if (state && held.state !== state) Object.assign(held, { state, shown: stated(name, state) });
@@ -99,7 +105,7 @@ function placeControl(held, shown) {
     const from = control.closest?.('.app-page-header');
     const lead = held.body.closest?.('.section-place')?.querySelector('.section-lead-page');
     if (lead && control.parentElement !== lead) lead.append(control);
-    control.hidden = !shown;
+    control.hidden = !shown || held.part?.bare() === true;
     const band = control.closest?.('.app-page-header');
     if (from !== band) markPageControls(from);
     markPageControls(band);
@@ -178,6 +184,28 @@ export function mountLivePage(name, { state, body, control = null, settle = null
     };
 }
 
+/** The level a page has over its first: `door(row)` a door names the page (that row of it, or '' for the page itself),
+ *  `title()` the band's words while the level is open ('' on the first), `bare()` the page's control has nothing to do on
+ *  what shows now, `capture()` answers what puts the level back as it stood. */
+export function partLivePage(name, part) {
+    page(name).part = part;
+}
+export const livePart = (name) => known(name)?.part || null;
+/** Said before the list lands there, so that the row it reveals is drawn. */
+export const doorLivePage = (name, row = '') => livePart(name)?.door(row);
+
+/** The page's own level turned: under either list it stands at `top` from now on, and the lists say the band again. */
+export function turnedLivePage(name, top) {
+    const held = known(name);
+    if (!held) return;
+    if (top !== undefined) {
+        for (const section of Object.keys(held.hosts)) held.tops[section] = top;
+        if (held.body && held.body.scrollTop !== top) held.body.scrollTop = top;
+    }
+    if (held.shown) placeControl(held, true);
+    tell(held, 'turned');
+}
+
 /** Settings' place for a page: the element of the level that holds its body while Settings shows it. */
 export function hostLivePage(name, host) {
     page(name).hosts.settings = host;
@@ -241,7 +269,7 @@ export const liveDoor = ({ state, openSettings, openDashboardTab }) => (name, op
     (state?.activePage === 'settings' && isLivePage(name) ? openSettings : openDashboardTab)?.(name, options);
 
 /** Hear a page come on screen (`shown(how)`: 'opened' or 'returned'), leave it (`hidden`) and say something new for its
- *  row (`said`), under either list. Answers the disposer. */
+ *  row (`said`) or turn its own level (`turned`), under either list. Answers the disposer. */
 export function watchLivePage(name, state, watcher) {
     const held = page(name, state);
     held.watchers.add(watcher);
