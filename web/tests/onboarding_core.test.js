@@ -503,6 +503,19 @@ test('an ordinary Start whose language finds the writer busy keeps the choice an
     }
 });
 
+test('a Start that landed keeps saying Saving until the page leaves: nothing asks to try again what went well', async (t) => {
+    const foot = [];
+    const shown = await atReview(t, { server(call) {
+        if (call !== 'POST /api/ui/i18n/language') return undefined;
+        foot.push([shown.shown(), shown.button('next-btn').textContent, shown.button('next-btn').disabled]);
+        return { body: { language: 'de', entries: {} } };
+    } });
+    shown.env.state.languageChoice = 'de';
+    await shown.press('next-btn');
+    while (!shown.left.length) await shown.press('next-btn');
+    assert.deepEqual(foot, [[['back-btn', 'next-btn'], 'Saving...', true]]);
+});
+
 test('a skill whose source moved is asked again, and the page stays', async (t) => {
     const asked = [];
     const shown = await atReview(t, { bodies: { skills: () => ({ reconfirm: (items) => asked.push(items) }) },

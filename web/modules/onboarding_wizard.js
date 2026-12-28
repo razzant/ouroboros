@@ -620,10 +620,10 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     /** The save is known to have landed. A staged language goes with it; its writer can be busy with another save for a
      *  moment, and then that one write is tried again, never the save. */
     async function land(receipt, { language = true } = {}) {
-        Object.assign(state, { receipt, saving: true, saveAttempt: '', saveAttemptDraft: '' });
+        Object.assign(state, { saving: true, saveAttempt: '', saveAttemptDraft: '' });
         say('');
         if (language && !(await applyStagedLanguage())) {
-            state.saving = false;
+            Object.assign(state, { receipt, saving: false });
             show('rise');
             return say('My settings are busy, so I could not switch the language yet.');
         }
