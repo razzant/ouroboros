@@ -3526,7 +3526,7 @@ The page follows the device's theme. The chip in the corner stages a language, a
 awake”: nothing is written before Start.
 
 **Sign in** asks one thing at a time, each question on a face of its own. The first has the two big buttons, Continue with
-ChatGPT and Continue with Claude Code, and quieter an API key and a local model; one way is enough and it says so. The way
+ChatGPT and Continue with Claude Code, with what each is good for under them, and quieter an API key and a local model. The way
 pressed last is who thinks: a plan signed in afterwards for the helpers changes nothing, and no proposal of the host does.
 “You're in.” is said only when that way can really think: a signed-in account offers the model (the saved one, the plan's
 default, or the person picks), the key answered, the local model runs. A key or server nobody could try is “saved”. A failure
@@ -3555,11 +3555,14 @@ come; a key that bills opens both, a sum for a rolling day and the one limit tha
 At zero a day it says that it will not wake on its own. The switch is drawn only before a first state exists; elsewhere
 Dashboard › Consciousness has it and setup changes nothing of it, so clicking through lifts no Stop.
 
-**Review** is one quiet row for each choice with Change, which leads to the step it was made on, then Start. Under the rows
-stands a way out only when a Start was refused and needs it: reviewers without the usual helpers, no reviewers on purpose,
-the default speed, saved agents read again. Go on without helpers keeps the reviewers of a saved list and otherwise gives
-them the main model, and says so before anything is saved. After a save whose answer was lost Check status comes first;
-a language whose write found the settings busy is tried again by itself, never the save.
+**Review** is one quiet row for each choice with Change, which leads to the step it was made on, then Start. Somebody who
+came by Skip to review has seen no step, so it also says what Consciousness does and, on a new install, who writes first. Under
+the rows stands a way out only when a Start was refused and needs it: no reviewers on purpose, the default speed, saved agents
+read again. A signed-in program without a usable model is named there with its cause, Try again first, then the way on without
+it by name when the others make a set, and says it quietly in its own row on the first step; Start leads there and saves
+nothing. Going on without it, or without every helper, keeps the sign-ins, stands until Start and is taken back by one press;
+without helpers the reviewers of the list Start will save are named. After a save whose answer was lost Check status comes
+first; a language whose write found the settings busy is tried again by itself, never the save.
 
 Every way forward, Continue, Skip to review, a step in the rail and Start, asks the same questions; one that cannot go
 on leads to the step that answers and says why there. One press of Start is enough: it waits for a key being tried, for the
