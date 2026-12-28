@@ -234,8 +234,8 @@ def test_a_tap_just_past_a_filter_toward_the_next_line_chooses_that_filter(ui, s
         expect(page.locator(AGENT_CHIPS)).to_have_count(4)
         _tap_across(page, AGENT_CHIPS, f"filter-wrap-agents-{engine}-320x640")
         return
-    page, _chips = _installed(ui, 1133, 744, touch=True, browse=True)
-    _tap_across(page, CHIPS, f"filter-wrap-installed-{engine}-1133x744")
+    page, _chips = _installed(ui, 937, 744, touch=True, browse=True)
+    _tap_across(page, CHIPS, f"filter-wrap-installed-{engine}-937x744")
     page.locator(f'{EXTENSIONS} [data-extensions-open="browse"]').click()
     page.locator(f'{EXTENSIONS} .marketplace-card[data-item="ouroboros/weather"]').wait_for()
     _tap_across(page, BROWSE_CHIPS, f"filter-wrap-browse-{engine}-1133x744")
@@ -393,7 +393,7 @@ def test_the_last_installed_filter_stays_in_reach_above_the_keyboard(ui, visible
     # Position the result, then send a real tap only if its summary owns the point in the same visible band.
     result = details.locator("summary").evaluate("""summary => {
         const list = summary.closest('.skills-scroll');
-        const room = summary.closest('#content');
+        const room = summary.closest('.place-window');
         summary.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
         const {left, width, top, height} = summary.getBoundingClientRect();
         const x = left + width / 2, y = top + height / 2;

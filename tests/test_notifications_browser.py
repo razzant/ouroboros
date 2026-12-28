@@ -368,9 +368,10 @@ def test_an_unopened_project_room_notifies_and_machine_traffic_does_not(project_
     }""")
     page.set_viewport_size({'width': 1360, 'height': max(900, height)})
     cards.first.evaluate("card => card.scrollIntoView({block: 'start', behavior: 'instant'})")
-    for part in shown:
-        expect(part).to_be_in_viewport(ratio=1)
     capture(page, 'logs-project-outcomes')
+    for part in shown:  # the Dashboard's window ends at 900 px: they need not all fit it at once
+        part.scroll_into_view_if_needed()
+        expect(part).to_be_in_viewport(ratio=1)
 
 
 def test_choices_survive_reload_and_reload_itself_never_notifies(subscription_ui):

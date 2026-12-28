@@ -1253,6 +1253,10 @@ def more_ui(request, monkeypatch):
     page.route("**/*", lambda r: r.fallback() if urlparse(r.request.url).netloc == origin else r.abort())
     page.add_init_script("localStorage.setItem('ouroboros.theme', 'light')")
     page.add_init_script(SETTINGS_WRITES)
+    # These tests size the app so that the list of accounts is so many pixels high: the air above and below the window of
+    # Settings is taken away, and the window's box is the app's.
+    page.add_init_script("""document.addEventListener('DOMContentLoaded', () => {
+        document.head.append(Object.assign(document.createElement('style'), { textContent: ':root { --place-air: 0px !important; }' })); });""")
     ui["fixture"]["status"]["resources"][15]["resets"]["value"] = []
     budgets(ui, 0)
     return page, ui
@@ -1814,6 +1818,7 @@ def test_more_press_survives_sign_in_reorder_to_first(more_ui):
     from playwright.sync_api import expect
 
     page, ui = more_ui
+    page.set_viewport_size({"width": 1100, "height": 900})  # the first row's natural place lies well above the press
     level = show_more_page(page, ui)
     selector = row(16) + " [data-resources]"
     more = page.locator(selector)

@@ -352,8 +352,8 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
         rows(english)
         assert page.locator("#evo-stop").is_disabled(), "Stop keeps its place while there is nothing to stop"
         setup_browser.capture(page, f"evolution-narrow-{'touch' if touch else 'mouse'}")
-        # Wider: a tablet's docked pane in landscape, and the owner's beside the sidebar he keeps.
-        for (width, height), body in [((1180, 820), 474), ((1230, 838), 524)]:
+        # Wider: the Dashboard's window over a small tablet, and over a slightly wider app.
+        for (width, height), body in [((984, 820), 474), ((1034, 838), 524)]:
             page.set_viewport_size({"width": width, "height": height})
             page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
             wide = page.evaluate(_NARROW_FACTS)

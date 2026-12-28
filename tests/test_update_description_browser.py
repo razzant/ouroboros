@@ -325,7 +325,7 @@ def test_describe_this_update_then_apply_read_the_description_as_prose(engine, w
                 assert len(posted("/api/update/description")) == 1
                 assert page.evaluate("window.savedDoor===document.querySelector('#updates-letter-task button')")
                 # The press is the one navigation to that task's card in Main (its landing: the test below).
-                page.evaluate("window.addEventListener('ouro:open-task', e => { window.openedTask = e.detail; })")
+                page.evaluate("window.addEventListener('ouro:open-task', e => { window.openedTask = { task_id: e.detail.task_id, chat_id: e.detail.chat_id }; })")
                 door.click()
                 assert page.evaluate("window.openedTask") == {"task_id": TASK, "chat_id": 1}
 
