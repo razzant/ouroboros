@@ -87,10 +87,12 @@ def test_an_early_request_for_an_event_whose_turn_is_starting_neither_waits_nor_
 EVERY_CHAT = {"connector": "bridge", "provider": "chat", "account_id": "a", "wakes": ["mention"]}
 
 
-def test_messages_keep_the_place_they_were_recorded_under_when_their_chat_is_connected_separately(v2):
-    """The closer place would give them other ids: a turn that found nothing of theirs, or a second answer."""
+@pytest.mark.parametrize("then,fields", [("", {}), ("set_state", {"state": "paused"}), ("disconnect", {})])
+def test_messages_keep_the_place_they_were_recorded_under_when_their_chat_is_connected_separately(v2, then, fields):
+    """The closer place would give them other ids: a turn that found nothing of theirs, or a second answer. An answer once
+    given stands, whatever became of the place that gave it."""
     h = v2
-    places.connect_place(h.root, **EVERY_CHAT)
+    wide = places.connect_place(h.root, **EVERY_CHAT)
     assert post(h, 1, "Hello", room="own", extra={"stop_after": "hearing"}).json()["status"] == "recorded"
     assert post(h, 2, "do you bake?", room="own", extra={"stop_after": "record"}).json()["status"] == "recorded"
     closer = places.connect_place(h.root, conversation_id="own", scope="conversation", **EVERY_CHAT)
@@ -98,6 +100,8 @@ def test_messages_keep_the_place_they_were_recorded_under_when_their_chat_is_con
     begun = post(h, 1, "Hello", room="own", extra={"followers": ["chat:a:2"]}).json()
     assert settled(h, begun["turn_ref"])["text"] == "Every day." and seen(h.calls[0]) == ["chat:a:2"]
     wait_until(lambda: not h.host.presence_turns.live(), "the turn's end")
+    if then:
+        places.edit_place(h.root, wide.place_id, then, author="owner", **fields)
     later = post(h, 2, "do you bake?", room="own").json()  # sent on late, after a restart of its connector
     assert (later["status"], later["outcome"]) == ("completed", "silent") and len(h.calls) == 1
     new = post(h, 3, "and cakes?", room="own").json()

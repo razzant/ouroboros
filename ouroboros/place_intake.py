@@ -627,21 +627,21 @@ def _settle_taken(root, arrival: dict, event, author: str):
         raise held_store(exc) or exc  # a held store by its own type, which the wait around this knows
 
 
-def recorded_under(root, event) -> tuple[str, bool]:
-    """The place this event's room row was recorded under ("" for a new event), and whether that place has decided about
-    it: heard it, or begun its turn."""
+def recorded_elsewhere(root, event, place_id: str) -> tuple[str, object]:
+    """Another place than ``place_id`` that this event's room row was recorded under, else "", and the answer it already
+    has there, else None: the event was heard, or its turn has ended. That answer stands wherever the event would go now."""
     from ouroboros import dialogue_store
-    from ouroboros.place_arrivals import heard_replay
-    from ouroboros.presence_runner import presence_chat_id
-    from ouroboros.task_results import load_task_result
+    from ouroboros.presence_runner import presence_chat_id, presence_turn_replay
 
     if not dialogue_store.present(root):
-        return "", False
+        return "", None
     with dialogue_store.transaction(root, write=False) as conn:
         row = dialogue_store._existing_named(conn, presence_chat_id(event.conversation_key), event.source_event_id)
         body = dialogue_store.decode(row["body"]) if row is not None else {}
-    place, first = str(body.get("place_id") or ""), str(body.get("task_id") or "")
-    return place, bool(place and (heard_replay(root, first) or load_task_result(root, first, strict=True)))
+    place, first, identity = (str(body.get(key) or "") for key in ("place_id", "task_id", "presence_event_identity"))
+    if place in ("", place_id):
+        return "", None
+    return place, presence_turn_replay(root, first, event.conversation_key, identity, event.continuation_version)
 
 
 def first_mail(root, admission, event, *, then):

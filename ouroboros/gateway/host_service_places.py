@@ -468,12 +468,12 @@ def _queue_custody_refusal(data_dir: Any, turn_id: str, identity: str) -> None:
         raise custody_refusal(stored, physical, custody)
 
 
-def _admit_event(ctx: Any, skill_name: str, binding_id: str, event: Any, revision: int) -> Any:
-    """The place that serves ``event``. An event keeps the one it was recorded under, also when a closer one was connected
-    while it waited: its holder, its answer and its followers are known by the id that place gave it. A place that no
-    longer hears new events keeps only one it has decided about."""
+def _admit_event(ctx: Any, skill_name: str, binding_id: str, event: Any, revision: int) -> tuple[Any, Any]:
+    """``(admission, answer)``: the place that serves ``event``, and the answer another place already gave it, else None.
+    An event keeps the place it was recorded under while that one hears new events, also when a closer one was connected
+    meanwhile: its holder and its followers are known by the id that place gave it."""
     from ouroboros.gateway import host_service as host
-    from ouroboros.place_intake import recorded_under
+    from ouroboros.place_intake import recorded_elsewhere
     from ouroboros.places import STATE_PAUSED
     from ouroboros.presence_admission import PresenceAdmissionError
 
@@ -481,14 +481,16 @@ def _admit_event(ctx: Any, skill_name: str, binding_id: str, event: Any, revisio
         host._admit_presence, ctx, skill_name, persist_import=False, provider=event.provider, account_id=event.account_id,
         conversation_id=event.conversation_id, thread_id=event.thread_id, connected_revision=revision)
     admission = admit(binding_id=binding_id)
-    first, decided = ("", False) if binding_id or admission.place is None else recorded_under(ctx.data_dir, event)
-    if not first or first == admission.place.place_id:
-        return admission
+    if binding_id or admission.place is None:
+        return admission, None
+    first, answer = recorded_elsewhere(ctx.data_dir, event, admission.place.place_id)
+    if not first or answer is not None:
+        return admission, answer
     try:
         kept = admit(binding_id=first)
-    except PresenceAdmissionError:
-        return admission
-    return kept if decided or kept.place.state != STATE_PAUSED else admission
+    except PresenceAdmissionError:  # that place is gone
+        return admission, None
+    return (admission if kept.place.state == STATE_PAUSED else kept), None
 
 
 def _admit_presence(ctx: host.HostServiceContext, skill_name: str, binding_id: str, *, live_event: bool = True,
@@ -588,13 +590,15 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
             parse_event_wire, event_payload,
             staged_files=payload.get("staged_files"), reporting_version=reporting_version, continuing=continuing))
         handover = parse_handover(payload, event)
-        admission = await host._bounded_intake(ctx, functools.partial(
+        admission, answer = await host._bounded_intake(ctx, functools.partial(
             _admit_event, ctx, skill_name, binding_id, event, revision))
         if outside_origin(admission, event):
             return _presence_error("presence event does not match its owner-created binding", 403,
                                    "presence_origin_mismatch", "rejected")
         if await _unofficial_owner_bot(ctx, admission, _token_payload, intake=True):  # before capture, as at A's feed doors
             return _presence_error(_UNOFFICIAL, 403, "connector_mismatch", "blocked")
+        if answer is not None:
+            return JSONResponse(await _turn_body(ctx, answer, continuing, attending))
         staged_files = await host._bounded_intake(
             ctx, functools.partial(host._presence_staged_files, ctx, skill_name, payload.get("staged_files")))
         turn_id = presence_turn_task_id(admission.binding_id, event.source_event_id)
