@@ -234,7 +234,8 @@ def _matched_result(row: dict, sid: Optional[str], calls: dict) -> Optional[str]
 def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> Iterator[tuple[list[dict], bool]]:
     """Group blocks across results and notes. A missing block prevents masking. The last group needs a boundary
     even after end_turn. A Stop at a window edge can still have a continuation just outside the window."""
-    group, final, prompt, pending = [], {}, None, None
+    group, final, prompt = [], {}, None
+    pending = unmatched = None
     notes = final
     calls, chain = {}, [None, None]
     whole = closed = False
@@ -257,22 +258,24 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
         if gap or (assistant and not block):
             if not gap:
                 yield [row], False  # withhold text, but a complete question card can stand on its own
-            left_whole, prompt, pending, chain = False, None, None, [None, None]
+            left_whole, prompt, chain = False, None, [None, None]
+            pending = unmatched = None
         elif assistant:
             if block["id"] is None:
                 left_whole = True
                 continue  # an older, self-contained row without a message id
             if not group:
                 whole = block["index"] == 0 or left_whole
-                # A call's result and a queued input can both have children. Follow the parent that was named.
-                parent, source = row.get("parentUuid"), chain[0]
-                if pending and (not source or source != parent or pending[1][0] == parent):
-                    # A missing link is never a wildcard, including at the start of a page or after a gap.
-                    source = _id(pending[1][0])
-                    prompt = pending[0] if source and parent == source else None
-                pending = None
-                if row.get("promptId") is not None and not (source and parent == source):
+                # A result and a queued input can both have children. Only the named parent
+                # can supply the prompt, including at a page edge where the call is missing.
+                parent = _id(row.get("parentUuid"))
+                if parent and pending and parent == pending[1][0]:
+                    prompt = pending[0]
+                elif parent and unmatched and parent == unmatched[1][0]:
+                    prompt = unmatched[0]
+                elif not parent or parent != chain[0]:
                     prompt = None
+                pending = unmatched = None
             prompt = _prompt_id(row, prompt)
             whole = whole and prompt != ""
             group.append(row)
@@ -299,21 +302,21 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
                     del calls[call]
                     prompt = _prompt_id(row, prompt)
                     chain = [row["uuid"], None]
-                elif pending:
-                    # An unmatched result, even a card mixed with text, cannot borrow the queue's
-                    # prompt. Keep the queue available for its own direct child.
+                    unmatched = None
+                else:
+                    # An unmatched result may name its own child. It can neither rename the
+                    # open message nor borrow a prompt from a queue or a preceding result.
                     parent = row.get("parentUuid")
                     sources = (row.get("sourceToolAssistantUUID"), calls.get(_result_of(row)))
-                    prompt = _prompt_id(row) if all(s in (None, parent) for s in sources) else ""
-                    chain = [row.get("uuid"), None]
-                    if not pending[1][0]:
-                        pending = None  # no direct child can prove it belongs to an unidentified queue
-                else:
-                    prompt = _prompt_id(row, prompt)
-                    pending = prompt, [row.get("uuid"), None]
-            elif pending:
+                    pid = _prompt_id(row) if all(s in (None, parent) for s in sources) else ""
+                    unmatched = pid, [row.get("uuid"), None]
+            else:
                 # The first block can hang off a summary, before the group has a chain of its own.
-                pid, links = pending
-                pending = pid, _advance(links, row, row.get("sessionId"), pid, False)
+                if pending:
+                    pid, links = pending
+                    pending = pid, _advance(links, row, row.get("sessionId"), pid, False)
+                if unmatched:
+                    pid, links = unmatched
+                    unmatched = pid, _advance(links, row, row.get("sessionId"), pid, False)
     if group:
         yield group, whole and bool(closed or final.get("stopped"))

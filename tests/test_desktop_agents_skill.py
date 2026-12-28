@@ -4068,6 +4068,56 @@ def test_claude_history_a_result_after_a_queue_belongs_to_its_own_call(
     assert cc._preview(log, SID) == (shown or "Also this.")
 
 
+@pytest.mark.parametrize(("parent", "explicit", "visible"), [
+    ("queued", None, False), (None, None, False), ("other", None, False),
+    ("result-0", None, True), ("queued", "first-prompt", True), ("queued", "queued", False),
+])
+def test_claude_only_a_child_of_the_result_can_inherit_its_prompt_when_the_call_is_clipped(
+        skill, tmp_path, monkeypatch, parent, explicit, visible):
+    cc, log, _ = _claude_linked_log(skill, tmp_path, monkeypatch)
+    _append_peer_rows(log, _claude_our_peer_user(), CLAUDE_CALL, {"type": "metadata", "data": "_" * 200_000})
+    start = log.stat().st_size
+    queue = _claude_human_queue("step-0", promptId="queued")
+    del queue["uuid"]
+    text = "Whole reply." if visible else "Reply: synthetic-"
+    block = _claude_linked_block("final-0", parent, text, "end_turn")
+    if explicit:
+        block["promptId"] = explicit
+    _append_peer_rows(log, queue, CLAUDE_RESULT, block)
+    before = log.stat().st_size
+    _append_peer_rows(log, _claude_peer_media("image", parentUuid="final-0", promptId="queued"))
+    shown = [text if visible else None]
+    assert _claude_shown(cc.read(SID, last_n=20)) == shown
+    preview = cc._preview(log, SID)
+    monkeypatch.setattr(skill.common, "TAIL_BYTES", before - start)
+    _append_peer_rows(log, {"type": "metadata", "padding": "_" * (before - start)})
+    if not visible:
+        _append_peer_rows(log, _claude_linked_block("final-1", "final-0", "mask-value.", "end_turn"))
+    page = cc.read(SID, last_n=20, before=before)
+    assert page["earlier"] == start
+    assert (preview, _claude_shown(page)) == (text if visible else "Also this.", shown)
+
+
+@pytest.mark.parametrize("open_message", [False, True])
+def test_claude_an_unmatched_result_cannot_relabel_a_message_or_another_result(
+        skill, tmp_path, monkeypatch, open_message):
+    cc, log, _ = _claude_linked_log(skill, tmp_path, monkeypatch)
+    queue = _claude_human_queue("step-0", promptId="queued")
+    if open_message:
+        _append_peer_rows(log, _claude_our_peer_user(), _claude_short_answer()[0], queue,
+                          {**CLAUDE_RESULT, "promptId": "queued"})
+        next_id = "first-prompt"
+    else:
+        second = _claude_linked_result("result-1", "step-1")
+        del queue["uuid"], second["promptId"]
+        _append_peer_rows(log, queue, CLAUDE_RESULT, second,
+                          _claude_linked_block("final-0", "result-1", "Reply: synthetic-", "end_turn"))
+        next_id = "queued"
+    _append_peer_rows(log, _claude_peer_media("image", parentUuid="final-0", promptId=next_id))
+    assert _claude_shown(cc.read(SID, last_n=20)) == [None]
+    assert cc._preview(log, SID) == "Also this."
+
+
 @pytest.mark.parametrize("variant", [None, "sourceToolAssistantUUID", "uuid", "mixed card", "mixed result"])
 def test_claude_a_clipped_or_unmatched_result_never_inherits_the_queue_prompt(skill, tmp_path, monkeypatch, variant):
     cc, log, _ = _claude_linked_log(skill, tmp_path, monkeypatch)
