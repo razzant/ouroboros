@@ -1602,7 +1602,8 @@ Use the connector's ordinary content-hash-bound skill token for:
 - Optional `event.message.forward_origin` (any non-empty value; a string as given, or a mapping naming `sender_user`,
   `sender_user_name`, `sender_chat`/`chat`, `author_signature`, epoch `date`): another author's words (a forward, or
   another person's text the event copies under the sender), never recorded as the sender's own, in the owner's private
-  bridge chat neither (there the forward still wakes, is owed a reply and reaches running work, as `owner_forward`);
+  bridge chat neither (there the forward still wakes, is owed a reply and reaches running work, as `owner_forward`;
+  one whose `sender_user` is the owner is told as their own earlier words, which permit nothing);
   `is_automatic_forward: true` marks a channel post opening its comment thread. A confirmed owner account's message
   is their words by provenance (said where others can hear) at a turn's opening, mid-turn and when a focus hands it
   on, whole and citable after a Continue; a forward of it is not, though its sender stays their confirmed account
