@@ -262,6 +262,11 @@ test('the head\'s budget opens the month and reads nothing of the breakdown the 
         const from = w.env.calls.length;
         await w.open(list); await settle();
         assert.deepEqual([w.month.hidden, w.heavy(from), w.days(from).length], [false, [], 1], list);
+        // The same door while Full breakdown is on screen: the level turns and the page is announced, and the days are asked for once.
+        await w.press(w.month.querySelector('[data-costs-full]'));
+        const again = w.env.calls.length;
+        await w.open(list); await settle();
+        assert.deepEqual([w.month.hidden, w.heavy(again), w.days(again).length], [false, [], 1], `${list}, over its own Full breakdown`);
         await w.showPage('chat'); await settle();
     }
 });
