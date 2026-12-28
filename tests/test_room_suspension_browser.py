@@ -131,8 +131,9 @@ def test_main_stays_live_beside_a_docked_project_and_under_a_place_and_keeps_its
             _nav(page, "settings")
             page.evaluate(_WATCH_MAIN)
             _away_traffic(page, data, "while away")
-            expect(main).to_contain_text("Main news while away")
-            assert page.evaluate("mainWrites") > 0, "under the window it draws as it would alone"
+            expect(main).to_contain_text("Other client while away")
+            assert page.evaluate("mainWrites") > 0, "under the window it draws what comes to it, as it would alone"
+            expect(main).not_to_contain_text("Main news while away")  # what never came is read once the window has gone
             page.evaluate("mainWatch.disconnect()")
             assert "refreshHeaderControlState" not in page.evaluate("roomMeasures().intervalOwners.map(i=>i.name)")
             _nav(page, "chat")
