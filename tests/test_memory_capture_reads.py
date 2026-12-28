@@ -4,11 +4,13 @@ Main's view held 241 live rooms and its readers looked rows, row positions, task
 legacy authors up one at a time: 2,615 dialogue transactions for one view of 1,300 open rows, a
 server core busy for the first quarter hour after an update. Each reader now reads a page of rows
 together; each test holds both the answer (the one-at-a-time reader's) and the number of reads.
+A helper whose view draws nothing of its room reads none of it: its answer is the whole read's.
 """
 from __future__ import annotations
 
 import collections
 import contextlib
+import dataclasses
 import itertools
 import json
 import re
@@ -18,8 +20,11 @@ import types
 
 import pytest
 
-from ouroboros import chat_chain as cc, dialogue_store as ds, memory_view as mv
-from tests import _memory_capture_shape as shape, test_memory_view_read_portions as portions
+from ouroboros import (chat_chain as cc, chronicle_store as cs, dialogue_store as ds, memory_inventory, memory_sealing,
+                       memory_view as mv)
+from ouroboros.chronicle_store import ChronicleStore
+from ouroboros.context_view_facts import memory_facts
+from tests import _memory_capture_shape as shape, _memory_inventory_shared as shared, test_memory_view_read_portions as portions
 from tests._dialogue import healthy_main_fixture  # noqa: F401 -- the "healthy_main" fixture
 from tests._store_journal_shared import use_journal
 
@@ -553,3 +558,295 @@ def test_documents_by_ids_keys_each_document_by_its_stored_row(tmp_path):
     assert documents["good"]["root_task_id"] == "good" and documents["zbad"]["root_task_id"] == "elsewhere"
     admitted = task_results.admitted_results(tmp_path, ["good", "zbad"])
     assert admitted["good"]["root_task_id"] == "good" and admitted["zbad"] is None  # a body naming another task is refused
+
+
+# --- a helper whose view draws nothing of its room (``memory_view_marks.marks_alone``) ------------------------
+# A declared request's view, and one asked for without the room page, prints no ``## This room`` and none of my other
+# conversations. The reference of each test is the whole read such a capture made before: the same story, marks with the
+# people they quote, late reviews, words of my human, position and gaps, byte for byte.
+
+DECLARED = {"story": False, "room_page": False}
+UNPAGED = {"room_page": False}  # an explicit ``memory_view``: the child keeps its story
+SESSION = {"configured_subagent": {"route": {"kind": "agent_session"}}}  # its nanny
+ROOM_READERS = ((memory_inventory, "open_room_rows"), (memory_sealing, "room_seals"), (mv, "_notes_by_room"),
+                (mv, "_capture_room"))
+READS = {name for _owner, name in ROOM_READERS}
+
+
+def _helper(room, parent="turn0001"):
+    """A helper of ``room``; ``parent`` "bound" is a work of Project Alpha, whose room holds words of my human."""
+    return {"id": "kid00001", "chat_id": int(room), "delegation_role": "subagent", "parent_task_id": parent,
+            "root_task_id": parent, "metadata": {"governing_owner_words": [
+                {"text": "Count the shelf", "source": "initial_user", "task_id": parent}]}}
+
+
+def _spec(root, task, fields):
+    return dataclasses.replace(mv.view_spec_for_task(task, root), **{"room_id": str(task["chat_id"]), **fields})
+
+
+def _capture(root, task, spec, *, whole=False):
+    """``(view, reads)``: one capture, the room's readers it called, the dialogue rows it decoded, its entries into the
+    chronicle index and the closed rows it held of any room; ``whole`` reads the room as every capture did before."""
+    held, snapshot = [], cs._read_snapshot
+    with pytest.MonkeyPatch.context() as patch:
+        calls = {name: _counted(patch, owner, name) for owner, name in (
+            *ROOM_READERS, (ds, "decode"), (ChronicleStore, "_index"))}
+        patch.setattr(cs, "_read_snapshot", lambda *args, **options: held.append(snapshot(*args, **options)) or held[-1])
+        if whole:
+            patch.setattr(mv, "name_alone", lambda *_args: "")
+            patch.setattr(mv, "marks_alone", lambda *_args: None)
+        view = mv.capture_memory_view(root, task, spec)
+    calls["closed"] = [ref for each in held for refs in each.page_rows.values() for ref in refs]
+    return view, collections.Counter({name: len(made) for name, made in calls.items() if made})
+
+
+def _shown(view):
+    """What a helper's start prints of a view, with the memory facts its delegated role is told."""
+    return (mv.render_story(view), mv.render_room(view), mv.working_sources_line(view.spec, view),
+            memory_facts(None, "max", reference=(view, None, {})), view.store_status)
+
+
+def _same_start(view, whole):
+    """The two captures print, keep and lease one start: the same words, the same snapshot (marks, sources of my human's
+    words, gaps, status) but for the room, which ``view`` holds by its name alone, and the same journal position.
+    Returns what the lease holds of my human's words: ``None`` where a gap leaves them unproven."""
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros.start_lease import _words
+
+    held, reference = (json.loads(mv.snapshot_json(each)) for each in (view, whole))
+    entry, full = held.pop("room"), reference.pop("room")
+    assert held == reference and view.chronicle_sequence == whole.chronicle_sequence
+    assert entry == {"room_id": view.spec.room_id, "label": full["label"], "lane1": []} and full["facts"]["rows"]
+    # A start kept through a cold sleep reads the same, saved before this rule or after it, and so does its lease.
+    for each in (whole, *(mv.snapshot_from_json(mv.snapshot_json(saved)) for saved in (view, whole))):
+        assert _shown(each) == _shown(view)
+    leased = [_words(SimpleNamespace(memory_view=each)) for each in (view, whole)]
+    assert leased[0] == leased[1]
+    return leased[0]
+
+
+def _marked_rooms(root):
+    """The shared installation, Main and Project Alpha each with a mark on my human's words, a late review and a note:
+    ``[(a helper of the room, the quoted words, the reviewed work)]``."""
+    from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.late_review_marks import publish_late_review
+
+    rooms, store = shared.world(root), ChronicleStore(root)
+    rows = {row["text"]: row for _address, row, _pos in cc.iter_rows(root)}
+    store.mark({"kind": "task", "task_id": "x"}, "For everyone", shared.MIND, room_id=str(rooms["beta"]), scope="global")
+    made = [(_helper(1), "next please", "main1"), (_helper(rooms["alpha"], "bound"), "alpha again", "ta")]
+    for task, words, work in made:
+        room = str(task["chat_id"])
+        assert store.mark({"kind": "chat_row", **cc.row_address(rows[words])}, f"Mine about {work}", shared.MIND,
+                          room_id=room, quote=words).ok
+        ref = store_actor_source_bytes(root, work, category="context_checkpoints", source_id=f"late-{work}", data=b"{}",
+                                       extension="json")
+        assert publish_late_review(root, {
+            "surface": "task_acceptance", "task_id": work, "chat_id": int(room), "publication_id": f"late:{work}",
+            "lines": [f"- model/x: rejected it, LATE-{work}"], "source_ref": ref}).status == "saved"
+        store.write_note(room_id=room, task_id=work, text=f"Note of {work}", author=shared.MIND)
+    return made
+
+
+def _grow(root, task, start, *, seal=False):
+    """Forty more rows of mine in the helper's room; ``seal``: a page over them and a note beside it."""
+    from ouroboros.tools.chronicle_coverage import page_covers
+
+    room = str(task["chat_id"])
+    held = [shared.msg(f"2026-09-{4 + start:02d}T00:{n:02d}:00+00:00", f"hidden {start}-{n}", chat_id=int(room),
+                       direction="out", task_id=f"w{start}") for n in range(40)]
+    shared.append(root / "logs" / "chat.jsonl", *held)
+    if seal:
+        first, last = (cc.format_address(cc.row_address(row)) for row in (held[0], held[-1]))
+        store = ChronicleStore(root)
+        assert store.publish_page(room_id=room, text=f"Page {start}", author=shared.MIND,
+                                  covers=page_covers(root, room, from_addr=first, to_addr=last)["covers"]).ok
+        store.write_note(room_id=room, task_id="w", text=f"Note {start}", author=shared.MIND)
+
+
+@pytest.mark.parametrize("session,fields", [({}, DECLARED), (SESSION, DECLARED), ({}, UNPAGED)],
+                         ids=["declared child", "declared nanny", "child without the page"])
+def test_a_helper_not_shown_its_room_holds_what_the_whole_read_held_and_never_reads_it(tmp_path, session, fields):
+    for task, words, work in _marked_rooms(tmp_path):
+        task = {**task, **session}
+        spec = _spec(tmp_path, task, fields)
+        assert spec.role == ("nanny" if session else "child")
+        _capture(tmp_path, task, spec)  # what the story remembers of its own rows is no cost of the room
+        view, reads = _capture(tmp_path, task, spec)
+        whole, before = _capture(tmp_path, task, spec, whole=True)
+        assert _same_start(view, whole)
+        text = mv.render_room(view)
+        assert view.active and "## This room" not in text and "Count the shelf" in text and "For everyone" in text
+        assert "### On my human's words" in text and f'"{words}"' in text and f"LATE-{work}" in text
+        assert (mv.render_story(view) != "") is spec.story
+        assert not READS & set(reads) and READS <= set(before) and before["decode"] > reads["decode"], (reads, before)
+
+
+def test_a_helpers_start_costs_the_same_however_long_the_room_it_is_not_shown_grows(tmp_path):
+    task = _marked_rooms(tmp_path)[0][0]
+    spec = _spec(tmp_path, task, DECLARED)
+    view, reads = _capture(tmp_path, task, spec)
+    short, before = _capture(tmp_path, task, spec, whole=True)
+    for start in (1, 2):
+        _grow(tmp_path, task, start, seal=start == 1)
+        longer, now = _capture(tmp_path, task, spec)
+        assert mv.snapshot_json(longer) == mv.snapshot_json(view) and now == reads, (now, reads)
+    whole, after = _capture(tmp_path, task, spec, whole=True)
+    assert _shown(whole) == _shown(view) and mv.snapshot_json(whole) != mv.snapshot_json(short)
+    assert after["decode"] >= before["decode"] + 80  # the room the reference reads did grow
+    assert (reads["closed"], after["closed"]) == (0, 40)
+    with pytest.MonkeyPatch.context() as patch:  # its closed rows were not read, never proved none: who asks reads them
+        patch.setattr(mv, "marks_alone", lambda *_args: None)
+        asked, wider = _capture(tmp_path, task, spec)
+    assert asked == whole and not wider["closed"] and wider["_index"] > after["_index"]
+
+
+def test_in_a_project_only_my_humans_words_read_the_room_a_helper_is_not_shown(tmp_path):
+    task = _marked_rooms(tmp_path)[1][0]
+    spec = _spec(tmp_path, task, DECLARED)
+    view, reads = _capture(tmp_path, task, spec)
+    assert "alpha question" in mv.render_room(view)
+    _grow(tmp_path, task, 1, seal=True)
+    longer, now = _capture(tmp_path, task, spec)
+    assert _shown(longer) == _shown(view) and now == reads + collections.Counter(decode=40)  # each new row once
+    shared.append(tmp_path / "logs" / "chat.jsonl", shared.msg(
+        "2026-09-06T00:00:00+00:00", "And the lower shelf", chat_id=task["chat_id"], client_message_id="later"))
+    told, _reads = _capture(tmp_path, task, spec)
+    whole, _reads = _capture(tmp_path, task, spec, whole=True)
+    assert "And the lower shelf" in mv.render_room(told) and _shown(told) == _shown(whole)
+
+
+def test_a_view_that_draws_its_room_and_an_integrating_focus_still_read_it(tmp_path):
+    task = _marked_rooms(tmp_path)[1][0]
+    undrawn = {"room_page": False, "room_lanes": False, "origin_words": False, "other_conversations": False}
+    for reader, fields in ((task, {}), ({**task, **SESSION}, {}), (task, {**DECLARED, "room_lanes": True}),
+                           (task, {**DECLARED, "origin_words": True}), (task, {**DECLARED, "other_conversations": True}),
+                           ({"id": "turn0001", "chat_id": task["chat_id"]}, undrawn)):
+        view, reads = _capture(tmp_path, reader, _spec(tmp_path, reader, fields))
+        assert view.active and "_capture_room" in reads and view.room["facts"]["rows"], (view.spec, reads)
+
+
+def test_a_room_that_only_its_own_rows_name_is_read_until_an_inbound_row_names_it(tmp_path):
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+
+    shared.world(tmp_path)
+    room = presence_chat_id(conversation_key("telegram", "900", "-100", ""))
+    route = {"provider": "telegram", "account_id": "900", "conversation_id": "-100", "thread_id": "",
+             "conversation": {"title": "Shelf talk"}}
+    chat, task = tmp_path / "logs" / "chat.jsonl", _helper(room)
+    shared.append(chat, shared.msg("2026-09-04T00:00:00+00:00", "I wrote first", chat_id=room, direction="out",
+                                   type="presence_delivery", task_id="p1", transport=route))
+    ChronicleStore(tmp_path).mark({"kind": "task", "task_id": "p1"}, "Watch this place", shared.MIND, room_id=str(room))
+    _grow(tmp_path, task, 1, seal=True)
+    for inbound, fields in itertools.product((False, True), (DECLARED, UNPAGED)):
+        if inbound:
+            shared.append(chat, shared.msg("2026-09-04T00:01:00+00:00", "hello", chat_id=room, transport=route))
+        spec = _spec(tmp_path, task, fields)
+        view, reads = _capture(tmp_path, task, spec)
+        whole, before = _capture(tmp_path, task, spec, whole=True)
+        assert f"[room; Place telegram Shelf talk [chat_id={room}]] Watch this place" in mv.render_room(view)
+        assert _shown(view) == _shown(whole) and bool(READS & set(reads)) is not inbound
+        assert (reads["closed"], before["closed"], reads["_index"]) == (0 if inbound else 40, 40, before["_index"])
+
+
+# Two histories still importing: a segment an older body left waits behind the cutover, as the importer plans it; and
+# no archive is read yet, so no position is settled.
+IMPORTING = (["INSERT INTO import_ledger (stream, name, base, size, mtime_ns, state) SELECT stream, 'chat_late.jsonl', "
+              "next_seq, 10, 0, 'pending' FROM streams WHERE stream='chat'",
+              "UPDATE streams SET next_seq=next_seq+10 WHERE stream='chat'"],
+             ["UPDATE import_ledger SET state='pending' WHERE stream='chat' AND state='done'",
+              "UPDATE import_ledger SET pos_base=NULL, ordinal_base=NULL WHERE stream='chat'"])
+
+
+def test_a_dialogue_that_cannot_be_read_is_told_of_a_room_that_can_have_rows_in_it(tmp_path):
+    from ouroboros.store import StoreBusy
+
+    rooms = _marked_rooms(tmp_path)
+    helpers = [(task, _spec(tmp_path, task, fields)) for task, _words, _work in rooms for fields in (DECLARED, UNPAGED)]
+    # A room that names no chat has no rows (``memory_inventory._room_entries``): nothing said there is unknown.
+    task = rooms[0][0]
+    helpers += [(task, _spec(tmp_path, task, {**DECLARED, "room_id": room})) for room in ("legacy", "cellar")]
+
+    def told(reason):
+        for task, spec in helpers:
+            view, reads = _capture(tmp_path, task, spec)
+            whole, _reads = _capture(tmp_path, task, spec, whole=True)
+            assert _shown(view) == _shown(whole), spec.room_id
+            assert "For everyone" in mv.render_room(view) and "_capture_room" not in reads
+            if not spec.room_id.isdigit():
+                assert view.active, view.store_status
+                continue
+            assert view.store_status["state"] == "dialogue_unreadable" and view.store_status["reason"] == reason
+            assert f"my conversations could not be read at this start ({reason})" in _shown(view)[3]
+            assert mv.snapshot_json(view) == mv.snapshot_json(whole)
+
+    def busy(*_args, **_kwargs):
+        raise StoreBusy("another writer holds it")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ds, "transaction", busy)
+        told("StoreBusy: another writer holds it")
+    for statements in IMPORTING:
+        with ds.transaction(tmp_path, write=True) as conn:
+            for statement in statements:
+                conn.execute(statement)
+        told("StoreMigrating: Dialogue history is still importing")
+
+
+def test_old_rows_under_marks_are_named_from_one_read_and_an_unreadable_part_costs_only_its_own(tmp_path, monkeypatch):
+    """Rows of the helper's room from before the lineage epoch, which only their tasks' results name. The whole read
+    asks for those results together with the room; where no room is read, marks on such rows ask for them together."""
+    from ouroboros import task_results, task_store
+    from ouroboros.chronicle_import import LEGACY_AUTHOR, LEGACY_ROOM_ID
+    from ouroboros.memory_view_marks import mark_sources
+    from ouroboros.store import StoreBusy, store_path
+    from tests._store_shared import delete_result, independent_writer, seed_result
+
+    shape.legacy_authorship(tmp_path, 5, room=shape.MAIN)
+    seed_result(tmp_path, "oldtask0001", {"status": "completed", "chat_id": shape.MAIN, "root_task_id": "oldtask0000",
+                                          "parent_task_id": "oldtask0000", "delegation_role": "subagent"})
+    delete_result(tmp_path, "oldtask0002")
+    store, rows = ChronicleStore(tmp_path), [(address, row["text"]) for address, row, _pos in cc.iter_rows(tmp_path)]
+    absent = cc.row_address({"chat_id": shape.MAIN, "ts": "2026-01-01T00:00:00+00:00", "text": "never written"})
+    for address, text in (*rows, (absent, "never written")):
+        assert store.mark({"kind": "chat_row", **address}, text, shared.MIND, room_id=str(shape.MAIN)).ok
+    assert store.mark({"kind": "task_source", "path": "memory/dialogue_meta.json", "location": "nominations/0"},
+                      "nominated", LEGACY_AUTHOR, room_id=LEGACY_ROOM_ID, scope="global").ok
+    task = _helper(shape.MAIN)
+    spec = _spec(tmp_path, task, DECLARED)
+
+    def speakers(view):
+        return {mark["text"]: mark["on"].split(";")[0] for mark in view.marks}
+
+    alone = _counted(monkeypatch, task_results, "load_task_result")
+    together = _counted(monkeypatch, task_store, "documents_by_ids")
+    view, reads = _capture(tmp_path, task, spec)
+    mark_sources(tmp_path, store.active_marks(None))  # as a review, a placed mark and a mark change ask, with no view
+    assert alone == [] and together == ["admitted_results"] * 2 and not READS & set(reads), (alone, together, reads)
+    named = {"covered prompt": "[My human", "never written": "[speaker not read",
+             "old answer 0": "[Ouroboros (task oldtask0000)", "old answer 1": "[child oldtask0001 of oldtask0000",
+             "old answer 2": "[outgoing, author not recorded", "old answer 3": "[Ouroboros (task oldtask0003)",
+             "old answer 4": "[Ouroboros (task oldtask0004)",
+             "nominated": "source memory/dialogue_meta.json at nominations/0"}
+    assert speakers(view) == named
+    whole, _reads = _capture(tmp_path, task, spec, whole=True)
+    assert _same_start(view, whole) is None and alone == []
+    assert f"({cc.address_text(absent)}) could not be read here" in view.owner_words  # the gap both tell
+
+    with independent_writer(store_path(tmp_path)) as conn:  # no reader decodes this body, so the read together fails
+        conn.execute("UPDATE task_bodies SET body='{' WHERE task_id='oldtask0003'")
+    place, unplaced = cc.stream_position_of, rows[1][0]["row_sha256"]
+
+    def places(root, address):
+        if address["row_sha256"] == unplaced:
+            raise StoreBusy("another writer holds it")
+        return place(root, address)
+
+    monkeypatch.setattr(cc, "stream_position_of", places)
+    view, _reads = _capture(tmp_path, task, spec)
+    assert view.active and speakers(view) == {**named, "old answer 0": "[speaker not read",
+                                              "old answer 3": "[outgoing, author not recorded"}
+    assert alone == ["lookup"] * 4  # each task of a placed row by itself

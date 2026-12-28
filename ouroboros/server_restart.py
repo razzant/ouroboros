@@ -65,35 +65,37 @@ def agent_restart_snapshot() -> dict:
             ("request_id", "task_id", "task_attempt", "status", "reason", "refusal") if key in _AGENT_RESTART}
 
 
-def agent_restart_holds(task: dict) -> bool:
-    """Only work anchored in this generation's already-started tree may start.
-
-    A parent id alone grants nothing. Each link must name the same root and an
-    admitted parent; Pause, custody, money and continuation checks still apply.
-    Caller-supplied retry/resume flags cannot manufacture an exemption.
-    """
+def agent_restart_root_hold(task: dict) -> bool | None:
+    """Memory only. A helper or continuation needs the full check outside the queue lock."""
     if not agent_restart_pending():
         return False
+    from ouroboros.owner_wait import governing_continuation
+
+    if task.get("delegation_role") == "subagent" or governing_continuation(task):
+        return None
+    tid = str(task.get("id") or "")
+    return (_AGENT_RESTART.get("started") or {}).get(tid) != str(task.get("root_task_id") or tid)
+
+
+def agent_restart_holds(task: dict) -> bool:
+    """Only a proven continuation or a chain of admitted parents in the same started tree may run.
+    Caller-supplied retry/resume flags grant no exemption."""
+    if (held := agent_restart_root_hold(task)) is not None:
+        return held
     from ouroboros.store import acquisition_budget
     from ouroboros.task_results import load_task_result
-    from supervisor import queue
-    from supervisor.task_admission import (
-        _exact_resume_granted,
-        _owner_wait_current,
-        _working_resume_granted,
-        governing_continuation,
-    )
+    from supervisor import queue, task_admission
 
     allowed = _AGENT_RESTART.get("started") or {}
-    governing = governing_continuation(task)
-    if governing:
+    if governing := task_admission.governing_continuation(task):
         try:
             with acquisition_budget(0):
                 root_path = task.get("budget_drive_root") or queue.DRIVE_ROOT
                 stored = load_task_result(root_path, task.get("id"), strict=True) or {}
-                continuing = (_owner_wait_current(task, stored) if governing == "owner_wait"
-                              else _exact_resume_granted(task, root_path, existing=stored) if governing == "exact_pause"
-                              else _working_resume_granted(task, root_path, existing=stored))
+                continuing = (task_admission._owner_wait_current(task, stored) if governing == "owner_wait"
+                              else task_admission._exact_resume_granted(task, root_path, existing=stored)
+                              if governing == "exact_pause" else task_admission._working_resume_granted(
+                                  task, root_path, existing=stored))
             if continuing:
                 return False  # the existing launch owners still validate control, source, custody and money
         except Exception:
@@ -102,8 +104,7 @@ def agent_restart_holds(task: dict) -> bool:
     rows = {str(row.get("id") or ""): row for row in queue.PENDING}
     rows.update({tid: meta.get("task") or {} for tid, meta in queue.RUNNING.items()})
     seen = set()
-    while task and str(task.get("id") or "") not in seen:
-        tid = str(task.get("id") or "")
+    while task and (tid := str(task.get("id") or "")) not in seen:
         if allowed.get(tid) == root:
             return False
         seen.add(tid)

@@ -550,6 +550,121 @@ def test_an_idle_process_and_a_warm_return_go_at_zero_room(assigning, monkeypatc
 
 # ---- D-f: once a pass, outside Q and the serializer, only when chosen work needs a new process -----------------
 
+@pytest.mark.parametrize("ready, booting, rows, cap, pressure, reads, starts_expected", [
+    ("idle", 0, 4, "", False, 1, 3),
+    ("idle", 1, 4, "", False, 1, 2),
+    ("booting", 0, 2, "", False, 1, 1),
+    ("during_growth", 0, 4, "", False, 1, 3),
+    ("idle", 1, 2, "", False, 0, 0),
+    ("idle", 0, 4, "2", False, 0, 0),
+    ("idle", 0, 4, "3", False, 1, 1),
+    ("idle", 0, 4, "", True, 1, 0),
+])
+def test_one_pass_reuses_the_ready_worker_and_sizes_only_uncovered_work(
+        assigning, monkeypatch, ready, booting, rows, cap, pressure, reads, starts_expected):
+    from supervisor import dispatch_choice
+
+    calls = []
+    machine(monkeypatch, 9, pressure=pressure, calls=calls)
+    monkeypatch.setenv("OUROBOROS_MAX_WORKERS", cap)
+    slot = booting_slot(1)
+    if booting:
+        booting_slot(2)
+    if ready == "idle":
+        slot.reaping = False
+        affirm_ready(slot)
+    else:
+        screen = dispatch_choice._screen
+
+        def open_during_screen(*args, **kwargs):
+            result = screen(*args, **kwargs)
+            if slot.booting and (calls or ready == "booting"):
+                assert not queue._queue_lock._is_owned()
+                with queue._queue_lock:
+                    slot.reaping = False
+                    affirm_ready(slot)
+            return result
+
+        monkeypatch.setattr(dispatch_choice, "_screen", open_during_screen)
+    workers.PENDING.extend(child(f"c{i}") for i in range(rows))
+    workers.assign_tasks()
+    assert slot.in_q.get_nowait()["id"] == "c0" and slot.in_q.empty()
+    assert [row["id"] for row in workers.PENDING] == [f"c{i}" for i in range(1, rows)]
+    assert (calls, len(assigning.created)) == ([(False, False)] * reads, starts_expected)
+
+
+@pytest.mark.parametrize("opens, new", [(True, False), (False, True), (True, True)])
+def test_one_memory_read_keeps_the_tighter_start_allowance_during_screening(assigning, monkeypatch, opens, new):
+    from supervisor import dispatch_choice
+
+    calls = []
+    machine(monkeypatch, 3, calls=calls)  # four half-GiB starts above the reserve, counting both lanes
+    lane = booting_slot(1, lane="conversation") if opens else None
+    screen = dispatch_choice._screen
+
+    def change_during_screen(*args, **kwargs):
+        result = screen(*args, **kwargs)
+        if calls and (lane.booting if opens else 2 not in workers.WORKERS):
+            with queue._queue_lock:
+                if opens:
+                    lane.reaping = False
+                    affirm_ready(lane)
+                if new:
+                    booting_slot(2, lane="conversation")
+        return result
+
+    monkeypatch.setattr(dispatch_choice, "_screen", change_during_screen)
+    workers.PENDING.extend(task(f"work-{i}") for i in range(6))
+    workers.assign_tasks()
+    assert calls == [(False, False)] and len(assigning.created) == 4 - opens - new
+
+
+def test_same_sample_counts_a_boot_once_through_loading_and_another_boot_separately(assigning, monkeypatch):
+    macos(monkeypatch)
+    loaded(assigning.original, 2 * GIB)
+    slot = booting_slot(1, lane="conversation")
+    reading = pool_admission.read()
+    assert starts(reading) == 3
+    slot.reaping = False
+    affirm_ready(slot)
+    slot.busy_task_id = "first"
+    workers.RUNNING["first"] = {"task": task("first"), "worker_id": 1}
+    assert starts(reading) == 3 and pool_admission.facts()["unsized_processes"] == 1
+    loaded(slot, 2 * GIB)
+    booting_slot(2, lane="conversation")
+    assert starts(reading) == 2 and pool_admission.facts()["unsized_processes"] == 0
+    assert starts() == 3, "a fresh sample accounts for the loaded process in available memory"
+
+
+@pytest.mark.parametrize("control", ["none", "stop", "pause"])
+def test_the_idle_workers_new_launch_claim_is_charged_before_buying_starts(assigning, monkeypatch, control):
+    from supervisor import task_lifecycle, workspace_preparation
+
+    jobs, calls = [], []
+    generation = workspace_preparation.PreparationGeneration()
+    monkeypatch.setattr(generation, "submit", lambda job, lane: jobs.append(job) or True)
+    monkeypatch.setattr(workspace_preparation, "_CURRENT", [generation])
+    loaded(assigning.original, 2 * GIB)
+    machine(monkeypatch, 5, calls=calls, vm=DarwinVM(16384, {}, 1, 1.0))
+    idle = workers.WORKERS[1] = affirm_ready(workers.Worker(1, Process(501), InputQueue()))
+    workers.PENDING.extend(child(f"c{i}") for i in range(4))
+    workers.assign_tasks()
+    assert idle.busy_task_id == "c0" and len(jobs) == 1 and idle.in_q.empty()
+    assert calls == [(False, False)] and len(assigning.created) == 1
+    assert pool_admission.facts()["unsized_charge_bytes"] == 2 * GIB
+    with queue._queue_lock:
+        if control == "stop":
+            monkeypatch.setattr(task_lifecycle, "CANCELLED_ROOT_FENCES", {"owner": "stopped"})
+        elif control == "pause":
+            queue.BUDGET_ROOT_FENCES["owner"] = {"cause": "owner_pause", "fence_id": "later"}
+    jobs.pop()()
+    if control == "none":
+        assert idle.in_q.get_nowait()["id"] == "c0" and idle.in_q.empty()
+    else:
+        assert idle.in_q.empty() and idle.busy_task_id is None and "c0" not in workers.RUNNING
+        assert workers.PENDING[0]["id"] == "c0" and "_launch_claim" not in workers.PENDING[0]
+
+
 def test_the_machine_is_read_once_a_pass_outside_q_and_the_serializer_and_never_beside_an_idle_process(
         assigning, monkeypatch):
     calls, measured = [], []

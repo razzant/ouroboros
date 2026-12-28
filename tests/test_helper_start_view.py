@@ -355,6 +355,9 @@ def test_a_declared_child_starts_with_the_owner_words_and_nothing_of_shared_memo
         return messages, cap, changing, receipt
 
     messages, cap, changing, receipt = start(declared)
+    with monkeypatch.context() as whole:  # the room it is not shown, read whole as before: the same request
+        whole.setattr(mv, "marks_alone", lambda *_args: None)
+        assert start(declared)[0] == messages
     text = json.dumps(messages, ensure_ascii=False)
     assert "Shelf one holds forty boxes" in text and "Count shelf one" in text
     assert "\n  Count the alpha inventory\n  and name what is missing" in section(changing, WORDS)
