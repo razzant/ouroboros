@@ -47,7 +47,7 @@ function serviceRow(row) {
 }
 
 const groupHtml = (key, title, rows) => `<section class="section-group" data-row-key="${key}" data-group="${key}"><h3 class="section-group-title">${escapeHtml(tx(title))}</h3>`
-    + `<div class="ui-card connection-rows">${rows.join('')}</div></section>`;
+    + `<div class="ui-card connections-rows">${rows.join('')}</div></section>`;
 
 /** The installed skills in two counts, each with what of it needs the owner or else its first names, then the way to more. */
 function skillsHtml({ skills, rows }) {
@@ -68,7 +68,7 @@ function skillsHtml({ skills, rows }) {
 }
 
 const offHtml = (rows) => `<details class="connection-off" data-row-key="off"><summary>${fluentIcon('chevron-down', 16, 'regular')}<span data-i18n-fmt="connections.count">${
-    escapeHtml(fmt('{n} switched off', { n: rows.length }))}</span></summary><div class="connection-rows">${rows.map(serviceRow).join('')}</div></details>`;
+    escapeHtml(fmt('{n} switched off', { n: rows.length }))}</span></summary><div class="connections-rows">${rows.map(serviceRow).join('')}</div></details>`;
 
 /** The groups of the sheet; `step` stands under the row it belongs to. */
 export function groupsHtml(now, step = null) {
@@ -91,7 +91,7 @@ export function foundHtml(now, query) {
     const pages = PAGES.filter(({ title, words }) => nameMatch(query, [title, ...words].flatMap((word) => [word, tx(word)])) < 3)
         .map(({ path, title, glyph }) => connectionRowHtml({ key: path, attrs: `data-extensions-open="${path}"`, glyph: glyphHtml(glyph), name: `>${escapeHtml(tx(title))}` }));
     const found = [...hits.rows.map(serviceRow), ...places, ...skills, ...pages];
-    return `<div class="ui-card connection-rows">${found.length ? '' : `<p class="connection-none" data-row-key="none">${escapeHtml(tx('Nothing here has these words.'))}</p>`}${found.join('')}${
+    return `<div class="ui-card connections-rows">${found.length ? '' : `<p class="connection-none" data-row-key="none">${escapeHtml(tx('Nothing here has these words.'))}</p>`}${found.join('')}${
         connectionRowHtml({ key: 'browse', attrs: 'data-browse', glyph: glyphHtml('globe'), name: `>${escapeHtml(tx('Browse more'))}`, fact: fmt('“{words}” in the catalog', { words: query }) })}${
         connectionRowHtml({ key: 'add', attrs: `data-extensions-open="${MCP_ADD_PATH}"`, glyph: glyphHtml('add'), name: `>${escapeHtml(tx('Add a server by hand'))}` })}</div>`;
 }

@@ -118,7 +118,7 @@ export function chatsHtml(row, circles, held = new Map()) {
     let before = 0;
     const cards = drawn.map(({ circle, places }) => {
         const html = `<section class="section-group" data-row-key="circle:${escapeHtml(circle?.id || '')}"><h3 class="section-group-title"${circle ? ` ${authored(circle.name)}` : `>${escapeHtml(tr('circles.none', 'Not in a circle'))}`}</h3>`
-            + `<div class="ui-card connection-rows">${places.map((place) => chatRowHtml(place, circle, { held: held.get(place.id), quiet, off: skillOff(row, place) ? chatsOffId(row) : '' })).join('')}</div></section>`;
+            + `<div class="ui-card connections-rows">${places.map((place) => chatRowHtml(place, circle, { held: held.get(place.id), quiet, off: skillOff(row, place) ? chatsOffId(row) : '' })).join('')}</div></section>`;
         const right = before + places.length / 2 > all / 2 && before > 0;
         before += places.length;
         return { html, right };
@@ -148,7 +148,7 @@ export function partsHtml(row, forms = [], turning = null) {
         ...(form ? [connectionRowHtml({ key: `form:${part.name}`, attrs: `data-service-door="${escapeHtml(`skill/${encodeURIComponent(part.name)}`)}"`, name: `>${escapeHtml(tx('Skill settings'))}`,
             fact: row.parts.filter((each) => each.kind === 'skill').length > 1 ? part.title : '' })] : [])];
     });
-    return rows.length ? `<section data-row-key="parts" aria-label="${escapeHtml(tx('Parts'))}"><div class="ui-card connection-rows">${rows.join('')}</div></section>` : '';
+    return rows.length ? `<section data-row-key="parts" aria-label="${escapeHtml(tx('Parts'))}"><div class="ui-card connections-rows">${rows.join('')}</div></section>` : '';
 }
 
 function mount(el, { path, ctx }) {

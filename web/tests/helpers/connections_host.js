@@ -97,6 +97,6 @@ export const rowWordsOf = (row) => [words(row.querySelector('.connection-name'))
     words(row.children.find((node) => node.tagName === 'button' && !node.classList.contains('connection-door'))) || switchWords(row.querySelector('[role="switch"]'))];
 /** The sheet as a person reads it: each group's title with its rows. */
 export const groupsOf = (page) => page.find('[data-connection-groups]').querySelectorAll('.section-group').map((group) => [words(group.querySelector('.section-group-title')),
-    group.querySelectorAll('.connection-row').map(rowWordsOf)]);
+    group.querySelectorAll('.connections-row').map(rowWordsOf)]);
 export const linesOf = (page) => page.all('[data-connection-line]').map((line) => [words(line.querySelector('.connection-line-said')), words(line.querySelector('.connection-line-why')), words(line.querySelector('[data-line-act]'))]);
 export { words };

@@ -134,7 +134,7 @@ test('a sign-in that ended is a line on top; its button opens the sign-in of tha
 
 test('the search finds services, chats, skills and the pages behind the sheet, and always ends with the two ways to more', async (t) => {
     const w = await connections(t, picture()), page = await w.open('extensions');
-    const found = async (query) => { await page.type(query); return page.find('[data-connections-found]').querySelectorAll('.connection-row').map((row) => words(row.querySelector('.connection-name'))); };
+    const found = async (query) => { await page.type(query); return page.find('[data-connections-found]').querySelectorAll('.connections-row').map((row) => words(row.querySelector('.connection-name'))); };
     assert.deepEqual(await found('slack'), ['Slack', 'Browse more', 'Add a server by hand']);
     assert.equal(page.find('[data-connection-groups]').hidden, true);
     w.host.circles = [{ circle_id: 'home', name: 'Home' }];

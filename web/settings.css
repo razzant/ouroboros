@@ -1574,10 +1574,10 @@ textarea.ui-control.settings-rules-text {
     .connection-groups > :is([data-group="work"]:not(:first-child), [data-group="skills"]:not(:only-child)) { grid-column: 2; grid-row: 1 / -1; }
     .connection-groups > [data-group="work"]:not(:first-child) ~ [data-group="skills"]:not(:only-child) { grid-column: 1; grid-row: auto; }
 }
-.connection-rows { --card-pad: 6px; display: flex; flex-direction: column; gap: 0; min-width: 0; }
-.connection-row { display: flex; align-items: center; min-width: 0; scroll-margin-top: calc(var(--settings-pin-top) + var(--space-2)); }
-.connection-row > .btn { flex: none; margin-inline: var(--space-1) 6px; }
-.connection-row > .ui-switch { flex: none; margin-inline-end: var(--space-1); }
+.connections-rows { --card-pad: 6px; display: flex; flex-direction: column; gap: 0; min-width: 0; }
+.connections-row { display: flex; align-items: center; min-width: 0; scroll-margin-top: calc(var(--settings-pin-top) + var(--space-2)); }
+.connections-row > .btn { flex: none; margin-inline: var(--space-1) 6px; }
+.connections-row > .ui-switch { flex: none; margin-inline-end: var(--space-1); }
 .connection-door {
     flex: 1 1 auto;
     display: flex;
@@ -1631,7 +1631,7 @@ html[data-layout="stack"] .connection-door { min-height: 52px; }
 .connection-fact:empty { display: none; }
 .connection-fact[data-owner] { flex: 1 0 auto; color: var(--status-warn-fg); font-weight: 600; }
 .connection-door > .ui-door-sign { margin-inline-start: auto; color: var(--text-disabled); }
-.connection-row[data-quiet] :is(.connection-name, .connection-glyph) { color: var(--text-meta); }
+.connections-row[data-quiet] :is(.connection-name, .connection-glyph) { color: var(--text-meta); }
 .connection-none { padding: var(--space-3); color: var(--text-meta); }
 .connection-off > summary {
     display: flex;

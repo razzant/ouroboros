@@ -162,7 +162,7 @@ def _app(ui, width, height, host, theme="light"):
 def _sheet(page):
     assert page.evaluate("() => window.__ouroSettings.open('extensions', { map: true })") is not False
     sheet = settings_page(page, "extensions")
-    sheet.locator(".connection-row").first.wait_for()
+    sheet.locator(".connections-row").first.wait_for()
     page.wait_for_function("() => document.querySelectorAll('[data-connection-line]').length > 0")
     rest(page)
     return sheet
@@ -180,9 +180,9 @@ LAYOUT = """sheet => {
     sheet.scrollTop = 0;
     return {groups: Object.fromEntries([...sheet.querySelectorAll('[data-group]')].map((el) => [el.dataset.group, box(el)])),
         rows: [...sheet.querySelectorAll('.connection-door')].filter(shown).map((el) => box(el).h), missed,
-        cut: [...sheet.querySelectorAll('.connection-name, [data-owner], .connection-row > .btn, .connection-line-said, .section-group-title')].filter(shown)
+        cut: [...sheet.querySelectorAll('.connection-name, [data-owner], .connections-row > .btn, .connection-line-said, .section-group-title')].filter(shown)
             .filter((el) => el.scrollWidth > el.clientWidth + 1 || (el.matches('.connection-name') && el.scrollHeight > el.clientHeight + 1)).map((el) => el.textContent),
-        wide: [sheet, ...sheet.querySelectorAll('.connection-row, .connection-line')].filter((el) => el.scrollWidth > el.clientWidth + 1).length};
+        wide: [sheet, ...sheet.querySelectorAll('.connections-row, .connection-line')].filter((el) => el.scrollWidth > el.clientWidth + 1).length};
 }"""
 
 

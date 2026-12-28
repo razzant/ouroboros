@@ -15,7 +15,7 @@ const slack = (more = {}) => ({
     services: [google('slack_bot', [signedIn('me@example.test')])], ...more });
 const lead = (page) => [words(page.find('.connection-lead-words')), words(page.find('[data-service-switch]'))];
 const note = (page) => { const line = page.find('[data-service-head]').querySelector('.connections-note'); return line ? [words(line.querySelector('span')), ...line.querySelectorAll('button').map(words)] : []; };
-const rows = (page, selector) => page.find('[data-service-body]').querySelectorAll('.connection-row').filter((row) => row.querySelector(`[${selector}]`)).map(rowWordsOf);
+const rows = (page, selector) => page.find('[data-service-body]').querySelectorAll('.connections-row').filter((row) => row.querySelector(`[${selector}]`)).map(rowWordsOf);
 const opened = (w) => w.opened.splice(0).map(([kind, what]) => [kind, what]);
 
 test('the page says what the service does, whose accounts it has, its chats by circle and what it is made of, by any address of it', async (t) => {
@@ -23,7 +23,7 @@ test('the page says what the service does, whose accounts it has, its chats by c
     for (const path of ['extensions/skill/slack_bot', 'extensions/server/slack']) {
         const page = await w.open(path);
         assert.deepEqual([w.host.title, lead(page)], ['Slack', ['Talks in 3 chats', 'Switch off']]);
-        const chats = page.find('[data-service-body]').querySelectorAll('.section-group').map((group) => [words(group.querySelector('.section-group-title')), group.querySelectorAll('.connection-row').map(rowWordsOf)]);
+        const chats = page.find('[data-service-body]').querySelectorAll('.section-group').map((group) => [words(group.querySelector('.section-group-title')), group.querySelectorAll('.connections-row').map(rowWordsOf)]);
         assert.deepEqual(chats, [['Home', [['Walks', '', 'on']]], ['Team', [['Games', 'silent', 'on'], ['Books', '', 'on']]]]);
         assert.deepEqual(rows(page, 'data-skill'), [['Slack bot', 'Skill', '']]);
         assert.deepEqual(rows(page, 'data-service-door'), [['Skill settings', '', ''], ['Server settings', 'slack · 11 tools', '']]);
@@ -238,7 +238,7 @@ test('while a service is off its chats say so once, muted, and their switches wa
     assert.deepEqual([lead(page)[0], why()], ['Switched off', 'While Slack is off, nothing is heard or said here.']);
     assert.deepEqual(rows(page, 'data-place'), [['Walks', '', 'on, locked'], ['Games', 'silent', 'on, locked'], ['Books', '', 'on, locked']], 'each keeps what was chosen for it');
     assert.deepEqual(page.all('[data-chat-switch]').map((node) => node.getAttribute('aria-describedby')), Array(3).fill(page.find('.connection-chats-off').id));
-    assert.equal(page.all('.connection-row').filter((row) => row.querySelector('[data-place]')).every((row) => row.hasAttribute('data-quiet')), true);
+    assert.equal(page.all('.connections-row').filter((row) => row.querySelector('[data-place]')).every((row) => row.hasAttribute('data-quiet')), true);
     await page.press(page.find('[data-service-undo]'));
     assert.deepEqual([why(), rows(page, 'data-place')[1]], ['', ['Games', 'silent', 'on']]);
     w.host.skills = w.host.skills.map((row) => ({ ...row, enabled: false }));

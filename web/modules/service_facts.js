@@ -182,7 +182,7 @@ export const authored = (words) => `data-i18n-authored>${escapeHtml(String(words
  *  `name` finishes the tag of the name's span: `authored(…)` for what a person wrote. `quiet`: off, or not connected yet;
  *  `owner`: the fact is the owner's move. */
 export function connectionRowHtml({ key, attrs, name, glyph = '', fact = '', owner = false, quiet = false, mark = '', button = '' }) {
-    return `<div class="connection-row" data-row-key="${escapeHtml(key)}"${quiet ? ' data-quiet' : ''}><button type="button" class="connection-door" data-row-key="door" ${attrs}>`
+    return `<div class="connections-row" data-row-key="${escapeHtml(key)}"${quiet ? ' data-quiet' : ''}><button type="button" class="connection-door" data-row-key="door" ${attrs}>`
         + `${glyph}<span class="connection-name" ${name}</span><span class="connection-fact"${owner ? ' data-owner' : ''} data-i18n-fmt="connections.fact">${escapeHtml(fact)}</span>`
         + `${mark}${button ? '' : doorSignHtml()}</button>${button}</div>`;
 }
