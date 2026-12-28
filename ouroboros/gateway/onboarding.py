@@ -469,6 +469,27 @@ def _snapshot_read_future() -> "concurrent.futures.Future[Dict[str, Any]]":
         return future
 
 
+async def _engine_snapshot() -> Tuple[Dict[str, Any], Optional[PresetFailure]]:
+    """The one shared read a preset stands on, or why there is none."""
+    from ouroboros.config import get_onboarding_snapshot_timeout_sec
+    from ouroboros.gateway.claudexor_accounts import account_read_revision
+
+    timeout_sec = get_onboarding_snapshot_timeout_sec()
+    try:
+        snapshot = await asyncio.wait_for(asyncio.wrap_future(_snapshot_read_future()), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        # A wedged daemon read (#464) stays on its worker. The wizard can still offer Skip.
+        log.warning("Claudexor snapshot for onboarding presets did not answer within %ss", timeout_sec)
+        return {}, PresetFailure("daemon_timeout", f"the Claudexor status read did not answer within {timeout_sec}s")
+    except Exception as exc:  # a dead/broken engine is a failure, not a crash
+        log.warning("Claudexor snapshot for onboarding presets failed", exc_info=True)
+        return {}, PresetFailure("daemon_unavailable", f"{type(exc).__name__}: {exc}")
+    # The shared read can outlive both the status call and a subsequent account edit.
+    if "account_revision" in snapshot and snapshot["account_revision"] != account_read_revision():
+        return {}, PresetFailure("daemon_unavailable", "Accounts changed during setup. Try again.")
+    return snapshot, None
+
+
 async def resolve_install_preset(
     settings: Optional[Dict[str, Any]] = None,
     *,
@@ -480,36 +501,24 @@ async def resolve_install_preset(
     left_out: Collection[str] = (),
     recover_edits: bool = False,
     generated_targets: Optional[Mapping[str, set[str]]] = None,
+    kept: bool = False,
 ) -> Tuple[Optional[SubscriptionInstallPreset], Optional[PresetFailure]]:
     """Zero daemon reads for API/local-only, one shared snapshot otherwise. ``add_reviewers=False``
-    (``keeps_posted``) picks no reviewer seat; the account and model-list checks stay."""
+    (``keeps_posted``) picks no reviewer seat; the account and model-list checks stay. ``kept``
+    (``install_catalog_kept``): the install's own list stands whatever its programs answer, so they are
+    not asked. The engine then only proposes models, and none when it does not answer."""
     snapshot: Dict[str, Any] = {}
     discoveries: Sequence[HarnessDiscovery] = ()
     discovery_counts = {}
     failures: List[OnboardingProgramFailure] = []
+    kept = kept and owner_draft is not None
     if subscriptions_connected or generated_targets:
-        from ouroboros.config import get_onboarding_snapshot_timeout_sec
-        from ouroboros.gateway.claudexor_accounts import account_read_revision
-
-        timeout_sec = get_onboarding_snapshot_timeout_sec()
-        try:
-            snapshot = await asyncio.wait_for(
-                asyncio.wrap_future(_snapshot_read_future()), timeout=timeout_sec,
-            )
-        except asyncio.TimeoutError:
-            # A wedged daemon read (#464) stays on its worker. The wizard can still offer Skip.
-            log.warning("Claudexor snapshot for onboarding presets did not answer within %ss", timeout_sec)
-            return None, PresetFailure("daemon_timeout", f"the Claudexor status read did not answer within {timeout_sec}s")
-        except Exception as exc:  # a dead/broken engine is a failure, not a crash
-            log.warning("Claudexor snapshot for onboarding presets failed", exc_info=True)
-            return None, PresetFailure("daemon_unavailable", f"{type(exc).__name__}: {exc}")
-        # The shared read can outlive both the status call and a subsequent account edit.
-        if "account_revision" in snapshot and snapshot["account_revision"] != account_read_revision():
-            return None, PresetFailure("daemon_unavailable", "Accounts changed during setup. Try again.")
-        required_models = set(REVIEWER_PRESET_HARNESSES) if owner_draft is not None else None
-        discoveries, failure = verified_harness_discoveries(
-            snapshot, required_models_for=required_models, left_out=left_out, targets=generated_targets)
-        if failure:
+        snapshot, failure = await _engine_snapshot()
+        if failure is None and not kept:
+            required_models = set(REVIEWER_PRESET_HARNESSES) if owner_draft is not None else None
+            discoveries, failure = verified_harness_discoveries(
+                snapshot, required_models_for=required_models, left_out=left_out, targets=generated_targets)
+        if failure and not kept:
             if not failure.programs:
                 return None, failure
             failures.extend(failure.programs)
@@ -1146,7 +1155,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
         select_model_settings=lambda found: _offered_models(found, current, (
             fill if fill is not None else _start_leaves_open(body, authored) | found.keys()) - authored),
         project_actor_settings=project_tiers,
-        add_reviewers=not as_posted, left_out=left_out, recover_edits=recover_edits,
+        add_reviewers=not as_posted, left_out=left_out, recover_edits=recover_edits, kept=kept,
     )
     if failure is not None:
         return failure.as_response(preview=True, recovering=bool(skip_presets or left_out))
@@ -1346,7 +1355,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             current, subscriptions_connected=apply_defaults and subscriptions_connected, owner_draft=draft,
             select_model_settings=lambda found: _offered_models(found, current, open_roles),
             project_actor_settings=project_tiers, add_reviewers=replay or (apply_defaults and not as_posted),
-            left_out=left_out, recover_edits=not kept,
+            left_out=left_out, recover_edits=not kept, kept=kept,
             generated_targets=None if kept or skip_presets else targets)
         if failure is not None:
             return failure.as_response()

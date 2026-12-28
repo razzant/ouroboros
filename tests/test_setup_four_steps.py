@@ -228,18 +228,31 @@ def test_the_list_made_without_a_program_is_the_one_start_saves(onboarding, used
     assert not before.get(SUBAGENTS_SETTING)
 
 
-@pytest.mark.parametrize("left", [{"skipSubscriptionPresetsFor": ["claude"]}, {"skipSubscriptionPresets": True}],
-                         ids=["without-one-program", "without-helpers"])
-def test_a_saved_list_stays_as_it_is_whatever_a_second_setup_leaves_out(onboarding, left):
-    """The page sends no list there and says that the saved helpers stay as they are."""
-    harnesses = [{**row, "models": []} if row["id"] == "claude" else row for row in LIVE_SNAPSHOT["harnesses"]]
-    onboarding.calls["snapshot_payload"] = {**LIVE_SNAPSHOT, "profiles": _routed("codex", "claude"), "harnesses": harnesses, "model_catalog": CATALOG}
-    before = _keep(onboarding, {**USED, SUBAGENTS_SETTING: ROSTER, ONBOARDING_COMPLETED_KEY: "2026-12-01T00:00:00+00:00"})
-    body = {**PAGE, MAIN: PLAN, "LOCAL_ROUTING_MODE": "cloud", "subscriptionsConnected": True, "skipSubscriptionPresets": False, **left}
+@pytest.mark.parametrize("own", ["saved", "operator"])
+@pytest.mark.parametrize("engine", ["lists-nothing", "down"])
+def test_a_list_the_install_keeps_is_no_question_whatever_its_programs_answer(onboarding, monkeypatch, own, engine):
+    """The preview shows the saved list, or the operator's, as it stands. The engine only proposes models for the roles
+    nobody chose, none while it is down; Start asks nothing either and saves that list or leaves it alone."""
+    silent = [{**row, "models": [], "models_error": "down"} if row["id"] == "claude" else row for row in LIVE_SNAPSHOT["harnesses"]]
+    onboarding.calls["snapshot_payload"] = RuntimeError("down") if engine == "down" else {
+        **LIVE_SNAPSHOT, "profiles": _routed("codex", "claude"), "harnesses": silent, "model_catalog": CATALOG}
+    body = {**PAGE, **NO_LOCAL, "subscriptionsConnected": True, "skipSubscriptionPresets": False}
+    if own == "saved":
+        before = _keep(onboarding, {**USED, SUBAGENTS_SETTING: ROSTER, ONBOARDING_COMPLETED_KEY: "2026-12-01T00:00:00+00:00"})
+        body[MAIN] = PLAN
+    else:
+        monkeypatch.setenv(SUBAGENTS_SETTING, ROSTER)
+        body.update(dict.fromkeys(ROLES, ""), propose_models=list(ROLES))
     shown = onboarding.client.post(PREVIEW, json=body)
-    assert shown.status_code == 200 and shown.json()["source"] != "onboarding_default", shown.text
-    _start(onboarding, body)
-    assert onboarding.saved()[SUBAGENTS_SETTING] == before[SUBAGENTS_SETTING]
+    assert shown.status_code == 200, shown.text
+    shown = shown.json()
+    assert (shown["source"], [row["subagent_id"] for row in shown["available_subagents"]["items"]]) == ("configured", ["reader"])
+    assert shown["model_settings"].get(MAIN) == (PLAN if (own, engine) == ("operator", "lists-nothing") else None)
+    _start(onboarding, body if own == "saved" else {**body, MAIN: PLAN, SUBAGENTS_SETTING: shown["available_subagents"]})
+    saved = onboarding.saved()
+    assert saved[MAIN] == PLAN
+    if own == "saved":
+        assert saved[SUBAGENTS_SETTING] == before[SUBAGENTS_SETTING]
 
 
 @pytest.mark.parametrize("main,pinned", [
