@@ -30,7 +30,7 @@ from ouroboros.review_state import load_state
 from tests._review_session_route_shared import _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._review_session_route_shared import elapse_during_review_preparation
 # Import before fake_route can replace the gateway class captured by ClaimEngine's transport.
-from tests.test_delegate_engine_claims import BASE, ClaimEngine
+from tests._claim_engine_shared import BASE, ClaimEngine
 from tests.test_receptive_commit_review import TASK, _git
 from tests.test_review_explicit_continuation import INDEX_REVIEW, _call, _commit_call, _seat, _wave
 from tests.test_review_explicit_continuation import author as _author, fake_route as _fake_route

@@ -28,7 +28,7 @@ from ouroboros.task_store import read_document
 from tests._review_session_route_shared import FakeGateway, _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._review_session_route_shared import _terminal_detail, fake_route as _fake_route
 # Import before fake_route can replace the gateway class captured by ClaimEngine's transport.
-from tests.test_delegate_engine_claims import ClaimEngine
+from tests._claim_engine_shared import ClaimEngine
 from tests.test_plan_task_tool import CLEAN, _call, _write
 from tests.test_plan_task_tool import harness as _harness
 from tests._owner_keep_answer import outside_store

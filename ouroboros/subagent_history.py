@@ -370,7 +370,10 @@ def record_session_execution(drive_root, custody, detail: Mapping[str, Any], obs
 
 def record_session_start_failure(drive_root, event: Mapping[str, Any]) -> None:
     """A start's failure, dated by its own row unless that row, written by a later pass, names when it occurred. A pass
-    that knows only the level its leaf was given leaves the configured one as this start's earlier reading had it."""
+    that knows only the level its leaf was given leaves the configured one as this start's earlier reading had it. A start
+    the engine refused only after its create (``delegate_accepted.close_unclaimed``) is over; that it never ran is not known."""
+    from ouroboros.delegate_invocation import RECEIPT
+
     actor = str(event.get("selected_subagent_id") or "")
     if not actor:
         return
@@ -385,7 +388,7 @@ def record_session_start_failure(drive_root, event: Mapping[str, Any]) -> None:
         selected_subagent_id=actor, requested_profile=pin, drive_root=drive_root,
         task_id=str(event.get("task_id") or ""), invocation_id=key,
         occurred_at=str(event.get("occurred_at") or event.get("ts") or ""),
-        outcome="not_started" if event.get("definite") else "unknown",
+        outcome="not_started" if event.get("definite") and not (event.get("start_sent") and RECEIPT in event) else "unknown",
         failure_code=str(event.get("reason") or ""), identity={
             "kind": "agent_session", "target_id": route + ("=" + model if model else ""),
             "access": str(event.get("access") or ""), "credential_profile_id": pin,

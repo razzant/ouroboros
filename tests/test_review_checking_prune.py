@@ -1507,7 +1507,7 @@ def test_an_ended_reviews_copy_follows_what_became_of_its_lost_start(tmp_path, m
     from tests._delegated_transport_shared import Engine
     from tests.test_review_checkout_retirement import _alive_controller
 
-    from tests.test_delegate_engine_claims import ClaimEngine
+    from tests._claim_engine_shared import ClaimEngine
 
     root, area, operation = _kept_copy(tmp_path)
     engine = (ClaimEngine if fate == "sealed" else Engine)(tmp_path)
