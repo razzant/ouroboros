@@ -391,7 +391,9 @@ def test_nested_control_is_not_a_catchable_tool_error(registry, monkeypatch):
     assert outer['exit_code'] == 0 and outer['script_tools']['unconfirmed'] == 1
 
 
-def test_inner_admission_does_not_assert_outer_script_never_ran(registry, monkeypatch):
+@pytest.mark.parametrize('reason', ['finalize_requested', 'owner_pause'])
+def test_inner_admission_does_not_assert_outer_script_never_ran(registry, monkeypatch, reason):
+    from ouroboros.loop_delivery import delivery_evidence_fingerprint
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.loop_tool_execution import handle_tool_calls
     from ouroboros.model_wait import ModelWaitInterrupted
@@ -400,29 +402,51 @@ def test_inner_admission_does_not_assert_outer_script_never_ran(registry, monkey
 
     def wrap_up(name, *args, **kwargs):
         if name == 'query_data':
-            error = PhysicalDispatchInterrupted('finalize_requested')
+            error = PhysicalDispatchInterrupted(reason)
             error.invocation_not_started = True
             raise error
         return execute(name, *args, **kwargs)
 
     monkeypatch.setattr(registry, 'execute_result', wrap_up)
-    args = dict(tools=['query_data'], interpreter=sys.executable, script=dedent('''
+    args = dict(tools=['query_data'], interpreter=sys.executable, outputs=['entered.txt'], script=dedent('''
+        import sys
         from pathlib import Path
         from ouroboros_tools import call, ToolError
-        Path('entered').touch()
+        Path('entered.txt').write_text('recorded', encoding='utf-8')
         try:
             call('get_task_result', task_id='kid', view='answer')
         except ToolError:
             pass
-        call('query_data', op='json', kind='task_result', ids=['kid'])
-    '''))
+        try:
+            call('query_data', op='json', kind='task_result', ids=['kid'])
+        except ToolError:
+            if sys.argv[1] != 'owner_pause':
+                raise
+    ''') + '# ' + 'padding ' * 400, args=[reason])
     tc = dict(id='wrap', type='function', function=dict(name='run_script', arguments=json.dumps(args)))
     ctx = registry._ctx
     ctx.messages = [{'role': 'assistant', 'tool_calls': [tc]}]
     trace = {'tool_calls': []}
-    with pytest.raises(ModelWaitInterrupted, match='finalize_requested'):
+    before = delivery_evidence_fingerprint(ctx, trace, allow_partial=True)
+    with pytest.raises(ModelWaitInterrupted, match=reason):
         handle_tool_calls([tc], registry, ctx.drive_root / 'logs', ctx.task_id, None, ctx.messages, trace, lambda *_: None)
-    assert (Path(ctx.workspace_root) / 'entered').exists()
+    from ouroboros.outcomes import reviewable_effect_projection
+    assert registered_task_artifact(ctx.drive_root, ctx.task_id, 'entered.txt')
+    effect, = reviewable_effect_projection(trace, observed_only=True)
+    assert effect['artifact_registered'] and effect['tool'] == 'run_script'
+    call, = trace['tool_calls']
+    journal = (ctx.drive_root / 'logs/tools.jsonl').read_text(encoding='utf-8').splitlines()
+    outer, = [r for r in map(json.loads, journal) if r['type'] == 'tool_call' and r['tool'] == 'run_script']
+    from ouroboros.tool_result_record import read_tool_result_record
+    checkpoint = read_tool_result_record(ctx.messages[-1])['facts']
+    assert checkpoint['status'] == call['status'] == outer['status'] == 'interrupted'
+    assert checkpoint['exit_code'] == call['exit_code'] == outer['exit_code']
+    assert (call['exit_code'] == 0) == (reason == 'owner_pause')
+    assert call['control_reason'] == outer['control_reason'] == reason
+    assert call['args'] == outer['args'] and call['args']['outputs'] == ['entered.txt']
+    assert effect['args']['script'] == outer['args']['script'] != args['script']
+    assert call['tool_result_meta']['artifact_registered'] is outer['tool_result_meta']['artifact_registered'] is True
+    assert before != delivery_evidence_fingerprint(ctx, trace, allow_partial=True)
     text = ctx.messages[-1]['content']
     assert 'NOT STARTED' not in text and 'check before repeating' in text and 'blocked=1' in text
     assert len(collect_trace_refs({}, trace)['tool_call_refs']) == 2

@@ -68,9 +68,13 @@ def _partial(name, data):
 def interrupted_script(row, invocation):
     """Keep the batch's interruption warning, plus what the program had already done."""
     if facts := (invocation or {}).get('script_interrupted'):
-        note, counts, trace = facts
+        note, observed, logged_args, trace = facts
         row['result'] += '\n' + note
-        row['result_meta']['script_tools'] = counts
+        # A control owns the interruption, not the process exit or the outputs already captured.
+        row['result_meta'] = {**observed, **row['result_meta']}
+        # This replacement has no ToolResult. Its checkpoint must not call a caught interruption a success.
+        row['result_meta'].pop('tool_result_status', None)
+        row['args_for_log'] = logged_args
         row['trace_ref'] = trace
     return row
 

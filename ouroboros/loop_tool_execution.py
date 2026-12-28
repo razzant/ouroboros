@@ -708,7 +708,7 @@ def _execute_single_tool(
     if nested:
         trace_ref = {**(trace_ref or {}), **nested}
     if control is not None:
-        invocation['script_interrupted'] = (tool_result.host_annotations[-1], script['script_tools'], trace_ref)
+        invocation['script_interrupted'] = (tool_result.host_annotations[-1], result_meta, args_for_log, trace_ref)
         raise control
 
     return {
