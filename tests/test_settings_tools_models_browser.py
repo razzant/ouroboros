@@ -1613,7 +1613,6 @@ def test_a_draft_status_fits_with_its_model_and_controls_after_back(both_engines
             }
         };
         const capture = (event) => {
-            if (event.detail?.place !== 'settings') return;
             if (event.detail.path === `models/role/${entry}`) probe.opened = true;
             if (!probe.opened || event.detail.path !== 'models' || page.hidden) return;
             probe.restored = {...observe(), atFocus: probe.atFocus};
