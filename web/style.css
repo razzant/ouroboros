@@ -9819,6 +9819,7 @@ html[data-layout="stack"] .skills-category-strip::-webkit-scrollbar { display: n
 /* On a phone the door to Sources ends the line of the Source filter, which gives way to it, rather than take one of its own. */
 @container skillschrome (max-width: 539.98px) {
     .skills-search + .skills-browse-filter { flex-basis: 160px; }
+    .skills-browse-sources { align-self: flex-end; margin-block-end: calc((var(--touch-target-min) - var(--control-h-sm)) / 2); }  /* level with the filter, whose name may stand over it */
     .skills-browse-filter ~ :not(.skills-browse-sources) { order: 1; }
 }
 
