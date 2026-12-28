@@ -753,8 +753,21 @@ def test_discard_stop_interrupts_the_nested_size_walk_before_removal(copies, mon
     monkeypatch.setattr(storage, "_open_root", observe_root)
     monkeypatch.setattr(storage, "size_paths", observe_walk)
     monkeypatch.setattr(work_domain, "remove_tree", remove)
+    read_git, git_errors = owner._read_git, []
+
+    def observe_git(root, cmd, **options):
+        try:
+            result = read_git(root, cmd, **options)
+        except Exception as exc:  # The discard may turn this into a generic refusal before the walk (#6264).
+            git_errors.append((cmd, repr(exc), getattr(exc, "exit_observed", None)))
+            raise
+        if result.returncode:
+            git_errors.append((cmd, result.returncode, (result.stderr or "")[:500]))
+        return result
+
+    monkeypatch.setattr(owner, "_read_git", observe_git)
     assert _discard(owner, copies)["started"]
-    assert stops == [True]
+    assert stops == [True], (git_errors, _outcome(owner, copies))
     assert opened == [os.path.realpath(vendors[0])]
     if case == "short-folders":
         assert completed == [str(vendors[0])]

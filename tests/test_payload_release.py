@@ -932,10 +932,12 @@ def test_a_reused_named_evidence_generation_publishes_what_it_still_holds(finish
 # ---- releases against a finished task and its actual custody records ----
 
 @pytest.fixture
-def real_finished(tmp_path):
+def real_finished(tmp_path, monkeypatch):
     """Real task/queue/custody/Continue readers; no stub of tree_hold or terminal proof."""
+    from datetime import datetime, timezone
+
+    from ouroboros import task_status
     from ouroboros.task_results import write_task_result
-    from ouroboros.utils import utc_now_iso
     from tests._shared import write_queue_document
 
     root = tmp_path / "data"
@@ -948,7 +950,15 @@ def real_finished(tmp_path):
     assert store_actor_source_bytes(root, TASK, **CARRIER_ARGS) == CARRIER_REF
     write_task_result(root, TASK, "completed", result="synthetic measurement complete",
                       root_task_id=TASK, delegation_role="root", reason_code="final_message")
-    write_queue_document(root / "state" / "queue_snapshot.json", {"ts": utc_now_iso(), "pending": [], "running": []})
+    # No supervisor renews this fixture's heartbeat. Date the real queue checks at publication.
+    stamp = datetime.now(timezone.utc)
+    write_queue_document(root / "state" / "queue_snapshot.json", {"ts": stamp.isoformat(), "pending": [], "running": []})
+    observe = task_status.queue_snapshot_observation
+
+    def at_publication(snapshot, *, boot=False, now=None):
+        return observe(snapshot, boot=boot, now=stamp.timestamp() if now is None else now)
+
+    monkeypatch.setattr(task_status, "queue_snapshot_observation", at_publication)
     assert pr.holds(root, TASK, read_document(root, TASK), lambda _task: False) == ""
     return root, store_dir
 

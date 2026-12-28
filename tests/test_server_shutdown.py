@@ -1631,6 +1631,7 @@ def _supervisor_harness(monkeypatch, tmp_path, steps, *, restore_saved_queue=Fal
     import supervisor.state as state_mod
     import supervisor.workers as workers_mod
     from ouroboros import server_control, server_restart
+    from supervisor import queue_publication
 
     rec = _Recorder()
     rec.steps = list(steps)
@@ -1749,6 +1750,17 @@ def _supervisor_harness(monkeypatch, tmp_path, steps, *, restore_saved_queue=Fal
         monkeypatch.setattr(queue_pkg, "sort_pending", noop)
         monkeypatch.setattr(queue_pkg, "persist_queue_snapshot", lambda **_k: True)
         monkeypatch.setattr(queue_pkg, "restore_pending_from_snapshot", rec.restore)
+
+    def stop_queue_writer(*args, **kwargs):
+        """The loop's own stop, then the publisher's real end: ``stop`` waits five seconds, and on a busy disk the write
+        in hand takes longer. Only the loop's call comes here, so an exit that forgets it still leaks the thread."""
+        publisher = queue_publication._WRITER.thread
+        queue_publication.stop_queue_writer(*args, **kwargs)
+        if publisher is not None:
+            publisher.join(60)
+            assert not publisher.is_alive(), "the queue publisher is still at work after the loop stopped it"
+
+    monkeypatch.setattr(queue_pkg, "stop_queue_writer", stop_queue_writer)
     for name in ("init", "spawn_workers", "kill_workers", "assign_tasks", "auto_resume_after_restart"):
         monkeypatch.setattr(workers_mod, name, noop)
     monkeypatch.setattr(workers_mod, "ensure_workers_healthy", lambda: rec.health.append(rec.ticks))

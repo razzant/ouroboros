@@ -1277,14 +1277,16 @@ def fake_docker(env, monkeypatch, network="bridge"):
         folder.mkdir()
     cli, log, mode = bin_dir / "docker", env.root / "docker.jsonl", env.root / "network-mode"
     mode.write_text(network, encoding="utf-8")
-    cli.write_text(f"#!{sys.executable}\nLOG, CONTAINER_TMP, NETWORK = {str(log)!r}, {str(container_tmp)!r}, "
+    cli.write_text(f"#!{sys.executable} -IS\nLOG, CONTAINER_TMP, NETWORK = {str(log)!r}, {str(container_tmp)!r}, "
                    f"{str(mode)!r}\n" + FAKE_DOCKER, encoding="utf-8")
     cli.chmod(0o755)
     if not shutil.which("setsid"):
-        (bin_dir / "setsid").write_text(f"#!{sys.executable}\n" + SETSID_SHIM, encoding="utf-8")
+        (bin_dir / "setsid").write_text(f"#!{sys.executable} -IS\n" + SETSID_SHIM, encoding="utf-8")
         (bin_dir / "setsid").chmod(0o755)
     if not os.path.isdir("/proc/self"):
         monkeypatch.setattr(workspace_executor, "_docker_proc_observer_function", lambda: PS_OBSERVER.strip())
+    # Each group check and receipt removal starts a fresh Python CLI on the test host.
+    monkeypatch.setattr(workspace_executor, "_DOCKER_EXEC_SETTLE_TIMEOUT_SEC", 30)
     monkeypatch.setattr(platform_layer, "_PATH_BOOTSTRAPPED", True)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("DOCKER_HOST", f"unix://{env.root}/no-daemon.sock")

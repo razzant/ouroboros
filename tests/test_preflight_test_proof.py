@@ -337,9 +337,10 @@ def test_nonproof_outcomes_never_mint_a_receipt(candidate, monkeypatch, outcome)
             monkeypatch.setattr(pr, "run_node_tests", lambda *a: None)
     from tests._shared import retire_synthetic_gate_hold
     from tests.test_preflight_runner import _pin_preflight_root
+    from ouroboros.test_environment import RETENTION_MARKER, owned_process_temp, retain_tree
 
-    temp_root = (ctx.drive_root.parent / "preflight-root").resolve()
-    temp_root.mkdir()
+    temp_root = (owned_process_temp() or ctx.drive_root.parent / "preflight-root").resolve()
+    temp_root.mkdir(exist_ok=True)
     _pin_preflight_root(monkeypatch, temp_root)
     try:
         result = pr.run_hermetic_pytest(ctx.repo_dir, ctx=ctx)
@@ -351,6 +352,8 @@ def test_nonproof_outcomes_never_mint_a_receipt(candidate, monkeypatch, outcome)
             assert result
     finally:
         retire_synthetic_gate_hold(candidate.repo_dir, temp_root, "live descendant")  # the stubbed lane proved no process
+        if (temp_root / RETENTION_MARKER).exists():
+            retain_tree(ctx.drive_root.parent, f"Git registration for the retained gate at {temp_root}")
 
 
 @pytest.mark.parametrize("change", ["tree", "index", "head", "args", "env", "python", "workers", "serial", "timeout"])

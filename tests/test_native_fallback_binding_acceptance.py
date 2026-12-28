@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import queue
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,12 @@ from tests.test_llm_claudexor import ledger
 from tests.test_nano_local_exact import _local_lane
 
 
+@pytest.fixture
+def fixed_redial_clock(monkeypatch):
+    # Scripted sleeps consume whole intervals. Give the redial timer an exact origin and keep real deadlines.
+    monkeypatch.setattr(loop_transport, "time", SimpleNamespace(monotonic=lambda: 1000.0, time=time.time))
+
+
 def test_a_spent_alternative_is_not_resent_once_no_route_may_follow_the_wait(main_call, monkeypatch):
     """: every route was undeliverable and, on the walk, the primary declined on another account. A round that met
     a typed denial waits for no route: no wait opens, the declined model is asked on no account, and the run ends on its
@@ -40,6 +47,7 @@ def test_a_spent_alternative_is_not_resent_once_no_route_may_follow_the_wait(mai
     assert "never" not in run.text and "resent" not in run.text and run.models.count(A) <= 1  # the native id, not the picker's spelling
 
 
+@pytest.mark.usefixtures("fixed_redial_clock")
 def test_no_wait_is_kept_when_the_declined_model_is_the_rounds_only_route_left(main_call, monkeypatch):
     """: an unknown outcome on one account, a denial on the next and no other model: the one wait came before the
     refusal; no backoff waits for a redial that may not go, whatever the connectivity probes say; the unknown
@@ -598,6 +606,7 @@ def test_primary_refusal_policy_preserves_every_wire_status_and_ending(subtests,
             assert events[-1]["phase"] == ("recovered" if ending == "answer" else "ended")
 
 
+@pytest.mark.usefixtures("fixed_redial_clock")
 @pytest.mark.parametrize("wire,status,ending", chosen_rows(_REFUSAL_LOOP_CASES, 0, 4, 9))
 def test_primary_refusal_wait_paces_real_requests_without_catalog_recovery(
         main_call, monkeypatch, wire, status, ending):
@@ -1345,6 +1354,7 @@ def test_claudexor_received_event_without_http_status(setup, vendor_fields, kind
 # --- a round without a typed denial redials as it always did (the control for the denial suites) -----
 
 
+@pytest.mark.usefixtures("fixed_redial_clock")
 def test_without_a_typed_denial_the_round_redials_as_it_always_did(main_call, monkeypatch):
     """W5 (control): the W4 sequence with a non-refusal error in place of a content refusal behaves as the base release:
     the primary's own failure holds nothing back, and the redial after the wait is the base's (there, the primary)."""

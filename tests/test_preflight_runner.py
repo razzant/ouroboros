@@ -1625,10 +1625,12 @@ def test_the_gate_warms_its_prefix_once_before_the_passes(tmp_path, two_pass_env
     modules and pytest's rewritten test modules into the run's prefix before the first pass; its facts are a lane of
     the run's evidence, and the passes read the prefix with the write ban kept."""
     from ouroboros import preflight_runner as pr
+    from ouroboros.test_environment import RETENTION_MARKER, owned_process_temp, retain_tree
 
     monkeypatch.setattr(pr, "_warm_bytecode", two_pass_env)  # the fixture stubs the warm; this test runs the real one
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
+    # Pin the same short, physical root a nested gate uses for parallel compileall's forkserver.
+    scratch = (owned_process_temp() or tmp_path / "scratch").resolve()
+    scratch.mkdir(exist_ok=True)
     _pin_preflight_root(monkeypatch, scratch)
     seen = []
 
@@ -1643,7 +1645,11 @@ def test_the_gate_warms_its_prefix_once_before_the_passes(tmp_path, two_pass_env
     stub_passes([green, green])
     repo = _make_repo(tmp_path, {"tests/test_plain.py": "def test_ok():\n    assert True\n",
                                  "tests/test_other.py": "def test_ok():\n    assert True\n"})
-    assert pr.run_hermetic_pytest(repo, timeout=300) is None
+    try:
+        assert pr.run_hermetic_pytest(repo, timeout=300) is None
+    finally:
+        if (scratch / RETENTION_MARKER).exists():
+            retain_tree(tmp_path, f"Git registration for the retained gate at {scratch}")
     assert seen == [("1", True, ["test_other", "test_plain"])] * 2
     named = next(line.split(" ", 1)[1] for line in capsys.readouterr().err.splitlines() if line.startswith("PREFLIGHT_EVIDENCE "))
     record = json.loads((pathlib.Path(named) / "result.json").read_text(encoding="utf-8"))

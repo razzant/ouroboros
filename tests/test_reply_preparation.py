@@ -91,6 +91,9 @@ class _Supervisor:
     def kinds(self):
         return [event["type"] for event in self.seen]
 
+    def typing_starts(self):
+        return [(event["task_id"], event["chat_id"]) for event in self.seen if event["type"] == "typing_start"]
+
 
 def _until(predicate, timeout=5.0):
     deadline = time.monotonic() + timeout
@@ -397,16 +400,20 @@ def test_a_held_delegated_run_prepares_while_observed_running_and_not_while_it_w
         body.engine.fail = False
         assert _observed(world, "run-1", answered=True, run_state="running")
         assert _until(lambda: _chats(world) == [6]), "an observed running run works for the reply"
-        announced = supervisor.kinds().count("typing_start")
+        # The observer publishes the running state before it records and announces the transition.
+        first = [("nanny", 6)]
+        assert _until(lambda: supervisor.typing_starts() == first), "the first working read is announced"
         body.engine.waiting = True
         assert _observed(world, "run-1", waiting_on_user=True) and _chats(world) == [], \
             "a run paused on its question prepares nothing"
+        assert supervisor.typing_starts() == first
         body.engine.waiting = False
         assert _observed(world, "run-1", waiting_on_user=False) and _chats(world) == [6]
-        assert _until(lambda: supervisor.kinds().count("typing_start") == announced + 1), "working again re-announces"
+        assert _until(lambda: supervisor.typing_starts() == first * 2), "working again re-announces once"
         body.engine.state = "queued"
         assert _observed(world, "run-1", run_state="queued") and _chats(world) == [], \
             "a run queued for capacity is an access wait"
+        assert supervisor.typing_starts() == first * 2
     finally:
         body.engine.state = "succeeded"
         thread.join(10)
@@ -782,12 +789,16 @@ def test_a_cold_sleep_on_its_own_run_types_while_the_body_holds_it(world, body, 
     from tests import test_cold_external_custody as cold
     from tests._budget_pause_exact_helpers import _supervisor_ctx
 
-    env = cold._setup(world.root, monkeypatch)  # re-installs the queue: record events after it
+    body.engine.state = "queued"  # _setup publishes the run before it installs the task in the new queue.
+    env = cold._setup(world.root, monkeypatch)
     supervisor = _Supervisor(world)
     monkeypatch.setattr(sc, "_runtime", lambda _root: body.runtime)
     monkeypatch.setattr(world.workers, "get_event_q", lambda **_kw: supervisor)
     env.task.update(chat_id=6, metadata=dict(ORIGIN))
+    body.engine.state = "running"
     assert _observed(world, "run-one", run_state="running")
+    first = [("sleeper", 6)]
+    assert _until(lambda: supervisor.typing_starts() == first), "the first working read is announced"
     assert _chats(world) == [6], "the author works before it sleeps"
     model_sleep.request_sleep(env.ctx, model_sleep.selectors(env.ctx, runs=["run-one"]), "cold")
     during = []
@@ -815,10 +826,10 @@ def test_a_cold_sleep_on_its_own_run_types_while_the_body_holds_it(world, body, 
     assert _chats(world) == [6], "a cold sleeper's body-held run works for the reply"
     body.engine.state = "queued"
     assert _observed(world, "run-one", run_state="queued") and _chats(world) == []
-    announced = supervisor.kinds().count("typing_start")
+    assert supervisor.typing_starts() == first
     body.engine.state = "running"
     assert _observed(world, "run-one", run_state="running") and _chats(world) == [6]
-    assert _until(lambda: supervisor.kinds().count("typing_start") > announced), "working again is announced"
+    assert _until(lambda: supervisor.typing_starts() == first * 2), "working again re-announces once"
     for wrong in ({"task_id": "another"}, {"invocation_id": "invoke-other"}, {"at": time.monotonic() - 60}):
         with body.runtime.lock:
             saved = dict(body.runtime.observed["run-one"])
@@ -837,6 +848,7 @@ def test_a_cold_sleep_on_its_own_run_types_while_the_body_holds_it(world, body, 
     from ouroboros.delegate_collection import stop_body_runtime
 
     stop_body_runtime(world.root, wait=True)
+    assert supervisor.typing_starts() == first * 2
     state = reply_preparation(world.root)
     assert state["chats"] == [] and state["complete"] is False, "no current observer: unknown, never a positive"
 

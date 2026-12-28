@@ -1027,6 +1027,17 @@ def test_git_that_cannot_say_what_it_ignores_leaves_a_landed_write_reported_as_l
     assert (repo / "dist" / "report.txt").read_text() == "made\n"
 
 
+@pytest.fixture
+def container_git_observation(monkeypatch):
+    # One tree listing runs several Git commands, each through three fresh Python CLIs (#6334).
+    # These tests need the full listing, including changes made outside the tool trace.
+    from ouroboros import mutation_attribution, tree_reading
+
+    monkeypatch.setattr(mutation_attribution, "OBSERVE_SEC", 90)
+    monkeypatch.setattr(tree_reading, "OBSERVE_SEC", 90)
+
+
+@pytest.mark.usefixtures("container_git_observation")
 def test_a_work_folders_attribution_is_taken_by_its_own_git_and_confined_reads(env, monkeypatch):
     """The admission baseline of a work Git folder, its candidates, its commit epoch and its terminal snapshot: the
     repository's Git (whose filters are its own) runs only in the container, a dirty file is fingerprinted through
@@ -1098,6 +1109,7 @@ def test_a_work_folders_attribution_is_taken_by_its_own_git_and_confined_reads(e
     assert attached(docker, "status") and not docker.records()
 
 
+@pytest.mark.usefixtures("container_git_observation")
 def test_a_work_folder_mapped_at_another_address_is_still_its_own_git_tree(env, monkeypatch):
     """Git in the container prints the container's spelling of the folder, so no printed address decides whether the
     admitted folder is its own tree: the service's spelling stays the surface's identity."""
@@ -1119,21 +1131,28 @@ def test_a_work_folder_mapped_at_another_address_is_still_its_own_git_tree(env, 
     assert row["git"]["base_commit"] == _git(view, "rev-parse", "HEAD").decode().strip(), row
 
 
+@pytest.mark.usefixtures("container_git_observation")
 def test_a_results_material_is_read_and_kept_through_the_work_domain(env, monkeypatch):
     """``produced_material`` over a managed folder at its real consumers: identities and retained copies arrive
     through the confined intake, a folder the employee made a link after the write is the work domain's own read and
     never a service file, a produced link is its own text, and the words of the change come from the container's Git.
     The mocked ``cat`` is the namespace boundary a real container gives; the service opens nothing there by name."""
+    from functools import partial
+    from ouroboros import mutation_attribution, result_material
     from ouroboros.mutation_attribution import capture_root_baseline
     from ouroboros.result_material import answer_text, produced_material
     from ouroboros.task_results import STATUS_RUNNING, write_task_result
 
+    # LiveReads binds its default before the fixture sets the simulated container's budget.
+    monkeypatch.setattr(result_material, "LiveReads", partial(mutation_attribution.LiveReads,
+                                                             seconds=mutation_attribution.OBSERVE_SEC))
     docker = _managed(env, monkeypatch)
     repo = _work_repo(env.work / "app", {"kept.py": 'MESSAGE = "Keeps the value."\n'})
     registry = _registry(env, repo)
     ctx, data = registry._ctx, env.root / "drive"
     write_task_result(data, ctx.task_id, STATUS_RUNNING)
-    capture_root_baseline(data, {"id": ctx.task_id}, system_repo=env.root / "system", workspace=repo, conversation=True)
+    baseline = capture_root_baseline(data, {"id": ctx.task_id}, system_repo=env.root / "system", workspace=repo, conversation=True)
+    assert baseline and baseline["baseline"]["surfaces"][0].get("git", {}).get("dirty_paths") == [], baseline
     calls = []
     kept_text = 'MESSAGE = "Keeps the new value."\n'
     for path, content in (("kept.py", kept_text), ("out/result.txt", "the made result\n")):
@@ -1162,6 +1181,7 @@ def test_a_results_material_is_read_and_kept_through_the_work_domain(env, monkey
         subject = answer_text(reply="done", produced=produced, verification="checked")
     assert seen == [], seen
     listed = {item["path"]: item for item in produced["files"]}
+    assert str(repo / "made-link") in listed, (produced["issues"], sorted(listed), _records(env))
     kept = listed[str(repo / "kept.py")]
     assert kept["sha256"] == hashlib.sha256(kept_text.encode()).hexdigest(), kept
     assert pathlib.Path(kept["retained"]).read_text(encoding="utf-8") == kept_text, kept

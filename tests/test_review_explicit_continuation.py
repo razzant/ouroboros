@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+from functools import partial
 
 import pytest
 
@@ -21,13 +22,16 @@ from ouroboros.review_ledger import ledger_root, load_record
 from ouroboros.review_state import load_state
 from tests._review_session_route_shared import FakeGateway, _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests._review_session_route_shared import _terminal_detail, fake_route as _fake_route
+from tests._review_wait import HANG_GUARD_SEC, HOLD_SEC, join_author, until as wait_until
 from tests._slow_git import posix_git, slow_git  # noqa: F401
 from tests._task_controls import ask_to_stop, forget, running
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
-from tests.test_receptive_commit_review import _git, _join, _parent, _produce
+from tests.test_receptive_commit_review import _git, _parent, _produce
 from tests.test_receptive_commit_review import author as _author
 
 author, fake_route = _author, _fake_route
+_join = partial(join_author, timeout=HANG_GUARD_SEC)
+until = partial(wait_until, timeout=HANG_GUARD_SEC)
 SESSION_ANSWER = "CONTINUED-SEAT-ANSWER"
 RESUMABLE = {"cause": "pool_exhausted", "resetsAt": None, "limitWindow": None, "limitEvidence": None,
              "carriers": ["native", "packet"], "limitCode": None, "session": None,
@@ -546,12 +550,12 @@ def test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends
     thread = _change(a, outcome, **(INDEX_REVIEW if reissue else {"review_reference": reference}))
     try:
         if mail:
-            assert running.wait(30), outcome
+            assert running.wait(HANG_GUARD_SEC), outcome
             pointers = load_task_result(a.data, TASK).get("review_operations", {}).values()
             assert any(p["operations"] == {"second": decision["operation_id"]} for p in pointers)
             message = "Can I answer while this reviewer works?"
             write_owner_message(a.data, message, TASK)
-            thread.join(10)
+            thread.join(HANG_GUARD_SEC)
             assert not thread.is_alive(), "the author remained blocked on its own resumed review_change"
             pending = _review_json(outcome["result"])
             assert pending["state"] == "pending" and pending["record_id"] == record_id, pending
@@ -628,10 +632,10 @@ def _waiting_choice(a, monkeypatch, reference, choice):
             outcome["text"] = _handle_review_change(a.ctx, review_reference=reference, continue_seats=choice)
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    assert waiting.wait(30), "the choice never reached the publication wait"
+    assert waiting.wait(HANG_GUARD_SEC), "the choice never reached the publication wait"
 
     def finish():
-        thread.join(30)
+        thread.join(HANG_GUARD_SEC)
         assert not thread.is_alive(), "the waiting choice did not end"
         with review_custody._ACTIVE_LOCK:
             review_custody._ACTIVE.pop(entry.key, None)
@@ -714,7 +718,7 @@ def test_a_choice_at_a_reached_budget_fence_decides_and_sends_nothing_and_with_r
                 out["text"] = _handle_review_change(a.ctx, review_reference=reference, **kwargs)
         thread = threading.Thread(target=run)
         thread.start()
-        thread.join(60)
+        _join(thread)
         text = out["text"]
         return json.JSONDecoder().raw_decode(text, 0 if text.startswith("{") else text.index("\n{") + 1)[0]
     before = load_record(ledger_root(a.ctx), record_id)
@@ -1198,7 +1202,7 @@ def test_an_older_collection_of_the_settled_wave_leaves_a_continued_seats_restor
         if waiting.is_set():
             return release(*args)
         waiting.set()
-        started.wait(60)
+        started.wait(HOLD_SEC)
         try:
             return release(*args)
         finally:
@@ -1208,14 +1212,14 @@ def test_an_older_collection_of_the_settled_wave_leaves_a_continued_seats_restor
     def start(gateway, request, key):
         before, response = frame.is_file(), begin(gateway, request, key)
         started.set()
-        at_start.append((before, released.wait(60), frame.is_file()))
+        at_start.append((before, released.wait(HANG_GUARD_SEC), frame.is_file()))
         return response
     a.engine.start = start
     other = copy.copy(a)
     other.ctx = copy.copy(a.ctx)
     older = _produce(a, lambda: _call(other, review_reference=reference))
     try:
-        assert waiting.wait(60), "the settled wave's collection reaches its release of the frames"
+        assert waiting.wait(HANG_GUARD_SEC), "the settled wave's collection reaches its release of the frames"
         _call(a, review_reference=reference, continue_seats=[
             {"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}])
     finally:
@@ -1613,7 +1617,7 @@ def test_a_pass_that_judged_the_old_checkout_keeps_one_restored_under_the_custod
         worker.join(0.5)
         assert worker.is_alive() and not (entry / "repo.noindex").exists(), "the restore waits for that removal"
         released.set()
-    worker.join(60)
+    _join(worker)
     assert done["wrote"] is True and (entry / "repo.noindex").is_dir()
     assert _remove_unless_kept(a.data, entry, ((), {}), judged).endswith("rebuilt_since_judged")
     with task_custody_lock(a.data, "deciding-task", timeout_sec=5):
@@ -1760,7 +1764,7 @@ def held_commit_successor(stopped_wave, monkeypatch):
     def prepare(invocation, root, record, run_id, **kwargs):
         if not run_id:
             preparing.set()
-            assert may_post.wait(45), "the test did not release preparation"
+            assert may_post.wait(HOLD_SEC), "the test did not release preparation"
         return real_prepare(invocation, root, record, run_id, **kwargs)
 
     def detail(gateway, run_id):
@@ -1788,7 +1792,7 @@ def _pending_commit_handback(held, thread, outcome, *, mail):
     """The consumer returns while the successor is held; neither a timeout nor an answer can satisfy this."""
     from ouroboros import review_pause
 
-    thread.join(10)
+    thread.join(HANG_GUARD_SEC)
     assert not thread.is_alive(), "the author remained blocked on the held successor"
     handback = _commit_json(outcome["result"])
     returned, attempt = handback["review_reference"], handback["review_outcome"]
@@ -1839,14 +1843,14 @@ def test_unchanged_commit_continuation_can_leave_the_wait_without_leaving_its_re
     from ouroboros import owner_pause, review_pause
     from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
     from ouroboros.review_checking_prune import prune_review_checkouts
-    from tests.test_receptive_commit_review import TASK, _commit, until
+    from tests.test_receptive_commit_review import TASK, _commit
 
     held, outcome = held_commit_successor, {}
     a, before = held.a, arrival.startswith("mail-preparing")
     if not before:
         held.may_post.set()
     thread = _commit(a, outcome, review_reference=held.reference, continue_seats=held.choice)
-    assert (held.preparing if before else held.running).wait(30), outcome
+    assert (held.preparing if before else held.running).wait(HANG_GUARD_SEC), outcome
     assert len(a.engine.posts) == (1 if before else 2)
     marker = held.marker.read_bytes()
     mailed = arrival != "pause-running"
@@ -1885,14 +1889,14 @@ def test_unchanged_commit_continuation_can_leave_the_wait_without_leaving_its_re
             assert enter_owner_pause(limit) and not owner_pause.member_fence(ctx)
             held.may_answer.set()  # even on a regression, let an incorrectly started reviewer settle
             held.may_post.set()
-            until(lambda: review_pause.review_operation_state(operation["owner_id"]) == "closed", timeout=15)
+            until(lambda: review_pause.review_operation_state(operation["owner_id"]) == "closed")
             assert len(a.engine.posts) == 1, "the old worker sent its first POST after the author resumed"
             saved = delegate_custody.invocation_record(a.data, choice["invocation_id"])
             assert (saved["state"], saved["handoff"]) == ("pending", HANDOFF_UNSENT)
             first = outcome["result"]  # the first pending reply advised the re-issue that sends this start: it may charge
             assert "may send an unsent review and incur a charge" in first and "(no second dispatch)" not in first, first
             # The closed wait's custody notice reaches the author's next round before it collects.
-            until(lambda: drain_owner_entries(a.data, TASK, set(a.ctx._loop_mailbox_seen_ids), 1), timeout=15)
+            until(lambda: drain_owner_entries(a.data, TASK, set(a.ctx._loop_mailbox_seen_ids), 1))
             [notice] = drain_owner_entries(a.data, TASK, a.ctx._loop_mailbox_seen_ids, 1)
             assert (notice["kind"], notice["provenance"], notice["source_task_id"]) == ("task_message", "system", TASK)
             # The saved handoff is unsent; collection below exercises the possible send.
@@ -1902,7 +1906,7 @@ def test_unchanged_commit_continuation_can_leave_the_wait_without_leaving_its_re
             assert "first Light reading may also cost" in text, text
         else:
             held.may_post.set()  # mail alone must not fence the physical send
-            assert held.running.wait(30), outcome
+            assert held.running.wait(HANG_GUARD_SEC), outcome
         assert _left_row(held) == (True, "late_wait", True)
     finally:
         if not mailed or arrival.endswith("resume"):
@@ -1917,13 +1921,13 @@ def test_own_recovered_commit_successor_hears_mail_but_read_only_collection_neve
     from ouroboros.delegate_invocation import HANDOFF_UNSENT
     from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
     from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK
-    from tests.test_receptive_commit_review import TASK, _commit, until
+    from tests.test_receptive_commit_review import TASK, _commit
 
     held, outcome = held_commit_successor, {}
     a = held.a
     if was_projected:
         thread = _commit(a, outcome, review_reference=held.reference, continue_seats=held.choice)
-        assert held.preparing.wait(30), outcome
+        assert held.preparing.wait(HANG_GUARD_SEC), outcome
         owner_pause.install_fence(a.data, TASK, request_id="pause-continued-review-before-post")
         try:
             choice = _pending_commit_handback(held, thread, outcome, mail=False)
@@ -1937,7 +1941,7 @@ def test_own_recovered_commit_successor_hears_mail_but_read_only_collection_neve
                 with _ACTIVE_LOCK:
                     return not any(e.operation_id == choice["operation_id"] for e in _ACTIVE.values())
 
-            until(worker_left, timeout=10)
+            until(worker_left)
             saved = delegate_custody.invocation_record(a.data, choice["invocation_id"])
             assert (saved["state"], saved["handoff"]) == ("pending", HANDOFF_UNSENT)
         finally:
@@ -1971,7 +1975,7 @@ def test_own_recovered_commit_successor_hears_mail_but_read_only_collection_neve
     # Exercise both entry paths without a second choice: exact reference and a plain identical retry.
     recovered = {}
     thread = _commit(a, recovered, **({"review_reference": held.reference} if was_projected else {}))
-    assert held.running.wait(30), recovered
+    assert held.running.wait(HANG_GUARD_SEC), recovered
     write_owner_message(a.data, "An update while the recovered reviewer runs", TASK)
     assert _pending_commit_handback(held, thread, recovered, mail=True) == choice
     messages = drain_owner_entries(a.data, TASK, a.ctx._loop_mailbox_seen_ids, 1)
@@ -1991,7 +1995,7 @@ def test_plain_collection_of_entered_continuation_yields_to_two_messages(stopped
     from ouroboros.review_operation import drain_local_review_attempts
     from ouroboros.review_wave import ReviewWave
     from ouroboros.task_results import load_task_result
-    from tests.test_receptive_commit_review import TASK, _commit, until
+    from tests.test_receptive_commit_review import TASK, _commit
 
     a = stopped_wave
     monkeypatch.setenv("OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC", "600")
@@ -2031,6 +2035,7 @@ def test_plain_collection_of_entered_continuation_yields_to_two_messages(stopped
 
     polling, release, joined = (threading.Event() for _ in range(3))
     detail, collect, lookups = a.engine.detail, ReviewWave.collect, []
+    waits = [(threading.Event(), []) for _ in range(2)]
 
     def lookup(_gateway, request, *, idempotency_key):
         lookups.append((request, idempotency_key))
@@ -2043,10 +2048,23 @@ def test_plain_collection_of_entered_continuation_yields_to_two_messages(stopped
             return _terminal_detail("", state="running")
         return detail(gateway, run_id)
 
-    def observe(wave, request, entries, *args, **kwargs):
-        if any(e.operation_id == op and e.detached_custodian is not None for e in entries.values()):
-            joined.set()  # the second author drain has joined the very worker the first one left
-        return collect(wave, request, entries, *args, **kwargs)
+    def observe(wave, request, entries, deadlines, immediate, result_queue, **kwargs):
+        with monkeypatch.context() as local:
+            entry = next((e for e in entries.values() if e.operation_id == op), None)
+            if entry is not None:
+                again = entry.detached_custodian is not None
+                if again:
+                    joined.set()  # the second drain found the very worker the first one left
+                polled, times = waits[int(again)]
+                get = result_queue.get
+
+                def read(block=True, timeout=None):
+                    times.append(timeout if block else None)
+                    polled.set()
+                    return get(block, timeout=timeout)
+
+                local.setattr(result_queue, "get", read)
+            return collect(wave, request, entries, deadlines, immediate, result_queue, **kwargs)
 
     monkeypatch.setattr(FakeGateway, "operations", lambda _self: [{"method": "POST", "path": "/v2/runs/lookup"}], raising=False)
     monkeypatch.setattr(FakeGateway, "lookup_run", lookup, raising=False)
@@ -2056,6 +2074,7 @@ def test_plain_collection_of_entered_continuation_yields_to_two_messages(stopped
     try:
         for idx, reached in enumerate((polling, joined)):
             result = {}
+            polled, slices = waits[idx]
             args = {} if surface == "commit" and idx == 0 else {"review_reference": reference}
             read_only, pause = idx == 1 and second != "plain", idx == 1 and second == "read-only-pause"
             if read_only and surface == "change":
@@ -2065,14 +2084,16 @@ def test_plain_collection_of_entered_continuation_yields_to_two_messages(stopped
                 _git(a.repo, "add", "change.py")  # moved index reads the original reference, never the current gate
             index = _git(a.repo, "write-tree")
             thread = start(a, result, **args)
-            assert reached.wait(30), result
+            assert reached.wait(HANG_GUARD_SEC), result
+            assert polled.wait(HANG_GUARD_SEC), result
             mail = f"Owner update {idx + 1} before the same reviewer finishes"
             if pause:
                 owner_pause.install_fence(a.data, TASK, request_id="pause-during-read-only-rejoin")
             else:
                 write_owner_message(a.data, mail, TASK)
-            thread.join(10)
+            thread.join(HANG_GUARD_SEC)
             assert not thread.is_alive() and not release.is_set(), "author did not leave the running reviewer"
+            assert slices and all(t is not None and 0 <= t <= review_pause.DETACH_POLL_SEC for t in slices), slices
             handback = _review_json(result["result"])
             assert _record_id(handback["review_reference"]) == record_id
             assert handback["code_review_allowance"]["paid"] == 1 and a.reviewer.rounds == rounds
@@ -2084,6 +2105,7 @@ def test_plain_collection_of_entered_continuation_yields_to_two_messages(stopped
             with review_custody._ACTIVE_LOCK:
                 worker = review_custody._ACTIVE[left["attempt_key"]]
                 assert worker.operation is None and worker.detached_custodian.owner_id == left["owner_id"]
+                assert not worker.returned.is_set(), "the author is back while its reviewer still runs"
             assert left["owner_id"] not in (load_task_result(a.data, TASK).get("review_operations") or {})
             assert [row["operation_id"] for row in drain_local_review_attempts(TASK, timeout_sec=0, spare_detached=True)["spared"]] == [op]
             assert [row["text"] for row in drain_owner_entries(a.data, TASK, a.ctx._loop_mailbox_seen_ids, 1)] == ([] if pause else [mail])
@@ -2103,7 +2125,7 @@ def test_plain_collection_of_entered_continuation_yields_to_two_messages(stopped
     assert (bound["run_id"], bound["daemon_store_id"]) == ("run-2", a.engine.store)
     assert lookups == [(body, token)] and len(a.engine.posts) == 2 and not a.pushes
     assert not any(g.cancels for g in FakeGateway.instances)
-    until(lambda: review_pause.review_operation_state(left["owner_id"]) == "closed", timeout=15)
+    until(lambda: review_pause.review_operation_state(left["owner_id"]) == "closed")
 
 
 @pytest.mark.parametrize("terminal", ["succeeded", "failed"])
@@ -2115,7 +2137,7 @@ def test_change_read_crosses_lookup_only_settlement(stopped_wave, monkeypatch, t
     from ouroboros.delegate_invocation import HANDOFF_ENTERED
     from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
     from ouroboros.tools.review_change import _handle_review_change
-    from tests.test_receptive_commit_review import TASK, _parent, until
+    from tests.test_receptive_commit_review import TASK, _parent
 
     a = stopped_wave
     # Use the real loose CAS for this interleaving; SQLite descriptor contention (#5400) is a separate failure.
@@ -2158,7 +2180,7 @@ def test_change_read_crosses_lookup_only_settlement(stopped_wave, monkeypatch, t
     def before_register(*args, **kwargs):
         if kwargs["invocation_id"] == token:
             old_blocked.set()
-            assert old_go.wait(30), "test never let the old replay reach its fence"
+            assert old_go.wait(HOLD_SEC), "test never let the old replay reach its fence"
         return register(*args, **kwargs)
 
     def cross_after_read(root, request, slot, row):
@@ -2166,7 +2188,7 @@ def test_change_read_crosses_lookup_only_settlement(stopped_wave, monkeypatch, t
         if row.get("operation_id") == op:
             observed.append(getattr(actor, "failure_code", ""))
             cas_read.set()  # _run_custodied_review_slots has read CAS but not yet looked under _ACTIVE_LOCK
-            assert collector_go.wait(30), "test never released the resumed collector"
+            assert collector_go.wait(HOLD_SEC), "test never released the resumed collector"
         return actor
 
     def hold_terminal(gateway, run_id):
@@ -2186,25 +2208,25 @@ def test_change_read_crosses_lookup_only_settlement(stopped_wave, monkeypatch, t
             parent.tool_context = a.ctx
             left["result"] = _handle_review_change(a.ctx, review_reference=reference)
             left_ready.set()
-            assert end_author.wait(60), "test closed the old author frame before its launch fence was checked"
+            assert end_author.wait(HOLD_SEC), "test closed the old author frame before its launch fence was checked"
 
     old = _produce(a, old_author)
     try:
-        assert old_blocked.wait(30), left
+        assert old_blocked.wait(HANG_GUARD_SEC), left
         with review_custody._ACTIVE_LOCK:
             [entry] = [e for e in review_custody._ACTIVE.values() if e.operation_id == op]
         assert entry.operation is None and not owner_pause.episode_armed(entry.episode)
         owner_pause.install_fence(a.data, TASK, request_id="pause-before-replay-registration")
-        assert left_ready.wait(20) and a.ctx._review_detached_operations[0]["reason"] == "owner_pause", left
+        assert left_ready.wait(HANG_GUARD_SEC) and a.ctx._review_detached_operations[0]["reason"] == "owner_pause", left
         # Deliberately release at the control store to select the interleaving; this does not simulate grant consumption.
         owner_pause.release_fence(a.data, TASK, reason="test_quick_release")
         with monkeypatch.context() as during:
             during.setattr(review_custody, "recover_review_producer", cross_after_read)
             crossed = _change(a, resumed, review_reference=reference)
-            assert cas_read.wait(30), resumed
+            assert cas_read.wait(HANG_GUARD_SEC), resumed
             assert observed != [REVIEW_START_LOOKUP_ONLY]
             old_go.set()
-            until(lambda: entry.returned.is_set() and entry.key not in review_custody._ACTIVE, timeout=20)
+            until(lambda: entry.returned.is_set() and entry.key not in review_custody._ACTIVE)
             assert (entry.actor.failure_code, entry.actor.operation_state) == (REVIEW_START_LOOKUP_ONLY, "in_flight")
             collector_go.set()
             _join(crossed)
@@ -2255,7 +2277,7 @@ def test_one_pause_holds_every_continued_start_of_the_wave_through_a_quick_resum
     from ouroboros import owner_pause, review_session_custody
     from ouroboros.delegate_invocation import HANDOFF_UNSENT
     from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK
-    from tests.test_receptive_commit_review import TASK, _commit, until
+    from tests.test_receptive_commit_review import TASK, _commit
     from tests.test_review_continue_separate_drive import _two_session_seats
 
     a = stopped_wave
@@ -2273,7 +2295,7 @@ def test_one_pause_holds_every_continued_start_of_the_wave_through_a_quick_resum
     def prepare(invocation, root, record, run_id, **kwargs):
         if not run_id:
             preparing.append(invocation)
-            assert may_post.wait(45), "the test did not release preparation"
+            assert may_post.wait(HOLD_SEC), "the test did not release preparation"
         return real_prepare(invocation, root, record, run_id, **kwargs)
 
     monkeypatch.setattr(review_session_custody, "prepare_continuation_send", prepare)
@@ -2281,10 +2303,10 @@ def test_one_pause_holds_every_continued_start_of_the_wave_through_a_quick_resum
     thread = _commit(a, outcome, review_reference=reference,
                      continue_seats=[{key: offer[key] for key in ("seat_id", "operation_id")} for offer in offers])
     try:
-        until(lambda: len(preparing) == 2, timeout=30)
+        until(lambda: len(preparing) == 2)
         owner_pause.install_fence(a.data, TASK, request_id="pause-two-continued-seats")
         try:
-            thread.join(15)
+            thread.join(HANG_GUARD_SEC)
             assert not thread.is_alive(), outcome
             [attempt] = [row for row in load_state(a.data).attempts if row.review_record_id == record_id]
             held = [row for row in attempt.triad_raw_results if row.get("slot_id") in ("second", "third")]
@@ -2307,7 +2329,7 @@ def test_one_pause_holds_every_continued_start_of_the_wave_through_a_quick_resum
         with _ACTIVE_LOCK:
             return not any(entry.operation_id in operations for entry in _ACTIVE.values())
 
-    until(workers_left, timeout=10)
+    until(workers_left)
     assert len(a.engine.posts) == 2, a.engine.posts  # neither the observing seat nor the other one sent
     assert sorted(invocation.operation_id for invocation in preparing) == sorted(operations), (
         "a typed Pause must not run the held UNSENT preparation again as a provider retry")
@@ -2378,7 +2400,7 @@ def test_mail_returns_the_author_from_a_mixed_wave_whose_owed_replay_has_no_oper
     from ouroboros.review_wave import producers_reading
     from ouroboros.reviewer_slot_config import reviewer_slot_last_executions
     from ouroboros.tools import review_change_custody
-    from tests.test_receptive_commit_review import TASK, _commit, until
+    from tests.test_receptive_commit_review import TASK, _commit
     from tests.test_review_continue_separate_drive import _two_session_seats
 
     a = stopped_wave
@@ -2411,7 +2433,7 @@ def test_mail_returns_the_author_from_a_mixed_wave_whose_owed_replay_has_no_oper
         if only_replay and slot_id == "second":
             if in_transport.is_set():
                 repeat_collecting.set()
-            assert allow_replay.wait(45), "the test did not let the owed replay register"
+            assert allow_replay.wait(HOLD_SEC), "the test did not let the owed replay register"
         actor = collect(ctx, surface, slot_id, retry_key)
         if slot_id == "third" and actor["status"] == "ok":
             chosen_returned.set()  # its drain and operation scope already returned
@@ -2426,7 +2448,7 @@ def test_mail_returns_the_author_from_a_mixed_wave_whose_owed_replay_has_no_oper
         handle = send(gateway, request, key)
         if only_replay and key == owed["invocation_id"]:
             in_transport.set()  # engine accepted; the host has seen neither the handle nor a verdict
-            assert release.wait(45), "the test did not release the late start handle"
+            assert release.wait(HOLD_SEC), "the test did not release the late start handle"
         return handle
 
     def detail(gateway, run_id):
@@ -2442,11 +2464,11 @@ def test_mail_returns_the_author_from_a_mixed_wave_whose_owed_replay_has_no_oper
     thread = _commit(a, outcome, review_reference=reference, continue_seats=[offers["third"]])
     try:
         if only_replay:
-            assert chosen_returned.wait(30), outcome
+            assert chosen_returned.wait(HANG_GUARD_SEC), outcome
             allow_replay.set()
-            assert in_transport.wait(30), outcome
+            assert in_transport.wait(HANG_GUARD_SEC), outcome
         else:
-            until(lambda: len(running) == 2, timeout=30)
+            until(lambda: len(running) == 2)
         with review_custody._ACTIVE_LOCK:
             [replay] = [entry for entry in review_custody._ACTIVE.values() if entry.operation_id == owed["operation_id"]]
             assert replay.operation is None  # no dispatch authority or clocks borrowed from the selected seat
@@ -2454,7 +2476,7 @@ def test_mail_returns_the_author_from_a_mixed_wave_whose_owed_replay_has_no_oper
             original_deadline = replay.logical_deadline
         mail = "Can you answer before the owed review finishes?"
         write_owner_message(a.data, mail, TASK)
-        thread.join(15)
+        thread.join(HANG_GUARD_SEC)
         assert not thread.is_alive(), "the owed replay's drain held the author for its whole window"
         returned = _commit_json(outcome["result"])
         assert (returned["state"] == "pending" if moved_index else returned["review_outcome"]["late_result_pending"])
@@ -2477,10 +2499,10 @@ def test_mail_returns_the_author_from_a_mixed_wave_whose_owed_replay_has_no_oper
             count = len(a.engine.posts)
             repeated = {}
             later = _commit(a, repeated, review_reference=reference, continue_seats=[offers["second"]])
-            assert repeat_collecting.wait(30), repeated
+            assert repeat_collecting.wait(HANG_GUARD_SEC), repeated
             followup = "I have another question before the start reply"
             write_owner_message(a.data, followup, TASK)
-            later.join(15)
+            later.join(HANG_GUARD_SEC)
             assert not later.is_alive(), "the repeated choice waited for the old replay to finish"
             repeat = _commit_json(repeated["result"])
             assert (repeat["state"] == "pending" if moved_index else repeat["review_outcome"]["late_result_pending"])
@@ -2495,8 +2517,8 @@ def test_mail_returns_the_author_from_a_mixed_wave_whose_owed_replay_has_no_oper
     finally:
         release.set()
         allow_replay.set()
-    assert published.wait(30), "the owed replay never published its execution"
-    until(lambda: review_pause.review_operation_state(owner_id) == "closed", timeout=30)
+    assert published.wait(HANG_GUARD_SEC), "the owed replay never published its execution"
+    until(lambda: review_pause.review_operation_state(owner_id) == "closed")
     assert a.ctx._last_review_slot_executions == {}, "the old reviewer wrote into the next call's execution rows"
     assert reviewer_slot_last_executions()["second"]["review_record_id"] == record_id
     [chosen] = _seat(a, record_id, "third")["continuations"]
@@ -2525,7 +2547,7 @@ def test_an_unbound_replay_cannot_create_after_stop_or_pause(stopped_wave, monke
     from ouroboros.owner_mailbox import write_owner_message
     from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
     from ouroboros.tools import review_change_custody
-    from tests.test_receptive_commit_review import TASK, until
+    from tests.test_receptive_commit_review import TASK
     from tests.test_review_continue_separate_drive import _two_session_seats
 
     a = stopped_wave
@@ -2582,7 +2604,7 @@ def test_an_unbound_replay_cannot_create_after_stop_or_pause(stopped_wave, monke
     def block_this_replay(invocation_id):
         if invocation_id == token:
             reached.set()
-            assert resume_worker.wait(60), "the test did not release the recorded start's local launch"
+            assert resume_worker.wait(HOLD_SEC), "the test did not release the recorded start's local launch"
 
     def before_post(**kwargs):
         checkpoint(**kwargs)
@@ -2616,11 +2638,11 @@ def test_an_unbound_replay_cannot_create_after_stop_or_pause(stopped_wave, monke
             outcome["result"] = a.git._commit_reviewed(a.ctx, "Change value", paths=["change.py"],
                 skip_advisory_review=True, review_reference=reference, continue_seats=[offers["third"]])
             handed_back.set()
-            assert end_author.wait(60), "the test exited before the old author frame could close"
+            assert end_author.wait(HOLD_SEC), "the test exited before the old author frame could close"
 
     thread = _produce(a, author_call)
     try:
-        assert reached.wait(30), outcome
+        assert reached.wait(HANG_GUARD_SEC), outcome
         with review_custody._ACTIVE_LOCK:
             [entry] = [e for e in review_custody._ACTIVE.values() if e.operation_id == op]
             assert entry.operation is None and not owner_pause.episode_armed(entry.episode)
@@ -2629,7 +2651,7 @@ def test_an_unbound_replay_cannot_create_after_stop_or_pause(stopped_wave, monke
         # testing either control at second's fixed boundary; surface a refused setup as such.
         [third] = _seat(a, record_id, "third")["continuations"]
         third_key = third["invocation_id"]
-        until(lambda: any(slot == "third" for slot, _ in collected) or handed_back.is_set(), timeout=30)
+        until(lambda: any(slot == "third" for slot, _ in collected) or handed_back.is_set())
         third_result = next((actor for slot, actor in collected if slot == "third"), {})
         assert third_key in a.engine.keys and third_result.get("status") == "ok", (outcome, third_result, opens)
         if paused:
@@ -2639,7 +2661,7 @@ def test_an_unbound_replay_cannot_create_after_stop_or_pause(stopped_wave, monke
             owner_pause.install_fence(a.data, TASK, request_id=control)
         else:
             write_owner_message(a.data, "Leave this wait; I want to stop the work", TASK)
-        assert handed_back.wait(30) and thread.is_alive(), outcome
+        assert handed_back.wait(HANG_GUARD_SEC) and thread.is_alive(), outcome
         detached = {r["operation_id"]: r["reason"] for r in a.ctx._review_detached_operations}
         assert detached[op] == ("owner_pause" if paused else review_pause.ADDRESSED_EVENT)
         if paused:
@@ -2650,7 +2672,7 @@ def test_an_unbound_replay_cannot_create_after_stop_or_pause(stopped_wave, monke
                            requested_by="owner", requested_stop_policy="immediate")
             assert cancel_pending(a.data, TASK, strict=True)
         resume_worker.set()
-        until(lambda: entry.key not in review_custody._ACTIVE, timeout=20)
+        until(lambda: entry.key not in review_custody._ACTIVE)
         assert [key for _body, key in a.engine.posts].count(token) == 1, a.engine.posts
         retained = delegate_custody.invocation_record(a.data, token)
         for key in ("state", "handoff", "request", "generation_end_at", "requested_at", "daemon_store_id", "task_id"):
@@ -2699,7 +2721,7 @@ def test_leaving_a_continued_adviser_wait_still_notifies_without_reopening_quoru
     from ouroboros import claudexor_daemon, review_pause
     from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
     from ouroboros.reviewer_slot_config import reviewer_slot_last_executions
-    from tests.test_receptive_commit_review import TASK, _commit, _notices, until
+    from tests.test_receptive_commit_review import TASK, _commit, _notices
 
     a = stopped_wave
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: FakeGateway())
@@ -2737,10 +2759,10 @@ def test_leaving_a_continued_adviser_wait_still_notifies_without_reopening_quoru
     thread = _commit(a, outcome, review_reference=reference,
                      continue_seats=[{key: offer[key] for key in ("seat_id", "operation_id")}])
     try:
-        assert running.wait(30), outcome
+        assert running.wait(HANG_GUARD_SEC), outcome
         mail = "Please answer before the adviser finishes"
         write_owner_message(a.data, mail, TASK)
-        thread.join(15)
+        thread.join(HANG_GUARD_SEC)
         assert not thread.is_alive(), "the last adviser held the author's wait"
         returned = _commit_json(outcome["result"])["review_outcome"]
         assert (returned["status"], returned["phase"], returned["late_result_pending"]) == ("reviewed", "review_only", True)
@@ -2757,7 +2779,7 @@ def test_leaving_a_continued_adviser_wait_still_notifies_without_reopening_quoru
         assert wait["record_id"] == record_id and not wait["done"] and not _notices(a)
     finally:
         release.set()
-    [notice] = until(lambda: _notices(a), timeout=30)
+    [notice] = until(lambda: _notices(a))
     feedback = notice["review_feedback"]
     assert notice["msg_id"] == wait["msg_id"] and feedback["review_reference"] == wait["review_reference"]
     assert (feedback["settled"], feedback["record_id"], feedback["attempt"]) == (True, record_id, reference["attempt"])
@@ -2836,7 +2858,7 @@ def test_a_rejoin_whose_recorded_reader_read_live_files_keeps_the_synchronous_wa
     from ouroboros import review_custody
     from ouroboros.owner_mailbox import write_owner_message
     from ouroboros.tools import review_subject
-    from tests.test_receptive_commit_review import TASK, _commit, until
+    from tests.test_receptive_commit_review import TASK, _commit
 
     a, commit = stopped_wave, surface == "commit"
     handback, live = _live_stop(a, monkeypatch, commit=commit)
@@ -2871,10 +2893,10 @@ def test_a_rejoin_whose_recorded_reader_read_live_files_keeps_the_synchronous_wa
     monkeypatch.setattr(review_custody, "author_detaches", detaches)
     thread = (_commit if commit else _change)(a, outcome, **options)
     try:
-        until(lambda: seen, timeout=30)
+        until(lambda: seen)
         write_owner_message(a.data, "Status?", TASK)
         mailed.set()
-        assert looked.wait(30), "no drain slice read the author's wait after the mail"
+        assert looked.wait(HANG_GUARD_SEC), "no drain slice read the author's wait after the mail"
         assert not any(mail_returns) and thread.is_alive(), "mail returned the author from a reader of live files"
     finally:
         release.set()
@@ -3115,7 +3137,7 @@ def test_mixed_wave_checks_the_original_live_start_as_well_as_the_selected_succe
     from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
     from ouroboros.tools.review_collection import continue_or_repair, resolve_reference
     from ouroboros.tools import review_subject
-    from tests.test_receptive_commit_review import TASK, until
+    from tests.test_receptive_commit_review import TASK
     from tests.test_review_continue_separate_drive import _two_session_seats
 
     a = stopped_wave
@@ -3210,7 +3232,7 @@ def test_mixed_wave_checks_the_original_live_start_as_well_as_the_selected_succe
         final = _call(a, review_reference=reference)
         if controlled:
             [entry] = blocked  # the real reread passed, and only this replay was delayed
-            until(entry.event.is_set, timeout=20)
+            until(entry.event.is_set)
             assert [posted for _, posted in a.engine.posts].count(key) == 1, a.engine.posts
             if replay == "stop-contention":
                 assert busy == [True]
@@ -3261,7 +3283,7 @@ def test_a_stop_of_the_deciding_author_before_a_successors_first_post_never_send
     from ouroboros.cancel_intents import request_cancel
     from ouroboros.review_operation import current_review_operation
     from ouroboros.tools.review_collection import continue_or_repair, resolve_reference
-    from tests.test_receptive_commit_review import TASK, until
+    from tests.test_receptive_commit_review import TASK
 
     a = stopped_wave
     first = _wave(a)
@@ -3303,10 +3325,10 @@ def test_a_stop_of_the_deciding_author_before_a_successors_first_post_never_send
 
         monkeypatch.setattr(delegate_custody, "emit", emit_then_stop)
     _call(a, review_reference=reference)
-    until(lambda: seen, timeout=20)
+    until(lambda: seen)
     [(author, at_stop, [entry])] = seen  # the Stop met this successor's own send, under its deciding author
     assert (author, at_stop) == (a.ctx.task_id, "unsent" if boundary == "before-handoff" else "entered")
-    until(entry.event.is_set, timeout=20)
+    until(entry.event.is_set)
     assert token not in [key for _body, key in a.engine.posts] and len(a.engine.posts) == 1, a.engine.posts
     assert entry.actor.failure_code == "review_continuation_author_fenced"
     kept = delegate_custody.invocation_record(a.data, token)
@@ -3470,7 +3492,7 @@ def test_two_selected_seats_share_one_restored_checkout(stopped_wave, monkeypatc
     if phase == "post":
         prepared, real = threading.Barrier(2), review_session_custody.prepare_continuation_send
         def both_registered(*args, **kwargs):
-            prepared.wait(10)
+            prepared.wait(HANG_GUARD_SEC)
             return real(*args, **kwargs)
         monkeypatch.setattr(review_session_custody, "prepare_continuation_send", both_registered)
     seen = _root_at_post(a, named)
