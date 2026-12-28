@@ -275,11 +275,11 @@ async function fetchPeriod(period, signal) {
  *  supersedes an earlier read. `leave()` is the page's: a read still out ends and its answer is dropped; true if one was. */
 export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {}) {
     host.innerHTML = `<section class="ui-card costs-period" aria-labelledby="costs-period-title">
-        <h3 class="dashboard-card-title" id="costs-period-title">By period</h3>
+        <div class="costs-card-head"><h3 class="dashboard-card-title" id="costs-period-title">By period</h3>
+            <p class="ui-status costs-period-status" role="status" aria-live="polite"></p></div>
         <p class="costs-table-note">Where the money of a period’s model calls went: cache writes, cache reads, output and uncached input, per model.</p>
         <div class="costs-period-choice" role="group" aria-label="Period">${COST_PERIODS.map(([key, label]) =>
         `<button type="button" class="ui-segment" data-cost-period="${key}" aria-pressed="false">${label}</button>`).join('')}</div>
-        <p class="ui-status costs-period-status" role="status" aria-live="polite"></p>
         <div class="costs-period-models"></div>
         <div class="costs-period-writes-host"></div>
         <p class="costs-copy costs-period-note"></p>

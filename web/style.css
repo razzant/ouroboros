@@ -8172,6 +8172,9 @@ html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .s
 .costs-spend-bar[data-reached="1"] > i { background: var(--amber); }
 .costs-budget, .costs-table-card { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 /* A table's one-line scope note under its title: what it groups by (costs.js TABLES). */
+/* A card's word of reading stands in its head beside the title, where its coming and going moves nothing under it. */
+.costs-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.costs-card-head > .ui-status { flex: none; margin: 0; line-height: 1; }
 .costs-table-note { margin: calc(-1 * var(--space-2)) 0 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .costs-copy { margin: 0; max-width: 72ch; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 /* The consciousness allowance under its field (costs.js allowancePresentation): the clock's own spend in its words, what
@@ -8277,6 +8280,9 @@ button.costs-day:active { filter: var(--press); }
 .costs-last-date > b { color: var(--text-primary); font-weight: 600; }
 .costs-last-bar > i { display: block; width: calc(var(--share) * 100%); min-width: min(4px, calc(var(--share) * 1000px)); height: 8px; border-radius: var(--pill-radius); background: var(--tone-crimson-soft); }
 .costs-last-sum { min-width: 3.5rem; font-weight: 600; text-align: end; }
+/* Read again or for the first time, the month keeps its place: the word of reading lies in the air above the calendar. */
+.costs-month-status[data-reading] { height: 0; margin-top: calc(-1 * var(--space-4)); white-space: nowrap; }
+.costs-mind[data-unread] > .costs-mind-line { min-height: calc(var(--type-body) * var(--line-title)); }
 .costs-month-status { padding-inline: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .costs-month-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4); padding-inline: var(--space-1); color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); }
 .costs-month-foot > p { margin-inline-start: auto; text-align: end; }
@@ -8352,7 +8358,7 @@ button.costs-day-row { cursor: pointer; }
    was written in full, what was read in its tint), output the green one, uncached input the neutral ink. */
 .costs-period { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .costs-period-choice { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.costs-period-status:empty, .costs-period-models:empty, .costs-period-writes-host:empty, .costs-period-note:empty { display: none; }
+.costs-period-models:empty, .costs-period-writes-host:empty, .costs-period-note:empty { display: none; }
 .costs-period-models { display: grid; gap: var(--space-5); }
 .costs-period-model { display: grid; gap: var(--space-2); min-width: 0; }
 .costs-period-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-1) var(--space-3); }
@@ -8434,7 +8440,7 @@ button.costs-day-row { cursor: pointer; }
 .costs-rooms-pick { display: grid; gap: var(--space-1); flex: 1 1 16rem; min-width: 0; max-width: 28rem; }
 .costs-rooms-pick-label { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .costs-rooms-pick > select { width: 100%; min-width: 0; }
-.costs-rooms-status:empty, .costs-rooms-note:empty, .costs-rooms-days:empty { display: none; }
+.costs-rooms-note:empty, .costs-rooms-days:empty { display: none; }
 .costs-rooms-total { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); font-variant-numeric: tabular-nums; }
 .costs-rooms-total[hidden] { display: none; }
 .costs-rooms-total > b { color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; }

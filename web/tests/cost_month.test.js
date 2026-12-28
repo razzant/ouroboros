@@ -5,6 +5,7 @@ import test from 'node:test';
 import { dayRows, mindRow, monthDays, monthLead, mountCostMonth, roundedParts } from '../modules/cost_month.js';
 import { initCosts } from '../modules/costs.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
+import { homeAnswers } from '../modules/settings_home.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
 import { setup } from './dashboard_dom_fixture.js';
 import { inZone } from './helpers/time_zone.js';
@@ -76,14 +77,14 @@ test('a day\'s rows add up to its cell in the words shown, the rest and Consciou
 });
 
 /** The page beside a server that knows the limit: `month` is its state's, `posts` what was sent to /api/settings. */
-async function costs(t, { month = facts(), days = view(), stored = {}, app = {} } = {}) {
+async function costs(t, { month = facts(), days = view(), stored = {}, app = {}, hold = null } = {}) {
     inZone(t, 'Europe/Moscow');
     t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-05T09:00:00Z') });
     forgetSettingRows();
     const env = setup(t), snapshots = createStateSnapshotSequencer(() => {});
     const server = { month, days, posts: [], stored: { TOTAL_BUDGET: 94800, OUROBOROS_PER_TASK_COST_USD: 50, [MONTH]: month?.limit_usd ?? 'unlimited', [MIND]: 300, OUROBOROS_MAX_ROUNDS: 'unlimited', ...stored } };
     env.routes.set('/api/cost-breakdown', response({}, 503));
-    env.routes.set('/api/cost-breakdown?view=month', () => response(server.days));
+    env.routes.set('/api/cost-breakdown?view=month', () => (hold ? new Promise((resolve) => hold.push(resolve)) : response(server.days)));
     env.routes.set('/api/consciousness', () => response({ enabled: true, status: 'scheduled', spent_24h_usd: 122.2, daily_usd: server.stored[MIND], allowance_status: 'ok' }));
     env.routes.set('/api/state', () => response({ accounting: { available: true, month: server.month } }));
     env.routes.set('/api/settings', (_url, init = {}) => {
@@ -234,6 +235,31 @@ test('without a monthly limit, and beside a server that knows none, the page is 
     assert.equal(none.asked().includes('/api/cost-breakdown?view=month'), false);
     none.handle.showLevel('breakdown');
     assert.deepEqual([none.full.hidden, none.calendar.hidden], [false, true]);
+});
+
+test('the first read says so over the calendar without taking a line; what stands is not touched by a read after it', async (t) => {
+    const held = [];
+    const page = await costs(t, { hold: held });
+    const status = page.at('.costs-month-status');
+    assert.deepEqual([page.text('[data-costs-status]'), status.hidden, status.hasAttribute('data-reading')], ['Reading the days…', false, true]);
+    assert.equal(page.node(MIND).hasAttribute('data-unread'), false, 'Consciousness has answered: its row keeps no place for the answer');
+    held.shift()(response(view()));
+    await settle();
+    assert.deepEqual([status.hidden, status.hasAttribute('data-reading')], [true, false]);
+    const [day, words] = [page.at('[data-costs-days]').children[0], page.text('[data-costs-days]')];
+    page.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'logs' } }));
+    page.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+    await settle();
+    assert.equal(held.length, 1, 'read again');
+    assert.deepEqual([status.hidden, page.at('[data-costs-days]').children[0] === day, page.text('[data-costs-days]'), page.text('[data-costs-figure]')], [true, true, words, '$12,200']);
+});
+
+test('the page says of the month for its row in the list what the row says while the page is closed', async (t) => {
+    const said = [];
+    const page = await costs(t, { app: { onTabAnswer: (answer) => said.push(answer) } });
+    assert.deepEqual([plain(said.at(-1).text), said.at(-1).text], ['Lasts until about Dec 31', homeAnswers({ state: { spent_usd: 27800, budget_limit: 40000, accounting: { month: facts() } } }).costs.text]);
+    await page.press(page.at('[data-costs-full]'));
+    assert.equal(plain(said.at(-1).text), 'Lasts until about Dec 31', 'on Full breakdown too');
 });
 
 test('the arrows stop at the first counted month and one month ahead; a past month says what was spent and never of what limit', async (t) => {

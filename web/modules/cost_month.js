@@ -295,6 +295,7 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
         const since = month?.since || '';
         back.disabled = !key || !since || key <= since;
         on.disabled = !key || ahead;
+        mindNode.toggleAttribute('data-unread', word.snapshot === null);  // the line of its share comes with the first answer
         const mind = mindRow(word.snapshot, { out: lead.out, facts: month, key, room: word.room });
         writeText(parts.mind, mind.text);
         tone(parts.mind, mind.tone);
@@ -318,10 +319,12 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
                 : fmt('Counted by day from {date}.', { date: { own: dayName(`${since}-01`) } })));
         writeText(parts.note, note);
         const failed = view === null || view?.available === false;
-        const status = ahead ? '' : view === undefined ? (out ? tx('Reading the days…') : '') : failed ? tx('The days could not be read.')
+        const reading = !ahead && view === undefined && Boolean(out);
+        const status = reading ? tx('Reading the days…') : ahead || view === undefined ? '' : failed ? tx('The days could not be read.')
             : view.no_days === 'counting' ? tx('Counting this month…') : view.no_days ? tx('This month is not counted by day yet.') : '';
         writeText(parts.status, status);
         parts.status.parentElement.hidden = !status;
+        parts.status.parentElement.toggleAttribute('data-reading', reading);
         parts.again.hidden = !failed;
         // A day's end is noticed at the state's next word: the day that has just ended has no sum here yet.
         const turned = askedOn && !out && dayIn(month?.zone);

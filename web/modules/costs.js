@@ -615,12 +615,9 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     async function loadAllowance() {
         const read = startRead('allowance');
         if (!read) return;
-        // Both sums say the one waiting word while they are read, a retry included; an amount already known stays (as
-        // the total's does, `loadCosts`), and the sentence of why the figure was unknown waits for the new answer.
-        if (!allowanceKnown) {
-            write(page.querySelector('#costs-allowance-spent'), 'Reading…');
-            page.querySelector('#costs-allowance-spend').hidden = true;
-        }
+        // Both sums say the one waiting word while they are read, a retry included; an amount already known stays (as the
+        // total's does, `loadCosts`), and so does the line of why it was unknown: gone and back, it would move the page.
+        if (!allowanceKnown) write(page.querySelector('#costs-allowance-spent'), 'Reading…');
         let snapshot = null;
         try { snapshot = await readConsciousness({ signal: read.signal }); } catch {
             try { snapshot = await readConsciousnessFromState({ signal: read.signal }); } catch { snapshot = null; }

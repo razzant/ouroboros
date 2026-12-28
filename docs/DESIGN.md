@@ -3321,7 +3321,8 @@ as one, adding up to the day in the words shown; a work with a place in the chat
 The zone is named here only where the month turns at another midnight than the reader's device. A past month says what was
 spent and never of what limit, the month to come only its sum; calls without a price, days not yet counted, a day still
 being counted and where the counting begins are each said in one quiet line. Without a monthly limit Costs is the cards
-alone, with `Set a limit for each month` leading to that limit's row.
+alone, with `Set a limit for each month` leading to that limit's row. On either level what stands keeps its place and
+height while it is read again; the word of reading stands where it moves nothing, in a card's head or over the calendar.
 
 ## 6. Account group / row anatomy
 
