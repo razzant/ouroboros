@@ -460,7 +460,7 @@ def test_a_copy_pass_stopped_among_the_ready_copies_records_what_went_and_keeps_
 
         def is_set(self) -> bool:
             self.asked += 1
-            return self.asked > 1
+            return self.asked > 2  # before a ready copy is looked at, and before its folder goes
     server_maintenance._prune_worktrees(ClosesAfterOne())
     row = maintenance_jobs.job(root, "copy_retirement")
     assert [entry.name for entry in homes.iterdir()] == ["used"]
