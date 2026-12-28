@@ -60,13 +60,11 @@ def _page(browser, engine, *, width=1440, height=900, theme="light"):
 
 
 def _nav(page, target: str) -> None:
-    """A page of the shell from its navigation, through the phone's drawer where the bar is narrow."""
-    if page.evaluate("document.documentElement.dataset.layout === 'stack'"):
-        back = page.locator('.page.active [data-shell-back]:visible')
-        while back.count():
-            previous = page.evaluate("JSON.stringify(window.__ouroLayers.ids())")
-            back.click()
-            page.wait_for_function("previous => JSON.stringify(window.__ouroLayers.ids()) !== previous", arg=previous)
+    """A page of the shell from its navigation, through the phone's drawer where the bar is narrow. An open place lies over
+    the navigation, so its window is closed first, as a person closes it."""
+    from tests._shell_navigation import close_place
+
+    close_place(page)
     toggle = page.locator(".page.active [data-mobile-nav-toggle]:visible")
     if toggle.count():
         toggle.first.click()
@@ -207,10 +205,11 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             # Another unrelated row keeps the decimal too.
             stored = _write_unrelated(page, data_dir, posts, 11)
             assert float(stored[KEY]) == 12.75, stored
-            # It is edited in Costs alone: the page holds one control for it, and Settings none of its own. The home's
+            # It is edited in Costs alone: the page shows one control for it (the month's page, which draws the same row, stands
+            # only while a monthly limit rules), and Settings none of its own. The home's
             # Costs row opens that same page under Settings' list (owner 07.12.2026): the one field, the saved value, no
             # door to the Dashboard and no return to another place.
-            assert page.locator(f'[data-setting-row="{KEY}"]').count() == 1
+            assert page.locator(f'[data-setting-row="{KEY}"]:visible').count() == 1
             _nav(page, "settings")
             home = page.locator("#page-settings [data-settings-home]")
             expect(home).to_be_visible(timeout=30_000)
@@ -223,7 +222,7 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             row.click()
             expect(page.locator(f"#page-settings {FIELD}")).to_be_visible(timeout=30_000)
             expect(allowance).to_have_value("12.75")
-            assert page.locator(f'[data-setting-row="{KEY}"]').count() == 1, "the same one control, under Settings now"
+            assert page.locator(f'[data-setting-row="{KEY}"]:visible').count() == 1, "the same one control, under Settings now"
             _shoot(page, f"{engine}-settings-costs")
             expect(page.locator("#page-settings.active")).to_be_visible()
             expect(home).to_be_visible()
