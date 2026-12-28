@@ -303,7 +303,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     function paint(next = {}) {
         word = { ...word, ...next };
         if (chosen === running()) chosen = '';  // the month to come has begun
-        if (sheet && !sheet.day.startsWith(shown())) sheet.close({ focus: false });  // and this one is over, with its days
+        if (sheet && sheet.day.slice(0, 7) !== shown()) sheet.close({ focus: false });  // and this one is over, with its days
         const month = facts(), key = shown(), held = known.get(key), view = held?.view, lead = monthLead(month), limit = optionalFiniteNumber(month?.limit_usd);
         const past = Boolean(key) && key < running(), ahead = Boolean(key) && key > running(), here = !past && !ahead;
         // An answer read before midnight, or by a server a minute behind, calls no old day today.
@@ -340,7 +340,10 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         writeText(parts['last-name'], !last.length ? '' : past ? fmt('Last days of {month}', { month: name }) : tx(last.length === LAST_DAYS ? 'Last 7 days' : 'Days before today'));
         writeText(parts['last-sum'], last.length ? sum(last) : '');
         patchMarkupRows(parts['last-days'], last.map((row) => lastDayHtml({ ...row, share: most ? (row.value || 0) / most : 0 })));
-        sheet?.anchor.setAttribute('aria-expanded', 'true');  // its row was written over
+        if (sheet) {
+            sheet.anchor.setAttribute('aria-expanded', 'true');  // its row was written over
+            sheet.follow();  // in the unit the days have now
+        }
         // What the sums leave out, and where the days begin.
         const unpriced = past ? (view?.days || []).reduce((all, row) => all + (row.unpriced || 0), 0) : ahead ? 0 : Math.trunc(optionalFiniteNumber(month?.unpriced) || 0);
         const earlier = optionalFiniteNumber(view?.earlier_usd), first = view?.days && key === since, begins = first && { own: dayName(`${since}-01`, year) };
@@ -403,17 +406,18 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         head.tabIndex = -1;
         [head, body].forEach((node) => node.setAttribute('data-i18n-fmt', ''));
         const say = (words) => `<p class="costs-day-note" role="status">${esc(words)}</p>`;
+        const write = (node, html) => { if (node.drawn !== html) node.innerHTML = node.drawn = html; };  // unchanged, it keeps the focus in it
         let answer;
         const date = dayName(day, running().slice(0, 4));
         const paintDay = () => {
             const view = answer?.available === true ? answer : null, { value, unit } = cells.find((each) => each.day === day);
-            head.innerHTML = `<h3>${esc(`${tx(sayDay(instant(day), { weekday: 'long' }))}, ${tx(date)}`)}</h3><b>${esc(money(view ? optionalFiniteNumber(view.spent_usd) : value, unit))}</b>`;
-            if (!view) { body.innerHTML = say(tx(answer === undefined ? 'Reading this day…' : DAY_REFUSED[answer?.error_code] || 'This day could not be read.')); return; }
+            write(head, `<h3>${esc(`${tx(sayDay(instant(day), { weekday: 'long' }))}, ${tx(date)}`)}</h3><b>${esc(money(view ? optionalFiniteNumber(view.spent_usd) : value, unit))}</b>`);
+            if (!view) { write(body, say(tx(answer === undefined ? 'Reading this day…' : DAY_REFUSED[answer?.error_code] || 'This day could not be read.'))); return; }
             const unpriced = Math.trunc(view.unpriced || 0), pending = optionalFiniteNumber(view.pending_usd) || 0;
             const notes = sentence(unpriced > 0 && plural(unpriced, '{n} call without a price.', '{count} calls without a price.'),
                 pending > 0 && fmt('Still being counted: up to {amount} more.', { amount: inUnits(Math.ceil(pending / unit - 1e-9), unit) }));
             const listed = dayRows(view, unit);
-            body.innerHTML = (listed.length ? `<ul class="costs-day-rows">${listed.map(dayRowHtml).join('')}</ul>` : notes ? '' : say(tx('Nothing was spent.'))) + (notes ? say(notes) : '');
+            write(body, (listed.length ? `<ul class="costs-day-rows">${listed.map(dayRowHtml).join('')}</ul>` : notes ? '' : say(tx('Nothing was spent.'))) + (notes ? say(notes) : ''));
         };
         const mine = sheet = openSheet({ anchor, label: date, name: 'costs-day-sheet', parts: [head, body], returnFocus: anchor, paint: paintDay,
             start: () => head, stack: isStackLayout, coarse: isCoarsePointer, place: (el, by) => bindPopoverPosition(el, { anchor: by }),
@@ -423,7 +427,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
                 sheet = null;  // a sheet opened over this one closes it first, before it is this module's own
                 host.toggleAttribute('data-day-open', false);
             } });
-        mine.day = day;
+        Object.assign(mine, { day, follow: paintDay });
         anchor.setAttribute('aria-expanded', 'true');
         host.toggleAttribute('data-day-open', true);
         body.addEventListener('click', (event) => {

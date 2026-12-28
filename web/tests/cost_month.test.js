@@ -298,6 +298,19 @@ test('a pressed day\'s answer is its cell too: a late price never leaves two sum
     assert.match(page.text('[data-costs-note]'), /^1 call without a price\./);
 });
 
+test('an open sheet follows the unit of its month: a first day of a hundred dollars turns both to whole dollars', async (t) => {
+    const page = await costsPage(t, { days: { '2026-12-20': { usd: 12.6 }, '2026-12-22': { usd: 3 } } });
+    await page.press(page.day(20));
+    const said = () => [page.day(20).querySelector('span').textContent, page.pressed()[0]], body = page.sheet().querySelector('.costs-day-body'), row = body.children[0];
+    assert.deepEqual(said(), ['$12.60', '$12.60']);
+    await page.poll();
+    assert.equal(body.children[0], row, 'said again without a change, its rows stand, and the focus in them');
+    page.server.days['2026-12-22'].usd = 500;
+    page.clock('2026-12-23T09:00:00Z');
+    await page.poll();
+    assert.deepEqual(said(), ['$13', '$13']);
+});
+
 test('a day with money still out says so for any amount of it, and a sum of nothing but calls without a price is a dash', async (t) => {
     const page = await costsPage(t, { days: { '2026-12-20': { usd: 950 }, '2026-12-21': { usd: 0, pending: 0.45 }, '2026-12-22': { usd: 0, pending: 0.35 } } });
     for (const n of [21, 22]) {
