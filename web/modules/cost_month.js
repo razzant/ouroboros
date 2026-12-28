@@ -7,9 +7,9 @@
  *
  *  The amounts of the running month and its limit are the word of the app's state (costs.js hands them over); the days are
  *  this module's own read (`GET /api/cost-breakdown?view=month`, one day `?view=day`), asked when the page is shown, when
- *  another month is turned to and when the day itself has changed. Nothing is polled. Every date is said in the zone the
- *  month turns in, and an amount nobody knows is never $0. Every sentence is composed here, so a language change says the
- *  same facts again without a read (`paint`). */
+ *  another month is turned to and once when a new day has begun (`heed`). Nothing is polled, and painting never reads. Every
+ *  date is said in the zone the month turns in, and an amount nobody knows is never $0. Every sentence is composed here, so a
+ *  language change says the same facts again without a read (`paint`). */
 import { apiFetch } from './api_client.js';
 import { heldWake, heldWakeState } from './consciousness_words.js';
 import { fmt, tr, tx } from './i18n.js';
@@ -198,12 +198,13 @@ const PAGE = `
 const readView = async (query, signal) => (await apiFetch(`/api/cost-breakdown?${query}`, { signal })).json();
 
 /**
- * Draws the page into `host` (one level of costs.js). `onFull(opener)` opens Full breakdown. Answers `{ paint, show, leave,
- * paintLimits, focusLimit, lifted, destroy }`: `paint(word)` takes the state's month (`facts`) and Consciousness (`snapshot`, `room`)
- * and says the page again; `show({ again })` reads the days that are not known yet, or anew; `leave()` ends what is out,
- * closes the sheet and the fields and comes back to the running month.
+ * Draws the page into `host` (one level of costs.js). `onFull(opener)` opens Full breakdown, `onAgain()` reads again what of
+ * the page's other facts failed. Answers `{ paint, show, heed, leave, paintLimits, focusLimit, lifted, destroy }`: `paint(word)`
+ * takes the state's month (`facts`) and Consciousness (`snapshot`, `room`) and says the page again; `show()` reads the days, the page
+ * being shown; `heed()` asks for them once more when the state's word finds another day begun; `leave()` ends what is out, closes the
+ * sheet and the fields and comes back to the running month.
  */
-export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}) {
+export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, read = readView } = {}) {
     host.innerHTML = PAGE;
     const parts = Object.fromEntries(['figure', 'of', 'name', 'line', 'side', 'mind', 'mind-spent', 'mind-share', 'status', 'again', 'days', 'last', 'last-name',
         'last-sum', 'last-days', 'note'].map((name) => [name, host.querySelector(`[data-costs-${name}]`)]));
@@ -211,9 +212,11 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
     const [back, on] = host.querySelectorAll('[data-costs-turn]');
     let word = { facts: null, snapshot: null, room: '' };
     let chosen = '';          // the month turned to, '' for the running one
-    const views = new Map();  // a month's answer by its key, null for a read that failed; '' is the newest of all
-    let out = null;           // the read of a month under way: `{ key, control }`
-    let askedOn = '';         // the day the last read was asked on
+    // What is known of a month by its key: `view` its last answer, null for none; `failed` that a later read brought none; `on`
+    // the day it was asked for on, by this device's clock or the server's, whichever is later.
+    const known = new Map();
+    let newest = null;        // the server's last answer of all: its today, and its month while no state has said one
+    let out = null;           // the read of a month under way
     let sheet = null;
 
     /* The two numbers. A field is open while it is typed in or holds a refused text, else its number stands. */
@@ -274,21 +277,28 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
     host.addEventListener('mousedown', (event) => { if (event.target?.closest?.('[data-costs-lift]')) event.preventDefault(); });
 
     /* The month. */
-    const facts = () => word.facts || views.get('')?.now || null;
+    const facts = () => word.facts || newest?.now || null;
     const running = () => facts()?.key || '';
     const shown = () => chosen || running();
+    const later = (a, b) => (a > b ? a : b || '');
+    /** This device's day in the zone the month turns in; '' outside the month that runs, which the server's word alone turns. */
+    const clock = () => { const day = dayIn(facts()?.zone); return day.startsWith(running()) ? day : ''; };
+    /** Whether the running month was never asked for, or on a day that has ended. */
+    const due = () => { const held = known.get(running()); return !held || clock() > held.on; };
 
     function paint(next = {}) {
         word = { ...word, ...next };
-        const month = facts(), key = shown(), view = views.get(key), lead = monthLead(month), limit = optionalFiniteNumber(month?.limit_usd);
+        if (chosen === running()) chosen = '';  // the month to come has begun
+        const month = facts(), key = shown(), held = known.get(key), view = held?.view, lead = monthLead(month), limit = optionalFiniteNumber(month?.limit_usd);
         const past = Boolean(key) && key < running(), ahead = Boolean(key) && key > running(), here = !past && !ahead;
-        const today = views.get('')?.today || dayIn(month?.zone), name = key ? { own: monthName(key) } : '', spent = optionalFiniteNumber(view?.spent_usd);
+        // An answer read before midnight, or by a server a minute behind, calls no old day today.
+        const today = later(newest?.today, clock()), name = key ? { own: monthName(key) } : '', spent = optionalFiniteNumber(view?.spent_usd);
         const tone = (node, value) => { if (value) node.dataset.tone = value; else delete node.dataset.tone; };
         host.dataset.lead = lead.state;
         host.toggleAttribute('data-elsewhere', !here);
         mindNode.hidden = past;
         writeText(parts.name, name && tx(name.own));
-        writeText(parts.figure, here ? lead.figure : ahead ? formatLimitUsd(limit, limit, 'limit') : view === undefined ? tx('Reading…') : formatLimitUsd(spent, 0));
+        writeText(parts.figure, here ? lead.figure : ahead ? formatLimitUsd(limit, limit, 'limit') : !held ? tx('Reading…') : formatLimitUsd(spent, 0));
         writeText(parts.of, here ? lead.of : ahead ? fmt('for {month}', { month: name }) : fmt('spent in {month}', { month: name }));
         writeText(parts.line, here ? lead.line : ahead ? fmt('Starts over on {date}, whatever is left before it', { date: { own: dayName(`${key}-01`) } }) : '');
         tone(parts.line, here && lead.tone);
@@ -320,49 +330,51 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
             first && (earlier > 0 ? fmt('Counted by day from {date}, {amount} before.', { date: { own: dayName(`${since}-01`) }, amount: formatLimitUsd(earlier, 0) })
                 : fmt('Counted by day from {date}.', { date: { own: dayName(`${since}-01`) } })));
         writeText(parts.note, note);
-        const failed = view === null || view?.available === false;
-        const reading = !ahead && view === undefined && Boolean(out);
-        const status = reading ? tx('Reading the days…') : ahead || view === undefined ? '' : failed ? tx('The days could not be read.')
-            : view.no_days === 'counting' ? tx('Counting this month…') : view.no_days ? tx('This month is not counted by day yet.') : '';
-        writeText(parts.status, status);
+        const reading = !held && Boolean(out), failed = held?.failed === true;
+        const status = reading ? 'Reading the days…' : failed ? 'The days could not be read.' : view?.no_days === 'counting' ? 'Counting this month…'
+            : view?.no_days ? 'This month is not counted by day yet.' : '';
+        writeText(parts.status, status && tx(status));
         parts.status.parentElement.hidden = !status;
         parts.status.parentElement.toggleAttribute('data-reading', reading);
         parts.again.hidden = !failed;
-        // A day's end is noticed at the state's next word: the day that has just ended has no sum here yet.
-        const turned = askedOn && !out && dayIn(month?.zone);
-        if (turned && turned > askedOn) void show({ again: true });
     }
 
-    /** Read the days of the month on screen: those not known yet, or anew (`again`: the page is shown, a limit has moved). */
-    async function show({ again = false } = {}) {
-        const key = shown();
-        if (again) [...views.keys()].forEach((known) => { if (known && known !== key) views.delete(known); });
-        if ((key && key > running()) || (!again && (views.has(key) || (out && out.key === key)))) { paint(); return; }
-        out?.control.abort();
-        const mine = out = { key, control: new AbortController() };
-        askedOn = dayIn(facts()?.zone);
+    /** Read the days of the month on screen. What stands stays until the answer, and past a read that fails: it was spent. */
+    async function ask() {
+        const key = shown(), mine = new AbortController();
+        out?.abort();
+        out = mine;
+        const on = clock() || (key && `${key}-01`);
         paint();
         let view = null;
-        try { view = (await read(`view=month${chosen ? `&month=${encodeURIComponent(chosen)}` : ''}`, mine.control.signal))?.cost_month || null; } catch { view = null; }
+        try { view = (await read(`view=month${chosen ? `&month=${encodeURIComponent(chosen)}` : ''}`, mine.signal))?.cost_month || null; } catch { view = null; }
         if (out !== mine) return;
         out = null;
-        // A read that failed leaves the days it had: they are still what was spent.
-        if (view?.available === true || !views.get(key)?.available) views.set(view?.month || key, view);
-        if (view?.now) { views.set('', view); askedOn = view.today || askedOn; }
+        if (view?.available === true) {
+            newest = view;
+            known.set(view.month, { view, failed: false, on: later(view.today, on) });
+        } else known.set(key, { view: known.get(key)?.view || null, failed: true, on });
         paint();
     }
+    /** The page is shown: its month is read anew, another one when it is turned to. A month to come has nothing to ask for. */
+    function show() {
+        for (const key of known.keys()) if (key !== shown()) known.delete(key);
+        if (shown() > running()) paint(); else void ask();
+    }
+    /** The state's word on a page that is on screen: a new day, or a new month, is noticed here and nowhere else, once. */
+    function heed() { if (running() && shown() === running() && !out && due()) void ask(); }
 
     function turn(step) {
-        const next = monthAfter(shown(), step);
-        chosen = next === running() ? '' : next;
+        chosen = monthAfter(shown(), step);
         sheet?.close({ focus: false });
-        void show();
+        paint();
+        if (!chosen ? due() : chosen < running() && !known.has(chosen)) void ask();
     }
 
     /* A pressed day. */
     function openDay(day, anchor) {
         if (sheet?.anchor === anchor) { sheet.close({ focus: true }); return; }
-        const cell = monthDays(shown(), { days: views.get(shown())?.days }).find((each) => each.day === day);
+        const cell = monthDays(shown(), { days: known.get(shown())?.view?.days }).find((each) => each.day === day);
         const [head, body] = ['costs-day-head', 'costs-day-body'].map((name) => Object.assign(document.createElement('div'), { className: name }));
         const control = new AbortController();
         head.tabIndex = -1;
@@ -408,7 +420,7 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
         if (hit('[data-costs-number]')) turnField(nodeOf(event), true);
         else if (hit('[data-setting-no-limit]')) { refused.delete(monthNode); lifting = true; closeField(monthNode); }
         else if (hit('[data-costs-turn]')) turn(Number(hit('[data-costs-turn]').dataset.costsTurn));
-        else if (hit('[data-costs-again]')) void show({ again: true });
+        else if (hit('[data-costs-again]')) { onAgain(); if (known.get(shown())?.failed) void ask(); }
         else if (hit('[data-day]')) openDay(hit('[data-day]').dataset.day, hit('[data-day]'));
         else if (hit('[data-costs-full]')) onFull(hit('[data-costs-full]'));
     });
@@ -417,13 +429,13 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
         limits.leave();
         refused.clear();
         [monthNode, mindNode].forEach((node) => turnField(node, false));
-        out?.control.abort();
+        out?.abort();
         out = null;
         sheet?.close({ focus: false });
         chosen = '';
     }
     paint();
     // `lifted`: Remove was the last thing done here; an engine may have let the focus go with its field by then.
-    return { paint, show, leave, lifted: () => lifting, paintLimits: limits.paint, focusLimit: () => pieces(monthNode).now.focus({ preventScroll: true }),
+    return { paint, show, heed, leave, lifted: () => lifting, paintLimits: limits.paint, focusLimit: () => pieces(monthNode).now.focus({ preventScroll: true }),
         destroy() { leave(); limits.dispose(); } };
 }

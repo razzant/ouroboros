@@ -424,7 +424,8 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     `;
     mount.appendChild(page);
     const [fullView, monthView] = page.querySelectorAll('[data-costs-view]');
-    const calendar = mountCostMonth(monthView, { onFull: (opener) => { if (openBreakdown) openBreakdown(opener); else showLevel('breakdown'); } });
+    const calendar = mountCostMonth(monthView, { onFull: (opener) => { if (openBreakdown) openBreakdown(opener); else showLevel('breakdown'); },
+        onAgain() { if (limitsOwed) loadLimits(); if (unread) void readMonth(); } });
     const periodCard = mountCostPeriod(page.querySelector('#costs-period'));  // its own read: the period governs that card alone
     const roomsCard = mountCostProjectDays(page.querySelector('#costs-rooms'));  // its own read: one room, day by day
     // The widgets their authors place on Costs (the Quotas widget's bars, history and pace), each the board's own frame.
@@ -750,7 +751,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             monthView.hidden = full;
             if (full) calendar.leave(); else leaveFull();
             if (lost && level === 'month') { if (full) toMonthRow(); else calendar.focusLimit(); }
-            if (pageDrawn()) { if (full) showFull(); else void calendar.show({ again: true }); }
+            if (pageDrawn()) { if (full) showFull(); else calendar.show(); }
         }
         if (said === levelSaid) return;
         levelSaid = said;
@@ -832,7 +833,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     const refresh = page.querySelector('#btn-refresh-costs');
     refresh.addEventListener('click', () => {
         loadCosts(); if (limitsOwed) loadLimits(); loadAllowance(); loadSubscriptions(); loadPeriod();
-        if (pageDrawn()) { if (fullShown()) placed.refresh(); else void calendar.show({ again: true }); void readMonth(); }
+        if (pageDrawn()) { if (fullShown()) placed.refresh(); else calendar.show(); void readMonth(); }
     });
     setControls?.('costs', refresh);
     // Each door opens its Settings page, which leads back here.
@@ -911,7 +912,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const stood = !monthView.hidden;
         takeMonth();
         for (const [kind, load] of [['limits', loadLimits], ['allowance', loadAllowance]]) if (!reads.has(kind)) load();
-        if (fullShown()) showFull(); else if (stood && pageDrawn()) void calendar.show({ again: true });  // else `takeMonth` has just turned to it
+        if (fullShown()) showFull(); else if (stood && pageDrawn()) calendar.show();  // else `takeMonth` has just turned to it
     }
     // The one body both lists show (live_pages.js), the control a band took from it (`setControls`), which goes with it,
     // and what must end before the body may move: a frame told to stop stays in its card until it has answered
@@ -931,13 +932,18 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     const offReconnect = ws?.on?.('open', (event) => {
         if (event?.previouslyConnected && livePageShown('costs') && !document.hidden) {
             loadLimits(); loadCosts();
-            if (!fullShown()) void calendar.show({ again: true });
+            if (!fullShown()) calendar.show();
         }
     });
     const offFinished = ws?.on?.('conversation_finished', () => {
         if (!reads.has('totals')) loadCosts();
     });
-    const offMonth = stateSnapshots?.watch?.(() => { unread = !stateSnapshots.latest(); takeMonth(); });
+    const offMonth = stateSnapshots?.watch?.(() => {
+        unread = !stateSnapshots.latest();
+        takeMonth();
+        // Another day has begun, or another month: asked about on the state's word, and only for a calendar somebody can see.
+        if (livePageShown('costs') && pageDrawn() && !monthView.hidden && !document.hidden) calendar.heed();
+    });
     const offPrefsChanged = ws?.on?.('ui_preferences_changed', (msg) => {
         if (!Array.isArray(msg?.keys) || msg.keys.includes('route_preferences')) {
             if (pageDrawn()) loadCosts();
