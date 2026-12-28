@@ -155,6 +155,17 @@ test('a refusal that names nobody is said by Start as it came, blames nobody nam
     assert.ok(page.shown().includes('skip-presets-btn'));
 });
 
+test('the way without helpers that a refused Start offered goes once a list answers again', async (t) => {
+    const down = { status: 503, body: { error: 'No.', code: 'daemon_unavailable', detail: 'The agent engine is not running.', can_skip: true, saved: false } };
+    const at = engine({ trouble: {}, starts: [down] }), page = await atReview(t, at), offered = () => page.shown().includes('skip-presets-btn');
+    assert.equal(offered(), false);
+    await page.start();
+    assert.deepEqual([page.said(), offered()], ['No. — The agent engine is not running.', true]);
+    await page.press('back-btn');
+    await page.press('next-btn');  // Review asks for the list anew
+    assert.deepEqual([page.step(), offered(), page.said()], ['summary', false, '']);
+});
+
 test('a choice whose answer failed is not forgotten: Start asks once more under it before anything is saved', async (t) => {
     const at = engine(), page = await atReview(t, at), answer = at.preview;
     at.preview = () => ({ status: 503, body: { error: 'No.', code: 'daemon_unavailable', detail: 'The engine did not answer.', can_skip: true, saved: false } });
