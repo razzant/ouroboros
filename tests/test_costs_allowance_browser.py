@@ -27,6 +27,7 @@ pytestmark = [pytest.mark.ui_browser]
 HOUR = 3600.0
 KEY = "OUROBOROS_CONSCIOUSNESS_DAILY_USD"
 FIELD = f"#setting-{KEY}"  # the allowance's setting row (settings_controls.js settingsRow)
+ROWS = f'[data-setting-row="{KEY}"]:not([data-costs-view="month"] *)'  # the month draws the same row, on screen only under a monthly limit
 UNRELATED = "OUROBOROS_GC_RETENTION_DAYS"  # another tab's row: how long finished work is kept (Storage › Cleanup)
 ZONE = "Europe/Moscow"  # the viewer's zone: the room time must name it
 COMBOS = [(1440, 900, "light"), (1440, 900, "dark"), (390, 844, "light"), (390, 844, "dark")]
@@ -205,11 +206,10 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             # Another unrelated row keeps the decimal too.
             stored = _write_unrelated(page, data_dir, posts, 11)
             assert float(stored[KEY]) == 12.75, stored
-            # It is edited in Costs alone: the page shows one control for it (the month's page, which draws the same row, stands
-            # only while a monthly limit rules), and Settings none of its own. The home's
+            # It is edited in Costs alone: the page holds one control for it, and Settings none of its own. The home's
             # Costs row opens that same page under Settings' list (owner 07.12.2026): the one field, the saved value, no
             # door to the Dashboard and no return to another place.
-            assert page.locator(f'[data-setting-row="{KEY}"]:visible').count() == 1
+            assert page.locator(ROWS).count() == 1
             _nav(page, "settings")
             home = page.locator("#page-settings [data-settings-home]")
             expect(home).to_be_visible(timeout=30_000)
@@ -222,7 +222,7 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             row.click()
             expect(page.locator(f"#page-settings {FIELD}")).to_be_visible(timeout=30_000)
             expect(allowance).to_have_value("12.75")
-            assert page.locator(f'[data-setting-row="{KEY}"]:visible').count() == 1, "the same one control, under Settings now"
+            assert page.locator(ROWS).count() == 1, "the same one control, under Settings now"
             _shoot(page, f"{engine}-settings-costs")
             expect(page.locator("#page-settings.active")).to_be_visible()
             expect(home).to_be_visible()
@@ -543,7 +543,7 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
                                        expect(page.locator(".costs-allowance-line")).to_have_text([reached, held, model])))
             page = pages[COMBOS[0]]
             opened = page.evaluate_handle("""() => { const seen = [];
-                window.addEventListener('ouro:open-task', (event) => seen.push(event.detail)); return seen; }""")
+                window.addEventListener('ouro:open-task', ({ detail: { opener, ...task } }) => seen.push(task)); return seen; }""")
             page.locator(".costs-allowance-line [data-open-task]").click()
             assert opened.json_value() == [{"task_id": "wake-held", "chat_id": 1}]
             # ... said on the Consciousness tab with the owner's mark, in the held wake's own block under the headline
