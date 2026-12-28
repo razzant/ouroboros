@@ -686,7 +686,6 @@
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
         ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
-        ["fill", "[data-connections-search]", "MCP servers"],
         ["tap", "[data-extensions-open=\"tools\"]"]
       ]
     },
@@ -695,7 +694,6 @@
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
         ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
-        ["fill", "[data-connections-search]", "MCP servers"],
         ["tap", "[data-extensions-open=\"tools\"]"],
         ["tap", "[data-tools-add]"],
         ["fill", "[data-mcp-field=\"name\"]", "Sentry"],

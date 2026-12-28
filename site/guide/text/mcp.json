@@ -38,8 +38,8 @@
     {
       "t": ["Включите MCP и добавьте сервер", "Enable MCP and add a server"],
       "p": [
-        "Откройте `Settings` → `Extensions`, наберите в поиске `MCP servers` и откройте эту страницу. Включите общий переключатель и нажмите `Add server`.",
-        "Open `Settings` → `Extensions`, type `MCP servers` in its search and open that page. Turn on the global switch and click `Add server`."
+        "Откройте `Settings` → `Extensions` → `All MCP servers`. Включите общий переключатель и нажмите `Add server`.",
+        "Open `Settings` → `Extensions` → `All MCP servers`. Turn on the global switch and click `Add server`."
       ]
     },
     {

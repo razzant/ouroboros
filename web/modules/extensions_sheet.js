@@ -1,6 +1,7 @@
 /** Settings › Extensions (docs/DESIGN.md §10 "A section with pages"): one sheet of what Ouroboros is connected to. The search
  *  on top; under it what stopped, each part with the one button that mends it; then every service as one row by what it is for,
- *  with one fact about it, and the installed skills as two counts. A row opens its service's page (service_page.js). A service
+ *  with one fact about it, the way to all MCP servers at once, and the installed skills as two counts. A row opens its
+ *  service's page (service_page.js). A service
  *  with nothing connected yet has Connect at its end: the sign-in its skill declares opens under the row, with its refusal and
  *  Try again, while the rest of the sheet stays in use; the choice of its first chat opens the dialog Circles has for it.
  *
@@ -11,11 +12,12 @@ import { findConnections, rowWords, skillCounts } from './connections.js';
 import { placeTitle } from './consciousness_words.js';
 import { fmt, tr, tx } from './i18n.js';
 import { patchMarkupRows, writeText } from './kept_rows.js';
-import { MCP_ADD_PATH } from './mcp_recovery.js';
+import { MCP_ADD_PATH, configuredServerCount } from './mcp_recovery.js';
 import { SHELL_ICONS, fluentIcon } from './page_icons.js';
 import { openConnectPlace } from './place_connect.js';
 import { openPlaceSheet } from './place_sheet.js';
 import { registerSettingsPage } from './settings_pages.js';
+import { rowsOf } from './settings_rows.js';
 import { nameMatch, skillTitle } from './skill_presentation.js';
 import { statusMarkHtml, markView } from './status_mark.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
@@ -23,12 +25,13 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 const PAGE = 'extensions';
 const FIND = 'Find or connect anything';
 const GROUPS = [['talk', 'Where it talks'], ['work', 'Your work'], ['host', 'On this computer']];
-// The pages behind the sheet, by the words a person may look for; the bands of the three skill views say these names too.
+// The pages behind the sheet, by the words a person may look for; the bands of the three skill views say these names too. The
+// servers' page is found by whatever its own rows say: the file it imports, the wait, the client.
 const PAGES = [
     { path: 'extensions/skills', title: 'Skills', glyph: 'hat-graduation', words: ['Installed skills'] },
     { path: 'extensions/browse', title: 'Browse', glyph: 'globe', words: ['Skill catalog'] },
     { path: 'extensions/sources', title: 'Sources', glyph: 'link', words: ['Skill sources'] },
-    { path: 'tools', title: 'MCP servers', glyph: 'plug-connected', words: ['Import', 'Refresh all', 'Tools'] },
+    { path: 'tools', title: 'All MCP servers', glyph: 'plug-connected', words: ['Tool servers', ...rowsOf('tools').filter((row) => row.control.kind !== 'door').flatMap((row) => [row.name, row.meta, ...row.aliases])] },
 ];
 const count = (n, one, many) => fmt(n === 1 ? one : many, { n });
 const glyphHtml = (name) => `<span class="connection-glyph" aria-hidden="true">${fluentIcon(name, 20, name === 'add' ? 'regular' : 'filled')}</span>`;
@@ -48,6 +51,12 @@ function serviceRow(row) {
 
 const groupHtml = (key, title, rows) => `<section class="section-group" data-row-key="${key}" data-group="${key}"><h3 class="section-group-title">${escapeHtml(tx(title))}</h3>`
     + `<div class="ui-card connections-rows">${rows.join('')}</div></section>`;
+
+/** Every saved MCP server in one list, whichever service it is of, with Import and the client's own switch: always a way there. */
+function serversHtml({ servers, status }) {
+    const n = servers ? servers.length : status && configuredServerCount(status.servers || []);
+    return connectionRowHtml({ key: 'servers', attrs: 'data-extensions-open="tools"', glyph: glyphHtml('plug-connected'), name: `>${escapeHtml(tx('All MCP servers'))}`, fact: String(n ?? '') });
+}
 
 /** The installed skills in two counts, each with what of it needs the owner or else its first names, then the way to more. */
 function skillsHtml({ skills, rows }) {
@@ -76,7 +85,7 @@ export function groupsHtml(now, step = null) {
     const drawn = (rows) => rows.flatMap((row) => (step?.under === row.path ? [serviceRow(row), step.html] : [serviceRow(row)]));
     return [...GROUPS.flatMap(([key, title]) => {
         const rows = drawn(on.filter((row) => row.group === key));
-        if (key === 'work' && off.length) rows.push(offHtml(off));
+        if (key === 'work') rows.push(...(off.length ? [offHtml(off)] : []), serversHtml(now));
         return rows.length ? [groupHtml(key, title, rows)] : [];
     }), skillsHtml(now)];
 }

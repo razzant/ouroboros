@@ -588,7 +588,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
             : servers.every((server) => server.bound) ? 'Tools off' : 'Tools not connected';
         if (blocked) {
             trays.push(trayHtml({ sentence: escapeHtml(fmt('Settings already has an MCP server named {server} that isn’t this skill’s, so its tools can’t be connected.', { server: blocked.id })),
-                note: 'Remove or rename that server in Extensions → MCP servers.' }));
+                note: 'Remove or rename that server in Extensions → All MCP servers.' }));
         } else if (servers.some((server) => !server.configured)) {
             trays.push(trayHtml({ sentence: servers.every((server) => server.bound)
                 ? 'Its tools are off. Connect them to turn them on.'

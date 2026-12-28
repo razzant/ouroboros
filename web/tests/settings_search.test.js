@@ -60,6 +60,7 @@ test('the tabs Settings had are aliases, and a row is found by its page\'s title
     }
     // Extensions is a page of Settings: what lies in it says the way to it on its second line, and leaves for no other place.
     for (const [query, id, where, to] of [['Extensions', 'home:skills', '', 'extensions'], ['Skill settings', 'door:skill', 'Extensions', 'skill'],
+        ['Browse', 'door:browse', 'Extensions', 'extensions/browse'], ['sources', 'door:sources', 'Extensions', 'extensions/sources'],
         ['Use MCP servers', 'MCP_ENABLED', 'Extensions › MCP servers', 'tools'], ['Skills folder', 'OUROBOROS_SKILLS_REPO_PATH', 'Extensions › Sources › Skill sources', 'skill-sources']]) {
         const found = searchSettings(query, entries), row = rowOf(resultsHtml(query, found), id);
         assert.deepEqual(found.filter((entry) => entry.id === id).map((entry) => [entry.where, entry.to]), [[where, to]]);

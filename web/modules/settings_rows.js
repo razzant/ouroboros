@@ -621,6 +621,8 @@ export const HOME_ROWS = [
 
 // Search doors to pages a home row does not open directly (settings_home.js searchEntries).
 export const SEARCH_DOORS = [
+    { id: 'door:browse', name: 'Browse', where: 'Extensions', to: 'extensions/browse', glyph: 'globe', aliases: ['Browse more', 'Skill catalog', 'Install a skill'] },
+    { id: 'door:sources', name: 'Sources', where: 'Extensions', to: 'extensions/sources', glyph: 'webhook', aliases: ['Skill sources', 'Where skills come from'] },
     { id: 'door:skill', name: 'Skill settings', where: 'Extensions', to: 'skill', glyph: 'skills', aliases: ['Extension Settings', 'Advanced', 'Settings of skills'] },
     // One Kimi entry (kimi_code_preset.js KIMI): its page's Plan chooses membership or pay as you go.
     { id: 'door:kimi', name: 'Kimi', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-code', glyph: 'key',

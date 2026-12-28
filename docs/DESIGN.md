@@ -4063,7 +4063,7 @@ page controls. The chosen row names its page; the heading stays for readers, dee
 jump from another place shows its name after the named Back.
 A page is always open: initially Models in Settings; later the device's last choice, never one of Extensions after a reload.
 Dashboard lists Activity first, open until another page is chosen, and Logs second; both say under their names what they hold.
-Extensions is one sheet: a search, what stopped with the button that mends it, then services by what they are for, a row with one fact each.
+Extensions is one sheet: a search, what stopped with the button that mends it, then services by what they are for, a row with one fact each, and a row for all MCP servers.
 An address deep in a section lies over the pages it belongs to; Back goes one page at a time, to the control pressed.
 Narrower, the list stands under the section name, or the page under Back and its name.
 Choosing a row keeps the list's position; the page arrives on `--motion-fade`. Section pages are never tabs (§3).

@@ -19,14 +19,22 @@ const picture = () => ({
 });
 const pages = (opened) => opened.filter(([kind]) => kind === 'page').map(([, path]) => path);
 
-test('nothing connected: the search and three rows, the shape every install has', async (t) => {
+test('nothing connected: the search, the way to all servers and three rows, the shape every install has', async (t) => {
     const w = await connections(t, { skills: [ready('weather', { title: 'Weather' }), ready('chess', { title: 'Chess', enabled: false })],
         lent: { facts: () => ({ installed: 2, on: 1, off: 1, needs: 0, sources: 5, catalog: 122 }) } });
     const page = await w.open('extensions');
     assert.ok(page.find('[data-connections-search]'));
-    assert.deepEqual(groupsOf(page), [['Skills', [['1 on', 'Weather', ''], ['1 switched off', 'Chess', ''], ['Browse more', '122 from 5 sources', '']]]]);
+    assert.deepEqual(groupsOf(page), [['Your work', [['All MCP servers', '0', '']]], ['Skills', [['1 on', 'Weather', ''], ['1 switched off', 'Chess', ''], ['Browse more', '122 from 5 sources', '']]]]);
     assert.deepEqual([linesOf(page), page.find('[data-connections-note]').hidden, page.find('[data-connections-found]').hidden], [[], true, true]);
     assert.deepEqual(w.did, [], 'and nothing is asked of anybody because the page opened');
+});
+
+test('the group of your work ends with all MCP servers and their number, whatever they are part of, and leads to their page', async (t) => {
+    const w = await connections(t, picture()), page = await w.open('extensions');
+    assert.deepEqual(groupsOf(page)[1][1].at(-1), ['All MCP servers', '3', '']);
+    const door = page.find('[data-connection-groups]').querySelector('[data-extensions-open="tools"]');
+    await page.press(door);
+    assert.deepEqual(w.opened, [['page', 'tools', door]]);
 });
 
 test('each service is one row by what it is for: what stopped on top with its button, one fact at a row\'s end, what is off folded', async (t) => {
@@ -34,7 +42,7 @@ test('each service is one row by what it is for: what stopped on top with its bu
     assert.deepEqual(linesOf(page), [['Slack stopped', 'Its tools could not be listed', 'Reconnect']]);
     assert.deepEqual(groupsOf(page), [
         ['Where it talks', [['Slack', '!Stopped', ''], ['Telegram', '2 chats', ''], ['Mail', '', 'Connect']]],
-        ['Your work', [['Jira', '41 tools', ''], ['Old wiki', '', '']]],
+        ['Your work', [['Jira', '41 tools', ''], ['Old wiki', '', ''], ['All MCP servers', '3', '']]],
         ['On this computer', [['This computer', 'Screen and keyboard', '']]],
         ['Skills', [['5 on', 'Weather', ''], ['1 switched off', 'Chess', ''], ['Browse more', '', '']]]]);
     assert.equal(words(page.find('.connection-off').querySelector('summary')), '1 switched off');
@@ -144,7 +152,7 @@ test('the search finds services, chats, skills and the pages behind the sheet, a
     assert.deepEqual(await found('chat t1'), ['Chat t1', 'Browse more', 'Add a server by hand']);
     assert.equal(words(page.find('[data-connections-found]').querySelector('.connection-fact')), 'Home · Telegram', 'a chat found by its name says whose it is');
     assert.deepEqual(await found('weat'), ['Weather', 'Browse more', 'Add a server by hand']);
-    assert.deepEqual(await found('mcp'), ['MCP servers', 'Browse more', 'Add a server by hand']);
+    for (const words of ['mcp', 'mcp.json', 'timeout', 'client', 'Claude', 'cursor', 'refresh all', 'import']) assert.deepEqual(await found(words), ['All MCP servers', 'Browse more', 'Add a server by hand'], words);
     assert.deepEqual(await found('sources'), ['Sources', 'Browse more', 'Add a server by hand']);
     w.host.servers[1].name = 'Jira · team · a.long.address@example.test'; w.host.revision += 1;
     await w.shown('extensions');
