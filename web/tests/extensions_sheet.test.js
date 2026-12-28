@@ -146,6 +146,10 @@ test('the search finds services, chats, skills and the pages behind the sheet, a
     assert.deepEqual(await found('weat'), ['Weather', 'Browse more', 'Add a server by hand']);
     assert.deepEqual(await found('mcp'), ['MCP servers', 'Browse more', 'Add a server by hand']);
     assert.deepEqual(await found('sources'), ['Sources', 'Browse more', 'Add a server by hand']);
+    w.host.servers[1].name = 'Jira · team · a.long.address@example.test'; w.host.revision += 1;
+    await w.shown('extensions');
+    await found('jira');
+    assert.equal(page.find('[data-connections-found]').querySelector('.connection-name').textContent, 'Jira ·\u00a0team ·\u00a0a.long.address@example.test', 'a name that takes a second line breaks before a dot, never after it');
     assert.deepEqual(await found('no such thing'), ['Browse more', 'Add a server by hand']);
     assert.equal(words(page.find('.connection-none')), 'Nothing here has these words.');
     // The two last rows carry the words on: Browse searches them, a new server begins at its form.

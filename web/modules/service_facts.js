@@ -175,7 +175,8 @@ export function standPage(page) {
 
 const capital = (words) => words.charAt(0).toUpperCase() + words.slice(1);
 export const serviceGlyph = (icon) => `<span class="connection-glyph" aria-hidden="true">${skillIconHtml(icon || { name: 'plug' }, 20)}</span>`;
-export const authored = (words) => `data-i18n-authored>${escapeHtml(words)}`;
+/** What a person wrote, as a row's name. A dot between its parts goes to a second line with the part it begins, never alone. */
+export const authored = (words) => `data-i18n-authored>${escapeHtml(String(words).replaceAll(' · ', ' ·\u00a0'))}`;
 
 /** One row: a door, `attrs` its way, and at its end one fact with the chevron, or the row's own `button` beside the door.
  *  `name` finishes the tag of the name's span: `authored(…)` for what a person wrote. `quiet`: off, or not connected yet;
