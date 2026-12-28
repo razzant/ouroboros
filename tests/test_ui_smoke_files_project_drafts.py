@@ -1544,7 +1544,7 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     location and the filter share the band under it, and the first folder starts right under those two rows. Where the
     row's controls do not fit (360 px, beside the window's ×) it scrolls sideways (the owner's accepted cost), so Paste (a copy waiting), Refresh and the
     switch are each reached in it and take a press there; a turned phone keeps the filter's node, words and focus;
-    Telegram's fullscreen row keeps its own placement; a file shown alone has no filter over it."""
+    under Telegram's own row the sheet keeps the same two rows; a file shown alone has no filter over it."""
     ui, engine = files_ui, files_ui["engine"]
     page = ui["new_page"](viewport={"width": 390, "height": 844}, has_touch=True)
     _files_gateway(page)
@@ -1626,9 +1626,8 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
         seen = page.evaluate(PHONE_ROWS)
         assert (seen["places"]["filter"], seen["focus"], seen["words"], seen["same"]) == (place, "files-search", "sam", True), seen
 
-    # Telegram's fullscreen row keeps its own placement: the location in the row, the filter and the switch at the
-    # list's head; leaving it gives the two rows back.
-    for mode, places in (("active", {**phone, "files-breadcrumb": "lead", "filter": "list", "switch": "list"}), ("expanded", phone)):
+    # Under Telegram's own row, whose fullscreen the sheet shares with nobody, the two rows stay as they are.
+    for mode, places in (("active", phone), ("expanded", phone)):
         page.evaluate("mode => { document.documentElement.dataset.telegramFullscreen = mode; window.dispatchEvent(new Event('ouro:host-chrome')); }", mode)
         page.evaluate(FRAMES)
         assert page.evaluate(PHONE_ROWS)["places"] == places, mode
