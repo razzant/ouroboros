@@ -50,13 +50,13 @@ from ouroboros.provider_models import (
     model_has_credentials_in_settings,
     parse_model_route,
 )
-from ouroboros.route_spec import ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL, RouteSpec
+from ouroboros.route_spec import ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL, RouteSpec, api_model_named_effort
 
-# The marker written beside the applied preset. Its ABSENCE is not authority to
-# apply anything (every pre-preset install lacks it too); the server-side
-# fresh-install latch is. Bumping this string marks a NEW preset generation.
+# Only the server's fresh-install check authorizes a preset. Older installs can lack this marker too.
 SUBSCRIPTION_PRESET_VERSION = "4"
 PRESET_MARKER_KEY = "OUROBOROS_SUBSCRIPTION_PRESET_VERSION"
+MAIN_WITHOUT_ROW = ("An agent row cannot use this Main route. "
+                    "Choose another Main model or set up reviewers yourself.")
 
 HARNESS_CLAUDE = "claude"
 HARNESS_CODEX = "codex"
@@ -108,8 +108,7 @@ _MODEL_ALIASES: Dict[str, Dict[str, Tuple[str, ...]]] = {
 
 @dataclass(frozen=True)
 class HarnessDiscovery:
-    """One connected harness and its eligible catalog: the discovered ids a preset seat may take (Codex: those
-    its subscription accounts list, ``gateway/onboarding.verified_harness_discoveries``)."""
+    """A program and the ids listed by its subscription accounts or its flat catalog."""
 
     harness_id: str
     model_ids: Tuple[str, ...] = ()
@@ -546,28 +545,20 @@ def main_without_row(doc: Mapping[str, Any]) -> bool:
         not own_lane_text(main, local) or bool(claudexor_engine(main, use_local=local)))
 
 
-def factory_review_rows(doc: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    """The factory review pool for THIS settings document, as catalog rows (pure).
+def factory_review_rows(doc: Mapping[str, Any], *, recovery: bool = False) -> List[Dict[str, Any]]:
+    """Build native, review-eligible factory rows for the document's Main (owner 4A).
 
-    The panel follows the Main the document runs (owner 4A), whatever other access sits beside
-    it: a reachable OpenRouter Main → OpenRouter's three ``OPENROUTER_REVIEW_DEFAULTS`` on Main's connection; a
-    reachable direct Main → its provider's ``DIRECT_PROVIDER_REVIEW_ROLES`` panel (one Main row;
-    MiniMax's Main, Light, Light), each seat in its ROLE's whole binding (a Light seat runs Light's,
-    never Main's by a shared model name; a blank or another provider's Light leaves the provider's
-    shipped Light standing in, plain); any other reachable Main (compatible, local, managed) → ONE
-    row of it, in its whole binding
-    (``role_route_binding``: ``(local)`` label, account pin, processing): copies of one model would
-    multiply every review's cost without a second opinion, so its one answer decides (quorum 1 of
-    1, recorded as ``single_reviewer_no_diversity``). With no configured access at all the shipped
-    OpenRouter Main keeps its panel (the defaults before any provider is chosen). A Main the
-    configured access cannot run — several direct keys and none chosen, or an explicit route
-    without access — mints nothing rather than a panel derived from another default; the read
-    seam names the setting. Every row is marked (``review_eligible``), ``minted_from:
-    factory_default``, reads natively (the catalog's default delivery), and carries a non-empty
-    effort: the document's ``OUROBOROS_EFFORT_REVIEW`` when it is on the scale, else ``high``
-    (Astra F7). Ids are the first free ``review-<n>`` against the document's own catalog. Nothing
-    is read from the process environment but GigaChat's launch token (access, no setting); task
-    actors are ``factory_actor_rows``, never a reviewer template.
+    OpenRouter uses its three defaults on Main's connection, even before setup.
+    With access configured but Main unreachable, mint nothing and let the read name the setting.
+    Direct providers normally use DIRECT_PROVIDER_REVIEW_ROLES (Main alone, or Main and two
+    Lights for MiniMax). Each role keeps its full binding even on a shared model. A blank or
+    other-provider Light uses the provider's shipped Light without overrides.
+
+    Recovery requires a reachable Main that fits a row. Outside OpenRouter it uses Main alone,
+    as compatible, local and managed routes normally do. Copies cost more for one opinion
+    (quorum one, ``single_reviewer_no_diversity``). Effort is a valid OUROBOROS_EFFORT_REVIEW
+    or high, omitted in recovery when the model id sets it. Each factory_default row takes the
+    first free review-<n> id. Only GigaChat's launch token supplies access from the environment.
     """
     from ouroboros.config import EFFORT_SCALE
     from ouroboros.provider_models import (
@@ -581,12 +572,22 @@ def factory_review_rows(doc: Mapping[str, Any]) -> List[Dict[str, Any]]:
     router_panel = list(OPENROUTER_REVIEW_DEFAULTS["triad"])
     bindings = {role: _row_binding(settings, role) for role in ("main", "light")}
     main = bindings["main"]["route"]["target_id"] if bindings["main"] else main
-    router_main = provider_for_model(main) == "openrouter"
+    provider = provider_for_model(main)
+    router_main = provider == "openrouter"
+    if recovery:
+        from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+
+        if not bindings["main"]:
+            if main_without_row(settings):
+                raise ValueError(MAIN_WITHOUT_ROW)
+            raise ValueError("Choose a Main model with access in this setup before using it for reviews.")
+        if provider != "claudexor" and model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=settings):
+            raise ValueError("A Main account pin requires a managed model source.")
     # The router panel runs on Main's connection: a named OpenRouter Main's key and routing pay for it.
     router_panel = [route_on_connection(model, "openrouter", parse_model_route(main).connection)
                     for model in router_panel] if router_main else router_panel
     if bindings["main"] and not router_main:
-        seats = compute_direct_review_seats(provider_for_model(main), main, light) or [("main", main)]
+        seats = [("main", main)] if recovery else compute_direct_review_seats(provider, main, light) or [("main", main)]
     else:  # a router Main reviews on the diverse router panel, never as twins of itself
         reachable = router_main and (bindings["main"] or not has_startup_ready_provider(settings))
         seats = [("", model) for model in router_panel] if reachable else []
@@ -603,7 +604,7 @@ def factory_review_rows(doc: Mapping[str, Any]) -> List[Dict[str, Any]]:
             "subagent_id": row_id,
             "recommended_use": _REVIEW_SEAT_RECOMMENDATION,
             "route": dict(binding["route"]) if binding else {"kind": ROUTE_KIND_API_MODEL, "target_id": model},
-            "effort": effort,
+            **({} if recovery and api_model_named_effort(model) else {"effort": effort}),
             **({"processing_preference": binding["processing_preference"]}
                if "processing_preference" in binding else {}),
             "review_eligible": True,
@@ -769,6 +770,8 @@ def compile_available_subagents(
         })
 
     if not actors:
+        if main_without_row(settings):
+            return None, ({"code": "main_without_row", "message": MAIN_WITHOUT_ROW},)
         return None, ({
             "code": "main_without_access",
             "message": ("Main (OUROBOROS_MODEL) has no access in this setup, and the Light model does not "
@@ -974,6 +977,7 @@ __all__ = [
     "HARNESS_CLAUDE",
     "HARNESS_CODEX",
     "HARNESS_CURSOR",
+    "MAIN_WITHOUT_ROW",
     "PRESET_HARNESSES",
     "PRESET_MARKER_KEY",
     "REVIEWER_PRESET_HARNESSES",

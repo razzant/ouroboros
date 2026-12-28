@@ -1022,19 +1022,22 @@ def test_the_runtime_block_names_the_range_and_whether_it_binds(monkeypatch, tmp
     assert json.loads(section.split("## Runtime context\n\n", 1)[1])["effort_range"]["binds"] is False
 
 
-def test_review_rows_on_a_named_main_keep_the_names_level(monkeypatch):
-    from ouroboros.gateway.onboarding import review_rows_on_main
+def test_skip_preserves_a_sessions_level_and_respects_the_model_named_level_on_main():
+    from ouroboros.gateway.onboarding import recovery_reviewers
 
     catalog = {"enabled": True, "items": [
         {"subagent_id": "r1", "recommended_use": "x", "review_eligible": True, "effort": "medium",
          "route": {"kind": "api_model", "target_id": "openai/gpt-5.6-sol"}},
         {"subagent_id": "r2", "recommended_use": "y", "review_eligible": True,
          "route": {"kind": "agent_session", "target_id": "cursor=grok-4.7-xhigh-fast"}}]}
-    plain = review_rows_on_main(catalog, {"OPENROUTER_API_KEY": "configured", "OUROBOROS_MODEL": "openai/gpt-5.6-sol"})
-    assert [row.get("effort") for row in plain["items"]] == ["medium", "xhigh"]
-    named = review_rows_on_main(catalog, {"CLAUDEXOR_MODELS_ENABLED": "true",
-                                          "OUROBOROS_MODEL": "claudexor::cursor=grok-4.7-max-fast"})
-    assert [row.get("effort") for row in named["items"]] == [None, None]
+    plain = recovery_reviewers(catalog, {"OPENROUTER_API_KEY": "configured", "OUROBOROS_MODEL": "openai/gpt-5.6-sol"})
+    assert plain["items"][0] == catalog["items"][0]
+    assert plain["items"][1]["route"] == catalog["items"][1]["route"]
+    assert not plain["items"][1].get("review_eligible")
+    main = "claudexor::cursor=grok-4.7-max-fast"
+    named = recovery_reviewers({**catalog, "items": catalog["items"][1:]}, {"OUROBOROS_MODEL": main})
+    reviewer, = [row for row in named["items"] if row.get("review_eligible")]
+    assert reviewer["route"]["target_id"] == main and "effort" not in reviewer
 
 
 # --- the gateway: the owner endpoint, the state field, the generic save ----------------------

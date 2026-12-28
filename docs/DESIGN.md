@@ -3528,17 +3528,16 @@ Review & start computes the skipped model and reviewer steps before showing
 Summary. An untouched role may take a proposal there; a role the owner keeps, a
 cleared one included, is never proposed over, and a kept Main without access
 holds up neither Accounts nor Review & start: Models and Start say what it still
-needs. After a failed automatic setup, an explicit recovery action prepares
-the reviewers. Its name says what it does (Skip agent defaults), never a result
-setup cannot know before the press; its note afterwards says what it did: it
-kept the reviewers of a saved agent list and otherwise chose the selected Main
-model for them, disclosed as one model for every review, not diversity. Summary
-shows the result before a separate Start saves it. For a session or a
-subscription model, a reviewer's row also names the computer it runs on and
-its subscription account (the pin, else Auto); a model paid by key or the
-local one names neither. Later manual edits stay authoritative. Completion
-without the automatic preset
-leaves later configuration to Settings. Summary leads with the first hour's choices, one row each in the rail's
+needs. If a program lists no usable models, one row under Subscriptions and
+wherever the team appears names each cause with its programs, Try again first,
+then Continue without them by name when possible, technical reasons under
+Details. A refused Start shows the same choice. A second row names omissions
+through Summary and lets the owner undo them. Skip agent defaults on Summary
+covers every program. Both choices keep sign-ins, say whose Reviewer marks
+were removed from an edited list and reveal the resulting assignments before
+a separate Start. Later edits stand. A session or subscription reviewer's row
+names the computer and account (pin or Auto). Key and local rows name neither.
+Summary leads with the first hour's choices, one row each in the rail's
 order: connections, Main by source and model (a pinned account too), Access, Consciousness where offered, Skills with
 Change, the limits; where a first state is to come its copy says Start also begins the first conversation. One
 «Models, agents and reviewers» disclosure names exactly the assignments the one atomic Finish saves, each role

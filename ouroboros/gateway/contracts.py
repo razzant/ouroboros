@@ -852,7 +852,7 @@ class StateResponse(WorkStateFields, ComputersFields):
 
 
 from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
-    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingSubagentsPreviewResponse, RetainedTier,
+    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingProgramFailure, OnboardingSubagentsPreviewResponse, RetainedTier,
     ServedUiState, SettingsNetworkMeta, SettingsPolicyAxis, SettingsPolicyState, SettingsReceipt, SettingsRestartState,
     SettingsTiming,
 )
@@ -1403,12 +1403,14 @@ class LogTailResponse(TypedDict, total=False):
     error: str
 
 
-class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding/subagents/preview accepts this same draft and declarations and returns an editable actor list without saving it.
-    """Setup draft and choices; subscriptionsConnected requests a live account read, and the server re-proves fresh install."""
+class OnboardingCompleteRequest(TypedDict, total=False):
+    """Setup draft shared with Preview. Start rechecks eligibility and any requested live subscriptions."""
     role_tiers_if_unchanged: str  # the bootstrap's tier token: Start refuses 409 tiers_changed_elsewhere once it moved; the role map is then sent only as a choice
     connections_if_unchanged: str  # with OUROBOROS_CONNECTIONS: bootstrap's read token, stale draft gets 409
-    subscriptionsConnected: bool
+    subscriptionsConnected: bool  # at least one subscription is expected after individual omissions
     skipSubscriptionPresets: bool
+    skipSubscriptionPresetsFor: List[str]  # distinct program ids from the refusal, leaving their accounts signed in
+    generatedSubagents: bool  # Start only, for a posted untouched proposal. Check its session targets again.
     OUROBOROS_SUBAGENTS: Dict[str, Any]
     allow_empty_review_pool: bool  # confirms saving agents that leave no review row
     starter_skills: List[str]  # catalog ids installed once after completion; absent: the default starter list
@@ -1472,15 +1474,16 @@ class SettingsPostCommitFailureResponse(SettingsReceipt):
 
 
 class OnboardingPresetFailureResponse(TypedDict):
-    """503: the connected agent accounts could not be verified, so
-    NOTHING was persisted. ``can_skip`` tells the wizard the secondary
-    "finish without agent defaults" action will succeed."""
+    """Preview or Start 503, nothing saved. Only a verified roster can identify individual program failures."""
 
     error: str
     code: str
     detail: str
     can_skip: bool
     saved: bool
+    programs: NotRequired[List[OnboardingProgramFailure]]
+    can_exclude: NotRequired[bool]  # remaining programs or the chosen Main can supply agents
+    diagnostics: NotRequired[List[Dict[str, Any]]]  # Preview
 
 
 # Human/test-visible contract index; routers own executable Route objects.
@@ -1540,7 +1543,7 @@ __all__ = [
     "OwnerSkillPresenceRuntimeRequest", "OwnerSkillPresenceRuntimeResponse",
     "OnboardingCompleteRequest", "OnboardingCompleteResponse", "OnboardingAttemptResponse",
     "OnboardingSubagentsPreviewResponse",
-    "OnboardingPresetFailureResponse",
+    "OnboardingPresetFailureResponse", "OnboardingProgramFailure",
     "OnboardingPresetProjection",
     "SettingsPostCommitFailureResponse",
     "SkillGrantResponse", "SkillDeleteResponse",

@@ -58,6 +58,14 @@ class SetupStep(TypedDict):
     footer: str
 
 
+class OnboardingProgramFailure(TypedDict):
+    """A verified subscription whose agent models cannot fill a required seat."""
+
+    harness: str
+    reason: Literal["empty", "unreadable", "incompatible"]
+    detail: str
+
+
 class OnboardingSubagentsPreviewResponse(TypedDict):
     """Read-only canonical actor draft returned to Settings/onboarding."""
 
@@ -1198,6 +1206,7 @@ __all__ = [
     "SetupModelSlot", "SetupModeChoice",
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
     "SetupLocalPreset", "RetainedTier", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
+    "OnboardingProgramFailure",
     "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
     "SettingsReadResponse", "MainMemoryBudgetResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",
