@@ -38,7 +38,8 @@ from ouroboros.secret_masking import MaskingFailed
 from . import common as c
 from .claude_turns import (
     _advance, _after_note, _answers, _assistant_groups, _block, _calls, _closes, _compact_summary, _engine_error,
-    _fragment, _id, _input, _matched_result, _message, _node, _parts, _program_prompt, _prompt_id, _result_of,
+    _fragment, _id, _input, _matched_result, _message, _node, _parts, _program_prompt, _program_source,
+    _prompt_id, _result_of,
 )
 
 PROGRAM = "claude_code"
@@ -723,6 +724,9 @@ def _track_answer(mark: dict, row: dict, at: int = 0, line: Optional[bytes] = No
         if answer.get("terminal") or answer.get("calls"):
             return False
         answer = {}
+    elif (block["full"] and (source := _program_source(row, mark.get("session_id"), answer))
+          and source[1] == mark.get("chain")):
+        tip = parent  # Follow the named link without changing this message's prompt.
     elif parent != answer.get("leaf") and not (tip and parent == tip):
         return False
     linked = bool(tip and parent and parent in (tip, answer.get("leaf")) and block["id"]
@@ -797,9 +801,11 @@ def _look_back(handle, end: int, mark: dict) -> bool:
                     return False
             else:
                 _follow(check, part)
-        if not (last := check.get("answer")) or last["leaf"] != mark["answer"].get("leaf") or last.get("calls"):
+        if not (last := check.get("answer")) or last["leaf"] != mark["answer"].get("leaf"):
             return False
         _record_prompt(mark, check["prompt_id"])
+        if last.get("calls"):
+            return False  # A proven separate start still counts for timing, even without a returnable reply.
         mark["answer"] = {**mark["answer"], "full": False}
     return True
 

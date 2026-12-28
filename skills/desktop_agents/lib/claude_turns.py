@@ -168,12 +168,21 @@ def _after_note(row: dict, sid: Optional[str], final: dict, prompt: Optional[str
     return final
 
 
-def _program_prompt(row: dict, sid: Optional[str], final: dict) -> Optional[str]:
-    """Only a distinct message descending from the program's note proves it began another turn."""
+def _program_source(row: dict, sid: Optional[str], final: dict) -> Optional[tuple[str, list]]:
+    """A child may name the program note itself or the last linked record after it.
+    Return the pending prompt and its chain so readers can check that neither has been superseded."""
     note = final.get("program")
     if (note and final.get("stopped") and row.get("parentUuid") in note[1:] and _node(row, sid)
-            and not _engine_error(row) and (block := _block(row, final)) and block["id"] != final["id"]):
-        return _prompt_id(row, note[0]) or None
+            and not _engine_error(row)):
+        return note[0], [note[2], None]
+    return None
+
+
+def _program_prompt(row: dict, sid: Optional[str], final: dict) -> Optional[str]:
+    """Only a distinct message descending from the program's note proves it began another turn."""
+    source = _program_source(row, sid, final)
+    if source and (block := _block(row, final)) and block["id"] != final["id"]:
+        return _prompt_id(row, source[0]) or None
     return None
 
 
@@ -236,6 +245,9 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
             mid = _id(_message(row).get("id"))
             ended = closed or final.get("stopped")
             yield group, whole and bool(block or ended and (gap or mid and mid != final["id"]))
+            if (whole and block and block["full"] and pending and pending[1] == chain
+                    and pending == _program_source(row, group[-1].get("sessionId"), final)):
+                pending = pending[0], [row["parentUuid"], None]
             group, final, calls = [], {}, {}
         if gap or (assistant and not block):
             if not gap:
