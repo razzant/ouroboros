@@ -450,10 +450,12 @@ test('the index paints its palette before the first frame and defers the librari
     const library = (name) => ({ src: `/static/${name}`, defer: true, async: false, module: false });
     assert.deepEqual(scripts, [
         { src: '/static/theme.js', defer: false, async: false, module: false },
+        { src: '/static/early_looks.js', defer: false, async: false, module: false },
         ...['chart.umd.min.js', 'purify.min.js', 'marked.min.js', 'highlight.min.js', 'vendor/katex/katex.min.js',
             'vendor/katex/contrib/auto-render.min.js'].map(library),
         { src: '/static/app.js', defer: false, async: false, module: true },
     ]);
+    assert.ok(index.indexOf('early_looks.js') > index.lastIndexOf('rel="stylesheet"'), 'a skill\'s look comes after the core\'s styles');
 });
 
 /* The desktop caption follows the painted palette through the window's own bridge. */

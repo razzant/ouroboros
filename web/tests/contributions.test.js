@@ -59,6 +59,24 @@ test('an unchanged projection notifies nobody; the first read always does, even 
     assert.equal(changes, 1);
 });
 
+test('a failed boot reports its outcome once, after any overlapping read, without publishing an empty snapshot', async () => {
+    const first = deferred(), retry = deferred();
+    const store = createContributionsStore({ client: client([first, retry, new Error('still offline'), {}]) });
+    const seen = [];
+    store.onChange(() => seen.push(store.status()));
+    const boot = store.refresh();
+    assert.equal(store.refresh(), boot);
+    first.reject(new Error('offline'));
+    await tick();
+    assert.deepEqual(seen, []);
+    retry.reject(new Error('offline again'));
+    assert.equal(await boot, false);
+    assert.equal(await store.refresh(), false);
+    assert.deepEqual(seen, [{ loaded: false, error: 'offline again' }]);
+    assert.equal(await store.refresh(), true);
+    assert.deepEqual(seen[1], { loaded: true, error: '' });
+});
+
 test('placements follow the owner order, leave out hidden and faulted items; providers keep an off one with its reason', async () => {
     const host = item('voice:tts', { provides: 'tts', runtime: 'client', render: { kind: 'host', url: '/api/extensions/voice/ui/r1/ui/tts.js' } });
     const store = createContributionsStore({ client: client([{

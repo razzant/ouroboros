@@ -107,7 +107,7 @@ function moduleFiles() {
 // Classic scripts of our own, loaded by a plain <script> tag or inlined into a standalone page
 // (ouroboros/standalone_page.py). Their own names live inside IIFEs; what they read of
 // the page's globals is the platform's.
-const CLASSIC_SCRIPTS = ['theme.js'];
+const CLASSIC_SCRIPTS = ['theme.js', 'early_looks.js'];
 
 // --- scope analysis -------------------------------------------------------
 
