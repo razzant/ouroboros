@@ -3401,6 +3401,24 @@ def _claude_at_send(cc, root, mark):
             "letter_sha256": mark["letter_sha256"]}
 
 
+@pytest.mark.parametrize("root, next_id, visible", [
+    ("our-input", "next", True), ("our-input", "first-prompt", False), ("other", "next", False),
+])
+def test_claude_history_keeps_the_prompt_over_compaction_before_the_first_block(
+        skill, tmp_path, monkeypatch, root, next_id, visible):
+    cc, log, _ = _claude_linked_log(skill, tmp_path, monkeypatch)
+    first, last = _claude_short_answer()
+    _append_peer_rows(log, _claude_our_peer_user(), *_claude_compaction(root, "before"),
+                      _claude_linked("system", "info", "before-summary", subtype="informational"),
+                      {**first, "parentUuid": "info"}, last)
+    before = log.stat().st_size
+    _append_peer_rows(log, _claude_peer_media("image", parentUuid="final-1", promptId=next_id))
+    for end in (None, before):
+        assert _claude_shown(cc.read(SID, last_n=20, before=end)) == ["Done: [masked]." if visible else None]
+    preview = cc._preview(log, SID) or ""
+    assert (preview == "Done: [masked].") == visible and "synthetic-" not in preview
+
+
 @pytest.mark.parametrize("large", [False, True])
 @pytest.mark.parametrize(("prompt", "stopped", "separate"), [
     ("first-prompt", True, False), ("earlier", False, False), ("earlier", True, True),
@@ -3442,6 +3460,33 @@ def test_claude_at_send_a_note_cannot_rename_the_active_input(skill, tmp_path, m
     state, reply, mark = cc.progress(mark, PEER_CORR)
     assert (state, reply, mark["turn_effect"]) == (
         ("ambiguous", None, "unknown") if prompt == "first-prompt" else ("replied", "Done: [masked].", "separate"))
+
+
+@pytest.mark.parametrize("prompt", ["earlier", None, "new"])
+def test_claude_a_take_waits_for_the_first_prompt_id_even_across_an_upgrade(skill, tmp_path, monkeypatch, prompt):
+    cc, log, mark = _claude_linked_log(skill, tmp_path, monkeypatch)
+    _append_peer_rows(log, _claude_peer_user("Earlier.", uuid="initial", promptId="earlier"))
+    mark = {**_claude_at_send(cc, tmp_path, mark), "pre_send_state": "busy"}
+    record = {"program": "claude_code", "delivery": skill.common.SEND_NOW}
+    _append_peer_rows(log, {**_claude_our_peer_user(), "promptId": None})
+    state, reply, taken = cc.progress(mark, PEER_CORR)
+    assert (state, reply, taken["took"], taken["turn_effect"]) == ("running", None, True, "unknown")
+    assert not skill.common.missed_now(record, mark=taken, wait_ended=True)
+
+    step = _claude_linked_block("step-0", "our-input", {"type": "thinking"})
+    _append_peer_rows(log, {**step, "promptId": prompt})
+    old = _claude_116_watch(cc, tmp_path, mark)
+    answer = {"id": "step", "leaf": "step-0", "index": 0, "request": "request-step",
+              "terminal": False, "peer_linked": True, "parts": []}
+    old.update(seen=True, took=True, turn_effect="separate", pre_send_state="busy", prompt_id=None,
+               peer_input_uuid="our-input", answer=answer)
+    _append_peer_rows(log, _claude_linked_block("final-0", "step-0", "Done.", "end_turn"),
+                      _claude_stop_record("final-0"))
+    for start in (mark, taken, old):
+        state, reply, found = cc.progress(json.loads(json.dumps(start)), PEER_CORR)
+        assert found["took"] and (state, reply, found["turn_effect"]) == (
+            ("replied", "Done.", "separate") if prompt == "new" else ("ambiguous", None, "unknown"))
+        assert skill.common.missed_now(record, mark=found) == (prompt == "new")
 
 
 @pytest.mark.parametrize("large", ["image", "note", "clipped"])
@@ -3590,6 +3635,9 @@ def test_claude_only_the_exact_quiet_stop_record_ends_a_turn_by_itself(
 
 @pytest.mark.parametrize(("hook", "later", "expected", "shown"), [
     ({"hasOutput": True}, [_claude_stop_record("final-1", "sibling")], ("running", None), [None]),
+    ({}, [_claude_stop_record("final-1", "sibling", hasOutput=True)], ("running", None), [None]),
+    ({}, [_claude_stop_record("final-1", "sibling", hasOutput=True), _claude_next_prompt("final-1")],
+     ("replied", "Done: [masked]."), ["Done: [masked]."]),
     ({}, [_claude_linked("user", "note", "stop-record", isMeta=True, promptId="next-prompt"),
           _claude_linked_block("final-2", "note", " More.", "end_turn")], ("running", None), [None]),
     ({}, [_claude_compact_summary(promptId="next-prompt"),
@@ -3620,6 +3668,27 @@ def test_claude_rows_after_a_stop_record_can_show_that_the_turn_went_on(
                       *later)
     assert cc.progress(mark, PEER_CORR)[:2] == expected
     assert _claude_shown(cc.read(SID, last_n=20)) == shown
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize(("parent", "child", "expected"), [
+    ("stop-record", "notice", ("replied", "Done: [masked].")),
+    ("unrelated", "notice", ("ambiguous", None)),
+    ("stop-record", "unrelated", ("ambiguous", None)),
+])
+def test_claude_a_linked_program_turn_preserves_the_stopped_reply(
+        skill, tmp_path, monkeypatch, parent, child, expected, split):
+    cc, log, mark = _claude_linked_log(skill, tmp_path, monkeypatch)
+    note = _claude_linked("user", "notice", parent, isMeta=True, promptId="program",
+                          message={"role": "user", "content": "System update."})
+    _append_peer_rows(log, _claude_our_peer_user(), *_claude_short_answer(), _claude_stop_record("final-1"), note)
+    edge = log.stat().st_size
+    _append_peer_rows(log, _claude_linked_block("program-0", child, "Other reply.", "end_turn"))
+    if split:
+        monkeypatch.setattr(cc, "_WINDOW", edge - mark["offset"])
+        state, reply, mark = cc.progress(mark, PEER_CORR)
+        assert (state, reply, mark["offset"]) == ("running", None, edge)
+    assert cc.progress(json.loads(json.dumps(mark)), PEER_CORR)[:2] == expected
 
 
 @pytest.mark.parametrize("later", [
@@ -3706,6 +3775,9 @@ def test_claude_a_stop_record_also_ends_the_turn_of_a_letter_before_ours(
     ("earlier-prompt", None, [_claude_stop_record("early-0"),
                               _claude_linked_block("early-1", "early-0", " Still going.", "end_turn")]),
     ("earlier-prompt", None, [_claude_last_prompt("early-0")]),
+    *(("earlier-prompt", None, [_claude_stop_record("early-0", hasOutput=first),
+                                _claude_stop_record("early-0", "sibling", hasOutput=not first)])
+      for first in (True, False)),
     (None, "stop-record", [_claude_stop_record("early-0", hasOutput=True)]),
     (None, None, [_claude_stop_record("early-0", hasOutput=True), _claude_stop_record("early-0", "sibling")]),
 ])
@@ -3725,10 +3797,11 @@ def test_claude_a_rivals_stop_preserves_its_prompt_and_can_be_superseded(
     assert (state, reply, mark["took"], mark["turn_effect"]) == ("ambiguous", None, True, "unknown")
 
 
-@pytest.mark.parametrize(("middle", "terminal"), [
-    ([], "early-0"), ([], "ask-1"), ([_claude_human_queue("choice")], "early-0"),
+@pytest.mark.parametrize(("middle", "terminal", "sent_after_question"), [
+    ([], "early-0", False), ([], "ask-1", False), ([], "ask-1", True),
+    ([_claude_human_queue("choice")], "early-0", False),
     ([_claude_linked_call("ask-1", "choice"), {**_claude_linked_result("result", "ask-1"), "promptId": None},
-      _claude_human_queue("result")], "ask-2"),
+      _claude_human_queue("result")], "ask-2", False),
 ])
 @pytest.mark.parametrize(("prompt", "card", "block", "proven"), [
     ("first-prompt", None, None, False),  # an answer without an id still belongs to the question's prompt
@@ -3738,7 +3811,7 @@ def test_claude_a_rivals_stop_preserves_its_prompt_and_can_be_superseded(
     ("first-prompt", None, "earlier", False),
 ])
 def test_claude_a_card_answer_keeps_the_rivals_prompt_across_a_stop(
-        skill, tmp_path, monkeypatch, prompt, card, block, proven, middle, terminal):
+        skill, tmp_path, monkeypatch, prompt, card, block, proven, middle, terminal, sent_after_question):
     cc, log, mark = _claude_linked_log(skill, tmp_path, monkeypatch)
     answer = _claude_peer_card_answer(uuid="choice", parentUuid="ask-0", sourceToolAssistantUUID="ask-0")
     ask = {"type": "tool_use", "id": "toolu_1", "name": "AskUserQuestion",
@@ -3746,7 +3819,10 @@ def test_claude_a_card_answer_keeps_the_rivals_prompt_across_a_stop(
     if card:
         answer["promptId"] = card
     _append_peer_rows(log, _claude_peer_user("Earlier.", uuid="early-input", promptId=prompt),
-                      _claude_linked_block("ask-0", "early-input", ask), answer, *middle)
+                      _claude_linked_block("ask-0", "early-input", ask))
+    if sent_after_question:
+        mark = _claude_at_send(cc, tmp_path, mark)
+    _append_peer_rows(log, answer, *middle)
     if middle or terminal == "ask-1":
         state, reply, mark = cc.progress(mark, PEER_CORR)
         assert (state, reply) == ("queued", None)
@@ -3798,16 +3874,19 @@ def test_claude_a_new_input_can_finish_after_cancelled_work_or_a_queue_between_t
 
 
 @pytest.mark.parametrize("origin", [{"kind": "human"}, {"kind": "peer", "body": "Also this."}])
+@pytest.mark.parametrize("at_send", [False, True])
 @pytest.mark.parametrize("stopped", [False, True])
 @pytest.mark.parametrize("native", [False, True])
 def test_claude_queued_input_before_our_letter_competes_but_cannot_hide_native_steering(
-        skill, tmp_path, monkeypatch, origin, stopped, native):
+        skill, tmp_path, monkeypatch, origin, at_send, stopped, native):
     cc, log, mark = _claude_linked_log(skill, tmp_path, monkeypatch)
     if stopped:
         _append_peer_rows(log, _claude_peer_user("Earlier.", uuid="early-input", promptId="earlier"),
                           _claude_linked_block("early-0", "early-input", "Earlier answer.", "end_turn"),
                           _claude_stop_record("early-0"))
     _append_peer_rows(log, _claude_peer_attachment(origin=origin, prompt="Also this."))
+    if at_send:
+        mark = _claude_at_send(cc, tmp_path, mark)
     state, reply, mark = cc.progress(mark, PEER_CORR)
     assert (state, reply) == ("queued", None)
     letter = [_claude_peer_attachment(), _claude_peer_absorption()] if native else [_claude_our_peer_user()]
@@ -3815,6 +3894,21 @@ def test_claude_queued_input_before_our_letter_competes_but_cannot_hide_native_s
     state, reply, mark = cc.progress(json.loads(json.dumps(mark)), PEER_CORR)
     assert (state, reply, mark["took"], mark["turn_effect"]) == (
         ("steered", None, True, "steered") if native else ("ambiguous", None, True, "unknown"))
+
+
+@pytest.mark.parametrize(("prompt", "ended"), [(None, False), ("earlier", False), ("earlier", True)])
+def test_claude_a_peer_input_before_send_still_needs_its_end(skill, tmp_path, monkeypatch, prompt, ended):
+    cc, log, mark = _claude_linked_log(skill, tmp_path, monkeypatch)
+    _append_peer_rows(log, {**_claude_rival_peer_user("Another letter.", uuid="peer"), "promptId": prompt})
+    if ended:
+        _append_peer_rows(log, _claude_linked_block("early-0", "peer", "Earlier.", "end_turn"),
+                          _claude_stop_record("early-0"))
+    mark = _claude_at_send(cc, tmp_path, mark)
+    _append_peer_rows(log, _claude_our_peer_user(), *_claude_short_answer(),
+                      _claude_stop_record("final-1", "our-stop"))
+    state, reply, mark = cc.progress(mark, PEER_CORR)
+    assert mark["took"] and (state, reply, mark["turn_effect"]) == (
+        ("replied", "Done: [masked].", "separate") if ended else ("ambiguous", None, "unknown"))
 
 
 @pytest.mark.parametrize(("mode", "prompt", "shown"), [
@@ -3854,6 +3948,8 @@ def test_claude_a_queue_names_the_next_message_without_renaming_an_open_one(skil
     ("step-0", "result-0", "first-prompt", "queued", "Done: [masked]."),
     ("step-0", "result-0", None, "first-prompt", None),
     ("step-0", "queued", None, "first-prompt", "Done: [masked]."),
+    (None, "result-0", None, "queued", "Done: [masked]."),
+    (None, "queued", None, "first-prompt", "Done: [masked]."),
     ("unrelated", "result-0", "first-prompt", "queued", None),
 ])
 def test_claude_history_a_result_after_a_queue_belongs_to_its_own_call(
@@ -3868,6 +3964,23 @@ def test_claude_history_a_result_after_a_queue_belongs_to_its_own_call(
     for end in (None, before):
         assert _claude_shown(cc.read(SID, last_n=20, before=end)) == [shown]
     assert cc._preview(log, SID) == (shown or "Also this.")
+
+
+@pytest.mark.parametrize("missing", [None, "sourceToolAssistantUUID", "uuid"])
+def test_claude_a_clipped_or_unmatched_result_never_inherits_the_queue_prompt(skill, tmp_path, monkeypatch, missing):
+    cc, log, _ = _claude_linked_log(skill, tmp_path, monkeypatch)
+    result = dict(CLAUDE_RESULT)
+    del result["promptId"]
+    if missing:
+        del result[missing]
+    _append_peer_rows(log, _claude_our_peer_user(), CLAUDE_CALL, {"type": "metadata", "data": "_" * 200_000},
+                      _claude_human_queue("step-0", promptId="queued"), result,
+                      _claude_linked_block("final-0", "result-0", "Reply: synthetic-", "end_turn"))
+    before = log.stat().st_size
+    _append_peer_rows(log, _claude_peer_media("image", parentUuid="final-0", promptId="first-prompt"))
+    for end in (None, before):
+        assert _claude_shown(cc.read(SID, last_n=20, before=end)) == [None]
+    assert cc._preview(log, SID) == "Also this."
 
 
 @pytest.mark.parametrize(("queue_parent", "block_parent", "separate"), [

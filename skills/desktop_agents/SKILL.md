@@ -95,8 +95,10 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   the end even in a quiet chat (format observed with Claude Code 2.1.358, December 2026). Otherwise
   any answer with a message ID needs a distinct, linked next input. Closing the chat or a
   `last-prompt` record alone won't do. The watch expires after 24 hours. A watch started before 1.1.7
-  may lack the link to a tool call and end as ambiguous after upgrade. History and previews withhold
-  incomplete messages to mask their parts together. The log must be append-only: the watcher rechecks
+  may lack the link to a tool call and end as ambiguous after upgrade. If the last 4 MB before
+  sending omit the earlier input and show no clear end, the watcher can also withhold the reply.
+  History and previews withhold incomplete text to mask all its parts together. The watcher assumes
+  an append-only log. It rechecks
   answer text and the read boundary, not every earlier link. Without a confirmed end, even history
   can show a gap until the next question in that chat. If timing matters, say which answer is
   unconfirmed; the text may already be visible in Claude Code. Recheck the same reference after

@@ -144,23 +144,46 @@ def _block(row: dict, last: dict) -> Optional[dict]:
             "full": bool(ref and index is not None and (not before or before.get("full")))}
 
 
+def _after_note(row: dict, sid: Optional[str], final: dict, prompt: Optional[str], tip: Optional[str]) -> dict:
+    """A quiet Stop is provisional. Every summary on this same leaf must agree, in either order.
+    A continuation gets a fresh block and a linked next input can prove the boundary independently."""
+    leaf = final.get("leaf")
+    if not (_id(leaf) and final.get("terminal") and final.get("full")) or prompt == "":
+        return final
+    if (row.get("type") == "system" and row.get("subtype") == "stop_hook_summary"
+            and row.get("parentUuid") == leaf and _node(row, sid)):
+        hooks = row.get("hookCount")
+        quiet = (row.get("stopReason") == "" and row.get("preventedContinuation") is False
+                 and row.get("hasOutput") is False and type(hooks) is int and hooks > 0
+                 and all(row.get(key) == [] for key in (
+                     "hookErrors", "failedHookErrorIndexes", "hookAdditionalContext")))
+        return {**final, "stopped": final.get("stopped", tip == leaf) and quiet}
+    if (final.get("stopped") and prompt and row.get("type") == "user" and _note(row, sid, tip)
+            and (incoming := _prompt_id(row)) and incoming != prompt):
+        return {**final, "program": [row["uuid"], incoming]}
+    return final
+
+
+def _program_prompt(row: dict, sid: Optional[str], final: dict) -> Optional[str]:
+    """Only a distinct message descending from the program's note proves it began another turn."""
+    note = final.get("program")
+    if (note and final.get("stopped") and row.get("parentUuid") == note[0] and _node(row, sid)
+            and not _engine_error(row) and (block := _block(row, final)) and block["id"] != final["id"]):
+        return _prompt_id(row, note[1]) or None
+    return None
+
+
 def _closes(row: dict, sid: Optional[str], final: dict, prompt_id: Optional[str], new_input: bool,
             tip: Optional[str], *, gap: bool = False) -> bool:
     """A last-prompt can name any block. Only the old, self-contained form can end there. After a rival_gap
     or a clipped history read, a new id could still name the missing input. Even a direct parent needs two
     known, different prompt ids unless a clean Stop already proved the end."""
-    leaf, parent, hooks = final.get("leaf"), row.get("parentUuid"), row.get("hookCount")
+    leaf, parent = final.get("leaf"), row.get("parentUuid")
     if not (_id(leaf) and final.get("terminal")) or (prompt_id is not None and not _id(prompt_id)):
         return False
     if row.get("type") == "last-prompt":
         return ("id" in final and final["id"] is None and row.get("leafUuid") == leaf
                 and (not sid or row.get("sessionId") == sid))
-    if row.get("type") == "system":
-        return bool(final.get("full") and parent == leaf == tip and _node(row, sid)
-                    and row.get("subtype") == "stop_hook_summary" and row.get("stopReason") == ""
-                    and row.get("preventedContinuation") is False and row.get("hasOutput") is False
-                    and type(hooks) is int and hooks > 0 and all(row.get(key) == [] for key in (
-                        "hookErrors", "failedHookErrorIndexes", "hookAdditionalContext")))
     if not new_input or (sid and row.get("sessionId") != sid):
         return False
     incoming = _prompt_id(row)
@@ -181,9 +204,10 @@ def _result_of(row: dict) -> Optional[str]:
     return call if isinstance(call, str) else None
 
 
-def _calls(row: dict) -> dict:
+def _calls(row: dict, name: Optional[str] = None) -> dict:
     return {part["id"]: row["uuid"] for part in _parts(row)
-            if part.get("type") == "tool_use" and isinstance(part.get("id"), str)}
+            if part.get("type") == "tool_use" and isinstance(part.get("id"), str)
+            and (name is None or part.get("name") == name)}
 
 
 def _matched_result(row: dict, sid: Optional[str], calls: dict) -> Optional[str]:
@@ -206,7 +230,8 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
         block = _block(row, final) if assistant else None
         if group and (gap or assistant and (not block or block["id"] != final["id"])):
             mid = _id(_message(row).get("id"))
-            yield group, whole and bool(block or closed and (gap or mid and mid != final["id"]))
+            ended = closed or final.get("stopped")
+            yield group, whole and bool(block or ended and (gap or mid and mid != final["id"]))
             group, final, calls = [], {}, {}
         if gap or (assistant and not block):
             if not gap:
@@ -220,8 +245,10 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
                 whole = block["index"] == 0 or left_whole
                 # A call's result and a queued input can both have children. Follow the parent that was named.
                 parent, source = row.get("parentUuid"), chain[0]
-                if pending and (not source or source != parent or pending[1] == parent):
-                    prompt, source = pending
+                if pending and (not source or source != parent or pending[1][0] == parent):
+                    prompt, source = pending[0], pending[1][0]
+                    if source and parent != source:
+                        prompt = None  # a missing result id cannot make this a child of the queue
                 pending = None
                 if row.get("promptId") is not None and not (source and parent == source):
                     prompt = None
@@ -236,18 +263,33 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
             incoming = _input(row)
             if group:
                 sid = group[-1].get("sessionId")
-                if caught_up or row.get("type") != "system":
-                    closed = closed or _closes(row, sid, final, prompt, incoming == "prompt", chain[0])
+                if caught_up:
+                    final = _after_note(row, sid, final, prompt, chain[0])
+                closed = closed or _closes(row, sid, final, prompt, incoming == "prompt", chain[0])
                 chain = _advance(chain, row, sid, prompt, final["terminal"])
             meta = not incoming and row.get("type") == "user" and row.get("isMeta") is True and _prompt_id(row)
             if incoming in ("prompt", "queued") or meta:  # may name the next message, never rename this one
-                pending = _prompt_id(row), row.get("uuid")
+                pending = _prompt_id(row), [row.get("uuid"), None]
             elif incoming or _result_of(row):
-                prompt = _prompt_id(row, prompt)
                 if group and (call := _matched_result(row, sid, calls)):
                     del calls[call]
+                    prompt = _prompt_id(row, prompt)
                     chain = [row["uuid"], None]
+                elif pending and (result := _result_of(row)):
+                    # An unverified result cannot borrow a queued input's prompt, even if its call
+                    # lies before the window. Keep the queue available for its own direct child.
+                    parent = row.get("parentUuid")
+                    sources = (row.get("sourceToolAssistantUUID"), calls.get(result))
+                    prompt = _prompt_id(row) if all(s in (None, parent) for s in sources) else ""
+                    chain = [row.get("uuid"), None]
+                    if not pending[1][0]:
+                        pending = None  # no direct child can prove it belongs to an unidentified queue
                 else:
-                    pending = (_prompt_id(row, pending[0]) if pending else prompt), row.get("uuid")
+                    prompt = _prompt_id(row, prompt)
+                    pending = (_prompt_id(row, pending[0]) if pending else prompt), [row.get("uuid"), None]
+            elif pending:
+                # The first block can hang off a summary, before the group has a chain of its own.
+                pid, links = pending
+                pending = pid, _advance(links, row, row.get("sessionId"), pid, False)
     if group:
-        yield group, whole and closed
+        yield group, whole and bool(closed or final.get("stopped"))

@@ -37,8 +37,8 @@ from ouroboros.secret_masking import MaskingFailed
 
 from . import common as c
 from .claude_turns import (
-    _advance, _answers, _assistant_groups, _block, _calls, _closes, _compact_summary, _engine_error, _fragment,
-    _id, _input, _matched_result, _message, _node, _parts, _prompt_id, _result_of,
+    _advance, _after_note, _answers, _assistant_groups, _block, _calls, _closes, _compact_summary, _engine_error,
+    _fragment, _id, _input, _matched_result, _message, _node, _parts, _program_prompt, _prompt_id, _result_of,
 )
 
 PROGRAM = "claude_code"
@@ -617,12 +617,22 @@ def _rival_end(mark: dict) -> tuple[dict, list]:
 
 def _separate(mark: dict, row: dict) -> bool:
     sid = mark.get("session_id")
-    if (sid and sid != row.get("sessionId")) or _excluded(mark, _prompt_id(row)):
+    incoming = _prompt_id(row)
+    if (sid and sid != row.get("sessionId")) or incoming == "" or _excluded(mark, incoming):
         return False
-    if not _has_rival(mark):
-        return True
     final, chain = _rival_end(mark)
-    return _closes(row, sid, final, mark.get("peer_rival"), True, chain[0], gap=bool(mark.get("rival_gap")))
+    if not _has_rival(mark) and final.get("stopped") is not False:
+        return True
+    prompt = mark.get("peer_rival", mark.get("prior_prompt"))
+    return _closes(row, sid, final, prompt, True, chain[0], gap=bool(mark.get("rival_gap")))
+
+
+def _record_prompt(mark: dict, prompt: Optional[str]) -> None:
+    """The exact peer row proves a take. Until we can compare a known earlier prompt,
+    calling the take separate would permanently report a miss in a busy chat."""
+    mark["prompt_id"] = prompt
+    if mark.get("session_id") and not mark.get("peer_absorption"):
+        mark["turn_effect"] = "unknown" if prompt is None and mark.get("prior_prompt") else "separate"
 
 
 def _earlier(mark: dict, row: dict, incoming: str) -> None:
@@ -643,15 +653,21 @@ def _earlier(mark: dict, row: dict, incoming: str) -> None:
         elif (prior and incoming == "queued" and prompt and row.get("promptId") is None
               and chain[0] and parent == chain[0] and (node := _node(row, sid))):
             mark["rival_pending"] = [node, prompt]  # the next block must also name this queue
-        mark.update(peer_rival=_prompt_id(row, None if fresh or prior else prompt), rival_gap=False,
+        linked_card = incoming == "card" and _matched_result(row, sid, final.get("questions", {}))
+        previous = prompt if not fresh and (not prior or linked_card) else None
+        mark.update(peer_rival=_prompt_id(row, previous), rival_gap=False,
                     rival_leaf=None, rival_chain=[anchor or None, None],
                     rival_answer=None if fresh else {**final, "terminal": False, "stopped": False})
     elif row.get("type") == "assistant":
         block = _block(row, final)
         pending = mark.pop("rival_pending", None)
-        if (pending and block and block["id"] and parent == pending[0] and _node(row, sid)
-                and (prompt is None or block["id"] != final.get("id"))):
+        if program := _program_prompt(row, sid, final):
+            key, prompt = "peer_rival", program
+        elif (pending and block and block["id"] and parent == pending[0] and _node(row, sid)
+              and (prompt is None or block["id"] != final.get("id"))):
             key, prompt = "peer_rival", pending[1]
+        if (block and chain[0] and parent == chain[0] and _node(row, sid) and (questions := _calls(row, _ASK))):
+            block["questions"] = questions
         mark[key] = _prompt_id(row, prompt)
         mark.update(rival_answer=block, rival_leaf=None, rival_chain=[(block or {}).get("leaf"), None])
     elif _result_of(row):
@@ -659,11 +675,8 @@ def _earlier(mark: dict, row: dict, incoming: str) -> None:
     else:
         if _closes(row, sid, final, prompt, False, chain[0]):
             mark["rival_answer"] = {**final, "stopped": True}
-        elif (final.get("stopped") and row.get("type") == "user" and row.get("isMeta") is True
-              and row.get("origin") is None and _prompt_id(row) and _node(row, sid)
-              and _closes(row, sid, final, prompt, True, chain[0])):
-            # A program note can start new work only if a distinct assistant message actually descends from it.
-            mark["rival_pending"] = [row["uuid"], row["promptId"]]
+        elif final.get("terminal"):
+            mark["rival_answer"] = _after_note(row, sid, final, prompt, chain[0])
         mark["rival_chain"] = _advance(chain, row, sid, prompt, final["terminal"])
 
 
@@ -677,6 +690,8 @@ def _follow(mark: dict, row: dict) -> None:
         mark["answer"] = {**answer, "calls": {key: value for key, value in calls.items() if key != call}}
         mark["chain"] = [row["uuid"], None]
     else:
+        if answer:
+            mark["answer"] = _after_note(row, sid, answer, prompt, chain[0])
         mark["chain"] = _advance(chain, row, sid, prompt, bool(answer.get("terminal")))
 
 
@@ -703,7 +718,7 @@ def _track_answer(mark: dict, row: dict, at: int = 0, line: Optional[bytes] = No
         return False
     calls = _calls(row) if linked else {}
     part = [[at, len(line), _digest(line)]] if line is not None and _fragment(row) else []
-    mark["prompt_id"] = prompt
+    _record_prompt(mark, prompt)
     mark["answer"] = {**block, "peer_linked": linked, "calls": {**answer.get("calls", {}), **calls},
                       "parts": [*answer.get("parts", []), *part]}
     if linked:
@@ -727,10 +742,13 @@ def _look_back(handle, end: int, mark: dict) -> bool:
                 letter = row
                 break
             _earlier(prior, row, incoming)
-    # A clipped tail of only notes, or an input without an id beyond a cut, cannot rule out a competing input.
-    candidate = prior.get("peer_rival")
-    if not prior.get("rival_gap") and (candidate or candidate is None and not cut):
-        prior["prior_prompt"] = prior.pop("peer_rival", prior["prior_prompt"])
+            # Only the ordinary prompt already in the chat is our baseline. A queue, another
+            # letter or a card still needs its own boundary, even when its prompt id is missing.
+            origin = row.get("origin")
+            if incoming == "prompt" and not (isinstance(origin, dict) and origin.get("kind") == "peer"):
+                candidate = prior["peer_rival"]
+                if candidate or candidate is None and not cut:
+                    prior["prior_prompt"] = prior.pop("peer_rival")
     mark["prior_prompt"] = prior["prior_prompt"]
     if not mark.get("seen"):
         if not _has_rival(mark):
@@ -741,10 +759,15 @@ def _look_back(handle, end: int, mark: dict) -> bool:
     if letter is None or not _separate(prior, letter) or _excluded(prior, mark.get("prompt_id")):
         mark["turn_effect"] = "unknown"
         return False
-    if mark.get("answer") and "peer_input_uuid" not in mark and not mark.get("chain"):
-        # The old offsets name only text. Check the first block too, even if it was just thinking.
-        # Keep the original proof and offsets. Re-reading cannot promote the old answer to a whole message.
-        check = {"session_id": sid, "prompt_id": _prompt_id(letter), "prior_prompt": prior["prior_prompt"]}
+    prompt = _prompt_id(letter, mark.get("prompt_id"))
+    if prompt == "":
+        mark["turn_effect"] = "unknown"
+        return False
+    _record_prompt(mark, prompt)
+    if mark.get("answer"):
+        # The old offsets name only text. Even a linked, non-text step could identify a shared
+        # prompt. Recover that evidence without upgrading the old proof, offsets or open calls.
+        check = {"session_id": sid, "prompt_id": prompt, "prior_prompt": prior["prior_prompt"]}
         if anchor := _id(letter.get("uuid")):
             check["chain"] = [anchor, None]
         for part in rows[i + 1:]:
@@ -752,10 +775,14 @@ def _look_back(handle, end: int, mark: dict) -> bool:
                 continue
             if c.is_gap(part) or part.get("sessionId") not in (None, "", sid) or _input(part):
                 return False
-            if part.get("type") == "assistant" and not _track_answer(check, part):
-                return False
+            if part.get("type") == "assistant":
+                if not _track_answer(check, part):
+                    return False
+            else:
+                _follow(check, part)
         if "answer" not in check or check["answer"]["leaf"] != mark["answer"].get("leaf"):
             return False
+        _record_prompt(mark, check["prompt_id"])
         mark["answer"] = {**mark["answer"], "full": False}
     return True
 
@@ -763,8 +790,8 @@ def _look_back(handle, end: int, mark: dict) -> bool:
 def _answer(handle, mark: dict) -> tuple[str, Optional[str], dict]:
     """Read the selected parts from the same file and mask a whole answer, including secrets split across blocks."""
     answer = mark["answer"]
-    if (mark.get("peer_absorption") or not mark.get("session_id") or answer.get("calls")
-            or (mark.get("compact_summary_seen") and not answer.get("peer_linked"))):
+    if (mark.get("turn_effect") != "separate" or mark.get("peer_absorption") or not mark.get("session_id")
+            or answer.get("calls") or (mark.get("compact_summary_seen") and not answer.get("peer_linked"))):
         return _ambiguous(mark)
     mark = _checkpoint(mark)
     parts = []
@@ -829,24 +856,23 @@ def _observe(handle, rows: list[tuple], mark: dict, caught_up: bool) -> tuple[st
             if not ours:
                 _earlier(mark, row, incoming)
                 continue
-            mark.update(seen=True, took=True, prompt_id=_prompt_id(row))
+            mark.update(seen=True, took=True)
             if not _separate(mark, row):
                 return _ambiguous(mark)
+            _record_prompt(mark, _prompt_id(row))
             mark = _checkpoint(mark, _RIVAL)
             if sid and _id(row.get("uuid")):
                 mark["chain"] = [row["uuid"], None]
-            if not absorption and sid:
-                mark["turn_effect"] = "separate"
             continue
         tip = (mark.get("chain") or [None])[0]
         if _closes(row, sid, answer, mark.get("prompt_id"), incoming == "prompt" and not ours, tip):
-            if row["type"] != "system":
-                return _answer(handle, mark)
-            mark["answer"] = {**answer, "stopped": True}
+            return _answer(handle, mark)
         if incoming:  # a competing or unclassified input means the final is not ours
             return _ambiguous(mark)
         if row.get("type") != "assistant":
             _follow(mark, row)
+        elif _program_prompt(row, sid, answer):
+            return _answer(handle, mark)
         elif _engine_error(row):
             why = str(row.get("error") or "")
             closed = why if re.fullmatch(r"[a-z_]{1,40}", why) else "engine_error"
