@@ -468,15 +468,17 @@ test('under an open place the keyboard decision measures its page with the air a
         w.win.emit('ouro:layout-changed');
         w.focus(true);
 
-        // 170px fits the room but not Settings (60 and 22, and the 96 around it): let the browser pan to the caret.
-        w.vv.height = 170;
+        // 90px fits the room but not Settings (60 and 22, and the tenth or so its window leaves around it): let the
+        // browser pan to the caret.
+        w.vv.height = 90;
         w.vv.emit('resize');
         assert.deepEqual(read(w), { css: ':root{--vvh:100dvh}', vvh: Number.NaN, cap: Number.NaN, open: false });
 
-        // A height that holds the open place (178px with its air) still follows: nothing eligible is lost.
-        w.vv.height = 180;
+        // A height that holds the open place still follows, though it is short of the 96px of air it had without a
+        // keyboard: the air shrinks with the app.
+        w.vv.height = 96;
         w.vv.emit('resize');
-        assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 180, open: true });
+        assert.deepEqual({ vvh: read(w).vvh, open: read(w).open }, { vvh: 96, open: true });
 
         // The window gone, the engine sees the room again, and its own smaller bar is what fits.
         assert.equal(reflows, 0);
