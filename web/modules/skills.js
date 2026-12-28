@@ -570,8 +570,13 @@ export function initSkills(ctx = {}) {
 
     // What the rows of these views say (extensions.js), from reads already made (never a read of its own).
     function sectionFacts() {
+        const listed = snapshot?.rawSkills ? projected().filter((skill) => !skill.lifecycle_virtual) : null;
+        const on = listed ? listed.filter((skill) => skill.enabled).length : null;
         return {
             installed: snapshot?.rawSkills ? snapshot.rawSkills.length : null,
+            on,
+            off: listed ? listed.length - on : null,
+            catalog: cache.catalogValue?.items?.length ?? null,
             installedFailed,
             needs: snapshot?.rawSkills ? installedFilterCounts(projected(), pageModuleFacts(), signIn).needs : 0,
             working: inFlightCount(lifecycleEventsFromQueue(snapshot?.queue)),
@@ -1557,7 +1562,13 @@ export function initSkills(ctx = {}) {
     sayExtensions({ facts: sectionFacts, shown() {
         void readInstalled({ quiet: true, join: true });
         void store.sources({ fresh: true }).catch(() => null);
-    } });
+    },
+    // A skill's own acts, pressed from another page of Extensions: its switch, which answers what the host answered and throws
+    // what the card would say; any other act of its card by its name; its card; and Browse with some words searched.
+    turn: (name, on, { say = showToast, ask = captureSkillQuestion(readView) } = {}) => (on ? turnOn(name, null, say, ask) : toggleSkillEnabled(name, false, say)),
+    act: host.runInstalledAction, showSkill: host.showInstalled,
+    browseFor(words, opener) { go('extensions/browse', { opener }); void browse.searchFor(words); },
+    showSide() {} });
     paintFilters(null);
     onPageModuleFacts();
 
