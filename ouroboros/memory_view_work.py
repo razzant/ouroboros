@@ -96,12 +96,12 @@ def gist_address(gist, rooms):
 
 def speech_facts(row, author):
     """A spoken row's author facts; ``owner_quoted`` names a relay that actually holds my human's words."""
-    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, word_spans
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, word_spans
     from ouroboros.dialogue_provenance import agent_note_text, dialogue_speaker, program_source, relay_quotes, render_row_text
 
     def quotes_words(quote):
         kind = quote.get("input_source")
-        if kind in (OWNER_CARD_INPUT, OWNER_PRESS):
+        if kind in (OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS):
             return False
         if any(k in quote for k in ("card_id", "form", "submitted_values", "entered_fields")):
             return kind == "owner_mailbox" and any(word_spans("", quote))

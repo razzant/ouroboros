@@ -24,10 +24,12 @@ def _refuse(ctx: ToolContext, code: str, text: str) -> str:
 
 
 def _owner_row(ctx: ToolContext, handle: str) -> Tuple[str, Dict[str, Any], str]:
-    """The held owner row this call stands on, by its handle or the turn's origin; why not, else ``""``."""
+    """The held owner row this call stands on, by its handle or the turn's origin; why not, else ``""``. A message they
+    forwarded holds another author's words: it is no decision of theirs."""
     from ouroboros.owner_relay import held_owner_messages
+    from ouroboros.places import forwarded_row
 
-    held = held_owner_messages(ctx)
+    held = {address: row for address, row in held_owner_messages(ctx).items() if not forwarded_row(row)}
     if handle:
         if handle not in held:
             return "", {}, "OWNER_SOURCE_NOT_HELD: choose one of the held owner handles " + json.dumps(list(held))

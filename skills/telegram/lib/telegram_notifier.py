@@ -236,6 +236,8 @@ def _access_text(event: Dict[str, Any], text: str, lang: str) -> str:
 # message under where he wrote it, verbatim, with the names of the files that came with it, then the note.
 _RELAY = Index("relay", {
     "head": "Your message in {place}:",
+    "forward": "The message you forwarded in {place}:",
+    "forward_from": "The message from {name} you forwarded in {place}:",
     "files": "Attached: {names}",
 }, "the owner's own words quoted when Ouroboros passes them on to another work")
 
@@ -256,7 +258,9 @@ def _relay_text(relay: Any, note: str, lang: str) -> str:
         if not words and not names:
             continue
         place = str((quote.get("source") or {}).get("label") or "Main") if isinstance(quote.get("source"), dict) else "Main"
-        lines = [_RELAY[lang].format("head", place=place)]
+        writer = quote.get("forwarded_from")
+        head = "head" if not isinstance(writer, str) else "forward_from" if writer else "forward"
+        lines = [_RELAY[lang].format(head, place=place, **({"name": writer} if writer else {}))]
         lines += [words] if words else []
         lines += [_RELAY[lang].format("files", names=", ".join(names))] if names else []
         blocks.append("\n".join(lines))

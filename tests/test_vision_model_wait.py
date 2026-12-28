@@ -347,6 +347,21 @@ def test_real_child_reconstructs_provider_field_display_after_settlement(child_f
     assert [row["state"] for row in attempts] == ["settled"]
 
 
+def test_finalization_cause_belongs_to_the_interrupted_wait(tmp_path):
+    from ouroboros.model_wait import ModelWaitInterrupted, task_model_wait_scope
+
+    reservation = SimpleNamespace(scope=ua.UsageScope(task_id="image-task"))
+    error = ModelWaitInterrupted("finalize_requested")
+    with task_model_wait_scope(task={"id": "image-task"}, drive_root=tmp_path,
+                               event_queue=None, worker_slot_held=False) as frame:
+        assert ua._interrupted_wait(reservation, error) is None
+        frame.control_cause = "deadline"
+        assert ua._interrupted_wait(reservation, error) == "host_timeout"
+        assert ua._interrupted_wait(SimpleNamespace(scope=ua.UsageScope(task_id="other")), error) is None
+        error.control_cause = "owner_requested_finalization"
+        assert ua._interrupted_wait(reservation, error) == "cancelled"
+
+
 def _parent_cancel(child_fixture, mode, reason):
     state, events, _ = child_fixture
     state["mode"] = mode
@@ -666,7 +681,7 @@ def test_an_engine_silent_for_the_child_s_whole_call_is_an_unsent_file_not_an_un
     path.write_bytes(_wav())
     monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
     monkeypatch.setattr(vision, "_allowed_file_roots", lambda *_a, **_kw: [tmp_path])
-    monkeypatch.setattr(vision, "_vision_timeout_for_context", lambda _ctx: 0.2)
+    monkeypatch.setattr(vision, "main_transport_timeout_sec", lambda *_a, **_k: 0.2)
     ctx = _vlm_ctx()
     ctx.drive_root = root
     result = vision._vlm_query(ctx, "When does the tone begin?", file_path=str(path))
@@ -785,16 +800,14 @@ def test_a_wait_switched_to_a_lane_of_ours_names_it_and_starts_no_child(child_fi
     assert len([row for row in _events(events) if row["kind"] == "upload"]) == 1 and len(state["paths"]) == 1
 
 
-def test_subscription_tool_envelope_uses_existing_task_ceiling(monkeypatch):
-    monkeypatch.setattr(vision, "_resolve_vlm_model", lambda *_a, **_k: MODEL)
-    monkeypatch.setattr(vision, "_get_llm_client", lambda: None)
+def test_tool_envelope_needs_no_prediction_of_the_route(monkeypatch):
+    monkeypatch.setattr(vision, "_get_llm_client", lambda: pytest.fail("the wait needs no model lookup"))
     monkeypatch.setattr(vision, "_vision_execution_window", lambda: 900)
     assert vision._vision_tool_timeout(None, {}) == 900 + 2 * vision.NESTED_SETTLEMENT_MARGIN_SEC
     # No task clock: no envelope at all (retired: the 6 h window); the child's watcher owns Stop.
     monkeypatch.setattr(vision, "_vision_execution_window", lambda: None)
     assert vision._vision_tool_timeout(None, {}) is None
-    monkeypatch.setattr(vision, "_resolve_vlm_model", lambda *_a, **_k: "api-model")
-    assert vision._vision_tool_timeout(None, {}) == 0
+    assert vision._vision_tool_timeout(None, {"model": MODEL}) is None
 
 
 def test_real_parent_quota_controller_polls_metadata_then_rejoins_image_call(child_fixture, monkeypatch):

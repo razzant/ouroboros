@@ -5,6 +5,8 @@ import pytest
 from ouroboros.onboarding_wizard import build_onboarding_html, prepare_onboarding_settings
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 from ouroboros.settings_setup_contract import (
+    GENERATED_SUBAGENTS_FIELD,
+    LEFT_OUT_FIELD,
     SKIP_SUBSCRIPTION_PRESETS_FIELD,
     SUBSCRIPTIONS_CONNECTED_FIELD,
     build_setup_contract,
@@ -559,12 +561,11 @@ def test_setup_is_four_steps_and_offers_skills_only_where_the_ticks_count():
 
 
 def test_wizard_declares_the_subscription_intent_the_endpoint_expects():
-    """The completion payload carries exactly the two declarations the shared setup contract names; what the way out of
-    failed assignments does is in web/tests/onboarding_core.test.js."""
-    source = (REPO / "web/modules/onboarding_wizard.js").read_text(encoding="utf-8")
-
-    assert f"{SUBSCRIPTIONS_CONNECTED_FIELD}: state.agentsConnected.length > 0" in source
-    assert f"{SKIP_SUBSCRIPTION_PRESETS_FIELD}: state.skipSubscriptionPresets" in source
+    """The bootstrap serves the names the endpoint reads. What the page sends under them, and that the way on without
+    helpers saves nothing before Start, is observed on its real requests in web/tests/onboarding_core.test.js."""
+    contract = build_setup_bootstrap({}, "web")["contract"]
+    assert {row["payloadKey"] for row in contract["subscriptionFields"]} == {
+        SUBSCRIPTIONS_CONNECTED_FIELD, SKIP_SUBSCRIPTION_PRESETS_FIELD, LEFT_OUT_FIELD, GENERATED_SUBAGENTS_FIELD}
 
 
 def test_build_onboarding_html_accepts_web_host_mode():

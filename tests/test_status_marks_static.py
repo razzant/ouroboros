@@ -306,7 +306,7 @@ def test_the_sheets_scanned_are_every_first_party_sheet() -> None:
 
 
 def test_scripts_paint_no_amber_beyond_their_listed_counts() -> None:
-    scripts = [WEB / "app.js", WEB / "theme.js", *sorted((WEB / "modules").rglob("*.js"))]
+    scripts = [WEB / "app.js", WEB / "theme.js", WEB / "early_looks.js", *sorted((WEB / "modules").rglob("*.js"))]
     counts = {}
     for path in scripts:
         text = path.read_text(encoding="utf-8")

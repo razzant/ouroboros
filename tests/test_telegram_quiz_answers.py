@@ -244,6 +244,33 @@ def test_reply_to_the_card_is_the_owners_own_answer(tmp_path, monkeypatch, answe
     assert last.edits[0][2].endswith("\nAnswered: " + answer_text)
 
 
+@pytest.mark.parametrize("origin", [{"forward_origin": {"type": "hidden_user", "sender_user_name": "Quiet Writer"}}, {}],
+                         ids=["forwarded", "typed"])
+def test_a_forward_replying_to_a_card_answers_nothing_and_goes_on_with_its_reply(tmp_path, monkeypatch, origin):
+    """(#6637) Another writer's words are no answer of the owner's: the question stays open and the message goes on as a
+    turn that replies to its card. A secret request's card keeps every reply here first, whoever wrote it."""
+    plugin = _load_plugin()
+    api, card = _send_card(plugin, tmp_path, monkeypatch), "row:1@2026-10-16T12:00:00Z#123456789abc"
+    sys.modules["telegram_quiz_test.lib.telegram_state"]._remember_message(api, "", 42, 555, {"row_address": card, "kind": "message"})
+
+    def said(mid, target):
+        Client.updates = [{"update_id": mid, "message": {
+            "message_id": mid, "chat": {"id": 42, "type": "private"}, "from": {"id": 42},
+            "text": "Yes, do it", "reply_to_message": {"message_id": target}, **origin}}]
+        posts = []
+        turns = _run_poller(plugin, api, monkeypatch, posts, reply=(200, {"ok": True, "state": "answered", "comment": "Yes, do it"}))
+        return turns, [body["comment"] for _path, body in posts], _LAST_CLIENT[-1]
+
+    turns, answers, client = said(600, 555)
+    assert [(turn["text"], turn["reply_to"], turn["transport"]["message"]) for turn in turns] == (
+        [("Yes, do it", card, origin)] if origin else [])
+    assert (answers, bool(client.edits)) == (([], False) if origin else (["Yes, do it"], True))
+    asyncio.run(plugin._make_quiz(api)({**_EVENT, "quiz_id": "q2", "options": [], "secret_request": {
+        "plugin_name": "telegram", "fields": [{"id": "botToken", "setting_key": "TELEGRAM_BOT_TOKEN"}]}}))
+    turns, answers, client = said(601, 1)  # a card without options is a plain message: its number here is 1
+    assert (turns, answers, len(client.sent)) == ([], [], 1)
+
+
 @pytest.mark.parametrize("command", ["/menu", "/language", "/help"])
 def test_reply_to_quiz_keeps_existing_local_command_precedence(tmp_path, monkeypatch, command):
     plugin = _load_plugin()

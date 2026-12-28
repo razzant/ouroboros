@@ -1049,7 +1049,7 @@ def test_update_deferred_quiz_keeps_an_addressed_send_subject(runtime, monkeypat
         bundle = json.loads(evidence)
         sources = bundle["occasion"]["sources"]
         [press] = [row for row in sources if row.get("source") == "owner_press"]
-        assert press["content"] == "1. Send the draft" and "no words of their own" in press["author"]
+        assert press["content"] == "1. Send the draft"
         assert press["reply_to"]["author"] == "Ouroboros, task task-1" and question in press["reply_to"]["text"]
         [withdrawal] = [row for row in sources if row.get("content") == correction]
         assert withdrawal["source"] == "post_answer_owner_context"

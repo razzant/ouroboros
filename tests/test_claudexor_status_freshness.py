@@ -409,6 +409,31 @@ def test_a_late_full_status_joiner_cannot_return_accounts_from_before_confirmati
     assert "account_revision" not in answer and "accountRevision" not in answer
 
 
+@pytest.mark.parametrize("result", ["ok", "failed", "not_read", "crossed"])
+def test_setup_can_use_a_newer_success_from_the_same_account_revision(monkeypatch, result):
+    from ouroboros.gateway import models, onboarding
+
+    calls = []
+
+    def reader(with_models):
+        calls.append(with_models)
+        if not with_models:
+            return _payload(accounts_value="new")
+        accounts._status_payload(False)  # Accounts finishes while setup is still reading the models
+        if result == "crossed":
+            accounts._advance_accounts_revision()
+        return _payload(accounts_value="old", reads={"accounts": "ok" if result == "crossed" else result})
+
+    monkeypatch.setattr(accounts, "_read_status_payload", reader)
+    monkeypatch.setattr(models, "_subscription_model_catalog", lambda: {"items": [], "model_sources": []})
+    snapshot = onboarding._read_harness_snapshot()
+    if result == "ok":
+        assert calls == [True, False] and snapshot["profiles"]["profiles"] == ["new"]
+        assert snapshot["reads"]["accounts"] == "ok" and not snapshot["facets"]["accounts"]["stale"]
+    else:
+        assert onboarding.verified_harness_discoveries(snapshot)[1].code == "daemon_unavailable"
+
+
 def test_an_older_full_variant_does_not_replace_newer_shared_facets(monkeypatch):
     entered, release = threading.Event(), threading.Event()
 

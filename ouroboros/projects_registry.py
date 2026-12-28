@@ -27,7 +27,7 @@ from ouroboros.project_sources import apply_folder, require_durable_folder
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget, open_store
 from ouroboros.store_capture import capture
 from ouroboros.store_hot_facts import CHAT_VERSION
-from ouroboros import project_registry_recovery as recovery, store_bindings, utils
+from ouroboros import project_registry_recovery as recovery, room_choices, store_bindings, utils
 from ouroboros.project_registry_recovery import (
     PROJECT_ACTIVE, PROJECT_DELETING, PROJECT_LIFECYCLES as PROJECT_LIFECYCLES, PROJECT_TOMBSTONED,
     registry_path as _registry_path, routing_row as _routing_row, witness_path as _registry_witness_path,
@@ -1445,10 +1445,9 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
                      keep: Any = ()) -> List[Dict[str, Any]]:
     """Sidebar, its whole list (``limit=None``) or a strict addressed room, with unread/activity from room facts.
 
-    ``chat_id`` addresses an active room, ``project_id`` an active or deleting one; registry reads retain lifecycle
-    and binding authority. An unproved inactive room requires complete import; a pending, failed or invalid
-    interval is never inactivity. ``sidebar_rows``, for the unaddressed list only, carries the caller's observed rows.
-    Counts or coverage the caller carries from that same read describe the input, not a second registry observation.
+    ``chat_id`` selects an active room, ``project_id`` an active or deleting one. The registry owns lifecycle and
+    bindings. Only a complete import proves inactivity. For lists, ``sidebar_rows`` shares the caller's registry
+    read so counts and coverage describe those exact rows.
     ``by_message`` (the owner's clients) orders and selects by ``last_message_at`` once the history is dated
     (``room_messages``); until then the rows carry none and keep the activity order. ``keep`` names chat ids whose
     rows the pinned-and-recent list holds beyond its recent slice, after it, in the same order.
@@ -1519,7 +1518,8 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
             "chat_id": project.get("chat_id"),
             "working_dir": project.get("working_dir") or "",
             "cognition": project_cognition(project, cognition),
-            "model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project), **({"processing_choice_copied": True} if project.get("processing_choice_copied") is True else {}),
+            "model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project),
+            **({"processing_choice_copied": True} if room_choices.processing_is_copy(project) else {}),
             "provenance": project.get("provenance") or "",
             "last_active_at": project.get("last_active_at") or "",
             **({key: project[key] for key in ("last_message_at", "last_message_source")} if "last_message_at" in project else {}),

@@ -338,7 +338,9 @@ class Node extends Events {
     descendants() { return this.children.flatMap((child) => [child, ...child.descendants()]); }
     querySelectorAll(selector) { return this.descendants().filter((node) => node.matches(selector, this)); }
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-    append(...nodes) { for (const node of nodes) this.insertBefore(node, null); }
+    append(...nodes) {  // a string becomes a text node, as in a browser
+        for (const node of nodes) this.insertBefore(typeof node === 'string' ? this.ownerDocument.createTextNode(node) : node, null);
+    }
     appendChild(node) { return this.insertBefore(node, null); }
     prepend(...nodes) { const first = this.children[0] || null; for (const node of nodes) this.insertBefore(node, first); }
     insertBefore(node, before) {

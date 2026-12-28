@@ -614,9 +614,9 @@ def test_a_restart_accepted_after_the_row_finds_a_started_wake(race, monkeypatch
     elif window == "binding":
         bind = consciousness_wake.bind_wake_observation
 
-        def accept_then_bind(root, task, observation, render, *, opening, safety):
+        def accept_then_bind(root, task, observation, render, *, safety_mask, previous, place_views):
             accepted()
-            return bind(root, task, observation, render, opening=opening, safety=safety)
+            return bind(root, task, observation, render, safety_mask=safety_mask, previous=previous, place_views=place_views)
 
         monkeypatch.setattr(consciousness_wake, "bind_wake_observation", accept_then_bind)
     assert race.clock.tick(race.start) == "launched"
@@ -851,9 +851,9 @@ def test_no_task_result_or_frame_exists_before_the_carrier_binds_and_the_title_i
     bind = consciousness_wake.bind_wake_observation
     at_binding = {}
 
-    def witness(root, task, observation, render, *, opening, safety):
+    def witness(root, task, observation, render, *, safety_mask, previous, place_views):
         at_binding.update(row=load_task_result(root, task["id"]), bus=list(race.bus.queue), frames=list(race.frames))
-        return bind(root, task, observation, render, opening=opening, safety=safety)
+        return bind(root, task, observation, render, safety_mask=safety_mask, previous=previous, place_views=place_views)
 
     def handle_task(task):
         at_handle = load_task_result(race.root, task["id"])

@@ -2,8 +2,8 @@
 // `GET /api/ui/contributions`, read at boot, on every socket (re)open, on `extension_lifecycle`, on the end of any skill
 // lifecycle job (its `skill_lifecycle` progress row: an install from Browse, an update, a turn-on once ready, whoever
 // started it) and on the page's own `ouro:skill-lifecycle`; overlapping triggers share one read and a failed read
-// keeps the last good snapshot. `onChange` hears a changed projection; `onLifecycle` hears every such lifecycle end,
-// for what the projection leaves out (an off skill's files). Its
+// keeps the last good snapshot. `onChange` hears the first read's outcome and changed projections. `onLifecycle` hears
+// every lifecycle end, for what the projection leaves out (an off skill's files). Its
 // selectors answer per placement and per provider kind; placements follow the owner's arrangement
 // (`preferences.contributions.hidden` and `order`, contributed items only: the host's own controls are not in this
 // store) and leave out a contribution that is off for this page. The fault book is that "off": a contribution whose
@@ -109,6 +109,7 @@ export function createContributionsStore({ client = apiClient } = {}) {
             if (destroyed) return Promise.resolve(false);
             if (reading) { again = true; return reading; }
             reading = (async () => {
+                const first = !loaded && !lastError;
                 let changed = false;
                 try {
                     do {
@@ -116,7 +117,7 @@ export function createContributionsStore({ client = apiClient } = {}) {
                         if (await readOnce()) changed = true;
                     } while (again && !destroyed);
                 } finally { reading = null; }
-                if (changed && !destroyed) notify();
+                if ((first || changed) && !destroyed) notify();  // even a failed first read ends the early stylesheets' wait
                 return changed;
             })();
             return reading;

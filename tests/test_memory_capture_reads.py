@@ -8,12 +8,20 @@ together; each test holds both the answer (the one-at-a-time reader's) and the n
 from __future__ import annotations
 
 import collections
+import contextlib
 import itertools
+import json
+import re
 import sys
+import threading
+import types
+
+import pytest
 
 from ouroboros import chat_chain as cc, dialogue_store as ds, memory_view as mv
-from tests import _memory_capture_shape as shape
+from tests import _memory_capture_shape as shape, test_memory_view_read_portions as portions
 from tests._dialogue import healthy_main_fixture  # noqa: F401 -- the "healthy_main" fixture
+from tests._store_journal_shared import use_journal
 
 
 def _counted(monkeypatch, module, name):
@@ -343,6 +351,164 @@ def test_terminal_link_rooms_read_the_writers_lineages_together(tmp_path, monkey
     reads = _counted(monkeypatch, projects_registry, "_read_lineage")
     mv._story_pages(store, lambda room, *_args: str(room), {})
     assert len(reads) <= 2, reads  # 40 writers' lineages, one read each before
+
+
+def _many_rows(root, monkeypatch, count, journal="WAL"):
+    """``count`` rows in pages of three, the last one's source pointer beside it: their addresses, coordinates and
+    one-at-a-time answers. Threads start past ``_AHEAD`` pages."""
+    use_journal(monkeypatch, journal)
+    monkeypatch.setattr(cc, "_ADDRESS_PAGE", 3)
+    for n in range(count - 1):
+        ds.append(root, "chat", {"ts": f"2026-09-09T00:00:{n:02d}+00:00", "chat_id": 1, "direction": "out", "text": f"row {n}"})
+    portions._arrival(root, "2026-09-09T01:00:00+00:00")
+    rows = list(ds.iter_rows(root, "chat"))
+    addresses = [cc.stored_address(root, entry) for entry in rows]
+    return addresses, [entry.seq for entry in rows], _one_at_a_time(root, addresses)
+
+
+def _beside(monkeypatch, expected, before=lambda: None):
+    """What the threads beside ``read_by_address``' read do: ``ended``, the coordinates of each page they read whole
+    (None: it failed), ``waits``, how long each read may wait for the store, and ``own``, the length of each page of the
+    caller's read, which waits for ``expected`` of theirs. ``before`` runs in a thread ahead of each of its pages."""
+    real, answering, page, turn = ds.transaction, ds._pages_at, ds._page, threading.Condition()
+    seen = types.SimpleNamespace(ended=[], waits=[], own=[])
+
+    @contextlib.contextmanager
+    def opened(root, *, write, **kwargs):
+        if threading.current_thread().name != "chat-ahead":
+            with real(root, write=write, **kwargs) as conn:
+                yield conn
+            return
+        asked, said = None, []
+        try:
+            before()
+            assert kwargs.pop("existing_only"), "it makes or imports no store"
+            seen.waits.append(kwargs["wait_sec"])
+            with real(root, write=write, existing_only=True, **kwargs) as conn:
+                conn.set_trace_callback(said.append)
+                try:
+                    yield conn
+                finally:
+                    conn.set_trace_callback(None)
+            [bodies] = [line for line in said if "CAST(body AS BLOB)" in line]  # not their keys alone
+            asked = json.loads(re.search(r"json_each\('(.*?)'\)", bodies)[1])
+        finally:
+            with turn:
+                seen.ended.append(asked)
+                turn.notify_all()
+
+    def after_them(*args):
+        with turn:
+            assert turn.wait_for(lambda: len(seen.ended) >= expected, timeout=60), seen.ended
+        return answering(*args)
+
+    monkeypatch.setattr(ds, "transaction", opened)
+    monkeypatch.setattr(ds, "_pages_at", after_them)
+    monkeypatch.setattr(ds, "_page", lambda conn, where, params: seen.own.append(len(params) - 1) or page(conn, where, params))
+    return seen
+
+
+def _no_thread_left():
+    return not any(thread.name == "chat-ahead" for thread in threading.enumerate())
+
+
+def test_threads_fetch_the_pages_of_many_rows_past_the_first_beside_the_one_read_that_answers(tmp_path, monkeypatch):
+    addresses, seqs, alone = _many_rows(tmp_path, monkeypatch, 3 * cc._AHEAD + 4)
+    seen = _beside(monkeypatch, cc._AHEAD + 1)
+    assert list(cc.read_by_address(tmp_path, reversed(addresses))) == list(alone.items())
+    assert sorted(seen.ended) == [seqs[start:start + 3] for start in range(3, len(seqs), 3)]
+    assert seen.waits == [0] * (cc._AHEAD + 1), "a thread never waits for the store, so its caller does not for it"
+    assert seen.own == [3] * (cc._AHEAD + 1) + [1] and _no_thread_left()
+
+
+def test_a_pointer_the_threads_already_see_rewritten_reads_as_it_stood_when_the_read_they_run_beside_began(tmp_path, monkeypatch):
+    addresses, seqs, alone = _many_rows(tmp_path, monkeypatch, 3 * cc._AHEAD + 1)
+    later = {**portions._SOURCE, "id": "c2"}
+    intake, begin = threading.Thread(target=portions._point, args=(tmp_path, seqs[-1], later)), threading.Lock()
+
+    def rewrite():
+        with begin:
+            if intake.ident is None:
+                intake.start()
+        intake.join()
+
+    seen = _beside(monkeypatch, cc._AHEAD, rewrite)
+    assert cc.rows_by_address(tmp_path, addresses) == alone and None not in seen.ended and _no_thread_left()
+    assert alone[addresses[-1]["row_sha256"]]["context_source_ref"] == portions._SOURCE
+    assert ds.row_at(tmp_path, "chat", seqs[-1]).row["context_source_ref"] == later
+
+
+@pytest.mark.parametrize("failure", [ds.StoreBusy("busy"), OSError("gone"), MemoryError()], ids=["busy", "disk", "memory"])
+def test_rows_answer_whatever_the_threads_beside_their_read_fail_at(tmp_path, monkeypatch, failure):
+    """A thread that fails at a page goes on to the next one: here there is one more of them than threads."""
+    addresses, _seqs, alone = _many_rows(tmp_path, monkeypatch, 3 * cc._AHEAD + 4)
+
+    def fail():
+        raise failure
+
+    seen = _beside(monkeypatch, cc._AHEAD + 1, fail)
+    assert cc.rows_by_address(tmp_path, addresses) == alone and seen.ended == [None] * (cc._AHEAD + 1) and _no_thread_left()
+
+
+def test_a_read_that_fails_ends_the_threads_beside_it_after_the_page_each_is_at(tmp_path, monkeypatch):
+    addresses, _seqs, _alone = _many_rows(tmp_path, monkeypatch, 9 * cc._AHEAD)
+    at_a_page, refused = threading.Semaphore(0), threading.Event()
+
+    def held():
+        at_a_page.release()
+        assert refused.wait(60)
+
+    def refuse(*_args):
+        for _ in range(cc._AHEAD):
+            assert at_a_page.acquire(timeout=60)
+        threading.Timer(0.3, refused.set).start()  # past the caller's way out, which now waits for the threads
+        raise ds.StoreBusy("busy")
+
+    seen = _beside(monkeypatch, 0, held)
+    monkeypatch.setattr(ds, "_pages_at", refuse)
+    with pytest.raises(ds.StoreBusy):
+        cc.read_by_address(tmp_path, addresses)
+    assert len(seen.ended) == cc._AHEAD and _no_thread_left()
+
+
+@pytest.mark.parametrize("why", ["few rows", "no WAL"])
+def test_no_thread_starts_for_a_few_pages_or_a_store_whose_commits_wait_for_its_readers(tmp_path, monkeypatch, why):
+    addresses, _seqs, alone = _many_rows(tmp_path, monkeypatch, 3 * cc._AHEAD + (why == "no WAL"),
+                                         "PERSIST" if why == "no WAL" else "WAL")
+    start, names = threading.Thread.start, []
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: names.append(thread.name) or start(thread))
+    assert cc.rows_by_address(tmp_path, addresses) == alone and "chat-ahead" not in names
+
+
+def test_where_the_system_refuses_a_thread_the_started_ones_end_after_the_page_each_is_at(tmp_path, monkeypatch):
+    addresses, _seqs, alone = _many_rows(tmp_path, monkeypatch, 9 * cc._AHEAD)
+    start, answering, tried = threading.Thread.start, ds._pages_at, []
+    at_a_page, answered = threading.Semaphore(0), threading.Event()
+
+    def limited(thread):
+        if thread.name == "chat-ahead":
+            tried.append(thread)
+            if len(tried) == cc._AHEAD:
+                for _ in range(cc._AHEAD - 1):
+                    assert at_a_page.acquire(timeout=60)
+                raise RuntimeError("can't start new thread")
+        start(thread)
+
+    def held():
+        at_a_page.release()
+        assert answered.wait(60)
+
+    def after_the_started(*args):  # the caller's read, under way
+        answered.set()
+        for thread in tried[:-1]:
+            thread.join(60)
+        return answering(*args)
+
+    monkeypatch.setattr(threading.Thread, "start", limited)
+    seen = _beside(monkeypatch, 0, held)
+    monkeypatch.setattr(ds, "_pages_at", after_the_started)
+    assert cc.rows_by_address(tmp_path, addresses) == alone and _no_thread_left()
+    assert len(tried) == cc._AHEAD and len(seen.ended) == cc._AHEAD - 1 and None not in seen.ended
 
 
 def test_rows_by_address_takes_the_text_form_and_the_first_address_of_a_key_that_resolves(tmp_path):

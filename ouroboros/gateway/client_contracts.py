@@ -19,7 +19,7 @@ from ouroboros.gateway.peer_contracts import PeerLinkView
 from ouroboros.gateway.reference_contracts import HostNotice
 from ouroboros.gateway.work_contracts import (  # the owner's model and tier choices live with the routes they name
     ChatModelChoice, ChatModelRoute, MainBindingConditions, MainChatChoice, OwnerChatModelRequest, OwnerChatModelResponse,
-    OwnerChatProcessingRequest, OwnerChatProcessingResponse,
+    OwnerChatProcessingRequest, OwnerChatProcessingResponse, ProcessingTier,
     RecipientChecker, RecipientConfirmation, RecipientEngine, RecipientRoute, RecipientsPreview,  # server engines
 )
 
@@ -56,6 +56,14 @@ class SetupStep(TypedDict):
     railCopy: str
     copy: str
     footer: str
+
+
+class OnboardingProgramFailure(TypedDict):
+    """A verified subscription whose agent models cannot fill a required seat."""
+
+    harness: str
+    reason: Literal["empty", "unreadable", "incompatible"]
+    detail: str
 
 
 class OnboardingSubagentsPreviewResponse(TypedDict):
@@ -550,6 +558,61 @@ class OwnerEffortRangeRequest(TypedDict):
 class OwnerSubagentsModeRequest(TypedDict):
     mode: Literal["off", "auto", "swarm"]
     project_id: NotRequired[str]
+
+
+class RoomChoiceSnapshot(TypedDict):
+    model_choice: ChatModelChoice
+    model_choice_copied: bool
+    processing_choice: ProcessingTier
+    processing_choice_copied: bool
+    choice_generation: int
+
+
+OrdinaryProcessingTier = Literal["", "standard", "fast", "economy"]
+
+
+class PreviousRoomTier(TypedDict):
+    processing_choice: OrdinaryProcessingTier
+    processing_choice_copied: bool
+
+
+class RoomProcessingGroup(TypedDict):
+    profile_scope: str  # carry unchanged from the read through both writes
+    project_ids: List[str]
+    expected: RoomChoiceSnapshot
+    closed: NotRequired[bool]  # read
+    previous: NotRequired[PreviousRoomTier]  # write receipt and restore input
+
+
+class OwnerChatProcessingBatchRequest(TypedDict):
+    """Read project_ids, optionally filtering by match_model. Set processing on those exact rooms
+    under their read conditions. Restore the previous tiers of the rooms in a write receipt."""
+
+    action: Literal["read", "set", "restore"]
+    project_ids: NotRequired[Union[Literal["*"], List[str]]]
+    match_model: NotRequired[str]
+    rooms: NotRequired[List[RoomProcessingGroup]]
+    processing: NotRequired[OrdinaryProcessingTier]
+
+
+class RoomProcessingConflict(TypedDict):
+    project_id: str
+    reason: Literal["unavailable", "closed", "changed", "ultrafast"]
+
+
+class OwnerChatProcessingBatchResponse(TypedDict):
+    """Rooms read, or those actually changed, grouped by equal facts. Any conflict prevents a set.
+    Restore can succeed for some rooms with ok false. Never repeat with a newer generation."""
+
+    ok: bool
+    rooms: List[RoomProcessingGroup]
+    updated_count: NotRequired[int]
+    unchanged_count: NotRequired[int]
+    conflicts: NotRequired[List[RoomProcessingConflict]]
+    archived_skipped_count: NotRequired[int]
+    closed_skipped_count: NotRequired[int]
+    following_main_skipped_count: NotRequired[int]
+    rules_skipped_count: NotRequired[int]
 
 
 class OwnerSafetyModeRequest(TypedDict):
@@ -1215,12 +1278,14 @@ __all__ = [
     "SetupModelSlot", "SetupModeChoice",
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
     "SetupLocalPreset", "RetainedTier", "SetupInitialState", "SetupConsciousnessOffer", "SetupSpendingLimit", "SetupBootstrap", "OnboardingBootstrapResponse",
+    "OnboardingProgramFailure",
     "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
     "SettingsReadResponse", "MainMemoryBudgetResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",
     "AuthLoginRequest", "AuthLoginResponse",
     "ContractBody", "ContractHttpEntry", "ContractWsEntry", "ContractWs", "GatewayContractResponse",
     "MainBindingConditions", "MainChatChoice",
+    "OwnerChatProcessingBatchRequest", "OwnerChatProcessingBatchResponse",
     "OwnerRuntimeModeRequest", "OwnerContextModeRequest", "OwnerEffortRangeRequest", "OwnerSubagentsModeRequest", "OwnerChatModelRequest", "ChatModelChoice", "ChatModelRoute", "OwnerChatModelResponse",
     "RecipientChecker", "RecipientConfirmation", "RecipientEngine", "RecipientRoute", "RecipientsPreview", "OwnerChatProcessingRequest", "OwnerChatProcessingResponse", "OwnerSafetyModeRequest", "OwnerSafetyRulesRequest", "OwnerSafetyRulesResponse", "OwnerSafetyModelRequest", "OwnerSafetyModelResponse", "OwnerEnabledRequest",
     "RecentWake", "RecentWakeCheck", "RecentWakesView",

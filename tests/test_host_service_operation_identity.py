@@ -714,6 +714,25 @@ def test_unnamed_skill_queues_the_host_resolution_of_an_authored_notice(tmp_path
     assert (saved["author_label"], saved["snippet"], saved["excerpt"]) == ("Ouroboros", original["text"], excerpt)
 
 
+@pytest.mark.parametrize("forwarded", [True, False], ids=["forwarded", "typed"])
+def test_the_host_names_a_forward_a_skill_left_unnamed_and_keeps_every_other_unnamed_envelope(tmp_path, monkeypatch, forwarded):
+    """(#6637) Only an accepted row tells a running work whose words a message holds, and an unnamed one has none yet."""
+    bridge = message_bus.LocalChatBridge()
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    message = {"message": {"forward_origin": {"type": "hidden_user", "sender_user_name": "Quiet Writer"}}} if forwarded else {}
+    body = {"chat_id": CHAT, "text": "Publish it today", "transport": {"kind": "messenger", **message}}
+    client = _client(tmp_path, bridge)
+    first, again = (client.post("/chat/inject", headers=_headers(), json=body) for _ in range(2))
+    assert first.status_code == again.status_code == 202
+    names = [update["message"].get("client_message_id") or "" for update in bridge.get_updates(0, timeout=0)]
+    if forwarded:
+        assert len(set(names)) == 2 and all(name.startswith("forward-") for name in names)
+        assert [(row["client_message_id"], row["text"], row["transport"]["message"]) for row in chat_rows(tmp_path)] == [
+            (name, body["text"], message["message"]) for name in names] and first.json()["operation_ref"]
+    else:
+        assert (names, chat_rows(tmp_path), first.json()) == (["", ""], [], {"ok": True, "status": "queued"})
+
+
 @pytest.mark.parametrize("mode", ["named", "unnamed", "canonical_row_only"])
 def test_skill_injection_routes_the_accepted_reply_after_dequeue(tmp_path, monkeypatch, mode):
     from types import SimpleNamespace

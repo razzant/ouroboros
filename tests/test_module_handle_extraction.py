@@ -153,6 +153,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         # the row into the pool's PENDING through the same handle.
         "PENDING",
         "_ensure_workers_healthy_locked", "_reconcile_confirmed_dead_review_owner",
+        "_repo_writer_return_id",
         "append_jsonl", "coerce_chat_identity",
         "disable_exhausted_worker_pool", "get_event_q", "load_state", "reconstruct_task_cost",
         "send_with_budget", "terminal_task_metadata",

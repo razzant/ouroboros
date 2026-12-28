@@ -48,6 +48,11 @@ GENERATION_KEY = "current_store_generation"  # in state/migrations.json
 PRESENCE_BINDING_VERSION = 19  # indexed scoped task history, including settled results
 SCHEMA_VERSION = store_hot_facts.HELD_STAMP_VERSION
 STORE_WAIT_SEC = 10.0
+# Pooled connections bound their idle page cache to 512 KiB while keeping SQLite's ~2 MiB
+# cache spill threshold (500 4 KiB pages; not a multiple of 256, which SQLite's boolean
+# PRAGMA parser truncates to 0 / OFF) so a ~1.2 MiB write does not spill early and huge ones still spill.
+SHARED_CACHE_SIZE_KIB = -512
+SHARED_CACHE_SPILL_PAGES = 500
 TIER_ENFORCED, TIER_NAME = "enforced", "name"
 PUBLISHED, EXPORTING, RETIRED = "published", "exporting", "retired"
 # The header's application id names the lock protocol before the file is opened ('OUCE'/'OUCN').
@@ -605,7 +610,8 @@ def connect(path: pathlib.Path, tier: str, *, create: bool = False, wait_sec: fl
     """A connection with the tier's lock protocol (``sqlite3.Error`` is the caller's to type);
     ``wait_sec`` bounds inode acquisition and SQLite's busy wait on the enforced tier (the name
     protocol keeps SQLite's wait zero). Pragmas are set once here. ``shared`` allows the store
-    owner to close an idle cached connection from the export/fork thread. Only ``create`` (a private
+    owner to close an idle cached connection from the export/fork thread and bounds its page cache
+    (``SHARED_CACHE_SIZE_KIB``, ``SHARED_CACHE_SPILL_PAGES``). Only ``create`` (a private
     build) or a lifecycle owner's ``journal_mode`` chooses WAL versus rollback, else ``_kept_journal``;
     an empty one leaves the journal alone for the checkpoint/handoff owner."""
     query = "mode=rwc" if create else "mode=rw"
@@ -634,6 +640,9 @@ def connect(path: pathlib.Path, tier: str, *, create: bool = False, wait_sec: fl
                     raise sqlite3.OperationalError(f"store journal mode {actual}, expected {journal_mode}")
             store_connections.set_busy_timeout(conn, sql_deadline)
             store_checkpoint.limit(conn, path)  # the kept journal size; on a store its job passes, the inline ceiling
+            if shared:
+                conn.execute(f"PRAGMA cache_size = {SHARED_CACHE_SIZE_KIB}")
+                conn.execute(f"PRAGMA cache_spill = {SHARED_CACHE_SPILL_PAGES}")
             store_connections.set_busy_timeout(conn, sql_deadline)
         except BaseException as exc:
             exc.rollback_confirmed = not conn.in_transaction

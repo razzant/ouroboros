@@ -68,7 +68,7 @@
 
 import { apiFetch, createAccountReset, getAccountReset, refreshAccountResources, withinRequestLifetime } from './api_client.js';
 import { harnessPresentation } from './harness_presentation.js';
-import { createObservationReads, lifecycleVerdict, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
+import { createObservationReads, isSubscriptionKind, lifecycleVerdict, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
 import { fmt, tx } from './i18n.js';
 
 export const STATUS_ENDPOINT = '/api/claudexor/status';
@@ -577,7 +577,7 @@ export function statusPayloadValid(payload) {
         && Array.isArray(payload.quota);
 }
 
-export function accountRows(payload) {
+export function accountRows(payload, { subscriptionSeats = false } = {}) {
     // Consume the REAL ControlCredentialProfilesResponse shape (Claudexor
     // packages/schema/src/credential-profile.ts): `profiles` is an ARRAY of
     // wrapper objects `{profile, status, identity}` with snake_case fields —
@@ -594,6 +594,10 @@ export function accountRows(payload) {
     const profiles = payload?.profiles?.profiles || [];
     for (const wrapper of Array.isArray(profiles) ? profiles : []) {
         const profile = wrapper?.profile || {};
+        // Setup's _profile_seat_verdict requires explicit enablement even on an older roster.
+        const status = wrapper?.status || {};
+        if (subscriptionSeats && (!profile.enabled || !isSubscriptionKind(profile.credential_kind)
+            || status.verification !== 'passed' || (status.availability && status.availability !== 'available'))) continue;
         rows.push({
             harness: String(profile.harness_id || ''),
             profile_id: String(profile.profile_id || ''),
@@ -606,7 +610,7 @@ export function accountRows(payload) {
             // Absent reads as enabled (fail-open): an older payload without
             // the field must not paint every account excluded from rotation.
             enabled: profile.enabled !== false,
-            status: wrapper?.status || {},
+            status,
             location_refusal: locationRefusal(profile, wrapper?.status),
         });
     }

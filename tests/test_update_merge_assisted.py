@@ -554,16 +554,22 @@ def test_marker_guarded_restore_replay_does_not_wipe_restored_work(tmp_path, mon
 
 
 def test_carrier_guidance_reaches_the_resolver_objective():
-    from supervisor.update_merge_policy import assisted_objective
+    """Keeping both histories can break P9 even when each side fits on its own."""
+    from ouroboros.tools.release_sync import carrier_spans_for, check_history_limit, substitute_carrier_spans
+    from supervisor.update_merge_policy import assisted_objective, carrier_guidance
+
+    history = next(span for span in carrier_spans_for("README.md") if span.carrier_id == "readme_history")
+    official = "".join(f"| 1.0.{i} | Official release |\n" for i in range(5, 0, -1))
+    local = "| 1.0.6 | Local release |\n"
+    assert check_history_limit(local + official)
+    merged, error = substitute_carrier_spans("Local intro\n" + local, (history,), official)
+    assert not error and merged == "Local intro\n" + official
+    assert not check_history_limit(merged)
 
     tx = {"target_sha": "t" * 40, "conflict_paths": ["README.md", "ouroboros/loop.py"]}
-    objective = assisted_objective(tx)
-    assert "Version carriers" in objective
-    assert "never delete this fork's local history rows" in objective
-    # No carrier in the conflict set -> no carrier lecture.
-    assert "Version carriers" not in assisted_objective(
-        {"target_sha": "t" * 40, "conflict_paths": ["ouroboros/loop.py"]}
-    )
+    guidance = carrier_guidance(tx["conflict_paths"]).strip()
+    assert guidance and guidance in assisted_objective(tx)
+    assert guidance not in assisted_objective({**tx, "conflict_paths": ["ouroboros/loop.py"]})
 
 
 def test_assisted_head_state_in_progress_then_committed(tmp_path, monkeypatch):

@@ -166,6 +166,7 @@ SAFETY_CRITICAL_PATHS = frozenset({
     # call. safety_config.py stays editable: it came from the editable config.py.
     "ouroboros/safety_records.py",
     "ouroboros/safety_evidence.py",
+    "ouroboros/safety_wake.py",
     "ouroboros/secret_masking.py",
     "ouroboros/runtime_mode_policy.py",
     "ouroboros/tools/extension_dispatch.py",

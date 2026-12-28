@@ -737,7 +737,8 @@ def _recorded_row(drive: Any, row: Any, recorded: dict[str, Any]) -> bool:
 
 
 def resolve_owner_source(ctx: Any, source: Any) -> dict[str, Any]:
-    """Resolve an actual owner source belonging to this task's conversation."""
+    """Resolve an actual owner source belonging to this task's conversation: words of theirs, never a forward's."""
+    from ouroboros.places import forwarded_row
     from ouroboros.tool_access import canonical_data_root
 
     if not isinstance(source, dict):
@@ -767,7 +768,7 @@ def resolve_owner_source(ctx: Any, source: Any) -> dict[str, Any]:
         # retaining an inbound-looking row or a copied owner reference (``owner_words.owner_row``).
         from ouroboros.owner_words import owner_row
 
-        if not owner_row(row, drive):
+        if forwarded_row(row) or not owner_row(row, drive):
             return {}
         # Canonicalize selectors to the actual row so omitting a client id or
         # adding caller fields cannot turn one owner message into two grants.
@@ -792,7 +793,7 @@ def resolve_owner_source(ctx: Any, source: Any) -> dict[str, Any]:
         roots = dict.fromkeys((Path(ctx.drive_root), drive))
         for root in roots:
             for row in drain_owner_entries(root, task_id, include_acknowledged=True):
-                if row.get("msg_id") == source.get("msg_id") and row.get("kind") == KIND_OWNER_TEXT:
+                if row.get("msg_id") == source.get("msg_id") and row.get("kind") == KIND_OWNER_TEXT and not forwarded_row(row):
                     return {"kind": kind, "task_id": task_id, "msg_id": row["msg_id"],
                             "ts": row["ts"], "text": row["text"]}
     return {}

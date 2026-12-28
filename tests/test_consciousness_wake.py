@@ -13,13 +13,13 @@ import pytest
 from ouroboros import consciousness_wake as wake, dialogue_store as ds
 from tests._bindings import load_bindings, save_bindings
 from tests._cancel_intents_shared import qenv  # noqa: F401 - the shared reaper fixture
+from tests._consciousness_wake_shared import T0, _iso, _promoted_turn, _write
 from tests._dialogue import import_all
-from tests._store_shared import read_result, result_exists, seed_result
+from tests._store_shared import read_result, seed_result
 from tests._wake_summary_shared import UNPRICED, seed_wake
 from tests import test_consciousness as clock_tests
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-T0 = 1_800_000_000.0
 clock = clock_tests.clock
 
 
@@ -272,10 +272,6 @@ def test_a_scheduled_runs_sentence_joins_its_terminal_line_and_its_note_stays_ou
     line = next(line for kind, _, line in observation.events if kind == "task_terminal" and "sched1" in line)
     assert line.endswith(": Daily check" + (f": {summary}" if summary else ""))
     assert "Private note." not in observation.full_text()
-
-
-def _iso(ts):
-    return wake._iso(ts)
 
 
 def _result(root, task_id, *, status="completed", ts, cost=1.25, direct=False, quizzes=None, description="",
@@ -642,44 +638,8 @@ def test_the_boundary_survives_rotation_and_a_replaced_chain_is_disclosed(tmp_pa
 # --- canonical transitions: task results by identity, whether or not a chat row announced them ---
 
 
-def _write(root, task_id, **fields):
-    """A task result row exactly as stored (``ts`` is the first write; nothing else is inferred)."""
-    (root / "task_results").mkdir(exist_ok=True)
-    row = read_result(root, task_id) if result_exists(root, task_id) else {
-        "task_id": task_id, "_schema_version": 1, "metadata": {}, "description": f"do {task_id}"}
-    row.update(fields)
-    seed_result(root, task_id, row)
-    return row
-
-
 def _wake(root, boundary, now):
     return wake.observe_wake(root, boundary=boundary, since=T0 - 3600, now=now, reason="heartbeat")
-
-
-def _promoted_turn(root, task_id, *, placement=True, **fields):
-    """My human's Main turn their move took to a project (the move's own binding, ``move_task_to_project``), ended as
-    ``fields`` say. ``placement=False``: a turn typed in the project room, bound as its admission binds it
-    (``worker_chat_lane``: no placement)."""
-    from ouroboros.project_admission import direct_turn_basis
-    from ouroboros.project_placement import move_task_to_project, placement_basis
-    from ouroboros.projects_registry import bind_task_to_project, create_project
-
-    project = create_project(root, "fixture-project", name="Fixture project")
-    text = "Please take this conversation work into a project."
-    ref = {"chat_id": 1, "ts": _iso(T0 - 300), "client_message_id": "origin",
-           "text_sha256": hashlib.sha256(text.encode()).hexdigest()}
-    birth = {"_is_direct_chat": True, "chat_id": project["chat_id"], "ts": _iso(T0 - 300),
-             "updated_at": _iso(T0 - 30), "status": "failed", "description": "Fixture report",
-             "reason_code": "provider_unavailable", "terminal_origin": "host_notice",
-             "_execution_owner": {"kind": "direct", "lane": "project", "executor": "worker"}}
-    if placement:
-        move_task_to_project(root, task_id, project["id"], origin={"ref": ref, "text": text}, initiated_by="owner",
-                             basis=placement_basis(root, task_id, project["id"]), running={}, pending=[])
-    else:
-        bind_task_to_project(root, task_id, project["id"], project["chat_id"],
-                             origin={"ref": {**ref, "chat_id": project["chat_id"]}},
-                             admission_basis=direct_turn_basis(root, project["id"]))
-    return _write(root, task_id, **{**birth, **fields})
 
 
 _TYPED_REFUSAL = {"reason_code": "resource_refusal_no_resend", "outcome_axes": {
@@ -2574,7 +2534,7 @@ def test_a_commented_choice_reaches_the_wake_and_its_masked_projection(tmp_path,
     from ouroboros.artifacts import read_actor_source_bytes
 
     secret = "fixture-approval-marker-012345"
-    monkeypatch.setattr(safety, "configured_secret_values", lambda: (secret,))
+    monkeypatch.setattr(safety, "configured_secret_values", lambda *, strict=False: (secret,))
     comment = "  Only after the maintenance window.  "
     fingerprint = "fixture-computer-fingerprint"
     producer = tmp_path / "producer" if announced else tmp_path
@@ -2600,12 +2560,18 @@ def test_a_commented_choice_reaches_the_wake_and_its_masked_projection(tmp_path,
     wake.prepare_wake(task, tmp_path)
     observed = task["metadata"]["wake_observation"]
     safety_evidence = json.loads(read_actor_source_bytes(tmp_path, task["id"], observed["safety_source"]))
-    masked = safety_evidence.get("projection", observed["projection_text"])
+    masked, = [row["text"] for kind, row in safety_evidence["rows"] if kind == "card_answer" and row["owner"]]
     author = "the program's text" if by_program else "the text of task asker"
     for text in (task["text"], observed["projection_text"], masked):
         assert text.count(comment) == text.count("Only for the lab job.") == 1
-        assert f"{author}, as is its detail" in text and "The unselected condition." not in text
         assert fingerprint not in text
+    for text in (task["text"], observed["projection_text"]):
+        assert f"{author}, as is its detail" in text and "The unselected condition." not in text
+    # Safety can resolve a reference to either option. Only the comment is the owner's own text.
+    writer = "Host program" if by_program else "Ouroboros, task asker"
+    assert masked.endswith(f"owner wrote: {comment}; card by {writer}: Use a computer for this job?\n"
+                           "1. Use the replica (Only for the lab job. ***)\n2. Keep it here (The unselected condition.)\n"
+                           "(host record: my human pressed option 1)")
     assert secret in task["text"] and secret not in masked
     assert owner_quiz.quiz_states(producer, "asker")["q1"] == block
 

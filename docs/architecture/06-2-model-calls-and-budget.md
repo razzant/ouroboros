@@ -26,13 +26,13 @@ Words: §10. A **route** is a provider with its address, key and model, for a su
 
 **My choice gives way** in Chat where it is proven to make a request fail, cut its input or shorten its reply: the host drops it and says so in `route_drop`. If OpenRouter refuses a request before any work, the host may repeat it once without my choice. Settings and cited words are never set aside for these reasons.
 
-**What is known about a route.** `state/route_health.json` keeps up to 64 connections whose key, payment or access was refused, until a call is accepted or the connection changes. `inspect_route` shows the rules in force, who set each, that refusal and recent calls.
+`state/route_health.json` keeps key, payment or access refusals for up to 64 connections until success or a connection change. `inspect_route` shows them, the rules and their authors, and recent calls by cause: lost connection, Stop, Restart, host timeout, unknown. It counts accounting errors after replies separately.
 
 Code: `openrouter_routing.py` (the sources), `serving_preferences.py`, `openrouter_serving_fit.py` (giving way), `llm_fallback.py`, `response_limits.py` (length of a reply), `route_health.py`, `capability_breakage.py`, `route_inspection.py`.
 
 ### Usage ledger substrate vs. accounting policy
 
-**One place for money.** `state/usage.sqlite` is the only authority on money, and `usage_store.py` is its only writer. It holds one row for every physical attempt, that is, one request to a provider, one for each delegated run, and one for each run of a skill that can reach a provider outside my metering (`external_unmetered`), which says neither how many calls it made nor what they cost. [USAGE_STORE](../USAGE_STORE.md) owns the fields.
+**Money.** The sole ledger `state/usage.sqlite`, written only by `usage_store.py`, holds one row per request to a provider, per delegated run and per run of a skill that can reach a provider outside my metering (`external_unmetered`, calls and cost unknown). Fields: [USAGE_STORE](../USAGE_STORE.md).
 
 **A failed reply can cost money.** A valid bill is booked even if the call failed or was cancelled, and it gives no permission to send again. If the amounts contradict each other or are incomplete, the attempt stays unresolved. Without an amount, zero is assumed only if the refusal shows that no work was done.
 

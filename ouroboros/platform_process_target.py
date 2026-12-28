@@ -10,6 +10,7 @@ Signal operations stay in platform_layer; these witnesses own their lifetime.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import os
 import re
 import subprocess
@@ -17,6 +18,24 @@ import threading
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
+
+
+_TREE_SIGNALS = contextvars.ContextVar("tree_signals", default=None)
+
+
+@contextlib.contextmanager
+def capture_tree_signals(roots):
+    """Which measured processes actually took this caller's force signal, by tree root and birth.
+
+    A stop's outstanding targets include processes it never asked. Keep delivery separate, in memory
+    only for the requested roots. The caller must still prove exit.
+    """
+    signals = {pid: {} for pid in roots}
+    token = _TREE_SIGNALS.set(signals)
+    try:
+        yield signals
+    finally:
+        _TREE_SIGNALS.reset(token)
 
 
 def linux_process_stat(pid: int) -> tuple[int, list[bytes]]:
@@ -265,6 +284,8 @@ class _WindowsTree:
             _winapi.TerminateProcess(self.held[pid][0], 1)
         except OSError:
             return not self.runs(pid)
+        if (signals := _TREE_SIGNALS.get()) and self.pid in signals:
+            signals[self.pid][pid] = f"win-filetime:{self.held[pid][1]}"
         return True
 
     def cleared(self) -> bool:
@@ -503,15 +524,29 @@ def kill_measured_tree(pid: int, birth: str, exclude_pids: Any = None, *, group:
     asked = bool(group and platform.process_group_id(pid) == pid != platform.current_process_group_id()
                  and not any(platform.process_group_id(kept) == pid for kept in spared)
                  and platform.kill_process_group_id(pid))
+    delivered = (_TREE_SIGNALS.get() or {}).get(pid)
     for target in targets:  # the root last
         if target not in proven:  # seen to end meanwhile or not: whoever bears that number now is not asked
             continue
+        # POSIX can accept a signal for a zombie, even one killed earlier by another caller.
+        live = delivered is not None and _live_target(target, births[target])
         sent = platform.process_start_time(target) == births[target] and platform.force_kill_pid(target)
+        if live and sent is True:
+            delivered[target] = births[target]
         if target == pid:
             asked = asked or sent is not False
         elif sent is False and not force and not seen_ended(target, births[target]):
             return False
     return asked
+
+
+def _live_target(pid, birth):
+    try:
+        from ouroboros.process_identity import observe_process
+
+        return observe_process(pid) == (birth, True)
+    except Exception:
+        return False  # a missing observation never changes whom the stop asks
 
 
 def port_listeners(port: int, among: Any = ()) -> dict[int, str]:

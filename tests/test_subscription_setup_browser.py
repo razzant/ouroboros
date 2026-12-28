@@ -6,6 +6,10 @@ import time
 
 import pytest
 
+from tests._onboarding_shared import (
+    LIVE_SNAPSHOT, _pool, _profile,
+    onboarding as onboarding,  # explicit re-export of the real atomic settings fixture
+)
 from tests._subscription_browser_shared import (
     PREVIEW_META as PREVIEW_META,
     PREVIEW_SCOPE as PREVIEW_SCOPE,
@@ -19,10 +23,6 @@ from tests._subscription_browser_shared import (
     subscription_ui as subscription_ui,
 )
 from tests._wizard_walk import rail_shows_its_steps, skip_to_review
-from tests.test_onboarding_complete_endpoint import (
-    LIVE_SNAPSHOT, _pool, _profile,
-    onboarding as onboarding,  # explicit re-export of the real atomic settings fixture
-)
 from tests.ui_chat_viewport_smoke import wait_drawer_closed
 
 pytestmark = [pytest.mark.ui_browser]

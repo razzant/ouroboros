@@ -29,7 +29,7 @@ from ouroboros.platform_process_target import (  # noqa: F401 — platform facad
     process_name, process_start_date, process_start_time_legacy, set_apart, still_running, end_measured,
     port_listeners, linux_process_children, windows_process_children, windows_end_process, windows_end_tree,
     windows_boot_id, windows_end_held, windows_end_owed, windows_tree_asked, windows_tree_owed, end_held_now,
-    kill_measured_tree, seen_ended,
+    capture_tree_signals, kill_measured_tree, seen_ended,
 )
 
 log = logging.getLogger(__name__)

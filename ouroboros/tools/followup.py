@@ -813,7 +813,7 @@ def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: s
 
     The row keeps the words and when they were written; the scheduler tick shows
     them at the trigger (``supervisor/schedule_notes.py``)."""
-    from ouroboros.owner_words import OWNER_PRESS, OWNER_WORD_SOURCES, carried_owner_corpus
+    from ouroboros.owner_words import OWNER_FORWARD, OWNER_PRESS, OWNER_WORD_SOURCES, carried_owner_corpus
     from ouroboros.schedule_contract import NOTE_DESTINATION, schedule_recipient
     from ouroboros.utils import utc_now_iso
     from supervisor.queue import ScheduleRefused, ScheduleStoreUnreadable, upsert_scheduled_task
@@ -825,7 +825,7 @@ def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: s
     if not mine and (owner_basis or destination):
         # Keep the verified cite even if the writer's room is unknown. Only a recorded room carries other words.
         words = [owner_basis] if owner_basis else [row for row in carried_owner_corpus(ctx)
-                 if row.get("source") in OWNER_WORD_SOURCES | {OWNER_PRESS}]
+                 if row.get("source") in OWNER_WORD_SOURCES | {OWNER_PRESS, OWNER_FORWARD}]
         if words:
             corpus = schedule_source_facts(ctx, words)
     record = {

@@ -188,7 +188,8 @@ def test_off_mode_describes_nothing(monkeypatch):
     assert "a red bicycle" not in out[0]["content"][1]["text"]
 
 
-def test_caption_call_records_observability(monkeypatch, tmp_path):
+@pytest.mark.parametrize("limited", [False, True], ids=["caption-limit", "task-deadline"])
+def test_caption_call_records_observability(monkeypatch, tmp_path, limited):
     import queue
     import time
     from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
@@ -207,18 +208,19 @@ def test_caption_call_records_observability(monkeypatch, tmp_path):
     messages = _image_message()
     messages[0]["content"][1].pop("_caption")
 
+    monkeypatch.setenv("OUROBOROS_VISION_CAPTION_TIMEOUT_SEC", "17")
     events = queue.Queue()
     llm = FakeLLM()
     out = prepare_messages_for_send(
         messages,
         routing=VisionRoutingContext(
             "not/vision", llm, {}, drive_root=tmp_path, task_id="task-1",
-            event_queue=events, deadline_ts=time.time() + 10,
+            event_queue=events, deadline_ts=time.time() + 10 if limited else None,
         ),
     )
 
     assert out[0]["content"][1]["text"] == "[image caption: fresh caption]"
-    assert 0 < llm.timeout <= 10
+    assert 0 < llm.timeout <= 10 if limited else llm.timeout == 17
     calls = list((tmp_path / "observability" / "calls").rglob("*.json"))
     assert calls
     event_rows = []
