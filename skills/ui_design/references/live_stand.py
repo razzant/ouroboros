@@ -130,9 +130,14 @@ _JS = r"""
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); };
   const placeRow = (id) => [...document.querySelectorAll('[data-nav-page]')].find((n) => n.getAttribute('data-nav-page') === id);
   const places = () => [...new Set([...document.querySelectorAll('[data-nav-page]')].map((n) => n.getAttribute('data-nav-page')))];
-  const go = (id) => { const b = placeRow(id); if (b) b.click(); return Boolean(b); };
+  // A page of Settings that no list leads to (MCP servers, Sources) is opened by its address: "settings/tools".
+  const go = (id) => { const b = placeRow(id), page = id.startsWith('settings/') && window.__ouroSettings ? id.slice(9) : '';
+    if (page) void window.__ouroSettings.open(page); else if (b) b.click();
+    return Boolean(page || b); };
+  const pageShown = (path) => ([...document.querySelectorAll('[data-settings-page]')].some((n) => n.dataset.settingsPage === path && vis(n)) ? '' : 'its page is not shown');
   // "" when the place a press asked for is the one shown: its page-<id> section, else its row chosen.
   const placeShown = (id) => { const page = document.getElementById(`page-${id}`);
+    if (id.includes('/')) return pageShown(id.slice(id.indexOf('/') + 1));
     if (page) return vis(page) ? '' : 'did not open';
     return (placeRow(id) || document.body).getAttribute('aria-current') === 'page' ? '' : 'did not open'; };
   const shownPage = () => ['.page.active', '.page:not([hidden])'].flatMap((s) => [...document.querySelectorAll(s)]).find(vis) || document;   // Main shows under a place's window
@@ -161,7 +166,7 @@ _JS = r"""
     if (id) { const panel = document.getElementById(id); return !panel ? `its panel ${id} does not exist` : vis(panel) ? '' : 'its panel is not shown'; }
     if (t.getAttribute('role') === 'tab') return t.getAttribute('aria-selected') === 'true' ? '' : 'it is not selected';
     const pane = t.closest('.section-shell') && t.closest('.section-shell').querySelector(':scope > .section-pane');
-    if (pane && pane.contains(t)) return [...pane.querySelectorAll('[data-settings-page]')].some((n) => n.dataset.settingsPage === opens(t) && vis(n)) ? '' : 'its page is not shown';
+    if (pane && pane.contains(t)) return pageShown(opens(t));
     return t.getAttribute('aria-current') === 'page' && pane && vis(pane) ? '' : 'its page is not shown'; };
   // Project rooms a press can open (a room being deleted cannot), and whether a room is the open one.
   const rooms = () => [...document.querySelectorAll('.nav-project-row[data-project-id]')].filter((b) => !b.disabled)
@@ -708,7 +713,11 @@ def _screens(stand, plan, known, discover, rooms, notes, combo, missed):
                 yield place, None, place, served
         else:
             for page in sorted(set(pages) - {view.get("target") for view in views}):
-                _note(notes, f"{place} lists no page '{page}'")
+                why, twin = stand.nav(f"{place}/{page}")   # one no list leads to: by its address
+                if why:
+                    _note(notes, f"{place} has no page '{page}'")
+                else:
+                    yield place, {"name": page, "shows": page}, f"{place}-{_slug(page)}", served or twin
             views = [view for view in views if view.get("target") in pages]
         yield from visit(views, twin_views, place)
     listed = stand.rooms() if rooms else []

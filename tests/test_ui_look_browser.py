@@ -254,19 +254,21 @@ html = '''<nav><button data-nav-page="settings">Settings</button></nav><main cla
 <button class="section-row" data-extensions-open="tools" data-section-out><span class="section-row-title">MCP servers</span></button>
 <button class="section-row" data-extensions-open="lost" data-section-out><span class="section-row-title">Lost</span></button></section>
 <section data-settings-page="extensions/skills" hidden>The skills</section><section data-settings-page="tools" hidden>The servers</section>
+<section data-settings-page="extensions/sources" hidden>Listed by no page</section>
 </div></div></main>'''
 with stand.Stand(engine=row["engine"], executable_path=row.get("executable_path"), sandbox=row.get("sandbox", True),
                  launch_args=row.get("args") or (), fallback=False, keep_intercepted=False, out=sys.argv[3],
                  url="http://127.0.0.1:9") as s:
     s.page.set_content(html)
-    s.page.evaluate('''() => document.querySelector(".section-pane").addEventListener("click", (event) => {
-        const path = event.target.closest("[data-extensions-open]").dataset.extensionsOpen;   // a page opens over the open one
-        document.querySelectorAll("[data-settings-page]").forEach((page) => { page.hidden = page.dataset.settingsPage !== path; }); })''')
+    s.page.evaluate('''() => { const open = (path) => document.querySelectorAll("[data-settings-page]").forEach((page) => { page.hidden = page.dataset.settingsPage !== path; });
+        document.querySelector(".section-pane").addEventListener("click", (event) => open(event.target.closest("[data-extensions-open]").dataset.extensionsOpen));   // a page opens over the open one
+        window.__ouroSettings = { open }; }''')
     s.page.evaluate(stand._JS)
     views, listed = s.tabs(), s.inner()
     print(json.dumps({"views": [view["target"] for view in views], "listed": [(page["name"], page["target"]) for page in listed],
                       "distinct": len({each["i"] for each in views + listed}),
-                      "pressed": [s.tab(page["i"], wait_ms=50)[0] for page in listed], "places": s.places()}))
+                      "pressed": [s.tab(page["i"], wait_ms=50)[0] for page in listed], "places": s.places(),
+                      "addressed": [s.nav("settings/" + path, wait_ms=50)[0] for path in ("extensions/sources", "tools", "nowhere")]}))
 """
 
 
@@ -276,3 +278,4 @@ def test_the_stand_presses_each_page_a_page_lists_from_under_the_one_opened_befo
     assert seen["places"] == ["settings"] and seen["views"] == ["extensions"], seen
     assert seen["listed"] == [["Skills", "extensions/skills"], ["MCP servers", "tools"], ["Lost", "lost"]], seen
     assert seen["distinct"] == 4 and seen["pressed"] == ["", "", "its page is not shown"], seen
+    assert seen["addressed"] == ["", "", "its page is not shown"], "a page no list leads to is opened by its address"

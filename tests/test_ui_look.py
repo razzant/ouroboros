@@ -709,7 +709,7 @@ class _FakeStand:
     or the draft hide a class."""
     made: list = []
     report: Path = Path()
-    shell_fails, lists, listed, served_lacks, unopened, draft_hides = False, (), {}, (), (), False
+    shell_fails, lists, listed, served_lacks, unopened, draft_hides, addressed = False, (), {}, (), (), False, ()
 
     def __init__(self, **kw):
         _FakeStand.made.append(kw)
@@ -737,6 +737,8 @@ class _FakeStand:
         return ["alpha", "beta"]
 
     def nav(self, place):
+        if "/" in place:   # a page by its address: one that no list of the place leads to
+            return ("" if place in self.addressed else "its page is not shown"), (None if self.twin is None else "")
         self.place = place
         lacks = "the served interface has no such place" if place in self.served_lacks else ""
         return ("did not open" if place in self.unopened else ""), (None if self.twin is None else lacks)
@@ -944,9 +946,18 @@ def test_the_pages_a_page_lists_are_looked_at_after_it_and_one_page_can_be_asked
     assert screens(_look(tmp_path, monkeypatch, places=["beta"], frames="first")) == [("beta-one", "panel-0", False), *two]
     alone = _look(tmp_path, monkeypatch, places=["beta/panel-1", "beta/panel-7"], frames="first")
     assert screens(alone) == two, "neither the place's own screen nor its other pages"
-    assert "beta lists no page 'panel-7'" in alone["notes"]
+    assert "beta has no page 'panel-7'" in alone["notes"]
     assert [line for line in alone["not_looked"] if "was asked for" in line] == [
         "the place 'beta/panel-7' was asked for, yet no screen of it was measured"]
+
+
+def test_a_page_no_list_leads_to_is_looked_at_by_its_address(tmp_path, monkeypatch):
+    """Settings' MCP servers and Sources are found by a search, so no walk over the rows meets them."""
+    monkeypatch.setattr(_FakeStand, "addressed", ("beta/tools", "beta/deep/sources"))
+    report = _look(tmp_path, monkeypatch, places=["beta/tools", "beta/deep/sources", "beta/panel-0"], frames="first")
+    assert [(s["screen"], s["tab"], s["shows"], bool(s.get("served"))) for s in report["screens"]] == [
+        ("beta-deep_sources", "deep/sources", "deep/sources", True), ("beta-tools", "tools", "tools", True), ("beta-one", "One", "panel-0", True)]
+    assert not [line for line in [*report["notes"], *report["not_looked"]] if "has no page" in line or "was asked for" in line]
 
 
 def test_views_that_do_not_show_leave_the_search_unfinished_and_a_named_place_unmeasured(tmp_path, monkeypatch):
