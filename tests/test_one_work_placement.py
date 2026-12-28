@@ -728,8 +728,7 @@ def test_repeated_conversion_of_placed_preparing_turn_never_rearms_folder_retry(
 
 
 def test_a_lane_wait_names_only_work_holding_the_folder_now_never_a_row_a_walk_picked(tmp_path, monkeypatch):
-    """Opus 16.11.2026: two rooms share one recorded folder and a store gate (here a schedule's control) refuses both
-    rows every pass. The row a walk picks holds the folder only for the rest of that walk and may never start, so no
+    """Two rooms share one folder and a schedule control refuses both. A choice alone holds no folder, so no
     wait names it (``dispatch_choice.lane_waits`` counts what runs or is claimed). Work that does hold the folder is
     named for both rows; the chooser writes nothing on a row and persists nothing for a wait."""
     from supervisor import dispatch_choice, evolution_lifecycle, state
@@ -747,16 +746,18 @@ def test_a_lane_wait_names_only_work_holding_the_folder_now_never_a_row_a_walk_p
                       "workspace_root": str(shared), "workspace_mode": "external", "metadata": {}}
                      for tid, room in (("first", "room-a"), ("second", "room-b")))
     workers.PENDING.extend([first, second])
-    monkeypatch.setattr(dispatch_choice, "_own_refusal", lambda queue, row, held: "schedule_control")
+    seen = []
+    monkeypatch.setattr(dispatch_choice, "_own_refusal",
+                        lambda queue, row, held: seen.append(row["id"]) or "schedule_control")
     marks = []
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **kw: marks.append(kw.get("reason")) or True)
 
-    def one_pass():  # ``run_pass``'s rounds with two idle workers: a walk, then one without what the store refused
+    def one_pass():
         assert dispatch_choice.choose(queue, 5.0, (), limit=2) == []
-        assert dispatch_choice.choose(queue, 5.0, (), limit=2, excluded={"first"}) == []
 
     for _ in range(3):
         one_pass()
+    assert seen == ["first", "second"] * 3
     with queue._queue_lock:
         assert dispatch_choice.lane_waits() == {}, "a walk's pick holds no lane"
     fields = {row["id"]: set(row) for row in (first, second)}  # as the chooser's own passes left them
@@ -765,6 +766,7 @@ def test_a_lane_wait_names_only_work_holding_the_folder_now_never_a_row_a_walk_p
                                          "workspace_mode": "external"}, "worker_id": 0}
     one_pass()
     one_pass()
+    assert seen == ["first", "second"] * 3, "a real holder keeps both out before the store gate"
     wait = {"lane": "folder", "task_id": "other", "project_id": "elsewhere", "folder": str(shared)}
     with queue._queue_lock:
         assert dispatch_choice.lane_waits() == {"first": wait, "second": wait}

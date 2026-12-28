@@ -113,15 +113,15 @@ def _prune_cancellation_fences(*, protected: set[str]) -> None:
         CANCELLED_ROOT_FENCES.pop(stale, None)
 
 
-def root_cancellation_fenced(task: Dict[str, Any], root_task_id: str = "") -> bool:
+def root_cancellation_fenced(task: Dict[str, Any], root_task_id: str = "", ancestry: Optional[dict] = None) -> bool:
     """Whether this task descends from ANY task whose cancellation has begun.
 
     The full ANCESTRY is walked (not just root/immediate parent): `/api/tasks/{id}/
     cancel` accepts any live id, so a mid-tree cascade must also refuse a grandchild
     that a still-live deeper descendant schedules afterwards — its root is the
     original root and its parent is not the cancelled node. Callers hold the queue
-    lock, so the live maps are a consistent view; the walk is depth-bounded exactly
-    like the cascade snapshot's.
+    lock. A scan may share an initially empty ``ancestry`` only within one unchanged
+    hold of that lock. Always consult the current fences, even on a repeated path.
     """
     if not CANCELLED_ROOT_FENCES:
         return False
@@ -135,20 +135,19 @@ def root_cancellation_fenced(task: Dict[str, Any], root_task_id: str = "") -> bo
             return True
     if not parent:  # a root has no ancestry to walk: never build the live map for it
         return False
-    q = _queue_module()
-    live: Dict[str, Dict[str, Any]] = {
-        str(item.get("id") or ""): item for item in q.PENDING if isinstance(item, dict)
-    }
-    live.update({
-        str(rid): meta["task"] for rid, meta in q.RUNNING.items()
-        if isinstance(meta, dict) and isinstance(meta.get("task"), dict)
-    })
+    if ancestry is None:
+        ancestry = {}
+    if not ancestry:
+        q = _queue_module()
+        ancestry.update((str(item.get("id") or ""), item) for item in q.PENDING if isinstance(item, dict))
+        ancestry.update((str(rid), meta["task"]) for rid, meta in q.RUNNING.items()
+                        if isinstance(meta, dict) and isinstance(meta.get("task"), dict))
     seen: set[str] = set()
     while parent and parent not in seen and len(seen) < 100:
         if parent in CANCELLED_ROOT_FENCES:
             return True
         seen.add(parent)
-        ancestor = live.get(parent)
+        ancestor = ancestry.get(parent)
         parent = str(ancestor.get("parent_task_id") or "").strip() if isinstance(ancestor, dict) else ""
     return False
 

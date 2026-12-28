@@ -96,9 +96,9 @@ Code: `supervisor/schedule_watch.py`, `schedule_contract.py` (the definition), `
 
 ### Which task starts next
 
-**Who goes first.** Tasks, reviews and skill publications come first, then Evolution, then everything else. Within a kind the order of arrival decides as a rule.
+**Who goes first.** Tasks, reviews and skill publications normally precede Evolution, then everything else. Ties follow arrival order. When a store is busy, independent work can pass while the first writer keeps its turn.
 
-**Why a task still waits.** The card may say only Queued, but something holds it: a Pause, a Stop or a limit on the task or its tree, a hold that a restart or an unread receipt left (§5.1 "What a start restores"), an unfinished move into a Project, an earlier copy of the same task, the limit on helpers at work, another tree that writes in its folder (§6.15 "Project registry and lease"), its schedule, a Restart that I asked for, a spent money limit, or no free worker and no room for another.
+**Why a task still waits.** Queued may mean a Pause, Stop or limit on the task or its tree, a restart or unread receipt (§5.1), an unfinished move into a Project, an earlier copy of the task, the cap on acting helpers, another tree writing in its folder (§6.15), its schedule, a Restart I asked for, a spent budget, no free worker or too little memory to start one.
 
 **How a start is made safe.** Before a task is handed to a worker, the host saves the queue and writes that the task may have started, because after a crash nobody could otherwise tell whether it had run. So as a rule such a task is held after a restart, and whoever releases it should first check what it may already have done outside. It goes on by itself only if saved work proves where to go on, or if it provably never reached a worker.
 
@@ -106,7 +106,7 @@ Code: `supervisor/dispatch_choice.py`, `supervisor/worker_assignment.py`, `super
 
 ### Workers: how many, and when one is ready
 
-**Room for another.** A new worker starts for work that no idle worker will take, if one more of the expected size fits into the free memory above a reserve of a tenth of the machine. `OUROBOROS_MAX_WORKERS`, empty by default, limits only workers that act; one whose task waits in place does not count (§5.1). If no project worker acts or is starting, one may start without room, because a small machine must be able to work at all. Confirmed critical memory pressure refuses that one too: running work and conversation go on, an idle worker still takes work, what needs a new one waits, and neither a Restart nor a higher cap helps. Idle workers beyond the need end as soon as their own late work is over, to free memory.
+**Room for another.** Assignment checks memory once a tick at most, only for work beyond idle and starting project workers. Each start keeps its share of that reading above a reserve of a tenth of the machine. `OUROBOROS_MAX_WORKERS`, blank by default, limits acting workers and claims. Growth also counts idle and starting project workers. Waiting in place frees a place (§5.1). If no project worker acts or is starting, one may start without room so even small machines can work. Critical pressure bars even that start despite a Restart or higher cap. Running work, conversation and idle reuse go on. Surplus workers exit after their late duties to free memory.
 
 **A worker is ready when it says so.** It first records itself in the process ledger (§9) or exits. Three silent starts or registration failures close its slot until Restart; other deaths at start have no such limit. If all project slots close, new work is refused with `worker_pool_unavailable`, and queued work that never started fails with advice to restart. Paused work is kept; conversation and update recovery go on.
 
