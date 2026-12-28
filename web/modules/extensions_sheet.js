@@ -85,7 +85,7 @@ export function groupsHtml(now, step = null) {
 export function foundHtml(now, query) {
     const hits = findConnections(query, now);
     const places = hits.places.map((place) => connectionRowHtml({ key: `place:${place.id}`, attrs: `data-place="${escapeHtml(place.id)}"`, glyph: serviceGlyph(place.icon),
-        name: authored(placeTitle(place)), fact: [place.circle?.name, place.serviceLabel].filter(Boolean).join(' · ') }));
+        name: authored(placeTitle(place)), fact: [now.places.circles.find((circle) => circle.id === place.circle?.id)?.name, place.serviceLabel].filter(Boolean).join(' · ') }));
     const skills = hits.skills.map((skill) => connectionRowHtml({ key: `skill:${skill.name}`, attrs: `data-skill="${escapeHtml(skill.name)}"`, glyph: serviceGlyph(skill.icon || { name: 'skills' }),
         name: authored(skillTitle(skill)), fact: tx(skill.enabled ? 'Skill' : 'Skill off'), quiet: !skill.enabled }));
     const pages = PAGES.filter(({ title, words }) => nameMatch(query, [title, ...words].flatMap((word) => [word, tx(word)])) < 3)

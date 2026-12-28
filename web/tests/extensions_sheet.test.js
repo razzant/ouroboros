@@ -137,7 +137,12 @@ test('the search finds services, chats, skills and the pages behind the sheet, a
     const found = async (query) => { await page.type(query); return page.find('[data-connections-found]').querySelectorAll('.connection-row').map((row) => words(row.querySelector('.connection-name'))); };
     assert.deepEqual(await found('slack'), ['Slack', 'Browse more', 'Add a server by hand']);
     assert.equal(page.find('[data-connection-groups]').hidden, true);
+    w.host.circles = [{ circle_id: 'home', name: 'Home' }];
+    w.host.places.find((each) => each.place_id === 't1').circle = { circle_id: 'home' };
+    w.env.window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: {} }));
+    await w.settle();
     assert.deepEqual(await found('chat t1'), ['Chat t1', 'Browse more', 'Add a server by hand']);
+    assert.equal(words(page.find('[data-connections-found]').querySelector('.connection-fact')), 'Home · Telegram', 'a chat found by its name says whose it is');
     assert.deepEqual(await found('weat'), ['Weather', 'Browse more', 'Add a server by hand']);
     assert.deepEqual(await found('mcp'), ['MCP servers', 'Browse more', 'Add a server by hand']);
     assert.deepEqual(await found('sources'), ['Sources', 'Browse more', 'Add a server by hand']);
