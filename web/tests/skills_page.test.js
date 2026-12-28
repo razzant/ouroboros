@@ -852,8 +852,6 @@ function browsePage(t) {
     const pane = () => document.getElementById('skills-pane-browse');
     const card = (id) => pane().querySelectorAll('.marketplace-card').find((node) => node.dataset.item === id);
     return { ...page, document, reply, card,
-        // The same answer a moment later: the board is drawn with the installed listing known (this fixture patches no card).
-        late: (body) => () => new Promise((resolve) => setImmediate(() => resolve(reply(body)))),
         says: (id) => card(id).querySelector('.skills-status-text').textContent,
         // A press as the page hears it: every listener from the pressed node up, the document's last.
         async press(node) {
@@ -870,8 +868,33 @@ function browsePage(t) {
             source_id: source.id, source_name: source.name, trust: source.trust, repo_url: source.url, ...extra }) };
 }
 
+test('Browse shown again draws its new catalog at once, whatever its sources take to answer', async (t) => {
+    const { env, state, layers, showPage, document, reply, card, entry } = browsePage(t);
+    const hub = { id: 'hub', name: 'Example hub', kind: 'hub', url: 'https://example.test/hub', trust: 'trusted' };
+    const catalog = (description) => reply({ items: [entry(hub, 'weather', { description })], sources: [hub], categories: [] });
+    env.routes.set('/api/skill-catalog', catalog('The first words.'));
+    env.routes.set('/api/skill-sources', reply({ sources: [hub] }));
+    env.routes.set('/api/extensions', reply({ skills: [] }));
+    const controls = mountSkillPages({ env, state, layers, showPage });
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('browse');
+        await settle();
+        assert.match(card('hub/weather').textContent, /The first words\./);
+        await controls.open('installed');
+        await settle();
+        const asked = () => env.calls.filter((path) => path === '/api/skill-sources').length, before = asked();
+        env.routes.set('/api/skill-sources', () => new Promise(() => {}));
+        env.routes.set('/api/skill-catalog', catalog('The words of today.'));
+        await controls.open('browse');
+        await settle();
+        assert.equal(asked(), before + 1, 'the sources are read again behind it');
+        assert.match(card('hub/weather').textContent, /The words of today\./);
+    } finally { controls.destroy(); }
+});
+
 test('Browse Update uses the card provenance and digest, including a cold listing without a detail link', async (t) => {
-    const { env, state, layers, showPage, document, reply, late, card, press, entry } = browsePage(t);
+    const { env, state, layers, showPage, document, reply, card, press, entry } = browsePage(t);
     const hub = { id: 'hub', name: 'Example hub', kind: 'hub', url: 'https://example.test/hub', trust: 'trusted' };
     const name = 'weather';
     const digest = 'a'.repeat(64);
@@ -880,7 +903,7 @@ test('Browse Update uses the card provenance and digest, including a cold listin
         source_key: 'git-a', catalog_id: null, content_hash: 'b'.repeat(64),
         install: { source: { id: 'hub', kind: 'hub' }, release: { version: '0.9.0' }, update_available: { digest, version: '1.0.0' } } };
     let row = listing;
-    env.routes.set('/api/skill-catalog', late({ items: [candidate], sources: [hub], categories: [] }));
+    env.routes.set('/api/skill-catalog', reply({ items: [candidate], sources: [hub], categories: [] }));
     env.routes.set('/api/skill-sources', reply({ sources: [hub] }));
     env.routes.set('/api/extensions', () => reply({ skills: [row] }));
     env.routes.set('/api/skill-catalog/item/hub/weather', () => new Promise(() => {}));
@@ -914,14 +937,14 @@ test('Browse Update uses the card provenance and digest, including a cold listin
 });
 
 test('a ClawHub copy of unknown author is updated from the author whose card is pressed, once the person says so', async (t) => {
-    const { env, state, layers, showPage, document, reply, late, card, press, entry } = browsePage(t);
+    const { env, state, layers, showPage, document, reply, card, press, entry } = browsePage(t);
     const registry = { id: 'clawhub', name: 'ClawHub', kind: 'registry', trust: 'review' };
     const byAuthor = (author) => entry(registry, 'weather', { id: `clawhub/${author}/weather`, registry_slug: `${author}/weather`,
         source_key: 'registry-a', owner: author, digest: '' });
     const copy = { name: 'weather', version: '0.9.0', enabled: true, review_status: 'clean', source: 'clawhub', source_key: 'registry-a',
         registry_slug: 'weather', content_hash: 'b'.repeat(64),
         install: { source: { id: 'clawhub', kind: 'registry' }, base_known: true, modified: false, release: { version: '0.9.0' } } };
-    env.routes.set('/api/skill-catalog', late({ items: [byAuthor('steipete'), byAuthor('thcjp')], sources: [registry], categories: [] }));
+    env.routes.set('/api/skill-catalog', reply({ items: [byAuthor('steipete'), byAuthor('thcjp')], sources: [registry], categories: [] }));
     env.routes.set('/api/skill-sources', reply({ sources: [registry] }));
     env.routes.set('/api/extensions', () => reply({ skills: [copy] }));
     const sent = [];

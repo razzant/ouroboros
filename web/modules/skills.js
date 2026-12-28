@@ -1464,18 +1464,19 @@ export function initSkills(ctx = {}) {
         if (!firstStartAsked && stillHere()) void host.confirmFirstStart(undefined, stillHere);  // asks by itself, so never in a hidden browser tab
     }
 
-    // Skills, Browse or Sources came on screen. Sources also supplies the trust facts the views use.
+    // Skills, Browse or Sources came on screen, drawn with the source list last read: a slow answer holds up no view. That
+    // list, which also supplies the views' trust facts, is read again behind it.
     function showView(view) {
         closeMenus();
         requestedSkill = '';
         ++viewVisit;
         activeTab = view;
         visible = true;
-        void store.sources({ fresh: true }).catch(() => null);
         paintChrome();
         // The retained cards must match the selected filter before the new read answers.
         if (view === 'installed') applyInstalledFilter();
         showActive();
+        void store.sources({ fresh: true }).catch(() => null);
     }
 
     // No view is on screen: another page of Settings, a level over a view, or another place.

@@ -259,6 +259,10 @@ def test_a_queued_connect_follows_its_job_and_never_claims_success_early(
     try:
         page.goto(URL, wait_until="networkidle")
         page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
+        # The rows of Extensions read the servers' status when they are shown; its Skills row leads on to the card.
+        open_view(page, "extensions")
+        page.wait_for_function("selector => document.querySelector(selector).textContent === 'Off'", arg=MCP_ANSWER)
+        page.locator('[data-extensions-open="extensions/skills"]').click()
         page.evaluate("""() => { window.toastLog = [];
             new MutationObserver(() => document.querySelectorAll('.toast').forEach((toast) => {
                 if (!window.toastLog.includes(toast.textContent)) window.toastLog.push(toast.textContent); }))
