@@ -209,6 +209,7 @@ def test_confirmed_worker_death_whose_write_failed_is_owed_by_the_process(tmp_pa
 
     write_task_result(tmp_path, "root", "running", root_task_id="root")
     _claim(tmp_path, "root", 99999, "b")
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: pid == 99999)
     real = task_store.patch_document  # the retirement's store write
     monkeypatch.setattr(task_store, "patch_document", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk")))
     assert repair.retire_ended_process(tmp_path, pid=99999, process_birth="b")["owed"] is True
@@ -238,8 +239,9 @@ def test_an_owed_root_held_child_retirement_lands_after_a_write_failure(tmp_path
     assert repair.retire_ended_process(tmp_path, pid=pid, process_birth=birth)["owed"] is True
     assert custody_owed.pending() == 1 and _witnesses(tmp_path) == {}
     monkeypatch.setattr(tool_custody, "retire_process_invocations", retire)
-    # No new process probe is available; the process that knew the death owes the write.
-    monkeypatch.setattr(repair, "owner_ended", lambda *_a: False)
+    with monkeypatch.context() as unprovable:
+        unprovable.setattr(repair, "owner_ended", lambda *_a: False)
+        assert custody_owed.drain() == 1, "the rows are read anew, so their owner's end is proven anew"
     assert "tool_handoff" in [b["kind"] for b in conflicting_writers(queue, "root")], "a passive census writes nothing"
     assert custody_owed.drain() == 0
     kinds = [b["kind"] for b in action_writers(queue, "root")]

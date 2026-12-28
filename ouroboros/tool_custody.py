@@ -479,7 +479,7 @@ def retained_tool_custody(root: Any, task_id: str, row: dict, *, excluding: str 
 
 
 def _retire_owned_claims(root: Any, holder: str, owned) -> List[str]:
-    """Turn the ``claimed`` rows ``owned`` selects into ``owner_dead``: effect unknown, never replayed.
+    """Turn the ``claimed`` rows ``owned(op, claim)`` selects into ``owner_dead``: effect unknown, never replayed.
 
     A known return stays ``returned`` and an already retired row is not rewritten:
     the death of a writer never erases what it had already reported. Returns the
@@ -499,7 +499,7 @@ def _retire_owned_claims(root: Any, holder: str, owned) -> List[str]:
         claims = dict(current.get("launch_handoffs") or {})
         retired = dict(current.get("retired_tool_invocations") or {})
         for op, claim in list(claims.items()):
-            if not isinstance(claim, dict) or claim.get("state") != "claimed" or not owned(claim):
+            if not isinstance(claim, dict) or claim.get("state") != "claimed" or not owned(op, claim):
                 continue
             fact = {**claim, "state": "owner_dead", "retired_at": utc_now_iso(),
                     "effect_outcome": "unknown", "replay_authorized": False}
@@ -535,12 +535,16 @@ def claim_owned_by_process(claim: dict, *, pid: int, process_birth: str, kernel_
     return bool(process_birth) and owner.get("pid") == pid and owner.get("process_birth") == process_birth
 
 
-def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kernel_birth: str = "") -> List[str]:
+def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kernel_birth: str = "",
+                               confirm: Any = None) -> List[str]:
     """The one claim retirement: every open claim the ended process wrote, across tasks and attempts.
 
     Called only with positive evidence that exact process ended (a joined
     retained Process, or ``local_custody_repair.owner_ended``); the open set is
-    the claimed rows, never task history. Returns the retired operation ids.
+    the claimed rows, never task history. Only claims read here are written: one
+    opened later is another process's, whatever number and birth it carries.
+    ``confirm`` is called in between, if any was read, and raises to keep them all.
+    Returns the retired operation ids.
     """
     import json
     import pathlib
@@ -550,23 +554,26 @@ def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kerne
     def owned(claim):
         return claim_owned_by_process(claim, pid=pid, process_birth=process_birth, kernel_birth=kernel_birth)
     with open_store(pathlib.Path(root), write=False) as txn:
-        rows = txn.conn.execute("SELECT task_id, facts FROM task_handoffs "
+        rows = txn.conn.execute("SELECT task_id, op_id, facts FROM task_handoffs "
                                 "WHERE kind='launch_handoffs' AND state='claimed'").fetchall()
-    holders = set()
-    for row in rows:
+    holders: dict[str, set[str]] = {}
+    for holder, op, facts in rows:
         try:
-            claim = json.loads(row[1])
+            claim = json.loads(facts)
         except (TypeError, ValueError):
             continue  # an unreadable row is not this process's; it stays held
         if isinstance(claim, dict) and owned(claim):
-            holders.add(str(row[0]))
+            holders.setdefault(str(holder), set()).add(str(op))
+    if holders and confirm:
+        confirm()
     retired: List[str] = []
     refused: List[Exception] = []
     from ouroboros.store import StoreBusy
 
     for holder in sorted(holders):  # one refusing row never starves the others; the fact stays owed for it
+        read = holders[holder]
         try:
-            retired += _retire_owned_claims(root, holder, owned)
+            retired += _retire_owned_claims(root, holder, lambda op, claim, read=read: op in read and owned(claim))
         except StoreBusy:
             raise  # a busy store refuses every row alike: retry the whole fact later, not each row now
         except Exception as exc:

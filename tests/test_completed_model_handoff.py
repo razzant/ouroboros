@@ -825,6 +825,25 @@ def test_worker_exit_retires_an_abandoned_receiver_without_consuming_its_price_r
     assert settled["settle_reason"] == "late_receipt" and settled["cost_usd"] == .15
 
 
+@pytest.mark.parametrize("door", ["retire_exited_process", "retire_ended_process"])
+def test_a_later_retirement_takes_no_receiver_while_a_successor_of_the_same_birth_may_own_it(
+        tmp_path, monkeypatch, door):
+    """The claims' rule (tests/test_tool_claim_custody.py) for receivers: the write comes after its caller's proof, and
+    a live process of that very number and birth can have bound them."""
+    from ouroboros import custody_owed, local_custody_repair, platform_layer
+
+    birth = "4242." + "ab" * 16
+    write_task_result(tmp_path, "root", "running", root_task_id="root")
+    _sent(tmp_path, pid=_SENDER, local_answer_consumer_id="receiver", local_answer_task_attempt=1,
+          local_answer_owner_birth=birth)
+    _probe(monkeypatch, kernel={_SENDER: birth})
+    monkeypatch.setattr(platform_layer, "process_start_time", lambda _pid: birth)
+    getattr(local_custody_repair, door)(tmp_path, pid=_SENDER, process_birth=birth, kernel_birth=birth)
+    assert custody_owed.drain() == 1 and not _retired(tmp_path)
+    _probe(monkeypatch, {_SENDER}, kernel={})
+    assert custody_owed.drain() == 0 and set(_retired(tmp_path)) == {"receiver"}
+
+
 def test_unbound_owner_proof_matrix(monkeypatch):
     from ouroboros.local_custody_repair import unbound_owner_ended
     from ouroboros.tool_custody import owner_proof

@@ -38,6 +38,8 @@ from tests._launch_stop_shared import (
     _executor_start,
     _held,
     _launch_row,
+    linked_member,
+    synthetic_birth,
     _ledgered_service,
     _payload,
     _pid_from,
@@ -479,12 +481,12 @@ def test_a_denied_chain_member_stays_owed_on_the_row_and_the_next_pass_of_each_c
     marker = "OURO_LAUNCH_SCOPE_" + "a" * 32
     rows = {
         leader: process_census._Row(leader, 2, leader, birth, 123.0, "alive", {marker}),
-        child: process_census._Row(child, leader, child, birth, 123.0, "alive", set()),
+        child: process_census._Row(child, leader, child, birth, 123.0, "alive", set(), synthetic_birth(1001)),
     }
     signals, denied = [], {child}
 
     def identities(pids):
-        return {pid: process_census._Identity("alive", rows[pid].birth, rows[pid].pgid)
+        return {pid: process_census._Identity("alive", rows[pid].birth, rows[pid].pgid, rows[pid].ppid, rows[pid].linux_birth)
                 if pid in rows else process_census._Identity("absent") for pid in pids}
 
     def signal(pid, *, graceful):
@@ -505,6 +507,7 @@ def test_a_denied_chain_member_stays_owed_on_the_row_and_the_next_pass_of_each_c
     monkeypatch.setattr(process_custody, "live_daemon_root_pids", lambda *a, **kw: set())
     monkeypatch.setattr(process_scope, "census", lambda *a, **kw: dict(rows))
     monkeypatch.setattr(process_scope, "read_identities", identities)
+    monkeypatch.setattr("ouroboros.platform_linux_abi.open_pidfd", lambda _pid: os.open(os.devnull, os.O_RDONLY))
     monkeypatch.setattr(process_scope, "birth_epoch", lambda value: 123.0 if value else 0.0)
     monkeypatch.setattr(platform_layer, "deliver_signal", signal)
     monkeypatch.setattr(process_scope, "_RESCAN_SETTLE_SEC", 0)
@@ -528,7 +531,7 @@ def test_a_denied_chain_member_stays_owed_on_the_row_and_the_next_pass_of_each_c
 
     stop()
     assert leader not in rows and child in rows
-    owed = {"pid": child, "birth": birth}
+    owed = linked_member(child, birth, synthetic_birth(1001))
     latest = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()][-1]
     assert latest["known_members"] == [owed], "the ledger row carries it"
     record = next(row for row in owned_shutdown.owned_records(tmp_path) if row["host_pid"] == leader)
@@ -708,11 +711,11 @@ def test_an_old_launchs_owed_child_outlives_a_new_process_that_reuses_its_dead_l
 
     ledger, records = _view(tmp_path)
     a_id, b_id = "launch-" + _HEX_A, ("launch-" + _HEX_B if b_row == "launch" else f"pid-{_PID}")
-    assert [row.get("known_members") for row in ledger if row["purpose"] == "service:old"] == [
-        [{"pid": _CHILD, "birth": _OLD_BIRTH}]], "A's owed child stays in the ledger"
+    owed = [linked_member(_CHILD, _OLD_BIRTH, synthetic_birth(_CHILD))]
+    assert [row.get("known_members") for row in ledger if row["purpose"] == "service:old"] == [owed]
     assert [row["owner_task"] for row in ledger if row["purpose"] == "service:new"] == ["running"], "and B's row"
     assert {rid: rec["ledger_entry"].get("known_members") for rid, rec in records.items()
-            if rec["purpose"] == "service:old"} == {a_id: [{"pid": _CHILD, "birth": _OLD_BIRTH}]}
+            if rec["purpose"] == "service:old"} == {a_id: owed}
     assert [rid for rid, rec in records.items() if rec["purpose"] == "service:new"] == [b_id]
 
     stop()

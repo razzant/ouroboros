@@ -74,7 +74,7 @@ No turn of my mind, nor the building of its context, runs on a server thread, be
 
 **15. A damaged list of Stops or owed answers is reported and never rebuilt from an empty one.** A broken `state/cancel_intents.json` or `state/terminal_deliveries.json` keeps its bytes, because it may still hold good rows. An empty view does not prove that none is owed. One broken row in the list of Stops blocks new claims and the assignment of queued work until somebody repairs it, but not Panic.
 
-**6. A shutdown stops the recorded processes of this server once, under one deadline.** A process not proven dead is stopped again at the next start. A signal needs a measured identity that matches the record. The shared engine outlives a fault and, unless new code needs another build, an ordinary Restart, because other programs use it (§9). No agent may delay Panic, and no client queues or repeats it, or it could stop the next run.
+**6. A shutdown stops the recorded processes of this server once, under one deadline.** Startup retries unconfirmed stops. Signal only a held child or a measured match for the record. The shared engine outlives a fault and, unless new code needs another build, an ordinary Restart, because other programs use it (§9). No agent may delay Panic, and no client queues or repeats it, or it could stop the next run.
 
 **19. An interrupted parent leaves no helper behind.** When work is cut off unsaved, its helpers not yet started are cancelled, except paused ones and starts still being prepared. A parent whose work was saved keeps its helpers as a rule (§5).
 

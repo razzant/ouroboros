@@ -249,6 +249,7 @@ def _adopt_published_extensions(pool_drive_root: str) -> None:
 
 def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload_base=""):
     """Bind a private emergency channel to this exact worker before it starts (``preload_base``: ``worker_main``)."""
+    import multiprocessing
     import socket
     import weakref
     from functools import partial
@@ -256,31 +257,44 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
     parent, child = socket.socketpair()
     try:
         parent.setblocking(False)
-        # The transport policy is the spawner's explicit fact, stated to EVERY child: a child forked on macOS
-        # takes the environment's proxies alone, as every lookup does elsewhere (the fork-safety rule); any
-        # other keeps the server's own policy, so a carried conversation reaches the model as the server would.
-        # An unstated child falls back to the legacy worker default (not to ask) in ``transport_no_proxy``.
+        # Only fork on macOS must avoid native proxy lookup. Tell every child its spawner's policy.
         from ouroboros import platform_layer
         from ouroboros.utils import transport_no_proxy
         from ouroboros.settings_integrity import worker_launch_inputs
 
         start_method = getattr(ctx, "get_start_method", None)
-        forked = str(start_method() if callable(start_method) else "") == "fork"
-        no_proxy = (forked and platform_layer.IS_MACOS) or transport_no_proxy()
+        method = str(start_method() if callable(start_method) else "")
+        if method == "forkserver" and platform_layer.IS_LINUX and not platform_layer.can_hold_children():
+            log.warning("This Linux gives no process descriptors: worker %s starts by spawn", wid)
+            ctx = multiprocessing.get_context("spawn")
+        no_proxy = (method == "fork" and platform_layer.IS_MACOS) or transport_no_proxy()
         args = (wid, in_q, out_q, str(repo_dir), str(drive_root), _current_custody_session_id(), child, no_proxy)
         kwargs = {"launch_inputs": worker_launch_inputs()}
         if preload_base:  # only an assisted update's start names its base
             kwargs["preload_base"] = preload_base
         proc = ctx.Process(target=worker_main, args=args, kwargs=kwargs)
         proc.daemon = True
+        platform_layer.hold_child(proc, child, parent)
         proc.start()
+        if (launch := platform_layer.held_child(proc)) is not None and not launch.admit():
+            # The first child is still outside worker_main. Closing our end refuses admission, even if it
+            # hasn't finished importing yet. Only the new child can ever read this slot's queue.
+            parent.close()
+            child.close()
+            from ouroboros.server_control import panic_termination_requested
+
+            if panic_termination_requested():
+                raise RuntimeError("worker launch cancelled by Panic")
+            log.warning("Worker %s launch could not be held. Retrying by spawn", wid)
+            return spawn_worker_process(multiprocessing.get_context("spawn"), wid, in_q, out_q, repo_dir,
+                                        drive_root, preload_base=preload_base)
     except BaseException:
         parent.close()
         raise
     finally:
         child.close()
-    proc._ouroboros_stop_socket = parent
     proc._ouroboros_stop_request = partial(request_worker_stop, weakref.proxy(proc))
+    proc._ouroboros_stop_socket = parent  # last: a Panic that already lists this child calls the request once it sees it
     weakref.finalize(proc, parent.close)  # fallback for failed/abandoned pool installation
     return proc
 
@@ -288,9 +302,8 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
 def request_worker_stop(proc):
     """Ask the worker's owners first; force our native child to stop after a bound.
 
-    This Process still owns its native Popen. It is NOT an attached PID/watch:
-    Process.kill retains multiprocessing's native exited-child checks, including
-    on Darwin, and works before the child installs or can service its lifeline.
+    On Linux the native backstop uses the descriptor proved before admission or the unreaped direct child.
+    It works before the lifeline is installed, even if the worker hangs.
 
     Panic budget: local child owners get 250 ms (``request_worker_owned_stops``),
     the lifeline bounds its callback at 500 ms, and this backstop requests the

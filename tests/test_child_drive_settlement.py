@@ -208,7 +208,8 @@ def test_a_measured_launch_keeps_its_family_drive_until_its_record_and_tree_are_
     # Only the launch is POSIX. Keep the host's file locks native throughout settlement.
     for module in (process_custody, workspace_executor):
         monkeypatch.setattr(module, "IS_WINDOWS", False)
-    monkeypatch.setattr(process_scope, "_pl", SimpleNamespace(IS_WINDOWS=False, current_process_group_id=lambda: 7_000_000))
+    monkeypatch.setattr(process_scope, "_pl", SimpleNamespace(
+        IS_WINDOWS=False, IS_LINUX=False, current_process_group_id=lambda: 7_000_000))
     monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda candidate: candidate == pid)
     monkeypatch.setattr(process_custody, "spared_daemon_roots", lambda _root: set())
     monkeypatch.setattr(process_scope, "read_identities", lambda pids, **_kw: {
@@ -1189,7 +1190,8 @@ def test_only_its_own_unread_process_keeps_a_family(tmp_path, monkeypatch, unrea
     _process_table(monkeypatch)
     birth, leaders = "Fri Nov 22 15:00:00 2019", {"sibling": 7_004_123, "elsewhere": 7_004_555}
     hidden = {leaders["elsewhere" if unread == "another_tasks" else "sibling"]}
-    monkeypatch.setattr(process_scope, "_pl", SimpleNamespace(IS_WINDOWS=False, current_process_group_id=lambda: 7_000_000))
+    monkeypatch.setattr(process_scope, "_pl", SimpleNamespace(
+        IS_WINDOWS=False, IS_LINUX=False, current_process_group_id=lambda: 7_000_000))
     monkeypatch.setattr(process_custody, "spared_daemon_roots", lambda _root: set())
     monkeypatch.setattr(process_scope, "census", lambda *_a, **_kw: {})  # the table shows neither leader
     monkeypatch.setattr(process_scope, "read_identities", lambda asked, **_kw: {

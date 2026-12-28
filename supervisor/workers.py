@@ -94,7 +94,7 @@ class Worker:
     active_capacity: bool = True
     # Unlike temporary reaping, the readiness owner exhausted its bounded attempts.
     readiness_exhausted: bool = False
-    process_birth: str = ""  # measured between two answers that this Process lives; it admits rows, never a signal
+    process_birth: str = ""  # surely this Process's own (``child_births``, or its row); admits rows, never a signal
     ready_identity: tuple[int, str] | None = None
     booting: bool = False  # positive readiness-owner reservation, not arbitrary reaping
     quiescence_token: str = ""

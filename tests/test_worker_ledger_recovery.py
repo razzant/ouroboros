@@ -11,6 +11,7 @@ import pytest
 
 from ouroboros import platform_layer, process_identity
 from ouroboros import process_custody as custody
+from ouroboros.platform_process_target import HeldChild
 from ouroboros.server_maintenance import _startup_worker_pids
 from supervisor import worker_pool_lifecycle, worker_process, workers
 
@@ -74,6 +75,24 @@ def test_the_pool_measures_a_child_between_two_answers_and_ledgers_nobody(tmp_pa
     if measured:  # the ended child's own ``worker_ready``, read only now, opens no slot that measured a stranger
         ready = {"pid": 111, "process_birth": "the child's birth"}
         assert worker_pool_lifecycle._own_ready_row(slot, [ready]) is None
+
+
+@pytest.mark.parametrize("began, boot, birth", [
+    (4242, "ab" * 16, "4242." + "ab" * 16), (0, "ab" * 16, ""), (4242, "", "")],
+    ids=["proven at its launch", "unproven", "the boot unread"])
+def test_the_pool_has_a_held_childs_births_from_its_launch_and_measures_no_number(
+        tmp_path, monkeypatch, began, boot, birth):
+    """On Linux any later look at the number may show a stranger. What the launch did not prove stays open until the
+    child's own ``worker_ready`` row tells it."""
+    child = type("Popen", (HeldChild,), {"began": began, "runs": lambda _self: pytest.fail("no answer is needed")})()
+    slot = workers.Worker(wid=0, proc=SimpleNamespace(pid=111, is_alive=lambda: True, _popen=child), in_q=None)
+    monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(platform_layer, "_proc_boot_id", lambda: boot)
+    for owner, name in ((platform_layer, "process_start_time"), (process_identity, "process_kernel_birth")):
+        monkeypatch.setattr(owner, name, lambda _pid: pytest.fail("a number was measured"))
+    worker_pool_lifecycle._measure_worker_births({0: slot})
+    assert (slot.process_birth, slot.kernel_birth) == (birth, birth)
+    assert not custody.ledger_path(tmp_path).exists()
 
 
 def test_a_worker_cannot_register_while_the_ledger_is_being_replaced(tmp_path, monkeypatch):

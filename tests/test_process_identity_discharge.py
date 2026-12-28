@@ -138,6 +138,24 @@ def _spelled(epoch: int, zone) -> str:
 
 # --------------------------------------------------------------------------- 1. boot time
 
+@pytest.mark.parametrize("recover_id", [False, True])
+@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("discovery", [False, True], ids=["addressed", "table"])
+def test_missing_boot_id_keeps_ticks_from_the_first_stat(monkeypatch, discovery, replacement, recover_id):
+    monkeypatch.setattr(_pl, "IS_LINUX", True)
+    monkeypatch.setattr(os, "pidfd_open", lambda _: os.open(os.devnull, os.O_RDONLY), raising=False)
+    boot_ids = iter([""])
+    monkeypatch.setattr(_pl, "_proc_boot_id", lambda: next(boot_ids, "a" * 32 if recover_id else ""))
+    kernel = _Kernel(monkeypatch, {PID: [_stat(PID), _stat(PID, ticks=TICKS + int(replacement))]}, environ={})
+    sent = _signals(monkeypatch, kernel)
+    birth = pc.lstart_text(BOOT + TICKS // HZ)
+    result = ps.end_scope(marker=ps.mint_marker(ps.RUN_SCOPE_PREFIX) if discovery else "",
+                          captured=[{"pid": PID, "birth": birth}], term_first=False, rescans=0)
+    assert result["settled"]
+    assert result["already_gone"] == ([PID] if replacement else [])
+    assert sent == result["ended"] == ([] if replacement else [PID])
+
+
 @pytest.mark.parametrize("btime", [PermissionError(13, "denied"), b"cpu 1 2 3\n", b"btime \n"], ids=["unreadable", "missing", "empty"])
 def test_no_boot_time_spells_no_birth_in_either_reader_and_a_later_read_recovers(tmp_path, monkeypatch, btime):
     kernel = _Kernel(monkeypatch, {PID: _stat(PID)}, btime=btime)
@@ -560,7 +578,7 @@ def _record_group_before_failed_panic(tmp_path, monkeypatch, origin, *, birth=HO
     ps.installation_marker(tmp_path)
     group = {"pgid": PID, "leader_pid": PID, "leader_birth": birth}
     if origin == "task":
-        monkeypatch.setattr(ps, "leader_facts", lambda pid: (pid, birth))
+        monkeypatch.setattr(ps, "leader_facts", lambda pid, **_: (pid, birth))
         recorded = ps.record_task_group(tmp_path, "unfinished", PID)
         assert {key: recorded[key] for key in group} == group
         record = ps.task_scope_record(tmp_path, "unfinished")

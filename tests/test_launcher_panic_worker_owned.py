@@ -168,7 +168,8 @@ def _launcher():
     import logging
     from ouroboros import launcher_background as background, process_scope
     from ouroboros.config import DATA_DIR
-    from ouroboros.platform_layer import subprocess_new_group_kwargs
+    from launcher import _hidden_popen
+    from ouroboros.platform_layer import IS_LINUX, subprocess_new_group_kwargs
     from supervisor import state
 
     logging.basicConfig(level=logging.INFO)
@@ -176,9 +177,9 @@ def _launcher():
     state.init(root)
     state.init_state()
     with (root / "server.log").open("w") as output:
-        server = subprocess.Popen([sys.executable, "-m", MODULE, "server"],
-                                  stdin=subprocess.DEVNULL, stdout=output, stderr=output,
-                                  **subprocess_new_group_kwargs())
+        command = [sys.executable, "-m", MODULE, "server"]
+        kwargs = dict(stdin=subprocess.DEVNULL, stdout=output, stderr=output, **subprocess_new_group_kwargs())
+        server = _hidden_popen(command, **kwargs) if IS_LINUX else subprocess.Popen(command, **kwargs)
     _write(root, "server", _identity(server.pid))
     _read_when_ready(root, "work")
     _read_when_ready(root, "skill-scopes")

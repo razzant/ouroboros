@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Any, Callable, List, Optional
 from ouroboros import platform_lock_stamp
+from ouroboros.platform_linux_abi import LinuxChild  # noqa: F401 — platform facade
 from ouroboros.git_selection import keep_reached_git
 from ouroboros.platform_darwin_abi import (  # noqa: F401 — platform facade
     app_location_labels, is_unstable_macos_app_path, local_boot_witness, start_token,
@@ -25,16 +26,15 @@ from ouroboros.platform_peer import local_connection_peer  # noqa: F401 — plat
 from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — loopback TCP owner / owner-only paths
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
     capture_process_stop_target, observe_child_exit, retained_child_group, job_members_running, release_job_members,
-    linux_process_stat, proc_start_ticks as _proc_start_ticks, windows_process_observation,
+    linux_process_stat, proc_start_ticks as _proc_start_ticks, windows_process_observation, signal_process,
     process_name, process_start_date, process_start_time_legacy, set_apart, still_running, end_measured,
     port_listeners, linux_process_children, windows_process_children, windows_end_process, windows_end_tree,
     windows_boot_id, windows_end_held, windows_end_owed, windows_tree_asked, windows_tree_owed, end_held_now,
-    capture_tree_signals, kill_measured_tree, seen_ended,
+    capture_tree_signals, kill_measured_tree, seen_ended, can_hold_children, hold_child, held_child, child_runs, child_births, HeldPid,
 )
 
 log = logging.getLogger(__name__)
 
-# Platform flags.
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
@@ -678,16 +678,16 @@ SIGNAL_FAILED, SIGNAL_UNSUPPORTED = "failed", "unsupported"
 
 
 def deliver_signal(pid: int, *, graceful: bool, birth: str = "") -> str:
-    """Send TERM (``graceful``) or KILL to ONE POSIX pid, never to a group; the typed outcome is evidence about
-    the SIGNAL alone: ``denied`` (EPERM: it exists and refuses us) and ``failed`` (any other OSError) are unknowns
-    the scope reaper discloses, never counts as ended; it re-measures the pid's birth before calling. Windows
-    has only the forced end of the process that bears ``birth`` (``windows_end_process``); else ``unsupported``."""
+    """Send TERM (``graceful``) or KILL to ONE POSIX pid, never to a group; to a ``HeldPid`` by its descriptor alone.
+    ``denied`` (EPERM: it exists and refuses us) and ``failed`` (any other OSError) are unknowns the scope reaper
+    discloses, never counts as ended. Windows only forces the end of who bears ``birth``; else ``unsupported``."""
     if IS_WINDOWS:
         return windows_end_process(pid, birth) if birth and not graceful else SIGNAL_UNSUPPORTED
     if pid <= 1 or pid == os.getpid():
         return SIGNAL_FAILED
+    sig = signal.SIGTERM if graceful else signal.SIGKILL
     try:
-        os.kill(int(pid), signal.SIGTERM if graceful else signal.SIGKILL)
+        pid.ask(sig) if isinstance(pid, HeldPid) else os.kill(int(pid), sig)
     except OSError as exc:
         return {errno.ESRCH: SIGNAL_ABSENT, errno.EPERM: SIGNAL_DENIED}.get(exc.errno, SIGNAL_FAILED)
     return SIGNAL_SENT
@@ -760,9 +760,8 @@ def _win32_unlock(fd: int) -> None:
 # Process management.
 
 def request_process_tree_kill(proc, *, job_handle=None, exit_code: int = 1) -> dict:
-    """Issue native termination now; never wait, scan descendants or touch disk. Accept a live owner Popen or
-    custody-validated target. Windows uses ``exit_code`` for the Job or held root HANDLE; the receipt proves
-    only a request to the named scope, not its exit."""
+    """Issue native termination now, to a live owner's Popen or a custody-validated target: no wait, descendant scan or
+    disk. ``exit_code``: what Windows ends the Job or held root HANDLE with. The receipt proves a request, no exit."""
     pinned = isinstance(proc, dict)
     pid = int(proc["pid"] if pinned else proc.pid)
     result = {"pid": pid, "requested": False, "scope": "process"}
@@ -783,13 +782,14 @@ def request_process_tree_kill(proc, *, job_handle=None, exit_code: int = 1) -> d
             import _winapi
             handle = proc["handle"] if pinned else getattr(proc, "_handle", None)
             _winapi.TerminateProcess(handle if handle is not None else proc._popen._handle, exit_code)
+        elif pinned and IS_MACOS:  # no handle signals here: the captured birth, read again now, stands for one
+            if not proc["birth"] or start_token(pid) != proc["birth"]:
+                raise ProcessLookupError("the captured process no longer holds this PID")
+            os.kill(pid, signal.SIGKILL)
         elif pinned:
-            if IS_MACOS:  # no handle signals here: the captured birth, read again at the signal, stands for one
-                if not proc["birth"] or start_token(pid) != proc["birth"]:
-                    raise ProcessLookupError("the captured process no longer holds this PID")
-                os.kill(pid, signal.SIGKILL)
-            else:
-                signal.pidfd_send_signal(proc["handle"].fileno(), signal.SIGKILL)
+            signal_process(proc["handle"].fileno(), signal.SIGKILL)
+        elif (child := held_child(proc)) is not None:  # Panic can see a worker before its stop socket is attached
+            child.kill()
         else:
             if (proc.poll() if hasattr(proc, "poll") else proc.exitcode) is not None:
                 raise ProcessLookupError("owned child already exited")
@@ -947,15 +947,15 @@ def force_kill_pid(pid: int) -> bool | None:
 
 def kill_pid_tree(pid: int, exclude_pids: "set[int] | None" = None, *,
                   include_process_group: bool = False, birth: "str | None" = None,
-                  left: "dict[int, str] | None" = None, force: bool = True) -> bool | None:
+                  left: "dict[int, str] | None" = None, force: bool = True, child=None) -> bool | None:
     """Ignore nonpositive roots; PID callers kill selectively, Popen also uses unspared groups. The answer is the root's
-    own (``force_kill_pid``). On Windows ``taskkill /T`` follows a dead parent's number to whoever holds it now: a
-    process whose birth is known ends by ``windows_end_tree`` instead. ``birth``, a recorded POSIX root's (an unread one
-    is ""): ``kill_measured_tree``, whose ``left`` and ``force`` these are."""
+    own (``force_kill_pid``). On Windows ``taskkill /T`` follows a dead parent's number to whoever has it now: one of
+    known birth ends by ``windows_end_tree``. A recorded POSIX root (``birth``, "" unread): ``kill_measured_tree``."""
     if pid <= 0:
         return None
     if birth is not None and not IS_WINDOWS:
-        return kill_measured_tree(pid, birth, exclude_pids, group=include_process_group, left=left, force=force)
+        return kill_measured_tree(pid, birth, exclude_pids, group=include_process_group, left=left, force=force,
+                                  child=child)
     if IS_WINDOWS and not exclude_pids:
         with contextlib.suppress(Exception):
             _hidden_run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=10)

@@ -656,7 +656,7 @@ def _reserve_credit_change_wave(root, actor, *, repo_key="/repo", owner_session=
 
 @pytest.mark.parametrize("case", ["exact", "sibling-paid", "producer-unreadable", "previous-owner", "entered", "bound"])
 def test_dead_review_owner_recovers_credit_start_before_roster_checkpoint(credit_engine, monkeypatch, case):
-    from ouroboros import observability, review_execution, store
+    from ouroboros import observability, platform_layer, review_execution, review_operation, store
     from ouroboros.process_custody import current_custody_session_id
     from ouroboros.review_dispatch import ReviewPaidStamp
     from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths as reconcile
@@ -674,6 +674,13 @@ def test_dead_review_owner_recovers_credit_start_before_roster_checkpoint(credit
                                                          owner_session=current_custody_session_id())
     pid = reservation.review_owner_pid
     checked = []
+
+    def settle(owner):  # this process plays the owner and lives on: the row has to name a number that nobody has
+        nobodys, gone = 880201, platform_layer.pid_provably_gone
+        with monkeypatch.context() as death:
+            death.setattr(review_operation, "attempt_owner_controller", lambda _row: {"pid": nobodys, "session": ""})
+            death.setattr(platform_layer, "pid_provably_gone", lambda asked: asked == nobodys or gone(asked))
+            return reconcile(engine.root, {owner})["reconciled"]
 
     def checkpoint(token):
         # The real review transport has published START; its checkpoint writer has not run even once.
@@ -704,8 +711,8 @@ def test_dead_review_owner_recovers_credit_start_before_roster_checkpoint(credit
             assert delegate_custody.record_started(engine.root, delegate_custody.RunCustody(
                 run_id="already-accepted", invocation_id=token, task_id=actor["task_id"],
             ))
-        assert not reconcile(engine.root, {pid + 1})["reconciled"]
-        reconcile(engine.root, {pid})
+        assert not settle(pid + 1)
+        settle(pid)
         [attempt] = load_state(engine.root).attempts
         [seat] = attempt.triad_raw_results
         state = delegate_custody.invocation_record(engine.root, token)["state"]
@@ -717,7 +724,7 @@ def test_dead_review_owner_recovers_credit_start_before_roster_checkpoint(credit
             assert (wave["state"], wave["verdict"]["aggregate"]) == ("settled", "NOT_DISPATCHED")
             with store.open_store(engine.root, write=False) as txn:
                 assert txn.get_row("custody_refused", token)["failure"]["type"] == delegate_custody.START_UNSENT
-            assert not reconcile(engine.root, {pid})["reconciled"]
+            assert not settle(pid)
         else:
             assert state == ("started" if case == "bound" else "pending")
             assert seat["pending_invocation_id"] == token and attempt.late_result_pending and wave["state"] == "pending"

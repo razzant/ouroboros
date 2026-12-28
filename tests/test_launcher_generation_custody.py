@@ -123,9 +123,15 @@ def test_a_server_record_that_cannot_be_read_stays_and_a_damaged_one_goes(launch
 
 
 def test_a_proven_predecessor_is_stopped_and_its_record_retired(launcher_root, sentinel):
+    from ouroboros import platform_layer
+
     launcher, data = launcher_root
     path = _record(launcher, data, sentinel)
     assert launcher._recorded_server_identity(json.loads(path.read_text())) == "ours"
+    if platform_layer.IS_LINUX and not platform_layer.can_hold_children():
+        assert launcher._cleanup_recorded_server_process("test") == [sentinel.pid]
+        assert path.exists() and sentinel.poll() is None  # still the fixture's child to reap
+        return
     assert launcher._cleanup_recorded_server_process("test") == []
     sentinel.wait(timeout=10)
     assert not path.exists()
@@ -136,6 +142,7 @@ def test_an_unconfirmed_stop_keeps_the_record_and_the_next_generation_waits(laun
     path = _record(launcher, data, sentinel)
     for name in ("terminate_process_group_id", "kill_process_group_id", "kill_pid_tree", "force_kill_pid"):
         monkeypatch.setattr(launcher, name, lambda *a, **k: None)  # a server that does not die
+    monkeypatch.setattr(launcher, "stop_recorded_linux_server", lambda *a, **k: False)
     confirm = launcher._confirm_gone
     monkeypatch.setattr(launcher, "_confirm_gone", lambda pid, timeout=5.0: confirm(pid, 0.3))
     monkeypatch.setattr(launcher, "_reap_same_install_strays", lambda reason: [])
@@ -190,6 +197,7 @@ def test_an_unconfirmed_ordinary_stop_keeps_the_captured_handle(launcher_root, m
     monkeypatch.setattr(launcher, "_agent_proc", proc)
     monkeypatch.setattr(launcher, "_agent_job", None)
     monkeypatch.setattr(launcher, "kill_process_tree", lambda *a, **k: None)
+    monkeypatch.setattr(launcher, "stop_linux_server", lambda *a, **k: None)
     monkeypatch.setattr(launcher, "_cleanup_recorded_server_group_for_pid",
                         lambda *a: pytest.fail("an unconfirmed stop retires nothing"))
     assert launcher.stop_agent() is False

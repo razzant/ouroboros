@@ -26,6 +26,7 @@ from ouroboros.platform_layer import (
     process_group_id,
     process_name,
     request_process_tree_kill,
+    seen_ended,
     set_apart,
     still_running,
     subprocess_new_group_kwargs,
@@ -186,15 +187,12 @@ class CompanionSupervisor:
         self._lock = threading.RLock()
         self._runtimes: Dict[str, CompanionRuntime] = {}
         self._restart_history: Dict[str, List[float]] = {}
-        # The descriptor each companion last started with, kept past a crash so a settings refresh can compare
-        # against it; an explicit stop or Panic forgets it, so nothing stopped by a lifecycle control is revived.
-        # Each start owns a descriptor copy. Only the current one may open a terminal failure.
+        # Only the current descriptor may report failure. Refresh keeps it across crashes, Stop and Panic forget it.
         self._last_descriptors: Dict[str, CompanionDescriptor] = {}
-        # Membership is a settings refresh's replacement claim; its value is the observed start time of
-        # a running predecessor, or empty if refresh only found an absence.
-        # A successful start or lifecycle stop clears the claim and its cause together.
+        # Refresh claims a predecessor by start time (empty if absent) until start or explicit stop.
         self._unreplaced: dict[str, str] = {}
         self._left_apart: dict[str, dict[int, str]] = {}  # by skill, PID and birth: what an ordinary stop left running
+        self._left_serving: dict[str, dict[tuple[int, str], str]] = {}  # (PID, birth) to companion name
         self._panic_requested = False
         self.earlier: Optional[threading.Thread] = None  # at a server's start: ends what an earlier server's helpers left
 
@@ -379,17 +377,11 @@ class CompanionSupervisor:
     ) -> str:
         """Respawn one companion whose settings-derived environment changed; otherwise do nothing.
 
-        Only ``compare_keys`` decide a change: ordinary settings refresh passes manifest keys, never the
-        Host Service token, PATH, or PYTHONPATH. A retained or unconfirmed
-        runtime is never replaced. The old process's death is observed before the environment is built
-        again from the settings as they read then and the new one starts, so a save made while it stopped
-        is the one applied. ``still_valid``, that environment, Panic and the start are one step inside
-        ``admission`` (the caller's lock its owner-state writers take), never the stop: an Off saved during
-        the stop is read there, one saved later finds a process to stop. Nothing here holds the supervisor's
-        lock while waiting. ``expected`` holds the values its caller read: when the environment this refresh kept or
-        started carries others, Settings moved after that read and the outcome is ``settings_changed`` (the newer
-        read is the one applied; read again). Once refresh takes over replacement, a later refresh can finish it
-        even when Settings read as the stopped companion carried them; a monitor cannot use that old environment.
+        Only ``compare_keys`` decide a change. Ordinary refresh excludes host tokens and path settings.
+        Wait for exit outside the lock. Retain unconfirmed runtimes. Rebuild the environment after
+        exit inside ``admission`` with ``still_valid``, Panic and start. A concurrent Off either prevents
+        that start or finds the new process to stop. Report ``settings_changed`` if the applied values
+        differ from ``expected``. Only a refresh may finish a claimed replacement, even on the same settings.
         Outcomes: ``unchanged``, ``not_running``, ``not_started``, ``restarted``, ``started``, ``settings_changed``,
         ``retained``, ``stop_unconfirmed``, ``refused``, ``not_desired`` (launch deferred), ``panic``.
         """
@@ -549,19 +541,24 @@ class CompanionSupervisor:
 
         _notify_health_changed()
 
-    @staticmethod
-    def _end_leftovers(runtime: CompanionRuntime) -> None:
-        """After the root's observed death: once its group or Job is measured empty its number is let go; what it left
-        there, and its own server elsewhere, is forced first and seen to end."""
+    def _remember_listeners(self, runtime, left):
+        if left:
+            owner = runtime.descriptor
+            self._left_serving.setdefault(owner.skill_name, {}).update(dict.fromkeys(left.items(), owner.name))
+
+    def _end_leftovers(self, runtime: CompanionRuntime) -> None:
+        """Force leftovers after root exit. Keep separate listeners visible beyond runtime retirement."""
         proc, deadline = runtime.process, time.monotonic() + 1.0
         end_measured(runtime.serving, force=True)
         if not retire_tracked(proc, notify=False) and _tree_remains(proc, wait=1.0):
             _kill_process_group(proc, deadline=deadline)
             retire_tracked(proc, deadline=deadline, notify=False)
-        while (left := still_running(runtime.serving)) and time.monotonic() < deadline:
+        while still_running(runtime.serving) and time.monotonic() < deadline:
             time.sleep(0.05)
+        left = {pid: birth for pid, birth in runtime.serving.items() if not seen_ended(pid, birth)}
+        self._remember_listeners(runtime, left)
         if left or _tree_remains(proc):
-            log.warning("Companion %s/%s: what its exited root left was asked to end and still runs",
+            log.warning("Companion %s/%s: stop_unconfirmed",
                         runtime.descriptor.skill_name, runtime.descriptor.name)
 
     def _settle_runtime(self, key: str, runtime: CompanionRuntime) -> bool:
@@ -723,20 +720,18 @@ class CompanionSupervisor:
         if request_only:
             runtimes = self._runtimes.copy().values()
             receipts = [request_process_tree_kill(runtime.process) for runtime in runtimes]
-            end_measured({pid: birth for runtime in runtimes for pid, birth in runtime.serving.items()}, force=True)
-            return receipts
+            serving = {pid: birth for runtime in runtimes for pid, birth in runtime.serving.items()}
+            return receipts + end_measured(serving, force=True)
         with self._lock:
             runtimes = list(self._runtimes.values())
             self._runtimes.clear()
         for runtime in runtimes:
             _force_tree(runtime.process)
             end_measured(runtime.serving, force=True)
+            self._remember_listeners(runtime, runtime.serving)
 
     def _terminate_runtime(self, runtime: CompanionRuntime, *, timeout_sec: float) -> None:
-        """Ask the root and all it started to end within one grace. A root that stays is forced with all under it; what
-        outlives it is forced as the runtime settles (``_end_leftovers``), so a child still finishing keeps that grace.
-        What it had set apart in a session of its own is left running, except what serves a port it declared: that is
-        the helper's own server, wherever it put it, and would keep the port from its next start."""
+        """Share one grace with the tree and declared listeners. Leave other separate sessions running."""
         proc, apart = runtime.process, set_apart(runtime.process)
         runtime.serving.update({pid: apart.pop(pid) for port in filter(None, runtime.descriptor.ports) if apart
                                 for pid in port_listeners(port, apart) if pid in apart})
@@ -753,13 +748,21 @@ class CompanionSupervisor:
             log.warning("Companion %s/%s ended; processes it had set apart from itself were left running: %s",
                         runtime.descriptor.skill_name, runtime.descriptor.name, self.left_running(runtime.descriptor.skill_name))
 
-    def left_running(self, skill_name: str) -> Dict[str, str]:
-        """PID and program of what the skill's helpers had set apart and a stop left running, while it still runs."""
+    def left_running(self, skill_name: str, pending: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        """Name only measured programs. An unreadable listener keeps its companion's exit unconfirmed."""
         left = self._left_apart.get(skill_name, {})
         seen = left.copy()
         live = still_running(seen)
         for pid in seen.keys() - live.keys():
-            left.pop(pid, None)  # an ended one is not asked about again
+            left.pop(pid, None)
+        listeners = self._left_serving.get(skill_name, {})
+        for (pid, birth), name in listeners.copy().items():
+            if seen_ended(pid, birth):
+                listeners.pop((pid, birth), None)
+            elif still_running({pid: birth}):
+                live[pid] = birth
+            elif pending is not None:
+                pending.setdefault(name, "stop_unconfirmed")
         return {str(pid): process_name(pid) for pid in live}
 
     def companion_ownership(self, skill_name: str, names: Iterable[str]) -> tuple[List[str], Dict[str, str]]:
@@ -776,11 +779,7 @@ class CompanionSupervisor:
         return missing, retained
 
     def companions_allow_known_good(self, skill_name: str, names: Iterable[str]) -> bool:
-        """Already-observed starts only: a clean exit is valid start history, an unknown absence is not.
-
-        Like retained custody, this is a passive sample. Never poll or wait for the supervisor lock
-        while the health writer holds its lock. An incompletely published replacement is not a good start.
-        """
+        """Under the health lock, never poll or wait. Accept clean exits and fully published starts only."""
         for name in names:
             key = self._key(skill_name, name)
             started = self._last_descriptors.get(key)

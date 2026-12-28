@@ -91,6 +91,29 @@ def test_only_a_later_start_or_a_free_number_lets_a_signal_through(monkeypatch, 
     assert _own_signals._ours(os.getpid())
 
 
+@pytest.mark.parametrize("by_number", [False, True], ids=["pidfd_open", "the call by its number"])
+def test_a_stranger_gives_no_descriptor_to_signal_through(monkeypatch, by_number):
+    """Linux has two doors to a process's descriptor. The number, its start and the kernel here are made up."""
+    from ouroboros import platform_linux_abi as linux
+
+    asked = []
+
+    def kernel(*args):
+        asked.append(args)
+        return 7
+
+    door = (_own_signals._only_ours_called if by_number else _own_signals._only_ours_opened)(kernel)
+    words = (linux._PIDFD_OPEN, 4240, 0) if by_number else (4240, 0)
+    monkeypatch.setattr(_own_signals, "_start_of", lambda _pid: _own_signals._own_start)
+    with pytest.raises(OSError):
+        door(*words)
+    assert asked == []
+    monkeypatch.setattr(_own_signals, "_start_of", lambda _pid: None)
+    assert door(*words) == 7 and asked == [words]
+    assert ((linux, "_call") in _own_signals._REAL) is sys.platform.startswith("linux")
+    assert all(getattr(module, name).__wrapped__ is real for (module, name), real in _own_signals._REAL.items()), "all are on"
+
+
 @pytest.mark.skipif(not POSIX, reason="Windows says itself why it opens no process")
 def test_a_holder_whose_start_is_unreadable_is_told_from_a_free_number(monkeypatch):
     child = subprocess.Popen(SLEEPER)
