@@ -411,7 +411,6 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
     function leave() {
         limits.leave();
         refused.clear();
-        lifting = false;
         [monthNode, mindNode].forEach((node) => turnField(node, false));
         out?.control.abort();
         out = null;
