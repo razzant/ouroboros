@@ -240,6 +240,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     const facts = () => word.facts || newest?.now || null;
     const running = () => facts()?.key || '';
     const shown = () => chosen || running();
+    const current = () => shown() === running();
     const later = (a, b) => (a > b ? a : b || '');
     /** This device's day in the zone the month turns in; '' outside the month that runs, which the server's word alone turns. */
     const clock = () => { const day = dayIn(facts()?.zone); return day.startsWith(running()) ? day : ''; };
@@ -256,8 +257,9 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     function sayNumber(node) {
         const { now, input } = pieces(node), limit = node === monthNode ? facts()?.limit_usd : word.snapshot?.dailyUsd ?? settingsSnapshot()?.[MIND_KEY];
         writeText(now, formatLimitUsd(limit, limit, 'limit'));
-        // Not to be pressed before the settings are read, nor beside a month to come: what would change is today. Under a save it keeps the focus.
-        now.disabled = shown() > running() || Boolean(input.disabled && !input.dataset.settingBusy);
+        // Not to be pressed before the settings are read, nor beside another month: what would change is today. Under a save it keeps the focus.
+        now.disabled = !current() || Boolean(input.disabled && !input.dataset.settingBusy);
+        node.querySelector('[data-setting-result]').hidden = !current();  // so an answer with its Undo waits for the return
     }
     function turnField(node, open) {
         const { now, field, input, lift } = pieces(node), at = document.activeElement;
@@ -274,7 +276,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     const editorOf = (at) => (at?.matches?.('[data-setting-control], [data-setting-no-limit]') ? at.closest('[data-setting-row]') : null);
     const limits = bindSettingRows(host, { rows, saves: true, onPaint: (_settings, _row, node) => sayNumber(node), onTyped(row, outcome) {
         // The text stands in its field again, with why it was not saved beside it.
-        if (outcome?.state === 'refused') turnField(row.id === MONTH_KEY ? monthNode : mindNode, true);
+        if (outcome?.state === 'refused' && current()) turnField(row.id === MONTH_KEY ? monthNode : mindNode, true);
     } });
     host.addEventListener('input', () => { lifting = false; });
     function closeField(node) {
@@ -395,8 +397,9 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     function heed() { if (running() && shown() === running() && !out && due()) void ask(); }
 
     function turn(step) {
+        close();
+        if (current()) [monthNode, mindNode].forEach((node) => limits.takeBack(pieces(node).input));  // typed and not saved; a refusal that came since is still to be read
         chosen = monthAfter(shown(), step);
-        sheet?.close({ focus: false });
         paint();
         if (!chosen ? due() : chosen < running() && !known.has(chosen)) void ask();
     }

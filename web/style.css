@@ -8244,7 +8244,7 @@ html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .s
    takes a second line. The field takes the place of the words after it while it is typed in, and the line beside it keeps its width. */
 .costs-mind-line { display: grid; grid-column: 2; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-title); font-variant-numeric: tabular-nums; }
 .costs-mind-line > * { grid-area: 1 / 1; }
-.costs-mind-line > p:has(+ :not(:empty)) { visibility: hidden; }
+.costs-mind-line > p:has(+ [data-tone]:not([hidden])) { visibility: hidden; }
 .costs-mind-line > .costs-number-result { line-height: inherit; }
 .costs-mind .costs-number-field > input { width: 3.8em; }
 .costs-mind[data-editing] > .costs-mind-sum > :last-child { display: none; }

@@ -904,3 +904,41 @@ test('Enter on a refused text sends it once more, for the connection may be back
     await enter();
     assert.deepEqual([server.posts.length, page.now(MONTH).hidden, page.field(MONTH).value, page.said(MONTH)], [2, true, '40k', 'Not saved. Enter a number, 0.01 or more.']);
 });
+
+for (const [step, elsewhere] of [[0, 'a past month'], [1, 'the month to come']]) {
+    test(`beside ${elsewhere} no act changes today's limits: the editors close, what was not saved is taken back, an answer waits for the return`, async (t) => {
+        const page = await costsPage(t, { days: { ...december(), '2026-11-03': { usd: 5480 } } }), { server } = page;
+        const at = (key, hook) => page.node(key).querySelector(hook), away = () => page.press(page.turns[step]), home = () => page.press(page.turns[1 - step]);
+        const shut = () => [MONTH, MIND].map((key) => [at(key, '[data-costs-field]').hidden, at(key, '[data-setting-result]').hidden, page.now(key).disabled]);
+        const closed = [[true, true, true], [true, true, true]], lift = at(MONTH, '[data-costs-lift]');
+        for (const [key, words, was] of [[MONTH, '50000', '40000'], [MIND, '500', '300']]) {
+            await page.type(key, 'letters');
+            await page.leaveField(key);
+            assert.equal(page.now(key).hidden, true, 'a refused text holds its field open');
+            await away();
+            assert.deepEqual([shut(), lift.hidden], [closed, true]);
+            await home();
+            assert.deepEqual([page.now(key).hidden, page.now(key).disabled, page.said(key), page.field(key).value], [false, false, '', was]);
+            // Its answer comes while another month is on screen: a refusal opens no field there, and is said on the return.
+            let answer;
+            server.answer = (body, save) => new Promise((resolve) => { answer = (refused) => resolve(refused ? response({ error: 'The disk is full.', saved: false }, 500) : response({ status: 'saved', changes: save(body) })); });
+            await page.type(key, words);
+            await page.leaveField(key);
+            await away();
+            answer(true);
+            await settle();
+            assert.deepEqual([shut(), lift.hidden], [closed, true]);
+            await home();
+            assert.deepEqual([at(key, '[data-setting-result]').hidden, page.said(key), page.now(key).hidden, page.now(key).textContent], [false, 'Not saved. The disk is full.', false, `$${Number(was).toLocaleString('en-US')}`]);
+            await page.type(key, words);
+            await page.leaveField(key);
+            await away();
+            answer(false);
+            await settle();
+            assert.deepEqual(shut(), closed, 'and no Undo either');
+            await home();
+            assert.match(page.said(key), /^Saved · was \$[\d,]+ · Undo$/);
+        }
+        assert.deepEqual([server.posts.length, server.limit, server.daily], [4, 50000, 500], 'nothing was sent but the four saves');
+    });
+}
