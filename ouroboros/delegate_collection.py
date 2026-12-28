@@ -157,6 +157,7 @@ def observe_run(root, entry, detail: dict) -> bool | None:
             "parent_task_id": fresh.parent_task_id, "invocation_id": fresh.invocation_id,
             "route": fresh.route_id, "source": fresh.source, "project_id": fresh.project_id,
             "state": state, "reason": str((summary.get("outcomeFacts") or {}).get("reason") or ""),
+            **({"content_withheld": True} if summary.get("contentWithheld") else {}),
             "observation_seq": seq, "source_ref": source}) or None
     if fresh.terminal_state:
         return False
@@ -278,7 +279,7 @@ def _retry_retained_review_money(root, entry) -> dict | None:
         return record_terminal_money(root, fresh, detail)
 
 
-def record_terminal_money(root, entry, detail: dict, *, failures=None) -> dict:
+def record_terminal_money(root, entry, detail: dict, *, failures=None, terminal_read_owed=False) -> dict:
     """The old exact session accounting, without project retirement or output ACK."""
     from ouroboros.execution_domain import is_peer_ref
 
@@ -301,6 +302,12 @@ def record_terminal_money(root, entry, detail: dict, *, failures=None) -> dict:
     if not c.is_terminal(detail):
         raise ValueError("cannot record terminal money for a live execution")
     observed = final_attempt_facts(detail, entry.run_id)
+    settlement = {
+        "run_id": entry.run_id, "task_id": entry.task_id, "root_task_id": entry.root_task_id,
+        "parent_task_id": entry.parent_task_id, "route": entry.route_id, "source": entry.source,
+        "category": entry.category, "model": observed.get("model", ""), "observed_attempt": observed,
+        "state": str(summary.get("state") or ""), "preserve_containment": True,
+        "terminal_read_owed": terminal_read_owed is True and not entry.review_owned and entry.source != "deep_self_review"}
     if peer:
         # Peer letters are paid and booked on the receiving Ouroboros, never on the sender's ledger or caps.
         from ouroboros.gateways.peer import _normalized_peer_cost
@@ -317,11 +324,7 @@ def record_terminal_money(root, entry, detail: dict, *, failures=None) -> dict:
             "reported_cause": run_failure_cause(failure) or str(summary.get("error") or ""),
             "outcome_reason": str(facts.get("reason") or "")}
         entry.settled = c.emit(root, c.SETTLED, {
-            "run_id": entry.run_id, "task_id": entry.task_id, "root_task_id": entry.root_task_id,
-            "parent_task_id": entry.parent_task_id, "route": entry.route_id,
-            "source": entry.source, "category": entry.category, "model": observed.get("model", ""),
-            "observed_attempt": observed, "state": str(summary.get("state") or ""), **failed,
-            "preserve_containment": True, "billed_by": "peer", "peer_cost": peer_cost,
+            **settlement, **failed, "billed_by": "peer", "peer_cost": peer_cost,
             "cost_usd": None, "cost_final": True,
             "spend_disclosed": False, "spend_estimated": False, "cost_partial": False,
             "credential_profile_id": "", "access_profile": str(summary.get("effectiveAccess") or ""),
@@ -379,12 +382,7 @@ def record_terminal_money(root, entry, detail: dict, *, failures=None) -> dict:
             "requested_model": entry.model, "failure_code": str(failure.get("code") or ""),
             "reported_cause": run_failure_cause(failure), "outcome_reason": str(facts.get("reason") or "")}
         entry.settled = c.emit(root, c.SETTLED, {
-            "run_id": entry.run_id, "task_id": entry.task_id, "root_task_id": entry.root_task_id,
-            "parent_task_id": entry.parent_task_id, "route": entry.route_id,
-            "source": entry.source, "category": entry.category, "model": observed.get("model", ""),
-            "observed_attempt": observed, "state": str(summary.get("state") or ""), **failed,
-            "preserve_containment": True,
-            "cost_usd": spend, "cost_final": cash["cost_final"],
+            **settlement, **failed, "cost_usd": spend, "cost_final": cash["cost_final"],
             "spend_disclosed": spend is not None, "spend_estimated": cash["cost_estimated"], "cost_partial": cash["cost_partial"],
             "credential_profile_id": profile, "access_profile": access, "engine_locator": engine_locator(detail)})
         if entry.settled:
@@ -636,13 +634,16 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             else:
                 if upgraded:
                     if read_custody is not None:
-                        entry = read_run(root, run_id) or entry
+                        candidate = read_run(root, run_id)
                     try:
                         if read_custody is None:
-                            entry = read_run(root, run_id) or entry
-                        detail = _read_source(root, entry, entry.terminal_source)
+                            candidate = read_run(root, run_id)
+                        if candidate is not None:
+                            detail = _read_source(root, candidate, candidate.terminal_source)
+                            entry = candidate
                     except Exception as exc:
                         _collection_failure(entry, "observation", exc, failures)
+        terminal_sha = entry.terminal_source["sha256"]
         fact_snapshot = None
         if retry_output:
             if not (stopped is not None and stopped()):
@@ -652,7 +653,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                 except OSError as exc:
                     _collection_failure(entry, "remote_facts", exc, failures)
                 if folder := fact_folder(entry, observed, detail):
-                    fact_snapshot = {"terminal_sha": entry.terminal_source["sha256"], "run_dir": folder}
+                    fact_snapshot = {"terminal_sha": terminal_sha, "run_dir": folder}
             try:
                 retention = _retain_output(root, entry, detail, output_gateway if gateway is not None else earlier_gateway,
                                            staging_task_id, output_authority, retained=retained if earlier_only else None,
@@ -665,7 +666,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
                 if failures is not None:
                     failures.pop("output", None)
             if retry_final:
-                output_attempt = {"terminal_sha": entry.terminal_source.get("sha256"), "generation": generation,
+                output_attempt = {"terminal_sha": terminal_sha, "generation": generation,
                                   "retry": retention.get("retry", "")}
         transient |= output_attempt.get("retry") == "transient"
         entry = read_run(root, run_id)
@@ -728,7 +729,7 @@ def collect_terminal(root, run_id: str, *, gateway=None, detail: dict | None = N
             retry = ("transient" if closing or transient or not fresh.settled
                      or named.get("retry") == "transient" else "changed_input" if output_owed(fresh) else "")
             if due or retry_final:
-                record_attempt(root, fresh, generation=generation, retry=retry, errors=errors,
+                record_attempt(root, fresh, terminal_sha=terminal_sha, generation=generation, retry=retry, errors=errors,
                                output=output_attempt, fact_snapshot=fact_snapshot)
             elif fact_snapshot is not None:  # an earlier answer's pass: its address joins the attempt already made
                 record_fact_snapshot(root, fresh, fact_snapshot)
@@ -880,7 +881,7 @@ class _Held(NamedTuple):
     """One held run as the body last read it, with what it owes the body, judged once per stamp."""
     stamp: Any  # the custody row's (``write_seq``, ``updated_at``); None for a run read for this tick alone
     entry: Any
-    observe: bool  # no terminal source while it runs or after its terminal: an engine read is due
+    observe: bool  # follow a live run or recover a missing final from its engine
     collect: bool  # mechanical collection is due in ``generation`` (``collection_due``)
     generation: str
 
@@ -1085,7 +1086,7 @@ class BodyRuntime:
         fault is recorded once per episode and never over another one (an unverified Stop stays the run's incident),
         whichever writer lands first: the row ``yields`` to a standing incident in the reducer."""
         fresh = current.run(self.root, entry.run_id) or entry
-        if not fresh.containment_fault:
+        if not fresh.settled and not fresh.containment_fault:
             c.record_containment_fault(self.root, fresh, "peer_observation_lost", yields=True, **peer_link_loss(exc))
         with self.lock:
             self.observation_gaps[fresh.run_id] = self._observation_key(fresh)
@@ -1173,8 +1174,9 @@ class BodyRuntime:
             c.close_absent_run(self.root, gateway, entry, "body_observation_absent", absence=exc)
             return True
         if c.daemon_says_absent(exc):
-            c.record_containment_fault(self.root, entry, "run_absence_identity_unproven",
-                "The daemon returned 404, but ownership by this store is unproven; run outcome remains unknown.")
+            if not entry.settled:
+                c.record_containment_fault(self.root, entry, "run_absence_identity_unproven",
+                    "The daemon returned 404, but ownership by this store is unproven; run outcome remains unknown.", yields=True)
             with self.lock:
                 self.observation_gaps[entry.run_id] = self._observation_key(entry)
         self._drop_if_lost(gateway, exc)
@@ -1202,7 +1204,7 @@ class BodyRuntime:
         # A late valid source fact remains evidence; it grants no wait.
         written = observe_run(self.root, entry, detail)
         c.bind_daemon_store(self.root, gateway, entry)
-        if entry.containment_fault.get("reason") in ("run_absence_identity_unproven", "peer_observation_lost"):
+        if entry.containment_fault.get("reason") in c.OBSERVATION_FAULTS:
             c.resolve_containment_fault(self.root, entry, "run_observed",
                                         expected_reason=entry.containment_fault["reason"])
         self._remember(entry, detail)
@@ -1343,6 +1345,22 @@ class BodyRuntime:
         return collect_terminal(self.root, run_id, gateway_factory=self._gateway, stopped=lambda: not self.active,
                                 failures=failures, recapture=recapture, generation=self.runtime_id, background=True)
 
+    def _reread_terminal(self, entry):
+        """An unchanged missing reply waits for the maintenance beat even while sleep checks custody.
+        Changed facts or a newly reachable store earn an immediate read. delegate_wait reads separately."""
+        from ouroboros.runtime_limits import BODY_MAINTENANCE_INTERVAL_SEC
+
+        rid, now = entry.run_id, time.monotonic()
+        key = self.runtime_id, entry.invocation_id, entry.daemon_store_id, entry.observation_seq
+        failures = self.collection_failures.setdefault(rid, {})
+        previous = failures.get("terminal_read")
+        # unobservable() has already ruled out a current gap. Its replacement gets one immediate try.
+        restored = self.observation_gaps.pop(rid, None) is not None
+        if previous and previous[0] == key and now < previous[1] and not restored:
+            return
+        self._read(entry)
+        failures["terminal_read"] = key, now + BODY_MAINTENANCE_INTERVAL_SEC
+
     def _owing(self, stamp, entry, woken=None) -> _Held:
         from ouroboros.delegate_resume import ACTIVE, recovered_writers_changed
 
@@ -1355,8 +1373,10 @@ class BodyRuntime:
                 recovered_writers_changed(self.root, [entry])
             else:
                 woken.append(entry)
-        return _Held(stamp, entry, not entry.review_owned and not entry.terminal_source
-                     and (not entry.settled or bool(entry.terminal_state)),
+        observe = not entry.review_owned and not entry.terminal_source and (
+            not entry.settled or current.terminal_read_due(entry)
+            or (entry.source == "deep_self_review" and bool(entry.terminal_state)))
+        return _Held(stamp, entry, observe,
                      collection_due(entry, generation=self.runtime_id), self.runtime_id)
 
     def _held(self) -> dict:
@@ -1401,7 +1421,7 @@ class BodyRuntime:
                                     "Body operation for %s remains owed: %s", rid, error)
                         del jobs[rid]  # Completed history is not an in-flight registry.
             requested, self.requested = self.requested, set()
-        for rid in requested:  # an explicit request (sleep custody hands its runs over) reads its run now
+        for rid in requested:  # sleep custody needs the current row even between listings
             entry = current.run(self.root, rid)
             if entry is not None:
                 held[rid] = self._owing(None, entry)
@@ -1412,7 +1432,8 @@ class BodyRuntime:
                 self.seen.pop(rid, None)
                 self._watched.discard(rid)
             for rid in list(self.collection_failures):
-                if rid not in self.collections and not collection_pending(held[rid].entry if rid in held else None):
+                run = held.get(rid)
+                if rid not in self.collections and not (run and (run.observe or collection_pending(run.entry))):
                     self.collection_failures.pop(rid, None)
             watch, ready, compact = [], None, self._compact_wait is not False
         self.feed.refresh(held)  # who hears a run speak: one look at the queue, outside this body's lock
@@ -1426,6 +1447,8 @@ class BodyRuntime:
                     previous = self.reads.get(entry.run_id)
                     if previous is not None and not previous.done():
                         pass  # its own read is in flight; asking the wait about it would end the hold at once
+                    elif current.terminal_read_due(entry):
+                        self._reread_terminal(entry)
                     elif compact and not entry.engine_ref and not self.feed.ended(entry.run_id):
                         watch.append(entry)  # one compact wait per pass holds the owned engine's runs
                     else:
