@@ -19,8 +19,7 @@ from ouroboros.settings_setup_contract import ONBOARDING_COMPLETED_KEY
 from tests._onboarding_shared import LIVE_SNAPSHOT, SUBAGENTS_SETTING, _routed, onboarding as onboarding
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-MAIN, LIGHT, VISION = "OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_VISION"
-KEY, GLM = "sk-or-v1-fixture-key-000001", "z-ai/glm-5.3"
+MAIN, KEY, GLM = "OUROBOROS_MODEL", "sk-or-v1-fixture-key-000001", "z-ai/glm-5.3"
 LISTED = {"codex": ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"],
           "claude": ["claude-opus-5-5", "claude-sonnet-5", "claude-fable-5"], "cursor": ["grok-4.7-high", "grok-4.7-medium"]}
 
@@ -37,7 +36,7 @@ void (async () => { for await (const line of lines) waiting.shift()(JSON.parse(l
 const exchange = (message) => new Promise((done) => { waiting.push(done); process.stdout.write(JSON.stringify(message) + String.fromCharCode(10)); });
 /** Everything the endpoints were asked is answered and taken in. */
 const quiet = async () => { do { while (waiting.length) await new Promise((go) => setImmediate(go)); await settle(); } while (waiting.length); };
-const { bootstrap } = await exchange({ hello: true });
+const { bootstrap, models, typed } = await exchange({ hello: true });
 const at = host({ held: '' }), serve = at.server, held = [];
 /** The engine as both sides read it: `signed`, `trouble` (programs that list nothing), `codex` (what ChatGPT's program
  *  lists), `plan` (what ChatGPT's plan lists to think with), `down`. */
@@ -58,7 +57,7 @@ at.server = (call, body) => {
 const release = async () => { at.held = ''; for (const go of held.splice(0)) go(); await quiet(); };
 let page = null;
 async function start(more = {}) {
-    await engine({ signed: ['codex', 'claude', 'cursor'], trouble: [], codex: PLAN, plan: PLAN, down: false, ...more });
+    await engine({ signed: ['codex', 'claude', 'cursor'], trouble: [], codex: models, plan: models, down: false, ...more });
     page = await open({ mock, after() {} }, at, { fresh: bootstrap.freshInstall, bootstrap, state: bootstrap.initialState, bodies: { limits: createLimitsStep, summary: createSummaryStep } });
     for (const name of ['click', 'press', 'type', 'later', 'rail']) { const own = page[name]; page[name] = async (...given) => { await own(...given); await quiet(); }; }
     await page.later(500);
@@ -70,7 +69,7 @@ async function start(more = {}) {
     return page;
 }
 const chatgpt = async () => { await page.click('[data-sign-in="codex"]'); await page.press('skip-btn'); };
-const key = async () => { await page.click('[data-turn="key"]'); await page.type('[data-first]', KEY); await page.click('[data-use="key"]'); await page.press('skip-btn'); };
+const key = async () => { await page.click('[data-turn="key"]'); await page.type('[data-first]', typed); await page.click('[data-use="key"]'); await page.press('skip-btn'); };
 const done = await (async () => { SCENARIO })();
 process.stdout.write(JSON.stringify({ done: { ...page.seen(), ...done } }) + String.fromCharCode(10), () => process.exit(0));
 """
@@ -88,7 +87,7 @@ def _snapshot(state):
             "model_catalog": [{"id": model, "value": f"claudexor::codex={model}", "source_id": "codex", "is_default": index == 0} for index, model in enumerate(plan)]}
 
 
-def _walk(onboarding, scenario, *, document=None, before=None):
+def _walk(onboarding, scenario, *, document=None):
     """The page's walk ``scenario`` over an install that holds ``document``: what it showed at the end."""
     from ouroboros import config as cfg
     from ouroboros.gateway import onboarding_host
@@ -100,9 +99,8 @@ def _walk(onboarding, scenario, *, document=None, before=None):
     app.state.drive_root = cfg.DATA_DIR
     with TestClient(app) as client:
         bootstrap = client.get("/api/onboarding/bootstrap").json()["bootstrap"]
-    code = _PAGE.replace("SCENARIO", scenario).replace("PLAN,", f"{json.dumps(LISTED['codex'])},").replace("KEY)", f"{json.dumps(KEY)})")
-    node = subprocess.Popen([str(resolve_node()), "--input-type=module", "-e", code], cwd=REPO, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+    node = subprocess.Popen([str(resolve_node()), "--input-type=module", "-e", _PAGE.replace("SCENARIO", scenario)], cwd=REPO,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
     timer = threading.Timer(90, node.kill)
     timer.start()
     try:
@@ -116,7 +114,7 @@ def _walk(onboarding, scenario, *, document=None, before=None):
                 onboarding.calls["snapshot_payload"] = _snapshot(message["engine"])
                 answer = {}
             elif "hello" in message:
-                answer = {"bootstrap": bootstrap}
+                answer = {"bootstrap": bootstrap, "models": LISTED["codex"], "typed": KEY}
             else:
                 reply = onboarding.client.post(message["path"], json=message["body"])
                 answer = {"status": reply.status_code, "body": reply.json()}
