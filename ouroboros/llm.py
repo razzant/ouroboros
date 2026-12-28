@@ -263,7 +263,7 @@ class LLMClient(
         self._api_key_override = api_key
         self._local_clients: Dict[Tuple[int, bool], Any] = {}  # the built-in server's clients: port, one strict send
         self._remote_clients: Dict[Tuple[str, str, str, Tuple[Tuple[str, str], ...]], Any] = {}
-        self._gigachat_clients: Dict[Tuple[str, str, str, str, str, bool], Any] = {}
+        self._gigachat_clients: Dict[tuple, Tuple[tuple, Any]] = {}  # route -> (trust identity, SDK client)
 
     @caller_deadline_scoped
     @model_waitable

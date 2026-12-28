@@ -85,6 +85,25 @@ def _gigachat_target(**over):
     return target
 
 
+def test_concurrent_cold_calls_share_the_same_gigachat_client(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from ouroboros.llm import LLMClient
+
+    ready = Barrier(2, timeout=10)
+
+    def build(target, **options):
+        ready.wait()  # both lookups missed; neither has published its client yet
+        return object()
+
+    client = LLMClient()
+    monkeypatch.setattr(client, "_new_gigachat_client", build)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a, b = pool.map(client._get_gigachat_client, [_gigachat_target(), _gigachat_target()])
+    assert a is b is client._get_gigachat_client(_gigachat_target())
+
+
 def test_a_reused_client_keeps_each_connection_and_token_apart(monkeypatch):
     """Equal credentials and endpoint are not one identity: a named connection never borrows the operator token."""
     from ouroboros import llm_gigachat
@@ -93,7 +112,7 @@ def test_a_reused_client_keeps_each_connection_and_token_apart(monkeypatch):
     built: list = []
     monkeypatch.setattr(llm_gigachat, "_bind_library_requests", lambda client: client)
 
-    def fake_new(self, target, timeout=None, max_retries=None):
+    def fake_new(self, target, timeout=None, max_retries=None, *, trust=None):
         built.append(dict(target))
         return object()
 

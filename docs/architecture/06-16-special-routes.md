@@ -34,8 +34,8 @@ Code: `kimi_code.py`, `kimi_payg.py`, `zai_chat.py`, `hopscotch.py`, `request_wi
 
 ### Proxies and certificates
 
-Calls to a model over an API go through the proxy that the environment names or, if it has no proxy variable, not even `NO_PROXY`, the computer's settings; loopback, live voice and the exceptions are reached directly. A process forked on macOS knows only what the environment names, because asking the system there would kill it. The check whether a provider is back never asks a plain `http://` address through a proxy, which could answer in its place. A proxy setting blocks nothing that goes around it, so isolation must be enforced outside. SOCKS5 works for model calls, SOCKS4 as a rule does not, and Python's `urllib`, as in the update check, knows no SOCKS. If a request cannot get through a proxy, the message names at most the proxy's host and port.
+Model APIs use environment proxies, or system proxies when no proxy variable (even `NO_PROXY`) is set. Forked macOS processes use only the environment because querying system proxies there is fatal. Loopback, live voice and listed exceptions go direct, as do `http://` recovery checks so a proxy cannot answer for the provider. Enforce isolation externally. Model calls support SOCKS5, rarely SOCKS4. Python's `urllib` (update checks) supports neither. Proxy errors show at most the proxy host and port.
 
-Model clients trust the certificates that `SSL_CERT_FILE` names, for Anthropic's own API `REQUESTS_CA_BUNDLE`. With `OUROBOROS_EXTRA_CA_BUNDLE` they trust the standard roots plus that file and ignore those variables.
+Model clients use `SSL_CERT_FILE`, then `SSL_CERT_DIR`, then certifi. Anthropic Messages uses `REQUESTS_CA_BUNDLE` and Anthropic web search keeps SDK defaults. `OUROBOROS_EXTRA_CA_BUNDLE` overrides these with certifi plus that file or raises `ExtraCaBundleError` for a bad file. Per process, httpx clients share read-only HTTP/1.1 contexts by root file except with GigaChat's own certificates. GigaChat reuses its client across timeouts. A late 401 expires only the token sent. Each dispatch deadline bounds the wait for refresh.
 
-Code: `net_transport.py`, `loopback_http.py`.
+Code: `net_transport.py`, `net_tls.py`, `loopback_http.py`.

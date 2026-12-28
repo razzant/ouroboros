@@ -90,7 +90,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | AIMLAPI_API_KEY | "" | Key for `aimlapi::…` |
 | OUROBOROS_CONNECTIONS | [] | Named API keys; a skill's grant for it covers the whole list |
 | OUROBOROS_OR_PROVIDER | "" | Whom OpenRouter may use: `resilience` lets another provider take over, `repro` does not; `off` or JSON; an unreadable one stops sends there (§6.2) |
-| OUROBOROS_EXTRA_CA_BUNDLE | "" | PEM file of more certificates to trust (§6.12) |
+| OUROBOROS_EXTRA_CA_BUNDLE | "" | PEM file of more certificates to trust (§6.16) |
 
 #### Engines, network, interface and updates
 
