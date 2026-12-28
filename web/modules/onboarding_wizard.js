@@ -86,8 +86,6 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     };
     if (state.retainedTier) state.modelProcessingPreferences = modelRoleMap(state.retainedTier.launch);
     const tierBase = tierMapKey(state.modelProcessingPreferences);
-    const keptTier = () => state.retainedTier && { ...state.retainedTier,
-        chosen: [...(state.retainedTier.chosen || []), ...state.tierChoices] };
 
     // A built-in key's own choice (OpenAI's API) joins the draft beside its key (settings_provider_cards.js).
     // The sign-in step draws them over its own form (`choicesOf`): what is pressed there is the draft's only once used.

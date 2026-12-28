@@ -6,13 +6,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { createClaudexorStatusStore, familyLabel } from '../modules/claudexor_status_store.js';
+import { createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
 import { compatibleEndpoint, configuredApiProviders, MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
 import { setupTiers, tierMapKey } from '../modules/model_role_values.js';
 import { PROVIDER_CARDS } from '../modules/settings_provider_cards.js';
-import { ALLOW_EMPTY_REVIEW_POOL } from '../modules/subagents_settings.js';
 import { overlaid } from './helpers/overlay_page.js';
-import { accessEditorDom } from './helpers/subagents_editor.js';
 import {
     AGENT_FAMILIES,
     MALFORMED_RECEIPT_CODE,

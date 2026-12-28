@@ -8,7 +8,7 @@ import { createLimitsStep } from '../modules/onboarding_limits.js';
 import { createStarterSkillsStep } from '../modules/onboarding_starter_skills.js';
 import { createSummaryStep } from '../modules/onboarding_summary.js';
 import { installCardDom } from './helpers/card_dom.js';
-import { BOOTSTRAP, openSetup, settle, signedIn } from './helpers/setup_page.js';
+import { BOOTSTRAP, settle, signedIn } from './helpers/setup_page.js';
 
 const PLAN = { kind: 'subscription', source: 'codex', name: 'ChatGPT', state: 'ready', error: '', before: null };
 const reviewer = (id, target_id, more = {}) => ({ subagent_id: id, enabled: true, review_eligible: true, effort: 'high', route: { kind: 'api_model', target_id }, ...more });
