@@ -66,7 +66,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         agentsConnected: [],
         modelsConnected: [],
         allowNoReviewers: false,
-        failure: null,  // the last Start that did not end well, `{ code, text, saved }` (`saved` null: nobody knows)
+        failure: null,  // the last refused Start, `{ code, text }`
         listProposed: false,  // the helpers' list is a proposal of the preview, no saved one
         assignmentsMoved: false,  // Start was refused: saved agents or engines changed after setup read them
         // The id of the last save whose outcome is unknown (503 `settings_save_timeout`, a lost or
@@ -335,15 +335,11 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     }
     const roster = () => agents()?.availableSubagents;
     const helpersAreOurs = () => FIRST || proposing();  // else setup ran before and nothing here touched them
-    // A save that is out, or one whose outcome still stands, has the last word: an older question waits.
-    const saveSpeaks = () => state.saving || Boolean(state.failure && state.failure.saved !== false);
-    /** What about the helpers waits for a word before Start, `{ programs, detail, way }`; null for nothing. The host's word
-     *  alone offers the `way` on, and none mends a Main without access. */
+    /** What about the helpers waits for a word before Start (`refusal`, onboarding_agents_step.js); null for nothing. A Main
+     *  without access is no such question: going on without helpers does not mend it. */
     function question() {
-        const refused = helpersAreOurs() && !saveSpeaks() && agents()?.refusal;
-        if (!refused || refused.code === NO_MAIN) return null;
-        const way = blocked('summary') ? null : refused.way;
-        return refused.programs.length || way ? { ...refused, way } : null;
+        const refused = helpersAreOurs() && agents()?.refusal;
+        return refused && refused.code !== NO_MAIN ? refused : null;
     }
 
     // ---- The steps ------------------------------------------------------------------------------------------------
@@ -386,7 +382,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             onSetupPreview: adoptPreview,
             onPreviewStatus() {
                 sync();
-                if (owed && !agents()?.previewPending && !trying) { owed = false; void saveWizard({ answered: true }); }
+                if (owed && !agents()?.previewPending) { owed = false; void saveWizard({ answered: true }); }
             },
         },
     };
@@ -783,12 +779,12 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         if (disposed) return;
         const kept = notice.saveUnknown ? sent : (notice.saved === false && earlier.attempt ? earlier : {});
         Object.assign(state, { saving: false, receipt: null, saveAttempt: kept.attempt || '', saveAttemptDraft: kept.draft || '', saveAttemptEdited: Boolean(kept.edited),
-            failure: { code: notice.code || '', text: notice.text, saved: notice.saved } });
+            failure: { code: notice.code || '', text: notice.text } });
         if (notice.code === 'settings_changed_elsewhere') state.assignmentsMoved = true;
         if (notice.code === 'starter_source_changed') void skills.reconfirm(error?.items);
         if (notice.code === NO_MAIN) return sayNoMain();
         if (notice.saved === false) agents()?.refusedAtStart(error);
-        const asks = notice.saved === false && Boolean(error?.programs || error?.canSkip || moved) && question();
+        const asks = question();
         const own = asks ? fmt('{saved} {next}', { saved: { own: 'Nothing was saved.' }, next: { own: CHOOSE_ABOVE } }) : moved;
         say(kept === earlier ? fmt('{error} — {kept}', { error: own?.raw || own || notice.text, kept: { own: EARLIER_SAVE_KEPT_TEXT } })
             : own || (notice.authored ? { raw: notice.text } : notice.text));

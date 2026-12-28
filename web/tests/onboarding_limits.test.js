@@ -61,6 +61,10 @@ test('a Claude plan may charge beyond its limit, a membership key waits for the 
     page.step.sync();
     assert.match(page.say('life'), /right on this server\./);
     assert.match(page.rows()[1][2], /It runs on this server, free\.$/);
+    // A key that bills beside it: a sum stands in the row, so nothing is said to be free.
+    Object.assign(page.read, { ...LOCAL, api: true, quota: false });
+    page.step.sync();
+    assert.deepEqual([page.say('life'), page.rows()[1]], ['While you’re away I find work myself.', ['Consciousness', 'Up to $15 a day', 'I find work myself while you’re away.']]);
 });
 
 test('the role the host writes out on Main\'s own source is Main\'s way; one on another source is its own', (t) => {

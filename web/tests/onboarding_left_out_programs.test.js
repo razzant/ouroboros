@@ -167,6 +167,19 @@ test('where leaving the named ones out leaves nobody, or the host allows no less
     }
 });
 
+test('a way on is offered by the host\'s word alone: a program named by a host that allows none waits with Try again', async (t) => {
+    const at = engine(), page = await atReview(t, at);
+    at.preview = () => named([program('cursor')], { can_exclude: false, can_skip: false });
+    await page.click('[data-review-again]');
+    assert.deepEqual([page.over(), page.shown()], [[CURSOR.slice(0, 2)], FOOT]);
+});
+
+test('an engine that is down for the plan that thinks alone: the plan goes on thinking, its helper is all there is to leave out', async (t) => {
+    const at = engine({ signed: ['codex'], trouble: {}, starts: [down()] }), page = await atReview(t, at);
+    await page.press('next-btn');
+    assert.deepEqual(page.over(), [['I could not get my helpers ready.', 'Try again', 'Go on without ChatGPT as a helper']]);
+});
+
 for (const [what, refused, way] of [
     ['an engine that is down', down(), 'Go on without Claude Code and Cursor'],
     ['the host says nobody may be left out', down({ can_skip: false }), undefined],
@@ -388,9 +401,15 @@ test('a list that moved and could not be asked for anew is never said to have ch
 });
 
 test('a Main the host finds no access for leads to the first step, which has read the accounts and says so', async (t) => {
-    const at = engine({ trouble: {}, starts: [noMain] }), page = await atReview(t, at);
+    const at = engine({ trouble: {}, starts: [noMain] }), page = await atReview(t, at), serve = at.server;
     at.signed = ['claude', 'cursor'];
+    let read = () => {};
+    at.server = (call, body) => (call.includes('/api/claudexor/status') ? new Promise((done) => { read = () => done(serve(call, body)); }) : serve(call, body));
     await page.press('next-btn');
+    assert.equal(page.step(), 'summary', 'not before the accounts are read');
+    at.server = serve;
+    read();
+    await settle();
     assert.deepEqual([page.step(), page.said(), page.title()], ['accounts', 'ChatGPT is not connected here.', 'I can’t think right now.']);
 });
 

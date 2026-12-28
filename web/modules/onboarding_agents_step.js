@@ -708,7 +708,7 @@ export function createAgentsStep({
                 others: programs.others({ waitSaid: recovering }),
                 chosen: state.accountChoice,
                 omit: omit(), nameOf, here: here(), waiting: waitingRow(),
-                trouble: (harness) => (state.without.skip || state.without.leftOut.includes(harness) ? 'Left out'
+                trouble: (harness) => (state.without.leftOut.includes(harness) ? 'Left out'
                     : PROGRAM_TROUBLE[failedPrograms().find((row) => row.harness === harness)?.reason] || ''),
             });
             if (html !== state.listHtml) {
@@ -925,10 +925,11 @@ export function createAgentsStep({
         setWithout, declaration,
         helps,
         /** The refusal about helpers that stands, `{ code, detail, programs, way }`: the programs it names that are not left
-         *  out yet, none where it names nobody, and the way on without them (`wayOn`). Null for none. */
+         *  out yet, none where it names nobody, and the way on (`wayOn`). Null for none, or for one with neither. */
         get refusal() {
             const { refused, without } = state, programs = failedPrograms();
-            return refused && !without.skip && (programs.length || !refused.programs) ? { code: refused.code, detail: refused.detail, programs, way: wayOn(programs) } : null;
+            const way = refused && !without.skip && (programs.length || !refused.programs) ? wayOn(programs) : null;
+            return programs.length || way ? { code: refused.code, detail: refused.detail, programs, way } : null;
         },
         /** Start's refusal stands as that of a preview does; what was read under the save is taken in now. */
         refusedAtStart(failure) {

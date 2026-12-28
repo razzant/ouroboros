@@ -1507,8 +1507,7 @@ test('preview status exposes the typed cause until an answer replaces it', async
     assert.equal(await step.refreshSubagentsPreview(), false);
     assert.deepEqual(step.previewFailure, { code: 'models_unavailable', canSkip: true,
         detail: 'The selected account returned no models.' });
-    assert.deepEqual([step.refusal, notices.at(-1)], [{ code: 'models_unavailable', detail: 'The selected account returned no models.', programs: [], way: null },
-        { pending: false, error: 'The selected account returned no models.' }], 'it names nobody, and nobody is signed in to go on without');
+    assert.deepEqual([step.refusal, notices.at(-1)], [null, { pending: false, error: 'The selected account returned no models.' }], 'it names nobody, and nobody is signed in to go on without');
     fail = false;
     assert.equal(await step.setWithout({ skip: true }), true);
     assert.deepEqual([step.previewFailure, notices.at(-1)], [null, { pending: false, error: '' }]);
