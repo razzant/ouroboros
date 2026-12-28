@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { CONFIRMS, bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, saveWords, sinceWords, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
+import { CONFIRMS, bindSettingRows, commitSetting, forgetSettingRows, inTurn, outcomeLine, readSettings, saveWords, sinceWords, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
 import { ENGLISH, RUSSIAN, overlayPage, speak } from './helpers/overlay_page.js';
 import { STATE_READ_LIFETIME_MS } from '../modules/api_client.js';
 import { setRowMeta } from '../modules/ui_primitives.js';
@@ -34,8 +34,8 @@ const LADDER = testRow('T_ACCESS', { kind: 'choices', options: [noted('light', '
     noted('pro', 'Pro', 'Its core is open, through review.'), noted('cyber_pro', 'Cyber Pro', 'It decides.')] }, { writer: 'runtimeMode' });
 const NOTED = testRow('T_REVIEW', { kind: 'strip', options: [noted('advisory', 'Advisory', 'It decides.'), noted('blocking', 'Blocking', 'It waits.')] });
 const TEST_ROWS = [SWITCH, STRIP, SECRET, ACCESS, CHECKER, WAKE];
-const [TOTAL, PER_TASK, ALLOWANCE, ROUNDS] = ['TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_CONSCIOUSNESS_DAILY_USD',
-    'OUROBOROS_MAX_ROUNDS'].map(rowById);
+const [TOTAL, PER_TASK, ALLOWANCE, ROUNDS, MONTHLY] = ['TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_CONSCIOUSNESS_DAILY_USD',
+    'OUROBOROS_MAX_ROUNDS', 'OUROBOROS_MONTHLY_BUDGET_USD'].map(rowById);
 
 const EFFECTS = { TOTAL_BUDGET: 'now', OUROBOROS_PER_TASK_COST_USD: 'next_task', OUROBOROS_CONSCIOUSNESS_DAILY_USD: 'next_wake',
     OUROBOROS_MAX_ROUNDS: 'next_task', OUROBOROS_TASK_ABS_CEILING_SEC: 'next_task', T_SWITCH: 'now', T_REVIEW: 'next_task',
@@ -637,16 +637,22 @@ test('defaults from an unreadable document cannot confirm a lost Safety clear or
     assert.deepEqual(posts, [{ [key]: '' }], 'recovery only reads');
 });
 
-test('an outcome without an answer carries the sum that was sent, and never a secret\'s text', async (t) => {
-    const { server } = await start(t, []);
-    const timedOut = () => response({ error: 'The save did not answer in time.', saved: null }, 504);
-    server.answers.push(timedOut, timedOut);
-    const sum = await commitSetting(TOTAL, 300);
-    assert.deepEqual([sum.state, sum.sent], ['unknown', 300]);
-    const secret = await commitSetting(SECRET, 'sk-just-typed');
-    assert.equal(secret.state, 'unknown');
-    assert.equal(server.posts.at(-1)[SECRET.id], 'sk-just-typed');
-    assert.doesNotMatch(JSON.stringify(secret), /sk-just-typed/);
+test('an outcome without an answer carries the sum of a limit that was sent and nothing else that was typed', async (t) => {
+    const { server } = await start(t, [], { values: { T_KEY: '', T_KEYS: [] } });
+    const lost = async (row, value) => {
+        server.answers.push(() => response({ error: 'The save did not answer in time.', saved: null }, 504));
+        const outcome = await commitSetting(row, value);
+        assert.equal(outcome.state, 'unknown');
+        assert.deepEqual(server.posts.at(-1)[row.id], value, 'it was sent');
+        return { outcome, kept: await inTurn(row.id, (standing) => standing) };
+    };
+    for (const { sent } of Object.values(await lost(ALLOWANCE, 300))) assert.equal(sent, 300);
+    // A provider's key is typed into rows of its page's own, alone or in a list: neither the answer nor what the row keeps repeats it.
+    const text = 'sk-just-typed', custom = { kind: 'custom' };
+    for (const [row, value] of [[SECRET, text], [testRow('T_KEY', custom), text], [testRow('T_KEYS', custom), [{ name: 'a', key: text }]], [MONTHLY, 'unlimited'], [TOTAL, 300]]) {
+        const said = await lost(row, value);
+        assert.deepEqual([Object.hasOwn(said.outcome, 'sent'), Object.hasOwn(said.kept, 'sent'), JSON.stringify(said).includes(text)], [false, false, false], row.id);
+    }
 });
 
 test('a sum waiting behind another goes over the one just saved, not over the one its field showed', async (t) => {
