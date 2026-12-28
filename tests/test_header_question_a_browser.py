@@ -1145,12 +1145,12 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
             page.locator(f'#page-settings [data-settings-page="{path}"]').wait_for(state='visible')
             page.evaluate(frames)
             starts[f'settings/{path}'] = page.evaluate(SECTION_START, 'settings')
-        row = '#page-settings [data-settings-open="extensions"]'
-        words = {name: page.evaluate(ROW_WORDS, [row, text, True])
+        door = '#page-settings [data-settings-open="page:circles"]'  # a door to another place: its end holds the sign
+        words = {name: page.evaluate(ROW_WORDS, [door, text, True])
                  for name, text in (('short', '3 skills'), ('two', TWO_LINES), ('many', MANY_LINES), ('unbroken', UNBROKEN))}
-        bare = page.evaluate(ROW_WORDS, [row, '3 skills', False])
-        alone = page.evaluate(ROW_WORDS, ['#page-settings [data-settings-open="accounts"]', '3 keys', True])
-        # A row of an open page that opens a page over it: its end holds the sign too, under the mark.
+        bare = page.evaluate(ROW_WORDS, [door, '3 skills', False])
+        alone = page.evaluate(ROW_WORDS, ['#page-settings [data-settings-open="extensions"]', '3 keys', True])  # a mark, no sign
+        # A row of the open page that opens a page over it holds the sign too, under the mark.
         extensions = page.evaluate(ROW_WORDS, ['#page-settings [data-extensions-open="extensions/skills"]', TWO_LINES, True])
         page.locator('#page-settings [data-extensions-open="tools"]').click()
         extensions_page(page, 'tools').wait_for(state='visible')
@@ -1181,12 +1181,13 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
         assert words['unbroken']['lines'] <= 2 and not words['unbroken']['wide'], words
         assert words['two']['height'] > words['short']['height'] == bare['height'], words  # a row grows only with words
         assert dashboard['lines'] == 2 and extensions['lines'] <= 2 and not extensions['cut'], (dashboard, extensions)
-        # The end is one column: the mark over the sign, on one centre line; the list's marks stand in one column too.
-        mark, arrow = extensions['end']
-        assert abs(mark['cx'] - arrow['cx']) < 1 and mark['bottom'] <= arrow['top'] + 0.5, extensions
-        assert not bare['end'], bare  # beside its page a row of the list holds no sign: without a mark its end is empty
-        assert len(alone['end']) == len(words['short']['end']) == 1, (alone, words['short'])
-        assert abs(alone['end'][0]['cx'] - words['short']['end'][0]['cx']) < 1, (alone, words['short'])
+        # The end is one column: the mark over the sign, on one centre line.
+        for each in (extensions, words['short']):
+            mark, arrow = each['end']
+            assert abs(mark['cx'] - arrow['cx']) < 1 and mark['bottom'] <= arrow['top'] + 0.5, each
+        assert len(bare['end']) == 1, bare  # no mark: the sign alone
+        # A mark alone (a row that stays in Settings) stands on that same axis, so the list's marks stand in one column.
+        assert len(alone['end']) == 1 and abs(alone['end'][0]['cx'] - arrow['cx']) < 1, (alone, words['short'])
         # The Dashboard opens on Activity, first, then Logs; both say whole what they hold.
         assert [(row['tab'], row['chosen']) for row in first[:2]] == [('activity', True), ('logs', False)], first
         assert [row['words'] for row in first[:2]] == ['Running, queued and scheduled work', 'Recorded events and errors'], first
