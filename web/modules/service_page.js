@@ -4,12 +4,15 @@
  *  with a switch; and what it is made of: its skills' own cards and settings, and Server settings for each MCP server.
  *
  *  Switch off turns every part off (service_switch.js) and says so in one line, which stands while the page does, with Undo.
- *  Later the page offers Switch on, for every part. A turn that began goes on when the page is left. */
+ *  Later the page offers Switch on, for every part. A turn that began goes on when the page is left.
+ *
+ *  A press means what stood on the page when it was pressed: the parts it was for, each skill's revision, the revision of the
+ *  server list, a chat's own. Try again and Undo are held to the same. */
 import { authored, connectionRowHtml, known, mountSignIns, noteOf, paintExtensions, paintLines, pressLine, readConnections, serviceGlyph, skillPages, standPage } from './service_facts.js';
-import { quietWords, rowOf, stateWords } from './connections.js';
+import { needsOwner, quietWords, rowOf, stateWords } from './connections.js';
 import { groupPlaces } from './circles.js';
-import { PLACES_CHANGED_EVENT, failureText, isOwnerBotPair, updatePlace } from './consciousness_api.js';
-import { placeStateWord, placeTitle } from './consciousness_words.js';
+import { PLACES_CHANGED_EVENT, failureText, normalizePlace, updatePlace } from './consciousness_api.js';
+import { placeInstance, placeStateWord, placeTitle, wholeAccount } from './consciousness_words.js';
 import { fmt, tr, tx } from './i18n.js';
 import { patchMarkupRows, writeText } from './kept_rows.js';
 import { refreshStatus } from './mcp_settings.js';
@@ -17,7 +20,7 @@ import { openConnectPlace } from './place_connect.js';
 import { openPlaceSheet } from './place_sheet.js';
 import { partsHeld, partsToTurn, turnParts } from './service_switch.js';
 import { readSettings, settingsSnapshot } from './settings_controls.js';
-import { readSkills, skillForms } from './settings_extension_forms.js';
+import { skillForms } from './settings_extension_forms.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { captureSkillQuestion } from './skill_dialogs.js';
 import { showToast } from './toast.js';
@@ -34,28 +37,43 @@ const pillHtml = (key, attr, words, label = '', busy = false, tone = 'default') 
 /* ---- The whole service's switch ------------------------------------------------------------------------------- */
 
 // The turn of one service, by its page's address, while it is under way and then while its line stands on a page: `{ on, name,
-// running, words, failed, warning, held }`; `changed` holds the parts the press has moved, by their keys, through every Try
-// again, and is what `undo`, a turn back, takes from.
+// running, words, failed, warning, held }`, with what it was pressed on: `pressed`, each part's key with the revision its skill
+// showed, and `token`, the revision of the server list as the press saw it or has left it. `changed` holds the parts the press
+// has moved, by their keys, through every Try again, and is what `undo`, a turn back, takes from.
 const turns = new Map(), standing = new Set();
 
-async function turn(row, on, { parts = row.parts, ask, changed = new Set(), undo = false } = {}) {
+const pressedOn = (parts) => new Map(parts.map((part) => [partKey(part), part.skill?.content_hash || '']));
+async function turn(row, on, { parts = row.parts, pressed = pressedOn(parts), token = revision(), ask, changed = new Set(), undo = false } = {}) {
     if (turns.get(row.path)?.running) return;
-    const mine = { on, undo, name: row.name, running: true, words: '', failed: null, warning: '', changed, held: partsHeld(parts, on) };
+    const mine = { on, undo, name: row.name, pressed, running: true, words: '', failed: null, warning: '', changed, held: partsHeld(parts, on) };
     turns.set(row.path, mine);
     paintExtensions();
-    const { done, warning, failed } = await turnParts(parts, on, { revision, ask, turn: skillPages().turn, tell: (words) => { mine.words = words; paintExtensions(); } });
+    const { turn: turnSkill, read } = skillPages();
+    const { done, ...came } = await turnParts(parts.map((part) => ({ ...part, shown: pressed.get(partKey(part)) })), on,
+        { token, ask, turn: turnSkill, read, tell: (words) => { mine.words = words; paintExtensions(); } });
+    const { warning, failed } = came;
     done.forEach((part) => (undo ? changed.delete(partKey(part)) : changed.add(partKey(part))));
     // How the parts stand is read before anything is said of them.
-    await Promise.all([refreshStatus(), readSettings().catch(() => null), done.some((part) => part.kind === 'skill') && readSkills().catch(() => null)]);
-    Object.assign(mine, { running: false, failed, warning });
+    await Promise.all([refreshStatus(), readSettings().catch(() => null), parts.some((part) => part.kind === 'skill') && read()]);
+    Object.assign(mine, { running: false, ...came });
     // On says itself; an Off keeps its line, and so does a turn that was stopped or left a part as it was.
     if (!standing.has(row.path) || (on && !failed && !warning && !mine.held.length)) turns.delete(row.path);
     paintExtensions();
 }
 
+// The host shows a part as the press asked for it: a stop there is over. Where the answer was only lost, it was the press's
+// own doing, and Undo is for that part too.
+function settleTurn(turning, row) {
+    const { failed, on, undo, changed } = turning, stands = (part) => row.parts.some((each) => partKey(each) === partKey(part) && each.on === on);
+    if (turning.running || !failed?.parts.every(stands)) return;
+    if (failed.lost) failed.parts.forEach((part) => (undo ? changed.delete(partKey(part)) : changed.add(partKey(part))));
+    turning.failed = null;
+}
+
 /** The line of a turn: how it goes, what stopped it, or that the service is off. `{ words, tone, undo, again }`. */
 export function turnWords(turning, row) {
     if (!turning) return null;
+    settleTurn(turning, row);
     const { on, name, running, failed, held, warning, changed } = turning;
     if (running) {
         const doing = fmt(on ? 'Switching {name} on…' : 'Switching {name} off…', { name });
@@ -63,7 +81,7 @@ export function turnWords(turning, row) {
     }
     const undo = !turning.undo && changed.size > 0;
     if (failed) {
-        return failed.words ? { tone: 'danger', undo, again: true, words: fmt(on ? '{part} is still off. {why}' : '{part} is still on. {why}', { part: partName(failed.part), why: failed.words }) }
+        return failed.words ? { tone: 'danger', undo, again: !failed.moved, words: fmt(on ? '{part} is still off. {why}' : '{part} is still on. {why}', { part: partName(failed.part), why: failed.words }) }
             : undo ? { tone: 'muted', undo, words: fmt(on ? '{part} is still off.' : '{part} is still on.', { part: partName(failed.part) }) } : null;
     }
     const signed = row.services.some((service) => list(service.accounts).some((account) => account.state === 'signed_in'))
@@ -75,38 +93,49 @@ export function turnWords(turning, row) {
 /* ---- What the page says --------------------------------------------------------------------------------------- */
 
 function leadHtml(row, turning) {
-    const on = row.on, can = partsToTurn(row.parts, !on).length > 0;
+    // The switch waits while a skill of the service has a job of its own under way.
+    const on = row.on, busy = row.parts.some((part) => part.busy), can = partsToTurn(row.parts.map((part) => ({ ...part, busy: '' })), !on).length > 0;
+    const needing = on && needsOwner(row);
     return `<div class="settings-page-lead connection-lead" data-row-key="lead"><div data-row-key="glyph">${serviceGlyph(row.icon)}</div>`
-        + `<p class="connection-lead-words" data-row-key="words" data-i18n-fmt="connections.lead">${escapeHtml(stateWords(row))}</p>`
-        + `${row.connect?.act === 'place' ? pillHtml('connect', 'data-service-connect', tr('places.choose.where', 'Choose where')) : ''}${can ? pillHtml('switch', `data-service-switch="${on ? 'off' : 'on'}"`, tx(on ? 'Switch off' : 'Switch on'), fmt(on ? 'Switch off {name}' : 'Switch on {name}', { name: row.name }), turning?.running) : ''}</div>`;
+        + `<p class="connection-lead-words" data-row-key="words"${needing ? ' data-owner' : ''} data-i18n-fmt="connections.lead">${escapeHtml(stateWords(row))}</p>`
+        + `${needing ? pillHtml('needs', `data-skill="${escapeHtml(needing.name)}"`, tx('Open'), fmt('Open {name}', { name: needing.title })) : ''}`
+        + `${row.connect?.act === 'place' ? pillHtml('connect', 'data-service-connect', tr('places.choose.where', 'Choose where')) : ''}${can ? pillHtml('switch', `data-service-switch="${on ? 'off' : 'on'}"`, tx(on ? 'Switch off' : 'Switch on'), fmt(on ? 'Switch off {name}' : 'Switch on {name}', { name: row.name }), turning?.running || busy) : ''}</div>`;
 }
 
 const lineHtml = (line) => `<div class="connections-note" data-row-key="turn"${line.tone === 'danger' || line.tone === 'warn' ? ` data-tone="${line.tone}"` : ''}><span data-row-key="words" data-i18n-fmt="connections.turn">${escapeHtml(line.words)}</span>${
     line.again ? pillHtml('again', 'data-service-again', tx('Try again')) : ''}${line.undo ? pillHtml('undo', 'data-service-undo', tx('Undo')) : ''}</div>`;
 
-const chosen = new Map();  // what a chat did before its switch here paused it, by its id, for as long as it stays paused: on puts that back
+// What a chat did before its switch here paused it, by its id, with the revision that pause made: on puts that back while the
+// chat stands at that very revision. Whatever changed it since has the last word, and then on is plainly to answer.
+const chosen = new Map();
+const before = (place) => { const held = chosen.get(place.id); return held?.revision === place.revision ? held.state : 'active'; };
 /** The skill a chat goes through, while it is off: whatever was chosen for the chat, nothing is heard or said there. */
 const skillOff = (row, place) => row.parts.find((part) => part.kind === 'skill' && part.name === place.connector && !part.on);
 const chatsOffId = (row) => `connection-chats-off-${encodeURIComponent(row.path)}`;
 
 /** One chat: the door to its sheet, what it does when that is not plainly to answer, and its switch beside it: on, the chat is
- *  what was chosen for it, active or silent; off, it is paused. `held` is what this page does to it now: `to`, the state on its
- *  way, or `words`, what came of it; `quiet` says that the head of the page has told why all of them are quiet; `off` is the id
- *  of the line that says why the chat cannot be switched now. */
-export function chatRowHtml(place, circle, { held = null, quiet = false, off = '' } = {}) {
+ *  what was chosen for it, active or silent; off, it is paused. A place that is every chat of an account says so, for its
+ *  switch is that wide; `twin`: another row beside it has its name, and its own address tells them apart. `held` is what this
+ *  page does to it now: `to`, the state on its way, or `words`, what came of it; `quiet` says that the head of the page has told
+ *  why all of them are quiet; `off` is the skill it goes through while that is off, `line` the id of the words over the chats
+ *  that say so for all of them, and without them the row says it. */
+export function chatRowHtml(place, circle, { held = null, quiet = false, off = null, line = '', twin = false } = {}) {
     const title = placeTitle(place, { circle }), paused = place.state === 'paused', on = (held?.to || place.state) !== 'paused';
-    const readiness = !paused && !off && place.readiness && place.readiness.tone !== 'ok' && !isOwnerBotPair(place) ? tx(place.readiness.text, `places.readiness.${place.readiness.text}`) : '';
+    const readiness = !paused && !off && place.readiness && place.readiness.tone !== 'ok' ? tx(place.readiness.text, `places.readiness.${place.readiness.text}`) : '';
     const state = place.state === 'active' ? '' : tr(`places.state.${place.state}`, placeStateWord(place.state));
+    const which = [wholeAccount(place) && tx('Whole account'), twin && placeInstance(place)].filter(Boolean);
+    const facts = [...which, off && !line && fmt('{name} is off', { name: partName(off) }), place.quiet && !quiet && !paused && !off ? tx(place.quiet.word, place.quiet.word) : state, readiness];
     return connectionRowHtml({ key: `place:${place.id}`, attrs: `data-place="${escapeHtml(place.id)}"`, name: authored(title), quiet: paused || Boolean(off),
-        fact: held?.words || [place.quiet && !quiet && !paused && !off ? tx(place.quiet.word, place.quiet.word) : state, readiness].filter(Boolean).join(' · '),
-        button: `<label class="ui-switch" data-row-key="switch"><input type="checkbox" role="switch" data-row-key="input" data-chat-switch="${escapeHtml(place.id)}" aria-label="${escapeHtml(title)}" data-i18n-skip-attrs aria-checked="${on}"${
-            on ? ' checked' : ''}${held?.to ? ' aria-disabled="true" aria-busy="true"' : ''}${off ? ` disabled aria-describedby="${escapeHtml(off)}"` : ''}><span class="ui-switch-track" data-row-key="track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>` });
+        fact: held?.words || facts.filter(Boolean).join(' · '),
+        button: `<label class="ui-switch" data-row-key="switch"><input type="checkbox" role="switch" data-row-key="input" data-chat-switch="${escapeHtml(place.id)}" aria-label="${escapeHtml([title, ...which].join(' · '))}" data-i18n-skip-attrs aria-checked="${on}"${
+            on ? ' checked' : ''}${held?.to ? ' aria-disabled="true" aria-busy="true"' : ''}${off ? ` disabled${line ? ` aria-describedby="${escapeHtml(line)}"` : ''}` : ''}><span class="ui-switch-track" data-row-key="track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>` });
 }
 
-/** Why the chats below cannot be switched: one line for all of them, '' while each goes through a skill that is on. */
+/** Why the chats below cannot be switched: one line where one thing keeps them all, the service or the one skill they go through;
+ *  '' while any of them can be, and the rows say it. */
 export function chatsOffHtml(row) {
-    const off = row.places.map((place) => skillOff(row, place)).find(Boolean);
-    return off ? `<p class="connection-chats-off" id="${escapeHtml(chatsOffId(row))}" data-row-key="chats-off" data-i18n-fmt="connections.chats_off">${
+    const through = [...new Set(row.places.map((place) => skillOff(row, place)))], off = through.find(Boolean);
+    return off && (!row.on || through.length === 1) ? `<p class="connection-chats-off" id="${escapeHtml(chatsOffId(row))}" data-row-key="chats-off" data-i18n-fmt="connections.chats_off">${
         escapeHtml(fmt('While {name} is off, nothing is heard or said here.', { name: row.on ? partName(off) : row.name }))}</p>` : '';
 }
 
@@ -114,13 +143,14 @@ export function chatsOffHtml(row) {
 export function chatsHtml(row, circles, held = new Map()) {
     const { groups, unassigned } = groupPlaces(circles, row.places);
     const drawn = [...groups.filter((group) => group.places.length), ...(unassigned.length ? [{ circle: null, places: unassigned }] : [])];
-    const all = row.places.length, quiet = Boolean(quietWords(row));
-    let before = 0;
+    const all = row.places.length, quiet = Boolean(quietWords(row)), line = chatsOffHtml(row) ? chatsOffId(row) : '';
+    let above = 0;
     const cards = drawn.map(({ circle, places }) => {
+        const names = places.map((place) => placeTitle(place, { circle })), twin = (name) => names.filter((each) => each === name).length > 1;
         const html = `<section class="section-group" data-row-key="circle:${escapeHtml(circle?.id || '')}"><h3 class="section-group-title"${circle ? ` ${authored(circle.name)}` : `>${escapeHtml(tr('circles.none', 'Not in a circle'))}`}</h3>`
-            + `<div class="ui-card connections-rows">${places.map((place) => chatRowHtml(place, circle, { held: held.get(place.id), quiet, off: skillOff(row, place) ? chatsOffId(row) : '' })).join('')}</div></section>`;
-        const right = before + places.length / 2 > all / 2 && before > 0;
-        before += places.length;
+            + `<div class="ui-card connections-rows">${places.map((place, at) => chatRowHtml(place, circle, { held: held.get(place.id), quiet, off: skillOff(row, place), line, twin: twin(names[at]) })).join('')}</div></section>`;
+        const right = above + places.length / 2 > all / 2 && above > 0;
+        above += places.length;
         return { html, right };
     });
     const column = (right) => cards.filter((card) => card.right === right).map((card) => card.html).join('');
@@ -134,17 +164,18 @@ export function chatsHtml(row, circles, held = new Map()) {
 export function partsHtml(row, forms = [], turning = null) {
     const servers = row.parts.filter((part) => part.kind === 'server');
     const rows = row.parts.flatMap((part) => {
-        const off = !part.on, wake = off && row.on && !part.lock ? pillHtml('act', `data-part-on="${escapeHtml(partKey(part))}"`, tx('Switch on'), fmt('Switch on {name}', { name: partName(part) }), turning?.running) : '';
+        const off = !part.on, wake = off && row.on && !part.lock ? pillHtml('act', `data-part-on="${escapeHtml(partKey(part))}"`, tx('Switch on'), fmt('Switch on {name}', { name: partName(part) }), turning?.running || part.busy) : '';
         if (part.kind === 'server') {
             // Its tools, unless the head of the page has just said them: a service that is this server alone.
             const tools = part.answers && (row.parts.length > 1 || row.places.length) ? fmt(part.tools === 1 ? '{n} tool' : '{n} tools', { n: part.tools }) : '';
-            return [connectionRowHtml({ key: partKey(part), attrs: `data-service-door="${escapeHtml(part.path)}"`, name: `>${escapeHtml(tx('Server settings'))}`, quiet: off, button: wake,
-                fact: [servers.length > 1 || part.name !== row.name ? partName(part) : '', off ? tx('Off') : tools].filter(Boolean).join(' · ') })];
+            const waits = !off && part.move ? tx(part.move.fact) : '';  // what stands beside the name of a server that waits
+            return [connectionRowHtml({ key: partKey(part), attrs: `data-service-door="${escapeHtml(part.path)}"`, name: `>${escapeHtml(tx('Server settings'))}`, quiet: off, button: wake, owner: Boolean(waits),
+                fact: [servers.length > 1 || part.name !== row.name ? partName(part) : '', off ? tx('Off') : waits || tools].filter(Boolean).join(' · ') })];
         }
         const undone = list(part.skill.mcp_servers).some((server) => !server.configured), form = forms.find((each) => each.skill === part.name);
         const connect = part.on && undone ? pillHtml('act', `data-connect-tools="${escapeHtml(part.name)}"`, tx('Connect tools'), fmt('Connect the tools of {name}', { name: part.title })) : '';
-        return [connectionRowHtml({ key: partKey(part), attrs: `data-skill="${escapeHtml(part.name)}"`, name: authored(part.title), quiet: off, button: wake || connect, owner: part.on && part.needs,
-            fact: [tx('Skill'), off ? tx('Off') : part.needs ? tx('Needs you') : ''].filter(Boolean).join(' · ') }),
+        return [connectionRowHtml({ key: partKey(part), attrs: `data-skill="${escapeHtml(part.name)}"`, name: authored(part.title), quiet: off, button: wake || connect, owner: part.on && part.needs && !part.busy,
+            fact: [tx('Skill'), part.busy ? tx(part.busy) : off ? tx('Off') : part.needs ? tx('Needs you') : ''].filter(Boolean).join(' · ') }),
         ...(form ? [connectionRowHtml({ key: `form:${part.name}`, attrs: `data-service-door="${escapeHtml(`skill/${encodeURIComponent(part.name)}`)}"`, name: `>${escapeHtml(tx('Skill settings'))}`,
             fact: row.parts.filter((each) => each.kind === 'skill').length > 1 ? part.title : '' })] : [])];
     });
@@ -156,7 +187,8 @@ function mount(el, { path, ctx }) {
         + '<div data-service-accounts hidden></div><div data-service-body></div></div>';
     const [said, told, head, linesEl, accountsEl, body] = ['[data-connections-said]', '[data-connections-told]', '[data-service-head]', '[data-connection-lines]', '[data-service-accounts]', '[data-service-body]'].map((part) => el.querySelector(part));
     const accounts = new Map(), chats = new Map();  // a skill's sign-ins as they stand, by its name; what this page does to a chat, by its id
-    let now = null, row = null, at = '', wanted = null, notice = null;
+    let now = null, row = null, at = '', wanted = null, last = 0;
+    let notice = null;  // of the last chat switched off here, with the revision its pause made: `{ toast, id, revision }`
     const visit = {};
     const ask = () => captureSkillQuestion(() => (el.isConnected && ctx.onScreen(path) ? visit : null));
     // The line of a turn stands while its page does; one under way goes on, and speaks on the page opened meanwhile.
@@ -169,7 +201,6 @@ function mount(el, { path, ctx }) {
             leave();
             standing.add(at = row?.path || '');
         }
-        if (row) NAMES.set(path, row.name);
         ctx.setLiteralTitle?.(row?.name);
         const held = noteOf(facts, row ? [row] : []), read = Array.isArray(facts.skills) && facts.servers !== null;
         const note = held ? `<div class="connections-note" data-row-key="note"><span data-row-key="words">${escapeHtml(held.words)}</span>${
@@ -184,9 +215,12 @@ function mount(el, { path, ctx }) {
         const mended = paintLines(linesEl, row ? facts.lines.filter((each) => each.row === row) : []);
         writeText(said, [line?.words, mended].filter(Boolean).join(' '));  // a reader hears both; they come and go as elements above
         paintAccounts();
+        for (const [id, held] of chats) if (held.words && facts.placesHeard > held.until) chats.delete(id);  // a newer read has the word
         patchMarkupRows(body, row ? [chatsOffHtml(row), chatsHtml(row, facts.places?.circles, chats), partsHtml(row, skillForms(), turning)].filter(Boolean) : []);
         body.querySelectorAll('[data-chat-switch]').forEach((node) => { node.checked = node.getAttribute('aria-checked') === 'true'; });  // a press moves it by itself
-        row?.places.forEach((place) => { if (place.state !== 'paused') chosen.delete(place.id); });
+        // The notice stands for a chat that is as its press left it, in a service that is not being turned.
+        const still = notice && row?.places.find((place) => place.id === notice.id);
+        if (notice && (still?.revision !== notice.revision || skillOff(row, still) || turning?.running)) dropNotice();
     }
 
     // The sign-ins of each skill of the service that is on, as its card draws them.
@@ -214,20 +248,30 @@ function mount(el, { path, ctx }) {
     }
 
     const switchOf = (id) => [...body.querySelectorAll('[data-chat-switch]')].find((node) => node.dataset.chatSwitch === id);
+    // The keyboard that stood in a notice goes back to the switch it was said of.
+    const giveBack = ({ toast, id }) => { if (toast.contains(document.activeElement)) switchOf(id)?.focus({ preventScroll: true }); };
+    function dropNotice() {
+        const mine = notice;
+        notice = null;
+        if (mine) { giveBack(mine); mine.toast.dispose(); }
+    }
     // `revision` is the one the press was made on: a chat changed elsewhere since is shown as it stands, not overwritten.
     async function setChat(place, state, revision = place.revision) {
-        const { id, state: from } = place;
-        notice?.dispose();
+        const { id, state: from } = place, mine = ++last;
+        dropNotice();
         chats.set(id, { to: state });
         paint(now);
-        try {
-            const saved = await updatePlace(id, { state, expected_revision: revision });
-            chats.delete(id);
-            if (state === 'paused') { chosen.set(id, from); sayOff(place, saved.revision); }
-        } catch (error) {
+        let saved = null;
+        try { saved = await updatePlace(id, { state, expected_revision: revision }); } catch (error) {
             const newer = error?.status === 409 && error.body?.place;
-            chats.set(id, { words: newer ? tx('Changed elsewhere; this is the current choice') : failureText(error) });
-            if (newer) window.dispatchEvent(new CustomEvent(PLACES_CHANGED_EVENT, { detail: {} }));
+            if (newer) window.dispatchEvent(new CustomEvent(PLACES_CHANGED_EVENT, { detail: { place: normalizePlace(newer) } }));
+            // The words stand until a read begun after them answers.
+            chats.set(id, { words: newer ? tx('Changed elsewhere; this is the current choice') : failureText(error), until: known().placesAsked });
+        }
+        if (saved) {
+            chats.delete(id);
+            if (state === 'paused') chosen.set(id, { state: from, revision: saved.revision });
+            if (state === 'paused' && mine === last) sayOff(place, saved.revision);
         }
         paintExtensions();
     }
@@ -235,24 +279,22 @@ function mount(el, { path, ctx }) {
     // their switches.
     function sayOff(place, revision) {
         if (!el.isConnected) return;
-        notice?.dispose();
-        const undo = () => {
-            if (notice.contains(document.activeElement)) switchOf(place.id)?.focus({ preventScroll: true });
-            void setChat({ ...place, state: 'paused' }, place.state, revision);
-        };
-        const circle = now.places?.circles.find((each) => each.id === place.circle?.id);  // named as its row names it
-        notice = showToast(fmt('{name} is off', { name: placeTitle(place, { circle }) }), 'info', { host: el.closest('.section-shell'), action: { label: 'Undo', run: undo } });
+        const { id } = place, circle = now.places?.circles?.find((each) => each.id === place.circle?.id);  // named as its row names it
+        const mine = notice = { id, revision, toast: showToast(fmt('{name} is off', { name: placeTitle(place, { circle }) }), 'info', { host: el.closest('.section-shell'),
+            action: { label: 'Undo', run: () => void setChat({ ...place, state: 'paused' }, place.state, revision) }, gone: () => { giveBack(mine); if (notice === mine) notice = null; } }) };
     }
 
     const page = { path, ctx, paint, signIn };
+    // The turn the line speaks of, again or back, on the parts of the service among `keys` and on what it was pressed on.
+    const goOn = (on, keys, { pressed, token, changed, undo }) => void turn(row, on, { parts: row.parts.filter((part) => keys.has(partKey(part))), pressed, token, changed, undo, ask: ask() });
     const undoTurn = () => {  // only what the press moved, and of it only what nobody has moved back since (service_switch.js)
-        const { on, undo, changed } = turns.get(row.path);
-        void turn(row, undo ? on : !on, { parts: row.parts.filter((part) => changed.has(partKey(part))), changed, undo: true, ask: ask() });
+        const mine = turns.get(row.path);
+        goOn(mine.undo ? mine.on : !mine.on, mine.changed, { ...mine, undo: true });
     };
     const presses = {
         'data-line-act': (node) => pressLine(now.lines.find((line) => line.key === node.closest('[data-connection-line]').dataset.connectionLine), page, node),
         'data-service-switch': () => void turn(row, !row.on, { ask: ask() }),
-        'data-service-again': () => { const { on, changed, undo } = turns.get(row.path); if (undo) undoTurn(); else void turn(row, on, { changed, ask: ask() }); },
+        'data-service-again': () => { const mine = turns.get(row.path); if (mine.undo) undoTurn(); else goOn(mine.on, mine.pressed, mine); },
         'data-service-undo': undoTurn,
         'data-service-retry': () => readConnections(page),
         'data-service-connect': (node) => openConnectPlace({ returnFocus: node, openSettings: ctx.openSettings, connector: row.connect.connector }),
@@ -271,7 +313,7 @@ function mount(el, { path, ctx }) {
         const node = event.target.closest?.('[data-chat-switch]'), id = node?.dataset.chatSwitch, place = node && row?.places.find((each) => each.id === id);
         if (!place) return;
         if (chats.get(id)?.to) { node.checked = !node.checked; return; }  // its last press is still on its way
-        void setChat(place, node.checked ? chosen.get(id) || 'active' : 'paused');
+        void setChat(place, node.checked ? before(place) : 'paused');
     };
     el.addEventListener('click', onClick);
     el.addEventListener('change', onChange);
@@ -280,16 +322,15 @@ function mount(el, { path, ctx }) {
         off();
         leave();
         accounts.forEach((held) => held.off());
-        notice?.dispose();
+        dropNotice();
         el.removeEventListener('click', onClick);
         el.removeEventListener('change', onChange);
     } };
 }
 
-const NAMES = new Map();  // a page's address -> the service's name it last drew
 // The name of the service; until its parts are read, of the part the address names.
 function title(path) {
-    const name = NAMES.get(path) || rowOf(known().rows, path)?.name;
+    const name = rowOf(known().rows, path)?.name;
     if (name) return name;
     try { return decodeURIComponent(String(path).split('/').slice(2).join('/')) || 'Extensions'; } catch { return 'Extensions'; }
 }

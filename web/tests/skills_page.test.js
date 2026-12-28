@@ -8,8 +8,10 @@ import { createMySkillsDestination } from '../modules/skill_dialogs.js';
 import { grantItemLabel, opensDetail, plural, publicationDisclosure, versionText } from '../modules/skill_presentation.js';
 import { browseCardState } from '../modules/skill_browse.js';
 import { installedSkillModel, installedSkillRowKey, patchInstalledSkillEnrichment, renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
+import { getContributions } from '../modules/contributions.js';
 import { pageModuleCases } from '../modules/host_modules.js';
 import { skillPages } from '../modules/service_facts.js';
+import { readSkills } from '../modules/settings_extension_forms.js';
 import { ResizeObserverStub } from './helpers/resize_observer.js';
 import { settle, Stub, world } from './helpers/settings_dom.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
@@ -587,6 +589,7 @@ test('Sources Publish one opens Skills on the retained cards, with what was made
     let finish;
     env.routes.set('/api/extensions', () => new Promise((resolve) => { finish = resolve; }));
     env.routes.set('/api/state', reply({ github_token_configured: false }));
+    env.routes.set('/api/sign-in/status', () => new Promise(() => {}));  // a card drawn again for them is not this fixture's
     env.routes.set('/api/skills/lifecycle-queue', reply({ events: [] }));
     env.routes.set('/api/skill-sources', reply({ sources: [] }));
     env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
@@ -828,6 +831,154 @@ test('a count of the sheet opens the very column it counts; what a page of a ser
     }
 });
 
+/** The skill pages with the list of Settings beside them, over a host of these skills: `sent` keeps every write in its order. */
+async function joined(t, listed, more = {}) {
+    let controls = null;
+    t.after(() => controls.destroy());  // before the page's own end takes the window away
+    const page = browsePage(t), { env, state, layers, showPage, document, reply } = page;
+    enrichmentWorld(t, page);
+    const host = { listed: listed.map((each) => ({ source: 'ouroboroshub', type: 'instruction', enabled: true, review_status: 'clean', executable_review: true, removal: 'uninstall', content_hash: `${each.name}@1`, ...each })),
+        services: [], away: new Set(), sent: [], ...more };
+    const answer = (url, read) => env.routes.set(url, () => (host.away.has(url) ? reply({ error: 'away' }, 503) : reply(read())));
+    answer('/api/extensions', () => ({ skills: host.listed }));
+    answer('/api/sign-in/status', () => ({ ok: true, services: host.services }));
+    answer('/api/skill-sources', () => ({ sources: [] }));
+    answer('/api/skill-catalog', () => ({ items: [], sources: [] }));
+    for (const { name } of host.listed) {
+        const act = (what, done) => env.routes.set(`/api/skills/${name}/${what}`, (_url, init) => {
+            const body = JSON.parse(init.body);
+            host.sent.push([what, name, ...(what === 'toggle' ? [body.enabled] : []), body.expected_content_hash || '']);
+            return host.answer?.(what, name, body) ?? reply(done(body));
+        });
+        act('toggle', ({ enabled }) => { host.listed = host.listed.map((each) => (each.name === name ? { ...each, enabled } : each)); return { ok: true, enabled }; });
+        act('uninstall', () => { host.listed = host.listed.filter((each) => each.name !== name); return { ok: true, name }; });
+    }
+    controls = mountSkillPages({ env, list: true, state, layers, showPage });
+    document.getElementById('skills-installed-search').value = '';
+    const text = (node) => (node ? node.textContent.replace(/\s+/g, ' ').trim() : '');
+    return { ...page, host, controls, lent: skillPages, text, list: document.getElementById('skills-list'), search: document.getElementById('skills-installed-search'),
+        left: () => text(controls.page.querySelector('[data-settings-open="extensions"]').querySelector('[data-settings-answer]')).split(' · ')[0],
+        counts: () => controls.page.querySelectorAll('[data-side]').map((row) => [text(row.querySelector('.connection-name')), text(row.querySelector('.connection-fact'))]),
+        services: () => controls.page.querySelectorAll('[data-group="work"] .connection-name').map(text),
+        toasts: () => document.body.querySelectorAll('.toast').filter((toast) => !toast.classList.contains('is-hiding')) };
+}
+const account = (more = {}) => ({ skill: 'notes', service: 'hub', label: 'Hub', issuer: 'https://hub.example.test', optional: true, admission: '', scopes: [], clients: [],
+    accounts: [{ key: 'me', label: 'me@example.test', state: 'signed_in', verified: true, ...more }] });
+
+test('the list of Settings, the sheet and Skills have one list of what is installed: a skill that waits to be removed, or was removed before a read that failed, is on none of them', async (t) => {
+    const w = await joined(t, [{ name: 'weather' }, { name: 'notes', title: 'Notes' }], { services: [account()] });
+    await w.controls.open('extensions');
+    await settle();
+    const said = () => [w.left(), w.counts()[0], w.controls.page.querySelector('[data-connection-groups]').querySelectorAll('[data-extensions-open="extensions/skill/notes"]').length];
+    assert.deepEqual(said(), ['2 skills', ['2 on', 'weather'], 1]);
+    await w.lent().act('notes', 'uninstall', {});
+    await settle();
+    assert.deepEqual(said(), ['1 skill', ['1 on', 'weather'], 0]);
+    await w.toasts()[0].querySelector('.toast-action').fire('click', { stopPropagation() {} });
+    await settle();
+    assert.deepEqual(said(), ['2 skills', ['2 on', 'weather'], 1], 'Undo brings it back everywhere');
+    await w.lent().act('notes', 'uninstall', {});
+    w.host.away.add('/api/extensions');
+    await w.toasts()[0].querySelector('.toast-dismiss').fire('click', { stopPropagation() {} });
+    await settle();
+    assert.deepEqual([w.host.sent, said()], [[['uninstall', 'notes', 'notes@1']], ['1 skill', ['1 on', 'weather'], 0]], 'the request names what was shown, and the list last read does not bring it back');
+    assert.equal(w.text(w.controls.page.querySelector('[data-note-words]')), 'The installed skills could not be read.');
+});
+
+test('the sign-ins have one reader: an account signed in again stops counting wherever it was read, and a read that failed is said with the way to try again', async (t) => {
+    const w = await joined(t, [{ name: 'weather' }, { name: 'notes', title: 'Notes' }], { services: [account({ state: 'sign_in_required', reason: 'refresh_rejected' })] });
+    await w.controls.open('extensions');
+    await settle();
+    assert.deepEqual(w.counts()[0], ['2 on', '1 needs you']);
+    w.host.services = [account()];
+    await w.lent().readSignIn();  // as the block of its accounts on a service's page reads them
+    await settle();
+    assert.deepEqual(w.counts()[0], ['2 on', 'weather']);
+    w.host.away.add('/api/sign-in/status');
+    w.host.services = [account({ state: 'sign_in_required', reason: 'refresh_rejected' })];
+    await w.controls.open('extensions/skills');
+    await settle();
+    const again = w.document.getElementById('skills-retry');
+    assert.deepEqual([w.document.getElementById('skills-status').textContent, again.hidden], ['Sign-ins could not be refreshed; earlier facts are kept.', false]);
+    w.host.away.clear();
+    await again.fire('click');
+    await settle();
+    assert.deepEqual([again.hidden, w.counts()[0]], [true, ['2 on', '1 needs you']]);
+});
+
+test('a switch names the revision it was pressed on: a skill that is another by now is not turned, and nothing is asked for it', async (t) => {
+    const w = await joined(t, [{ name: 'weather', enabled: false }, { name: 'games', enabled: false, grants: { all_granted: false, usable: false, blocking_items: ['net'], missing_permissions: ['net'], requested_permissions: ['net'] } }, { name: 'notes' }]);
+    await w.controls.open('installed');
+    await settle();
+    const turned = async (name, on) => {
+        const toggle = w.list.querySelectorAll('.skills-toggle').find((node) => node.dataset.skill === name);
+        toggle.checked = on;
+        for (let at = toggle; at; at = at.parentElement) await at.fire('change', { target: toggle });
+        await settle();
+    };
+    const moved = 'The skill changed since it was shown here. Here it is as it stands now.';
+    await turned('weather', true);
+    assert.deepEqual(w.host.sent.splice(0), [['toggle', 'weather', true, 'weather@1']]);
+    w.host.listed = w.host.listed.map((each) => ({ ...each, content_hash: `${each.name}@2` }));  // updated in another window, not read here
+    await assert.rejects(w.lent().turn('games', true, { say() {}, ask: async () => assert.fail('asked') }), { moved: true, message: moved });
+    w.host.listed = w.host.listed.map((each) => ({ ...each, content_hash: `${each.name}@3` }));
+    w.host.answer = () => w.reply({ ok: false, code: 'revision_changed', error: 'selected skill revision changed; inspect it before repeating the action' }, 409);
+    await turned('notes', false);
+    assert.deepEqual([w.host.sent.length, w.host.sent[0].slice(0, 3)], [1, ['toggle', 'notes', false]]);
+    assert.equal(w.text(w.toasts().at(-1).querySelector('.toast-words')), `notes: ${moved}`);
+    // An answer cut off on the way is no refusal and no success: whoever pressed is told that nothing is known.
+    w.host.answer = () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('cut'); } });
+    await assert.rejects(w.lent().turn('weather', false, { say() {} }), { lost: true, message: 'Not confirmed yet' });
+});
+
+test('every act that writes sends what waits to be removed first, one that asks for access or hides a control too; one that only leads somewhere does not', async (t) => {
+    const w = await joined(t, [{ name: 'weather' }, { name: 'notes' }, { name: 'mail' }, { name: 'games', enabled: false, grants: { all_granted: false, usable: false, blocking_items: ['net'], missing_permissions: ['net'], requested_permissions: ['net'] } }]);
+    await w.controls.open('installed');
+    await settle();
+    const contributions = getContributions(), kept = contributions.setHidden;
+    contributions.setHidden = async () => { w.host.sent.push(['hidden']); };
+    t.after(() => { contributions.setHidden = kept; });
+    await w.lent().act('weather', 'uninstall', {});
+    await w.lent().act('games', 'read_findings', {});
+    assert.deepEqual(w.host.sent, []);
+    await assert.rejects(w.lent().turn('games', true, { say() {}, ask: async () => { w.host.sent.push(['asked']); return false; } }), { cancelled: true });
+    await w.lent().act('notes', 'uninstall', {});
+    await w.lent().act('games', 'toggle_contribution', { contributionKey: 'games:tile' });
+    assert.deepEqual(w.host.sent.map(([what, name]) => [what, name || '']), [['uninstall', 'weather'], ['asked', ''], ['uninstall', 'notes'], ['hidden', '']]);
+});
+
+test('a skill opened by its name leaves nothing in the search, and a count of the sheet opens its whole column whatever was looked for before', async (t) => {
+    const w = await joined(t, [{ name: 'weather' }, { name: 'notes', enabled: false }]);
+    await w.controls.open('extensions');
+    await settle();
+    await w.lent().showSkill('notes');
+    await settle();
+    const card = (name) => w.list.querySelectorAll('.skills-installed-card').find((each) => each.dataset.skill === name);
+    assert.deepEqual([w.search.value, card('notes').hasAttribute('data-folded'), card('weather').hidden, w.list.dataset.side], ['', false, false, 'off']);
+    w.search.value = 'weather';
+    await w.search.fire('input');
+    assert.deepEqual([card('notes').hidden, w.list.dataset.side], [true, 'on'], 'a search shows the column that holds a match');
+    w.layers.back('escape');
+    await settle();
+    await w.press(w.controls.page.querySelectorAll('[data-side]').find((row) => row.dataset.side === 'off'));
+    assert.deepEqual([w.state.settingsPath, w.search.value, w.list.dataset.side, card('notes').hidden], ['extensions/skills', '', 'off', false]);
+});
+
+test('an answer another page asked for is the same list: Settings\' list counts it, and Skills shows its cards before its own read answers', async (t) => {
+    const w = await joined(t, [{ name: 'weather' }]);
+    await w.controls.open('appearance');
+    await settle();
+    assert.equal(w.left(), '1 skill');
+    w.host.listed = [...w.host.listed, { ...w.host.listed[0], name: 'notes' }];
+    await readSkills();
+    await settle();
+    assert.equal(w.left(), '2 skills');
+    w.env.routes.set('/api/extensions', () => new Promise(() => {}));
+    await w.controls.open('installed');
+    await settle();
+    assert.deepEqual(w.list.querySelectorAll('.skills-installed-card').map((card) => card.dataset.skill).sort(), ['notes', 'weather']);
+});
+
 test('Sources arrival and Refresh use one authoritative list for both its row and page', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
@@ -880,7 +1031,7 @@ test('Sources arrival and Refresh use one authoritative list for both its row an
         await settle();
         assert.equal(reads.length, 4);
         await settleRead(reads[3], fail);
-        assert.equal(answer(), '1 source');
+        assert.equal(answer(), '', 'a number that could not be read again is not said');
         assert.match(status(), /couldn’t be read:/);
         assert.match(pane.querySelector('[data-source-row="one"]').textContent, /Fresh list/);
         finishCatalog(catalog);

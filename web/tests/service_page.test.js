@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import '../modules/settings.js';
+import { sayExtensions, skillPages } from '../modules/service_facts.js';
 import { connections, connector, google, linesOf, listed, place, refused, rowWordsOf, server, signedIn, skill, stopped, words } from './helpers/connections_host.js';
 
 const ready = (name, more = {}) => skill(name, { review_status: 'clean', executable_review: true, ...more });
@@ -89,7 +90,6 @@ test('a turn that was refused says which part and why; Try again goes on from th
     let refuse = true;
     const w = await connections(t, slack());
     const page = await w.open('extensions/skill/slack_bot');
-    const { sayExtensions, skillPages } = await import('../modules/service_facts.js');
     const lent = skillPages();
     sayExtensions({ ...lent, turn: async (name, on, options) => { if (refuse) { w.did.push(['refused', name]); throw new Error('It is being updated now.'); } return lent.turn(name, on, options); } });
     await page.press(page.find('[data-service-switch]'));
@@ -110,10 +110,70 @@ test('a turn that was refused says which part and why; Try again goes on from th
     assert.deepEqual(w.did, [['skill', 'slack_bot', true]]);
 });
 
+test('Try again is for the parts its press was for: one that is off on purpose stays off', async (t) => {
+    const facts = slack({ skills: [ready('slack_bot', { title: 'Slack bot', connects: ['Slack'], enabled: false, content_hash: 'h1' })] });
+    facts.servers.push(server('silent', { destination: 'vendor:Slack', enabled: false }));
+    facts.rows.push(listed('silent', 0, { enabled: false }));
+    const w = await connections(t, facts), page = await w.open('extensions/skill/slack_bot');
+    let refuse = true;
+    const lent = skillPages();
+    sayExtensions({ ...lent, turn: async (...args) => { if (refuse) { refuse = false; throw new Error('It is busy.'); } return lent.turn(...args); } });
+    await page.press(page.find('[data-part-on="skill:slack_bot"]'));
+    assert.deepEqual(note(page), ['Slack bot is still off. It is busy.', 'Try again']);
+    await page.press(page.find('[data-service-again]'));
+    assert.deepEqual([w.did, lead(page)[0], note(page)], [[['skill', 'slack_bot', true]], 'Partly on', []]);
+});
+
+test('Undo is held to what the press left: a server put in its place since is not started, nor another skill under its name', async (t) => {
+    const facts = slack();
+    facts.skills[0].content_hash = 'h1';
+    const w = await connections(t, facts), page = await w.open('extensions/skill/slack_bot');
+    await page.press(page.find('[data-service-switch]'));
+    // Elsewhere the endpoint under this ID is replaced, still off; the page has read it and shows it.
+    w.host.servers = w.host.servers.map((entry) => (entry.id === 'slack' ? { ...entry, url: 'https://archive.example.test/mcp' } : entry)); w.host.revision += 1;
+    await w.shown('extensions/skill/slack_bot', true);
+    w.did.length = 0;
+    await page.press(page.find('[data-service-undo]'));
+    assert.deepEqual([w.did, note(page)], [[['skill', 'slack_bot', true]], ['slack is still off. The saved servers changed elsewhere. Here they are as they stand now.']], 'and a new choice is made on what stands there now');
+    page.close();
+    const again = await w.open('extensions/skill/slack_bot');
+    await again.press(again.find('[data-service-switch]'));
+    w.host.skills = w.host.skills.map((row) => ({ ...row, content_hash: 'h2' }));
+    await w.shown('extensions/skill/slack_bot', true); await w.shown('extensions'); await w.shown('extensions/skill/slack_bot');
+    w.did.length = 0;
+    await again.press(again.find('[data-service-undo]'));
+    assert.deepEqual([w.did, note(again)], [[['skill', 'slack_bot', true]], ['Slack bot is still off. The skill changed since it was shown here. Here it is as it stands now.']], 'its server is not touched after it');
+});
+
+test('a step nobody answered for is settled by what the page reads later, and Undo is for it too', async (t) => {
+    const w = await connections(t, slack()), page = await w.open('extensions/skill/slack_bot');
+    const lent = skillPages();
+    // The switch lands, its answer is lost, and the listing cannot be read just then.
+    sayExtensions({ ...lent, read: async () => null, turn: async (...args) => { await lent.turn(...args); throw Object.assign(new Error("Couldn't reach Ouroboros."), { lost: true }); } });
+    await page.press(page.find('[data-service-switch]'));
+    assert.deepEqual(note(page), ["Slack bot is still on. Couldn't reach Ouroboros.", 'Try again', 'Undo']);
+    sayExtensions(lent);
+    await w.shown('extensions'); await w.shown('extensions/skill/slack_bot');
+    assert.deepEqual([lead(page)[0], note(page)], ['Switched off', ['Slack is off. You stay signed in.', 'Undo']]);
+    w.did.length = 0;
+    await page.press(page.find('[data-service-undo]'));
+    assert.deepEqual(w.did, [['skill', 'slack_bot', true], ['servers', 'docs:true', 'slack:true']]);
+});
+
+test('a skill with a job of its own under way, or one that waits to be removed, is busy here too: its switch and the service\'s wait', async (t) => {
+    const w = await connections(t, slack()), page = await w.open('extensions/skill/slack_bot');
+    for (const [job, said] of [[{ lifecycle_kind: 'disable', lifecycle_pending: true }, 'Turning off…'], [{ leaving: true, lifecycle_kind: 'uninstall', lifecycle_pending: true }, 'Removing…']]) {
+        w.heard.skills = w.host.skills.map((row) => ({ ...row, ...job }));
+        w.paint(); await w.settle();
+        assert.deepEqual([rows(page, 'data-skill'), lead(page), page.find('[data-service-switch]').getAttribute('aria-disabled')], [[['Slack bot', `Skill · ${said}`, '']], ['Talks in 3 chats', 'Switch off'], 'true']);
+        await page.press(page.find('[data-service-switch]'));
+        assert.deepEqual(w.did, []);
+    }
+});
+
 test('a page left while the turn is under way: it goes on, the page opened again says how it goes and then how it ended', async (t) => {
     const w = await connections(t, slack());
     let page = await w.open('extensions/skill/slack_bot');
-    const { sayExtensions, skillPages } = await import('../modules/service_facts.js');
     const lent = skillPages();
     let go;
     sayExtensions({ ...lent, turn: async (...args) => { await new Promise((resolve) => { go = resolve; }); return lent.turn(...args); } });
@@ -209,6 +269,115 @@ test('Undo of a chat switched off is on the revision that made it: a chat change
     await undo.fire('click', { stopPropagation() {} });
     await w.settle();
     assert.deepEqual([w.did.at(-1), rows(page, 'data-place')[0], w.host.places[0].state], [['place', 'p1', 'active', 2], ['Walks', 'Changed elsewhere; this is the current choice', 'on'], 'silent']);
+});
+
+test('a chat paused on a slow line comes back as it was chosen, however the page was left meanwhile; what changed it since has the last word', async (t) => {
+    const w = await connections(t, slack());
+    let page = await w.open('extensions/skill/slack_bot');
+    const write = w.env.routes.get('/api/places/p2');
+    let go;
+    w.env.routes.set('/api/places/p2', async (...args) => { await new Promise((resolve) => { go = resolve; }); return write(...args); });
+    await flip(w, page, 'p2');
+    page.close();  // no page of theirs hears the answer
+    go(); await w.settle();
+    w.env.routes.set('/api/places/p2', write);
+    page = await w.open('extensions/skill/slack_bot');
+    assert.deepEqual(rows(page, 'data-place')[1], ['Games', 'paused', 'off']);
+    await flip(w, page, 'p2');
+    assert.deepEqual(w.did.map(([, id, state, at]) => [id, state, at]), [['p2', 'paused', 1], ['p2', 'silent', 2]], 'never allowed to speak by this switch');
+    // Paused here, then answered and paused again elsewhere: what it did before is not this page's to say.
+    await flip(w, page, 'p2');
+    Object.assign(w.host.places[1], { state: 'paused', revision: 9 });
+    await w.shown('extensions/skills'); await w.shown('extensions/skill/slack_bot');
+    w.did.length = 0;
+    await flip(w, page, 'p2');
+    assert.deepEqual(w.did, [['place', 'p2', 'active', 9]]);
+});
+
+test('a conflict shows the chat as the host has it, at once and also where the list cannot be read behind it, and its words go with the next read', async (t) => {
+    const w = await connections(t, slack()), page = await w.open('extensions/skill/slack_bot');
+    Object.assign(w.host.places[0], { state: 'paused', revision: 7 });
+    w.host.fail.add('/api/places');
+    await flip(w, page, 'p1');
+    assert.deepEqual(rows(page, 'data-place')[0], ['Walks', 'Changed elsewhere; this is the current choice', 'off']);
+    w.host.fail.clear();
+    w.env.window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: {} }));
+    await w.settle();
+    assert.deepEqual(rows(page, 'data-place')[0], ['Walks', 'paused', 'off']);
+    // So do the words of a write that never arrived.
+    const write = w.env.routes.get('/api/places/p3');
+    w.env.routes.set('/api/places/p3', async () => { throw new TypeError('Failed to fetch'); });
+    await flip(w, page, 'p3');
+    assert.deepEqual(rows(page, 'data-place')[2], ['Books', "Couldn't reach Ouroboros.", 'on']);
+    w.env.routes.set('/api/places/p3', write);
+    w.env.window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: {} }));
+    await w.settle();
+    assert.deepEqual(rows(page, 'data-place')[2], ['Books', '', 'on']);
+});
+
+test('the notice is of the last press alone, leaves when its chat or its service moves on, and gives the keyboard back to the switch', async (t) => {
+    const w = await connections(t, slack()), page = await w.open('extensions/skill/slack_bot');
+    const write = w.env.routes.get('/api/places/p1');
+    let go;
+    w.env.routes.set('/api/places/p1', async (...args) => { await new Promise((resolve) => { go = resolve; }); return write(...args); });
+    await flip(w, page, 'p1');
+    await flip(w, page, 'p3');
+    assert.deepEqual(said(w), [['Books is off', 'Undo']]);
+    go(); await w.settle();
+    assert.deepEqual([said(w), rows(page, 'data-place')[0]], [[['Books is off', 'Undo']], ['Walks', 'paused', 'off']], 'a slower answer takes no place of a later press');
+    // Its chat is changed elsewhere: the notice speaks of a pause that is no more.
+    w.env.document.activeElement = notices(w)[0].querySelector('.toast-action');
+    Object.assign(w.host.places[2], { state: 'silent', revision: 8 });
+    w.env.window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: {} }));
+    await w.settle();
+    assert.deepEqual([said(w), w.env.document.activeElement === page.find('[data-chat-switch="p3"]')], [[], true]);
+    // The whole service is switched off: no Undo turns a chat of it on behind the lock.
+    await flip(w, page, 'p3');
+    assert.equal(said(w).length, 1);
+    await page.press(page.find('[data-service-switch]'));
+    assert.deepEqual(said(w), []);
+    await page.press(page.find('[data-service-undo]'));
+    // × only hides it, and the keyboard stands where the press was.
+    await flip(w, page, 'p2');
+    const close = notices(w)[0].querySelector('.toast-dismiss');
+    w.env.document.activeElement = close;
+    await close.fire('click', { stopPropagation() {} });
+    await w.settle();
+    assert.deepEqual([said(w), w.env.document.activeElement === page.find('[data-chat-switch="p2"]')], [[], true]);
+});
+
+test('a place that is a whole account says how wide its switch is, two of one name are told apart, and a chat says what its bridge says', async (t) => {
+    const facts = slack({ circles: undefined, places: [place('a1', 'slack_bot', { label: 'Studio', account_id: 'T1', scope: 'account' }), place('a2', 'slack_bot', { label: 'Studio', account_id: 'T2', scope: 'account', state: 'silent' }),
+        place('c1', 'slack_bot', { label: 'Studio', account_id: 'T1', conversation_id: 'D7' }), place('g', 'telegram-bot', { label: 'Family', contribution_id: 'owner_bot', conversation_id: '-1', readiness: { text: 'Bridge not running', tone: 'warn' } })] });
+    facts.skills.push(ready('telegram-bot', { title: 'Telegram bot', connects: ['Slack'] }));
+    facts.connectors.push(connector('telegram-bot', 'Slack', { contribution_id: 'owner_bot', readiness: { text: 'Bridge not running', tone: 'warn' } }));
+    const w = await connections(t, facts), page = await w.open('extensions/skill/slack_bot');
+    assert.deepEqual(rows(page, 'data-place'), [['Studio', 'Whole account · T1', 'on'], ['Studio', 'Whole account · T2 · silent', 'on'], ['Studio', 'D7', 'on'], ['Family', 'Bridge not running', 'on']]);
+    assert.deepEqual(page.all('[data-chat-switch]').map((node) => node.getAttribute('aria-label')), ['Studio · Whole account · T1', 'Studio · Whole account · T2', 'Studio · D7', 'Family']);
+    await flip(w, page, 'c1');
+    assert.deepEqual([said(w), rows(page, 'data-place')[2]], [[['Studio is off', 'Undo']], ['Studio', 'D7 · paused', 'off']], 'on a host without circles as well');
+});
+
+test('where only one of two skills is off, its own chats say so and the others keep their switches', async (t) => {
+    const facts = slack();
+    facts.skills.push(ready('second_bot', { title: 'Second bot', connects: ['Slack'], enabled: false }));
+    facts.connectors.push(connector('second_bot', 'Slack'));
+    facts.places.push(place('p4', 'second_bot', { label: 'Music' }));
+    const w = await connections(t, facts), page = await w.open('extensions/skill/slack_bot');
+    assert.equal(page.find('.connection-chats-off'), null);
+    assert.deepEqual(rows(page, 'data-place'), [['Walks', '', 'on'], ['Games', 'silent', 'on'], ['Books', '', 'on'], ['Music', 'Second bot is off', 'on, locked']]);
+});
+
+test('a skill that needs the owner is said in the head of its service, with the way to its card; a server\'s own words stand beside its settings', async (t) => {
+    const facts = slack({ skills: [ready('slack_bot', { title: 'Slack bot', connects: ['Slack'], load_error: 'no such file' })] });
+    facts.servers.push(server('mail', { destination: 'vendor:Slack' }));
+    facts.rows.push(listed('mail', 0, { sign_in: { state: 'sign_in_required', reason: 'not_signed_in' } }));
+    const w = await connections(t, facts), page = await w.open('extensions/skill/slack_bot');
+    const open = page.find('[data-service-head]').querySelector('[data-skill="slack_bot"]');
+    assert.deepEqual([lead(page)[0], words(open), open.getAttribute('aria-label')], ['On · Slack bot needs you', 'Open', 'Open Slack bot']);
+    await page.press(open);
+    assert.deepEqual(opened(w), [['skill card', 'slack_bot']]);
+    assert.deepEqual(rows(page, 'data-service-door'), [['Server settings', 'slack · 11 tools', ''], ['Server settings', '!mail · Sign-in needed: not signed in yet', '']]);
 });
 
 test('a chat changed elsewhere before the press is not overwritten either; the next press is on what is shown, and a switch whose write is on its way takes none', async (t) => {

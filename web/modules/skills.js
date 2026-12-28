@@ -11,7 +11,7 @@ import { bindMenu } from './ui_interactions.js';
 import { captureQuestionPlace, openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
 import { fmt, tx } from './i18n.js';
-import { apiClient, apiFetch, readStateJson, skillSourcesApi, withinRequestLifetime } from './api_client.js';
+import { apiClient, jsonPost, readStateJson, skillSourcesApi, withinRequestLifetime } from './api_client.js';
 import {
     continuableReview, fillFindingsOnOpen, installedSkillCardElement, installedSkillModel, installedSkillRowKey, installedSourceLabel,
     observePurposeFolds, paintPageModuleCases, patchInstalledSkillEnrichment, renderInstalledSkillCard, skillReviewRequestKey,
@@ -32,8 +32,9 @@ import {
 import { grantItemLabel, manifestUnread, opensDetail, plural, popularityText, repoLabel, routeExternalLink, skillOfferChanged, skillTitle, sourceWords, versionText } from './skill_presentation.js';
 import { runSkillPublishFlow } from './skill_publish_flow.js';
 import { installedTime, modalSurfaces } from './ui_helpers.js';
+import { errorWords } from './ui_primitives.js';
 import { readConnectedServers } from './mcp_settings.js';
-import { readSkills } from './settings_extension_forms.js';
+import { onSkillsRead, readSkills } from './settings_extension_forms.js';
 import { applyStandingSnapshot, handleStandingToggle } from './skill_standing_tools.js';
 import { SHELL_ICONS } from './page_icons.js';
 import {
@@ -348,15 +349,19 @@ export function buildHealPrompt(skill) {
     );
 }
 
+// An act names the revision of the skill it was pressed on; where another copy stands by then, nothing is done.
+const skillMoved = () => Object.assign(new Error(tx('The skill changed since it was shown here. Here it is as it stands now.')), { moved: true });
+
+/** One act asked of the host: its answer, or its refusal in its words. A reply that never came, or came without a body to
+ *  read, refuses nothing (`lost`): whether it was done, the listing says. */
 async function postWithFeedback(url, body) {
-    const resp = await apiFetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Prefer: 'respond-async' },
-        body: JSON.stringify(body || {}),
-    });
-    const payload = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(payload.error || `HTTP ${resp.status}`);
-    return payload;
+    try {
+        return await jsonPost(url, body || {}, { headers: { Prefer: 'respond-async' }, requireBody: true });
+    } catch (error) {
+        if (error.body?.code === 'revision_changed') throw skillMoved();
+        if (error.status) throw error;
+        throw Object.assign(new Error(tx(error.unreadable ? 'Not confirmed yet' : errorWords(error).text)), { lost: true });
+    }
 }
 
 async function fetchSkills(signal) {
@@ -388,7 +393,8 @@ export function initSkills(ctx = {}) {
     let requestedSkill = '', requestedService = '';  // a conversation's sign-in button names its service too
     let openRequest = 0;
     let snapshot = null;   // { rawSkills, live, queue, githubTokenConfigured }
-    let signIn = null, signInRead = 0, signInAccepted = 0;
+    let undrawn = false;   // it was read for another surface, and the columns do not show it yet
+    let signIn = null, signInFailed = false, signInRead = 0, signInAccepted = 0;  // read here for every page; `stale`: it could not be read again
     let installedFailed = false;
     let activeMenu = null;
     let sheet = null;
@@ -493,7 +499,9 @@ export function initSkills(ctx = {}) {
         if (kept.size !== ids.size) write(kept);
         return kept;
     };
-    const projected = () => {
+    // Every row there is, as the listing has them; one whose removal waits or is on its way is marked: it is on no list and in
+    // no count, and only the service it belongs to still holds its place (service_facts.js).
+    const everyRow = () => {
         if (!snapshot?.rawSkills) return [];
         const ids = snapshot.nameLevelFailures;
         const size = ids.size;
@@ -501,8 +509,9 @@ export function initSkills(ctx = {}) {
             answered: answeredFailure, superseded: supersededFailure, nameLevel: nameLevelAttempt,
         });
         if (ids.size !== size) writeNameLevelFailures(ids);
-        return sortSkillsForDisplay(rows.filter((row) => !removal.gone(row.name)));
+        return rows.map((row) => (removal.gone(row.name) ? { ...row, leaving: true, lifecycle_kind: 'uninstall', lifecycle_pending: true } : row));
     };
+    const projected = () => sortSkillsForDisplay(everyRow().filter((row) => !row.leaving));
     // A card carrying a failed Enable whose row, as listed, is ready, though no listing begun after the failure was
     // seen has answered it yet: one more read settles it. (`listed` is the row as the listing gave it: the card's own
     // failure would make its model ask for the owner.) A name-level attempt is no such card: no listed row answers it.
@@ -529,27 +538,34 @@ export function initSkills(ctx = {}) {
     const pageModuleFacts = () => getHostModules()?.pageModuleFacts?.() || { faults: contributions?.faults?.() || [], held: [] };
     const cardOptions = () => ({ githubTokenConfigured: snapshot?.githubTokenConfigured, pageModules: pageModuleFacts(), signIn,
         contributionVisibility: (name) => contributions?.visibilityForSkill?.(name) || [] });
-    // Listing and sheet accept a single status view; a late earlier read cannot replace a newer accepted one.
+    // Every page accepts a single status view; a late earlier read cannot replace a newer one. One that could not be read
+    // leaves the accounts last known, which then ask for nothing.
     async function reloadSignIn({ signal } = {}) {
-        const read = ++signInRead;
-        const data = await readSignInStatus({ signal });
-        if (destroyed || signal?.aborted) return null;
+        const read = ++signInRead, dropped = () => destroyed || signal?.aborted;
+        const heard = (status, failed) => {
+            signInAccepted = read;
+            [signIn, signInFailed] = [status, failed];
+            if (!failed) window.dispatchEvent(new CustomEvent(SIGN_IN_STATUS_EVENT, { detail: status }));
+            if (snapshot) paintInstalled(); else paintExtensions();
+        };
+        let data;
+        try { data = await readSignInStatus({ signal }); } catch (error) {
+            if (!dropped() && read > signInAccepted) heard(signIn && { ...signIn, stale: true }, true);
+            throw error;
+        }
+        if (dropped()) return null;
         if (read < signInAccepted) return signIn;
-        signInAccepted = read;
-        signIn = data;
-        window.dispatchEvent(new CustomEvent(SIGN_IN_STATUS_EVENT, { detail: data }));
-        if (snapshot) paintInstalled();
+        heard(data, false);
         return data;
     }
 
-    // What the sheet of Extensions says of these views (extensions_sheet.js), from reads already made (never a read of its own).
+    // What every other page says of the installed skills (service_facts.js), from reads already made (never a read of its own).
     function sectionFacts() {
-        const rows = snapshot?.rawSkills ? projected() : null, listed = rows?.filter((skill) => !skill.lifecycle_virtual);
-        const on = listed?.filter((skill) => sideOf(skill) === 'on').length ?? null, needs = rows?.filter((skill) => modelOf(skill).needs) || [];
+        const rows = everyRow(), needs = rows.filter((skill) => !skill.leaving && modelOf(skill).needs);
         return {
-            installed: listed ? listed.length : null,
-            on,
-            off: listed ? listed.length - on : null,
+            skills: snapshot?.rawSkills ? rows.filter((skill) => !skill.lifecycle_virtual) : null,
+            signIn,
+            signInFailed,
             catalog: cache.catalogValue?.items?.length ?? null,
             installedFailed,
             needs: needs.length,
@@ -577,7 +593,7 @@ export function initSkills(ctx = {}) {
             closeMenus();
             return held;
         } });
-    const removal = createSkillRemoval({ repaint: paintInstalled, read: () => readInstalled({ quiet: true }), foot: container.closest('.section-shell'),
+    const removal = createSkillRemoval({ repaint: paintInstalled, read: readRows, foot: container.closest('.section-shell'),
         forget(name) { if (snapshot?.rawSkills) snapshot.rawSkills = snapshot.rawSkills.filter((skill) => skill.name !== name); },
         land(name) {
             const card = columns.card(name) || columns.heir(name), at = document.activeElement;
@@ -599,6 +615,7 @@ export function initSkills(ctx = {}) {
     function paintInstalled({ replace = false } = {}) {
         if (!snapshot?.rawSkills || destroyed) return;
         const skills = projected();
+        undrawn = false;
         if (replace) closeMenus();
         emptyEl.hidden = skills.length > 0;
         paintRequirementNotice(requirementsEl, snapshot.deployment);  // a missing required package has no card
@@ -672,12 +689,12 @@ export function initSkills(ctx = {}) {
         const current = () => controller === listingReadController && !destroyed;
         const earlierTicks = snapshot?.failureTicks;
         const next = { rawSkills: null, live: {}, queue: snapshot?.queue || null, failureTicks: earlierTicks, visibleIds: snapshot?.visibleIds, githubTokenConfigured: snapshot?.githubTokenConfigured };
-        const optional = { state: 'loading', queue: 'loading' };
+        const optional = { state: 'loading', queue: 'loading', signIn: 'loading' };
         const showReads = () => {
             // Optional facts describe the new list only after it has been published.
             if (!current() || snapshot !== next) return;
             const notes = Object.entries(optional).filter(([, value]) => value === 'failed')
-                .map(([name]) => (name === 'state' ? 'Skill settings' : 'Lifecycle progress'));
+                .map(([name]) => ({ state: 'Skill settings', queue: 'Lifecycle progress', signIn: 'Sign-ins' })[name]);
             sayRead(notes.length ? 'warn' : 'muted', notes.length ? `${notes.join(' and ')} could not be refreshed; earlier facts are kept.` : '', notes.length > 0);
         };
         readStateJson({ signal: controller.signal }).then((data) => {
@@ -689,7 +706,7 @@ export function initSkills(ctx = {}) {
             showReads();
         }, () => { if (current()) { optional.state = 'failed'; showReads(); } });
         // Skills' service sign-ins; unread statuses keep the last known values.
-        void reloadSignIn({ signal: controller.signal }).catch(() => {});
+        reloadSignIn({ signal: controller.signal }).then(() => { optional.signIn = 'ready'; }, () => { if (current()) { optional.signIn = 'failed'; showReads(); } });
         apiClient.skillLifecycleQueue({ signal: controller.signal }).then((data) => {
             if (!current()) return;
             const ok = Array.isArray(data?.events) || (data?.active && typeof data.active === 'object');
@@ -737,6 +754,14 @@ export function initSkills(ctx = {}) {
             return;
         }
         const firstPaint = !snapshot;
+        take(next);
+        paintInstalled({ replace: firstPaint });
+        showReads();
+        scheduleHintRead();
+        return true;
+    }
+
+    function take(next) {
         // Decisions already made carry over while no accepted queue read has dropped their job — from the failed marks for
         // the answers, from the visible ones for the ambiguity, so a job still in flight is not forgotten before it can
         // fail. A first snapshot starts from this tab's copy: a reload does not bring back a failure a listing once
@@ -745,11 +770,16 @@ export function initSkills(ctx = {}) {
         next.nameLevelFailures = carryAnswers(snapshot?.nameLevelFailures ?? readNameLevelFailures(), next.visibleIds, writeNameLevelFailures);
         snapshot = next;
         installedFailed = false;
-        paintInstalled({ replace: firstPaint });
-        showReads();
-        scheduleHintRead();
-        return true;
     }
+
+    // There is one list of what is installed: while no page of Extensions reads it, an answer the list of Settings or another
+    // page asked for stands here too, and is drawn as Skills comes on screen.
+    const stopListing = onSkillsRead((data) => {
+        if (destroyed || visible || extensionsOnScreen() || !Array.isArray(data?.skills)) return;
+        take({ queue: null, ...snapshot, rawSkills: data.skills, live: data.live || {}, deployment: data.deployment || null });
+        undrawn = true;
+        paintExtensions();
+    });
 
     function scheduleHintRead() {
         const canRead = () => needsListing() && listingReadState !== 'pending';
@@ -844,6 +874,13 @@ export function initSkills(ctx = {}) {
         return result;
     }
 
+    // The listing read anew for an act that has to know where a skill stands; null when it could not be read. A read begun
+    // meanwhile takes this one's place, and its answer is the one waited for.
+    async function readRows() {
+        for (let read = readInstalled({ quiet: true }); read; read = listingOnWay) if (await read) return sectionFacts().skills;
+        return null;
+    }
+
     // A slow owner action answers its running job: the toast is the job's own message, the card follows the queue.
     // `say` is the press's own notice (toast.js `modalNotice`): a press in Browse's detail sheet is answered in the sheet.
     function stillWorking(name, result, say = showToast) {
@@ -855,9 +892,9 @@ export function initSkills(ctx = {}) {
 
     const missingGrantItems = (grants) => [...(grants.missing_keys || grants.requested_keys || []), ...(grants.missing_permissions || grants.requested_permissions || [])];
 
-    async function toggleSkillEnabled(name, wantsEnabled, say = showToast) {
+    async function toggleSkillEnabled(name, wantsEnabled, say = showToast, shown = '') {
         void removal.send();
-        const result = await postWithFeedback(`/api/skills/${encodeURIComponent(name)}/toggle`, { enabled: wantsEnabled });
+        const result = await postWithFeedback(`/api/skills/${encodeURIComponent(name)}/toggle`, { enabled: wantsEnabled, ...(shown && { expected_content_hash: shown }) });
         if (stillWorking(name, result, say)) return result;
         const failed = result.extension_action === 'extension_load_error';
         say(fmt(`{name} ${wantsEnabled ? 'is on' : 'is off'}${failed ? ' — it couldn’t start' : ''}`, { name }), failed ? 'warn' : 'ok');
@@ -865,9 +902,12 @@ export function initSkills(ctx = {}) {
         return result;
     }
 
-    // The server's typed refusal says why a skill cannot turn on; nothing is pre-judged here.
-    async function turnOn(name, browseItem = null, say = showToast, ask = captureSkillQuestion(readView)) {
+    // The server's typed refusal says why a skill cannot turn on; nothing is pre-judged here but that it is still the one
+    // shown (`shown`, its revision): nothing is asked for another.
+    async function turnOn(name, browseItem = null, say = showToast, ask = captureSkillQuestion(readView), shown = shownRevision(name)) {
+        void removal.send();
         const skill = await currentSkill(name, browseItem);
+        if (shown && skill.content_hash !== shown) throw skillMoved();
         if (grantBlocks(skill)) {  // only access the host says stops it asks for a grant first
             const granted = await requestMissingKeyGrants(name, blockingGrantItems(skill.grants || {}), skill.content_hash, ask, true);
             if (stillWorking(name, granted, say)) return granted;  // its single job also owns the requested Enable
@@ -878,7 +918,7 @@ export function initSkills(ctx = {}) {
                 return granted;
             }
         }
-        return toggleSkillEnabled(name, true, say);
+        return toggleSkillEnabled(name, true, say, skill.content_hash);
     }
 
     /** A new review of the current bytes, or (`body`: `SkillReviewRequest`) the continuation of a stopped one. */
@@ -1015,8 +1055,10 @@ export function initSkills(ctx = {}) {
         return true;
     }
 
-    // The skill as its card shows it: forgetting names the record the owner saw, never a newer one.
+    // The skill as its card shows it: an act names the revision and the record the owner saw, never a newer one. A name two
+    // folders share is no one skill's.
     const shownSkill = (name) => (snapshot?.rawSkills || []).find((item) => item.name === name) || null;
+    const shownRevision = (name) => { const skill = shownSkill(name); return (!skill?.identity_collision && skill?.content_hash) || ''; };
 
     async function forgetPublication(name, ask) {
         const skill = shownSkill(name) || await currentSkill(name);
@@ -1089,6 +1131,7 @@ export function initSkills(ctx = {}) {
      *  press made in a detail sheet there. */
     async function runInstalledAction(name, action, options = {}) {
         if (action === 'toggle_contribution') {
+            void removal.send();
             const key = String(options.contributionKey || '');
             if (!key || !contributions?.setHidden) throw new Error(tx('Composer control is unavailable.'));
             const hidden = options.contributionHidden !== 'true';
@@ -1127,7 +1170,7 @@ export function initSkills(ctx = {}) {
             return false;
         }
         if (action === 'uninstall') { removal.start(shownSkill(name) || { name }, options); return false; }
-        void removal.send();
+        void removal.send();  // the acts above only lead somewhere
         const ask = captureSkillQuestion(readView);
         if (action === 'review' || action === 'rereview') {
             const ok = await ask({
@@ -1265,8 +1308,9 @@ export function initSkills(ctx = {}) {
 
     // The switch: change, so keyboard and pointer activation match.
     const onChange = async (event) => {
-        const target = event.target;
-        if (target?.classList?.contains('skills-standing-toggle')) return void handleStandingToggle(target, {
+        const target = event.target, standing = target?.classList?.contains('skills-standing-toggle');
+        if (standing || target?.classList?.contains('skills-toggle')) void removal.send();
+        if (standing) return void handleStandingToggle(target, {
             onSaved: (res) => { applyStandingSnapshot(snapshot, res); paintInstalled(); },
             onConflict: () => void readInstalled(), showToast,
         });
@@ -1280,7 +1324,7 @@ export function initSkills(ctx = {}) {
         target.dataset.skillPending = 'true';
         try {
             if (wantsEnabled) await turnOn(name);
-            else await toggleSkillEnabled(name, false);
+            else await toggleSkillEnabled(name, false, showToast, shownRevision(name));
             target.setAttribute('aria-checked', wantsEnabled ? 'true' : 'false');
         } catch (err) {
             if (err.cancelled) refresh = false;
@@ -1302,7 +1346,7 @@ export function initSkills(ctx = {}) {
     // Answers whether the requested skill's own card was on the page, brought into view and under the keyboard.
     function revealRequestedSkill() {
         if (!requestedSkill || !visible || document.hidden || activeTab !== 'installed') return false;
-        // The folder's own card is the skill asked for, and only it moves the owner's search. An attempt of the name alone
+        // The folder's own card is the skill asked for, and only it ends the owner's search. An attempt of the name alone
         // is a queue record with nothing installed yet: it is brought into view where it stands.
         const card = columns.card(requestedSkill);
         if (!card) return void columns.attempt(requestedSkill)?.scrollIntoView({ block: 'nearest' });
@@ -1313,7 +1357,7 @@ export function initSkills(ctx = {}) {
 
     // Opening Skills may already have started a read; one started before this request cannot settle it: the card may
     // just have been installed or changed. (`beforeOpen` is the newest read when the request began: each has its
-    // controller.) A case's own Open (`local`) names a card of this page: shown at once, nothing read for it.
+    // controller.) A card this page has already (`local`) is shown at once, and nothing is read for it.
     function requestInstalledSkill(name, beforeOpen, local = false) {
         requestedSkill = name;
         if (local && revealRequestedSkill()) { if (!listingOnWay) requestedSkill = ''; return; }
@@ -1363,9 +1407,7 @@ export function initSkills(ctx = {}) {
         showInstalled: async (name, opener) => {
             const beforeOpen = listingReadController;
             go('extensions/skills', { opener });
-            searchInput.value = name;
-            columns.find();
-            requestInstalledSkill(name, beforeOpen);
+            requestInstalledSkill(name, beforeOpen, true);
         },
         showMadeHere: (opener) => { searchInput.value = sourceWords('Made here'); go('extensions/skills', { opener }); },
         settled: removal.settled,
@@ -1379,7 +1421,7 @@ export function initSkills(ctx = {}) {
         const visit = readView();
         const stillHere = () => !document.hidden && visit !== null && readView() === visit && !modalSurfaces(document).length;
         // Browse and Sources need the installed listing for every card's state.
-        const listing = snapshot && !pendingListingHint ? Promise.resolve() : readInstalled({ quiet: Boolean(snapshot), join: true });
+        const listing = snapshot && !undrawn && !pendingListingHint ? Promise.resolve() : readInstalled({ quiet: Boolean(snapshot), join: true });
         if (activeTab === 'browse') await Promise.all([browse.show({ refresh }), listing]);
         else await Promise.all([sourcesView.show({ refresh }), listing]);
         if (!firstStartAsked && stillHere()) void host.confirmFirstStart(undefined, stillHere);  // asks by itself, so never in a hidden browser tab
@@ -1394,7 +1436,10 @@ export function initSkills(ctx = {}) {
         activeTab = view;
         visible = true;
         paintChrome();
-        if (view === 'installed') columns.arrive();  // the kept cards, before the new read answers
+        if (view === 'installed') {  // the kept cards, before the new read answers
+            if (undrawn) paintInstalled();
+            columns.arrive();
+        }
         showActive();
         void store.sources({ fresh: true }).catch(() => null);
     }
@@ -1479,12 +1524,14 @@ export function initSkills(ctx = {}) {
         void readInstalled({ quiet: true, join: true });
         void store.sources({ fresh: true }).catch(() => null);
     },
-    // A skill's own acts, pressed from another page of Extensions: its switch, which answers what the host answered and throws
-    // what the card would say; any other act of its card by its name; its card; and Browse with some words searched.
-    turn: (name, on, { say = showToast, ask = captureSkillQuestion(readView) } = {}) => (on ? turnOn(name, null, say, ask) : toggleSkillEnabled(name, false, say)),
-    act: host.runInstalledAction, showSkill: host.showInstalled, gone: removal.gone,
+    read: readRows, readSignIn: reloadSignIn,
+    // A skill's own acts, pressed from another page of Extensions: its switch, turned on the revision `shown` there, which
+    // answers what the host answered and throws what the card would say; any other act of its card by its name; its card;
+    // Browse with some words searched; and the column a count leads to, whole, whatever was looked for in it before.
+    turn: (name, on, { say = showToast, ask = captureSkillQuestion(readView), shown = shownRevision(name) } = {}) => (on ? turnOn(name, null, say, ask, shown) : toggleSkillEnabled(name, false, say, shown)),
+    act: host.runInstalledAction, showSkill: host.showInstalled,
     browseFor(words, opener) { go('extensions/browse', { opener }); void browse.searchFor(words); },
-    showSide: columns.show });
+    showSide(side) { searchInput.value = ''; columns.show(side); } });
     onPageModuleFacts();
 
     function destroy() {
@@ -1498,6 +1545,7 @@ export function initSkills(ctx = {}) {
         sourcesView.destroy();
         stopSync.forEach((off) => off?.());
         offLifecycle();
+        stopListing();
         stopContributionFacts?.();
         stopHostFacts?.();
         refreshBtn.removeEventListener('click', onRefresh);

@@ -1,9 +1,9 @@
 /** Settings › Extensions (docs/DESIGN.md §10 "A section with pages"): one sheet of what Ouroboros is connected to. The search
  *  on top; under it what stopped, each part with the one button that mends it; then every service as one row by what it is for,
  *  with one fact about it, the way to all MCP servers at once, and the installed skills as two counts. A row opens its
- *  service's page (service_page.js). A service
- *  with nothing connected yet has Connect at its end: the sign-in its skill declares opens under the row, with its refusal and
- *  Try again, while the rest of the sheet stays in use; the choice of its first chat opens the dialog Circles has for it.
+ *  service's page (service_page.js). A service with nothing connected yet has Connect at its end: the sign-in its skill declares
+ *  opens under the row, with its refusal and Try again, while the rest of the sheet stays in use; its Cancel, its ×, Escape and
+ *  the host's Back close it alone. The choice of its first chat opens the dialog Circles has for it.
  *
  *  The search finds services, chats, skills and the pages behind them, and always ends with Browse and a server added by hand.
  *  Which parts make a service and what its row says is connections.js; what is read, and when, service_facts.js. */
@@ -59,15 +59,15 @@ function serversHtml({ servers, status }) {
 }
 
 /** The installed skills in two counts, each with what of it needs the owner or else its first names, then the way to more. */
-function skillsHtml({ skills, rows }) {
-    const facts = skillPages().facts(), counts = skillCounts(skills, rows), read = Array.isArray(skills);
+function skillsHtml({ skills, rows, said: facts }) {
+    const counts = skillCounts(skills, rows), read = Array.isArray(skills);
     const [on, off] = ['on', 'off'].map((side) => {
         const needs = side === 'off' ? facts.needsOff || 0 : (facts.needs || 0) - (facts.needsOff || 0);
-        return { n: facts[side] ?? counts[side].n, owner: needs > 0, fact: needs ? count(needs, '{n} needs you', '{n} need you') : counts[side].names.join(', ') };
+        return { n: counts[side].n, owner: needs > 0, fact: needs ? count(needs, '{n} needs you', '{n} need you') : counts[side].names.join(', ') };
     });
     const row = (key, side, name, fact, more = {}) => connectionRowHtml({ key, attrs: `data-extensions-open="extensions/skills"${side ? ` data-side="${side}"` : ''}`,
         glyph: glyphHtml('hat-graduation'), name: `data-i18n-fmt="connections.count">${escapeHtml(name)}`, fact, ...more });
-    const more = Number.isFinite(facts.sources) ? (facts.catalog ? fmt(facts.sources === 1 ? '{count} from {n} source' : '{count} from {n} sources', { count: facts.catalog, n: facts.sources })
+    const more = Number.isFinite(facts.sources) && !facts.sourcesFailed ? (facts.catalog ? fmt(facts.sources === 1 ? '{count} from {n} source' : '{count} from {n} sources', { count: facts.catalog, n: facts.sources })
         : count(facts.sources, '{n} source', '{n} sources')) : '';
     return groupHtml('skills', 'Skills', [
         ...(read ? [row('on', 'on', fmt('{n} on', { n: on.n }), on.fact, { owner: on.owner, mark: facts.working ? statusMarkHtml('', markView({ mark: 'moving' })) : '' }),
@@ -94,7 +94,7 @@ export function groupsHtml(now, step = null) {
 export function foundHtml(now, query) {
     const hits = findConnections(query, now);
     const places = hits.places.map((place) => connectionRowHtml({ key: `place:${place.id}`, attrs: `data-place="${escapeHtml(place.id)}"`, glyph: serviceGlyph(place.icon),
-        name: authored(placeTitle(place)), fact: [now.places.circles.find((circle) => circle.id === place.circle?.id)?.name, place.serviceLabel].filter(Boolean).join(' · ') }));
+        name: authored(placeTitle(place)), fact: [now.places.circles?.find((circle) => circle.id === place.circle?.id)?.name, place.serviceLabel].filter(Boolean).join(' · ') }));
     const skills = hits.skills.map((skill) => connectionRowHtml({ key: `skill:${skill.name}`, attrs: `data-skill="${escapeHtml(skill.name)}"`, glyph: serviceGlyph(skill.icon || { name: 'skills' }),
         name: authored(skillTitle(skill)), fact: tx(skill.enabled ? 'Skill' : 'Skill off'), quiet: !skill.enabled }));
     const pages = PAGES.filter(({ title, words }) => nameMatch(query, [title, ...words].flatMap((word) => [word, tx(word)])) < 3)
@@ -105,7 +105,7 @@ export function foundHtml(now, query) {
         connectionRowHtml({ key: 'add', attrs: `data-extensions-open="${MCP_ADD_PATH}"`, glyph: glyphHtml('add'), name: `>${escapeHtml(tx('Add a server by hand'))}` })}</div>`;
 }
 
-const STEP = 'data-connection-step';
+const STEP = 'data-connection-step', STEP_LAYER = 'connection-step';
 const stepHtml = ({ skill, service, label }) => `<div class="connection-step" data-row-key="step:${escapeHtml(skill)}:${escapeHtml(service)}" ${STEP} role="group" tabindex="-1" aria-label="${
     escapeHtml(fmt('Connect {service}', { service: label }))}"><div data-step-body></div><button type="button" class="connection-step-close ui-hit-area" data-step-close aria-label="${escapeHtml(tx('Close'))}">${SHELL_ICONS.close}</button></div>`;
 
@@ -136,6 +136,18 @@ function mount(el, { ctx }) {
         foundEl.hidden = !query;
         if (query) [linesEl, noteEl, groupsEl].forEach((part) => { part.hidden = true; }); else groupsEl.hidden = false;
         holdStep();
+        layerStep();
+    }
+
+    // The open sign-in is a layer of the shell while its page is the one shown: Escape, the system's Back and Telegram's close it
+    // alone. The band has a Back for it only where it has one for the page under it.
+    function layerStep() {
+        const { layers } = ctx;
+        if (!step?.el || !ctx.ownsRoute(PAGE)) layers?.remove(STEP_LAYER);
+        else if (!layers?.has(STEP_LAYER)) {
+            layers?.push({ id: STEP_LAYER, el: step.el, page: true, modal: false, focus: false, opener: null,
+                back: layers.page()?.back && { label: 'Extensions' }, onClose: () => closeStep() });
+        }
     }
 
     // The sign-in lives in the row that holds it: a drawing that keeps that row keeps it, one that made the row anew mounts it again.
@@ -143,7 +155,7 @@ function mount(el, { ctx }) {
         const at = step && el.querySelector(`[${STEP}]`);
         if (!step || at === step.el) return;
         step.off?.();
-        Object.assign(step, { el: at, off: at && mountSignIns(at.querySelector('[data-step-body]'), step.skill, { only: step.service, ask: step.ask }), ask: null });
+        Object.assign(step, { el: at, off: at && mountSignIns(at.querySelector('[data-step-body]'), step.skill, { only: step.service, ask: step.ask, cancelled: closeStep }), ask: null });
         if (!at) return;
         at.focus({ preventScroll: true });
         [at, at.previousElementSibling].forEach((node) => node?.scrollIntoView?.({ block: 'nearest' }));  // and what it belongs to stays above it
@@ -203,6 +215,7 @@ function mount(el, { ctx }) {
     return { unmount() {
         off();
         step?.off?.();
+        ctx.layers?.remove(STEP_LAYER);
         el.removeEventListener('click', onClick);
         search.removeEventListener('input', onSearch);
         search.removeEventListener('keydown', onKey);

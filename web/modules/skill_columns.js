@@ -33,14 +33,15 @@ export const sideOf = (skill) => (skill.enabled || skill.lifecycle_virtual ? 'on
 
 const rankOf = (skill, model) => (skill.lifecycle_virtual ? 3 : model.needs ? 2 : model.update || model.waits ? 1 : 0);
 
-/** Does `Find a skill` show it for these words: one of its names, its purpose, where it came from, that it needs the owner
- *  or that an update waits, whichever of these its row has the room to say. */
+const plain = (text) => String(text || '').toLowerCase().replaceAll('’', "'");
+/** Does `Find a skill` show it for these words: one of its names, its purpose, where it came from, the words of its chip, that
+ *  it needs the owner or that an update waits, whichever of these its row has the room to say. */
 export function findsSkill(words, skill, model = {}) {
     if (!words || nameMatch(words, skillNames(skill)) < 3) return true;
     const source = installedSourceLabel(skill);
-    const facts = [model.needs && 'Needs you', model.update && 'Update available', model.waits].filter(Boolean);
+    const facts = [model.needs && 'Needs you', model.update && 'Update available', model.waits, String(model.chip || '').replace(/<[^>]*>/g, '')].filter(Boolean);
     return [skill.name, skill.description, source, sourceWords(source), ...facts, ...facts.map((fact) => tx(fact))]
-        .some((text) => String(text || '').toLowerCase().includes(words));
+        .some((text) => plain(text).includes(plain(words)));
 }
 
 /**
@@ -52,6 +53,7 @@ export function createSkillColumns({ list, strip, search, missed, modelOf, html,
     const rows = new Map();   // row key → { key, skill, model, side, rank, order, card }
     const open = new Set();   // the keys of the cards that stand open; one that left and comes back is open again
     const left = new Map();   // the key of a card that went → the key of the one it stood over ('' for none)
+    const after = new Map();  // and of the one it stood under
     let side = '';            // the column chosen on a phone, or by a door; until then the first that holds a skill
     let landing = '';         // the column asked for before the page came on screen
     const said = {};          // the English last written into each empty column, so a translated line is not rewritten each time
@@ -81,8 +83,9 @@ export function createSkillColumns({ list, strip, search, missed, modelOf, html,
         if (row.card.parentElement !== body || (row.card.nextElementSibling || null) !== next) body.insertBefore(row.card, next);
     }
 
-    /** Draw the listing: every card anew with `replace`, else each keeps its element, its place and what is open in it. */
-    function paint(skills, { replace = false } = {}) {
+    /** Draw the listing: every card anew with `replace`, or while none stands; else each keeps its element, its place and what
+     *  is open in it. */
+    function paint(skills, { replace = !rows.size } = {}) {
         // A card that moves lets go of the keyboard in it.
         const at = list.contains(document.activeElement) ? document.activeElement : null, held = at?.closest('.skills-installed-card');
         const byKeys = at?.matches(':focus-visible'), beside = held?.nextElementSibling || held?.previousElementSibling;
@@ -124,6 +127,7 @@ export function createSkillColumns({ list, strip, search, missed, modelOf, html,
         for (const row of gone.values()) {
             leaving(row.card);
             left.set(row.key, rowOf(row.card.nextElementSibling)?.key || '');
+            after.set(row.key, rowOf(row.card.previousElementSibling)?.key || '');
             row.card.remove();
             rows.delete(row.key);
         }
@@ -217,7 +221,7 @@ export function createSkillColumns({ list, strip, search, missed, modelOf, html,
     function reveal(card) {
         const row = rowOf(card);
         if (!row) return;
-        if (card.hidden) search.value = row.skill.name;
+        if (card.hidden) search.value = '';
         side = row.side;
         find();
         turn(card, true);
@@ -228,7 +232,7 @@ export function createSkillColumns({ list, strip, search, missed, modelOf, html,
     return { paint, find, arrive, show, reveal, open: (card) => turn(card, true), fold: (card) => turn(card, false),
         /** A folder's own card by the skill's name, the one now in the place of a card that went, and the record of an attempt
          *  that no folder carries. */
-        heir: (name) => rows.get(left.get(name))?.card || null,
+        heir: (name) => (rows.get(left.get(name)) || rows.get(after.get(name)))?.card || null,
         card: (name) => cards(name).find((row) => !row.skill.lifecycle_virtual)?.card || null,
         attempt: (name) => cards(name).find((row) => row.skill.lifecycle_virtual)?.card || null,
         byKey: (key) => rows.get(key)?.card || null };

@@ -6,11 +6,11 @@ import { createSkillRemoval } from '../modules/skill_removal.js';
 import { showToast } from '../modules/toast.js';
 import { settle, world } from './helpers/settings_dom.js';
 
-const WEATHER = { name: 'weather', title: 'Weather' }, NOTES = { name: 'notes' };
+const WEATHER = { name: 'weather', title: 'Weather', content_hash: 'w1' }, NOTES = { name: 'notes' };
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A list of two skills as the page keeps it: `shown()` is what stands on screen, `log` what happened and in what order. */
-function removalOf(t, { answer = async () => ({ ok: true, name: 'weather' }), life = 0 } = {}) {
+function removalOf(t, { answer = async () => ({ ok: true, name: 'weather' }), life = 0, rows = null } = {}) {
     const { env } = world(t), make = env.document.createElement.bind(env.document);
     // A notice that leaves is pinned where it stood; the box at the page's foot takes no focus.
     env.document.createElement = (tag) => Object.assign(make(tag), { style: { setProperty() {} } });
@@ -21,14 +21,14 @@ function removalOf(t, { answer = async () => ({ ok: true, name: 'weather' }), li
     const reply = (status, body) => ({ ok: status === 200, status, json: async () => body });
     for (const name of listed) {
         env.routes.set(`/api/skills/${name}/uninstall`, async (_url, init) => {
-            requests.push([name, init.method, init.keepalive]);
+            requests.push([name, init.method, init.keepalive, JSON.parse(init.body)]);
             const [status, body] = await Promise.resolve(answer(name)).then((value) => (Array.isArray(value) ? value : [200, value]));
             return reply(status, body);
         });
     }
     env.window.addEventListener('ouro:skill-lifecycle', ({ detail }) => log.push(`${detail.action} ${detail.name}`));
     const removal = createSkillRemoval({ foot, repaint: () => log.push(`shows ${shown().join(' ') || 'nothing'}`), land: (name) => log.push(`lands on ${name}`),
-        forget: (name) => { listed = listed.filter((each) => each !== name); }, read: async () => { log.push('read'); },
+        forget: (name) => { listed = listed.filter((each) => each !== name); }, read: async () => { log.push('read'); return rows; },
         // The page's own notice, living shorter than six seconds.
         notify: (message, tone, options) => showToast(message, tone, { ...options, ttl: life }) });
     const shown = () => listed.filter((name) => !removal.gone(name));
@@ -56,7 +56,7 @@ test('the request goes as the notice leaves, by itself or by its ×: once, outli
         removal.start(WEATHER);
         if (life) await pause(60); else await press('.toast-dismiss');
         await settle();
-        assert.deepEqual(requests, [['weather', 'POST', true]], life ? 'its time' : 'its ×');
+        assert.deepEqual(requests, [['weather', 'POST', true, { expected_content_hash: 'w1' }]], life ? 'its time' : 'its ×');
         assert.deepEqual(shown(), ['notes'], 'a listing drawn again meanwhile does not bring the row back');
         finish({ ok: true, name: 'weather' });
         await settle();
@@ -82,12 +82,15 @@ test('another act on skills, a second removal and the page put away send what wa
 
 test('a refusal brings the row back with the server\'s sentence; a lost connection says so; a skill another window removed first is simply gone', async (t) => {
     const refused = { ok: false, code: 'still_connected', error: 'weather is used by Claude Desktop; remove it there first.' };
-    for (const [answer, words, left] of [
-        [() => [409, refused], 'Weather: Weather is used by Claude Desktop; remove it there first.', ['weather', 'notes']],
-        [() => { throw new TypeError('Failed to fetch'); }, 'Weather: Couldn\'t reach Ouroboros.', ['weather', 'notes']],
+    const lost = () => { throw new TypeError('Failed to fetch'); };
+    for (const [answer, words, left, rows] of [
+        [() => [409, refused], 'Weather: Weather is used by Claude Desktop; remove it there first.', ['weather', 'notes'], [WEATHER, NOTES]],
+        [lost, 'Weather: Couldn\'t reach Ouroboros.', ['weather', 'notes']],
+        [lost, 'Weather: Couldn\'t reach Ouroboros.', ['weather', 'notes'], [WEATHER, NOTES]],
+        [lost, null, ['weather', 'notes'], [NOTES]],  // it was done all the same: the listing read after it says so
         [() => [404, { ok: false, code: 'not_installed', error: 'weather is not installed.' }], null, ['notes']],
     ]) {
-        const { foot, removal, shown, notices, log } = removalOf(t, { answer: async () => answer() });
+        const { foot, removal, shown, notices, log } = removalOf(t, { answer: async () => answer(), rows });
         removal.start(WEATHER);
         await removal.send();
         await settle();

@@ -3,6 +3,7 @@
 // columns skills_page.test.js, their look the browser tests.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { installedSkillModel } from '../modules/skill_card_renderer.js';
 import { columnsHtml, createSkillColumns, findsSkill, sideOf, sidesHtml } from '../modules/skill_columns.js';
 import { Stub, world } from './helpers/settings_dom.js';
 
@@ -115,7 +116,7 @@ test('one that went and comes back stands where it stood, in the middle or at th
     columns.open(card('two'));
     for (const name of ['two', 'three']) {
         columns.paint(without(name));
-        assert.deepEqual([names('on'), columns.heir(name)?.dataset.skill], [without(name).map((skill) => skill.name), name === 'two' ? 'three' : undefined], 'and whose place the keyboard takes');
+        assert.deepEqual([names('on'), columns.heir(name)?.dataset.skill], [without(name).map((skill) => skill.name), name === 'two' ? 'three' : 'two'], 'and whose place the keyboard takes: the last one\'s, the row before it');
         columns.paint(all);
         assert.deepEqual(names('on'), ['one', 'two', 'three'], name);
     }
@@ -135,6 +136,11 @@ test('Find a skill answers to a name, a purpose and what the row says: where it 
     assert.equal(findsSkill('built in', { name: 'x', source: 'native' }), true);
     assert.deepEqual([findsSkill('update', skill), findsSkill('update', skill, { update: true })], [false, true]);
     assert.deepEqual([findsSkill('needs you', skill), findsSkill('needs you', skill, { needs: true })], [false, true]);
+    // What its chip says is on the screen, and is found as it is typed.
+    const refused = { ...skill, name: 'x', enabled: true, review_status: 'clean', executable_review: true, load_error: 'no such file' }, model = installedSkillModel(refused);
+    assert.match(model.chip, /Couldn’t start/);
+    for (const words of ["couldn't start", 'couldn’t st']) assert.deepEqual([findsSkill(words, refused, model), findsSkill(words, refused, {})], [true, false], words);
+    assert.equal(findsSkill('span', refused, model), false, 'its words, not its markup');
     assert.deepEqual([findsSkill('tools', skill), findsSkill('tools', skill, { waits: 'Tools not connected' })], [false, true]);
 });
 
@@ -221,7 +227,7 @@ test('a skill asked for by name is shown whole: found past a search, its column 
     columns.find();
     columns.reveal(card('beta'));
     assert.deepEqual([search.value, card('beta').hidden, list.dataset.side, card('beta').hasAttribute('data-folded'), env.document.activeElement === name('beta')],
-        ['beta', false, 'off', false, true]);
+        ['', false, 'off', false, true], 'the search that hid it is over, and is not another one');
 });
 
 test('two folders of one name keep a row each; a name alone leads to a folder\'s card, and to an attempt that no folder carries', (t) => {

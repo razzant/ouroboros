@@ -182,8 +182,8 @@ export function createSectionLevels({ pane, layers = null, shown = () => false, 
                     targets.add(higher.id);
                     targets.add(owed(higher));
                 }
-                targets.delete(undefined);
-                return targets.size ? layers.ids().find((id) => targets.has(id)) : undefined;
+                targets.delete(undefined);  // and so does what stands open inside a page (the sign-in of the sheet of Extensions)
+                return layers.ids().find((id) => targets.has(id) || (id !== level.id && level.el.contains(layers.get(id)?.el)));
             };
             wanted.forEach((level, at) => {
                 layers.push({ id: level.id, el: level.el, page: true, modal: false, focus: false, opener: null,

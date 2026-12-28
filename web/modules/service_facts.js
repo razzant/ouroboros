@@ -1,8 +1,9 @@
 /** What the pages of connections know and do alike: the sheet (extensions_sheet.js) and a service's own page (service_page.js).
- *  One memory of what was read, joined by connections.js, painted on every page of theirs that stands. It is read when one of
- *  them comes on screen and when something says it changed: no timer, and no server is asked for its tools because a page
- *  opened. Here are also the lines of what is broken, each with its one button, and the sign-in of a skill's service, opened
- *  where it is pressed. The installed skills, their sign-ins and their acts are skills.js's, which lends them (`sayExtensions`). */
+ *  One memory of what was read, joined by connections.js, painted on every page of theirs that stands and heard by the list of
+ *  Settings (`onExtensions`). It is read when one of them comes on screen and when something says it changed: no timer, and no
+ *  server is asked for its tools because a page opened. Here are also the lines of what is broken, each with its one button,
+ *  and the sign-in of a skill's service, opened where it is pressed. The installed skills, with their jobs, their locks and
+ *  what waits to be removed, their sign-ins and their acts are skills.js's alone, which lends them (`sayExtensions`). */
 import { PLACES_CHANGED_EVENT, readPlaces } from './consciousness_api.js';
 import { breakLines, serviceRows, statusPairs } from './connections.js';
 import { getContributions } from './contributions.js';
@@ -13,31 +14,38 @@ import { askForTools, detailsHtml, reconnect, seenOf } from './mcp_mend.js';
 import { mcpStatusSeen, refreshStatus, statusNow } from './mcp_settings.js';
 import { controlIcon, doorSignHtml } from './page_icons.js';
 import { onSettingsRead, settingsSnapshot } from './settings_controls.js';
-import { installedSkills, onSkillsRead } from './settings_extension_forms.js';
 import { installedSkillModel } from './skill_card_renderer.js';
 import { skillIconHtml } from './skill_presentation.js';
-import { SIGN_IN_STATUS_EVENT, mountSkillSignIn, readSignInStatus } from './skill_sign_in.js';
+import { mountSkillSignIn } from './skill_sign_in.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
-const NOTHING = { facts: () => ({ installed: null }), shown() {} };
+const NOTHING = { facts: () => ({ skills: null }), shown() {} };
 let lent = NOTHING;                // what skills.js lends: its facts, its acts, and `shown`, which has the listing read
 const pages = new Set();           // the pages that stand, each `{ path, ctx, paint, signIn }`
-let listed = false;                // the installed skills were heard at least once
-let signIn, places, placesFailed = false, placesAsked = 0, settingsFailed = false;
+const hearers = new Set();         // who else says something of it
+let places, placesFailed = false, settingsFailed = false;
+let placesAsked = 0, placesHeard = 0;  // the reads of the chats by their numbers: the last begun, and the last that answered
 let mends = new Map();             // the Reconnects of this visit (mcp_mend.js), by the server's id
 let pairing = { key: '', done: false };  // the one more read of a status and a saved list that name two revisions
 let last = '';                     // the page of Settings shown last, of theirs or not
 let told = { path: '', words: '' };  // what another page did to a service, said on the page where the person landed after it
 let frame = null;
 
-/** What skills.js says of its pages and lends of a skill's own acts: `facts()` with `installed`, `on`, `off`, `needs`, `working`,
- *  `sources`, `catalog` and a failure flag for each listing (`needsOff`: how many of `needs` are switched off); `shown()`, asked when a page of connections comes on screen;
- *  `turn`, `act`, `showSkill`, `browseFor` and `showSide`; `gone(name)`, whether a removed skill only waits for its notice. */
+/** What skills.js says of its pages and lends of a skill's own acts. `facts()`: `skills`, the installed ones as their page has
+ *  them (`leaving`: one whose removal waits or is on its way), null until they were read; `signIn`, the status of their sign-ins
+ *  (`stale`: it could not be read again); how many `needs` the owner and how many of these are off (`needsOff`), `working`,
+ *  `sources`, `catalog`, and a failure flag for each read. `shown()` is asked when a page of connections comes on screen and
+ *  `read()` when an act has to know where a skill stands; `readSignIn`, `turn`, `act`, `showSkill`, `browseFor`, `showSide`. */
 export function sayExtensions(source) {
     lent = source || NOTHING;
     paintExtensions();
 }
 export const skillPages = () => lent;
+/** Hear that something of it may have changed; answers what stops the hearing. */
+export function onExtensions(listener) {
+    hearers.add(listener);
+    return () => hearers.delete(listener);
+}
 
 /** Whether a page of connections is the one on screen: while it is, a changed skill has the listing read again. */
 export const extensionsOnScreen = () => [...pages].some(({ path, ctx }) => ctx.onScreen(path));
@@ -47,21 +55,22 @@ const token = () => String(settingsSnapshot()?._meta?.tokens?.MCP_SERVERS || '')
 // What a skill's card knows of it, its sign-ins aside: the row says those itself.
 function look(skill) {
     const model = installedSkillModel(skill, { pageModules: getHostModules()?.pageModuleFacts?.() || {} });
-    return { needs: Boolean(model.needs), lock: model.lockReason };
+    return { needs: Boolean(model.needs), lock: model.lockReason, busy: model.busy };
 }
 
-/** Everything read so far, with the rows and the lines made of it. */
+/** Everything read so far, with the rows and the lines made of it. A service keeps its parts together while one of its skills
+ *  waits to be removed; one that would go with that skill has gone already, and no count and no search knows it. */
 export function known() {
-    const saved = settingsSnapshot()?.MCP_SERVERS, installed = Number.isFinite(lent.facts().installed) || listed;
-    const skills = installedSkills().filter((skill) => !lent.gone?.(skill.name));
-    const facts = { skills: installed || installedSkills().length ? skills : undefined, servers: Array.isArray(saved) ? saved : null,
-        token: token(), status: mcpStatusSeen(), signIn, places, look };
-    const rows = serviceRows(facts);
-    return { ...facts, rows, lines: breakLines(rows, { mends, status: facts.status, token: facts.token }), told: told.words };
+    const saved = settingsSnapshot()?.MCP_SERVERS, said = lent.facts();
+    const facts = { skills: said.skills, servers: Array.isArray(saved) ? saved : null, token: token(), status: mcpStatusSeen(), signIn: said.signIn, places, look };
+    const rows = serviceRows(facts).filter((row) => row.places.length || !row.parts.length || row.parts.some((part) => !part.skill?.leaving));
+    return { ...facts, said, skills: said.skills?.filter((skill) => !skill.leaving), rows, lines: breakLines(rows, { mends, status: facts.status, token: facts.token }),
+        told: told.words, placesAsked, placesHeard };
 }
 
 /** Paint every page of connections that stands, once for all that asked before the next frame. */
 export function paintExtensions() {
+    hearers.forEach((hear) => hear());
     if (frame || !pages.size) return;
     const mine = frame = {};
     const run = () => {
@@ -88,7 +97,7 @@ function pair(now) {
 // The reads that failed, in words; '' while everything was read or is on its way.
 function unreadWords(now) {
     const unpaired = pairing.done && pairing.key === apart(now);
-    const failed = [lent.facts().installedFailed && 'The installed skills could not be read.', placesFailed && 'The chats could not be read.',
+    const failed = [now.said.installedFailed && 'The installed skills could not be read.', now.said.signInFailed && 'The sign-ins could not be read.', placesFailed && 'The chats could not be read.',
         settingsFailed ? 'The MCP server settings could not be read.' : now.servers?.length && (now.status === null || unpaired) && 'MCP status unavailable.'];
     return failed.filter(Boolean).map((words) => tx(words)).join(' ');
 }
@@ -107,7 +116,7 @@ async function readPlacesNow() {
     const mine = ++placesAsked;
     try {
         const read = await readPlaces();
-        if (mine === placesAsked) { places = read; placesFailed = false; }
+        if (mine === placesAsked) { places = read; placesFailed = false; placesHeard = mine; }
     } catch { if (mine === placesAsked) placesFailed = true; }
     if (mine === placesAsked) paintExtensions();
 }
@@ -131,7 +140,6 @@ function placeWritten({ detail }) {
 
 const LISTENERS = [
     ['ouro:mcp-status-updated', paintExtensions], ['ouro:language-changed', paintExtensions], [PLACES_CHANGED_EVENT, placeWritten],
-    [SIGN_IN_STATUS_EVENT, ({ detail }) => { signIn = detail; paintExtensions(); }],
     ['ouro:settings-page-shown', ({ detail }) => {
         const theirs = (path) => [...pages].find((page) => page.path === path), page = theirs(detail?.path), near = last !== detail?.path && Boolean(theirs(last));
         last = detail?.path || '';
@@ -140,7 +148,7 @@ const LISTENERS = [
         paintExtensions();
         readConnections(page, { passive: detail.passive, near });
     }],
-    ['ouro:page-shown', ({ detail }) => { if (detail?.page !== 'settings') { mends = new Map(); told = { path: '', words: '' }; last = ''; } }],
+    ['ouro:page-shown', ({ detail }) => { if (detail?.page !== 'settings') { mends = new Map(); told = { path: '', words: '' }; last = ''; paintExtensions(); } }],
     ['ouro:connection-told', ({ detail }) => {
         told = { path: [...pages].find(({ path, ctx }) => ctx.onScreen(path))?.path || '', words: String(detail?.words || '') };
         paintExtensions();
@@ -149,7 +157,7 @@ const LISTENERS = [
 let silence = null;
 function listen() {
     const contributions = getContributions();
-    const offs = [onSkillsRead(() => { listed = true; paintExtensions(); }), contributions.onLifecycle(readPlacesNow), contributions.onPlaceChange?.(readPlacesNow),
+    const offs = [contributions.onLifecycle(readPlacesNow), contributions.onPlaceChange?.(readPlacesNow),
         onSettingsRead(() => { settingsFailed = false; paintExtensions(); }, () => { settingsFailed = true; paintExtensions(); })];
     LISTENERS.forEach(([type, hear]) => window.addEventListener(type, hear));
     return () => { offs.forEach((off) => off?.()); LISTENERS.forEach(([type, hear]) => window.removeEventListener(type, hear)); };
@@ -191,11 +199,11 @@ export function connectionRowHtml({ key, attrs, name, glyph = '', fact = '', own
 
 function lineHtml(line) {
     const why = line.whyHtml ?? escapeHtml(capital(tx(line.why)));
-    return `<div class="connection-line" data-row-key="${escapeHtml(line.key)}" data-connection-line="${escapeHtml(line.key)}" data-tone="${line.act ? 'warn' : 'ok'}" tabindex="-1">`
+    return `<div class="connection-line" data-row-key="${escapeHtml(line.key)}" data-connection-line="${escapeHtml(line.key)}" data-tone="${line.tone}" tabindex="-1">`
         + `<div data-row-key="glyph">${serviceGlyph(line.row.icon)}</div><div class="connection-line-words" data-row-key="words"><p class="connection-line-said" data-i18n-fmt="connections.line">${escapeHtml(line.said)}</p>`
         + `${why ? `<p class="connection-line-why" data-i18n-fmt="connections.line">${why}</p>` : ''}</div>`
         + `${line.act ? `<button type="button" class="btn btn-default" data-row-key="act" data-line-act aria-label="${escapeHtml(line.label)}"${line.asking ? ' aria-disabled="true"' : ''}>${escapeHtml(tx(line.button))}</button>`
-            : `<span class="connection-glyph" data-row-key="done" aria-hidden="true">${controlIcon('check', 20)}</span>`}`
+            : line.tone === 'ok' ? `<span class="connection-glyph" data-row-key="done" aria-hidden="true">${controlIcon('check', 20)}</span>` : ''}`
         + `${line.details ? `<div class="connection-line-raw" data-row-key="raw">${detailsHtml(line.details)}</div>` : ''}</div>`;
 }
 
@@ -226,13 +234,6 @@ export function pressLine(line, page, opener) {
         } }) });
 }
 
-/** The sign-ins of a skill, all of them or `only` one service's, on `host`; `ask` begins one: `{ service, account, begin }`.
- *  Its status is read here and heard everywhere. Answers the disposer. */
-export function mountSignIns(host, skill, { only = '', ask = null } = {}) {
-    const reload = async (options) => {
-        const read = await readSignInStatus(options);
-        window.dispatchEvent(new CustomEvent(SIGN_IN_STATUS_EVENT, { detail: read }));
-        return read;
-    };
-    return mountSkillSignIn(host, skill, { status: signIn || null, reload, only, ask });
-}
+/** The sign-ins of a skill, all of them or `only` one service's, on `host`; `ask` begins one: `{ service, account, begin }`,
+ *  and `cancelled` hears that the person let it go. Answers the disposer. */
+export const mountSignIns = (host, skill, options = {}) => mountSkillSignIn(host, skill, { status: lent.facts().signIn || null, reload: lent.readSignIn, ...options });

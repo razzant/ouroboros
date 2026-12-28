@@ -147,9 +147,10 @@ export function signInMetaHtml(skillName, status) {
 const cardButton = (skill, service, account, label) => buttonHtml(label, { attrs: `data-skill="${escapeHtml(skill)}" data-skill-action="open_detail" data-sign-in-service="${
     escapeHtml(service.service)}" data-sign-in-account="${escapeHtml(account)}" data-sign-in-begin` });
 
-/** The card's one sign-in tray, only while a sign-in needs the owner (an ended or short grant, a required service with no account); else ''. */
+/** The card's one sign-in tray, only while a sign-in needs the owner (an ended or short grant, a required service with no account); else ''.
+ *  A status that could not be read again (`stale`) asks for nothing. */
 export function signInTray(skillName, status) {
-    for (const service of servicesOf(status, skillName)) {
+    for (const service of status?.stale ? [] : servicesOf(status, skillName)) {
         if (service.admission) continue;  // nothing to sign in to until the skill may act
         const accounts = list(service.accounts);
         const account = accounts.find((row) => accountState(service, row).needs);
@@ -447,9 +448,10 @@ const draftOf = (group) => {
  * Details › Sign-ins on the skill's sheet. `status` is the last status read (null reads it now); `reload()` reads it
  * again and answers it (the page repaints its cards from the same answer); `open` is the control that opened the
  * sheet, whose `data-sign-in-*` name a service and, with `data-sign-in-begin`, an account to sign in; `only` leaves out the
- * skill's other services. Returns the disposer.
+ * skill's other services; `cancelled` hears that a sign-in was let go, where the place has nothing else to show. Returns the
+ * disposer.
  */
-export function mountSkillSignIn(container, skillName, { status = null, reload = readSignInStatus, open = null, only = '', ask: wanted = null } = {}) {
+export function mountSkillSignIn(container, skillName, { status = null, reload = readSignInStatus, open = null, only = '', ask: wanted = null, cancelled = null } = {}) {
     const doc = container.ownerDocument, win = doc.defaultView;
     const states = new Map(), written = new WeakMap();
     const lifetime = new AbortController();
@@ -717,6 +719,7 @@ export function mountSkillSignIn(container, skillName, { status = null, reload =
         }
         await refresh();
         if (closed || state.editor !== editor) return;
+        if (!again && cancelled) { cancelled(); return; }
         const note = result.cancelled === true ? { text: words('cancelled', 'Sign-in cancelled here.'), tone: 'ok' }
             : { text: words('no_longer_pending', 'That sign-in is no longer waiting here.'), tone: 'muted' };
         const fresh = services().find((entry) => entry.service === service.service) || service;
@@ -843,6 +846,7 @@ export function mountSkillSignIn(container, skillName, { status = null, reload =
         } else if (action === 'menu') openMenu(node, service, group);
         else if (action === 'begin') openEditor(service, account || '', true);
         else if (action === 'close' && editor?.kind === 'waiting') await leaveWaiting(service, group, false);
+        else if (action === 'close' && cancelled) cancelled();
         else if (action === 'close') {
             const from = editor?.account || '';
             rewrite({ editor: null });

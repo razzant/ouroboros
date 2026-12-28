@@ -1892,6 +1892,21 @@ async function stoppedCard(t, options = {}) {
         reply: async (body, status = 200) => { gates.at(-1).resolve({ ok: status < 400, status, json: async () => body }); await settle(); } };
 }
 
+test('the list and the card name a stopped server as its row on the sheet of Extensions does: by its service where it is the only one there', async (t) => {
+    const raw = 'Slack · demo workspace · Anton (user account)', c = await stoppedCard(t);
+    c.shown.servers = [{ ...slackStopped, name: raw }];
+    c.env.routes.set('/api/settings', async () => reply({ MCP_SERVERS: [{ id: 'slack', name: raw, enabled: true, destination: 'vendor:Slack' }], _meta: { tokens: { MCP_SERVERS: 'list@1' } } }));
+    await c.home.refresh();
+    await settle();
+    assert.deepEqual([c.says()[0], c.answer('extensions').split(' · ')[0]], ['Slack stopped', 'Slack stopped']);
+    // Two of one service are told apart by their own names, there and here.
+    c.env.routes.set('/api/settings', async () => reply({ MCP_SERVERS: [{ id: 'slack', name: raw, enabled: true, destination: 'vendor:Slack' }, { id: 'two', name: 'Two', enabled: true, destination: 'vendor:Slack' }],
+        _meta: { tokens: { MCP_SERVERS: 'list@1' } } }));
+    await c.home.refresh();
+    await settle();
+    assert.equal(c.says()[0], `${raw} stopped`);
+});
+
 test('a server that stopped is asked again from the card: its row says so, says why it did not help and keeps the button, and says "answers again" only once the server gave its list', async (t) => {
     const c = await stoppedCard(t);
     assert.deepEqual([c.says(), c.answer('extensions')], [['Slack stopped', 'No answer in time', 'Reconnect'], 'Slack stopped · 1 skill · 1 of 1 MCP server on']);

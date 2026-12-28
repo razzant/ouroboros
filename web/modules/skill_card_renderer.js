@@ -381,7 +381,7 @@ const skipButton = (name, label = 'Skip review') => skipReviewButtonHtml(actionA
  * One installed skill as owner-facing facts: its run state chip, the attention trays (one sentence + actions each),
  * whether it needs the owner, whether an update waits, whether its chip says a job under way (`working`), what its folded row
  * says waits on the card where no chip says it (`waits`), whether a review of these files runs (`reviewing`, the fact its
- * Reviewing… chip is drawn from) and why the switch is locked. Pure over the listing row.
+ * Reviewing… chip is drawn from), why the switch is locked and what job it waits for (`busy`). Pure over the listing row.
  */
 export function installedSkillModel(skill, { reviewing = false, repairing = false, live = {}, pageModules = {}, signIn = null } = {}) {
     const name = String(skill.name || '');
@@ -411,6 +411,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     let needs = false;
     let jobFailed = false;
     let lockReason = '';
+    let busy = '';   // the words of a lifecycle job under way: the switch waits for it
     let work = '';   // the chip of a job under way
     let tools = '';  // what a folded row says of the skill's own servers
     const pageTray = (kind, page) => kind === 'fault'
@@ -426,8 +427,8 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     // the owner's move (Needs access, Not reviewed yet, Review didn't finish).
     if (pending) {
         // An owner action's job names its work; it remains autonomous, not an owner warning.
-        const message = ['enable', 'grant'].includes(String(skill.lifecycle_kind || '')) ? skill.lifecycle_message : '';
-        chip = work = chipHtml(message || lifecyclePendingLabel(skill.lifecycle_kind), 'neutral', { work: true });
+        busy = (['enable', 'grant'].includes(String(skill.lifecycle_kind || '')) && skill.lifecycle_message) || lifecyclePendingLabel(skill.lifecycle_kind);
+        chip = work = chipHtml(busy, 'neutral', { work: true });
     } else if (skill.lifecycle_status === 'failed') {
         chip = chipHtml(lifecycleFailedLabel(skill.lifecycle_kind), 'danger');
         // The failed job asks for the owner, but it is no readiness fact: what the owner can do next,
@@ -655,7 +656,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     return {
         chip, trays: allTrays.slice(0, 2), overflow: allTrays.slice(2), needs, sourceName, modified, install, pending, reviewingEarlier: otherFiles, reviewing: reviewRunning || Boolean(install?.pending_update && !otherFiles),
         // The switch shows what runs; whether it may be off is the organization's (the toggle refuses it too).
-        lockReason: required ? REQUIRED_LOCK : (skill.enabled ? '' : lockReason),
+        lockReason: required ? REQUIRED_LOCK : (skill.enabled ? '' : lockReason), busy,
         update: updates, withdrawn: Boolean(withdrawn), required: Boolean(required),
         working: Boolean(work) && chip === work, waits: chip ? '' : needs ? 'Needs you' : tools || (updates ? 'Update available' : ''),
         widgets: skill.enabled && skill.type === 'extension' && skill.live_loaded && hasSkillUiTab(skill, live),

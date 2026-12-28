@@ -559,7 +559,7 @@ export const skillSourcesApi = {
     updateSkill: (name, mode, digest, localDigest = '', { skipReview = false, author = '', version = '' } = {}) => jsonPost(`/api/skills/${encodeURIComponent(name)}/update`,
         { mode, digest, ...(localDigest ? { local_digest: localDigest } : {}), ...(skipReview ? { skip_review: true } : {}), ...(author ? { author } : {}), ...(version ? { version } : {}) }, STRICT),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::SkillUninstallResponse`. */
-    uninstallSkill: (name) => jsonPost(`/api/skills/${encodeURIComponent(name)}/uninstall`, {}, { ...STRICT, keepalive: true }),
+    uninstallSkill: (name, shown = '') => jsonPost(`/api/skills/${encodeURIComponent(name)}/uninstall`, shown ? { expected_content_hash: shown } : {}, { ...STRICT, keepalive: true }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::StarterSkillsResponse`. */
     starterSkills: () => fetchJson('/api/onboarding/starter-skills', { cache: 'no-store' }),
 };

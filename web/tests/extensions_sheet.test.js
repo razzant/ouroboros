@@ -1,9 +1,11 @@
 // The sheet of connections, Settings › Extensions (extensions_sheet.js; docs/DESIGN.md §10 "A section with pages"): what a person
 // reads on it, where each press leads, how one press mends what stopped, the sign-in that opens in a row and the search.
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
 
 import '../modules/settings.js';
+import { createLayerStack } from '../modules/layers.js';
 import { connections, connector, google, groupsOf, linesOf, listed, place, refused, server, signedIn, skill, stopped, words } from './helpers/connections_host.js';
 
 const ready = (name, more = {}) => skill(name, { review_status: 'clean', executable_review: true, ...more });
@@ -20,13 +22,17 @@ const picture = () => ({
 const pages = (opened) => opened.filter(([kind]) => kind === 'page').map(([, path]) => path);
 
 test('nothing connected: the search, the way to all servers and three rows, the shape every install has', async (t) => {
-    const w = await connections(t, { skills: [ready('weather', { title: 'Weather' }), ready('chess', { title: 'Chess', enabled: false })],
-        lent: { facts: () => ({ installed: 2, on: 1, off: 1, needs: 0, sources: 5, catalog: 122 }) } });
+    const w = await connections(t, { skills: [ready('weather', { title: 'Weather' }), ready('chess', { title: 'Chess', enabled: false })] });
+    Object.assign(w.heard, { sources: 5, catalog: 122 });
     const page = await w.open('extensions');
     assert.ok(page.find('[data-connections-search]'));
-    assert.deepEqual(groupsOf(page), [['Your work', [['All MCP servers', '0', '']]], ['Skills', [['1 on', 'Weather', ''], ['1 switched off', 'Chess', ''], ['Browse more', '122 from 5 sources', '']]]]);
+    const skills = (more) => ['Skills', [['1 on', 'Weather', ''], ['1 switched off', 'Chess', ''], ['Browse more', more, '']]];
+    assert.deepEqual(groupsOf(page), [['Your work', [['All MCP servers', '0', '']]], skills('122 from 5 sources')]);
     assert.deepEqual([linesOf(page), page.find('[data-connections-note]').hidden, page.find('[data-connections-found]').hidden], [[], true, true]);
     assert.deepEqual(w.did, [], 'and nothing is asked of anybody because the page opened');
+    w.heard.sourcesFailed = true;
+    w.paint(); await w.settle();
+    assert.deepEqual(groupsOf(page)[1], skills(''), 'a number that could not be read again is not said');
 });
 
 test('the group of your work ends with all MCP servers and their number, whatever they are part of, and leads to their page', async (t) => {
@@ -35,6 +41,16 @@ test('the group of your work ends with all MCP servers and their number, whateve
     const door = page.find('[data-connection-groups]').querySelector('[data-extensions-open="tools"]');
     await page.press(door);
     assert.deepEqual(w.opened, [['page', 'tools', door]]);
+});
+
+test('no list of the product shares a class with the rows of these pages: another list\'s styles would lay them out', () => {
+    const css = readFileSync(new URL('../settings.css', import.meta.url), 'utf8'), modules = new URL('../modules/', import.meta.url);
+    const ours = new Set(css.slice(css.indexOf('Settings › Extensions: the sheet of connections')).match(/\.connections?(?:-[a-z]+)*/g).map((name) => name.slice(1)));
+    const pages = ['extensions_sheet.js', 'service_page.js', 'service_facts.js'];
+    const drawn = readdirSync(modules).filter((name) => name.endsWith('.js') && !pages.includes(name)).flatMap((name) =>
+        [...readFileSync(new URL(name, modules), 'utf8').matchAll(/class="([^"]*)"/g)].flatMap(([, names]) => names.split(/\s+/).filter((each) => ours.has(each)).map((each) => `${name}: ${each}`)));
+    assert.ok(ours.has('connections-row'));
+    assert.deepEqual(drawn, []);
 });
 
 test('each service is one row by what it is for: what stopped on top with its button, one fact at a row\'s end, what is off folded', async (t) => {
@@ -119,7 +135,7 @@ test('Connect opens the sign-in its skill declares under the row; a refusal stay
     assert.deepEqual([page.find('[data-connection-step]'), w.env.document.activeElement], [null, button], 'closed, the focus is back on its button');
     // Signed in, the row asks for the next thing: where it talks.
     w.host.services = [google('mail', [signedIn('me@example.test')])];
-    w.env.window.dispatchEvent(new CustomEvent('ouro:sign-in-status', { detail: { services: w.host.services } })); await w.settle();
+    await w.shown('extensions');
     assert.deepEqual(groupsOf(page)[0][1][2], ['Mail', '', 'Choose where']);
 });
 
@@ -136,8 +152,33 @@ test('a sign-in that ended is a line on top; its button opens the sign-in of tha
     assert.equal(step.parentElement.children.indexOf(step), 2);
     // Its account signed in again: the line has gone, and what the sign-in says stays until the owner closes it.
     w.host.services = [google('mail', [signedIn('old@example.test'), signedIn('me@example.test')])];
-    w.env.window.dispatchEvent(new CustomEvent('ouro:sign-in-status', { detail: { services: w.host.services } })); await w.settle();
+    await w.shown('extensions');
     assert.deepEqual([linesOf(page).length, page.find('[data-connection-step]')], [1, step]);
+});
+
+test('Cancel, Escape and the host\'s Back close the open sign-in alone, each with the focus back on what opened it', async (t) => {
+    const layers = createLayerStack({ win: { addEventListener() {}, removeEventListener() {} }, history: null });
+    const w = await connections(t, { ...picture(), layers }), page = await w.open('extensions');
+    const connect = () => page.find('[data-connect="extensions/skill/mail"]'), step = () => page.find('[data-connection-step]');
+    const cancel = () => {
+        const body = step().querySelector('[data-step-body]');
+        body.querySelector('[data-sign-in-groups]').children.forEach((group) => group.setAttribute('data-sign-in-group', 'google'));  // this document keeps `dataset` apart
+        return body.fire('click', { target: body.querySelector('[data-sign-in-act="close"]') });
+    };
+    const ways = { cancel, close: () => page.press(step().querySelector('[data-step-close]')), escape: () => layers.back('escape'), back: () => layers.back('history') };
+    for (const [name, close] of Object.entries(ways)) {
+        await page.press(connect());
+        assert.deepEqual([Boolean(step()), layers.size(), layers.page()?.back], [true, 1, undefined], 'the band has no Back where the page under it has none');
+        await close(); await w.settle();
+        assert.deepEqual([step(), layers.size(), w.env.document.activeElement === connect()], [null, 0, true], name);
+    }
+    // Put away with its page, it takes no Escape of the room; shown again, it is a layer again.
+    await page.press(connect());
+    await w.shown('extensions/skills');
+    w.paint(); await w.settle();
+    assert.equal(layers.size(), 0);
+    await w.shown('extensions');
+    assert.equal(layers.size(), 1);
 });
 
 test('the search finds services, chats, skills and the pages behind the sheet, and always ends with the two ways to more', async (t) => {
@@ -151,6 +192,10 @@ test('the search finds services, chats, skills and the pages behind the sheet, a
     await w.settle();
     assert.deepEqual(await found('chat t1'), ['Chat t1', 'Browse more', 'Add a server by hand']);
     assert.equal(words(page.find('[data-connections-found]').querySelector('.connection-fact')), 'Home · Telegram', 'a chat found by its name says whose it is');
+    w.host.circles = undefined;  // a host that knows no circles
+    w.env.window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: {} }));
+    await w.settle();
+    assert.deepEqual([await found('chat t1'), words(page.find('[data-connections-found]').querySelector('.connection-fact'))], [['Chat t1', 'Browse more', 'Add a server by hand'], 'Telegram']);
     assert.deepEqual(await found('weat'), ['Weather', 'Browse more', 'Add a server by hand']);
     for (const words of ['mcp', 'mcp.json', 'timeout', 'client', 'Claude', 'cursor', 'refresh all', 'import']) assert.deepEqual(await found(words), ['All MCP servers', 'Browse more', 'Add a server by hand'], words);
     assert.deepEqual(await found('sources'), ['Sources', 'Browse more', 'Add a server by hand']);
@@ -192,6 +237,48 @@ test('a read that failed is said once with its Retry, and what was read stands; 
     assert.deepEqual([words(note.querySelector('[data-note-words]')), words(retry), linesOf(page), groupsOf(page)[1][1][0]], ['MCP servers are off.', 'Open', [], ['Jira', '', '']], 'one cause is said once, above the rows');
     await page.press(retry);
     assert.deepEqual(pages(w.opened), ['tools'], 'their switch is on the page of the servers; nothing here turns it');
+});
+
+test('sign-ins that could not be read are said with the same Retry; what was known of them stands and asks for nothing', async (t) => {
+    const facts = picture();
+    facts.services = [google('mail', [refused('me@example.test')])];
+    const w = await connections(t, facts), page = await w.open('extensions');
+    const note = page.find('[data-connections-note]'), retry = note.querySelector('[data-note-act]');
+    assert.equal(linesOf(page).length, 2);
+    w.host.fail.add('/api/sign-in/status');
+    await w.shown('extensions');
+    assert.deepEqual([words(note.querySelector('[data-note-words]')), words(retry), linesOf(page).map(([said]) => said), groupsOf(page)[0][1].find(([name]) => name === 'Mail')],
+        ['The sign-ins could not be read.', 'Retry', ['Slack stopped'], ['Mail', 'me@example.test', '']]);
+    w.host.fail.clear();
+    await page.press(retry);
+    assert.deepEqual([note.hidden, linesOf(page).length], [true, 2]);
+});
+
+test('while the saved servers are not read, what the status names is said and nothing asks a server that may be another by now', async (t) => {
+    const w = await connections(t, { ...picture(), fail: new Set(['/api/settings']) }), page = await w.open('extensions');
+    assert.deepEqual([words(page.find('[data-note-words]')), linesOf(page)], ['The MCP server settings could not be read.', [['slack stopped', 'Its tools could not be listed', '']]]);
+    assert.deepEqual(groupsOf(page).find(([title]) => title === 'Your work')[1].at(-1), ['All MCP servers', '3', ''], 'their number is known all the same');
+    w.host.fail.clear();
+    await page.press(page.find('[data-note-act]'));
+    assert.deepEqual([page.find('[data-connections-note]').hidden, linesOf(page)], [true, [['Slack stopped', 'Its tools could not be listed', 'Reconnect']]]);
+});
+
+test('a service keeps its shape while one of its skills waits to be removed; one that is that skill alone has gone, and no count and no search knows it', async (t) => {
+    const facts = picture();
+    facts.skills.push(ready('memo', { title: 'Memo' }));
+    facts.services = [google('memo', [signedIn('me@example.test')])];
+    facts.servers.push(server('reader', { skill: 'slack_bot', destination: 'vendor:Telegram' }));
+    facts.rows.push(listed('reader'));
+    const w = await connections(t, facts), page = await w.open('extensions');
+    const all = groupsOf(page);
+    assert.deepEqual([all[1][1].map(([name]) => name), all.at(-1)[1][0]], [['Jira', 'Memo', 'Old wiki', 'All MCP servers'], ['6 on', 'Weather', '']]);
+    const leave = async (...names) => { w.heard.skills = w.heard.skills.map((each) => ({ ...each, leaving: names.includes(each.name), lifecycle_kind: 'uninstall', lifecycle_pending: names.includes(each.name) })); w.paint(); await w.settle(); };
+    await leave('slack_bot');
+    assert.deepEqual([groupsOf(page).slice(0, 3), groupsOf(page).at(-1)[1][0]], [all.slice(0, 3), ['5 on', 'Weather', '']], 'its server went to no other service');
+    await leave('memo');
+    assert.deepEqual([groupsOf(page)[1][1].map(([name]) => name), groupsOf(page).at(-1)[1][0]], [['Jira', 'Old wiki', 'All MCP servers'], ['5 on', 'Weather', '']]);
+    await page.type('memo');
+    assert.equal(words(page.find('.connection-none')), 'Nothing here has these words.');
 });
 
 test('a status of another list than the saved one is read once more with the list; still apart, it is said and no button is offered from it', async (t) => {

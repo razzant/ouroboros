@@ -248,6 +248,61 @@ test('an address names one part and finds the row it stands in, also after a wor
     assert.deepEqual([rowOf(joined, 'extensions/server/gone'), rowOf(joined, 'extensions/skill/slack_user'), rowOf(joined, 'extensions'), rowOf(joined, 'extensions/skill/%')], [null, null, null, null]);
 });
 
+test('paused chats are not counted as talking, and a whole account is no one chat', () => {
+    const bot = skill('bot', { connects: ['Hub'] }), chat = (id, more = {}) => place(id, 'bot', { conversation_id: id, account_id: 'T1', ...more });
+    const said = (...list) => { const [row] = serviceRows({ skills: [bot], servers: [], places: places([connector('bot', 'Hub')], list) }); return [rowWords(row).text, stateWords(row)]; };
+    assert.deepEqual(said(chat('p1'), chat('p2', { state: 'paused' }), chat('p3', { state: 'silent' })), ['2 chats', 'Talks in 2 chats']);
+    assert.deepEqual(said(chat('p1', { state: 'paused' }), chat('p2', { state: 'paused' })), ['Paused', 'Paused']);
+    assert.deepEqual(said(chat('p1'), place('all', 'bot', { account_id: 'T1', scope: 'account' })), ['2 places', 'Works in 2 places']);
+    assert.deepEqual(said(chat('p1'), place('all', 'bot', { account_id: 'T1', state: 'paused' })), ['1 chat', 'Talks in 1 chat'], 'a paused account is counted nowhere');
+});
+
+test('one quiet cause of all the chats, and the skill that needs the owner, are said whatever else the head says', () => {
+    const quiet = { word: 'The allowance is spent', cause: 'allowance' }, bot = skill('bot', { title: 'Team bot', connects: ['Slack'] });
+    const facts = { skills: [bot], servers: [server('slack', { destination: 'vendor:Slack' })], places: places([connector('bot', 'Slack')], [place('p1', 'bot', { quiet }), place('p2', 'bot', { quiet })]) };
+    assert.equal(stateWords(serviceRows({ ...facts, status: status(listed('slack')) })[0]), 'Talks in 2 chats · The allowance is spent');
+    assert.equal(stateWords(serviceRows({ ...facts, status: status(stopped('slack')) })[0]), 'On · The allowance is spent', 'also where a server stopped');
+    const needs = serviceRows({ ...facts, status: status(listed('slack')), look: () => ({ needs: true }) })[0];
+    assert.deepEqual([stateWords(needs), rowWords(needs)], ['On · The allowance is spent · Team bot needs you', { text: 'Needs you', owner: true }]);
+});
+
+test('the warning of the owner\'s own bot is a row\'s word where a chat goes through it, and none of its business while it only could be', () => {
+    const bot = skill('telegram-bot', { connects: ['Telegram'] }), idle = { readiness: { text: 'Bridge not running', tone: 'warn' }, contribution_id: 'owner_bot' };
+    const both = [connector('telegram-bot', 'Telegram'), connector('telegram-bot', 'Telegram', idle)];
+    const word = (...list) => rowWords(serviceRows({ skills: [bot], places: places(both, list) })[0]).text;
+    assert.equal(word(place('p1', 'telegram-bot')), '1 chat');
+    assert.equal(word(place('p1', 'telegram-bot'), place('p2', 'telegram-bot', idle)), 'Bridge not running');
+    assert.equal(word(place('p1', 'telegram-bot'), place('p2', 'telegram-bot', { ...idle, state: 'paused' })), '1 chat');
+});
+
+test('accounts are counted by who they are and not by their label; a sign-in a skill cannot work without is owed beside another one', () => {
+    const two = [skill('mail'), skill('cal')], rows = (services, skills = two.slice(0, 1)) => serviceRows({ skills, signIn: { services }, status: status() });
+    const work = (key) => ({ ...signedIn('Work'), key });
+    assert.equal(rowWords(rows([google('mail', [work('a'), work('b')])])[0]).text, '2 accounts');
+    const joined = serviceRows({ skills: two.map((each) => ({ ...each, destination: 'vendor:Google' })), signIn: { services: [google('mail', [work('a')]), google('cal', [work('a')])] } });
+    assert.equal(rowWords(joined[0]).text, 'Work', 'one account two skills of the service hold is one');
+    const second = { ...google('mail'), service: 'contacts', label: 'Contacts' };
+    assert.deepEqual(rows([google('mail', [work('a')]), { ...second, optional: false }])[0].connect, { act: 'sign-in', skill: 'mail', service: 'contacts' });
+    assert.equal(rows([google('mail', [work('a')]), second])[0].connect, null, 'an optional one is not');
+});
+
+test('sign-ins that could not be read again keep their accounts and ask for nothing', () => {
+    const skills = [skill('mail', { title: 'Mail' }), skill('cal', { title: 'Calendar' })], services = [google('mail', [refused('me@example.com')]), google('cal')];
+    const read = serviceRows({ skills, signIn: { services } }), stale = serviceRows({ skills, signIn: { services, stale: true } });
+    assert.deepEqual([read.map((row) => rowWords(row).text), breakLines(read).length, read.map((row) => row.connect?.act || '')], [['Sign-in ended', ''], 1, ['', 'sign-in']]);
+    assert.deepEqual([stale.map((row) => [row.name, rowWords(row).text]), breakLines(stale), stale.map((row) => row.connect)], [[['Calendar', ''], ['Mail', 'me@example.com']], [], [null, null]]);
+});
+
+test('a server is not pressed while the saved list is not read, and one bound to a skill waits alone until the skills are', () => {
+    const away = status(stopped('slack', { name: 'Slack' })), [row] = serviceRows({ skills: [], servers: null, status: away }), [line] = breakLines([row], { status: away });
+    assert.deepEqual([row.parts[0].lock, line.said, line.act, line.tone], ['unread', 'Slack stopped', '', 'warn'], 'what it says is said, and no button asks the server that may stand there now');
+    const bound = [server('read', { skill: 'a', destination: 'vendor:Mail' })], mail = skill('b', { destination: 'vendor:Mail' });
+    assert.deepEqual(shape(serviceRows({ skills: null, servers: bound })), [['work', 'read', 'server:read']]);
+    assert.deepEqual(shape(serviceRows({ skills: [skill('a', { title: 'Chat' }), mail], servers: bound })), [['work', 'Chat', 'skill:a server:read']]);
+    // Saved with a label alone, it goes by that, as the loader names it.
+    assert.equal(serviceRows({ servers: [{ ...server('my_feed'), name: undefined, label: 'Press room' }] })[0].name, 'Press room');
+});
+
 test('the search finds a service by any name of its parts, a chat by its own and a skill without a row, the closest first', () => {
     const skills = [skill('slack_bot', { title: 'Team bot', connects: ['Slack'] }), skill('weather', { title: 'Weather' }), skill('slacker', { title: 'Slacker news', enabled: false })];
     const servers = [server('jira_api', { name: 'Atlassian' })], where = places([connector('slack_bot', 'Slack')], [place('p1', 'slack_bot', { label: 'Slack walks' }), place('p2', 'slack_bot', { label: 'Garden' }), place('p3', 'ouroboros', { label: 'Garden too' })]);

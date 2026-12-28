@@ -41,6 +41,7 @@ import { PAGE_ICONS, SHELL_ICONS, controlIcon, fluentIcon } from './page_icons.j
 import { openSkillsFor } from './place_sheet.js';
 import { onAutostartRead, readAutostart } from './settings_autostart.js';
 import { modelNeedsRead, onSettingsRead, settingsReadMessage, settingsReadSnapshot, settingsSnapshot } from './settings_controls.js';
+import { known, onExtensions } from './service_facts.js';
 import { onSkillsRead, readSkills, skillForms } from './settings_extension_forms.js';
 import { isDoorId, leadsToRoom, settingsDoorName, settingsPageFor, settingsParent, settingsRoot } from './settings_pages.js';
 import { installedPackage, policyValueLabel } from './settings_policy.js';
@@ -181,6 +182,14 @@ function accountsWords(accounts, settings) {
     if (settings === null) return { text: [known, fmt('API keys could not be read')].filter(Boolean).join(' · '), owner };
     if (!read && keys === null) return undefined;
     return { text: [known, apiWords, membershipWords].filter(Boolean).join(', '), owner };
+}
+
+// What the sheet of Extensions knows, for the words this list and the card say of the same things: the installed skills
+// without one that waits to be removed, and each server under the name its row there gives it.
+function asOnTheSheet(facts) {
+    const { skills, rows } = known(), names = new Map(rows.flatMap((row) => row.parts.filter((part) => part.kind === 'server').map((part) => [part.id, part.label])));
+    return { ...facts, ...(skills && facts.skills !== null && { skills: { skills } }),
+        ...(facts.tools?.servers && { tools: { ...facts.tools, servers: facts.tools.servers.map((server) => ({ ...server, name: names.get(String(server.id)) || server.name })) } }) };
 }
 
 function toolsWords(tools) {
@@ -506,7 +515,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         if (stateEl.dataset.tone !== being.tone) stateEl.dataset.tone = being.tone;
         // The start's row reads the readiness the word reads, never the home's copy, so the two never disagree: a
         // failure forgotten at a close drops its Restart with the word, and a body that states nothing keeps both.
-        needs = needRows({ ...facts, mends, state: { supervisor_ready: hostStart.ready(), boot: hostStart.status().bootPhase } });
+        needs = needRows({ ...asOnTheSheet(facts), mends, state: { supervisor_ready: hostStart.ready(), boot: hostStart.status().bootPhase } });
         const waiting = needs.filter((row) => row.owner).length;
         put(countEl, waiting ? count(waiting, 'One thing needs you', '{n} things need you') : '');
         // The list's own Ouroboros row (two panes from the first showing, settings.js): its state, and how many
@@ -553,7 +562,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     function paintRows() {
         if (shownQuery) return;
         const { modelSettings, mainWaiting } = modelView();
-        const answers = homeAnswers({ ...facts, modelSettings });
+        const answers = homeAnswers({ ...asOnTheSheet(facts), modelSettings });
         const glyphs = liveGlyphs({ ...facts, settings: modelSettings });
         listEl.querySelectorAll('[data-settings-open]').forEach((row) => {
             const to = row.dataset.settingsOpen;
@@ -830,7 +839,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
     // The host's answers about its startup entry (settings_autostart.js) and the page's speech engines are followed as
     // they change, whoever asked: the row beside a page says what that page has just learned.
     const offs = [getContributions().onLifecycle(() => renew(['skills'])),
-        onSkillsRead((data) => { facts.skills = data; if (!hidden) paintSoon(); }),
+        onSkillsRead((data) => { facts.skills = data; if (!hidden) paintSoon(); }), onExtensions(() => { if (!hidden) paintSoon(); }),
         onAutostartRead((snapshot) => { facts.autostart = snapshot; if (!hidden) paintSoon(); }),
         getSpeech().onChange(() => { if (!hidden) { readDevice(); paintSoon(); } }),
         ...['update_status_ready', 'update_progress_changed'].map((type) => ctx.ws?.on?.(type, () => renew(['update']))),

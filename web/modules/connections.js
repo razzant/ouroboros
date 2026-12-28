@@ -8,7 +8,7 @@
  *
  *  A row says its worst part; the service's page (service_page.js) names the others. The sheet is extensions_sheet.js. */
 import { isOwnerBotPair } from './consciousness_api.js';
-import { placeTitle } from './consciousness_words.js';
+import { capitalized, placeStateWord, placeTitle, wholeAccount } from './consciousness_words.js';
 import { fmt, tr, tx } from './i18n.js';
 import { canonicalServerId, serverIdentity, settingFlagOn } from './mcp_header_fields.js';
 import { mendLine, seenOf } from './mcp_mend.js';
@@ -41,15 +41,16 @@ export const statusPairs = (status, token) => !(typeof status?.server_list_token
 const isEntry = (entry) => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry);
 
 /** The saved servers as parts, one for each ID, in the order of the list. Entries that share an ID and entries without one
- *  have no switch here (`lock`): their own page corrects them. */
+ *  have no switch here (`lock`): their own page corrects them. While the document is not read, the status names the servers:
+ *  they are seen and not pressed, for which saved server a press would mean is not known. */
 function serverParts(saved, status) {
     const parts = new Map();
-    for (const entry of saved ? list(saved) : list(status?.servers)) {  // an unread document: what the status names
+    for (const entry of saved ? list(saved) : list(status?.servers)) {
         const id = isEntry(entry) ? canonicalServerId(serverIdentity(entry)) : '', on = isEntry(entry) && settingFlagOn(entry.enabled);
         const known = parts.get(id);
         if (known) { Object.assign(known, { on: known.on || on, lock: 'shared' }); continue; }
-        parts.set(id, { kind: 'server', id, name: String((id && entry.name) || id), owner: String((isEntry(entry) && entry.skill) || ''),
-            destination: isEntry(entry) ? entry.destination : '', on, lock: id && !(entry.configured_count > 1) ? '' : 'shared', path: id ? mcpServerPath(id) : 'tools' });
+        parts.set(id, { kind: 'server', id, name: String((id && (entry.name || entry.label)) || id), owner: String((isEntry(entry) && entry.skill) || ''),
+            destination: isEntry(entry) ? entry.destination : '', on, lock: !saved ? 'unread' : id && !(entry.configured_count > 1) ? '' : 'shared', path: id ? mcpServerPath(id) : 'tools' });
     }
     return [...parts.values()];
 }
@@ -67,12 +68,12 @@ function readServer(part, status, label) {
 // What a row waits for, the worst first. `stopped` and `ended` worked before; `first` is a sign-in that never was.
 const WORST = ['stopped', 'ended', 'access', 'needs', 'first'];
 
-function movesOf(row, status) {
+function movesOf(row, status, signInKnown) {
     const servers = row.parts.filter((part) => part.kind === 'server' && part.on && part.move).map((part) => ({ part, move: part.move,
         kind: part.move.stopped ? 'stopped' : signInView(part.row, { envelope: status, enabled: true })?.state === 'more_access' ? 'access' : 'first' }));
     const accounts = row.services.flatMap((service) => {
         const part = row.parts.find((each) => each.kind === 'skill' && each.name === service.skill);
-        if (!part?.on || service.admission) return [];  // nothing to sign in to until the skill may act
+        if (!signInKnown || !part?.on || service.admission) return [];  // nothing to sign in to until the skill may act
         return list(service.accounts).map((account) => ({ part, service, account, view: accountState(service, account) }))
             .filter(({ view }) => view.needs).map((need) => ({ ...need, kind: need.view.tone === 'danger' ? 'ended' : 'access' }));
     });
@@ -80,9 +81,10 @@ function movesOf(row, status) {
     return [...servers, ...accounts, ...skills];
 }
 
-/** The first step of a service that is on and has nothing working yet: the sign-in its skill declares, the choice of its
- *  first chat, or a server's own first sign-in; null once anything of it works, and while something stands in the way. */
-function firstStep(row, places) {
+/** The first step of a service that is on and has nothing working yet: the sign-in its skill declares (one it cannot work
+ *  without is owed whatever other accounts there are), the choice of its first chat, or a server's own first sign-in; null
+ *  once anything of it works, and while something stands in the way. */
+function firstStep(row, places, signInKnown) {
     if (!row.on || row.places.length || row.moves.some(({ kind }) => kind !== 'first')) return null;
     if (row.parts.some((part) => (part.kind === 'server' ? part.answers : part.on && bridges(part.skill)))) return null;
     const [server] = row.moves;
@@ -90,10 +92,10 @@ function firstStep(row, places) {
     const on = new Set(row.parts.filter((part) => part.kind === 'skill' && part.on).map((part) => part.name));
     const connector = row.connectors.find((each) => on.has(each.connector) && !isOwnerBotPair(each));
     if (row.group === 'talk' && !places) return null;  // unread: whether it has a chat is not known
-    if (!row.services.some((service) => list(service.accounts).length)) {
-        const service = row.services.find((each) => on.has(each.skill) && !each.admission);
-        if (service) return { act: 'sign-in', skill: service.skill, service: service.service };
-    }
+    if (row.services.length && !signInKnown) return null;
+    const bare = row.services.filter((each) => on.has(each.skill) && !each.admission && !list(each.accounts).length);
+    const service = bare.find((each) => each.optional === false) || (row.services.some((each) => list(each.accounts).length) ? null : bare[0]);
+    if (service) return { act: 'sign-in', skill: service.skill, service: service.service };
     return connector && connector.readiness?.tone === 'ok' ? { act: 'place', connector } : null;
 }
 
@@ -117,8 +119,9 @@ const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 
  * Every service as one row, by its group and its name. `facts` holds what was read; a fact that was not (`null`, undefined)
  * leaves its words out and offers no step from its absence: `skills` (the installed listing's rows), `servers` (the saved
  * `MCP_SERVERS`) with `token`, its revision, `status` (`GET /api/mcp/status`), `signIn` (`GET /api/sign-in/status`), `places`
- * (`readPlaces`), and `look(skill)`, what its card knows of it: `needs`, whether it waits for the owner, and `lock`, why its
- * switch does not move.
+ * (`readPlaces`), and `look(skill)`, what its card knows of it: `needs`, whether it waits for the owner, `lock`, why its
+ * switch does not move, and `busy`, the words of its job under way. Sign-ins that could not be read again (`stale`) keep their
+ * accounts and ask for nothing.
  *
  * A row: `name`, `icon`, `group` (talk, host, work), `path` (its page), `parts` (each `{ kind, on, lock }` with its own facts),
  * `services` (its skills' sign-ins), `connectors`, `places`, `on` (one part on, or nothing here to switch), `moves` (what it
@@ -136,8 +139,9 @@ export function serviceRows({ skills, servers, token = '', status, signIn, place
     }
     for (const part of serverParts(servers, status)) {
         const named = serviceNamed(part.destination);
-        // A binding wins over the server's own word; the skill it is bound to may be gone, and then the server stands alone.
-        (home.get(part.owner) || (named ? service(named) : add(part.name || tx('An MCP server')))).parts.push(part);
+        // A binding wins over the server's own word, which speaks once that skill is gone, not while the skills are unread.
+        const speaks = named && (!part.owner || Array.isArray(skills));
+        (home.get(part.owner) || (speaks ? service(named) : add(part.name || tx('An MCP server')))).parts.push(part);
     }
     for (const place of list(places?.places)) {
         if (place.connector === 'ouroboros') continue;  // another Ouroboros of the owner's: Circles has a block for them
@@ -146,7 +150,7 @@ export function serviceRows({ skills, servers, token = '', status, signIn, place
     }
     for (const connector of list(places?.connectors)) home.get(connector.connector)?.connectors.push(connector);
     for (const each of list(signIn?.services)) home.get(each.skill)?.services.push(each);
-    const kept = rows.filter((row) => (row.group = groupOf(row))), read = status && statusPairs(status, token) ? status : null;
+    const kept = rows.filter((row) => (row.group = groupOf(row))), read = status && statusPairs(status, token) ? status : null, signInKnown = !signIn?.stale;
     for (const row of kept) {
         const own = row.parts.filter((part) => part.kind === 'server');
         for (const part of own) readServer(part, read, own.length === 1 ? row.name : part.name);  // a service's one server goes by its name
@@ -155,8 +159,8 @@ export function serviceRows({ skills, servers, token = '', status, signIn, place
         row.icon = [...row.parts.map((part) => part.skill?.icon), ...row.connectors.map((each) => each.icon), ...row.places.map((each) => each.icon)]
             .find((icon) => icon && Object.keys(icon).length) || null;
         row.on = !row.parts.length || row.parts.some((part) => part.on);
-        row.moves = movesOf(row, read).sort((a, b) => WORST.indexOf(a.kind) - WORST.indexOf(b.kind));
-        row.connect = firstStep(row, places);
+        row.moves = movesOf(row, read, signInKnown).sort((a, b) => WORST.indexOf(a.kind) - WORST.indexOf(b.kind));
+        row.connect = firstStep(row, places, signInKnown);
     }
     // One that still has to be connected stands after those that are.
     return kept.sort((a, b) => GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group) || Boolean(a.connect) - Boolean(b.connect) || byName(a, b));
@@ -171,29 +175,42 @@ export function rowOf(rows, path) {
     return rows.find((row) => row.parts.some(named) || (kind === 'skill' && row.connector === name)) || null;
 }
 
-// A connector that hears direct messages talks in chats; any other works in places.
-const talks = (row) => [...row.connectors, ...row.places].flatMap((each) => list(each.facts)).some((fact) => (fact?.id ?? fact) === 'direct_message');
-const chatsLabel = (row) => (talks(row) ? count(row.places.length, '{n} chat', '{n} chats') : count(row.places.length, '{n} place', '{n} places'));
+// A paused chat is not talked in. A connector that hears direct messages talks in chats, a whole account of it is no one chat;
+// any other works in places.
+const unpaused = (row) => row.places.filter((place) => place.state !== 'paused');
+const talks = (row) => [...row.connectors, ...row.places].flatMap((each) => list(each.facts)).some((fact) => (fact?.id ?? fact) === 'direct_message') && !unpaused(row).some(wholeAccount);
+function chatsLabel(row) {
+    const n = unpaused(row).length;
+    if (!n) return capitalized(tr('places.state.paused', placeStateWord('paused')));
+    return talks(row) ? count(n, '{n} chat', '{n} chats') : count(n, '{n} place', '{n} places');
+}
 
 /** Why all the chats of a row that are not paused are quiet now, in the host's words (a spent allowance, a Panic), where it is one
- *  cause for them all; '' where they are not, or each has its own. */
+ *  cause for them all; '' where they are not, or each has its own. The head of the page says it, whatever else it says. */
 export function quietWords(row) {
-    const causes = new Set(row.places.filter((place) => place.state !== 'paused').map((place) => place.quiet?.word || ''));
+    const causes = new Set(unpaused(row).map((place) => place.quiet?.word || ''));
     const [cause] = causes;
     return causes.size === 1 && cause ? tx(cause, cause) : '';
 }
 
-/** What a service does now, for the head of its page: that it is off or partly off, where it talks, or the fact its row says.
- *  What it waits for stands in lines of its own there. */
+/** What a service does now, for the head of its page: that it is off or partly off, where it talks, or the fact its row says;
+ *  then why all of its chats are quiet, and the first of its skills that needs the owner. What stopped stands in lines of its
+ *  own there. */
 export function stateWords(row) {
     if (!row.on) return tx('Switched off');
-    if (row.parts.some((part) => !part.on)) return tx('Partly on');
-    if (row.connect) return tx('Nothing connected yet');
-    if (row.moves.length) return tx('On');
-    const { text } = rowWords(row);
-    if (!row.places.length || text !== chatsLabel(row)) return text || tx('On');
-    return [fmt(talks(row) ? 'Talks in {chats}' : 'Works in {chats}', { chats: text }), quietWords(row)].filter(Boolean).join(' · ');
+    const does = () => {
+        if (row.parts.some((part) => !part.on)) return tx('Partly on');
+        if (row.connect) return tx('Nothing connected yet');
+        if (row.moves.length) return tx('On');
+        const { text } = rowWords(row);
+        if (!unpaused(row).length || text !== chatsLabel(row)) return text || tx('On');
+        return fmt(talks(row) ? 'Talks in {chats}' : 'Works in {chats}', { chats: text });
+    };
+    const needing = needsOwner(row);
+    return [does(), quietWords(row), needing && fmt('{name} needs you', { name: needing.title })].filter(Boolean).join(' · ');
 }
+/** The first skill of a service that waits for the owner: its card says what for. */
+export const needsOwner = (row) => row.moves.find(({ kind }) => kind === 'needs')?.part;
 
 const WAITS = { stopped: 'Stopped', ended: 'Sign-in ended', access: 'Needs more access', needs: 'Needs you', first: 'Needs sign-in' };
 
@@ -208,17 +225,19 @@ export function rowWords(row) {
     if (row.connect) return say('');
     const off = row.parts.find((part) => !part.on);
     if (off) return say(tx(off.kind === 'server' ? 'Server off' : 'Skill off'));
-    // Chats whose connector was removed say so themselves; no part is left that could.
-    const idle = (row.parts.length ? row.connectors : row.places).find((each) => each.readiness && each.readiness.tone !== 'ok' && !isOwnerBotPair(each));
+    // A connector that does not run; the owner's own bot only where a chat goes through it. Chats whose connector was removed
+    // say so themselves: no part is left that could.
+    const used = (each) => !isOwnerBotPair(each) || unpaused(row).some(isOwnerBotPair);
+    const idle = (row.parts.length ? row.connectors.filter(used) : row.places).find((each) => each.readiness && each.readiness.tone !== 'ok');
     if (idle) return say(tx(idle.readiness.text, `places.readiness.${idle.readiness.text}`));
     if (row.places.length) return say(chatsLabel(row));
     const servers = row.parts.filter((part) => part.kind === 'server');
     const pitch = row.parts.map((part) => part.skill?.catalog_pitch).find(Boolean);
     if (pitch) return say(tx(pitch));
     if (servers.some((part) => part.answers)) return say(count(servers.reduce((sum, part) => sum + (part.tools || 0), 0), '{n} tool', '{n} tools'));
-    const accounts = row.services.flatMap((service) => list(service.accounts)).map((account) => String(account.label || account.subject || account.key || ''));
-    const names = [...new Set(accounts)];
-    return say(names.length > 1 ? count(names.length, '{n} account', '{n} accounts') : names[0] || '');
+    // One account of one provider is one, whichever of the service's skills holds it; two may carry one label.
+    const accounts = new Map(row.services.flatMap((service) => list(service.accounts).map((account) => [`${service.service} ${account.key}`, String(account.label || account.subject || account.key || '')])));
+    return say(accounts.size > 1 ? count(accounts.size, '{n} account', '{n} accounts') : [...accounts.values()][0] || '');
 }
 
 /**
@@ -235,7 +254,8 @@ export function breakLines(rows, { mends = new Map(), status = null, token = '' 
             if (part.kind !== 'server' || !part.on || !part.row) continue;
             const line = mendLine(part.move, mends.get(part.id), seenOf(token, part.row, status), { name: part.label });
             const kind = row.moves.find((need) => need.part === part)?.kind || 'stopped';
-            if (line && kind !== 'first') lines.push({ key: `server:${part.id}`, kind, row, part, ...line, tone: line.tone || 'warn' });
+            if (!line || kind === 'first') continue;
+            lines.push({ key: `server:${part.id}`, kind, row, part, ...line, tone: line.tone || 'warn', ...(part.lock === 'unread' && line.act === 'reconnect' && { act: '' }) });
         }
         for (const { kind, part, service, account, view } of row.moves.filter((need) => need.account)) {
             lines.push({ key: `account:${part.name}:${service.service}:${account.key}`, kind, row, part, service, account,
@@ -246,10 +266,12 @@ export function breakLines(rows, { mends = new Map(), status = null, token = '' 
     return lines.sort((a, b) => WORST.indexOf(a.kind) - WORST.indexOf(b.kind));
 }
 
+const inRows = (rows) => new Set(rows.flatMap((row) => row.parts.filter((part) => part.kind === 'skill').map((part) => part.name)));
+
 /** The installed skills as the sheet's last group counts them, every one of them, as their page does: how many are on and how
  *  many are off, and the first few of each by name, those that have no row of their own. */
 export function skillCounts(skills, rows = [], few = 3) {
-    const shown = new Set(rows.flatMap((row) => row.parts.filter((part) => part.kind === 'skill').map((part) => part.name)));
+    const shown = inRows(rows);
     const side = (on) => {
         const all = list(skills).filter((skill) => (skill.enabled === true) === on);
         return { n: all.length, names: all.filter((skill) => !shown.has(skill.name)).slice(0, few).map(skillTitle) };
@@ -263,7 +285,7 @@ export function findConnections(query, { rows = [], places = null, skills = [] }
     const best = (items, names) => items.map((item) => ({ item, names: names(item).filter(Boolean).map(String) }))
         .map(({ item, names: all }) => ({ item, rank: nameMatch(query, all), name: all[0] || '' })).filter(({ rank }) => rank < 3)
         .sort((a, b) => a.rank - b.rank || byName(a, b)).map(({ item }) => item);
-    const shown = new Set(rows.flatMap((row) => row.parts.filter((part) => part.kind === 'skill').map((part) => part.name)));
+    const shown = inRows(rows);
     return {
         rows: best(rows, (row) => [row.name, ...row.parts.flatMap((part) => (part.kind === 'skill' ? skillNames(part.skill) : [part.name, part.id])),
             ...row.services.flatMap((service) => [service.label, ...list(service.accounts).map((account) => account.label)])]),
