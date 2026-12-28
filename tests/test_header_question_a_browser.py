@@ -787,7 +787,7 @@ def test_the_skill_pages_and_their_toolbar_survive_a_narrow_content_column(engin
         assert page.locator('#page-settings [data-settings-open="extensions"]').get_attribute('aria-current') == 'page'
         assert page.evaluate('document.scrollingElement.scrollWidth <= innerWidth')
         # The page column keeps one Back, its name and the toolbar, above and below 40rem: a round Back for the page under
-        # it; a return to another place names it (owner 27.11.2026), `‹ Costs`, before the page's own name, on one line.
+        # it; a return to another place names it (owner 27.11.2026), `‹ Dashboard › Costs`, before the page's own name, on one line.
         for column in (568, 733):
             page.set_viewport_size({'width': column + 152, 'height': 801})  # the window and the app beside it
             for jump in (False, True):
@@ -801,10 +801,10 @@ def test_the_skill_pages_and_their_toolbar_survive_a_narrow_content_column(engin
                 page.locator('#page-settings [data-settings-home]').wait_for(state='visible' if column >= 640 else 'hidden')
                 page.locator('#skills-pane-installed').wait_for(state='visible')
                 assert lead.get_attribute('aria-label') == lead.get_attribute('title') == ('Back to Dashboard › Costs' if jump else 'Back to Extensions')
-                named = lead.evaluate("""n => ({words: n.querySelector('.shell-back-label')?.innerText.trim() || '',
+                named = lead.evaluate("""n => ({words: [...n.querySelectorAll('.shell-back-label > span')].map((part) => part.innerText).join(' › '),
                     wide: n.offsetWidth > n.offsetHeight, name: n.closest('.section-lead-page')
                         .querySelector('[data-settings-lead-name]').getBoundingClientRect().width})""")
-                assert named['wide'] == jump and (not jump or named['words'] == 'Costs') and named['name'] > 1, (column, jump, named)
+                assert named['wide'] == jump and (not jump or named['words'] == 'Dashboard › Costs') and named['name'] > 1, (column, jump, named)
                 assert page.locator('#page-settings [data-shell-back]:visible').count() == 1
                 for selector in ('#skills-update-all', '#skills-refresh'):
                     button = page.locator(selector)
