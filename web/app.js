@@ -209,7 +209,7 @@ let activitySocketDisconnected = false;
 const navToggleNames = new WeakMap();  // each ☰'s last written name (paintNavToggles)
 const MAIN_ROW_TITLE = pageById('chat').hint;  // the card's own tooltip (pages.js), under what its dot adds
 let mainRowTitle = MAIN_ROW_TITLE;  // the tooltip last written on Ouroboros's card (paintMainRow)
-let shownProjectId = null;  // the Project the last navigation sync showed, so a close is told from no change
+let shownProjectId = null, syncs = 0;  // the Project the last navigation sync showed, so a close is told from no change
 let focusedProjectRow = null;
 document.addEventListener('focusin', (event) => {
     focusedProjectRow = event.target.closest?.('[data-nav-project-id]') ? event.target : null;
@@ -446,7 +446,7 @@ function syncSidebarInert() {
 
 function syncNavigationState(resample = false) {
     const focused = document.activeElement; // before a closing layer hides or restores its focus
-    const activeProjectId = navState.activeProjectId;
+    const activeProjectId = navState.activeProjectId, turn = ++syncs;
     syncMainLifetime();
     syncProjectLifetime();
     coverRooms();
@@ -530,9 +530,9 @@ function syncNavigationState(resample = false) {
             }, focus: focusProjectRoom });
     }, { inertAfter: placeOpen ? placeWindow.arrived() : leaving || uncovering ? Promise.all([settled, exit, uncovering])
         : isStackLayout() ? settled : covers ? arrived : null });
-    // The layer's inert release is registered first. A delayed read behind the drawer keeps its notice pending.
+    // The inert release is registered first, the last sync's (layers.js): it alone uncovers. A read behind the drawer keeps its notice.
     Promise.all([settled, exit, uncovering]).then(() => {
-        if (navState.mobileDrawerOpen || placeWindow.covers()) return;
+        if (turn !== syncs || navState.mobileDrawerOpen || placeWindow.covers()) return;
         syncSidebarInert();
         coverRooms();
         const room = shownRoom(), selected = room?.keptRanges || roomCoversMain() ? room : mainChat;

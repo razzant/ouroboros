@@ -25,7 +25,7 @@ test('each navigation tells the rooms on screen what covers them, and which of t
         // The rest of the same sync, not asked about here.
         shellMotion: { syncRoom: () => false, settled: () => null }, layers: { batch() {} }, projectsNav: { markPinGroup() {} },
         isStackLayout: () => false, syncDrawerScrim() {}, syncSidebarInert() {}, updateUnreadBadge() {}, shownRoom: () => null,
-        focusAfterProjectClosed() {}, primarySidebar: null, projectPanel: null, shownProjectId: null, fading: false, sheet: false });
+        focusAfterProjectClosed() {}, primarySidebar: null, projectPanel: null, shownProjectId: null, syncs: 0, fading: false, sheet: false });
     const placeOpen = () => context.state.activePage !== 'chat';
     vm.runInContext(['syncNavigationState', 'syncMainLifetime', 'syncProjectLifetime', 'roomsOnScreen', 'underProject', 'covered', 'mayLive',
         'coverRooms'].map(lift).join('\n'), context);
@@ -75,11 +75,33 @@ test('what came to a living Main under a window is met once as the window has go
             rooms: { exits: () => [], rememberSelection() {}, restoreSelection() {} }, isStackLayout: () => false, syncMainLifetime() {}, syncProjectLifetime() {}, coverRooms() {},
             syncDrawerScrim() {}, syncSidebarInert() {}, updateUnreadBadge() {}, shownRoom: () => (project ? nova : mainChat), focusAfterProjectClosed() {},
             primarySidebar: null, projectPanel: null });
-        vm.runInContext(`let shownProjectId = null, mainOpening = ${opening}; globalThis.opening = () => mainOpening;\n${lift('syncNavigationState')}`, context);
+        vm.runInContext(`let shownProjectId = null, syncs = 0, mainOpening = ${opening}; globalThis.opening = () => mainOpening;\n${lift('syncNavigationState')}`, context);
         context.syncNavigationState();
         await new Promise((done) => setImmediate(done));
         assert.deepEqual([how, context.opening()], [entered, stillOpening], what);
     }
+});
+
+// A door into a conversation syncs twice while its place folds away: the way back to the room, then the jump in it. The second
+// commit supersedes the first one's inert release (layers.js), and a focus asked for before that release lands nowhere.
+test('a room is uncovered once, by the last navigation on the way, after the inert it lay under is released', async () => {
+    let gone; const out = new Promise((done) => { gone = done; }), said = [];
+    const mainChat = { id: 'main', page: { dataset: {} } };
+    const context = vm.createContext({ state: { activePage: 'chat' }, navState: {}, mainChat, projectInstances: new Map(), mainUnreadCount: () => 0, roomCoversMain: () => false,
+        placeWindow: { isOpen: () => false, covers: () => false, asSheet: () => true, gone: () => out, arrived: () => null, giveBack: () => (said.push('focus'), false) },
+        document: { hidden: false, body: { classList: { toggle() {} } }, querySelectorAll: () => [] },
+        shellMotion: { syncRoom: () => false, settled: () => null, afterExposure() {} }, projectsNav: { markPinGroup() {} },
+        layers: { batch(_, { inertAfter }) { const mine = this.last = {}; void inertAfter.then(() => { if (this.last === mine) said.push('released'); }); } },
+        rooms: { exits: () => [], rememberSelection() {}, restoreSelection() {} }, isStackLayout: () => true, syncMainLifetime() {}, syncProjectLifetime() {},
+        coverRooms: () => said.push('uncovered'), syncDrawerScrim() {}, syncSidebarInert() {}, updateUnreadBadge() {}, shownRoom: () => mainChat,
+        focusAfterProjectClosed() {}, primarySidebar: null, projectPanel: null });
+    vm.runInContext(`let shownProjectId = null, syncs = 0, mainOpening = false;\n${lift('syncNavigationState')}`, context);
+    context.syncNavigationState();
+    context.syncNavigationState();
+    said.length = 0;  // each sync says it once at its own start, when the window covers still
+    gone();
+    await new Promise((done) => setImmediate(done));
+    assert.deepEqual(said, ['released', 'uncovered', 'focus']);
 });
 
 test('a room under setup earns no read, and the shell is asked of the cover it has to give the read back for', () => {
