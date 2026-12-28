@@ -481,6 +481,8 @@ test('which limit rules is said by the state alone; the settings read fills the 
     const state = page.routes.get('/api/state');
     page.routes.set('/api/state', response({}, 503));
     await page.poll();
+    page.handle.showLevel('breakdown');  // the saved sum makes the page of two levels; the totals are read on the second
+    await settle();
     assert.deepEqual([page.lead(), page.fold()], [NOBODY_KNOWS, ['All time', 'Spent']]);
     page.routes.set('/api/state', state);
     await page.poll();

@@ -459,6 +459,125 @@ test('a limit another window moved reaches the number, an open field once it is 
     assert.deepEqual([page.now(MONTH).textContent, page.server.posts], ['$60,000', []]);
 });
 
+test('Full breakdown closes the sheet and the editor and nothing else: the receipt, a refused text and the month turned to stay on both levels', async (t) => {
+    const page = await costsPage(t, { days: { ...december(), '2026-11-03': { usd: 5480 } } }), card = page.mount.querySelector('.costs-budget');
+    const twin = (key) => plain(card.querySelector(`#setting-${key}-result`).textContent);
+    const undo = async (view, key) => { await view.fire('click', { target: view.querySelector(`[data-setting-row="${key}"]`).querySelector('[data-setting-undo]') }); await settle(); };
+    for (const [key, sum, was] of [[MONTH, '45000', 40000], [MIND, '500', 300]]) {
+        await page.type(key, sum);
+        await page.leaveField(key);
+        page.handle.showLevel('breakdown');
+        await settle();
+        assert.deepEqual([twin(key), page.said(key)], [`Saved · was ${was} · Undo`, `Saved · was ${was} · Undo`]);
+        await undo(card, key);
+        assert.deepEqual([page.server.posts.at(-1)[key], page.now(key).textContent], [was, `$${was.toLocaleString('en-US')}`], 'the Undo beside those words is no dead button');
+        page.handle.showLevel('month');
+        await settle();
+        assert.equal(page.said(key), twin(key));
+    }
+    // A sum refused on Full breakdown is said on the month too, beside the limit in force and never as it.
+    const field = card.querySelector(`#setting-${MONTH}`);
+    page.handle.showLevel('breakdown');
+    field.value = '0';
+    await card.fire('input', { target: field });
+    await card.fire('change', { target: field });
+    page.handle.showLevel('month');
+    await settle();
+    assert.deepEqual([page.now(MONTH).textContent, page.said(MONTH)], ['$40,000', 'Not saved. Enter a number, 0.01 or more.']);
+    await page.press(page.now(MONTH));
+    assert.equal(page.field(MONTH).value, '0', 'the text is in its editor');
+    await page.key(page.field(MONTH), 'Escape');
+    assert.deepEqual([page.now(MONTH).hidden, page.said(MONTH), twin(MONTH)], [false, '', '']);
+    // The month turned to stays, its sheet and an open field do not.
+    await page.press(page.turns[0]);
+    await page.press(page.day(3));
+    assert.ok(page.sheet());
+    page.handle.showLevel('breakdown');
+    assert.equal(page.sheet(), null);
+    page.handle.showLevel('month');
+    await settle();
+    assert.deepEqual([page.text('[data-costs-name]'), page.words(3)], ['November', '$5,480']);
+    // All of it ends with the visit to Costs, on both copies of a row.
+    await page.press(page.turns[1]);
+    await page.type(MONTH, '45000');
+    await page.leaveField(MONTH);
+    await page.press(page.turns[0]);
+    await page.close();
+    await page.open();
+    assert.deepEqual([page.said(MONTH), twin(MONTH), page.text('[data-costs-name]')], ['', '', 'December']);
+});
+
+test('a return from a work\'s chat brings the month and the pressed day back, and a visit of its own begins on the running month', async (t) => {
+    const page = await costsPage(t, { days: { ...december(), '2026-11-03': { usd: 5480 } } });
+    await page.press(page.turns[0]);
+    const day = page.day(3);
+    await page.press(day);
+    const back = page.handle.capture();  // the shell keeps the place as the work's door is pressed
+    await page.close();
+    // The way back shows the kept page first, then puts the place back, in one transition.
+    page.state.activePage = 'dashboard';
+    page.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'dashboard' } }));
+    back();
+    assert.deepEqual([page.text('[data-costs-name]'), page.day(3) === day], ['November', true], 'the day pressed is the same button, for the focus to return to');
+    const asked = page.asked().length;
+    await settle();
+    assert.deepEqual([page.text('[data-costs-name]'), page.asked().slice(asked)], ['November', [`${VIEW}&month=2026-11`]]);
+    await page.close();
+    await page.open();
+    assert.equal(page.text('[data-costs-name]'), 'December');
+});
+
+test('before the state\'s first word nobody knows whether the page has one level or two: neither scan starts, and a row stays with the keyboard in it', async (t) => {
+    const heavy = (page) => page.calls.filter((url) => url === '/api/cost-breakdown' || /period|project_days|quota/.test(url));
+    await t.test('the page of one level stands and waits; the month comes with the word', async (t) => {
+        const page = await costsPage(t, { read: false });
+        assert.deepEqual([heavy(page), page.asked(), page.full.hidden], [[], [], false]);
+        await page.poll();
+        assert.deepEqual([heavy(page), page.asked(), page.calendar.hidden], [[], [VIEW], false]);
+    });
+    await t.test('a row a link asked for is on Full breakdown from the first, and the word moves nothing', async (t) => {
+        const page = await costsPage(t, { read: false }), field = page.mount.querySelector(`#setting-${MIND}`);
+        page.handle.showLevel('breakdown');
+        field.focus();
+        field.value = '2';
+        await page.mount.querySelector('.costs-budget').fire('input', { target: field });
+        let hidden = 0;
+        Object.defineProperty(page.full, 'hidden', { get: () => false, set(value) { if (value) hidden += 1; } });
+        await page.poll();
+        assert.deepEqual([page.document.activeElement === field, field.value, hidden, page.handle.level(), page.handle.hasLevels()], [true, '2', 0, 'breakdown', true]);
+        assert.ok(heavy(page).length, 'and what it alone shows is read now');
+    });
+    await t.test('one level: the row was on the page itself, and a limit set later opens the month', async (t) => {
+        const page = await costsPage(t, { read: false, limit: null });
+        page.handle.showLevel('breakdown');
+        await page.poll();
+        assert.deepEqual([page.handle.level(), page.handle.hasLevels(), heavy(page).length > 0], ['month', false, true]);
+    });
+    await t.test('no state came: the full page, as it is without a limit; a retired state is no failure, for its read is on its way', async (t) => {
+        const page = await costsPage(t, { read: false, limit: null });
+        page.snapshots.retire();
+        await settle();
+        assert.deepEqual(heavy(page), []);
+        page.server.down.add('state');
+        await page.poll();
+        assert.deepEqual([page.full.hidden, heavy(page).length > 0], [false, true]);
+    });
+});
+
+test('a page kept on Full breakdown that a door turns to the month reads the month alone, once', async (t) => {
+    const page = await costsPage(t);
+    page.handle.showLevel('breakdown');
+    await settle();
+    await page.close();
+    const from = page.calls.length;
+    // The head's budget: the window announces the page it kept, then its door names Costs itself, in one transition.
+    page.state.activePage = 'dashboard';
+    page.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'dashboard' } }));
+    page.handle.showLevel('month');
+    await page.show();
+    assert.deepEqual(page.calls.slice(from).sort(), ['/api/settings', VIEW].sort());
+});
+
 test('leaving the page ends its read, closes a field and comes back to the running month', async (t) => {
     const page = await costsPage(t);
     let signal;

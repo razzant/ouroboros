@@ -18,7 +18,7 @@ import { isCoarsePointer, isStackLayout } from './layout.js';
 import { DATE_SPACE, datesIn, optionalFiniteNumber, overLimit, turnsHere } from './limit_words.js';
 import { openSheet } from './model_sheet.js';
 import { controlIcon, fluentIcon } from './page_icons.js';
-import { bindSettingRows, settingsFailed, settingsSnapshot } from './settings_controls.js';
+import { bindSettingRows, rowRefused, settingsFailed, settingsSnapshot } from './settings_controls.js';
 import { rowById } from './settings_rows.js';
 import { formatLimitUsd, limitUsdParts, number, plural } from './storage_format.js';
 import { openTask } from './task_reference.js';
@@ -211,10 +211,11 @@ const readView = async (query, signal) => (await apiFetch(`/api/cost-breakdown?$
 
 /**
  * Draws the page into `host` (one level of costs.js). `onFull(opener)` opens Full breakdown, `onAgain()` reads again what of
- * the page's other facts failed. Answers `{ paint, show, heed, leave, focusLimit, lifted, destroy }`: `paint(word)` takes the
- * state's month (`facts`) and Consciousness (`snapshot`, `room`) and says the page again; `show()` reads the days, the page being
- * shown; `heed()` asks for them once more when the state's word finds another day begun; `leave()` ends what is out, closes the sheet
- * and the fields and comes back to the running month.
+ * the page's other facts failed. Answers `{ paint, show, heed, close, leave, capture, focusLimit, lifted, destroy }`: `paint(word)`
+ * takes the state's month (`facts`) and Consciousness (`snapshot`, `room`) and says the page again; `show()` reads the days, the page
+ * being shown; `heed()` asks for them once more when the state's word finds another day begun; `close()` closes the sheet and the
+ * fields, for Full breakdown; `leave()` ends the visit to Costs: its receipts, its read and, unless a return brings it back
+ * (`capture()` answers what does), the month turned to.
  */
 export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, read = readView } = {}) {
     host.innerHTML = PAGE;
@@ -224,6 +225,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     const [back, on] = host.querySelectorAll('[data-costs-turn]');
     let word = { facts: null, snapshot: null, room: '' };
     let chosen = '';          // the month turned to, '' for the running one
+    let left = false;         // Costs was left since: its next visit begins on the running month
     // What is known of a month by its key: `view` its last answer, null for none; `failed` that a later read brought none; `on`
     // the day it was asked for on, by this device's clock or the server's, whichever is later.
     const known = new Map();
@@ -243,7 +245,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     /* The two numbers. A field is open while it is typed in or holds a refused text, else its number stands: the limit in force
        by the same word as the amount beside it. What was typed and is not confirmed stays in the field and in the row's line. */
     const rows = [MONTH_KEY, MIND_KEY].map((key) => { const row = rowById(key); return { ...row, control: { ...row.control, blankKeeps: true } }; });
-    const refused = new Set();
+    const refused = (node) => rowRefused(node.dataset.settingRow);
     let lifting = false;  // Remove was pressed: what its field held is no sum to save any more
     const pieces = (node) => ({ now: node.querySelector('[data-costs-number]'), field: node.querySelector('[data-costs-field]'),
         input: node.querySelector('[data-setting-control]'), lift: node.querySelector('[data-costs-lift]') });
@@ -268,12 +270,10 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     const nodeOf = (event) => event.target?.closest?.('[data-setting-row]');
     const inField = (event) => Boolean(event.target?.matches?.('[data-setting-control]'));
     const limits = bindSettingRows(host, { rows, onPaint: (_settings, _row, node) => sayNumber(node), onTyped(row, outcome) {
-        const node = row.id === MONTH_KEY ? monthNode : mindNode;
-        if (outcome?.state !== 'refused') { refused.delete(node); return; }
-        refused.add(node);  // the text stands in its field again, with why it was not saved beside it
-        turnField(node, true);
+        // The text stands in its field again, with why it was not saved beside it.
+        if (outcome?.state === 'refused') turnField(row.id === MONTH_KEY ? monthNode : mindNode, true);
     } });
-    host.addEventListener('input', (event) => { if (inField(event)) { refused.delete(nodeOf(event)); lifting = false; } });
+    host.addEventListener('input', (event) => { if (inField(event)) lifting = false; });
     monthNode.addEventListener('change', (event) => { if (lifting) event.stopPropagation(); });  // before the rows hear it
     function closeField(node) {
         const { now } = pieces(node);
@@ -286,11 +286,10 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         if (!inField(event) || event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
         const node = nodeOf(event);
         event.preventDefault();
-        if (event.key === 'Escape') refused.delete(node);
-        if (!refused.has(node)) closeField(node);
+        if (!refused(node)) closeField(node);
     });
     host.addEventListener('focusout', (event) => {
-        if (!inField(event) || refused.has(nodeOf(event))) return;
+        if (!inField(event) || refused(nodeOf(event))) return;
         limits.paint();  // left, a field shows what stands: the limit may have moved elsewhere meanwhile
         turnField(nodeOf(event), false);
     });
@@ -375,6 +374,8 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     }
     /** The page is shown: its month is read anew, another one when it is turned to. A month to come has nothing to ask for. */
     function show() {
+        if (left) chosen = '';
+        left = false;
         for (const key of known.keys()) if (key !== shown()) known.delete(key);
         if (shown() > running()) paint(); else void ask();
     }
@@ -440,24 +441,28 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     host.addEventListener('click', (event) => {
         const hit = (selector) => event.target?.closest?.(selector);
         if (hit('[data-costs-number]')) turnField(nodeOf(event), true);
-        else if (hit('[data-setting-no-limit]')) { refused.delete(monthNode); lifting = true; closeField(monthNode); }
+        else if (hit('[data-setting-no-limit]')) { lifting = true; closeField(monthNode); }
         else if (hit('[data-costs-turn]')) turn(Number(hit('[data-costs-turn]').dataset.costsTurn));
         else if (hit('[data-costs-again]')) { onAgain(); if (known.get(shown())?.failed) void ask(); }
         else if (hit('[data-day]')) openDay(hit('[data-day]').dataset.day, hit('[data-day]'));
         else if (hit('[data-costs-full]')) onFull(hit('[data-costs-full]'));
     });
 
+    function close() {
+        [monthNode, mindNode].forEach((node) => turnField(node, false));
+        sheet?.close({ focus: false });
+    }
     function leave() {
         limits.leave();
-        refused.clear();
-        [monthNode, mindNode].forEach((node) => turnField(node, false));
+        close();
         out?.abort();
         out = null;
-        sheet?.close({ focus: false });
-        chosen = '';
+        left = true;
     }
+    // A work's chat comes back to the month and the day it was opened from: the day is still drawn, so it has its focus again.
+    const capture = () => { const month = chosen; return () => { chosen = month; left = false; paint(); }; };
     paint();
     // `lifted`: Remove was the last thing done here; an engine may have let the focus go with its field by then.
-    return { paint, show, heed, leave, lifted: () => lifting, focusLimit: () => pieces(monthNode).now.focus({ preventScroll: true }),
+    return { paint, show, heed, close, leave, capture, lifted: () => lifting, focusLimit: () => pieces(monthNode).now.focus({ preventScroll: true }),
         destroy() { leave(); limits.dispose(); } };
 }

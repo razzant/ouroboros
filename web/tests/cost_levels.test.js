@@ -1,16 +1,20 @@
 // Costs' two levels and the ways between them (cost_levels.js), under the real Dashboard, the real Settings and the real
-// layer stack. The page here is a stand-in that keeps costs.js' word (`hasLevels`, `level`, `showLevel`, `ouro:costs-level`),
-// so what is pinned is who opens which level, what Back closes and what the band says.
+// layer stack. The page here is a stand-in that keeps costs.js' word (`hasLevels`, `decided`, `level`, `showLevel`,
+// `ouro:costs-level`), so what is pinned is who opens which level, what Back closes and what the band says. The last tests put
+// the real page there, beside a server with one ledger: what it reads on each way, and where the keyboard stays.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createCostLevels } from '../modules/cost_levels.js';
+import { createCostLevels, initCostsPage } from '../modules/cost_levels.js';
 import { initDashboard } from '../modules/dashboard.js';
 import { monthAnswer } from '../modules/limit_words.js';
 import { LIVE_LEVEL, mountLivePage } from '../modules/live_pages.js';
 import { initSettings } from '../modules/settings.js';
 import { ROWS } from '../modules/settings_rows.js';
+import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
+import { costsServer, december } from './helpers/costs_page.js';
 import { Stub, settle, world } from './helpers/settings_dom.js';
+import { inZone } from './helpers/time_zone.js';
 
 function costs(t, { month = true, read = true, twoPanes = false } = {}) {
     const w = world(t), { env, state, layers } = w;
@@ -33,12 +37,12 @@ function costs(t, { month = true, read = true, twoPanes = false } = {}) {
     dashboard.setControls('costs', refresh);
     const place = () => (state.activePage === 'settings' ? settings : dashboard).page;
     const page = { two: month, now: 'month', read,
-        hasLevels: () => page.two, level: () => page.now,
+        hasLevels: () => page.two, decided: () => page.read, level: () => page.now, capture: () => () => {},
         showLevel(name) { page.now = name; page.said(); },
         said: () => env.window.dispatchEvent(new CustomEvent('ouro:costs-level', { detail: { level: page.now } })),
         limit(on) { page.read = true; page.two = on; page.said(); } };
     const unmount = mountLivePage('costs', { state, body, control: refresh });
-    const levels = createCostLevels({ costs: page, body, layers, known: () => page.read });
+    const levels = createCostLevels({ costs: page, body, layers });
     t.after(() => {  // with the globals they were mounted with, which the fixture has given back by then
         const kept = { window: globalThis.window, document: globalThis.document };
         Object.assign(globalThis, { window: env.window, document: env.document });
@@ -175,6 +179,92 @@ test('left and shown again, the page stands on the level it was left on; a retur
     assert.equal(w.page.level(), 'month');
     await w.showPage('dashboard', { enter: restore });
     assert.deepEqual([w.page.level(), w.name(), w.layers.has(LIVE_LEVEL)], ['breakdown', 'Full breakdown', true]);
+});
+
+/** The real page under both lists. A hidden section holds no focus and draws no box, as in an engine. */
+async function real(t, { twoPanes = false, read = true, ...ledger } = {}) {
+    inZone(t, 'Europe/Moscow');
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-22T09:00:00Z') });
+    const w = world(t), { env, state, layers } = w, snapshots = createStateSnapshotSequencer(() => {}), server = costsServer(env, { days: { ...december(), '2026-11-03': { usd: 5480 } }, ...ledger });
+    state.dashboardActiveSubtab = 'logs';
+    const poll = async () => { await readStateSnapshot(snapshots, await snapshots.gate()); await settle(); };
+    if (read) await poll();
+    const openDashboardTab = (tab, options = {}) => w.showPage('dashboard', { ...options, enter: () => dashboard.activateTab(tab, options) });
+    const dashboard = initDashboard({ state, layers });
+    const settings = initSettings({ state, layers, ws: { on() {} }, showPage: w.showPage, openDashboardTab, setBeforePageLeave() {} });
+    [dashboard, settings].forEach(({ page }) => { page.getBoundingClientRect = () => ({ width: twoPanes ? 1000 : 390, top: 0, bottom: 800, left: 0, right: 390 }); });
+    const costsPage = initCostsPage({ layers, state, stateSnapshots: snapshots, ws: env.ws, mount: dashboard.page.querySelector('#dashboard-panel-costs'), setControls: dashboard.setControls });
+    t.after(() => {
+        const kept = { window: globalThis.window, document: globalThis.document };
+        Object.assign(globalThis, { window: env.window, document: env.document });
+        try { costsPage.destroy(); dashboard.destroy(); } finally { Object.assign(globalThis, kept); }
+    });
+    const body = dashboard.page.querySelector('#page-costs'), [full, month] = body.querySelectorAll('[data-costs-view]');
+    const away = (node) => { for (let at = node; at; at = at.parentElement) if (at.hidden) return true; return false; };
+    for (const view of [full, month]) {
+        let hidden = view.hidden;
+        Object.defineProperty(view, 'hidden', { get: () => hidden, set(value) {
+            hidden = value;
+            if (value && view.contains(env.document.activeElement)) env.document.activeElement = env.document.body;
+        } });
+        for (const node of view.querySelectorAll('*').concat(view.querySelectorAll('button'), view.querySelectorAll('input'))) node.focus = () => { if (!away(node)) env.document.activeElement = node; };
+    }
+    const heavy = /^\/api\/cost-breakdown$|period|project_days|^\/api\/consciousness$/;
+    const page = { ...w, server, poll, dashboard, settings, openDashboardTab, body, full, month,
+        open: (list, options) => (list === 'Dashboard' ? openDashboardTab('costs', options) : settings.open('costs', options)),
+        heavy: (from = 0) => env.calls.slice(from).filter((url) => heavy.test(url)), days: (from = 0) => env.calls.slice(from).filter((url) => url.includes('view=month')),
+        name: () => month.querySelector('[data-costs-name]').textContent, focused: () => env.document.activeElement,
+        async press(target, view = month) { await view.fire('click', { target }); await settle(); } };
+    return page;
+}
+
+for (const list of ['Dashboard', 'Settings']) for (const twoPanes of [false, true]) {
+    test(`under ${list}, ${twoPanes ? 'two panes' : 'one column'}: a row asked for before the first state keeps the keyboard, and the month is found where it was left`, async (t) => {
+        const w = await real(t, { twoPanes, read: false });
+        await w.open(list, { row: 'OUROBOROS_CONSCIOUSNESS_DAILY_USD' }); await settle();
+        const field = w.full.querySelector('#setting-OUROBOROS_CONSCIOUSNESS_DAILY_USD');
+        assert.deepEqual([w.focused() === field, w.heavy()], [true, []], 'the row stands with its control, and nothing heavy is read yet');
+        field.value = '2';
+        await w.full.querySelector('.costs-budget').fire('input', { target: field });
+        await w.poll();
+        assert.deepEqual([w.focused() === field, field.value, w.month.hidden, w.layers.has(LIVE_LEVEL), w.days()], [true, '2', true, true, []]);
+        assert.ok(w.heavy().includes('/api/cost-breakdown'), 'Full breakdown is where the person is, so it is read');
+        // Back leads to the month; a month turned to is there again after Full breakdown.
+        w.layers.back(); await settle();
+        await w.press(w.month.querySelectorAll('[data-costs-turn]')[0]);
+        await w.press(w.month.querySelector('[data-costs-full]'));
+        assert.equal(w.month.hidden, true);
+        w.layers.back(); await settle();
+        assert.deepEqual([w.month.hidden, w.name()], [false, 'November']);
+    });
+}
+
+test('the head\'s budget opens the month and reads nothing of the breakdown the page was left on; so does a row of either list', async (t) => {
+    const w = await real(t, { twoPanes: true });
+    for (const list of ['Dashboard', 'Settings']) {
+        await w.open(list); await settle();
+        await w.press(w.month.querySelector('[data-costs-full]'));
+        await w.showPage('chat'); await settle();
+        const from = w.env.calls.length;
+        await w.open(list); await settle();
+        assert.deepEqual([w.month.hidden, w.heavy(from), w.days(from).length], [false, [], 1], list);
+        await w.showPage('chat'); await settle();
+    }
+});
+
+test('a return from a work\'s chat brings back the month and the day it was opened from', async (t) => {
+    const w = await real(t, { twoPanes: true });
+    await w.openDashboardTab('costs'); await settle();
+    await w.press(w.month.querySelectorAll('[data-costs-turn]')[0]);
+    const day = w.month.querySelector('[data-day="2026-11-03"]'), { restore } = w.dashboard.capture();
+    await w.showPage('chat'); await settle();
+    await w.showPage('dashboard', { enter: restore });
+    assert.deepEqual([w.name(), w.month.contains(day)], ['November', true], 'the same button, for the way back to give it the focus');
+    await settle();
+    assert.equal(w.name(), 'November');
+    await w.showPage('chat'); await settle();
+    await w.openDashboardTab('costs'); await settle();
+    assert.equal(w.name(), 'December', 'a visit of its own begins on the running month');
 });
 
 test('the Costs row says how long the month lasts, else what is left or by how much it is over', () => {

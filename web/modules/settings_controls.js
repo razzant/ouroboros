@@ -262,6 +262,8 @@ export function keyInDoubt(id) {
 }
 /** Whether a stored key's last save was held back because no read said what stands there. */
 export const keyUnread = (id) => ROW_STATES.get(id)?.outcome?.code === 'settings_unread';
+/** Whether what was last typed into a row was refused: its text stands in the field, with why beside it. */
+export const rowRefused = (id) => ROW_STATES.get(id)?.outcome?.state === 'refused';
 /** Whether `text` is what the row's write that is landing now sent: its event (`ouro:settings-updated`) carries no value. */
 export const landedText = (id, text) => ROW_STATES.get(id)?.job?.value === text;
 /** No settings were ever read and the last read of them failed: the rows cannot be used until one lands. */

@@ -2216,7 +2216,8 @@ test('Costs › Subscriptions resumes an unfinished read when Dashboard is shown
 
     state.activePage = 'dashboard';
     window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'dashboard' } }));
-    assert.equal(pending.length, 2, 'the page return starts one fresh read without a subtab event');
+    await settle();
+    assert.equal(pending.length, 2, 'the page return starts one fresh read as it ends, without a subtab event');
     pending[1].resolve(passive({ profiles: { profiles: [] }, quota: [] }));
     await settle();
     assert.deepEqual(doors(), ['accounts']);
@@ -2344,7 +2345,8 @@ test('Costs › Subscriptions resumes at once when Dashboard returns with Costs 
     assert.equal(pending[0].signal.aborted, true, 'leaving the Dashboard releases the read');
     state.activePage = 'dashboard';
     window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'dashboard' } }));
-    assert.equal(pending.length, 2, 'the page keeps its box beside the list: the return reads at once');
+    await settle();
+    assert.equal(pending.length, 2, 'the page keeps its box beside the list: the return reads as it ends');
     assert.deepEqual(announced, ['costs'], 'and no tab was announced for it');
     pending[1].resolve(passive({ profiles: { profiles: [] }, quota: [] }));
     pending[0].resolve(passive());
