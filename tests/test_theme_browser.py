@@ -83,32 +83,25 @@ def test_theme_choice_reload_and_main_surfaces(subscription_ui):
     assert not ui['posts'], 'Appearance must never write runtime settings'
 
 
-def test_theme_onboarding_tristate(subscription_ui):
+def test_setup_follows_the_device_and_keeps_a_choice_saved_before(subscription_ui):
+    """Setup has no control of its own (Settings \u203a Appearance does); the page fills no more than the window."""
     ui = subscription_ui
     page = ui['page']
-    # Enough space for the real Accounts content: smaller windows may scroll
-    # legitimately. The regression is a forced viewport-sized shell PLUS control.
     page.set_viewport_size({'width': 1360, 'height': 1080})
-    page.add_init_script("localStorage.setItem('ouroboros.theme','light')")
+    page.emulate_media(color_scheme='dark')
     page.goto(ui['url'] + '/onboarding')
     page.wait_for_selector('#root .wizard-shell')
-    # A choice saved before System existed keeps its exact old meaning.
-    assert page.locator('html').get_attribute('data-theme') == 'light'
-    assert page.locator('html').get_attribute('data-theme-choice') == 'light'
-    control = page.locator('.onboarding-appearance [data-theme-control]')
-    assert control.locator('[data-theme-choice]').evaluate_all(
-        'nodes => nodes.map(n => n.dataset.themeChoice)') == ['light', 'dark', 'system']
-    capture(page, 'theme-light-onboarding')
-    # The wizard preserves the saved Light choice and must not be taller than
-    # a sufficiently large window merely because it carries the control.
-    overflow = page.evaluate(
-        'document.documentElement.scrollHeight - document.documentElement.clientHeight')
-    assert overflow <= 1, f'onboarding overflows by {overflow}px'
-    control.locator('[data-theme-choice="dark"]').click()
     assert page.locator('html').get_attribute('data-theme') == 'dark'
+    page.emulate_media(color_scheme='light')
+    page.wait_for_function("document.documentElement.dataset.theme === 'light'")
+    capture(page, 'theme-light-onboarding')
+    page.evaluate("localStorage.setItem('ouroboros.theme', 'dark')")
+    ui['errors'].watch(page)  # the reload may cut off the page's own reads (tests/ui_console_errors.py)
+    page.reload()
+    page.wait_for_selector('#root .wizard-shell')
+    assert page.locator('html').get_attribute('data-theme') == 'dark'
+    assert page.evaluate('document.documentElement.scrollHeight - document.documentElement.clientHeight') <= 1
     capture(page, 'theme-dark-onboarding')
-    control.locator('[data-theme-choice="system"]').click()
-    assert page.evaluate("localStorage.getItem('ouroboros.theme')") == 'system'
 
 
 # Every frame gets a recording stand-in bridge, so a framed document that spoke for its
@@ -141,7 +134,7 @@ def test_the_desktop_caption_hears_only_the_top_document(subscription_ui):
         document.body.append(frame);
     })""")
     frame = page.frame_locator('#caption-frame')
-    frame.locator('.onboarding-appearance [data-theme-control] [data-theme-choice="dark"]').click()
+    frame.locator('html').evaluate("() => localStorage.setItem('ouroboros.theme', 'dark')")  # a choice made in another document
     page.wait_for_function("document.documentElement.dataset.theme === 'dark'")
     page.evaluate("document.getElementById('caption-frame').contentWindow.dispatchEvent(new CustomEvent('pywebviewready'))")
     page.wait_for_function("window.__captionCalls.length >= 4")

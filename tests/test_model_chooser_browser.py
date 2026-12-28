@@ -570,48 +570,16 @@ def test_vendor_update_keeps_chooser_open_and_refreshes_its_real_catalog(touch_r
 
 @pytest.mark.parametrize("width", [1440, 390])
 @pytest.mark.parametrize("account_count", [1, 18])
-def test_vendor_footer_in_wizard_models_reviewers_and_place_sheet(role_ui, width, account_count):
+def test_vendor_footer_in_the_place_sheet(role_ui, width, account_count):
     import json
     from pathlib import Path
     from playwright.sync_api import expect
 
     ui, page = role_ui, role_ui["page"]
     world = vendor_scene(ui, account_count)
-    ui["bootstrap"]["initialState"].update(mainModel="claudexor::opaque-source=choice-old", openaiKey="fixture")
-    ui["fixture"]["preview"]["model_settings"]["OUROBOROS_MODEL"] = "claudexor::opaque-source=choice-old"
     ui["fixture"]["preview"]["available_subagents"] = ui["settings"]["OUROBOROS_SUBAGENTS"]
     page.set_viewport_size({"width": width, "height": 950})
-    page.goto(ui["url"] + "/onboarding")
-    page.click("#next-btn")
-    field = page.locator('[data-model-role="main"] [data-model-role-model]')
-    page.locator('[data-model-role="main"] [data-model-role-source]').select_option("subscription:opaque-source")
-    field.fill("choice")
     footer = page.locator("[data-model-footer]:visible")
-    expect(footer).to_have_count(1)
-    expect(footer).to_contain_text("List from Codex 2.0.0")
-    expect(footer.locator("[data-program]")).to_have_count(1)
-    expect(footer.get_by_role("button", name="Update", exact=True)).to_be_enabled()
-    roles.capture(page, f"program-wizard-model-{account_count}-{width}")
-    field.press("Escape")
-    for slot in ("light", "safety", "vision", "consciousness", "fallback"):
-        field = vendor_role_field(page, slot)
-        field.fill("choice")
-        expect(footer).to_have_count(1)
-        expect(footer.locator("[data-program]")).to_have_count(1)
-        expect(footer).to_contain_text("List from Codex 2.0.0")
-        expect(footer.get_by_role("button", name="Update", exact=True)).to_be_enabled()
-        field.press("Escape")
-    page.locator('[data-collapse="subagents"] > summary').click()
-    reviewer = page.locator('[data-subagent-row]').first
-    expect(reviewer.locator('[data-subagent-field="review_eligible"]')).to_be_checked()
-    field = reviewer.locator('[data-subagent-field="model"]')
-    field.fill("choice")
-    expect(footer).to_have_count(1)
-    expect(footer).to_contain_text("List from Codex 2.0.0")
-    expect(footer.get_by_role("button", name="Update", exact=True)).to_be_enabled()
-    roles.capture(page, f"program-wizard-reviewer-{account_count}-{width}")
-    field.press("Escape")
-    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
     # Open the production Place sheet through its ordinary entry point (as Circles does), then More / Model.
     # This general chooser can contain several vendors. Each gets one closing

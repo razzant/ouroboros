@@ -8,7 +8,6 @@
 import { APP_SETTINGS_ORIGIN } from './api_client.js';
 import { AGENT_COMPUTERS_KEY, LOCAL, ORDER_SENTENCE, THIS_COMPUTER, agentComputerOptions, computerLabel, computersFromSettings, isLocal, readRemoteEngines, withAgentComputer } from './computers.js';
 import { saveCheckerSettings } from './consciousness_api.js';
-import { apiRouteParts } from './harness_presentation.js';
 import { fmt } from './i18n.js';
 import { ROUTE_KIND_AGENT_SESSION, engineModelSources, remoteCatalogItems, routeModelFields, routeSupportsAccount, sameEngineAs, selectHtml, serializeRouteSpec, subagentEngineKey } from './route_editor_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
@@ -59,33 +58,6 @@ export function reviewSeat(row, computers) {
     if (!agentShowsEngine(row?.route, fields)) return null;
     const { engine, credential_profile_id: pin } = comparisonRow(row, computers, { review: true }).route;
     return { engine: fields.remote ? fields.engine : String(engine || ''), pin: String(pin || '') };
-}
-
-// The saved-roster migration recognizes a named engine only on a non-local API target (remote_placement._split_target).
-function legacyTargetNamesEngine(route) {
-    const { remote, local } = routeModelFields(route);
-    return remote && !local;
-}
-
-/** Per stored id, the pin a PR-era row of a saved roster read (a preview's `available_subagents`) was saved with: beside its
- *  `route.engine`, or on a target that names its computer. Copied values, never the editor's rows. */
-export function legacyPins(roster) {
-    return new Map(roster.items.filter(({ route }) => route.credential_profile_id && (route.engine || legacyTargetNamesEngine(route)))
-        .map((row) => [row.subagent_id, row.route.credential_profile_id]));
-}
-
-/** The seat as Start saves it (remote_placement.carry_legacy_computers). The preview's computer map already reflects
- *  migration, so a target that names its own computer needs no recomposition of its opaque model id. The old pin
- *  (`saved`, legacyPins) leaves with its computer even when picked again; a pin picked anew stays. */
-export function startSeat(row, computers, saved) {
-    if (legacyTargetNamesEngine(row.route)) {
-        // Start moves the engine out of the head; keep the complete source=model remainder as written.
-        const { model } = apiRouteParts(row.route.target_id);
-        return { engine: selectedEngine(row, computers, true), pin: '', target: `claudexor::${model}` };
-    }
-    const route = { ...row.route };
-    if (route.credential_profile_id === saved) delete route.credential_profile_id;
-    return reviewSeat({ ...row, route }, computers);
 }
 
 /** The field, wrapped by the card's own `field(label, control)`; '' while no engine is saved and the agent names none. */

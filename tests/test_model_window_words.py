@@ -13,7 +13,7 @@ def test_the_page_and_the_measuring_script_hold_the_budgets_numbers():
     from ouroboros.context_budget import MAIN_WINDOW_PROMISED, MAIN_WINDOW_STARTS
     from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 
-    page = (ROOT / "web/modules/model_roles.js").read_text(encoding="utf-8")
+    page = (ROOT / "web/modules/chat_model_routes.js").read_text(encoding="utf-8")
     assert f"const MAIN_WINDOW = {{ starts: {MAIN_WINDOW_STARTS}, works: {MAIN_WINDOW_PROMISED} }};" in page
     script = (ROOT / "scripts/nano_reference_capacity.py").read_text(encoding="utf-8")
     assert int(re.search(r"^WINDOW = ([\d_]+)$", script, re.M).group(1)) == MAIN_WINDOW_PROMISED == SETTINGS_DEFAULTS["LOCAL_MODEL_CONTEXT_LENGTH"]
