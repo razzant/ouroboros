@@ -395,6 +395,7 @@ def test_a_folder_that_cannot_take_its_marker_is_held_from_the_root_instead(tmp_
     monkeypatch.setattr(te, "retain_tree", lambda folder, reason: real(folder, reason) if folder == root else False)
     assert te.retain_selected_output(root, root / "p1" / "tmp" / "report") == (str(root),)
     assert te.retained_folders(root) == {root: [root / te.RETENTION_MARKER]}
+    assert retire_synthetic_retention(root, (root / te.RETENTION_MARKER).read_text(encoding="utf-8").strip())
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows reads .. by name: the way passes no second holder")

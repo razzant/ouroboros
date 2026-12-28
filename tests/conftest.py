@@ -48,6 +48,9 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     # this boundary, including pytest plugins loaded from test modules.
     _PYTEST_ROOT = pathlib.Path(tempfile.mkdtemp(
         prefix="p" if _SAFE_TEMP_ROOT else "ouroboros-pytest-", dir=_SAFE_TEMP_ROOT or None))
+    if not _SAFE_TEMP_ROOT:  # no launcher releases a bare run's root: a commit gate does (ouroboros/test_scratch_custody.py)
+        (_PYTEST_ROOT / ".ouroboros-test-owner.json").write_text(
+            json.dumps({"pid": os.getpid(), "inode": _PYTEST_ROOT.stat().st_ino}), encoding="utf-8")
     _environment = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1]
                                     / "ouroboros" / "test_environment.py"))
     _PYTEST_DEFAULTS = _environment["isolated_environment"](
@@ -458,6 +461,17 @@ def _bind_pytest_repo_root() -> None:
     git_ops.REPO_DIR.mkdir(parents=True, exist_ok=True)
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _no_sweep_of_the_hosts_own_test_folders():
+    """A commit gate that a test really runs executes this tree's code, broken or not: ``test_scratch_custody.sweep`` then
+    looks at none of the shared temporary places, where other runs of this machine live."""
+    from ouroboros import test_scratch_custody
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(test_scratch_custody, "temp_parents", lambda: [])
+        yield
+
+
 def git_ops_repo_root() -> pathlib.Path:
     """The repo root this pytest session binds git_ops (and worker children) to."""
     from supervisor import git_ops
@@ -731,13 +745,13 @@ def pytest_configure(config):
     evidence = os.environ.get("OUROBOROS_TEST_EVIDENCE_ROOT")
     if not getattr(config.option, "ci_evidence_dir", None) and evidence and _PYTEST_ROOT is not None:
         config.option.ci_evidence_dir = str(pathlib.Path(evidence) / ("pytest-" + _PYTEST_ROOT.name))
-    _hold_selected_reports(config)
+    _hold_selected_reports(config, _SAFE_TEMP_ROOT or str(_PYTEST_ROOT or ""))
     if _PYTEST_ROOT is not None:
         config.inicfg["cache_dir"] = str(_PYTEST_ROOT / "pytest-cache")
     _guard_test_tree_deletion(config)
 
 
-def _hold_selected_reports(config, root=_SAFE_TEMP_ROOT) -> None:
+def _hold_selected_reports(config, root) -> None:
     """Each explicit report keeps only what holds it, never the whole run (#5072), in the run's ROOT and in the
     outer test's folder a nested session shares it through. Only a controller holds: it writes the JUnit, and its
     xdist workers write their sidecars into its own results directory (``tests/ci_evidence.py``)."""

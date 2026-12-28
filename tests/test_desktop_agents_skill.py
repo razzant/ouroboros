@@ -182,6 +182,7 @@ def test_signature_names_ouroboros_and_a_full_return_address(skill, monkeypatch,
                          "--correlation-id": "dag-0123456789ab", "--origin-hop": "2"}
     assert first == f"[Message from Ouroboros · room: {room} · ref: dag-0123456789ab · hop: 2]"
     assert "not typed directly by the user" in second and text.endswith("\n\nPlease check the build.")
+    assert second.count("--correlation-id") == 1
     assert c.hop_of(text) == 2 and c.hop_of("plain words") == 0
     for windows in (False, True):  # the header counts on; the recipe keeps to the two digits its door takes
         monkeypatch.setattr(c, "windows", lambda windows=windows: windows)
@@ -1377,7 +1378,7 @@ def test_codex_says_how_it_found_the_thread_and_never_queues_behind_an_interrupt
         row, refusal, _ = cx.target(SID)
         status, detail = cx.send(row, "[x] hi", delivery="next_turn")
         assert (refusal, row["observed"], status) == ("", found, c.QUEUED_NEXT_TURN)
-        assert "Report the delay now" in detail
+        assert "has not confirmed a take" in detail
         assert cx.receipt_id(detail) == f"m-{len(queued)}"
     service = svc_mod.Service(tmp_path / "state")
     _write(log, [_started("q", "composer"), _event("turn_aborted", turn_id="q")])
@@ -1455,8 +1456,8 @@ def test_a_codex_answer_inside_the_wait_is_its_own_queue_turns_final_and_never_a
     assert (running["status"], running["letter_taken"], running["late_answer"]) == (c.DELIVERED_WAITING, True, None)
     assert (running["native_message_id"], running["initial_thread_state"]) == ("m-1", "idle")
     receipt_detail = service.outbox.get(running["correlation_id"])["transport_detail"]
-    assert "Report the delay now" in receipt_detail
-    assert receipt_detail not in running["detail"] and "Report the delay now" not in running["detail"]
+    assert "has not confirmed a take" in receipt_detail
+    assert receipt_detail not in running["detail"] and "has not confirmed a take" not in running["detail"]
     assert "watched_until" in running and "reply_text" not in running and not turns
 
 
@@ -1694,6 +1695,42 @@ def test_codex_can_observe_a_later_take_without_reopening_answer_attribution(ski
     correlation = service.read(correlation_id=corr, ctx=_Ctx())["correlation"]
     assert correlation["state"] == skill.store.FAILED and correlation["letter_taken"] is True
     assert "observed_reply" not in correlation and "reply_text" not in correlation and len(queued) == 2
+
+
+def test_codex_recovered_submission_needs_a_witnessed_native_take(skill, home, tmp_path, monkeypatch):
+    cx, st = skill.codex, skill.store
+    log, notes = tmp_path / "thread.jsonl", []
+    _rollout(log, _done("old"))
+    queued = _codex_queue(cx, home, log, monkeypatch)
+    svc = skill.service.Service(tmp_path / "state", notify=lambda *a: notes.append(a) or (200, {"ok": True}))
+    deliver = cx.deliver
+
+    def lost(*args, **kwargs):
+        deliver(*args, **kwargs)
+        raise RuntimeError("sender exited")
+
+    monkeypatch.setattr(cx, "deliver", lost)
+    with pytest.raises(RuntimeError, match="sender exited"):
+        svc.send(_Ctx(), "codex", SID, "hello", wait_sec=0, delivery="next_turn")
+    [pending] = svc.outbox.pending()
+    ref = pending["corr_id"]
+    svc.outbox.transition(ref, created=time.time() - st.RECOVER_SEC - 1)
+    svc.outbox.recover()
+    ended = svc.outbox.get(ref)
+    assert ended["state"] == st.UNKNOWN and len(queued) == 1
+    _rollout(log, _started("new"), _mirror("new", queued[0]))
+    assert svc.read(correlation_id=ref, ctx=_Ctx())["correlation"]["letter_fate"] == "watch_ended"
+    _rollout(log, _item("new", queued[0], "u"), _done("new", "Unattributed"))
+    source = ended["pre_send_watermark"]
+    for change in ({"file": None}, {"thread": ""}, {"letter_sha256": ""}, {"steer_turn_id": "new"}):
+        assert not cx.observe_take({**ended, "pre_send_watermark": {**source, **change}})
+    assert not cx.observe_take({**ended, "codex_offer": True})
+    assert not cx.observe_take({**ended, "delivery": "now"})
+    facts = svc.read(correlation_id=ref, ctx=_Ctx())["correlation"]
+    assert facts["take_seen_after_watch"] and facts["letter_fate"] == "taken" and "observed_reply" not in facts
+    assert svc.outbox.due_notices()
+    svc.watch_once()
+    assert not notes and not svc.outbox.due_notices() and svc.outbox.get(ref) == ended and len(queued) == 1
 
 
 @pytest.mark.parametrize("ending", ["mixed", "interrupted", "expired"])
@@ -1950,8 +1987,10 @@ def test_a_letter_only_for_the_running_turn_never_substitutes_a_later_turn(skill
                 payload = plugin._answer(service.send(ctx, program, SID, "Stop: use the other branch.",
                                                       current_turn_only=True))
                 body = json.loads(payload)
-                assert {k: v for k, v in body.items() if k != "late_answer"} == {
-                    "ok": False, "status": c.CURRENT_TURN_UNAVAILABLE, "detail": c.CURRENT_TURN}
+                assert "Nothing was sent" in body["guidance"]
+                assert {k: v for k, v in body.items() if k not in ("late_answer", "guidance")} == {
+                    "ok": False, "status": c.CURRENT_TURN_UNAVAILABLE, "letter_fate": "not_sent",
+                    "detail": c.CURRENT_TURN}
                 if ctx.__class__ is _ReturningCtx:
                     assert body["late_answer"] is None
                     assert inline_result_fact(ctx.call_ref, body, payload)["state"] == "none"
@@ -1977,7 +2016,7 @@ def test_a_letter_only_for_the_running_turn_never_substitutes_a_later_turn(skill
     for args in ({"current_turn_only": True}, {}, {"current_turn_only": False}, {"current_turn_only": None}):
         body = service.send(_ReturningCtx(), "codex", SID, "An immediate letter.", **args)
         assert body == {"status": c.CURRENT_TURN_UNAVAILABLE, "detail": c.CURRENT_TURN, "late_answer": None,
-                        "program": "codex", "session_id": SID}
+                        "letter_fate": "not_sent", "guidance": body["guidance"], "program": "codex", "session_id": SID}
     assert lookups == [target] * 4
     for program in ("codex", "cursor", "claude_code", "antigravity"):
         for malformed in ("false", "", 0, 1):
@@ -2009,6 +2048,8 @@ def test_a_letter_only_for_the_running_turn_never_substitutes_a_later_turn(skill
     assert flag["type"] == "boolean" and c.CURRENT_TURN_UNAVAILABLE in flag["description"]
     assert "current_turn_only" in declared["description"]
     assert "local Codex receiver" in declared["description"] and "Do not retry a now send with next_turn" in declared["description"]
+    reading = tools["desktop_agent_read"][1]["schema"]["properties"]
+    assert {"program", "session_id", "correlation_id"} <= reading.keys()
     answer = json.loads(handler(_Ctx(), "codex", SID, "Stop: use the other branch.", current_turn_only=True))
     assert answer["status"] == c.CURRENT_TURN_UNAVAILABLE and calls[-1][-3:] == (True, None, "now")
     json.loads(handler(_Ctx(), "codex", SID, "x"))
@@ -2137,7 +2178,9 @@ def test_a_claude_profile_with_mods_or_sending_turned_off_is_never_sent_from(ski
     (root / "settings.json").write_text(settings if isinstance(settings, str) else json.dumps(settings),
                                         encoding="utf-8")
     listed = cc.discover()
-    assert listed["bridge_status"] == "read_only" and listed["sessions"][0]["send_capable"] is False
+    [shown] = listed["sessions"]
+    assert listed["bridge_status"] == "read_only" and shown["send_capable"] is False
+    assert why in shown["send_unavailable_detail"]  # this profile's own switch, not a version that cannot send
     sent = svc_mod.Service(tmp_path / "state").send(_Ctx(), "claude_code", SID, "hello", wait_sec=0)
     assert (sent["status"], sent["reason_code"]) == (c.TRANSPORT_UNVERIFIED, cc.REASON_CODE)
     assert why in sent["detail"] and "nothing sent" in sent["detail"] and not _carried(ran)
@@ -2282,6 +2325,9 @@ def test_claude_sends_nothing_without_a_running_session_or_a_mod_capable_cli(ski
     _, ran = _claude(cc, c, monkeypatch, tmp_path, live=False)
     assert service.send(_Ctx(), "claude_code", SID, "hello", wait_sec=0)["status"] == c.SESSION_NOT_RUNNING
     assert service.send(_Ctx(), "claude_code", SID[:8], "hello", wait_sec=0)["status"] == c.SESSION_NOT_FOUND
+    monkeypatch.setattr(cc, "live_sessions", lambda root, run=None: ([], "claude agents --json exited 1"))
+    unread = service.send(_Ctx(), "claude_code", SID, "hello", wait_sec=0)  # a list not read names no closed session
+    assert unread["status"] == c.FAILED and "could not be read" in unread["detail"]
     assert not _carried(ran)
 
 
@@ -2445,6 +2491,77 @@ def test_a_claude_read_looks_up_only_a_full_session_id(skill, home, tmp_path, mo
         "status": "ok", "program": "claude_code", "session_id": "notes", **refused}
 
 
+def test_claude_registry_failure_keeps_history_and_leaves_liveness_unknown(skill, home, tmp_path, monkeypatch):
+    cc = skill.claude_code
+    root, _ = _claude(cc, skill.common, monkeypatch, tmp_path, live=False)
+    path = root / "projects" / "-w-repo" / f"{SID}.jsonl"
+    path.parent.mkdir(parents=True)
+    _rollout(path, _claude_row("user", "Recorded"))
+    closed = cc.read(SID, 6)
+    assert closed["state"] == "closed" and closed["turns"][0]["text"] == "Recorded"
+    for code in (0, 1):
+        result = cc.read(SID, 6, run=lambda argv, **kw: subprocess.CompletedProcess(argv, code, "", ""))
+        assert result["state"] == "unknown" and result["turns"] == closed["turns"]
+        assert result["registry"] == "unavailable" and "registry" not in closed
+
+
+def test_claude_late_take_binds_a_new_note_only_in_the_original_room_and_profile(skill, home, tmp_path, monkeypatch):
+    cc, c = skill.claude_code, skill.common
+    root, ran = _claude(cc, c, monkeypatch, tmp_path, answer=None)
+    room = {"project_id": "repo", "incarnation": "original"}
+    svc = skill.service.Service(tmp_path / "state", room=lambda _: dict(room))
+    ref = svc.send(_Ctx(), "claude_code", SID, "Original", wait_sec=0)["correlation_id"]
+    waiting = svc.outbox.transition(ref, expires_at="2000-01-01T00:00:00+00:00")
+    ended = svc._check(waiting, carrier="watcher")
+    assert (ended["state"], ended["transport_status"]) == ("expired", c.SENT_UNCONFIRMED)
+    letter = _carried(ran)[0][1]["env"]["OUROBOROS_LETTER_TEXT"]
+    receipt = _claude_row("user", "Envelope", origin={"kind": "peer", "plugin": cc.COMMAND, "body": letter})
+    other = tmp_path / "other"
+    monkeypatch.setattr(cc, "config_roots", lambda: [other, root])
+    live = [other, root]
+    monkeypatch.setattr(cc, "live_sessions", lambda r, run=None: ([{"sessionId": SID, "cwd": "/w/repo"}]
+                                                                  if r in live else [], ""))
+
+    def follow():
+        return svc.send(_OtherTaskCtx(), "claude_code", SID, "New answer", wait_sec=0, reply_to_correlation_id=ref)
+
+    path = pathlib.Path(ended["pre_send_watermark"]["path"])
+    copy = other / "projects" / "-w-repo" / path.name
+    copy.parent.mkdir(parents=True)
+    _rollout(copy, receipt)
+    path.parent.mkdir(parents=True)
+    _rollout(path, _claude_row("user", letter))  # a quotation here and an exact take elsewhere
+    assert follow()["reply_to"]["basis"] == "declared"
+    with monkeypatch.context() as drift:
+        misplaced = {**ended["pre_send_watermark"], "path": str(copy)}
+        drift.setattr(svc.outbox, "get", lambda _: {**ended, "pre_send_watermark": misplaced})
+        assert follow()["reply_to"]["basis"] == "declared"
+    _rollout(path, receipt)
+    assert svc.read(correlation_id=ref, ctx=_Ctx())["correlation"]["take_seen_after_watch"]
+    for reader in (None, lambda _: {"project_id": "repo", "incarnation": ""}):
+        with monkeypatch.context() as missing:
+            missing.setattr(svc, "room", reader)
+            address = svc._origin(_Ctx())["return_to"]
+            missing.setattr(svc.outbox, "get", lambda _: {**ended, "return_to": address})
+            missing.setattr(svc, "_late_take", lambda _: pytest.fail("unproved room inspected a late take"))
+            assert follow()["reply_to"]["basis"] == "declared"
+    room["incarnation"] = "reopened"
+    assert follow()["reply_to"]["basis"] == "declared"
+    room["incarnation"] = "original"
+    live.remove(root)
+    assert follow()["status"] == c.SESSION_NOT_RUNNING and len(_carried(ran)) == 1
+    live.append(root)
+    with monkeypatch.context() as drift:
+        # The selected alias now resolves to the other profile, which also lists this session id.
+        drift.setattr(cc, "_profiles", lambda profile: [other])
+        assert follow()["status"] == c.FAILED and len(_carried(ran)) == 1
+    assert follow()["reply_to"]["basis"] == "our_letter"
+    _, second = _carried(ran)
+    env = second[1]["env"]
+    assert env["CLAUDE_CONFIG_DIR"] == os.path.realpath(root) and env["OUROBOROS_LETTER_TEXT"].endswith("New answer")
+    assert svc.outbox.get(ref) == ended
+
+
 def test_a_claude_session_id_in_two_profiles_is_read_from_neither(skill, home, tmp_path, monkeypatch):
     cc, c, svc_mod, st = skill.claude_code, skill.common, skill.service, skill.store
     root, ran = _claude(cc, c, monkeypatch, tmp_path)
@@ -2485,7 +2602,7 @@ def test_a_claude_session_id_in_two_profiles_is_read_from_neither(skill, home, t
     follow = service.send(_Ctx(), "claude_code", SID, "follow up to A", wait_sec=0, reply_to_correlation_id=corr)
     assert follow["reply_to"] == {"basis": "our_letter", "correlation_id": corr}
     assert follow["status"] == c.MISSED_NOW and len(_carried(ran)) == 2
-    assert _carried(ran)[-1][1]["env"]["CLAUDE_CONFIG_DIR"] == str(root)
+    assert _carried(ran)[-1][1]["env"]["CLAUDE_CONFIG_DIR"] == os.path.realpath(root)
     copy.unlink()
     running_in[:] = [other]  # running in one profile, a transcript of that id in another: neither either
     assert cc.read(SID, 6) == neither
@@ -2510,7 +2627,7 @@ def test_a_claude_session_id_in_two_profiles_is_read_from_neither(skill, home, t
     monkeypatch.setattr(cc, "config_roots", lambda: [alias, root, other])
     third = service.send(_Ctx(), "claude_code", SID, "another follow-up", wait_sec=0, reply_to_correlation_id=second)
     assert third["status"] == c.MISSED_NOW and third["reply_to"]["basis"] == "our_letter"
-    assert len(_carried(ran)) == 3 and _carried(ran)[-1][1]["env"]["CLAUDE_CONFIG_DIR"] == str(alias)
+    assert len(_carried(ran)) == 3 and _carried(ran)[-1][1]["env"]["CLAUDE_CONFIG_DIR"] == os.path.realpath(root)
 
 
 def test_the_claude_carrier_answers_only_its_own_hidden_command_with_one_send():
@@ -2608,6 +2725,43 @@ def _claude_peer_log(skill, tmp_path):
 
 def _claude_peer_user(text, **fields):
     return {"type": "user", "sessionId": SID, "message": {"role": "user", "content": text}, **fields}
+
+
+def test_refused_verify_says_why_the_chat_was_not_checked(skill, home, tmp_path, monkeypatch):
+    service = skill.service.Service(tmp_path / "state")
+    monkeypatch.setattr(skill.connect, "sidecar_registered", lambda *_: True)
+    monkeypatch.setattr(service, "_live_epoch", lambda: "epoch")
+    monkeypatch.setattr(skill.antigravity, "verify_chat", lambda *args, **kw: {"visible": False, "code": "refused"})
+    result = service._verify_chat(SID)
+    assert result["status"] == "failed" and result["conversation"]["code"] == "refused"
+    assert "before asking for chat metadata" in result["error"] and "may have timed out" in result["error"]
+    assert not service.outbox.active()
+
+
+@pytest.mark.parametrize("later,show_hint", [
+    (None, True), ({"permissionMode": "auto"}, False), ({"permissionMode": "private-value"}, False),
+    ({"permissionMode": "auto", "isSidechain": True}, True), (b"incomplete record\n", False),
+    ({"sessionId": "other", "permissionMode": "bypassPermissions"}, False),
+])
+def test_claude_last_recorded_mode_is_a_clue_not_a_delivery_decision(skill, home, tmp_path, monkeypatch, later, show_hint):
+    cc, c = skill.claude_code, skill.common
+    root, ran = _claude(cc, c, monkeypatch, tmp_path)
+    path = root / "projects" / "-w-repo" / f"{SID}.jsonl"
+    path.parent.mkdir(parents=True)
+    _append_peer_rows(path, _claude_peer_user("Earlier work", permissionMode="bypassPermissions"))
+    if later:
+        _append_peer_rows(path, later if isinstance(later, bytes) else _claude_peer_user("Later work", **later))
+    service = skill.service.Service(tmp_path / "state")
+    sent = service.send(_Ctx(), "claude_code", SID, "Use the new totals", wait_sec=0)
+    [carrier] = _carried(ran)
+    assert "--restricted" in carrier[0] and "dontAsk" in carrier[0]
+    assert sent["letter_fate"] == "unconfirmed"
+    ref = sent["correlation_id"]
+    for facts in (sent, service.read(correlation_id=ref, ctx=_Ctx(), check_reply=False)["correlation"]):
+        assert bool(facts.get("bypass_seen_before_send")) is show_hint
+        assert ("last mode recorded" in facts["guidance"]) is show_hint
+        assert "current policy is unknown" in facts["guidance"] and "private-value" not in str(facts)
+    assert "private-value" not in str(service.outbox.get(ref))
 
 
 def _claude_peer_media(kind, **fields):
@@ -2745,7 +2899,7 @@ def test_claude_watermark_preserves_observed_registry_status_without_claiming_a_
                                                                                       status, expected):
     cc = skill.claude_code
     monkeypatch.setattr(cc, "carrier_unavailable", lambda *_: "")
-    monkeypatch.setattr(cc, "_sessions", lambda *_: [(tmp_path, {"cwd": "/work", "status": status}, None)])
+    monkeypatch.setattr(cc, "_sessions", lambda *_, unread=None: [(tmp_path, {"cwd": "/work", "status": status}, None)])
     target, refusal, _ = cc.target(SID)
     assert not refusal
     mark = cc.watermark(target)
@@ -6129,6 +6283,7 @@ def _after_each_grant(monkeypatch, service, loops, after):
     pytest.param(2.4, 2.6, "", True, True, id="written-in-time-handled-late"),
     pytest.param(2.4, 2.6, "commit", True, True, id="commit-crosses-decision-cutoff"),
     pytest.param(2.6, 2.6, "", False, False, id="checked-late"),
+    pytest.param(0.4, 2.9, "registration", False, False, id="late-registration-before-write"),
     pytest.param(2.4, 3.0, "", True, False, id="handled-past-the-askers-wait"),
     pytest.param(2.4, 2.6, "slow", True, False, id="out-of-time-checking-a-late-reply"),
     pytest.param(2.4, 2.4, "cross", True, False, id="stop-while-checking-panic"),
@@ -6216,6 +6371,15 @@ def test_a_grant_written_in_time_outlives_a_late_reply_and_a_late_check_grants_n
     ends = _after_each_grant(monkeypatch, service, loops, handled)
     sidecar = _hook_module("antigravity_sidecar")
     _register_test_sidecar(skill.connect, long_state)
+    if meanwhile == "registration":
+        registered = skill.connect.sidecar_registered
+
+        def delayed(state_dir):
+            result = registered(state_dir)
+            clock[0] = 102.7
+            return result
+
+        monkeypatch.setattr(skill.connect, "sidecar_registered", delayed)
     monkeypatch.setattr(sidecar, "_agentapi", lambda: (["agentapi"], "path"))
     monkeypatch.setattr(sidecar, "_run", lambda argv, *_: runs.append(argv) or ("exit_0", _receipt(argv)))
     service._live.set()
@@ -6277,6 +6441,9 @@ def test_a_grant_written_in_time_outlives_a_late_reply_and_a_late_check_grants_n
             assert ",commit:0," in events[0] and ",return:200," in events[0], events
         if meanwhile == "slow":
             assert "stage=recheck outcome=expired" in events[0]
+        if meanwhile == "registration":
+            assert "stage=registration outcome=expired" in events[0]
+            assert "registration:2300,unwind:0,return:200,refusal:" in events[0]
         if meanwhile == "panic-in-recheck":  # the look before the recheck had passed
             assert panicked and "outcome=stopped" in events[0]
         if meanwhile == "latch-in-recheck":
@@ -6387,7 +6554,8 @@ def test_the_antigravity_sidecar_sends_only_a_granted_signed_letter_once(skill, 
 @pytest.mark.parametrize(("mode", "status", "launches"), [
     ("accepted", "missed_now", 1), ("cli-timeout", "missed_now", 1),
     ("accepted-without-transcript", "missed_now", 1),
-    ("lost-receipt", "missed_now", 1), ("exit-2", "missed_now", 1), ("signal", "missed_now", 1),
+    ("lost-before-grant", "failed", 0), ("lost-receipt", "missed_now", 1),
+    ("exit-2", "missed_now", 1), ("signal", "missed_now", 1),
     ("unreadable-output", "missed_now", 1), ("another-recipient", "missed_now", 1),
     ("no-proof", "adapter_not_connected", 0), ("grant-refused", "adapter_not_connected", 0),
     ("missing-executable", "failed", 0), ("null-in-argument", "failed", 0),
@@ -6404,7 +6572,8 @@ def test_antigravity_watches_unknown_sends_without_replaying_them(skill, home, t
     monkeypatch.setattr(ag, "bridge_state", lambda *_: "ready")
     monkeypatch.setattr(ag, "_bridge", lambda _: (1, "test-secret", 2))
     monkeypatch.setattr(sidecar, "_agentapi", lambda: (["/opt/Antigravity/bin/antigravity", "agentapi"], "exe"))
-    monkeypatch.setattr(sidecar, "_grant", lambda *_: None if mode == "grant-refused" else {})
+    monkeypatch.setattr(sidecar, "ask", lambda _, request: {"ok": False} if mode == "grant-refused"
+                        else service._grant(request, service.secret))
     _antigravity(home, ("agy-1", "Chat", "", 3, 50, "", "CASCADE_RUN_STATUS_IDLE", 0, 0))
     log = ag.transcript("agy-1")
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -6429,6 +6598,10 @@ def test_antigravity_watches_unknown_sends_without_replaying_them(skill, home, t
         exchanges.append(request)
         if mode == "no-proof":
             raise fence.NotDisclosed("no proof")
+        if mode == "lost-before-grant":
+            pending = service.read(correlation_id=request["corr_id"], ctx=_Ctx())["correlation"]
+            assert (pending["state"], pending["letter_fate"]) == ("pending_send", "unconfirmed")
+            raise ConnectionResetError("connection lost before the grant")
         receipt = sidecar.handle(request, state)
         if mode == "lost-receipt":
             raise ConnectionResetError("receipt lost")
@@ -6448,6 +6621,7 @@ def test_antigravity_watches_unknown_sends_without_replaying_them(skill, home, t
     assert len(calls) == launches and (not calls or calls[0][:3] == ["/opt/Antigravity/bin/antigravity", "agentapi",
                                                                       "send-message"])
     if status == "missed_now":
+        assert record["granted_at"] and result["letter_fate"] == "unconfirmed"
         assert result["placement_status"] == "sent_unconfirmed" and result["turn_effect"] == "unknown"
         assert record["transport_status"] == ("delivered_waiting" if mode.startswith("accepted") else "sent_unconfirmed")
         assert record["state"] == "waiting_reply" and record["carrier"] == "watcher"
@@ -6466,6 +6640,14 @@ def test_antigravity_watches_unknown_sends_without_replaying_them(skill, home, t
             assert observed["proof"] == "antigravity_sole_input_v1"
     else:
         assert record["state"] == "failed" and "watched_until" not in result
+        if mode == "lost-before-grant":
+            assert result["letter_fate"] == "not_delivered" and record["transport_status"] == "sent_unconfirmed"
+            assert not service.outbox.active() and not record.get("granted_at")
+            assert sidecar.handle(exchanges[0], state)["refused"]  # a delayed grant request can no longer win
+            facts = service.read(correlation_id=record["corr_id"], ctx=_Ctx())["correlation"]
+            assert facts["letter_fate"] == "not_delivered" and facts["reply_status"] == "unavailable"
+        else:
+            assert result["letter_fate"] == "not_sent"
     assert len(exchanges) == 1 and len(calls) == launches  # the watcher never retries the physical send
 
 
@@ -7498,7 +7680,7 @@ def _agy_target(skill, tmp_path, monkeypatch, **changes):
     monkeypatch.setattr(skill.antigravity, "transcript", lambda session: log)
     row = {"conversation_id": SID, "status": "CASCADE_RUN_STATUS_IDLE", "killed": 0, "not_fully_idle": 0,
            "step_count": 3, **changes}
-    monkeypatch.setattr(skill.antigravity, "_summaries", lambda *_: [row])  # it ends idle in every case
+    monkeypatch.setattr(skill.antigravity, "_summaries", lambda *_, report_errors=False: [row])
     monkeypatch.setattr(skill.common, "redact", lambda text, limit: text)
     monkeypatch.setattr(skill.connect, "sidecar_registered", lambda *_: True)
     monkeypatch.setattr(skill.antigravity, "_launch_state", lambda *_: ("ready", (65001, "s3cret", 2)))
@@ -9599,6 +9781,10 @@ def test_an_unreadable_store_is_said_never_listed_as_no_chats(skill, home, tmp_p
         assert found["error"] and found["sessions"] == [] and "next" not in found, name
         result = service.read(name, SID)
         assert result["state"] == "unknown" and "cannot be read" in result["turns"][0]["gap"]
+        sent = service.send(_Ctx(), name, SID, "hello", wait_sec=0,
+                            **({"delivery": "next_turn"} if name == "codex" else {}))
+        assert (sent["status"], sent["letter_fate"]) == (skill.common.FAILED, "not_sent"), name  # never "not found"
+        assert "could not be" in sent["detail"] and "nothing was sent" in sent["detail"], name
 
 
 def test_claude_listing_opens_only_the_shown_sessions_transcripts(skill, tmp_path, monkeypatch):

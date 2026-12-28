@@ -23,7 +23,7 @@ from ouroboros.post_task_checkpoint import (
 )
 from ouroboros.delegate_named_evidence import published_workspace_evidence
 from ouroboros.history_retention import build_memory_export, has_readable_memory_export, recovery_memory_export
-from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT, _directory_direct_artifacts
+from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT, _directory_direct_artifacts, share_earlier_saves
 from ouroboros.task_results import (
     STATUS_RUNNING, cancellation_blocks_child_result, load_task_result, task_result_ended as _ended,
     terminal_source_present, validate_task_id, write_task_result,
@@ -1027,6 +1027,7 @@ def _finalize_task_artifacts_locked(parent_drive_root: pathlib.Path, task: Dict[
                                                      drive_root=parent_drive_root, **evidence)
                 patch_artifacts, manifest = direct if direct is not None else write_workspace_patch_artifacts(
                     workspace_root, artifact_dir, task=task, scratch_dir=artifact_base, **evidence)
+                share_earlier_saves(parent_drive_root, task, patch_artifacts)
                 summary_path = (manifest.get("named_evidence") or {}).get("summary_path")
                 if summary_path and manifest["named_evidence"].get("status") == "retained":
                     patch_artifacts.append(_file_artifact("named_evidence_manifest", pathlib.Path(summary_path),

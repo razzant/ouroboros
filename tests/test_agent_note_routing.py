@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from ouroboros import conversation_lease, event_bus, projects_registry
+from ouroboros import conversation_lease, event_bus, projects_registry, store
 from ouroboros.chat_chain import format_address, row_address
 from ouroboros.dialogue_provenance import recorded_author
 from ouroboros.gateway import agent_note
@@ -145,7 +147,7 @@ def _start_deleting(host):
 
 def _delete(host):
     _start_deleting(host)
-    assert projects_registry.delete_project(host.root, "harbor")
+    assert projects_registry.complete_project_deletion(host.root, "harbor")["lifecycle"] == "tombstoned"
 
 
 def _lose_row(host):
@@ -244,9 +246,260 @@ def test_a_project_closed_before_a_turns_first_step_takes_my_humans_turn_and_not
     with pytest.raises(ConversationRefusal) as refused:
         _first_step(host, host.opened[0])
     assert refused.value.code == "agent_note_room_unavailable" and _is_closed(host)
+    [issue] = _admission_issues(host)
+    assert (issue["stage"], issue["error_type"], issue["outcome"]) == ("project_bind", "ValueError", refused.value.code)
     mine = {"project_id": "harbor", "client_message_id": "owner-1", "origin_suppressed": True}
     task = _first_step(host, (host.room, "Carry on.", {"task_metadata": mine}))
     assert _project_of(host, task) == "harbor" and not _is_closed(host)
+
+
+def _admission_issues(host):
+    rows = (host.root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()
+    return [row for row in map(json.loads, rows) if row.get("type") == "program_turn_admission"]
+
+
+def _late_letter(host):
+    """A tool's original Project work ends normally before the skill returns its letter."""
+    from ouroboros import extension_late_result as late
+    from ouroboros.gateway import host_late_result
+    from ouroboros.tools.tool_context import ToolContext
+
+    tid = "first-work"
+    billing = {"billing_group_id": tid, "billing_group_limit_usd": 2, "billing_group_limit_source": "initial_task_admission",
+               "billing_group_limit_revision": "2026-12-11T00:00:00Z"}
+    write_task_result(host.root, tid, "running", chat_id=host.room, project_id="harbor", root_task_id=tid,
+                      task_attempt=1, billing_group=billing, task_contract={"constraints": "Use this room only."})
+    ctx = ToolContext(repo_dir=host.root, drive_root=host.root, task_id=tid, task_lifecycle_bound=True)
+    ctx._current_llm_call_meta = {"model": "local-example", "physical_model": "local-example (local)",
+                                  "physical_provider": "local", "dispatch_account": "example-local-binding",
+                                  "use_local": True, "processing_preference": ""}
+    ref = late.mint(ctx, {"skill": "letters", "content_hash": "example-build"})
+    assert ref
+    write_task_result(host.root, tid, "completed", result="Done.", terminal_origin="model_final",
+                      outcome_axes={"execution": {"status": "ok"}})
+    service = SimpleNamespace(data_dir=host.root, bridge_getter=lambda: host.bridge)
+    report = late.report_input({"call_ref": ref, "report_id": "letter-1", "label": "Example agent", "text": WORDS})
+    with pytest.raises(late.LateResultWaiting):
+        host_late_result._accept(service, "letters", "example-build", *report)
+    return lambda: host_late_result._accept(service, "letters", "example-build", *report)
+
+
+def _received_turn(host, late=False):
+    """Run the real handoff, retaining the seed instead of dispatching a worker."""
+    from supervisor import worker_chat_lane as lane
+
+    def admit(chat, text, images, **ingress):
+        task = lane._seed_task(chat, text, images, None, ingress["task_metadata"], ingress["admission_author"])
+        lane._stamp_admitted_choice(task, host.root)
+        task["_conversation_prepare"] = {"quiet": False}
+        host.opened.append(task)
+        return {"task": task}
+
+    host.ctx.handle_chat_direct = admit
+    if late:
+        receipt = _late_letter(host)
+    else:
+        _accept(host)
+    _hand_over(host)
+    [task] = host.opened
+    if late:
+        assert receipt() == "handed_off"
+        lane._verify_late_turn(host.root, task, task["admission_author"]["late_report_ref"], admit=True)
+    return task
+
+
+def _run_once(host, task, put):
+    from supervisor.worker_process import _run_task_body
+
+    starts = []
+    _run_task_body(SimpleNamespace(handle_task=starts.append), task, str(host.root), SimpleNamespace(put=put))
+    assert starts == host.opened == [task]
+    assert task["text"] == WORDS and task["chat_id"] == host.room and "_conversation_prepare" not in task
+    assert _project_of(host, task) == "harbor" and host.published == []
+    if task["admission_author"].get("late_report_ref"):
+        assert task["task_contract"]["allowed_resources"]["network"] is False
+        assert task["metadata"]["billing_group"]["billing_group_id"] == "first-work"
+
+
+def _refused_turn(host, task, code):
+    from supervisor.worker_chat_lane import ConversationRefusal, prepare_conversation_task
+
+    with pytest.raises(ConversationRefusal) as refused:
+        prepare_conversation_task(None, task, host.root, broadcast=lambda _: pytest.fail("no admission to publish"))
+    assert refused.value.code == refused.value.usage["reason_code"] == code
+    assert host.opened == [task] and host.published == []
+    message_id = task["metadata"]["client_message_id"]
+    assert accepted_chat_message(host.root, host.room, message_id)
+    assert accepted_chat_message(host.root, 1, message_id) is None
+    return refused.value
+
+
+def test_an_unreadable_project_file_keeps_the_note_without_a_store_retry(host):
+    task = _received_turn(host)
+    registry = host.root / "state" / "projects.json"
+    registry.rename(registry.with_suffix(".unavailable"))
+    refusal = _refused_turn(host, task, "agent_note_room_unavailable")
+    [failure] = _admission_issues(host)
+    assert (failure["source"], failure["stage"], failure["error_type"]) == ("agent_note", "project_read", "FileNotFoundError")
+    assert failure["outcome"] == refusal.code and not failure["contention"]
+    assert str(host.root) not in str((failure, refusal.usage))
+
+
+def test_late_source_contention_gets_one_probe_but_an_unreadable_source_is_terminal(host, monkeypatch):
+    from supervisor import message_ingress
+
+    task = _received_turn(host, late=True)
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append(store.bounded_wait(1))
+        if len(calls) == 1:
+            raise store.StoreBusy(WORDS, reason="contention")
+        raise PermissionError(f"private error {host.root}")
+
+    monkeypatch.setattr(message_ingress, "accepted_chat_message", unavailable)
+    code = "late_result_source_unavailable"
+    refused = _refused_turn(host, task, code)
+    assert len(calls) == 2 and calls[-1] == 0 and not _project_of(host, task)
+    retry, failure = _admission_issues(host)
+    assert (retry["outcome"], failure["outcome"], failure["task_id"]) == ("retry_probe", code, task["id"])
+    assert failure["stage"] == "late_result_source"
+    assert failure["source"] == "late_result"
+    assert failure["error_type"] == "PermissionError"
+    for private in (WORDS.strip(), str(host.root), "private error", task["admission_author"]["author"]["label"]):
+        assert private not in str((retry, failure, refused.usage))
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_one_rolled_back_binding_retries_the_same_turn_once(host, monkeypatch, late):
+    from ouroboros import store_bindings
+
+    task = _received_turn(host, late)
+    puts, frames, put = [], [], store_bindings._put
+
+    def busy_once(txn, tid, value, seq, found):
+        result = put(txn, tid, value, seq, found)
+        puts.append((tid, seq, found, store.bounded_wait(1)))
+        if len(puts) == 1:
+            raise sqlite3.OperationalError("database is locked")  # real transaction must roll back the INSERT
+        return result
+
+    monkeypatch.setattr(store_bindings, "_put", busy_once)
+    _run_once(host, task, frames.append)
+    assert len(puts) == 2 and [entry[:3] for entry in puts] == [(task["id"], puts[0][1], False)] * 2
+    assert puts[1][-1] == 0
+    assert [f["task_id"] for f in frames if "_project_admission" in f["facts"]] == [task["id"]]
+    [issue] = _admission_issues(host)
+    assert (issue["stage"], issue["outcome"], issue["store_phase"]) == ("project_bind", "retry_probe", "body")
+    assert issue["contention"] and issue["rollback_confirmed"]
+
+
+@pytest.mark.parametrize("fault", ["persistent", "uninspectable", "unknown", "after_commit", "later_rollback",
+                                   "misleading", "timeout", "panic", "stop", "late_unknown"])
+def test_a_bind_needs_positive_rollback_and_contention_and_gets_at_most_one_retry(host, monkeypatch, fault):
+    from ouroboros import cancel_intents, server_control
+
+    late = fault == "late_unknown"
+    task = _received_turn(host, late)
+    calls, bind = [], projects_registry.bind_task_to_project
+
+    def refused(*args, **kwargs):
+        calls.append(args[1])
+        if fault == "timeout":
+            raise TimeoutError("lock timed out")
+        error = store.StoreBusy("private error", reason="uninspectable" if fault == "uninspectable" else "contention")
+        if fault in ("after_commit", "later_rollback"):
+            bind(*args, **kwargs)
+            error.rollback_confirmed = fault == "later_rollback"
+        elif fault not in ("unknown", "late_unknown"):
+            error.rollback_confirmed = True
+        if fault == "misleading":
+            raise error from sqlite3.OperationalError("unable to open /locked/private")
+        raise error
+
+    monkeypatch.setattr(projects_registry, "bind_task_to_project", refused)
+    if fault == "panic":
+        monkeypatch.setattr(server_control, "panic_termination_requested", lambda: True)
+    if fault == "stop":
+        monkeypatch.setattr(cancel_intents, "cancel_pending", lambda *_a, **_k: True)
+    refusal = _refused_turn(host, task, "late_result_room_unavailable" if late else "agent_note_room_unavailable")
+    assert refusal.owner_text == ("The letter was kept without starting a turn." if late else
+                                  "This Project could not take the agent's note. It was kept without starting a turn.")
+    assert calls == [task["id"]] * (2 if fault == "persistent" else 1)
+    assert bool(_project_of(host, task)) is (fault in ("after_commit", "later_rollback"))
+    issue = _admission_issues(host)[-1]
+    assert issue["stage"] == ("binding_present" if fault == "later_rollback" else "project_bind")
+    assert issue["outcome"] == refusal.code
+
+
+@pytest.mark.parametrize("change", ["closed", "replaced", "late_reopened", "folder_added"])
+def test_retry_holds_the_original_project_and_rechecks_the_late_source(host, monkeypatch, change, tmp_path_factory):
+    task = _received_turn(host, late=change == "late_reopened")
+    bases, bind = [], projects_registry.bind_task_to_project
+
+    def interrupted(*args, **kwargs):
+        bases.append(kwargs["admission_basis"])
+        if len(bases) > 1:
+            return bind(*args, **kwargs)
+        if change == "replaced":
+            path = host.root / "state" / "projects.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["projects"][0]["routing_incarnation"] = "replacement"
+            path.write_text(json.dumps(data), encoding="utf-8")
+        elif change == "folder_added":
+            projects_registry.update_project(host.root, "harbor", working_dir=str(tmp_path_factory.mktemp("later")))
+        else:
+            _close(host)
+            if change == "late_reopened":
+                projects_registry.update_project(host.root, "harbor", closed=None)
+        error = store.StoreBusy("writer busy", reason="contention")
+        error.rollback_confirmed = True
+        raise error
+
+    monkeypatch.setattr(projects_registry, "bind_task_to_project", interrupted)
+    if change == "folder_added":
+        _run_once(host, task, lambda _: None)
+        assert not task["_project_admission"]["project"]["working_dir"]
+    else:
+        _refused_turn(host, task, "late_result_source_unavailable" if change == "late_reopened" else "agent_note_room_unavailable")
+        assert not _project_of(host, task) and _is_closed(host) is (change == "closed")
+    assert len(bases) == (1 if change == "late_reopened" else 2)
+    assert all(basis == bases[0] and basis["frozen"] for basis in bases)
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_lost_binding_frame_does_not_refuse_or_repeat_a_committed_turn(host, monkeypatch, late):
+    task = _received_turn(host, late)
+    counted = Mock(wraps=projects_registry.bind_task_to_project)
+    frames = []
+
+    def lost(frame):
+        frames.append(frame)
+        raise OSError(f"{host.root}/private {WORDS}")
+
+    monkeypatch.setattr(projects_registry, "bind_task_to_project", counted)
+    _run_once(host, task, lost)
+    counted.assert_called_once()
+    [frame] = frames
+    assert frame["facts"]["_project_admission"] == task["_project_admission"]
+    [issue] = _admission_issues(host)
+    assert (issue["stage"], issue["outcome"], issue["error_type"]) == ("broadcast", "bound", "OSError")
+    assert str(host.root) not in str(issue) and WORDS.strip() not in str(issue)
+
+
+@pytest.mark.parametrize("during", ["binding", "broadcast"])
+def test_program_admission_leaves_cancellation_to_the_carrier(host, monkeypatch, during):
+    from concurrent.futures import CancelledError
+    from supervisor.worker_chat_lane import prepare_conversation_task
+
+    task = _received_turn(host)
+    cancel = Mock(side_effect=CancelledError)
+    if during == "binding":
+        monkeypatch.setattr(projects_registry, "bind_task_to_project", cancel)
+    with pytest.raises(CancelledError):
+        prepare_conversation_task(None, task, host.root, broadcast=cancel)
+    cancel.assert_called_once()
+    assert bool(_project_of(host, task)) is (during == "broadcast")
 
 
 @pytest.mark.parametrize("closed", [False, True], ids=["open", "closed-meanwhile"])
