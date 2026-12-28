@@ -141,8 +141,9 @@ def test_a_row_says_one_fact_and_every_row_whose_name_fits_is_one_line_of_one_he
             assert {name: row["fact"] for name, row in seen.items()} == {name: [fact] for name, fact in shown.items()}, seen
             assert not any(row["cut"] for row in seen.values()) and no_overflow(page), (width, seen)
             long = seen.pop("observer")
-            assert long["lines"] >= 2 and {row["lines"] for row in seen.values()} == {1}, (width, seen, long)
+            assert {row["lines"] for row in seen.values()} == {1}, (width, seen)
             heights = sorted({round(row["height"]) for row in seen.values()})
+            assert long["height"] > heights[0] + 10, ("a name that leaves its fact no room has it underneath", width, seen, long)
             # Narrow columns hold no name with its state beside it: the state stands under the name, which stays whole.
             assert len(heights) == (2 if width == 580 else 1), (width, seen)
     finally:
@@ -167,8 +168,14 @@ def test_the_keyboard_alone_opens_switches_folds_removes_and_brings_back_a_skill
             skills.set_skills(rows)
             return {"ok": True}
 
+        def removed(_request):
+            rows[:] = [row for row in rows if row["name"] != "notes"]
+            skills.set_skills(rows)
+            return {"ok": True, "name": "notes"}
+
         for row in rows:
             skills.answers[f"/api/skills/{row['name']}/toggle"] = toggle
+        skills.answers["/api/skills/notes/uninstall"] = removed
         page.goto(URL, wait_until="networkidle")
         card = page.locator('.skills-installed-card[data-skill="notes"]')
         name, switch = card.locator(".skills-card-name"), card.locator(".skills-toggle")
