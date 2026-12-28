@@ -592,6 +592,15 @@ class ReplyExcerptNotAuthored(ValueError):
     """The resolved source has no eligible authored body or caption."""
 
 
+def sender_excerpt(value: Any) -> dict:
+    """The part a sender selected in what they answer, as every door takes it: its words, and their place in the text."""
+    text, start = (value.get("text"), value.get("start_utf16")) if isinstance(value, dict) else ("", None)
+    if (not isinstance(text, str) or not text.strip() or re.search(r"[\ud800-\udfff]", text)
+            or not (start is None or type(start) is int and 0 <= start <= 2**53 - 1)):  # null: a chat names no place
+        raise ValueError("reply_excerpt needs nonempty Unicode text and a nonnegative UTF-16 position or null")
+    return {"text": text, "start_utf16": start}
+
+
 def reply_identity(metadata: dict, *, web_chat_id: int | None = None) -> dict:
     """The sender's part of a Reply. Never accept a client author, snippet, kind or routing fact."""
     address = metadata.get("reply_to", "")
@@ -601,14 +610,9 @@ def reply_identity(metadata: dict, *, web_chat_id: int | None = None) -> dict:
         raise ValueError("reply_to must be an address string")
     ref = {"address": address} if address else {}
     if "reply_excerpt" in metadata:
-        excerpt = metadata["reply_excerpt"]
-        if not isinstance(excerpt, dict) or not address.startswith("row:"):
+        if not address.startswith("row:"):
             raise ValueError("reply_excerpt needs an addressed message")
-        text, start = excerpt.get("text"), excerpt.get("start_utf16")  # null: a chat reports the passage, not where it stands
-        if (not isinstance(text, str) or not text.strip() or not (start is None or type(start) is int and 0 <= start <= 2**53 - 1)
-                or re.search(r"[\ud800-\udfff]", text)):
-            raise ValueError("reply_excerpt needs nonempty Unicode text and a nonnegative UTF-16 position or null")
-        ref["excerpt"] = {"text": text, "start_utf16": start}
+        ref["excerpt"] = sender_excerpt(metadata["reply_excerpt"])
     return ref
 
 
@@ -1310,13 +1314,6 @@ def telegram_root_address(root, root_task_id: str, *, record: dict | None = None
         return {}
     address = proven_address(row) if row else {}
     return {**address, ADDRESS: ROOT_ADDRESS} if address else {}
-
-
-def resolve_progress_row(root, address):
-    """Progress uses the same persisted-row hash, found by its indexed chat and time.
-
-    A missing or ambiguous row answers None, as a chat row that does not resolve does."""
-    return resolve_row(root, address, stream="progress")[0]
 
 
 def question_key(row) -> tuple | None:

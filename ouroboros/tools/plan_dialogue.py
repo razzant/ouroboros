@@ -293,7 +293,7 @@ def _offered(quiz: dict) -> list[dict]:
 
 def _addressed_choice(row: Mapping[str, Any]) -> str:
     """The exact row's chosen terms and comment, without a second read of the card or its files."""
-    from ouroboros.answer_facts import option_answer, pressed_index
+    from ouroboros.answer_facts import option_answer, pressed_index, quoted_part
     from ouroboros.quiz_input_facts import bound_late_answer
 
     if row.get("type") == "quiz_answer":
@@ -309,7 +309,7 @@ def _addressed_choice(row: Mapping[str, Any]) -> str:
             or not isinstance(options := quiz.get("options"), list) or not 0 <= index < len(options)):
         return ""
     said = f"[answer {str(quiz.get('quiz_id') or '')}] " + option_answer(quiz, index, quiz.get("comment"), asker=asker, model_input=True)
-    return "\n".join(filter(None, (said, _question(quiz, whole=True))))
+    return "\n".join(filter(None, (said, quoted_part(quiz), _question(quiz, whole=True))))
 
 
 def _question(quiz: Mapping[str, Any], *, whole: bool = False) -> str:
@@ -349,9 +349,9 @@ def _closing_question(text: str) -> str:
 
 
 def _on_card(row: Any) -> str | None:
-    """The card ``row`` answers, fills in or closes: its question, or its title, with the option or button they pressed;
-    "" for a secret request, None for a row about no card."""
-    from ouroboros.answer_facts import living_card_input, pressed_index
+    """The card ``row`` answers, fills in or closes: its question, or its title, with the option or button they pressed
+    and the part of it they quote; "" for a secret request, None for a row about no card."""
+    from ouroboros.answer_facts import living_card_input, pressed_index, quoted_part
     from ouroboros.chat_references import _snippet
     from ouroboros.quiz_input_facts import bound_late_answer
 
@@ -364,7 +364,8 @@ def _on_card(row: Any) -> str | None:
     index, options, asked = pressed_index(quiz), quiz.get("options"), _question(quiz)
     chose = isinstance(options, list) and index is not None and 0 <= index < len(options)
     return asked + (f", choosing ({index + 1}) «{' '.join(str(options[index]).split())}»" if asked and chose else
-                    ", closing it" if asked and quiz.get("closed_actor") == "owner" else "")
+                    ", closing it" if asked and quiz.get("closed_actor") == "owner" else "") + (
+                        f" {part}" if asked and (part := quoted_part(quiz)) else "")
 
 
 def answered(row: Any, replied: Any = None, *, progress: bool = False) -> str:
@@ -432,7 +433,7 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
     if row.get("type") == "quiz_answer":
         index = quiz.get("answered_index")
         # The council's snapshot also spells out the author and detail; ordinary room views keep their bytes.
-        from ouroboros.answer_facts import host_written_card
+        from ouroboros.answer_facts import host_written_card, quoted_part
 
         host = host_written_card(quiz)
         author = "the host's" if host else "the asking task's"
@@ -485,7 +486,8 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
         to = f"task {asker}, which asked" if asker else "the task that asked"
         return "\n".join(part for part in (
             # Their words once: beside a press, or as the own answer itself.
-            f"[answer {f'to {asked}' if asked else qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""), note,
+            f"[answer {f'to {asked}' if asked else qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""),
+            "" if addressed and files_only else quoted_part(quiz), note,  # the recorded frame below names the part itself
             *missed, *about, whole,
             f"[recorded by the host, to {to}] {row.get('text')}" if addressed and files_only else "") if part)
     from ouroboros.answer_facts import host_written_card, question_text
