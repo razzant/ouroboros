@@ -7,7 +7,7 @@ import time
 import pytest
 
 from tests._onboarding_shared import (
-    LIVE_SNAPSHOT, _pool, _profile,
+    LIVE_SNAPSHOT, _pool, _profile, _routed,
     onboarding as onboarding,  # explicit re-export of the real atomic settings fixture
 )
 from tests._subscription_browser_shared import (
@@ -58,18 +58,26 @@ def held_route(page, routes, request, method="POST"):
         page.wait_for_timeout(min(25, remaining * 1000))
 
 
+def codex_engine(ui):
+    """The engine the real endpoints read beside the page's own status: one verified Codex account that also lists the
+    models the fixture's status gives Codex. Start checks a generated list's session models against this inventory."""
+    codex = LIVE_SNAPSHOT['harnesses'][1]
+    (shown,) = [row for row in ui['fixture']['status']['harnesses'] if row['id'] == 'codex']
+    return {
+        **LIVE_SNAPSHOT, 'harnesses': [{**codex, 'models': [*codex['models'], *shown['models']]}],
+        'profiles': {'profiles': [_profile('codex', 'personal')], 'harnessAccounts': [],
+                     'accountPools': [_pool('codex', {'kind': 'profile', 'profileId': 'personal'})]},
+        'model_catalog': ui['fixture']['catalog']['items'],
+    }
+
+
 def test_a_plan_that_is_signed_in_already_finishes_setup_in_three_presses(subscription_ui, onboarding):
     """ChatGPT, Skip to review, Start: the real preview and the real atomic writer behind the page."""
     from playwright.sync_api import expect
 
     ui = subscription_ui
     ui['backend'].update(client=onboarding.client, preview_client=onboarding.client)
-    onboarding.calls['snapshot_payload'] = {
-        **LIVE_SNAPSHOT, 'harnesses': [LIVE_SNAPSHOT['harnesses'][1]],
-        'profiles': {'profiles': [_profile('codex', 'personal')], 'harnessAccounts': [],
-                     'accountPools': [_pool('codex', {'kind': 'profile', 'profileId': 'personal'})]},
-        'model_catalog': ui['fixture']['catalog']['items'],
-    }
+    onboarding.calls['snapshot_payload'] = codex_engine(ui)
     ui['fixture']['status']['profiles']['profiles'] = ui['fixture']['status']['profiles']['profiles'][:1]
     page = ui["page"]
     page.goto(ui["url"] + "/onboarding")
@@ -86,6 +94,7 @@ def test_a_plan_that_is_signed_in_already_finishes_setup_in_three_presses(subscr
     assert len(writes) == 1
     assert not writes[0].get("OPENROUTER_API_KEY")
     assert writes[0]["OUROBOROS_MODEL"] == 'claudexor::codex=gpt-test'
+    assert writes[0]["generatedSubagents"] is True, "Start has the engine check the untouched list's models again"
     # The reviewers are the catalog rows marked Reviewer; no lane is sent or kept.
     posted = writes[0]["OUROBOROS_SUBAGENTS"]["items"]
     assert any(row.get("review_eligible") for row in posted)
@@ -99,6 +108,105 @@ def test_a_plan_that_is_signed_in_already_finishes_setup_in_three_presses(subscr
     assert 'OUROBOROS_REVIEWER_SLOTS' not in saved
     assert not saved.get('OPENAI_API_KEY') and not saved.get('OPENROUTER_API_KEY')
     assert onboarding.calls['supervisor'] == 1
+
+
+def cursor_beside_it(ui, onboarding, *families):
+    """Cursor is signed in beside `families`; what its engine lists is given to the answer: `listed(models)`."""
+    ui['backend'].update(preview_client=onboarding.client, client=onboarding.client)
+    profiles = ui['fixture']['status']['profiles']
+    profiles['profiles'] = [row for row in profiles['profiles'][:1] if row['profile']['harness_id'] in families] + [{
+        'profile': {'profile_id': 'desk', 'harness_id': 'cursor', 'enabled': True, 'credential_kind': 'config_dir_login'},
+        'status': {'verification': 'passed', 'availability': 'available'}}]
+    profiles['accountPools'] = [{'harness_id': row['profile']['harness_id'], 'next_up': {'kind': 'none'}} for row in profiles['profiles']]
+
+    def listed(models):
+        onboarding.calls['snapshot_payload'] = {
+            **codex_engine(ui), 'profiles': _routed(*families, 'cursor'),
+            'harnesses': [*codex_engine(ui)['harnesses'], {
+                'id': 'cursor', 'status': 'ok', 'enabled': True, 'models': [{'id': model} for model in models]}],
+            'model_sources': ui['fixture']['catalog']['model_sources']}
+
+    listed([])
+    return listed
+
+
+def starts(ui):
+    return [body for path, body in ui['posts'] if path == '/api/onboarding/complete']
+
+
+@pytest.mark.parametrize('ends', ['without-it', 'with-it-after-all'])
+def test_setup_goes_on_without_a_program_that_lists_no_models_only_when_told_to(subscription_ui, onboarding, ends):
+    """ChatGPT thinks and Cursor lists nothing. Review names Cursor and Start waits for a word; going on without it stands
+    until Start, can be taken back, and Start saves the list that answered. Nothing is saved before."""
+    from playwright.sync_api import expect
+
+    ui, page = subscription_ui, subscription_ui['page']
+    listed = cursor_beside_it(ui, onboarding, 'codex')
+    page.goto(ui['url'] + '/onboarding')
+    page.click('[data-sign-in="codex"]')
+    expect(page.locator('.step-title:visible')).to_have_text('You\u2019re in.')
+    expect(page.locator('[data-agent-family="cursor"] .signin-ready')).to_have_text('No models listed')
+    skip_to_review(page)
+    refused, left = page.locator('[data-review-refused]'), page.locator('[data-review-left]')
+    expect(refused.locator('> span')).to_have_text('Cursor listed no models.')
+    assert refused.locator('.btn').all_inner_texts() == ['Try again', 'Go on without Cursor']
+    page.click('#next-btn')
+    expect(page.locator('.wizard-error')).to_have_text('Choose above how to go on.')
+    assert page.evaluate("() => document.activeElement.dataset.reviewPart") == 'out'
+    page.click('[data-review-without]')
+    expect(left.locator('> span')).to_have_text('I start without Cursor. It stays signed in; you can add it later in Settings \u203a Agents.')
+    expect(refused).to_have_count(0)
+    capture(page, f'left-out-program-{ends}')
+    if ends == 'with-it-after-all':
+        page.click('[data-review-back]')
+        expect(refused).to_be_visible()
+        listed(['grok-4.7-high', 'grok-4.7-medium'])
+        page.click('[data-review-again]')
+        expect(refused).to_have_count(0)
+    assert not onboarding.settings_path.exists() and not starts(ui), 'only Start saves'
+    page.click('#next-btn')
+    page.wait_for_url(ui['url'] + '/')
+    (sent,) = starts(ui)
+    # The last list was asked for under the words Start declares.
+    asked = [body for path, body in ui['posts'] if path == '/api/onboarding/subagents/preview'][-1]
+    words = ('subscriptionsConnected', 'skipSubscriptionPresets', 'skipSubscriptionPresetsFor')
+    assert [asked.get(word) for word in words] == [sent.get(word) for word in words] == [True, False, ['cursor'] if ends == 'without-it' else None]
+    saved = json.loads(onboarding.saved()['OUROBOROS_SUBAGENTS'])
+    assert [row['subagent_id'] for row in saved['items']] == [row['subagent_id'] for row in sent['OUROBOROS_SUBAGENTS']['items']]
+    assert {row['route']['target_id'].partition('=')[0] for row in saved['items'] if row['route']['kind'] == 'agent_session'} == (
+        {'codex'} if ends == 'without-it' else {'codex', 'cursor'})
+
+
+@pytest.mark.parametrize('thinks,checkers', [('codex', ['claudexor::codex=gpt-test']),
+                                             ('openrouter', ['google/gemini-4-hydrogen', 'openai/gpt-6.1-sol', 'anthropic/claude-opus-5.5'])])
+def test_going_on_without_helpers_names_those_who_check_the_work_and_saves_them(subscription_ui, onboarding, thinks, checkers):
+    """Main at OpenRouter keeps its panel of three, any other Main checks its own work; Review names them before Start."""
+    from playwright.sync_api import expect
+
+    ui, page = subscription_ui, subscription_ui['page']
+    cursor_beside_it(ui, onboarding, *(['codex'] if thinks == 'codex' else []))
+    page.route('**/api/providers/test', lambda route: route.fulfill(json={'ok': True}))
+    page.goto(ui['url'] + '/onboarding')
+    if thinks == 'codex':
+        page.click('[data-sign-in="codex"]')
+    else:
+        page.click('[data-turn="key"]')
+        page.locator('#openrouter-key').fill('sk-or-v1-fixture-key-000001')
+        page.click('[data-use="key"]')
+    expect(page.locator('.step-title:visible')).to_have_text('You\u2019re in.')
+    skip_to_review(page)
+    expect(page.locator('[data-review-refused]')).to_be_visible()
+    page.click('#skip-presets-btn')
+    left = page.locator('[data-review-left]')
+    names = ', '.join(checker.rpartition('/')[2].rpartition('=')[2] for checker in checkers)
+    expect(left.locator('> span')).to_have_text(f'I start without helpers. My work is checked by {names}. Start Ouroboros saves this.')
+    assert page.locator('#skip-presets-btn').is_hidden() and page.locator('[data-review-back]').is_visible()
+    assert not onboarding.settings_path.exists() and not starts(ui)
+    page.click('#next-btn')
+    page.wait_for_url(ui['url'] + '/')
+    assert starts(ui)[0]['skipSubscriptionPresets'] is True
+    saved = json.loads(onboarding.saved()['OUROBOROS_SUBAGENTS'])['items']
+    assert [row['route']['target_id'] for row in saved if row.get('review_eligible')] == checkers == [row['route']['target_id'] for row in saved]
 
 
 def test_a_program_that_only_runs_helpers_is_no_mind_and_a_key_goes_on(subscription_ui):

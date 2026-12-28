@@ -5,13 +5,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createSummaryStep } from '../modules/onboarding_summary.js';
+import { overlaid } from './helpers/overlay_page.js';
 import { LIST, PLAN, account, host, model, open } from './helpers/setup_host.js';
-import { settle } from './helpers/setup_page.js';
+import { BOOTSTRAP, settle } from './helpers/setup_page.js';
 
 const PREVIEW = '/api/onboarding/subagents/preview', START = '/api/onboarding/complete';
 const FIELDS = ['subscriptionsConnected', 'skipSubscriptionPresets', 'skipSubscriptionPresetsFor'];
 const declared = (body) => Object.fromEntries(FIELDS.filter((key) => key in body).map((key) => [key, body[key]]));
-const helper = (harness) => ({ subagent_id: harness, recommended_use: 'General tasks.', route: { kind: 'agent_session', target_id: `${harness}=${harness}-model` },
+const helper = (harness, listed = 'model') => ({ subagent_id: harness, recommended_use: 'General tasks.', route: { kind: 'agent_session', target_id: `${harness}=${harness}-${listed}` },
     ...(harness !== 'agy' && { review_eligible: true }) });
 const onMain = (main) => ({ subagent_id: 'review-1', recommended_use: 'Independent review.', review_eligible: true, minted_from: 'factory_default', effort: 'high',
     route: { kind: 'api_model', target_id: main } });
@@ -28,7 +29,7 @@ function engine(more = {}) {
         const included = subscriptionsConnected && !skipSubscriptionPresets ? at.signed.filter((harness) => !left.includes(harness)) : [];
         const failed = included.filter((harness) => at.trouble[harness]);
         if (failed.length) return named(failed.map((harness) => program(harness, at.trouble[harness])), { can_exclude: at.exclude });
-        const items = included.map(helper);
+        const items = included.map((harness) => helper(harness, at.listed));
         if (!items.some((row) => row.review_eligible)) items.push(onMain(main || PLAN));
         return { body: { source: at.source || 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items }, model_settings: main ? {} : { OUROBOROS_MODEL: PLAN, OUROBOROS_MODEL_LIGHT: PLAN } } };
     };
@@ -142,8 +143,9 @@ test('a refusal without the word that helpers can be skipped offers no way witho
     assert.deepEqual([page.under(), page.shown().includes('skip-presets-btn')], [[CURSOR], false]);
 });
 
-test('a refusal that names nobody is said by Start as it came, and the way without helpers stands in the foot', async (t) => {
-    const at = engine({ trouble: {} }), page = await atReview(t, at);
+test('a refusal that names nobody is said by Start as it came, blames nobody named before, and the way without helpers stands in the foot', async (t) => {
+    const at = engine(), page = await atReview(t, at);
+    assert.deepEqual(page.under(), [CURSOR]);
     at.preview = () => ({ status: 503, body: { error: 'No.', code: 'daemon_unavailable', detail: 'The agent engine is not running.', can_skip: true, saved: false } });
     await page.press('back-btn');
     await page.press('next-btn');
@@ -151,6 +153,40 @@ test('a refusal that names nobody is said by Start as it came, and the way witho
     assert.equal(await page.start(), undefined);
     assert.equal(page.said(), 'The agent engine is not running.');
     assert.ok(page.shown().includes('skip-presets-btn'));
+});
+
+test('a choice whose answer failed is not forgotten: Start asks once more under it before anything is saved', async (t) => {
+    const at = engine(), page = await atReview(t, at), answer = at.preview;
+    at.preview = () => ({ status: 503, body: { error: 'No.', code: 'daemon_unavailable', detail: 'The engine did not answer.', can_skip: true, saved: false } });
+    await page.click('[data-review-without]');
+    assert.deepEqual([page.under(), await page.start(), page.said()], [[WITHOUT_CURSOR], undefined, 'The engine did not answer.']);
+    at.preview = answer;
+    const sent = await page.start();
+    assert.deepEqual([declared(sent).skipSubscriptionPresetsFor, ids(sent)], [['cursor'], ['codex', 'claude']]);
+});
+
+test('one who lost his mind meanwhile is not offered to go on without a helper: Start leads to where he thinks', async (t) => {
+    const at = engine(), page = await atReview(t, at);
+    at.signed = ['claude', 'cursor'];  // ChatGPT signed out in another window
+    await page.click('[data-review-again]');
+    assert.deepEqual(page.under(), [CURSOR.slice(0, 2)]);
+    await page.press('next-btn');
+    assert.deepEqual([page.step(), page.said(), page.posted.length], ['accounts', 'ChatGPT is not connected here.', 0]);
+});
+
+test('while Start is saving nothing is taken back under it', async (t) => {
+    const at = engine(), page = await atReview(t, at);
+    let land;
+    await page.click('[data-review-without]');
+    at.starts = [new Promise((done) => { land = () => done({ status: 400, body: { error: 'No.', saved: false } }); })];
+    await page.press('next-btn');
+    const asked = at.asked().length;
+    await page.click('[data-review-back]');
+    assert.deepEqual([page.under(), at.asked().length], [[WITHOUT_CURSOR], asked]);
+    land();
+    await settle();
+    await page.click('[data-review-back]');
+    assert.deepEqual(page.under(), [CURSOR], 'refused, it can be taken back again');
 });
 
 // Start's own refusals.
@@ -164,6 +200,16 @@ test('a model that Start no longer finds stands on Review as a refused preview d
     assert.equal(page.posted.length, 1, 'not sent again while the row waits for a word');
     await page.click('[data-review-without]');
     assert.deepEqual([ids(await page.start()), page.posted.length, page.done()], [['codex', 'cursor'], 2, true]);
+});
+
+test('after such a refusal Try again puts what is listed now into the next Start', async (t) => {
+    const at = engine({ trouble: {}, starts: [named([program('claude', 'incompatible')])] }), page = await atReview(t, at);
+    await page.press('next-btn');
+    at.listed = 'newer';
+    await page.click('[data-review-again]');
+    assert.deepEqual([page.under(), page.said()], [[], '']);
+    const sent = await page.start();
+    assert.deepEqual([sent.generatedSubagents, sent.OUROBOROS_SUBAGENTS.items.map((row) => row.route.target_id)], [true, ['codex=codex-newer', 'claude=claude-newer', 'cursor=cursor-newer']]);
 });
 
 test('a list that moved while Start ran is asked for by the page itself and shown; the host\'s own sentence is never said', async (t) => {
@@ -261,10 +307,33 @@ test('the plan that thinks may be left out as a helper: nothing is asked of the 
     await startAgrees(page, at, { subscriptionsConnected: false, skipSubscriptionPresets: false, skipSubscriptionPresetsFor: ['codex'] }, ['review-1']);
 });
 
-test('a key signed in to a program asks for no helper of a subscription', async (t) => {
-    const at = host({ signed: [account('claude', { profile: { credential_kind: 'api_key' } })] }), page = await open(t, at);
+test('a key signed in to a program asks for no helper of a subscription: without the other one nothing is asked of the engine', async (t) => {
+    const at = engine({ signed: [account('claude', { profile: { credential_kind: 'api_key' } }), 'cursor'] }), page = await open(t, at, { bodies: { summary: createSummaryStep },
+        state: { openrouterKey: '***set***', mainModel: BOOTSTRAP.modelDefaults.openrouter.main } });
+    at.preview = ({ subscriptionsConnected, skipSubscriptionPresetsFor: left = [], OUROBOROS_MODEL: main }) => (subscriptionsConnected && !left.includes('cursor') ? named([program('cursor')])
+        : { body: { source: 'onboarding_default', diagnostics: [], model_settings: {}, available_subagents: { enabled: true, items: [onMain(main)] } } });
     await page.later(500);
-    assert.deepEqual([page.env.state.agentsConnected, at.posts(PREVIEW).at(-1).subscriptionsConnected], [['claude'], false]);
+    await page.press('skip-btn');
+    assert.deepEqual([page.env.state.agentsConnected, at.asked().at(-1).subscriptionsConnected], [['claude', 'cursor'], true]);
+    await page.click('[data-review-without]');
+    await page.press('next-btn');
+    assert.deepEqual([declared(page.posted[0]), ids(page.posted[0])], [{ subscriptionsConnected: false, skipSubscriptionPresets: false, skipSubscriptionPresetsFor: ['cursor'] }, ['review-1']]);
+});
+
+test('a list the operator gave this launch goes to Start as it is, and not as the host\'s own proposal', async (t) => {
+    const at = engine({ trouble: {}, source: 'configured_by_owner' }), page = await atReview(t, at), sent = await page.start();
+    assert.deepEqual([ids(sent), 'generatedSubagents' in sent], [['codex', 'claude', 'cursor'], false]);
+});
+
+test('the sentences are translated around the programs\' names, which nobody is asked to translate', () => {
+    const programs = [program('cursor'), program('agy', 'unreadable'), program('claude', 'incompatible')];
+    const drawn = (agents) => () => createSummaryStep({ contract: BOOTSTRAP.contract, state: { agentsConnected: [] }, limitsRows: () => [],
+        reads: () => ({ thinks: null, draft: {}, catalog: { items: [onMain(PLAN)] }, agents: { snapshot: null, refusal: null, without: { skip: false, leftOut: [] }, asking: false, ready: true, ...agents } }) }).html();
+    for (const agents of [{ refusal: { programs, canExclude: true, detail: 'The engine listed no models for cursor.' } }, { without: { skip: false, leftOut: ['cursor'] } }, { without: { skip: true, leftOut: [] } }]) {
+        const { asked, page } = overlaid(drawn(agents));
+        assert.deepEqual(asked.filter((key) => /Cursor|Antigravity|Claude|gpt-test/.test(key)), []);
+        assert.ok(asked.some((key) => key.includes('{names}')) && /Cursor|gpt-test/.test(page.textContent));
+    }
 });
 
 test('on the first step the helper\'s own row says it, with no press but the ones it has', async (t) => {

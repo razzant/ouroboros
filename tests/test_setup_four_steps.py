@@ -201,6 +201,33 @@ def test_a_second_setup_that_moves_main_moves_what_follows_from_it_and_nothing_e
     assert after == _facts({**before, MAIN: PLAN, "USE_LOCAL_MAIN": False, "USE_LOCAL_LIGHT": False})
 
 
+@pytest.mark.parametrize("left,sessions", [({"skipSubscriptionPresetsFor": ["claude"]}, ["codex"]), ({"skipSubscriptionPresets": True}, [])],
+                         ids=["without-one-program", "without-helpers"])
+@pytest.mark.parametrize("used", [False, True], ids=["newcomer", "in-use-no-saved-list"])
+def test_the_list_made_without_a_program_is_the_one_start_saves(onboarding, used, left, sessions):
+    """The page asks for the list under the words Start then declares and names it as the host's own proposal. An install
+    in use that never saved a list gets the one without what was left out in this run, no dead end."""
+    harnesses = [{**row, "models": []} if row["id"] == "claude" else row for row in LIVE_SNAPSHOT["harnesses"]]
+    onboarding.calls["snapshot_payload"] = {**LIVE_SNAPSHOT, "profiles": _routed("codex", "claude"), "harnesses": harnesses, "model_catalog": CATALOG}
+    before = _keep(onboarding, {**USED, ONBOARDING_COMPLETED_KEY: "2026-12-01T00:00:00+00:00"}) if used else {}
+    roles = {MAIN: PLAN} if used else dict(zip(ROLES, NEWCOMERS["plan"][2]))
+    body = {**PAGE, **({} if used else NO_LOCAL), **roles, "LOCAL_ROUTING_MODE": "cloud", "propose_models": list(ROLES[1:]),
+            "subscriptionsConnected": True, "skipSubscriptionPresets": False}
+    refused = onboarding.client.post(PREVIEW, json=body)
+    assert refused.status_code == 503 and [row["harness"] for row in refused.json()["programs"]] == ["claude"], refused.text
+    assert refused.json()["can_exclude"] is refused.json()["can_skip"] is True
+
+    shown = onboarding.client.post(PREVIEW, json={**body, **left})
+    assert shown.status_code == 200 and shown.json()["source"] == "onboarding_default", shown.text
+    shown = shown.json()["available_subagents"]
+    _start(onboarding, {**body, **left, SUBAGENTS_SETTING: shown, "generatedSubagents": True})
+    saved = json.loads(onboarding.saved()[SUBAGENTS_SETTING])
+    assert [row["subagent_id"] for row in saved["items"]] == [row["subagent_id"] for row in shown["items"]]
+    assert [row["route"]["target_id"].partition("=")[0] for row in saved["items"] if row["route"]["kind"] == "agent_session"] == sessions
+    assert [row for row in saved["items"] if row.get("review_eligible") is True], "somebody checks the work"
+    assert not before.get(SUBAGENTS_SETTING)
+
+
 @pytest.mark.parametrize("main,pinned", [
     ("claudexor::codex=gpt-5.6-terra", True), ("claudexor::claude=claude-opus-5-5", False), ("openai/gpt-5.6-luna", False)])
 def test_a_main_moved_without_its_maps_leaves_the_account_and_the_size_of_the_old_one(onboarding, main, pinned):

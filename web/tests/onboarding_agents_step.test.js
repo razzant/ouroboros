@@ -319,6 +319,47 @@ test('the owner skip produces a declaration that asks for NO preset', () => {
     });
 });
 
+test('an explicit omission survives a page poll that does not see a program the server saw', () => {
+    const declare = (connected) => subscriptionDeclaration({ connected, leftOut: ['cursor'] });
+    for (const [connected, asked] of [[['codex'], true], [['codex', 'cursor'], true], [['cursor'], false]]) {
+        assert.deepEqual(declare(connected), { subscriptionsConnected: asked, skipSubscriptionPresets: false, skipSubscriptionPresetsFor: ['cursor'] },
+            'nothing is asked of the engine when every program is left out');
+    }
+});
+
+test('a subscription declaration follows changes to the verified seat and program, independently of sign-in and quota', async (t) => {
+    const snapshot = snapshotWith(['claude']);
+    const [account] = snapshot.profiles.profiles, [program] = snapshot.harnesses;
+    const store = createClaudexorStatusStore({ fetchImpl: async () => json(200, structuredClone(snapshot)), doc: fakeDom().doc });
+    const previews = [];
+    const step = createAgentsStep({ store, doc: fakeDom().doc, previewTransport: async (draft) => {
+        previews.push(draft.subscriptionsConnected);
+        return { available_subagents: { enabled: true, items: [] } };
+    } });
+    t.after(() => { step.detach(); store.dispose(); });
+    step.mount();
+    await flush();
+    const expect = async (requested) => {
+        await store.refresh();
+        await flush();
+        assert.deepEqual([step.connected, step.declaration().subscriptionsConnected, previews.at(-1)], [['claude'], requested, requested]);
+    };
+    account.profile.credential_kind = 'api_key';
+    await expect(false);
+    account.profile.credential_kind = 'oauth_token';
+    await expect(true);  // pool says none, an enabled subscription still counts
+    account.status.availability = 'missing';
+    await expect(false);
+    account.status.availability = 'available';
+    await expect(true);
+    program.enabled = false;
+    await expect(false);
+    program.enabled = true;
+    await expect(true);
+    snapshot.profiles.accountPools = [];
+    await expect(false);
+});
+
 test('preview and completion can share one open provider/local/model draft', () => {
     const draft = onboardingSettingsDraft({
         state: {
@@ -552,6 +593,11 @@ test('a typed refusal keeps every field the wizard renders', () => {
         message: 'models could not be verified', status: 503, code: 'daemon_unavailable',
         detail: 'engine unreachable', canSkip: true, saved: false, stage: '',
     });
+    const programs = [{ harness: 'cursor', reason: 'empty', detail: 'The engine listed no models for cursor.' }];
+    const named = (data) => readCompletionAnswer({ status: 503, ok: false, parsed: true, data }).failure;
+    assert.deepEqual([named({ programs, can_exclude: true }).programs, named({ programs, can_exclude: true }).canExclude], [programs, true]);
+    assert.equal(named({ programs }).canExclude, false, 'only the server says the others make a set');
+    for (const data of [{ programs: [], can_exclude: true }, { can_exclude: true }, { programs: [{ ...programs[0], reason: 'unheard' }] }]) assert.equal('programs' in named(data), false, 'nobody is blamed');
 });
 
 // ---------------------------------------------------------------------------
@@ -684,6 +730,7 @@ test('accounts that could not be read are said once, with Try again that reads t
 
     await read(503, { error: 'no answer' });
     assert.equal(retry.hidden, false, 'a server that did not answer can be asked again');
+    assert.equal(step.declaration().subscriptionsConnected, true, 'a failed read keeps the last request to check subscriptions');
     await read(200, unread({ state: 'running', servingMode: 'recovery_only' }, 'failed', 'daemon_recovery_only'));
     assert.match(note.textContent, /recovering after its start/);
     assert.deepEqual([row.hidden, retry.hidden], [false, true], 'a recovering engine is read by itself');
