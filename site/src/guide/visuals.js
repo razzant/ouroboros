@@ -302,7 +302,7 @@ export const VISUALS = {
       screen("wizard/token", { do: [["wait", 900], ["press", "text:Check"], ["show", "wizard/qr"]] }),
       { talk: "connected" },
       screen("main/question", { phone: true, do: [["wait", 800], ["press", ".chat-quiz-option"], ["show", "main/answered"]] }),
-      screen("ext/skills", { ring: "text:Settings#0", m: { ring: "" } }),
+      screen("ext/telegram", { ring: "text:Skill settings" }),
     ],
   },
   circles: {
@@ -390,7 +390,7 @@ export const VISUALS = {
   skills: {
     card: { w: 7, art: [windowArt("ext/browse")] },
     v: [
-      screen("ext/skills"),
+      screen("ext/sheet", { ring: "[data-side='on']", do: [["wait", 900], ["press", "[data-side='on']"], ["show", "ext/skills"]] }),
       screen("ext/browse", { ring: "text:Install#0" }),
       screen("ext/grant", { ring: "text:Grant access#0", do: [["wait", 800], ["press", "text:Grant access#0"], ["show", "ext/grant-ask"]] }),
       screen("ext/skill-menu"),
