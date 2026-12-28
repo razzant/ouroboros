@@ -314,6 +314,29 @@ def test_successful_read_resolves_only_its_own_absence_gap(tmp_path, newer_fault
     observer._drop_observer_gateway()
 
 
+@pytest.mark.parametrize("reason", ["peer_observation_lost", "run_absence_identity_unproven", "cancel_unverified"])
+def test_proven_absence_ends_only_a_previous_observation_fault(tmp_path, reason):
+    from ouroboros import store
+    from tests._shared import run_absent_in
+
+    peer = reason == "peer_observation_lost"
+    ref = {"kind": "peer", "place_id": "here", "link_id": "link"} if peer else {}
+    entry = started(tmp_path, engine_ref=ref, daemon_store_id="" if peer else "home", snapshot_id="held")
+    who = {"run_id": entry.run_id, "task_id": entry.task_id}
+    assert c.emit(tmp_path, c.SETTLED, {**who, "state": "succeeded"})
+    # Older writers could still report loss of observation after settlement.
+    rows = [*c.custody_rows(tmp_path), {**who, "type": c.CONTAINMENT_FAULT, "reason": reason}]
+    facts, state = current.fold(rows)["runs"][entry.run_id]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.put_custody(entry.run_id, facts, state=state)
+    assert c.open_containment_faults(tmp_path)
+    missing = ClaudexorUnavailable("letter_not_found", "gone", status_code=404) if peer else run_absent_in("home")
+    c.close_absent_run(tmp_path, SimpleNamespace(engine_ref=ref), entry, "missing", absence=missing)
+    final = current.held_runs(tmp_path)[entry.run_id]
+    assert final.terminal_read_owed is False and final.ledger_recorded
+    assert final.containment_fault.get("reason") == ("cancel_unverified" if reason == "cancel_unverified" else None)
+
+
 @pytest.mark.parametrize("named", ["store-a", "store-b", ""])
 def test_reconcile_uses_same_store_guard(tmp_path, named):
     entry = started(tmp_path, daemon_store_id="store-a")
@@ -367,6 +390,77 @@ def test_absence_never_replaces_retained_terminal_evidence(tmp_path):
         c.close_absent_run(tmp_path, SimpleNamespace(), fresh, "test", absence=Engine(tmp_path).absent("store-a"))
     assert current.run(tmp_path, entry.run_id).terminal_source == fresh.terminal_source
     assert not any(row["type"] == c.CLOSED_ABSENT for row in c.custody_rows(tmp_path))
+
+
+@pytest.mark.parametrize("winner", ["source_before_bill", "bill", "source_after_bill", "read_ended", "store_bound"])
+def test_absence_cannot_publish_over_new_custody(tmp_path, monkeypatch, winner):
+    """Between the actor's last check and the write, a collector can save the answer or settle the bill.
+    An absence ending only the read also races that save, another absence and the first store binding."""
+    from tests._shared import run_absent_in
+
+    paid = winner not in ("source_before_bill", "bill")
+    entry = started(tmp_path, daemon_store_id="" if winner == "store_bound" else "home", snapshot_id="held")
+    base = {"task_id": entry.task_id, "run_id": entry.run_id, "invocation_id": entry.invocation_id}
+    bill = {**base, "state": "succeeded", "terminal_read_owed": paid, "preserve_containment": True}
+    if paid:
+        assert c.emit(tmp_path, c.SETTLED, bill)
+    assert c.record_containment_fault(tmp_path, entry, "cancel_unverified")
+    publish, wins, retired = current.publish, [], []
+    kind = c.TERMINAL_READ_ABSENT if paid else c.CLOSED_ABSENT
+
+    def race(root, event, **kwargs):
+        if event["type"] == kind and not wins:
+            if winner == "bill":
+                wins.append(c.emit(root, c.SETTLED, bill))
+            elif winner == "read_ended":
+                wins.append(publish(root, {**event, "event_id": "first-absence"}))
+            elif winner == "store_bound":
+                wins.append(c.emit(root, c.STORE_BOUND, {**base, "daemon_store_id": "other"}))
+            else:
+                wins.append(body.observe_run(root, entry, terminal()))
+        return publish(root, event, **kwargs)
+
+    monkeypatch.setattr(current, "publish", race)
+    monkeypatch.setattr(c, "retire_project", lambda *args: retired.append(args))
+    c.close_absent_run(tmp_path, SimpleNamespace(), entry, "gone", absence=run_absent_in("home"))
+    assert wins == [True]
+    fresh = current.run(tmp_path, entry.run_id)
+    assert not retired and not fresh.closed_absent_store_id
+    assert fresh.settled is (winner != "source_before_bill")
+    assert fresh.containment_fault["reason"] == "cancel_unverified"
+    assert bool(fresh.terminal_source) is winner.startswith("source")
+    assert fresh.terminal_read_owed is (winner == "store_bound")
+    assert sum(row["type"] == kind for row in c.custody_rows(tmp_path)) == int(winner == "read_ended")
+
+
+@pytest.mark.parametrize("peer", [False, True])
+@pytest.mark.parametrize("settle_first", [True, False], ids=["late_fault", "open_fault"])
+def test_observation_fault_cannot_report_a_settled_run_as_live(tmp_path, monkeypatch, peer, settle_first):
+    from tests._shared import run_absent_in
+
+    ref = {"kind": "peer", "place_id": "here", "link_id": "revoked"} if peer else {}
+    entry = started(tmp_path, engine_ref=ref, daemon_store_id="" if peer else "home", snapshot_id="held")
+    observer = runtime(tmp_path, lambda: None)
+    error = ClaudexorUnavailable("peer_link_unavailable", "revoked") if peer else run_absent_in("other")
+    publish = current.publish
+    bill = {"run_id": entry.run_id, "task_id": entry.task_id, "state": "succeeded",
+            "terminal_read_owed": True, "preserve_containment": True}
+
+    def race(root, event, **kwargs):
+        if settle_first and event["type"] == c.CONTAINMENT_FAULT:
+            c.emit(root, c.SETTLED, bill)
+        return publish(root, event, **kwargs)
+
+    with monkeypatch.context() as concurrent:
+        concurrent.setattr(current, "publish", race)
+        observer._absorb_refusal(entry, None, error)
+    if not settle_first:
+        assert c.open_containment_faults(tmp_path)
+        assert c.emit(tmp_path, c.SETTLED, bill)
+    assert current.held_runs(tmp_path)[entry.run_id].settled
+    assert not c.open_containment_faults(tmp_path)
+    assert c.record_containment_fault(tmp_path, entry, "cancel_unverified")
+    assert [row["reason"] for row in c.open_containment_faults(tmp_path)] == ["cancel_unverified"]
 
 
 def _delegating(tmp_path, monkeypatch, store="store-a"):

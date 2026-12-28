@@ -1806,7 +1806,7 @@ def test_observation_loss_never_replaces_another_fault(tmp_path, monkeypatch):
     from ouroboros import delegate_collection
 
     recorded: list = []
-    stronger = SimpleNamespace(run_id="r1", containment_fault={"reason": "cancel_unreachable"})
+    stronger = custody.RunCustody(run_id="r1", containment_fault={"reason": "cancel_unreachable"})
     monkeypatch.setattr(delegate_collection.current, "run", lambda root, run_id: stronger)
     monkeypatch.setattr(delegate_collection.c, "record_containment_fault", lambda *a, **kw: recorded.append(a[2]))
     body = SimpleNamespace(root=tmp_path, lock=threading.Lock(), observation_gaps={},
