@@ -440,11 +440,12 @@ def test_a_gateway_usage_cost_usd_is_priced_in_both_lanes(usage, expected):
     assert (loop["cost"], loop["cost_final"]) == (expected, True)
 
 
-def test_a_streamed_cost_usd_survives_a_later_counters_only_frame():
+def test_a_streamed_cost_usd_is_one_price_report_not_a_counter():
+    """A later frame's unusable ``cost_usd`` cannot overwrite the priced one, as for ``cost``."""
     from ouroboros._usage_response import merge_usage_reports
 
     priced = merge_usage_reports({"prompt_tokens": 12}, {"completion_tokens": 4, "cost_usd": 0.0042})
-    merged = merge_usage_reports(priced, {"completion_tokens": 5})
+    merged = merge_usage_reports(priced, {"completion_tokens": 5, "cost_usd": "bad"})
     assert merged["cost_usd"] == 0.0042 and merged["completion_tokens"] == 5
 
 
