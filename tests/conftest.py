@@ -37,8 +37,7 @@ _SAFE_TEMP_ROOT = os.environ.get("OUROBOROS_TEST_TEMP_ROOT", "")
 # so the hermetic lane never creates an unused temp dir.
 _PYTEST_REPO_FALLBACK = None
 _NEVER_INHERITED = ("OUROBOROS_MANAGED_BY_LAUNCHER", "OUROBOROS_MANAGED_REPO_DIR",
-                    "OUROBOROS_REVIEW_RUN_CAP_USD", "OUROBOROS_CLAUDEXOR_ATTACH_HOME", "OUROBOROS_GIT",
-                    "OUROBOROS_WORK_ROOT_BASIS")  # the last: a server's, for its own data root
+                    "OUROBOROS_REVIEW_RUN_CAP_USD", "OUROBOROS_CLAUDEXOR_ATTACH_HOME", "OUROBOROS_GIT")
 if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     _LIVE_DATA_ROOT = (
         os.environ.get("OUROBOROS_TEST_LIVE_DATA_ROOT")
@@ -81,10 +80,10 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     # attach-only engine selection (no test reaches a host engine) and the host's chosen Git.
     for _key in _NEVER_INHERITED:
         os.environ.pop(_key, None)
-    # Start as a plain test process, without a worker's role or background UI
-    # translation. Tests may still request either explicitly in a child env.
-    os.environ.pop("OUROBOROS_IN_WORKER", None)
-    os.environ.pop("OUROBOROS_UI_LANGUAGE", None)
+    # Start as a plain test process, without a worker's role, background UI translation or a
+    # server's pin of its own work roots. Tests may still request each explicitly in a child env.
+    for _key in ("OUROBOROS_IN_WORKER", "OUROBOROS_UI_LANGUAGE", "OUROBOROS_WORK_ROOT_BASIS"):
+        os.environ.pop(_key, None)
     os.environ["OUROBOROS_TEST_LIVE_DATA_ROOT"] = _LIVE_DATA_ROOT
     _PYTEST_DATA_DIR = pathlib.Path(os.environ["OUROBOROS_DATA_DIR"])
     if _SAFE_TEMP_ROOT:
