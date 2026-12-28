@@ -91,6 +91,13 @@ def _saving(page):
                                 and response.url.endswith("/api/settings"), timeout=30_000)
 
 
+def _asked(post: dict) -> dict:
+    """What a save of the allowance asks for. Beside it goes the token of the value its field showed, and no other key's: a
+    sum another window set meanwhile is never written over."""
+    assert list(post["if_unchanged"]) == [KEY] and post["if_unchanged"][KEY], post
+    return {key: value for key, value in post.items() if key != "if_unchanged"}
+
+
 def _write_unrelated(page, data_dir: Path, posts: list, days: int) -> dict:
     """Type and leave another tab's row (Storage's retention): its save carries that key alone. Returns what is stored."""
     from playwright.sync_api import expect
@@ -175,7 +182,7 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             # LANE A: with the server's receipt the line also says when it applies and "was 15", with Undo.
             said = status.inner_text()
             assert said == "Saved" or (said.startswith("Saved · ") and "was 15" in said), said
-            assert posts[-1] == {KEY: 0}, posts
+            assert _asked(posts[-1]) == {KEY: 0}, posts
             assert float(_settings(data_dir)[KEY]) == 0
             expect(page.locator("#costs-allowance-state")).to_contain_text(
                 "At $0 consciousness may not spend: new wake-ups, replies in places and its own tasks do not start.")
@@ -193,7 +200,7 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
                 page.locator("[data-costs-consciousness]").click()
             _costs(page, url, load=False)
             expect(allowance).to_have_value("12.75")
-            assert posts[-1] == {KEY: 12.75}, posts
+            assert _asked(posts[-1]) == {KEY: 12.75}, posts
             assert float(_settings(data_dir)[KEY]) == 12.75
             _costs(page, url)
             expect(allowance).to_have_value("12.75")
