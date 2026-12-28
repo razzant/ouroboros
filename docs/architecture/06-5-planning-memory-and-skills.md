@@ -79,7 +79,7 @@ I write my lessons myself, and the host writes none. I put a lesson where it act
 **The late phase of a root** begins when its result is saved. The host writes a free row of facts, and up to two paid stages follow:
 
 - Unless background consciousness is known to be on, the Light model may draft one piece of memory (§6.11 "The older kinds, and what the host writes").
-- If my human switched on evolution after tasks, a chooser may propose one improvement of my code (§6.13 "Evolution").
+- If my human switched on evolution after tasks, a chooser may propose one improvement (§6.13 "Evolution").
 
 A helper has no late phase, and a root that my human stopped before its end buys nothing here. A background root keeps its worker until the phase has ended, so the next root may wait although the answer has been delivered.
 

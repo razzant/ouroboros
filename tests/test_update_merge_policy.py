@@ -1,6 +1,7 @@
 """Presentation labels never create a second managed-update route."""
 
 import json
+import re
 
 import pytest
 
@@ -35,6 +36,16 @@ def test_labels_normalize_paths_without_changing_route():
 
 # ``assisted_objective`` renders the resolver task's objective text; authority lives
 # in the tx marker + fingerprint, never in this presentation string.
+
+
+@pytest.mark.parametrize("paths", [["x.py"], []], ids=["unmerged", "staged"])
+def test_objective_names_review_parameters_restart_and_rollback_branch(paths):
+    target = "a" * 12 + "b" * 28
+    objective = assisted_objective({"target_sha": target, "conflict_paths": paths})
+    refs = set(re.findall(r"[\w-]+", objective))
+    assert ("x.py" in objective) == bool(paths)
+    assert {"commit_reviewed", "review_reference", "author_disposition", "request_restart"} <= refs
+    assert f"failed-update-{target[:12]}" in refs
 
 
 def test_objective_lists_conflicts_and_has_no_rescue_phrase_without_progress_rescue():
