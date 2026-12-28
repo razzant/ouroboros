@@ -528,6 +528,9 @@ test('an open menu and its row stay under the pointer: what comes meanwhile is d
 
 test('out of sight Activity asks for nothing', async (t) => {
     const page = await openActivity(t, { works: [REPORT] });
+    page.mount.setAttribute('data-leaving', '');  // its window folds away, the page still drawn
+    await page.hear({ works: [] });
+    page.mount.removeAttribute('data-leaving');
     page.mount.getClientRects = () => [];
     await page.hear({ works: [] });
     assert.deepEqual([page.rows(), page.asked()], [['Quarterly report: Working'], 0]);

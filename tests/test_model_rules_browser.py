@@ -38,6 +38,7 @@ from urllib.parse import unquote, urlsplit
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests import fixtures_mock_llm
 from tests._model_choice_browser import (
     _CAPSULE,
@@ -228,7 +229,7 @@ def _reopen_without_progress_model(page, task: str) -> None:
 
 def _chat(page) -> None:
     """Back in the Main chat from Settings."""
-    page.locator('[data-nav-page="chat"]:visible').first.click()
+    close_place(page)
     page.wait_for_selector("#chat-input", state="visible", timeout=20_000)
 
 

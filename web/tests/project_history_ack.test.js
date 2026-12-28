@@ -646,6 +646,8 @@ function navigationHarness({ pendingWork, exitAtOnce = true, stack = false, cove
         // The panel's exit has run by the next sync here (as under reduced motion): a retired room is put away.
         showPage: async (_name, options) => { navigations.push(options); options.enter(); return true; },
         isStackLayout: () => stack, roomCoversMain: () => covers, createChatInstance: instance,
+        // The window of an open place (place_window.js), closed unless a test opens it.
+        placeWindow: { isOpen: () => false, asSheet: () => false, uncovered: () => null },
         document: { hidden: false },
         syncNavigationState() {
             if (context.mainChat) context.syncMainLifetime();
@@ -658,7 +660,7 @@ function navigationHarness({ pendingWork, exitAtOnce = true, stack = false, cove
         ...pageProfile(proven), forgetProjectPreviews: saved.forget,  // chat_preview.js: a Project's saved text goes
     });
     vm.runInContext(`let projectNavigationGeneration = 0, projectPanelOpeningSince = 0;\n${unreadRule}
-        ${['mainOnScreen', 'enterMain', 'covered', 'mayLive', 'syncMainLifetime', 'cancelProjectPaint', 'supersedeLandings', 'closeProjectPanel',
+        ${['mainOnScreen', 'enterMain', 'underProject', 'mayLive', 'syncMainLifetime', 'cancelProjectPaint', 'supersedeLandings', 'closeProjectPanel',
         'openProjectPanel', 'landInProject', 'registryScope', 'projectAnswer', 'resolveProjectRoom', 'freshProjectRow', 'revealProjectQuestion']
         .map(lift).join('\n')}\n${ackSource}
         const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: cancelProjectPaint });
@@ -682,6 +684,37 @@ test('sidebar Project openings skip the outgoing place capture, while a Project 
     assert.equal(h.context.navState.activeProjectId, h.project.id);
     assert.equal(h.captures.length, 1);
     assert.equal(h.navigations.at(-1).origin, h.captures[0], 'the reference passes its capture to Back');
+});
+
+test('a door to the very Project under an open place closes the window with a way back, and lands only what it asks for', async () => {
+    const h = navigationHarness({ pendingWork: false });
+    await h.api.open({ map: true });
+    const room = h.built[0], arrivals = room.arrivals.length, focused = [];
+    h.navigations.length = 0; h.captures.length = 0;
+    let uncovered;
+    Object.assign(h.context, { focusProjectRoom: () => focused.push('its feed') });
+    Object.assign(h.context.placeWindow, { isOpen: () => true, uncovered: () => new Promise((resolve) => { uncovered = resolve; }) });
+    Object.assign(h.context.document, { body: 'body', activeElement: 'body' });
+    h.context.showPage = async (_name, options) => { h.navigations.push(options); return true; };
+    await h.api.open();  // no `openOnly`: at rest a press on the open Project's own row closes it
+    const [{ origin, key, closeProject, map }] = h.navigations;
+    assert.deepEqual([h.navigations.length, key, closeProject, map], [1, 'project:p1', false, false]);
+    assert.equal(origin, h.captures[0], 'the place left is held at the press: the header offers the way back to it');
+    assert.deepEqual([h.context.navState.activeProjectId, h.built.length, room.arrivals.length - arrivals], ['p1', 1, 0], 'the room is where it was');
+    assert.deepEqual(focused, [], 'the window still covers it');
+    uncovered(true); await flush();
+    assert.deepEqual(focused, ['its feed'], 'once it has gone the room has the keys');
+    await h.api.open({ map: true, openOnly: true });
+    assert.deepEqual([h.navigations.at(-1).origin, h.captures.length], [null, 1], 'from the list nothing is owed');
+    h.context.document.activeElement = 'a field';
+    uncovered(true); await flush();
+    assert.equal(focused.length, 1, 'a focus placed meanwhile stays');
+});
+
+test('a door to the Project from a place keeps the way back its own lookup was handed', async () => {
+    const h = navigationHarness({ pendingWork: false }), origin = {};
+    await h.api.open({ openOnly: true, origin });
+    assert.deepEqual([h.navigations.at(-1).origin === origin, h.captures], [true, []], 'held at the press, not after the read');
 });
 
 // A document a chat opened (the reader, the file dialog) is a modal over the whole
@@ -1060,10 +1093,11 @@ for (const [stack, covers, layout] of [[true, true, 'stack'], [false, true, 'doc
         h.api.close();
         assert.deepEqual(main.arrivals, [true, false], 'a read Main opens at the bottom');
         h.context.state.activePage = 'settings';
+        h.context.placeWindow.asSheet = () => true;
         await h.api.open();
-        assert.equal(main.ws.paused, true, 'on another page Main is away in either layout');
+        assert.equal(main.ws.paused, true, 'under a sheet Main is away in either layout');
         h.api.close();
-        assert.equal(main.returns, 2, 'on another page Main returns when Chat is shown again, not before');
+        assert.equal(main.returns, 2, 'under a sheet Main returns when it closes, not before');
     });
 }
 

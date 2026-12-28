@@ -15,12 +15,13 @@
  * starts a server: the rows' answers come from what skills.js has read and from the passive MCP status read. */
 
 import { fmt } from './i18n.js';
-import { sectionHoldsTwoPanes } from './layout.js';
+import { isShown as visible, sectionHoldsTwoPanes } from './layout.js';
 import { renderPageHeader } from './page_header.js';
 import { fluentIcon } from './page_icons.js';
 import { pageLabel } from './pages.js';
+import { placeMount } from './place_window.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
-import { createSectionLevels, isVisible as visible } from './section_levels.js';
+import { createSectionLevels } from './section_levels.js';
 import { readSettings } from './settings_controls.js';
 import { resetSecretReveals } from './settings_secrets.js';
 import { extensionsPageOf, isDoorId, settingsPageFor } from './settings_pages.js';
@@ -104,7 +105,7 @@ export function extensionsTitle(path) {
 }
 
 /**
- * Draw the section into `#content` and take its presses. `viewsHtml` is the skill views' block and `toolbarHtml` their
+ * Draw the section into the places' window and take its presses. `viewsHtml` is the skill views' block and `toolbarHtml` their
  * actions for the band's end; `views` is `{ show(view), hide(), placeShown() }` (placeShown: the section came on screen,
  * so its rows' facts are worth reading); `facts()` answers `{ installed, needs, working, sources }` with a failure flag
  * for each listing (`installedFailed`, `sourcesFailed`) from skills.js. Answers open, capture/restore and disposal.
@@ -129,7 +130,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
                 <section class="extensions-views" data-extensions-views tabindex="-1" hidden>${viewsHtml}</section>
             </div>
         </div>`;
-    document.getElementById('content').appendChild(page);
+    placeMount().appendChild(page);
 
     const shell = page.querySelector('.extensions-shell');
     const rail = page.querySelector('[data-extensions-rail]');
@@ -402,15 +403,6 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
         } finally { opening = false; }
     }
 
-    /** The section's row pressed in the sidebar while it is shown (app.js), as Settings': beside the list a deeper level
-     *  returns to its first-level page; in one column the list comes back. */
-    function pressedAgain() {
-        if (!shown()) return false;
-        if (!panes()) { if (levels.length) closeLevels(0); }
-        else if (levels.length > 1) closeLevels(1);
-        return true;
-    }
-
     /* ---- Wiring ---------------------------------------------------------------------------------------------------- */
     const onRow = (event) => {
         const row = event.target.closest?.('[data-extensions-open]');
@@ -491,7 +483,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     paint({ quiet: true });
 
     return {
-        page, open: openFromOutside, go, fromPage, pressedAgain, paintAnswers, rowsOnScreen,
+        page, open: openFromOutside, go, fromPage, paintAnswers, rowsOnScreen,
         capture(opener) {
             const snapshot = sectionLevels.capture();
             const origin = rail.contains(opener) ? [] : levels;

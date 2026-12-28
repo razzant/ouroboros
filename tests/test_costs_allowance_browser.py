@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._shell_navigation import close_place
+
 pytest_plugins = ("tests.test_ui_smoke_playwright",)
 pytestmark = [pytest.mark.ui_browser]
 
@@ -61,6 +63,9 @@ def _page(browser, engine, *, width=1440, height=900, theme="light"):
 
 def _nav(page, target: str) -> None:
     """A page of the shell from its navigation, through the phone's drawer where the bar is narrow."""
+    close_place(page)
+    if target == "chat":
+        return
     if page.evaluate("document.documentElement.dataset.layout === 'stack'"):
         back = page.locator('.page.active [data-shell-back]:visible')
         while back.count():
@@ -544,7 +549,7 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
                                        expect(page.locator(".costs-allowance-line")).to_have_text([reached, held, model])))
             page = pages[COMBOS[0]]
             opened = page.evaluate_handle("""() => { const seen = [];
-                window.addEventListener('ouro:open-task', (event) => seen.push(event.detail)); return seen; }""")
+                window.addEventListener('ouro:open-task', (event) => seen.push({ task_id: event.detail.task_id, chat_id: event.detail.chat_id })); return seen; }""")
             page.locator(".costs-allowance-line [data-open-task]").click()
             assert opened.json_value() == [{"task_id": "wake-held", "chat_id": 1}]
             # ... said on the Consciousness tab with the owner's mark, in the held wake's own block under the headline

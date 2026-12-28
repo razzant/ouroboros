@@ -9,6 +9,7 @@ import asyncio
 import importlib
 import json
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ import pytest
 from tests import test_voice_browser as voice
 from tests import test_subscription_setup_browser as browser
 from tests._shared import answer_projects
+from tests._shell_navigation import close_place, open_nav
 
 subscription_ui = browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -592,13 +594,15 @@ def test_project_call_names_and_reveals_its_room_across_navigation(subscription_
     start_call(page, room)
     retained = page.locator(room).element_handle()
     assert posts[-1]["chat_id"] == 71
-    page.locator('[data-nav-page="settings"]').click()
+    open_nav(page, "settings")
     mark = page.locator(".call-mark")
     expect(mark).to_be_visible()
     expect(mark.locator(".call-mark-room")).to_have_text("Voice project")
     assert_live(page)
-    mark.locator(".call-mark-open").click()
+    mark.locator(".call-mark-open").click()  # the window closes over the very room, whose header names the way back
+    page.wait_for_function("() => !document.querySelector('.place-window:is(.open, [data-leaving])')")
     expect(page.locator(room)).to_be_visible()
+    expect(page.locator("#project-panel [data-shell-back]")).to_have_attribute("aria-label", re.compile("^Back to Settings"))
     expect(mark).to_be_hidden()
     page.locator('.nav-project-row[data-project-id="other-room"]').click()
     expect(page.locator(room)).to_be_hidden()
@@ -609,14 +613,14 @@ def test_project_call_names_and_reveals_its_room_across_navigation(subscription_
     expect(page.locator(room)).to_be_visible()
     assert_live(page)
     assert len(posts) == 1
-    page.locator('[data-nav-page="settings"]').click()
+    open_nav(page, "settings")
     mark.locator(".call-mark-end").click()
     assert_ended(page)
-    # DESIGN.md:3353–3356: a visited room "stays whole and quiet for its return" until teardown or deletion.
-    expect(page.locator(room)).to_have_count(1)
-    expect(page.locator(room)).to_be_hidden()
-    assert retained.evaluate("el => el.isConnected"), "ending the call keeps the same visited room"
     expect(mark).to_be_hidden()
+    assert page.locator("html").get_attribute("data-place-open") == "settings", "End ends the call alone"
+    close_place(page)
+    expect(page.locator(room)).to_be_visible()
+    assert retained.evaluate("el => el.isConnected"), "ending the call keeps the same room"
     assert not subscription_ui["errors"]
 
 
@@ -642,13 +646,8 @@ def open_calls_settings(page):
 
 
 def navigate(page, name):
-    target = page.locator(f'[data-nav-page="{name}"]')
-    if page.locator('html').get_attribute('data-layout') == 'stack' and not page.locator('body').evaluate("node => node.classList.contains('nav-drawer-open')"):
-        toggle = page.locator('[data-mobile-nav-toggle]:visible').first
-        while not toggle.count():
-            page.locator('.page.active .app-page-header .shell-back:visible').first.click()
-        toggle.click()
-    target.click()
+    """A place by its icon; `chat` is the room under it again, by the window's own ×."""
+    close_place(page) if name == 'chat' else open_nav(page, name)
 
 
 def _call_locale(page):
@@ -1069,11 +1068,30 @@ def test_catalog_settings_save_and_client_devices(subscription_ui, monkeypatch, 
     page.wait_for_function('__settingsSignals.length === 1')
     assert subscription_ui['call_saves'][-1]['instructions'] == 'Speak briefly in this synthetic call.'
     assert not any('device' in key or key == 'echoCancellation' for key in subscription_ui['call_saves'][-1])
-    # Back returns to Main, retaining Extensions. Choosing another page explicitly removes the old form;
-    # another skill's mount signal and a fresh Calls form must still bind the device controls and autosave once.
+    # Closing the window ends a device test at once, one still waiting for its permission too, and keeps the form.
+    # Choosing another page explicitly removes the old form; another skill's mount signal and a fresh Calls form must
+    # still bind the device controls and autosave once.
     form.locator('[data-call-processing="echoCancellation"]').check()
-    page.locator('#page-skills .app-page-header [data-shell-back]').click()
-    expect(page.locator('#page-chat')).to_be_visible()
+    form.locator('[data-call-test="mic"]').click()
+    expect(form.locator('[data-call-meter]')).to_be_visible()
+    page.evaluate("""() => { const media = navigator.mediaDevices, ask = media.getUserMedia.bind(media);
+        window.__letDevice = null;
+        media.getUserMedia = async (wanted) => { if (window.__holdDevice) await new Promise((go) => { window.__letDevice = go; }); return ask(wanted); }; }""")
+    ended = "() => __callFixture.tracks.length > 0 && __callFixture.tracks.every((track) => track.readyState === 'ended')"
+    page.locator('.place-close').click()
+    assert page.evaluate(ended), 'the test ended at the closing press'
+    close_place(page)
+    open_calls_settings(page)
+    form.locator('[data-call-test="mic"]').wait_for(state='visible')
+    page.wait_for_function("() => document.querySelector('#content[data-still]')")
+    page.evaluate("window.__holdDevice = true")
+    form.locator('[data-call-test="mic"]').click()
+    page.wait_for_function("() => window.__letDevice")
+    page.locator('.place-close').click()
+    page.evaluate("() => { window.__holdDevice = false; window.__letDevice(); }")
+    close_place(page)
+    page.wait_for_timeout(300)
+    assert page.evaluate(ended), 'a permission that came late started nothing'
     page.evaluate("window.__ouroSettings.open('tools', {map: true})")
     expect(page.locator('#page-skills [data-settings-page="skill/live_conversation"]')).to_have_count(0)
     page.evaluate("window.dispatchEvent(new CustomEvent('ouro:extension-settings-mounted'))")

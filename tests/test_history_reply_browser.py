@@ -18,6 +18,7 @@ from ouroboros.chat_chain import format_address, row_address
 from ouroboros.chat_references import reference_from_row
 from ouroboros.project_dialogue import build_owner_message_ref
 from ouroboros.projects_registry import bind_task_to_project, create_project
+from tests._shell_navigation import close_place
 from tests import _room_browser_shared as room_browser
 from tests._landing_marks import record_marks, start_landing
 from tests._shared import producer_evidence_dir
@@ -923,6 +924,7 @@ def test_cancelled_failed_and_overlapping_quotes_keep_newer_intent(direct_server
                 if interrupt == 'gesture':
                     page.locator('#chat-messages').dispatch_event('wheel', {'deltaY': -100})
                 elif interrupt == 'leave':
+                    close_place(page)
                     page.locator('[data-nav-page="files"]').click()
                 else:
                     _quote(page, fixture['sources']['converted']['address']).click()
@@ -932,7 +934,7 @@ def test_cancelled_failed_and_overlapping_quotes_keep_newer_intent(direct_server
                 page.evaluate(_FRAMES)
                 assert page.locator('#pchat-quote-triage-messages').count() == 0, 'stale lookup created a destination'
                 if interrupt == 'leave':
-                    page.locator('[data-nav-page="chat"]').click()
+                    close_place(page)
                 page.locator('#chat-scroll-bottom').evaluate('n => n.click()')
                 _idle(page, '#chat-messages')
             assert page.locator('#chat-input').input_value() == 'Draft through failed lookup'

@@ -60,7 +60,7 @@ Shared
   page_header.js, ui_interactions.js, scroll_fade.js, utils.js, ui_primitives.js — headers, dialogs, menus, helpers
   i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translation of the interface
   layout.js, layers.js, keyboard_viewport.js, drawer_drag.js, host_telegram.js, telegram_reopen.js — wide or narrow; layers; keyboard; drawer; Telegram
-  shell_motion.js, motion.js, room_retire.js, page_places.js — moving between places
+  place_window.js, shell_motion.js, motion.js, room_retire.js, page_places.js — the window a page opens in over the room; moving between places
   page_icons.js, fluent_glyphs.js, segment_fill.js, ui_hint.js, toast.js, toast_geometry.js, api_client.js — icons, hints, notices; calls to my server
 ```
 

@@ -70,6 +70,7 @@ import { apiFetch, createAccountReset, getAccountReset, refreshAccountResources,
 import { harnessPresentation } from './harness_presentation.js';
 import { createObservationReads, isSubscriptionKind, lifecycleVerdict, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
 import { fmt, tx } from './i18n.js';
+import { isLeaving } from './layout.js';
 
 export const STATUS_ENDPOINT = '/api/claudexor/status';
 export const WAKE_ENDPOINT = '/api/claudexor/wake';
@@ -1448,7 +1449,7 @@ export function bindStatusSurface(store, {
     const visible = () => {
         if (!elementId) return true;
         const el = getDoc()?.getElementById?.(elementId);
-        return Boolean(el) && el.offsetParent != null;
+        return Boolean(el) && el.offsetParent != null && !isLeaving(el);
     };
     const disposers = [store.subscribe(listener, { visible })];
     const target = getWin();

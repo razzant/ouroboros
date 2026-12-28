@@ -61,10 +61,16 @@ test('a resize or rotation across the switch repaints and announces once', () =>
     assert.equal(s.events.length, 1);
 });
 
+test('an open place is a sheet in the stack layout and anywhere in Telegram, else a window', async () => {
+    const { placeIsSheet } = await import('../modules/layout.js');
+    const sheet = (layout, telegramFullscreen) => placeIsSheet({ root: { dataset: { layout, telegramFullscreen } } });
+    assert.deepEqual([sheet('docked'), sheet('stack'), sheet('docked', 'active'), sheet('stack', 'active')], [false, true, true, true]);
+});
+
 test('the rows in front: of the open drawer, else of an open Project, else of the page shown', async (t) => {
     const { barsEnd, topBars } = await import('../modules/layout.js');
     // This document answers each query with the query itself: the places are told apart, how a row is found is not pinned.
-    const bars = (layout, ...classes) => topBars({ documentElement: { dataset: { layout } },
+    const bars = (layout, ...classes) => topBars({ documentElement: { dataset: { layout, ...(classes.includes('place') ? { placeOpen: 'files' } : {}) } },
         body: { classList: { contains: (name) => classes.includes(name) } }, querySelectorAll: (selector) => [selector] });
     const page = bars('docked').shown, project = bars('docked', 'project-panel-open').shown;
     const drawer = bars('stack', 'nav-drawer-open', 'project-panel-open').shown;
@@ -72,6 +78,7 @@ test('the rows in front: of the open drawer, else of an open Project, else of th
     assert.equal(places.size, 3, 'each place has rows of its own');
     assert.deepEqual(bars('stack', 'nav-drawer-open').shown, drawer, 'the drawer stands in front of a page and of a Project');
     assert.deepEqual(bars('docked', 'nav-drawer-open').shown, page, 'a docked sidebar is no drawer');
+    assert.deepEqual(bars('docked', 'project-panel-open', 'place').shown, page, 'an open place stands in front of the Project under it');
     assert.deepEqual(new Set(bars('docked').all), places, 'each is watched, shown or not');
     assert.deepEqual(topBars(null), { shown: [], all: [] });
 

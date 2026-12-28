@@ -36,6 +36,7 @@ import pytest
 
 from ouroboros import dialogue_store, places
 from tests._shared import producer_evidence_dir
+from tests._shell_navigation import close_place
 from tests.system_e2e.harness import (
     ArtifactOracle,
     ModelGate,
@@ -310,6 +311,7 @@ class Consumer:
         self.problems.check(overflow["scroll"] <= overflow["client"] + 1, f"{name}: the page scrolls sideways {overflow}")
 
     def go(self, view):
+        close_place(self.page)
         self.page.locator(f'[data-nav-page="{view}"]').click()
         self.page.evaluate(_SETTLE)
 

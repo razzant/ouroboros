@@ -7,6 +7,8 @@ beside a page that is always open, and the card is the pane the list's Ouroboros
 the way the owner does in each layout."""
 from __future__ import annotations
 
+from tests._shell_navigation import close_place
+
 SETTINGS = "#page-settings"
 HEADER_BACK = f"{SETTINGS} > .app-page-header [data-shell-back]"
 LEAD_NAME = f"{SETTINGS} [data-settings-lead-name]"
@@ -23,12 +25,17 @@ EXTENSIONS_DOOR = f'{SETTINGS} [data-settings-open="page:skills"]'
 
 
 def press_nav(page, name: str) -> None:
-    """Press the sidebar row of `name` in place, as a script click (a phone's closed drawer needs no opening).
-    Extensions has no row (owner 24.11): Settings' row, then its door in Settings' list, pressed the same way."""
+    """Press the sidebar row of `name` in place, as a script click (a phone's closed drawer needs no opening). An open place
+    lies over the sidebar and is closed first; that alone is the way back to Main it was opened over. Extensions has no row
+    (owner 24.11): Settings' row, then its door in Settings' list, pressed the same way."""
     if name == 'skills':
         press_nav(page, 'settings')
         page.wait_for_function("() => document.getElementById('page-settings')?.classList.contains('active')")
         page.locator(EXTENSIONS_DOOR).first.evaluate('row => row.click()')
+        return
+    covered = page.locator('html').get_attribute('data-place-open')
+    close_place(page)
+    if name == 'chat' and covered and not page.locator('body.project-panel-open').count():
         return
     page.locator(f'#primary-sidebar [data-nav-page="{name}"]').first.evaluate('row => row.click()')
 
@@ -36,6 +43,7 @@ def press_nav(page, name: str) -> None:
 def open_extensions(page, *, timeout: float = 10_000):
     """Open Extensions as the owner does: Settings from the rail (in the drawer where the shell is one column), the
     list back in view where one column shows a page, then Settings' door to Extensions. Returns its page."""
+    close_place(page)
     toggle = page.locator('[data-mobile-nav-toggle]:visible').first
     if toggle.count() and toggle.get_attribute('aria-expanded') != 'true':
         toggle.click()

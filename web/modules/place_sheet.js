@@ -91,7 +91,7 @@ function circleHtml(place, ui) {
     const choice = circles ? `<select class="ui-control" data-place-circle aria-label="${escapeHtml(tr('places.circle', 'Circle'))}">${options.map((option) =>
         `<option value="${escapeHtml(option.value)}"${option.value === (circle?.id || '') ? ' selected' : ''}${option.authored ? ' data-i18n-authored' : ''}>${escapeHtml(option.label)}</option>`).join('')}</select>`
         : ui.circlesFailed ? '' : `<span class="place-sheet-note" role="status">${tr('circles.reading', 'Reading circles…')}</span>`;
-    const edit = circle ? `<button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="edit-circle">${tr('places.circle.edit', 'Edit in circle')}${doorSignHtml(true)}</button>` : '';
+    const edit = circle ? `<button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="edit-circle">${tr('places.circle.edit', 'Edit in circle')}${doorSignHtml()}</button>` : '';
     // A failed read of the circles says so beside the way to read them again (any circles read before stay chosen).
     const failed = ui.circlesFailed ? `${statusLine({ text: tr('circles.unavailable', 'Circles could not be read.'), tone: 'warn' })}
         <div class="place-sheet-actions"><button type="button" class="btn btn-default btn-sm" data-place-act="read-circles">${escapeHtml(tr('places.retry', 'Try again'))}</button></div>` : '';
@@ -133,7 +133,7 @@ function stateHtml(place, ui) {
     const note = quiet ? tx(quiet.note, quiet.note)
         : place.state === 'active' && noKindChecked(place) ? tr('places.state.active.unchecked', ACTIVE_UNCHECKED_NOTE)
             : state?.note || 'Its state could not be read.';
-    const doorHtml = door ? ` <button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="${door[0]}">${escapeHtml(door[1])}${doorSignHtml(true)}</button>` : '';
+    const doorHtml = door ? ` <button type="button" class="consciousness-inline-link ui-hit-area" data-place-act="${door[0]}">${escapeHtml(door[1])}${doorSignHtml()}</button>` : '';
     return `<div class="settings-effort-card place-state">
             <label id="place-state-label">What it does here</label>
             ${group}

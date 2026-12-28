@@ -11,6 +11,7 @@ import pytest
 
 from ouroboros.consciousness_view import describe_consciousness_state
 from tests._phone_room_shared import shot, telegram_sdk
+from tests._shell_navigation import close_place
 from tests.test_design_system_gate_browser import open_nav, rest
 from tests.test_room_work_browser import OTHER_PROJECT, PROJECT, Transport, activity, progress, reading, settle_frames
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture, subscription_ui as subscription_ui
@@ -76,40 +77,40 @@ def _gap_heads_history(page, host):
     }""", host)
 
 
-def test_hidden_main_reads_no_history_until_shown_and_tells_its_gap_at_its_head(shell_ui):
+@pytest.mark.parametrize("sheet", [False, True], ids=["window", "sheet"])
+def test_a_main_first_opened_under_a_place_reads_once_and_tells_its_gap_at_its_head(shell_ui, sheet):
     page = shell_ui["page"]
+    if sheet:
+        page.set_viewport_size({"width": 390, "height": 844})
     page.add_init_script(_ROOM_NOTICES)
     transport = Transport(page, history={1: reading(14)})
     reads = _gap_history(page, transport)
     page.goto(shell_ui["url"] + "/#settings")
     page.wait_for_selector("#page-settings.active")
-    # A room behind another page neither draws nor reads (5e72b85224, "a page change ... stops drawing and reading
-    # there"): Main opened behind Settings has read nothing and raised nothing.
+    # Main goes on living under a window and reads as it would alone; under a phone's sheet it rests until it is shown.
+    # Either way nothing of it is said over the place.
     page.wait_for_timeout(1500)
     hidden_notices = page.locator("#toast-stack .toast").count()
     hidden_reads = list(reads)
-    page.locator('[data-nav-page="chat"]').first.click()
-    page.wait_for_selector("#page-chat.active")
+    close_place(page)
     page.wait_for_selector("#page-chat .chat-load-older-note")
     shown = _room_notices(page)
     edge = _gap_heads_history(page, "#page-chat")
     first_show = len(reads)
     capture(page, f"hidden-main-shown-{shell_ui['engine']}")
-    record(f"hidden-main-{shell_ui['engine']}", {"hidden_notices": hidden_notices, "shown_notices": shown,
+    record(f"hidden-main-{sheet}-{shell_ui['engine']}", {"hidden_notices": hidden_notices, "shown_notices": shown,
                                                "hidden_reads": hidden_reads, "reads_after": len(reads), **edge})
-    assert hidden_notices == 0, "a hidden room raises no notice"
-    assert hidden_reads == [], "a room behind another page reads no history"
+    assert hidden_notices == 0, "a covered room raises no notice"
+    assert hidden_reads == ([] if sheet else [1]), "a room under a sheet reads no history, one under a window its own once"
     assert shown == [], "a shown room tells its gap at the head of its history, never as a notice over its newest rows"
     assert edge["heads"] and "gaps" in edge["note"], edge
     assert reads == [1], "showing the room reads its history once"
-    page.locator('[data-nav-page="settings"]').first.click()
-    page.wait_for_selector("#page-settings.active")
-    page.locator('[data-nav-page="chat"]').first.click()
-    page.wait_for_selector("#page-chat.active")
+    open_nav(page, "settings")
+    close_place(page)
     assert _room_notices(page) == []
     assert "gaps" in page.locator("#page-chat .chat-load-older-note").inner_text()
     assert _gap_heads_history(page, "#page-chat")["heads"], "the returned room keeps its gap at the head of its history"
-    assert len(reads) - first_show <= 1, ("a returned room catches up with at most one read", reads)
+    assert len(reads) - first_show <= (1 if sheet else 0), ("a room that rested catches up with at most one read, one that lived with none", reads)
 
 
 @pytest.mark.parametrize("chat_id", [1, 42])
@@ -1194,18 +1195,16 @@ def test_a_main_whose_field_cannot_show_its_words_gives_the_file_to_the_docked_p
 
 
 def test_where_nobody_receives_a_file_the_window_still_keeps_it_from_the_browser(shell_ui):
-    """With no room on screen (Settings) or a dialog over the room, a file dragged anywhere in the window, the sidebar
+    """With a place open over the rooms (Settings) or a dialog over the room, a file dragged anywhere in the window, the sidebar
     included, lights and softens nothing and is staged nowhere, and every event is still the page's own, so the browser
     never opens the file. The dialog gone, the room receives again; a room's own work list, which is no dialog, leaves
     its room receiving while it is open, as before."""
     page = _desk(shell_ui, projects=[PROJECT])
     facts = {"engine": shell_ui["engine"]}
     try:
-        page.locator('[data-nav-page="settings"]').first.click()
-        page.wait_for_selector("#page-settings.active")
+        open_nav(page, "settings")
         facts["settings"] = [_window_drag(page, place) for place in ("#page-settings", "#primary-sidebar")]
-        page.locator('[data-nav-page="chat"]').first.click()
-        page.wait_for_selector("#page-chat.active")
+        close_place(page)
         page.evaluate("""() => import('/static/modules/confirm_dialog.js').then((dialogs) => {
             dialogs.openConfirmDialog({ title: 'A question', body: 'Over the room.' }); })""")
         page.wait_for_selector('[role="dialog"][aria-modal="true"]')

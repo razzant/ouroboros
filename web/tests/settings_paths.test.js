@@ -279,13 +279,14 @@ test('a Settings jump retains its clean origin until Back, while a map choice re
         state.activePage = name;
         env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: name } }));
     };
-    const nav = createPageNavigation({ layers, doc: env.document, canLeave: async () => true, capture: () => {
+    const nav = createPageNavigation({ layers, doc: env.document, canLeave: async () => true, page: () => state.activePage, capture: () => {
         const saved = controls.capture();
         return { key: `settings:${state.settingsPath}`, label: 'Settings', retains: saved.retains, release: saved.release,
             restore() { shown('settings'); saved.restore(); } };
     } });
     t.after(() => nav.destroy());
-    const showPage = (name, options = {}) => nav.go(options.key || name, () => { shown(name); options.enter?.(); }, options);
+    const showPage = (name, options = {}) => nav.go(options.key || name,
+        (turn) => { state.activePage = name; turn(); shown(name); options.enter?.(); }, options);  // app.js commitPage's order
     controls = initSettings({ state, ws: env.ws, layers, showPage });
     assert.equal(controls.capture().label, 'Settings', 'the home returns to the section');
     await controls.open('test-return-clean', { map: true }); await settle();
@@ -539,7 +540,7 @@ test('one column: a row pressed before the list\'s last scroll was said leaves t
     row.setAttribute('data-settings-open', 'test-place');
     home.querySelector('[data-settings-list]').appendChild(row);
     const press = async () => { await home.fire('click', { target: row }); await settle(); home.scrollTop = 0; };
-    const back = async () => { controls.pressedAgain(); await settle(); return [shell.dataset.settingsView, home.scrollTop]; };
+    const back = async () => { await controls.open(''); await settle(); return [shell.dataset.settingsView, home.scrollTop]; };
     home.scrollTop = 200;
     await shell.fire('scroll', { target: home });
     // Moved on, and the row pressed before the engine said the move (its scroll event comes with the next frame).
@@ -560,100 +561,15 @@ test('one column: a row pressed before the list\'s last scroll was said leaves t
     assert.deepEqual([shell.dataset.settingsView, home.scrollTop], ['page', 120], 'beside its page again, the list stands where it was left');
 });
 
-test('Settings pressed again in the sidebar: two panes keep a first-level page and return from a deeper one; one column shows the list', async (t) => {
-    const { env, content, state, showPage, layers } = world(t);
-    const drawn = { first: 0, deeper: 0 };
-    let letGo = 0;
-    let firstCtx = null;
-    registerSettingsPage('test-first', { title: 'First', mount(body, { ctx }) {
-        drawn.first += 1;
-        firstCtx = ctx;
-        return { unmount() { letGo += 1; } };
-    } });
-    registerSettingsPage('test-deeper', { title: 'Deeper', mount() { drawn.deeper += 1; } });
-    const controls = initSettings({ state, layers, ws: { on() {} }, showPage, openDashboardTab() {}, setBeforePageLeave() {} });
-    const wide = { on: true };
-    layout(t, controls, content, wide);
-    const pages = () => content.querySelectorAll('.settings-page').map((el) => el.dataset.settingsPage).filter(Boolean);
-    const level = (path) => content.querySelectorAll('.settings-page').find((el) => el.dataset.settingsPage === path);
-    let announced = 0;
-    env.window.addEventListener('ouro:settings-page-shown', () => { announced += 1; });
-    await controls.open('test-first');
-    await settle();
-    const firstEl = level('test-first');
-    announced = 0;
-
-    // Beside the list, a first-level page: nothing closes, nothing is drawn or announced again.
-    assert.equal(controls.pressedAgain(), true);
-    await settle();
-    assert.deepEqual([pages(), state.settingsPath, drawn.first, letGo, announced], [['test-first'], 'test-first', 1, 0, 0]);
-    assert.equal(level('test-first'), firstEl);
-
-    // A deeper level: back to its section's first-level page, as it was left.
-    firstCtx.openSettings('test-deeper');
-    await settle();
-    controls.pressedAgain();
-    await settle();
-    assert.deepEqual([pages(), state.settingsPath, drawn.first, letGo], [['test-first'], 'test-first', 1, 0]);
-    assert.equal(firstEl.hidden, false);
-
-    // One column: the list, whatever level was open.
-    wide.on = false;
-    firstCtx.openSettings('test-deeper');
-    await settle();
-    controls.pressedAgain();
-    await settle();
-    assert.deepEqual([pages(), state.settingsPath], [[], '']);
-
-    // Settings not shown: the press is the sidebar's ordinary showing, not this one.
-    state.activePage = 'chat';
-    assert.equal(controls.pressedAgain(), false);
-});
-
-// The sidebar's press (app.js `pressNavPage`): Settings pressed while shown goes to `pressedAgain`, never to an opening
-// anew, and the open drawer it was pressed in closes as it does for every other place; another page is shown.
-test('app.js: Settings and Extensions pressed again go to pressedAgain and close the open drawer', () => {
+test('app.js: a press on an icon shows its place as it was left, a map choice, and resets nothing in it', () => {
     const source = readFileSync(join(ROOT, 'web/app.js'), 'utf8').replace(/\r\n?/g, '\n');
-    const from = source.search(/\nfunction pressNavPage\(/);
-    const until = source.indexOf('\n}\n', from + 1);
-    assert.ok(from >= 0 && until > from, 'pressNavPage is a top-level function in app.js');
-    const calls = [];
-    const context = vm.createContext({
-        state: { activePage: 'settings' }, navState: { mobileDrawerOpen: true },
-        settingsControls: { pressedAgain: () => calls.push('again'), open: (path) => calls.push(`open:${path}`) },
-        skillsControls: { pressedAgain: () => calls.push('extensions-again') },
-        setMobileDrawerOpen: (open) => { calls.push(`drawer:${open}`); context.navState.mobileDrawerOpen = open; },
-        dashboardControls: { pressedAgain: () => calls.push('dashboard-again') },
-        showPage: (name, options) => {
-            assert.equal(options.map, true);
-            calls.push(`show:${name}`);
-            options.enter?.();
-            if (context.navState.mobileDrawerOpen) context.setMobileDrawerOpen(false);
-        },
-    });
-    vm.runInContext(source.slice(from + 1, until + 2), context);
-    // Execute the actual registration too: an unused correct helper is no protection against an old callback.
+    // Execute the actual registration: an unused correct helper is no protection against an old callback.
     const binding = source.match(/document.querySelectorAll\('\[data-nav-page\]'\)\.forEach\(btn => \{[\s\S]*?\n\}\);/)[0];
-    const buttons = ['settings', 'dashboard', 'skills'].map((name) => ({ dataset: { navPage: name },
+    const calls = [], buttons = ['chat', 'settings', 'dashboard'].map((name) => ({ dataset: { navPage: name },
         addEventListener(type, callback) { assert.equal(type, 'click'); this.click = callback; } }));
-    context.document = { querySelectorAll: () => buttons };
-    vm.runInContext(binding, context);
-    buttons[0].click();
-    assert.deepEqual(calls, ['show:settings', 'again', 'drawer:false']);
-    // No drawer open (two panes, or the drawer already closed): nothing else happens.
-    calls.length = 0;
-    buttons[0].click();
-    assert.deepEqual(calls, ['show:settings', 'again']);
-    // Away from Settings, or another page: the ordinary showing, which closes the drawer itself.
-    calls.length = 0;
-    context.state.activePage = 'chat';
-    buttons[0].click();
-    buttons[1].click();
-    assert.deepEqual(calls, ['show:settings', 'show:dashboard', 'dashboard-again']);
-    calls.length = 0;
-    context.state.activePage = 'skills';
-    buttons[2].click();
-    assert.deepEqual(calls, ['show:skills', 'extensions-again']);
+    vm.runInNewContext(binding, { document: { querySelectorAll: () => buttons }, showPage: (name, options) => calls.push([name, { ...options }]) });
+    for (const button of buttons) button.click();
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['chat', { map: true }], ['settings', { map: true }], ['dashboard', { map: true }]]);
 });
 
 // The first-level page two panes land on is the one last opened on this device (docs/DESIGN.md "Settings"), kept across
@@ -864,7 +780,7 @@ test('the header Back is hidden beside the list, leads to the list in one column
     assert.deepEqual([pages(), back()], [[], null]);
 });
 
-test('after a jump into Settings a level opened there peels before the jump; the landing stays under its return', async (t) => {
+test('after a jump from another place a level opened in Settings peels before the jump; the landing stays under its return', async (t) => {
     const { createPageNavigation } = await import('../modules/page_navigation.js');
     const { env, content, state, layers } = world(t);
     env.document.createElement = (tag) => new DescendantStub(tag);
@@ -878,35 +794,63 @@ test('after a jump into Settings a level opened there peels before the jump; the
         state.activePage = name;
         env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: name } }));
     };
-    const nav = createPageNavigation({ layers, doc: env.document, canLeave: async () => true,
-        capture: () => ({ key: state.activePage, label: 'Main', restore() { shown('chat'); } }) });
+    const nav = createPageNavigation({ layers, doc: env.document, canLeave: async () => true, page: () => state.activePage,
+        capture: () => ({ key: state.activePage, label: 'Dashboard', restore() { shown('dashboard'); } }) });
+    state.activePage = 'dashboard';
     t.after(() => nav.destroy());
-    const showPage = (name, options = {}) => nav.go(options.key || name, () => { shown(name); options.enter?.(); }, options);
+    const showPage = (name, options = {}) => nav.go(options.key || name,
+        (turn) => { state.activePage = name; turn(); shown(name); options.enter?.(); }, options);  // app.js commitPage's order
     const controls = initSettings({ state, layers, ws: { on() {} }, showPage, openDashboardTab() {}, setBeforePageLeave() {} });
     content.querySelector('[data-settings-home]').getClientRects = () => [];  // one column: a level hides the list
     const said = () => content.querySelector('.app-page-header [data-shell-back]')?.getAttribute('aria-label') || null;
     const pages = () => content.querySelectorAll('.settings-page').map((level) => level.dataset.settingsPage);
     const kinds = () => layers.ids().map((id) => (layers.get(id).returnTo ? 'return' : layers.get(id).back.label));
-    // Main → Settings › Landing (the jump): its landing is the return itself.
+    // Dashboard → Settings › Landing (the jump): its landing is the return itself.
     await controls.open('test-landing'); await settle();
-    assert.deepEqual([pages(), kinds(), said()], [['test-landing'], ['return'], 'Back to Main']);
+    assert.deepEqual([pages(), kinds(), said()], [['test-landing'], ['return'], 'Back to Dashboard']);
     // A level opened there afterwards goes above the return and is the first to go.
     deeper(); await settle();
     assert.deepEqual([pages(), kinds(), said()], [['test-landing', 'test-after'], ['return', 'Landing'], 'Back to Landing']);
     layers.back('escape'); await settle();
-    assert.deepEqual([pages(), kinds(), said()], [['test-landing'], ['return'], 'Back to Main']);
+    assert.deepEqual([pages(), kinds(), said()], [['test-landing'], ['return'], 'Back to Dashboard']);
     layers.back('escape'); await settle();
-    assert.deepEqual([state.activePage, kinds()], ['chat', []]);
+    assert.deepEqual([state.activePage, kinds()], ['dashboard', []]);
     // A landing's own parent stays under the jump: landing on Landing › After puts After's Back to Landing beneath the
     // return, and it is there once the jump is spent.
     await controls.open('test-landing', { map: true }); await settle();
     deeper(); await settle();
-    await showPage('chat', { map: true }); await settle();
+    await showPage('dashboard', { map: true }); await settle();
     await controls.open('test-after'); await settle();
-    assert.deepEqual([pages(), kinds(), said()], [['test-landing', 'test-after'], ['Landing', 'return'], 'Back to Main']);
+    assert.deepEqual([pages(), kinds(), said()], [['test-landing', 'test-after'], ['Landing', 'return'], 'Back to Dashboard']);
     layers.back('escape'); await settle();
     await showPage('settings', { map: true }); await settle();
     assert.deepEqual([pages(), kinds(), said()], [['test-landing', 'test-after'], ['Settings', 'Landing'], 'Back to Landing']);
+});
+
+test('a row that a page draws late is brought into view, and takes the focus only while the person has gone to no other field', async (t) => {
+    const { env, content, state, showPage, layers } = world(t);
+    env.document.createElement = (tag) => new DescendantStub(tag);
+    const watched = [], before = globalThis.MutationObserver;
+    globalThis.MutationObserver = class { constructor(fn) { this.fn = fn; watched.push(this); } observe() {} disconnect() {} };
+    t.after(() => { globalThis.MutationObserver = before; });
+    let body = null;
+    registerSettingsPage('test-late', { title: 'Late', mount(container) { body = container; } });
+    const controls = initSettings({ state, layers, ws: { on() {} }, showPage, setBeforePageLeave() {} });
+    const search = content.querySelector('#settings-search');
+    for (const typing of [true, false]) {
+        await controls.open(''); await settle();
+        env.document.activeElement = null;
+        await controls.open('test-late', { row: 'late' }); await settle();
+        if (typing) search.focus();
+        const row = new DescendantStub('div'), control = new DescendantStub('button');
+        let seen = 0;
+        row.setAttribute('data-setting-row', 'late'); control.setAttribute('data-setting-control', '');
+        row.scrollIntoView = () => { seen += 1; };
+        row.append(control); body.append(row);
+        watched.at(-1).fn();
+        assert.equal(seen, 1, 'the row is shown');
+        assert.equal(env.document.activeElement, typing ? search : control);
+    }
 });
 
 test('a direct child address keeps its named parent and row; a first-level address has no extra level', async (t) => {

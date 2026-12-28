@@ -133,7 +133,7 @@ def test_skills_count_follows_the_visible_extensions_list(skills_browser, width)
             expect(answer).to_be_hidden()
             page.wait_for_timeout(450)  # beyond the coalesced lifecycle notification
             assert skills.requests.count(("GET", "/api/extensions")) == reads
-            page.evaluate("() => window.skillsView.pressedAgain()")
+            page.evaluate("() => window.skillsView.open("")")
         expect(answer).to_contain_text("2 installed")
         assert skills.requests.count(("GET", "/api/extensions")) == reads + 1
         page.evaluate(TAB_HIDDEN, True)

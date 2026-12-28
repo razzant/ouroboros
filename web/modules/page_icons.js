@@ -126,9 +126,9 @@ export const SHELL_ICONS = {
     copy: fillIcon(regular('copy'), 14),
 };
 
-// A door's sign after its words (ui.css .ui-door-sign, DESIGN "A navigation row"): the chevron for a move inside its
-// place, ↗ (`out`) for a door out to another section. The door's producer says which, never its words, which carry no
-// mark of their own; the sign is decorative, the words name the door.
+// A door's sign after its words (ui.css .ui-door-sign, DESIGN "A navigation row"): the chevron for a door to a page,
+// of this place or another, ↗ (`out`) for one into a conversation. The door's producer says which, never its words, which
+// carry no mark of their own; the sign is decorative, the words name the door.
 const DOOR_OUT = fillIcon(regular('arrow-up-right'), 16);
 export const doorSignHtml = (out = false) =>
     `<span class="ui-door-sign"${out ? ' data-out' : ''} aria-hidden="true">${out ? DOOR_OUT : SHELL_ICONS.chevron}</span>`;

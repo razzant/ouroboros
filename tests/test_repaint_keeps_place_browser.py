@@ -43,7 +43,7 @@ REPAINT = """async () => {
     const frames = () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
     const name = (e) => e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + [...e.classList].slice(0, 2).map((c) => '.' + c).join('')
         + (e.dataset.settingsPage ? `[${e.dataset.settingsPage}]` : '');
-    const boxes = [...document.querySelectorAll('#content *')].filter((e) => {
+    const boxes = [...document.querySelectorAll('.page.active *')].filter((e) => {
         const style = getComputedStyle(e);
         return /(auto|scroll)/.test(style.overflowY) && e.getClientRects().length && e.clientHeight > 80
             && !e.closest(OWN_PLACE) && e.tagName !== 'TEXTAREA';

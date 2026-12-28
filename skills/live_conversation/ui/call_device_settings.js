@@ -85,7 +85,8 @@ export function bindDeviceSettings(root, env = globalThis) {
     const $ = selector => root.querySelector(selector);
     const media = env.navigator?.mediaDevices;
     const status = $('[data-call-device-status]');
-    const onScreen = () => !env.document.hidden && root.isConnected && root.getClientRects().length;
+    // A place's window folds away with its page still drawn (`data-leaving`): the page was left at the closing press.
+    const onScreen = () => !env.document.hidden && root.isConnected && root.getClientRects().length && !root.closest?.('[data-leaving]');
     let disposed = false, generation = 0, capture = null, context = null, frame = 0, timer = 0;
     let refusal = null;
     const paintRefusal = () => fmtInto(status, refusal.template, refusal.values);

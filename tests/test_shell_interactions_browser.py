@@ -368,11 +368,12 @@ def test_the_saved_archive_shows_telegrams_back_over_main(shell_ui, tmp_path):
 
 
 def test_a_skills_sheet_shows_telegrams_back_and_one_back_closes_the_sheet_alone(shell_ui, tmp_path):
-    """Extensions opened by its address. Two panes hold no layer, so the sheet is the only one and Telegram's Close returns
-    after it. On a phone the skills are a level over the section's list: Back takes the sheet, the next one the level."""
+    """Extensions opened by its address, in the window of a place, which is a layer itself. On a phone the skills are a level
+    over the section's list besides: Back takes the sheet, the next one the level, the last one the window, and only then
+    does Telegram's Close return."""
     engine = shell_ui['engine']
     title = '#page-skills .skills-card[data-skill="gate_skill"] .skills-card-name'
-    seen, under, left = {}, {}, None
+    seen, under, left = {}, {}, {}
     try:
         for layout, size in (('tablet', telegram_windows.TABLET), ('phone', telegram_windows.PHONE)):
             page = telegram_room(shell_ui, size)
@@ -388,17 +389,18 @@ def test_a_skills_sheet_shows_telegrams_back_and_one_back_closes_the_sheet_alone
             seen[layout] = leave_every_way(page, door, 'dialog.skills-detail-sheet [data-sheet-close]',
                                            f'telegram-window-skill-{layout}-{engine}',
                                            door.click if layout == 'tablet' else None)
-            if layout == 'phone':
+            for size in range(len(under[layout]) - 1, -1, -1):
                 press_back(page, 'telegram')
-                wait_quietly(page, '() => window.__ouroLayers.size() === 0')
-                left = page.evaluate(telegram_windows.STATE)
+                wait_quietly(page, f'() => window.__ouroLayers.size() === {size}')
+                rest(page)
+            left[layout] = {**page.evaluate(telegram_windows.STATE), 'place': page.evaluate('document.documentElement.dataset.placeOpen || ""')}
             page.close()
     finally:
         evidence(tmp_path, f'telegram-skill-{engine}', {'under': under, 'seen': seen, 'left': left})
-    assert under['tablet'] == [] and len(under['phone']) == 1, under
-    for layout in seen:
+    assert under['tablet'] == ['place'] and under['phone'][0] == 'place' and len(under['phone']) == 2, under
+    for layout in ('tablet', 'phone'):
         telegram_windows.check(seen[layout], under[layout])
-    assert left['telegram'] == 'close' and left['layers'] == [], left
+        assert left[layout]['telegram'] == 'close' and left[layout]['layers'] == [] and left[layout]['place'] == '', left
 
 
 def test_a_file_in_a_phone_project_closes_before_the_project_does(shell_ui, tmp_path):
@@ -443,7 +445,8 @@ FILES_BACK_FACTS = """() => {
 def test_back_returns_a_narrow_files_page_from_its_file_to_the_list(shell_ui, tmp_path, via):
     """#7: a file shown alone on a phone is one dismissable layer, so the system Back and Telegram's Back close it the
     way Back to folder does: the list, focus on the file's row, its unsaved draft kept for that row. Escape in the
-    editor closes it the same way; the desk split registers no layer, and a page narrow again registers it again."""
+    editor closes it the same way; the desk split registers no layer, and a page narrow again registers it again. Under
+    it lies the window of the place, which the next Back closes."""
     page = seed_page(shell_ui, 390, 844, telegram=via == 'telegram')
     page.route('**/api/files/read*', lambda route: route.fulfill(json={
         'path': 'notes.md', 'name': 'notes.md', 'size': 11, 'display_path': '/workspace/notes.md',
@@ -472,33 +475,39 @@ def test_back_returns_a_narrow_files_page_from_its_file_to_the_list(shell_ui, tm
         facts['escape'] = page.evaluate(FILES_BACK_FACTS)
         row.click()
         page.set_viewport_size({'width': 1280, 'height': 860})
-        wait_quietly(page, '() => !window.__ouroLayers?.size()')
+        wait_quietly(page, '() => window.__ouroLayers?.size() === 1')
         page.wait_for_timeout(200)
         facts['desk'] = page.evaluate(FILES_BACK_FACTS)
         page.set_viewport_size({'width': 390, 'height': 844})
-        wait_quietly(page, '() => window.__ouroLayers?.size() === 1')
+        wait_quietly(page, '() => window.__ouroLayers?.size() === 2')
         page.wait_for_timeout(200)
         facts['narrow_again'] = page.evaluate(FILES_BACK_FACTS)
+        for left in (1, 0):
+            press_back(page, via)
+            wait_quietly(page, f'() => window.__ouroLayers?.size() === {left}')
+            rest(page)
+        facts['closed'] = {**page.evaluate(FILES_BACK_FACTS), 'place': page.evaluate('document.documentElement.dataset.placeOpen || ""')}
     finally:
         evidence(tmp_path, f'shell-files-back-{via}-{shell_ui["engine"]}', facts)
         page.close()
-    assert facts['list']['layers'] == [] and facts['list']['view'] == 'list', facts
+    assert facts['list']['layers'] == ['place'] and facts['list']['view'] == 'list', facts
     opened = facts['open']
-    assert opened['layers'] == ['files-file'] and opened['armed'] and opened['file'] and not opened['list'], facts
+    assert opened['layers'] == ['place', 'files-file'] and opened['armed'] and opened['file'] and not opened['list'], facts
     # Telegram owns Back in its native row; the page gives focus to the visible file instead.
     assert opened['focus'] == ('file' if via == 'telegram' else 'back'), facts
     back = facts['back']
-    assert back['layers'] == [] and back['view'] == 'list' and back['list'] and not back['file'], facts
+    assert back['layers'] == ['place'] and back['view'] == 'list' and back['list'] and not back['file'], facts
     assert back['focus'] == 'notes.md' and back['unsaved'] == ['notes.md'], facts
     assert back['editor'] == 'Draft kept by Back', facts
-    assert facts['reopened']['layers'] == ['files-file'] and facts['reopened']['editor'] == 'Draft kept by Back', facts
+    assert facts['reopened']['layers'] == ['place', 'files-file'] and facts['reopened']['editor'] == 'Draft kept by Back', facts
     escape = facts['escape']
-    assert escape['layers'] == [] and escape['view'] == 'list' and escape['focus'] == 'notes.md', facts
+    assert escape['layers'] == ['place'] and escape['view'] == 'list' and escape['focus'] == 'notes.md', facts
     assert escape['editor'] == 'Draft kept by Back' and escape['unsaved'] == ['notes.md'], facts
-    assert facts['desk']['layers'] == [] and facts['desk']['list'] and facts['desk']['file'], facts
-    assert facts['narrow_again']['layers'] == ['files-file'] and facts['narrow_again']['view'] == 'file', facts
+    assert facts['desk']['layers'] == ['place'] and facts['desk']['list'] and facts['desk']['file'], facts
+    assert facts['narrow_again']['layers'] == ['place', 'files-file'] and facts['narrow_again']['view'] == 'file', facts
+    assert facts['closed']['layers'] == [] and facts['closed']['place'] == '', facts
     if via == 'telegram':
-        assert (opened['telegramBack'], back['telegramBack'], facts['desk']['telegramBack']) == (True, False, False), facts
+        assert [facts[at]['telegramBack'] for at in ('open', 'back', 'desk', 'closed')] == [True, True, True, False], facts
 
 
 @pytest.mark.parametrize('width,height', [(1280, 860), (390, 844)])
@@ -801,16 +810,15 @@ TITLE_BAND = """({band, allowed}) => {
             } else unexpected.push({x, y, messages, target: t.outerHTML.slice(0, 200)});
         }
     }
-    const tab = document.querySelector('.page.active .app-tab');
     const header = document.querySelector('.page.active .app-page-header');
-    return {controls: [...controls], unexpected, empty, drags, height: header.getBoundingClientRect().height,
-        firstTabTop: tab ? Math.round(tab.getBoundingClientRect().top) : null};
+    return {controls: [...controls], unexpected, empty, drags, height: header.getBoundingClientRect().height};
 }"""
 
 
 @pytest.mark.parametrize('page_name', ['dashboard', 'settings', 'skills', 'files', 'widgets'])
 def test_the_desktop_title_band_over_a_page_moves_the_window(shell_ui, tmp_path, page_name):
-    """Composition A: only intended navigation/actions occupy the band; plain space still requests native drag."""
+    """The app's title band lies over the veil of an open place: every press there moves the app and none closes the place.
+    The place's own head stands below it, in the window, and its controls ask nothing of the Mac window."""
     page = seed_page(shell_ui, 1280, 860)
     # The production document-start script and its messages, with only the native bridge replaced by a recorder.
     # AppKit's window movement itself is covered separately; no owner window is used here.
@@ -821,32 +829,15 @@ def test_the_desktop_title_band_over_a_page_moves_the_window(shell_ui, tmp_path,
     try:
         boot(page, shell_ui)
         page.evaluate("window.__ouroWindowChrome({doc: performance.timeOrigin, top: 52, start: 78})")
-        # Extensions opens through Settings' door (owner 24.11), so its band leads with the ordinary Back to Settings.
         open_nav(page, page_name)
         settle(page)
-        if page_name == 'dashboard':  # it opens on Activity; Logs' filters and Clear are the band's fullest case
+        if page_name == 'dashboard':  # it opens on Activity; Logs' filters and Clear are the head's fullest case
             page.locator('[data-dashboard-tab="logs"]').click()
             settle(page)
-        allowed = ('.app-page-lead .app-tab, .app-page-lead .files-crumb, .settings-search, '
-                   '.app-page-header #log-filters button, .app-page-header #btn-clear-logs, '
-                   '.app-page-header [data-shell-back], '
-                   '.app-page-toolbar :is(#skills-refresh, #skills-update-all, #files-refresh, '
-                   '#files-new-file, #files-new-dir, #files-paste)')
-        facts['band'] = page.evaluate(TITLE_BAND, {'band': 52, 'allowed': allowed})
+        # The window begins under 48 px of air: the last row of the 52 px band lies on its head, above every control.
+        facts['band'] = page.evaluate(TITLE_BAND, {'band': 48, 'allowed': '.app-page-header :is(button, input), .place-close'})
         band = facts['band']
-        assert band['height'] == 52 and band['drags'] > 0 and not band['unexpected'], facts
-        if page_name == 'widgets':
-            assert band['controls'] == [] and band['firstTabTop'] is None, facts
-        elif page_name == 'dashboard':  # Logs' filters and Clear occupy the one band.
-            assert 'btn-clear-logs' in band['controls'] and band['firstTabTop'] is None, facts
-        elif page_name == 'settings':
-            assert band['controls'] == ['settings-search'] and band['firstTabTop'] is None, facts
-        elif page_name == 'skills':  # Extensions (#3921): its pages are rail rows below the band, no tab strip in it.
-            assert sorted(band['controls']) == ['back', 'skills-refresh'] and band['firstTabTop'] is None, facts
-        else:
-            assert band['controls'], facts
-            if page_name != 'files':
-                assert 0 <= band['firstTabTop'] < 52, facts
+        assert band['height'] == 58 and band['drags'] > 0 and not band['unexpected'] and band['controls'] == [], facts
         # Real pointer presses on empty band: one drag, then the Mac's double-click request.
         page.evaluate('window.__chromeMessages.length = 0')
         page.mouse.click(**band['empty'])
@@ -854,6 +845,8 @@ def test_the_desktop_title_band_over_a_page_moves_the_window(shell_ui, tmp_path,
         page.evaluate('window.__chromeMessages.length = 0')
         page.mouse.dblclick(**band['empty'])
         assert page.evaluate('window.__chromeMessages.map(m => m.type)') == ['drag', 'double-click']
+        page.wait_for_timeout(300)
+        assert page.evaluate('document.documentElement.dataset.placeOpen') == page_name, 'the band drags the app and closes nothing'
         # Controls keep their normal behaviour and never send a native-window request.
         page.evaluate('window.__chromeMessages.length = 0')
         if page_name == 'files':
@@ -868,12 +861,11 @@ def test_the_desktop_title_band_over_a_page_moves_the_window(shell_ui, tmp_path,
             row.click()
             assert row.get_attribute('aria-selected') == 'true'
             page.locator('#dashboard-panel-activity.active').wait_for(state='visible')
-        elif page_name == 'skills':  # the band's one control there
+        elif page_name == 'skills':
             page.locator('#skills-refresh').click()
-        elif page_name != 'widgets':
-            tab = page.locator(f'#page-{page_name} .app-page-lead .app-tab').nth(1)
-            tab.click()
-            assert tab.get_attribute('aria-selected') == 'true'
+        page.locator('.place-close').click()
+        rest(page)
+        assert page.evaluate('document.documentElement.dataset.placeOpen || ""') == ''
         assert page.evaluate('window.__chromeMessages.map(m => m.type)') == []
     finally:
         setup_browser.capture(page, f'shell-title-band-{page_name}-{shell_ui["engine"]}')
@@ -1408,6 +1400,21 @@ def test_telegram_paired_side_insets_cap_docked_sidebar_to_actual_app_width(shel
     assert facts['saved_after_inward'] and facts['saved_after_inward'][-1] == {'sidebar_width': 360}, facts
 
 
+# The mark of a running call as its own module draws it; `__testCallMark` counts what its two buttons were asked.
+CALL_MARK = """async () => {
+    await new Promise((ok, err) => document.head.append(Object.assign(document.createElement('link'),
+        {rel: 'stylesheet', href: '/api/extensions/live_conversation/ui/test/call.css', onload: ok, onerror: () => err(new Error('call.css'))})));
+    const { trackCallMark } = await import('/api/extensions/live_conversation/ui/test/call_mark.js');
+    const ctrl = {onScreen: false, ended: 0, revealed: 0};
+    ctrl.session = {active: true, liveSince: Date.now() - 12_000, end() { ctrl.ended += 1; }};
+    ctrl.entry = trackCallMark({session: ctrl.session, label: () => 'Project 0: a descriptive project name',
+        onScreen: () => ctrl.onScreen, reveal() { ctrl.revealed += 1; }, page: document.getElementById('page-chat')});
+    ctrl.entry.changed();
+    window.__testCallMark = ctrl;
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+}"""
+
+
 def _route_call_mark_assets(page):
     call_ui_dir = setup_browser.WEB.parent / 'skills' / 'live_conversation' / 'ui'
 
@@ -1496,18 +1503,6 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
     its actions menu scroll cleanly above the badge and open via real pointer activation without hitting End call;
     stack layout, hide and destroy reserve zero extra clearance."""
     ten = PROJECTS[:10]
-    mount_js = """async () => {
-        await new Promise((ok, err) => document.head.append(Object.assign(document.createElement('link'),
-            {rel: 'stylesheet', href: '/api/extensions/live_conversation/ui/test/call.css', onload: ok, onerror: () => err(new Error('call.css'))})));
-        const { trackCallMark } = await import('/api/extensions/live_conversation/ui/test/call_mark.js');
-        const ctrl = {onScreen: false, ended: 0, revealed: 0};
-        ctrl.session = {active: true, liveSince: Date.now() - 12_000, end() { ctrl.ended += 1; }};
-        ctrl.entry = trackCallMark({session: ctrl.session, label: () => 'Project 0: a descriptive project name',
-            onScreen: () => ctrl.onScreen, reveal() { ctrl.revealed += 1; }, page: document.getElementById('page-chat')});
-        ctrl.entry.changed();
-        window.__testCallMark = ctrl;
-        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-    }"""
     synced_height_js = """() => {
         const mark = document.querySelector('.call-mark');
         if (!mark || mark.hidden) return false;
@@ -1607,7 +1602,7 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
         boot(page, shell_ui)
         facts['before_call'] = page.evaluate(probe_js)
 
-        page.evaluate(mount_js)
+        page.evaluate(CALL_MARK)
         page.wait_for_function(synced_height_js, timeout=5_000)
         settle(page)
         facts['docked_scrollers'] = [row['node'] for row in sidebar_metrics(page)]
@@ -1664,7 +1659,7 @@ def test_off_room_call_mark_keeps_last_project_row_and_menu_reachable_without_pe
         _route_call_mark_assets(page)
         boot(page, shell_ui)
         page.locator('#nav-version-check').wait_for(state='visible')
-        page.evaluate(mount_js)
+        page.evaluate(CALL_MARK)
         page.wait_for_function(synced_height_js, timeout=5_000)
         settle(page)
         facts['touch_check'] = page.evaluate(foot_hits)

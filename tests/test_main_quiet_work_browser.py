@@ -16,6 +16,7 @@ import pytest
 from ouroboros import dialogue_store as ds
 from ouroboros.chat_references import reference_from_row
 from tests import test_room_work_browser as room_work
+from tests._shell_navigation import close_place, open_nav, rest
 from tests._store_shared import seed_result
 from tests._task_map_shared import pick_on_map
 from tests.test_room_work_browser import Transport, activity, open_app, quiz_detail, settle_frames, trigger, waited
@@ -186,8 +187,10 @@ def _open(ui, pages, *, wakes=(), viewport=None, theme="dark"):
 
 
 def _nav(page, name: str) -> None:
-    page.locator(f'#primary-sidebar [data-nav-page="{name}"]').click()
-    page.locator(f"#page-{name}.active").wait_for(state="attached")
+    if name == "chat":  # Main lies under the open place: its own × is the way back
+        close_place(page)
+    else:
+        open_nav(page, name)
 
 
 def _page(first: int, count: int, works: dict[int, list[dict]] | None = None) -> list[dict]:
@@ -216,6 +219,7 @@ def test_a_silent_wake_has_no_card_after_a_reload_and_its_diary_door_stands_it_a
         page.locator(f'[data-cx-wakes] [data-open-task="{task_id}"]').click()
         card = page.locator(f'{FEED} > .chat-live-card[data-task-id="{task_id}"]')
         card.wait_for(state="visible")
+        rest(page)  # the Dashboard's window has gone, and the focus is free to come to the card
         _rest(page)
         seen = page.evaluate(_SEEN)
         at = seen["rows"].index(task_id)
@@ -317,8 +321,11 @@ def test_a_silent_wake_that_ends_on_the_screen_stays_until_it_is_out_of_sight_an
     assert card.locator("[data-live-phase]").text_content() == "Done with warnings"
 
 
-def test_a_return_to_main_shows_no_silent_card_and_puts_the_reader_back_without_a_notice(room_ui):
-    page, transport = _open(room_ui, [NEWEST])
+@pytest.mark.parametrize("sheet", [False, True], ids=["window", "sheet"])
+def test_a_return_to_main_shows_no_silent_card_and_puts_the_reader_back_without_a_notice(room_ui, sheet):
+    """Main rests under a phone's sheet, and its return shows no card of a wake that ended silently. Under a window it lived
+    on: closed, it stands as it was, the card he was reading too, until that is out of his sight."""
+    page, transport = _open(room_ui, [NEWEST], viewport={"width": 390, "height": 844} if sheet else None)
     start, end = _work("away", 215)
     transport.send(_live(start))
     page.locator(f'{FEED} > .chat-live-card[data-task-id="away"]').wait_for(state="visible")
@@ -347,12 +354,15 @@ def test_a_return_to_main_shows_no_silent_card_and_puts_the_reader_back_without_
     _rest(page)
     page.wait_for_timeout(300)
     frames = page.evaluate("() => { const shown = window.__back; window.__back = null; return shown; }")
-    assert frames and not any(frames), "no frame of Main on his return shows it"
+    assert frames and (not any(frames) if sheet else all(frames)), "every frame of Main on his return is of one kind"
     seen = page.evaluate(_SEEN)
     assert not [notice for notice in seen["notices"] if APPROXIMATE in notice], seen["notices"]
     assert page.get_by_text(APPROXIMATE).count() == 0
     assert abs(page.evaluate(words) - top) <= 1.5, "what followed it stands where he read it"
-    _shot(page, room_ui["engine"], "04-returned")
+    _shot(page, room_ui["engine"], f"04-returned-{'sheet' if sheet else 'window'}")
+    if not sheet:
+        _wheel(page, 4000)
+        page.locator(f'{FEED} > .chat-live-card[data-task-id="away"]').wait_for(state="detached")
 
 
 def test_older_history_full_of_silent_wakes_leads_on_to_the_next_messages(room_ui):

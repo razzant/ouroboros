@@ -81,9 +81,10 @@ def _away_traffic(page, data, tag):
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_main_stays_live_beside_a_docked_project_pauses_behind_pages_and_restores_its_own_selection(
+def test_main_stays_live_beside_a_docked_project_and_under_a_place_and_keeps_its_own_selection(
         direct_server_with_data, engine):
-    """Main is live while any of it shows: docked beside a Project it keeps drawing; behind another page it is away."""
+    """On a computer Main goes on living docked beside a Project and under the window of a place: it draws what comes, and
+    its passage, its marked words and its draft are found as they were."""
     from playwright.sync_api import expect, sync_playwright
 
     data = direct_server_with_data["data_dir"]
@@ -130,7 +131,9 @@ def test_main_stays_live_beside_a_docked_project_pauses_behind_pages_and_restore
             _nav(page, "settings")
             page.evaluate(_WATCH_MAIN)
             _away_traffic(page, data, "while away")
-            assert page.evaluate("mainWrites") == 0, "behind another page nothing of Main shows: it draws nothing"
+            expect(main).to_contain_text("Other client while away")
+            assert page.evaluate("mainWrites") > 0, "under the window it draws what comes to it, as it would alone"
+            expect(main).not_to_contain_text("Main news while away")  # what never came is read once the window has gone
             page.evaluate("mainWatch.disconnect()")
             assert "refreshHeaderControlState" not in page.evaluate("roomMeasures().intervalOwners.map(i=>i.name)")
             _nav(page, "chat")
@@ -294,7 +297,8 @@ def custody_scenario(page, pid):
     bubble = room.locator(".chat-bubble.user", has_text="never-reaches-the-host")
     bubble.wait_for()
     before = bubble.locator("[data-unconfirmed-action]").count()
-    _nav(page, "settings")
+    page.locator("#project-panel-close").evaluate("el => el.click()")  # left for Main, the room is away
+    page.wait_for_function("() => document.getElementById('project-panel').hidden")
     page.evaluate(_WATCH_AWAY, pid)
     sockets = page.evaluate("() => window.__testSockets.length")
     page.evaluate("() => window.__testSockets.find(s => s.readyState === 1).close()")
@@ -321,7 +325,8 @@ def late_review_scenario(page, pid, chat_id):
     host.wait_for(state="attached")
     _wait_for(page, lambda: held, attempts=100)
     requested = len(held)
-    _nav(page, "settings")
+    page.locator("#project-panel-close").evaluate("el => el.click()")  # left for Main, the room is away
+    page.wait_for_function("() => document.getElementById('project-panel').hidden")
     page.evaluate(_WATCH_AWAY, pid)
     for route in held[:]:
         route.fulfill(json=_LATE_REVIEW)
@@ -418,7 +423,7 @@ def test_a_project_on_screen_keeps_the_three_second_state_read_and_another_page_
 
 
 def _cover_main(page, data, how):
-    """Main away: behind Settings, or under a Project covering it whole on a phone."""
+    """Main under the window of Settings, where it goes on living, or away under a Project covering it whole on a phone."""
     if how == "settings":
         _nav(page, "settings")
         return lambda: _nav(page, "chat")
@@ -442,9 +447,9 @@ def _incident(task_id, key, text="⏳ Task {task}: reached its deadline. Finaliz
 
 @pytest.mark.parametrize("how", ["settings", "phone"])
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_a_main_task_incident_toasts_while_main_is_away_and_draws_nothing_into_it(direct_server_with_data, engine, how):
-    """Away, Main draws nothing, but its task's incident still toasts once page-wide (DESIGN §4: incidents raised in a
-    task's progress still toast); an ordinary progress frame neither toasts nor draws, and Main reads it on return."""
+def test_a_main_task_incident_toasts_once_while_main_is_covered(direct_server_with_data, engine, how):
+    """Its task's incident toasts once page-wide (DESIGN §4: incidents raised in a task's progress still toast) while Main
+    lies under a place or is away; an ordinary progress frame never does. Away, Main draws neither and reads them on return."""
     from playwright.sync_api import expect, sync_playwright
 
     data = direct_server_with_data["data_dir"]
@@ -471,7 +476,7 @@ def test_a_main_task_incident_toasts_while_main_is_away_and_draws_nothing_into_i
                                   "ts": "2026-11-06T03:00:01Z"})
             page.wait_for_timeout(400)
             assert toasts.count() == before + 1, "one incident toasts once; plain progress never toasts"
-            assert page.evaluate("mainWrites") == 0, "away, Main draws neither the incident nor the progress"
+            assert (page.evaluate("mainWrites") == 0) == (how == "phone"), "away, Main draws neither the incident nor the progress"
             page.evaluate("mainWatch.disconnect()")
             evidence = _evidence(data)
             page.screenshot(path=str(evidence / f"incident-away-{how}-{engine}.png"))

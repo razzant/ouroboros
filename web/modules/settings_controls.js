@@ -2,7 +2,7 @@ import { APP_SETTINGS_ORIGIN, apiClient, withinRequestLifetime } from './api_cli
 import { openConfirmDialog } from './confirm_dialog.js';
 import { saveCheckerSettings, saveSafetyLevel, saveSafetyRules } from './consciousness_api.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
-import { isDoorId, settingsDoorName } from './settings_pages.js';
+import { isDoorId, leadsToRoom, settingsDoorName } from './settings_pages.js';
 import { doorSignHtml } from './page_icons.js';
 import { CLAUDE_USAGE_NOTICE, rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
@@ -1135,7 +1135,7 @@ function parseTyped(row, text, unit = null) {
 
 /** The sign at the end of a row that leads somewhere, the shared door sign (ui.css .ui-door-sign): the chevron opens a
  *  page of Settings, ↗ leaves Settings. `to` is a Settings path or a door id. */
-export const doorSign = (to = '') => doorSignHtml(isDoorId(to));
+export const doorSign = (to = '') => doorSignHtml(leadsToRoom(to));
 
 function controlHtml(row, control, ctx) {
     const id = rowDomId(row);

@@ -313,6 +313,27 @@ test('the control a page keeps in its band goes with it to the band of the list 
     assert.deepEqual([w.refresh.parentElement, w.refresh.hidden, bands()], [w.dashboard.lead, false, [true, false]], 'and back');
 });
 
+test('a list that closes with its window folds away as it stood, its control in its band, and the next place shows only its own', async (t) => {
+    const w = world(t, 'costs', { control: true });
+    const bands = () => [w.dashboard.header, w.settings.header].map((header) => header.hasAttribute('data-controls'));
+    w.place('settings');
+    w.level('costs');
+    w.said();
+    w.place('chat');
+    assert.deepEqual([w.said(), w.refresh.hidden, bands()], [['hidden in settings'], false, [false, true]], 'its reads end, and the band keeps its height under the page still drawn');
+    w.place('files');
+    assert.deepEqual([w.refresh.hidden, bands()], [true, [false, false]], 'another place opens: no band keeps it');
+    w.place('chat');
+    w.place('settings');
+    w.level('models', 'returned');
+    assert.deepEqual([w.refresh.hidden, bands()], [true, [false, false]], 'nor does Settings on another of its pages');
+    w.level('costs');
+    w.place('chat');
+    w.place('dashboard');
+    w.tab('costs');
+    assert.deepEqual([w.refresh.parentElement, w.refresh.hidden, bands()], [w.dashboard.lead, false, [true, false]]);
+});
+
 test('the page stands where it was left under each list, and a moved body says its place', async (t) => {
     const w = world(t, 'evolution');
     const heard = [];

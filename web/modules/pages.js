@@ -5,7 +5,7 @@
  * page_icons.js, and its zone: the pinned head holds Main; the rail beside the Projects (owner 24.11, «Рельс
  * снаружи») holds the sections at its top and the system rows at its foot, in this order, each with its group; a place
  * whose zone is `door` has no row of its own and opens through a door of the place it names (Extensions is a
- * Settings row under Connections, owner 24.11, «как задумано»), whose row stands chosen while it shows.
+ * Settings row under Connections, owner 24.11, «как задумано»).
  * The rows are rendered from this list (app.js), the headers read their titles from it (page_header.js), and the
  * gate lane walks it; index.html keeps no nav markup of its own (tests/test_pages_registry_static.py). */
 
@@ -29,8 +29,8 @@ export function pageById(id) {
     return PAGES.find((page) => page.id === String(id || '')) || null;
 }
 
-/** The sidebar row that stands for a place while it shows: its own, or for a place behind a door, the row of the place
- * that holds the door (Extensions shows with Settings chosen). */
+/** The sidebar row that stands for a place: its own, or for a place behind a door, the row of the place that holds the
+ * door (Extensions' is Settings'). */
 export function navRowFor(id) {
     const page = pageById(id);
     return page?.zone === 'door' ? page.door : String(id || '');

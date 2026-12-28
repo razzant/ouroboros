@@ -27,6 +27,7 @@ from ouroboros.model_wait import task_model_wait_scope
 from ouroboros.task_results import write_task_result
 from ouroboros.utils import append_jsonl, utc_now_iso
 from supervisor.events_worker_reports import _handle_log_event
+from tests._shell_navigation import close_place
 from tests._shared import producer_evidence_dir
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, PROFILE_FRAME, subscription_ui as subscription_ui, capture
 from tests.test_usage_lock_continuity import held_lock
@@ -141,7 +142,7 @@ def test_accounting_waits_fold_into_one_receipt_row_while_logs_keep_each_phase(s
                     capture(page, "chat-second-entered")
                     logs_phases({"Waiting for accounting access": 2, "Accounting wait ended": 1})
                     capture(page, "logs-second-entered")
-                    page.click('[data-nav-page="chat"]')
+                    close_place(page)
                     release_second.set()
                     pump("ended")
                 future.result(timeout=10)
@@ -155,7 +156,7 @@ def test_accounting_waits_fold_into_one_receipt_row_while_logs_keep_each_phase(s
         capture(page, "logs-two-complete")
         ui["errors"].watch(page)  # the reload may cut off the page's own reads (tests/ui_console_errors.py)
         page.reload()
-        page.click('[data-nav-page="chat"]')
+        close_place(page)
         page.locator('#chat-messages .chat-live-card').first.locator('.chat-live-summary-button [data-live-disclosure]').click()
         assert wait_row(r"^Accounting waits ×2 · longest \S") == live
         capture(page, "chat-history-reloaded")

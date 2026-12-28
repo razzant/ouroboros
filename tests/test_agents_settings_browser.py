@@ -22,6 +22,7 @@ from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import (
     LANGUAGES, SETTLED, go_back, install_language, open_entry, open_settings, press_editor_save, settings_page, top_path,
     wait_language)
+from tests._shell_navigation import open_nav
 from tests.settings_section_helpers import lead_name
 
 subscription_ui = setup_browser.subscription_ui
@@ -148,19 +149,10 @@ def _switch(level, agent_id):
 
 
 def _leave_and_return(page):
-    """Go to Dashboard and come back to Settings by the app's own navigation (the drawer on a phone). A phone's page
-    has one leading control, its Back (docs/DESIGN.md "Page header"): Back to the section's list, whose leading
-    control opens the drawer."""
+    """Go to Dashboard and come back to Settings by the app's own navigation: each place is closed by its × and the next
+    one opened by its icon (from the drawer on a phone)."""
     for here, target in (("settings", "dashboard"), ("dashboard", "settings")):
-        if page.locator("html").get_attribute("data-layout") == "stack":
-            header = page.locator(f"#page-{here} > .app-page-header")
-            toggle = header.locator("[data-mobile-nav-toggle]")
-            if not toggle.is_visible():
-                header.locator(".shell-back:visible").first.click()
-                toggle.wait_for(state="visible")
-            toggle.click()
-        page.locator(f'#primary-sidebar [data-nav-page="{target}"]').click()
-        page.locator(f"#page-{target}").wait_for(state="visible")
+        open_nav(page, target)
         page.locator(f"#page-{here}").wait_for(state="hidden")
 
 

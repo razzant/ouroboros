@@ -21,15 +21,17 @@
  * Settings is shown, after a reconnect and when the window is seen again. A page reads and repaints on it for its own
  * path; the row helper never rewrites a field that holds focus or typed text. */
 
-import { currentLayout, sectionHoldsTwoPanes } from './layout.js';
+import { currentLayout, isShown as visible, sectionHoldsTwoPanes } from './layout.js';
 import { hostLivePage, isLivePage, landLivePages, settingsShows, watchLivePage } from './live_pages.js';
 import { renderPageHeader } from './page_header.js';
+import { placeMount } from './place_window.js';
 import { revealPastFade, bindScrollFade } from './scroll_fade.js';
+import { focusWaits } from './selection_lifecycle.js';
 import { readSettings } from './settings_controls.js';
 import { isDoorId, mountSettingsHome, settingsTitle } from './settings_home.js';
 import { retireMcpStatusRead } from './mcp_settings.js';
 import { extensionsPageOf, settingsPageFor } from './settings_pages.js';
-import { createSectionLevels, isVisible as visible } from './section_levels.js';
+import { createSectionLevels } from './section_levels.js';
 import { HAND_WRITTEN, HOME_ROWS } from './settings_rows.js';
 import { resetSecretReveals } from './settings_secrets.js';
 import { noticesBelow } from './toast.js';
@@ -81,7 +83,7 @@ export function initSettings(ctx = {}) {
             <div class="settings-home section-rail scroll-fade-y" data-settings-home></div>
             <div class="settings-levels section-pane"></div>
         </div>`;
-    document.getElementById('content').appendChild(page);
+    placeMount().appendChild(page);
     const shell = page.querySelector('.settings-shell');
     const header = page.querySelector('.app-page-header');
     const homeEl = page.querySelector('[data-settings-home]');
@@ -95,7 +97,7 @@ export function initSettings(ctx = {}) {
     const beside = () => levels.length > 0 && visible(homeEl);
     const pageCtx = { openSettings: (path, options) => go(path, options), openDashboardTab, showPage, layers, ws, state, readSettings,
         onScreen: (path) => sectionLevels.onScreen(path), pageHandle: (path) => sectionLevels.handleFor(path),
-        releaseAside: (path) => sectionLevels.releasePage(path), stateSnapshots };
+        releaseAside: (path) => sectionLevels.releasePage(path), stateSnapshots, uncovered: ctx.uncovered };
     // A page both lists show is a level Settings holds and never draws: its one body stands in it while Settings shows it.
     const liveLevels = new Map();
     function liveLevel(path) {
@@ -331,7 +333,8 @@ export function initSettings(ctx = {}) {
         if (!quiet) {
             if (level && !row) { landLivePages(level.el, null); sectionLevels.cancelReveal(); }
             if (row && level) {
-                if (!landLivePages(level.el, () => revealRow(level, row))) revealRow(level, row);
+                const free = focusWaits();
+                if (!landLivePages(level.el, () => revealRow(level, row, free))) revealRow(level, row, free);
             } else if (opened) {  // beside the home too: a keyboard reaches the page at once, and Back returns to the row
                 opened.el.focus({ preventScroll: true });
                 // A page both lists show scrolls in its body, not in its level: the keyboard goes on into the body (named
@@ -396,16 +399,6 @@ export function initSettings(ctx = {}) {
                 } finally { landedBy = null; }
             } });
         } finally { opening = false; }
-    }
-
-    // Settings pressed in the sidebar while it is shown (app.js). Two panes: the list beside a first-level page (or
-    // Ouroboros's card) stays as it stands, nothing closes or repaints; a deeper level returns to its section's
-    // first-level page. One column: the list.
-    function pressedAgain() {
-        if (!shown()) return false;
-        if (!panes()) { if (levels.length) closeLevels(0); }
-        else if (levels.length > 1) closeLevels(1);
-        return true;
     }
 
     // A column that is not shown says no place: an engine says a box's scroll with a later frame, for a box hidden by then as 0.
@@ -493,7 +486,7 @@ export function initSettings(ctx = {}) {
 
     // Loopback-only debug hook, like app.js's __ouroWs: Settings has no URL, so browser tests open a path through it.
     window.__ouroSettings = { open: openFromOutside };
-    return { page, open: openFromOutside, pressedAgain, stateApplied: (data) => home.stateApplied(data),
+    return { page, open: openFromOutside, stateApplied: (data) => home.stateApplied(data),
         returnResetAbout() {
             try {
                 const session = globalThis.sessionStorage;

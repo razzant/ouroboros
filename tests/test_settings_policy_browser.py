@@ -542,7 +542,7 @@ def test_reset_from_about_shows_the_successors_completed_receipt_in_the_same_tab
             with page.expect_response(
                 lambda r: r.ok and r.request.method == "POST" and _path(r) == "/api/reset/v1"
             ) as reply:
-                page.get_by_role("dialog").get_by_role("button", name="Delete and restart").click()
+                page.locator('[role="dialog"]:not(#place-window):visible').get_by_role("button", name="Delete and restart").click()
             accepted = reply.value.json()
             assert accepted["status"] == "requested" and accepted["restarting"] and accepted["reset_id"]
             page.wait_for_function(

@@ -34,6 +34,7 @@ from tests.system_e2e.harness import (
     wait_durable_result,
     wait_until,
 )
+from tests._shell_navigation import close_place
 from tests.test_owner_wait_integration import wait_clone as clone_fixture
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
 from tests.ci_evidence import output_dir
@@ -100,8 +101,8 @@ def _mobile(page):
 
 
 def _open_drawer(page):
-    """At phone width the sidebar is a drawer behind the page header toggle."""
-    if not _mobile(page):
+    """At phone width the sidebar is a drawer behind a room's ☰; an open place lies over both."""
+    if not _mobile(page) or page.locator("html").get_attribute("data-place-open"):
         return
     close = page.locator("#project-panel-close")
     if close.is_visible():
@@ -114,6 +115,13 @@ def _open_drawer(page):
 
 
 def _nav(page, name):
+    """A place over Main, an open Project closed first; `chat` is Main again, by the window's own ×."""
+    if name == "chat":
+        close_place(page)
+        return
+    if page.locator("#project-panel.open").count():
+        page.locator("#project-panel-close").click()
+        page.wait_for_function("() => document.querySelector('#project-panel').hidden")
     _open_drawer(page)
     page.locator(f'#primary-sidebar [data-nav-page="{name}"]').click()
     page.wait_for_selector(f"#page-{name}.active")
@@ -347,11 +355,10 @@ def test_project_root_main_notice_is_one_message_in_main_and_its_project(
                     assert any("notice accepted for delivery to the main chat" in text for text in tool_results), tool_results
                     proactive = [row for row in oracle.events("proactive_message") if row.get("task_id") == task_id]
                     assert [row.get("destination") for row in proactive] == ["main"], proactive
-                    # Unread where it is shown, never silent before he reads it: Main and the Project.
-                    page.wait_for_function(
-                        "() => document.querySelector('[data-nav-page=\"chat\"] .unread-badge')?.textContent.trim() === '1'",
-                        timeout=30_000)
+                    # Unread before he reads it: the Project's row says so; Main lies under the place he has open, and
+                    # its number is of a Main that is not the room chosen.
                     project_unread(True)
+                    assert page.evaluate(_NAV_FACTS, project["id"])["main_badge"] == ""
                     assert _revision(server, project["id"]) == revision_before + 1
                     assert str(oracle.task_result(task_id).get("status") or "") == "running"
                     seen_before = (_prefs(page).get("project_seen_revision") or {}).get(project["id"])
@@ -734,9 +741,7 @@ def test_a_shared_notice_read_in_main_leaves_its_projects_own_unread_landing_and
                         ("out", 1, "main_notice")], notice_rows
                     # Its own message and the notice are unread in the Project; the notice is unread in Main.
                     _project_unread(page, project, True)
-                    page.wait_for_function(
-                        "() => document.querySelector('[data-nav-page=\"chat\"] .unread-badge')?.textContent.trim() === '1'",
-                        timeout=30_000)
+                    assert page.locator('[data-nav-page="chat"] .unread-badge').count() == 0, "Main is the room chosen"
                     seen_before = (_prefs(page).get("project_seen_revision") or {}).get(project["id"], 0)
                     capture.checkpoint("1-away-two-unread")
 

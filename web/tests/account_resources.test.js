@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { accountResourcesMarkup, capabilityMarkup, confirmAccountReset, resourceAmount, resourceFacetNote,
-    resourceReadGap, resetOutcome, resourceSummary } from '../modules/account_resources.js';
+    resourceReadGap, resetOutcome, resourceSummary, revealAccountResources } from '../modules/account_resources.js';
 import { createClaudexorStatusStore, mergeAccountResources } from '../modules/claudexor_status_store.js';
 import { accountRowFacts, quotaSummary } from '../modules/harness_accounts.js';
 import { sessionRouteVerdict } from '../modules/subagent_status_primitives.js';
@@ -18,6 +18,16 @@ const snapshot = () => ({ daemon: { state: 'running' }, harnesses: [], profiles:
     resource_capabilities: { read: true, refresh: true, reset: true, inspect_reset: true } });
 const response = data => ({ ok: true, json: async () => structuredClone(data) });
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { resolve, promise }; };
+
+test('an account a page reveals late opens its resources, and takes the focus only where it may', () => {
+    for (const focus of [true, false]) {
+        const did = [];
+        const node = { hasAttribute: () => true, getAttribute: (name) => (name === 'aria-expanded' ? 'false' : 'panel'),
+            ownerDocument: { getElementById: () => null }, click: () => did.push('open'), scrollIntoView: () => did.push('show'), focus: () => did.push('focus') };
+        assert.equal(revealAccountResources(node, { focus }), true);
+        assert.deepEqual(did, focus ? ['open', 'show', 'focus'] : ['open', 'show']);
+    }
+});
 
 test('unknown quota is not zero, including a missing field; explicit zero remains visible', () => {
     for (const used of [null, undefined, '', false]) {

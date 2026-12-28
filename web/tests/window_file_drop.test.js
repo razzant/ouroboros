@@ -58,7 +58,8 @@ function projectPanel() {
     return panel;
 }
 
-// A room whose composer offered its field: shown and live until `page.shown` or `page.inert` says otherwise. Its
+// A room whose composer offered its field: shown and live until `page.shown`, `page.inert` or `page.covered` (an open
+// place over it, app.js `coverRooms`) says otherwise. Its
 // words' box is `box`; `hint.fits(words, small)` says whether those words show whole there, on one line or (`small`)
 // in two small lines (`hint.row`: on the line of their own across the text row), which is all the module reads of the
 // rendered words.
@@ -66,7 +67,7 @@ function room({ main = false, panel = null, box = { left: 500, right: 900 } } = 
     const lit = new Set(), staged = [];
     const page = { shown: true, inert: false,
         getClientRects: () => (page.shown ? [{}] : []),
-        closest: (selector) => (selector === '[inert]' ? (page.inert ? page : null) : selector === '.project-panel' ? panel : null),
+        closest: (selector) => (selector === '.project-panel' ? panel : (page.inert && selector.includes('[inert]')) || (page.covered && selector.includes('[data-covered]')) ? page : null),
         contains: (node) => holds(page, node) };
     panel?.pages.push(page);
     const hint = { textContent: '', small: false, row: false, covered: null, fits: () => true, clientWidth: 100, clientHeight: 20,
@@ -178,14 +179,13 @@ test('nobody receives while no room is on screen or a dialog owns the window, an
     } finally { main.release(); sh.restore(); }
 });
 
-test('a room kept for its return behind another page is laid out but unseen, and nobody receives', () => {
+test('under an open place a room is laid out but covered, and nobody receives', () => {
     const sh = shell();
     const main = room({ main: true });
     try {
-        // Settings is the page shown; style.css keeps Main laid out behind it, hidden with visibility and
-        // content-visibility. The window takes the file but no room lights up or stages it.
-        let covered = true;
-        main.page.matches = (selector) => covered && selector === '#page-chat:not(.active)';
+        // Settings is open in its window over Main. The app takes the file but no room lights up or stages it: nothing
+        // falls through an open place, before the room is inert too.
+        main.page.covered = true;
         const refused = (at) => {
             const seen = ['dragenter', 'dragover'].map((type) => sh.fire(type, at));
             const drop = sh.fire('drop', at, { files: [FILE] });
@@ -193,10 +193,10 @@ test('a room kept for its return behind another page is laid out but unseen, and
                 main.lit(), sh.receives(), main.staged.length];
         };
         const nobody = [[true, 'none'], [true, 'none'], true, false, null, 0];
-        assert.deepEqual(refused(chrome()), nobody, 'the hidden room is no room on screen');
+        assert.deepEqual(refused(chrome()), nobody, 'the covered room is no room on screen');
         assert.deepEqual(refused(inside(main.page)), nobody, 'not even under its own pointer');
-        // Back on the chat page the retention is gone and the engine sees Main again: it takes the file as before.
-        covered = false;
+        // The window gone, Main is on screen again and takes the file as before.
+        main.page.covered = false;
         const over = sh.fire('dragover', chrome());
         assert.deepEqual([over.defaultPrevented, over.dataTransfer.dropEffect, main.lit(), sh.receives(), main.hint.textContent],
             [true, 'copy', true, 'main', 'Drop files anywhere to attach to Main']);
