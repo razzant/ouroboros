@@ -57,7 +57,7 @@ def reached(table: Mapping[str, Any]) -> int:
     return int((table.get(LOOK) or {}).get("pos", -1))
 
 
-def _on_mains_model(task: Mapping[str, Any], plan: Any, facts: Mapping[str, Any]) -> bool:
+def _on_mains_model(metadata: Mapping[str, Any], plan: Any, facts: Mapping[str, Any]) -> bool:
     """Whether a start runs on the model Main thinks with: Main's own role, a wake or a messenger turn whose role has no
     model of its own, the model chosen for Main's room, or the copy of it a new room began with. Another room's own model
     has a window that says nothing of my memory's room."""
@@ -67,25 +67,27 @@ def _on_mains_model(task: Mapping[str, Any], plan: Any, facts: Mapping[str, Any]
     role = getattr(plan, "model_role", "main")
     if role == "consciousness":
         return model_role_slot_override({"model_role": role}) is None
-    lead = lead_snapshot((task.get("metadata") or {}).get(LEAD_KEY)) or {}
+    lead = lead_snapshot(metadata.get(LEAD_KEY)) or {}
     return role == "main" or role == LEAD_ROLE and (str(facts.get("room_id")) == MAIN_ROOM or lead.get("copied") is True)
 
 
-def outgrown(root: Any, task: Mapping[str, Any], plan: Any, facts: Mapping[str, Any]) -> Optional[dict]:
-    """``{"since", "at", "newest", "tokens", "before", "room"}`` when what is new to my memory exceeds the room this start
-    had for all of it (``at``: when the last line was written; ``before``: what stands untold from earlier). Else None: it
-    fits; the start is a helper's or runs on another room's own model; or it is a work's, which keeps one more part of
-    its window for itself, so little of it is left in Low or a small window that its room says nothing of my memory. None
-    too when my view or the table could not be read. Never raises: a start does not fail for this."""
+def outgrown(ctx: Any) -> Optional[dict]:
+    """``{"since", "at", "newest", "tokens", "before", "room"}`` when what is new to my memory exceeds the room the start
+    of ``ctx``'s work had for all of it (``at``: when the last line was written; ``before``: what stands untold from
+    earlier). Else None: it fits; the start is a helper's or runs on another room's own model; or it is a work's, which
+    keeps one more part of its window for itself, so little of it is left in Low or a small window that its room says
+    nothing of my memory. None too when my view or the table could not be read. Never raises: a start does not fail for
+    this."""
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
     from supervisor.queue_schedules import load_schedule_store
 
     try:
+        facts, plan = ctx.memory_view_facts, ctx.context_fit_plan
         snapshot, room = plan.core.memory_view, start_room(facts)
         if (not room or not snapshot.active or snapshot.spec.work_room_levels != 1
-                or facts.get("role") in DELEGATED_FOCUS_ROLES or not _on_mains_model(task, plan, facts)):
+                or facts.get("role") in DELEGATED_FOCUS_ROLES or not _on_mains_model(ctx.task_metadata, plan, facts)):
             return None
-        table = load_schedule_store(root)
+        table = load_schedule_store(pathlib.Path(ctx.budget_drive_root or ctx.drive_root))
         since, (tokens, newest) = reached(table), new_talk(snapshot, reached(table))
         return {"since": since, "at": str((table.get(LOOK) or {}).get("at") or ""), "newest": newest, "tokens": tokens,
                 "before": new_talk(snapshot, -1)[0] - tokens, "room": room} if tokens > room else None
@@ -99,8 +101,11 @@ def start_trace(ctx: Any) -> dict:
     later view, and the occasion this start left, which stays."""
     from ouroboros.memory_inventory import VIEW_TRACE_KEY
 
-    fact, look = getattr(ctx, "memory_view_facts", None), getattr(ctx, "memory_look", None)
-    return {**({VIEW_TRACE_KEY: dict(fact)} if isinstance(fact, dict) else {}), **({LOOK: look} if look else {})}
+    fact = getattr(ctx, "memory_view_facts", None)
+    if not isinstance(fact, dict):
+        return {}
+    look = outgrown(ctx)
+    return {VIEW_TRACE_KEY: dict(fact), **({LOOK: look} if look else {})}
 
 
 def after_work(task: Mapping[str, Any], trace: Any, drive_logs: Any) -> bool:
@@ -110,9 +115,10 @@ def after_work(task: Mapping[str, Any], trace: Any, drive_logs: Any) -> bool:
     look = trace.get(LOOK) if isinstance(trace, Mapping) else None
     if not look:
         return False
+    from ouroboros.usage_origin import payer_root
     from ouroboros.utils import append_jsonl, utc_now_iso
 
-    root = pathlib.Path(task.get("budget_drive_root") or pathlib.Path(drive_logs).parent)
+    root = pathlib.Path(payer_root(task, pathlib.Path(drive_logs).parent))  # as the start's ``ctx.budget_drive_root``
     try:
         why = open_look(root, task, look)
     except Exception as exc:

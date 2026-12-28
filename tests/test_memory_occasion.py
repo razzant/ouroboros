@@ -173,6 +173,12 @@ def _plan(snapshot, facts=None, *, model_role="main"):
                            projection=lambda _mode: SimpleNamespace(memory_facts=facts), core=SimpleNamespace(memory_view=snapshot))
 
 
+def _start(root, snapshot, facts, *, role="main", metadata=None):
+    """What the tool context of a work carries when its loop begins; the work runs in a fork of my data, ``root`` pays."""
+    return SimpleNamespace(drive_root=root / "fork", budget_drive_root=str(root), task_metadata=metadata or {},
+                           memory_view_facts=facts, context_fit_plan=_plan(snapshot, model_role=role))
+
+
 @pytest.mark.parametrize("facts,room", [
     (_facts(100), 100), (_facts(70, asked=30), 100),  # a long paste is the work's own weight, not my memory's
     (_facts(100, mode="low"), 100),  # Max that my memory lowered keeps Max's room
@@ -190,8 +196,8 @@ def test_only_what_outgrew_the_room_of_an_integrating_start_is_an_occasion(tmp_p
     fact = {"since": -1, "at": "", "newest": newest, "tokens": tokens, "before": 0, "room": tokens - 1}
 
     def left(facts, snapshot=snapshot, role="main", **lead):
-        task = {"metadata": {"lead": {"source": "room", "model": "m", "use_local": False, **lead}} if lead else {}}
-        return occasion.outgrown(tmp_path, task, _plan(snapshot, model_role=role), facts)
+        metadata = {"lead": {"source": "room", "model": "m", "use_local": False, **lead}} if lead else {}
+        return occasion.outgrown(_start(tmp_path, snapshot, facts, role=role, metadata=metadata))
 
     assert left(_facts(tokens)) is None and left(_facts(tokens - 1)) == fact  # it fits; it does not
     # Main's model anywhere is mine, also the one chosen for Main's room and the copy a new room began with; another
@@ -248,31 +254,34 @@ def test_the_first_look_says_that_all_of_it_is_new():
 
 @pytest.mark.parametrize("outgrew", [True, False])
 def test_a_start_keeps_its_own_occasion_for_the_end_of_its_work(tmp_path, monkeypatch, outgrew):
-    """The fact is counted on the view the start captured and rides in the work's trace, where a later view of the same
-    work does not replace it."""
+    """The fact is counted on the view a real start captured, when its loop begins, and rides in the work's trace, where a
+    later view of the same work does not replace it."""
     from ouroboros import loop
-    from ouroboros.context import _record_memory_view
+    from ouroboros.context import build_llm_messages
     from ouroboros.loop_model_call import _adopt_view_facts
     from ouroboros.tools.registry import ToolRegistry
+    from tests._memory_view_context import world
 
-    _install(tmp_path)
-    snapshot, _text = _view(tmp_path, MAIN_TASK)
-    facts = _facts(1 if outgrew else 10**9)
-    plan = _plan(snapshot, facts)
-    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
-    _record_memory_view(SimpleNamespace(), SimpleNamespace(drive_root=tmp_path), dict(MAIN_TASK), registry._ctx, plan)
+    env, memory, _rooms = world(tmp_path)
+    registry = ToolRegistry(repo_dir=env.repo_dir, drive_root=memory.drive_root)
+    ctx = registry._ctx
+    messages, _cap = build_llm_messages(env=env, memory=memory, task={**MAIN_TASK, "text": "hi"}, ctx=ctx)
+    tokens, newest = occasion.new_talk(ctx.context_fit_plan.core.memory_view, -1)
+    monkeypatch.setattr(occasion, "start_room", lambda _facts: 1 if outgrew else tokens)
 
     def answer(*_a, **_kw):
-        _adopt_view_facts(registry._ctx, plan, "max")
+        monkeypatch.setattr(occasion, "start_room", lambda _facts: tokens if outgrew else 1)
+        _adopt_view_facts(ctx, ctx.context_fit_plan, ctx.context_fit_plan.initial_mode)
         return {"role": "assistant", "content": "done"}, 0.0
     monkeypatch.setattr(loop, "call_llm_with_retry", answer)
     monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery", lambda *_a, **_kw: False)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    trace = loop.run_llm_loop(messages=[{"role": "user", "content": "hi"}], tools=registry,
-                              llm=SimpleNamespace(default_model=lambda: "test-model"), drive_logs=tmp_path / "logs",
-                              emit_progress=lambda *_a, **_kw: None, incoming_messages=queue.Queue(), task_id="t1",
-                              drive_root=tmp_path)[2]
-    assert trace.get(occasion.LOOK) == (occasion.outgrown(tmp_path, MAIN_TASK, plan, facts) if outgrew else None)
+    trace = loop.run_llm_loop(messages=messages, tools=registry, llm=SimpleNamespace(default_model=lambda: "test-model"),
+                              drive_logs=memory.drive_root / "logs", emit_progress=lambda *_a, **_kw: None,
+                              incoming_messages=queue.Queue(), task_id=MAIN_TASK["id"], drive_root=memory.drive_root)[2]
+    assert tokens > 1 and trace["memory_view"] == ctx.memory_view_facts
+    assert trace.get(occasion.LOOK) == ({"since": -1, "at": "", "newest": newest, "tokens": tokens, "before": 0, "room": 1}
+                                        if outgrew else None)
 
 
 @pytest.mark.parametrize("trace,drafted,outcome", [({occasion.LOOK: LOOK}, 0, "line_written"),
@@ -284,7 +293,7 @@ def test_after_a_work_the_line_stands_in_place_of_lights_draft(body, monkeypatch
     monkeypatch.setattr(memory_fallback, "run_fallback_draft",
                         lambda *a: drafts.append(a) or memory_fallback.FallbackRun("nothing"))
     # A root that worked in a fork of my data writes its line at the root that pays, where the scheduler reads.
-    logs, task = body.root / "logs", {**HIS, "budget_drive_root": str(body.root)}
+    logs, task = body.root / "logs", {**HIS, "metadata": {**HIS["metadata"], "budget_drive_root": str(body.root)}}
     assert post_task_synthesis._run_memory_fallback_draft(
         SimpleNamespace(drive_root=body.root / "fork"), task, None, body.root / "fork" / "logs", trace) == ""
     events = [row for row in map(json.loads, (logs / "events.jsonl").read_text(encoding="utf-8").splitlines())
