@@ -1291,15 +1291,18 @@ def test_a_run_found_while_its_start_cannot_be_read_ends_no_pass_and_is_bound_la
     assert custody.invocation_record(tmp_path, sender.key)["state"] == "started" and not engine.creates
 
 
-@pytest.mark.parametrize("meets", ["nothing", "an older replay", "Panic", "Quit", "Panic as the read ends", "Quit after the claim"])
+@pytest.mark.parametrize("meets", ["nothing", "an older replay", "Panic", "Quit", "Panic as the read ends", "Quit after the claim",
+                                   "Quit in the first look"])
 def test_an_owners_reset_has_the_history_read_for_an_old_start_by_itself(tmp_path, monkeypatch, meets):
     """The maintenance child has been stopped by then. The Reset's own look asks for the read, makes it and looks afresh.
     A replay on record, a stop that comes first and one that comes as late as after the claim still leave the start to
-    hold the Reset: from that moment the engine is asked for nothing more."""
+    hold the Reset: from that moment the engine is asked for nothing more, and no read of the history is asked for.
+    Where all of it had been read before, the first look is the one that claims."""
     from ouroboros import server_control, server_process
     from supervisor.state_initialization import _delegated_run_blockers
 
-    sender, exiting, read = _ended(_sender(tmp_path, monkeypatch), read=False), threading.Event(), delegate_pending._read_replays
+    sender = _ended(_sender(tmp_path, monkeypatch), read=meets == "Quit in the first look")
+    exiting, read = threading.Event(), delegate_pending._read_replays
     monkeypatch.setattr(server_process, "_exit_signalled", exiting)
 
     def ends(*args):
@@ -1315,12 +1318,14 @@ def test_an_owners_reset_has_the_history_read_for_an_old_start_by_itself(tmp_pat
         exiting.set()
     elif meets == "Panic as the read ends":
         monkeypatch.setattr(delegate_pending, "_read_replays", ends)
-    elif meets == "Quit after the claim":
+    elif meets in ("Quit after the claim", "Quit in the first look"):
         sender.engine.after_issue = lambda _key: exiting.set()
     assert _delegated_run_blockers(tmp_path, cleared=False) == ([] if meets == "nothing" else ["delegated_starts_unknown:1"])
-    asked = maintenance_jobs.job(tmp_path, delegate_pending.JOB)["replays"]
-    assert ("owed" in asked, _marked(sender)) == (meets in ("Panic", "Quit"), meets == "an older replay")
-    assert len(sender.engine.claim_requests) == {"nothing": 2, "Quit after the claim": 1}.get(meets, 0)
+    asked = (maintenance_jobs.job(tmp_path, delegate_pending.JOB) or {}).get("replays")
+    assert (asked is None, _marked(sender)) == (meets in ("Panic", "Quit"), meets == "an older replay")
+    assert "owed" not in (asked or {})
+    assert len(sender.engine.claim_requests) == {
+        "nothing": 2, "Quit after the claim": 1, "Quit in the first look": 1}.get(meets, 0)
     assert sender.engine.settle_requests == [(sender.key, None)] * (meets == "nothing") and not _sent(sender)
     assert custody.invocation_record(tmp_path, sender.key)["state"] == ("failed_definite" if meets == "nothing" else "pending")
 

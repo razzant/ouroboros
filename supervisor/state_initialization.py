@@ -472,9 +472,10 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
     def stopping() -> bool:
         return panic_termination_requested() or _exit_signalled.is_set()
 
-    def look(admitted, **handles) -> list:
-        return runs.reconcile_orphaned_runs(drive_root, set(), gateway_factory=runs.attach_only_gateway,
-                                            observe_pending=admitted, attach_remote=False, **handles) or []
+    def look(**handles) -> list:  # Panic and Quit bar every engine claim and decision that would follow, also mid-look
+        return runs.reconcile_orphaned_runs(
+            drive_root, set(), gateway_factory=runs.attach_only_gateway, observe_pending=lambda: not stopping(),
+            attach_remote=False, **handles) or []
 
     def stop(found) -> None:
         for tree in sorted({runs.run_tree_id(run) for run in found}):
@@ -483,7 +484,7 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
     try:
         unread = False
         if starts:
-            unread = any(one.get("reason") == "start_history_unread" for one in look(lambda: True))
+            unread = any(one.get("reason") == "start_history_unread" for one in look())
             # The one start class that sweep leaves to its panel (#1006): a review start the engine may
             # have accepted, whose START_REQUESTED row outlived its worker. An owner Reset stops this
             # generation first, so no recovering seat ever rejoins it (rejoin_recorded_review is a live
@@ -499,10 +500,10 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
         # An old start is refused only once this process has read the retained history for a repeat of it. The
         # maintenance child that reads it has been stopped, so the look's own request is answered here, after the Stop
         # of the known runs, which must not wait for a long read. The starts alone are then looked at afresh. Panic and
-        # Quit end the read and bar every engine claim and decision that would follow, also in the middle of that look.
+        # Quit end that read.
         if unread and backfill(drive_root, stopping)["state"] == "done" and not stopping():
             known = {(run.task_id, run.run_id, "") for run in runs.open_runs(drive_root)}
-            look(lambda: not stopping(), recoverable_handles=known)
+            look(recoverable_handles=known)
             stop(run for run in runs.open_runs(drive_root) if (run.task_id, run.run_id, "") not in known)
         left, unsettled = runs.open_runs(drive_root), runs.pending_invocations(drive_root) if starts else []
     except Exception as exc:  # work a readable store records stays unknown, also on a repeat

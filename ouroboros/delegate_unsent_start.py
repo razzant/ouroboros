@@ -366,10 +366,12 @@ def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any],
                                 row_processing=record.get("row_processing")), **proven})
     if unread:
         return None, {**read, "reason": "start_history_unread"}
+    if held is not None:  # bound or adopted: such a receipt names no reason, and the run's own row keeps those facts
+        return held, read
     facts = {"requested_at": proven["occurred_at"], **({"row_effort": proven["row_effort"]} if "row_effort" in proven else {})}
     answered = read["reason"] != looked["reason"] and _engine_cannot_say(gateway, serving, read)
     lost = read["reason"] == "engine_claim_unsettled" and not facts.items() <= (record.get("start_lookup") or {}).items()
-    if held is None and (answered or lost or read["reason"] == "engine_claim_malformed_handle"):
+    if answered or lost or read["reason"] == "engine_claim_malformed_handle":
         told = {name: read[kept] for name, kept in (("detail", "lookup_detail"), ("claim_resolution", "claim_resolution"))
                 if read.get(kept)}
         custody.emit(drive_root, custody.START_LOOKED_UP, {

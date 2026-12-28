@@ -428,7 +428,7 @@ def _build_and_publish(root: pathlib.Path, path: pathlib.Path, tier: str, *, loc
     for name, rows in custody.items():
         if name == "custody_open":
             kept = {key: facts for key, facts in sets.get(name, {}).items() if key.split(":", 1)[-1] not in resolved}
-            sets[name] = {**kept, **rows}
+            sets[name] = _merge_open(kept, rows)
         else:
             sets[name] = _merge_receipts(sets.get(name, {}), rows)
     sets = {name: o.owner_held_rows(name, rows) for name, rows in sets.items()}  # derived members come from the columns
@@ -490,6 +490,28 @@ def _custody_rows(root: pathlib.Path, records: List[Record]) -> Tuple[Dict[str, 
         if facts.get("settled") and task_id in owed:
             receipts.setdefault(task_id, {"task_id": task_id}).setdefault("closed_runs", {})[rid] = facts
     return folded, {"custody_open": folded["open"], "delegated_runs": receipts}
+
+
+def _merge_open(held: Dict[str, Dict[str, Any]], folded: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """The journal's row of an open start replaces its exported one. Where the journal has since lost an answer about
+    that very request, two facts kept with it stay, unless the row has its own: when the start was asked for and its
+    row's effort ("" is Auto), with which a run found later is bound (``delegate_custody_reconcile.recovered_custody``).
+    The answer itself and the release that gave it are gone, and spare no later asking. A review's start is bound
+    without those facts, and any answer on it says that it was asked (``review_checking_prune``): it keeps neither."""
+    from ouroboros.delegate_custody import review_owned_source
+
+    merged = {**held, **folded}
+    for key in held.keys() & folded.keys():
+        row, known = folded[key], held[key].get("start_lookup")
+        if (not isinstance(known, dict) or not known.get("requested_at") or held[key].get("request") != row["request"]
+                or review_owned_source(row["request"].get("source"))):
+            continue
+        told = dict(row.get("start_lookup") or {})
+        told["requested_at"] = told.get("requested_at") or known["requested_at"]
+        if "row_effort" in known:
+            told.setdefault("row_effort", known["row_effort"])
+        merged[key] = {**row, "start_lookup": told}
+    return merged
 
 
 def _merge_receipts(held: Dict[str, Dict[str, Any]], folded: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
