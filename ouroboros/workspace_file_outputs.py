@@ -425,6 +425,27 @@ def _capture_file_results(root, base_ref, artifact_dir, file_baseline, output_pa
     return outputs, retained, changes
 
 
+def share_earlier_saves(root, task, rows):
+    """Every work of a Project saves what its folder holds beyond the commit, so a later one often writes the very patch
+    or ZIP of an earlier one. That file becomes a clone of the earlier (``artifact_storage.share_identical``): the disk
+    holds the bytes once, and each result stays whole and independent. A missed saving never fails the save."""
+    from ouroboros.artifact_storage import share_identical
+    from ouroboros.headless import task_artifacts_dir
+    from ouroboros.task_store import newest_ids
+
+    files = [row for row in rows if row["kind"] in {"workspace_patch", "workspace_file_outputs"}]
+    if not files or not task.get("project_id"):
+        return
+    try:
+        works = newest_ids(root, where="project_id=?", params=(str(task["project_id"]),))
+        for row in files:
+            path = Path(row["path"])
+            share_identical(path, row, (earlier for work in works if (
+                earlier := task_artifacts_dir(root, work, create=False) / row["name"]) != path))
+    except Exception:
+        log.warning("Saved files of %s were not compared with earlier works", task.get("id"), exc_info=True)
+
+
 def file_output_changes(manifest, cap_dir, *, locations=None):
     """Load complete, verifiable rows; old captures without preimages need recapture."""
     files = _archive_files(manifest.get("file_outputs") or [], cap_dir, locations)

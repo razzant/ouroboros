@@ -25,7 +25,7 @@ import sys
 import zlib
 from contextlib import nullcontext
 from hashlib import sha256
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterable, Optional
 
 from ouroboros.platform_file_rename import publish_exclusive, rename_exclusive
 from ouroboros.temp_sweep import atomic_temp_path as temporary_sibling
@@ -86,6 +86,34 @@ def clone_or_copy2(source: Any, destination: Any) -> Any:
         shutil.copystat(source, destination)
         return destination
     return shutil.copy2(source, destination)
+
+
+def share_identical(path: pathlib.Path, identity: Dict[str, Any], candidates: Iterable[pathlib.Path]) -> bool:
+    """Put a clone of an equal file in the place of PATH, whose measured ``size`` and ``sha256`` are IDENTITY: two results
+    with the same bytes then take the disk once, and each keeps a whole file of its own, to change or remove alone. A
+    candidate counts by its size, and its clone takes PATH's name only after its own bytes were read against IDENTITY.
+    PATH stays as it was written under ``FLOOR_BYTES``, on a volume that makes no clones and on any refusal."""
+    if identity["size"] < FLOOR_BYTES:
+        return False
+    for candidate in candidates:
+        temporary, owned = temporary_sibling(path), None
+        try:
+            found = candidate.lstat()
+            if not stat.S_ISREG(found.st_mode) or found.st_size != identity["size"]:
+                continue
+            if not clone_file(candidate, temporary):
+                return False
+            owned = temporary.lstat()
+            if stream_artifact_file(temporary)["sha256"] != identity["sha256"]:
+                continue
+            shutil.copymode(path, temporary)
+            temporary.replace(path)
+            return True
+        except OSError:
+            continue  # gone, unreadable or changed meanwhile: PATH has the bytes already
+        finally:
+            unlink_owned_temp(temporary, owned, failed=True)
+    return False
 
 
 def _clonefile(source: pathlib.Path, destination: pathlib.Path, flags: int = 0) -> bool:
