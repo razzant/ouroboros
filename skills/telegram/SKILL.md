@@ -1,8 +1,9 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.28
+version: 1.6.29
 type: extension
+destination: vendor:Telegram
 entry: plugin.py
 plugin_api: "2.4"
 runtime: python3

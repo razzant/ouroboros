@@ -36,8 +36,8 @@
   "version": "0.1.21"
  },
  "telegram": {
-  "content_hash": "3e5d6a136172127d537b6e01ab2b8c25d36d63420e846b939b68653019ef1268",
-  "version": "1.6.28"
+  "content_hash": "c3b555ee78ad90ca0d4f2f929b61db167c1a65adfa0a4b0c7aa498b0adf9a65e",
+  "version": "1.6.29"
  },
  "templates": {
   "content_hash": "b5504b55b528b85dce8fccb8b3c7a5f77d94cea21f36c05cb842422fea0d8d4a",
@@ -52,11 +52,11 @@
   "version": "0.1.3"
  },
  "unix_computer_use": {
-  "content_hash": "8c9ed69b4a4854fa5bcecc05720a7f12c18245e1d633eeb45b6b121cbe6dd2d2",
-  "version": "0.11.0"
+  "content_hash": "646c6c15d44ae0a57e225a8c673ad47210ce1e284e1b39989eccd7c54d9b0b93",
+  "version": "0.11.1"
  },
  "windows_computer_use": {
-  "content_hash": "466993c905fd8d40f2984f2df16c07ea22961746c32b5de7c168a3a02cd16fd0",
-  "version": "0.1.1"
+  "content_hash": "99b055271a103b14803dde7c41f772b3dce7f2226cec0fc61cc018b949adde21",
+  "version": "0.1.2"
  }
 }

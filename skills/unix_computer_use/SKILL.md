@@ -1,8 +1,9 @@
 ---
 name: unix_computer_use
 description: Local and remote desktop observation and input, with macOS semantic actions, explicit foreground control, screenshot-bound coordinates and honest outcome receipts.
-version: 0.11.0
+version: 0.11.1
 type: extension
+destination: host
 entry: plugin.py
 plugin_api: "2.0"
 runtime: python3
