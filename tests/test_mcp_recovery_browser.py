@@ -467,7 +467,7 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
         expect(page.locator('[data-return-status][data-tone="warn"]')).to_have_text("Signed in · tool list not confirmed")
         expect(page.locator('[data-return-detail]')).to_contain_text("Listing failed. The previous tool list was kept.")
         expect(page.locator('[data-return-next]')).to_have_text("Return to Ouroboros and press Refresh on this server’s page "
-                                                                "in Extensions › MCP servers to list its tools again.")
+                                                                "in Settings › Extensions to list its tools again.")
         expect(page.locator('[data-return-again]')).to_be_hidden()
         assert page.url == callback
         capture(page, f"mcp-recovery-{engine}-return")

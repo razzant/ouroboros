@@ -1,4 +1,4 @@
-"""Extensions › MCP servers and Settings › Models in a browser (docs/DESIGN.md "Settings"; web/modules/mcp_settings.js,
+"""MCP servers and Models, two pages of Settings, in a browser (docs/DESIGN.md "Settings"; web/modules/mcp_settings.js,
 settings_models.js, model_roles.js, settings_local_model.js).
 
 Both lists and their editors are opened by path at the owner's window (1087 x 740) and at a phone's (320 x 640), dark

@@ -1314,7 +1314,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 #page-chat { display: flex; }
 
 /* An open place is one window over everything (place_window.js; DESIGN "Shell"): the veil takes every press outside it, and
-   the box holds the six pages, one of them shown. Closed, the box keeps its layout, unseen, and the page last shown is drawn
+   the box holds the five pages, one of them shown. Closed, the box keeps its layout, unseen, and the page last shown is drawn
    until the window has gone (`data-leaving`). Its width is a share of the app's box, never of 100vw, which an Interface
    size makes wider; the page's notices, which stand in it, and a sheet opened from it read the same lengths. */
 :root {
