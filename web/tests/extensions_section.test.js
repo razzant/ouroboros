@@ -194,7 +194,7 @@ test('every address opens its page over the pages it lies over: they are drawn u
     }
 });
 
-test('a door pressed on a page goes back to that page and to the control that was pressed, however deep; an open page is returned to, never stacked twice', async t => {
+test('a door pressed on a page goes back to that page and to the control that was pressed, however deep, also where it leads to a page open under it', async t => {
     const w = settingsWorld(t, { wide: true });
     await w.open('test-voice', { map: true });
     await w.listed('extensions');
@@ -207,7 +207,7 @@ test('a door pressed on a page goes back to that page and to the control that wa
     assert.deepEqual([w.stack(), w.goes(), w.shows.at(-1)], ['Settings › Extensions › Skills › Accounts', 'Back to Skills', '']);
     await w.close('button');
     assert.deepEqual([w.state.settingsPath, w.env.document.activeElement, w.shows.at(-1)], ['extensions/skills', menu, 'extensions/skills']);
-    // Skills → Browse → a skill's form, back the same way; Browse leads to Skills, which is open under it.
+    // Skills → Browse → a skill's form, back the same way; Browse leads to Skills, which lies under it too.
     w.go('browse', { opener: menu });
     const link = w.level('extensions/browse').querySelector('[data-link]');
     w.go('skill/telegram', { opener: link });
@@ -215,7 +215,15 @@ test('a door pressed on a page goes back to that page and to the control that wa
     await w.close('escape');
     assert.deepEqual([w.state.settingsPath, w.env.document.activeElement], ['extensions/browse', link]);
     w.go('extensions/skills', { opener: link });
-    assert.deepEqual([w.stack(), w.onScreen()], ['Settings › Extensions › Skills', ['extensions/skills']]);
+    assert.deepEqual([w.stack(), w.onScreen(), w.shows.at(-1)],
+        ['Settings › Extensions › Skills › Browse › Skills', ['extensions/skills'], 'extensions/skills']);
+    w.go('extensions/skills', { opener: link });
+    assert.equal(w.stack(), 'Settings › Extensions › Skills › Browse › Skills', 'the page on screen is not opened over itself');
+    await w.close('button');
+    assert.deepEqual([w.onScreen(), w.env.document.activeElement, w.shows.at(-1)], [['extensions/browse'], link, 'extensions/browse']);
+    await w.close('escape');
+    assert.deepEqual([w.stack(), w.onScreen(), w.env.document.activeElement, w.shows.at(-1)],
+        ['Settings › Extensions › Skills', ['extensions/skills'], menu, 'extensions/skills']);
     // Reached from Extensions, Browse leads to a Skills page over it, and Back is Browse.
     await w.listed('extensions');
     assert.equal(w.stack(), 'Settings › Extensions', 'the chosen row returns to its page');

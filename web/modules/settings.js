@@ -271,7 +271,10 @@ export function initSettings(ctx = {}) {
             home.search((target.split('/').filter(Boolean).pop() || '').replace(/[-_]+/g, ' ').trim());
             return true;
         }
-        const at = fresh ? -1 : levels.findIndex((level) => level.path === target);
+        // A page open under this one is returned to; a page its module keeps lies over it again (Skills → Browse → Skills), so
+        // Back still leads to the control pressed.
+        const at = fresh ? -1 : top()?.path === target ? levels.length - 1
+            : held?.pages.has(target) ? -1 : levels.findIndex((level) => level.path === target);
         if (!target) closeLevels(0);
         else if (at >= 0) { doorLivePage(target, row); closeLevels(at + 1, { row }); }
         else open(target, { row, under: fresh ? 0 : levels.length - (instead ? 1 : 0), opener, view });
