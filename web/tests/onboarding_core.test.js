@@ -206,10 +206,10 @@ const changed = (body) => Object.keys(body).filter((key) => !DECLARED.includes(k
 
 test('a second run that changes nothing sends nothing but the facts of completion', async (t) => {
     // Nothing about the helpers was asked here, so no refusal about them holds this Start.
-    const refusal = { programs: [{ harness: 'cursor', reason: 'empty' }], canExclude: true, canSkip: true, detail: '' };
+    const refusal = { programs: [{ harness: 'cursor', reason: 'empty' }], way: { names: ['cursor'], change: { leftOut: ['cursor'] } }, detail: '' };
     const shown = await page(t, () => openSetup({ fresh: false, state: USED, bootstrap: { consciousnessOffer: { ...BOOTSTRAP.consciousnessOffer, offered: false } },
         agents: { generatedPreviewReady: false, previewError: 'the engine is down', previewFailure: { code: 'main_without_access' }, refusal } }));
-    assert.deepEqual([shown.env.thinking().state, shown.env.facts().agents.refusal], ['ready', null]);
+    assert.deepEqual([shown.env.thinking().state, shown.env.facts().agents.question], ['ready', null]);
     await shown.press('skip-btn');
     await shown.press('next-btn');
     assert.deepEqual(changed(shown.posted[0]), []);
@@ -305,7 +305,7 @@ test('a key typed for a refused Start and taken out since is cleared by the next
     assert.equal(shown.posted[1].DEEPSEEK_API_KEY, '');
 });
 
-test('Start waits for the helpers\' list of this draft and offers the way without it when it was refused', async (t) => {
+test('Start waits for the helpers\' list of this draft, stops where it did not come and at a question, and sends nothing else', async (t) => {
     const shown = await page(t, () => signedIn({ bootstrap: scoped, server: plans() }));
     shown.agents.connect(['codex']);
     await shown.env.think({ kind: 'subscription', source: 'codex' });
@@ -317,18 +317,19 @@ test('Start waits for the helpers\' list of this draft and offers the way withou
     shown.agents.previewSettled();
     await settle();
     assert.deepEqual([shown.said(), shown.posted.length], ['The engine did not answer.', 0]);
-    assert.ok(shown.shown().includes('skip-presets-btn'));
-    Object.assign(shown.agents, { previewError: '', generatedPreviewReady: true });
-    await shown.press('skip-presets-btn');
+    Object.assign(shown.agents, { previewError: '', refusal: { programs: [], way: { names: ['codex'], change: { skip: true, leftOut: ['codex'] } }, detail: '' } });
     await shown.press('next-btn');
-    assert.deepEqual([shown.posted.length, shown.posted[0].skipSubscriptionPresets], [1, true]);
+    assert.deepEqual([shown.said(), shown.posted.length, shown.shown()], ['Choose above how to go on.', 0, ['back-btn', 'next-btn']]);
+    Object.assign(shown.agents, { refusal: null, generatedPreviewReady: true });
+    await shown.press('next-btn');
+    assert.equal(shown.posted.length, 1);
 });
 
 test('Start asks again for helpers that did not come, once for each press', async (t) => {
     const shown = await page(t, () => signedIn());
     await shown.press('skip-btn');
     const { agents } = shown;
-    Object.assign(agents, { generatedPreviewReady: false, previewSaid: { raw: 'no network' } });
+    Object.assign(agents, { slow: true, generatedPreviewReady: false, previewSaid: { raw: 'no network' } });
     const answer = async (ready) => { Object.assign(agents, { previewPending: false, generatedPreviewReady: ready }); agents.previewSettled(); await settle(); };
     for (const ready of [false, true]) {
         const before = agents.asked.length;

@@ -15,7 +15,7 @@ import { createSummaryStep } from './onboarding_summary.js';
 import { planName, startDraft, wayOfMain, withoutOtherWays } from './onboarding_way.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { saveLanguageChoice } from './settings_language.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { installAltMenuSuppression, installDesktopShellLinkInterceptor } from './ui_helpers.js';
 import { modelRoleMap, setupTiers, tierMapKey } from './model_role_values.js';
 import { ALLOW_EMPTY_REVIEW_POOL } from './subagents_settings.js';
@@ -66,7 +66,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         agentsConnected: [],
         modelsConnected: [],
         allowNoReviewers: false,
-        failure: null,  // the last refused Start, `{ code, text, canSkip }`
+        failure: null,  // the last Start that did not end well, `{ code, text, saved }` (`saved` null: nobody knows)
         listProposed: false,  // the helpers' list is a proposal of the preview, no saved one
         assignmentsMoved: false,  // Start was refused: saved agents or engines changed after setup read them
         // The id of the last save whose outcome is unknown (503 `settings_save_timeout`, a lost or
@@ -184,10 +184,13 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     const offers = (source, model, pin = '') => Boolean(model) && offered(source).some((row) => sameModel(row.value, model)
         && (!pin || !row.credential_profile_id || row.credential_profile_id === pin));
     let thinkRun = 0;
-    let another = false;  // another way was pressed since the helpers were last asked for, not another model of the same one
+    // The way that thought last. Another one that has come begins with every helper again; one that was only tried, or
+    // another model of the same way, leaves what was left out.
+    let came = null;
+    const wayKey = () => { const now = thinking(); return now ? `${now.kind} ${now.source || ''}` : ''; };
     async function think(way) {
-        const run = ++thinkRun, now = thinking();
-        another ||= !way || now?.kind !== way.kind || now.source !== way.source;
+        const run = ++thinkRun;
+        came ??= wayKey();
         Object.assign(state, withoutOtherWays(state, INITIAL, way, PROVIDER_FIELDS));
         state.localRoutingMode = way?.kind === 'local' ? 'all' : !way || !flags(INITIAL.localRoutingMode)[0] ? INITIAL.localRoutingMode : 'cloud';
         proposed = Object.fromEntries([...automatic].map((key) => [key, state[key] = INITIAL[key]]));
@@ -197,8 +200,9 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const settled = (error = '') => {
             if (state.way) Object.assign(state.way, { state: error ? 'failed' : 'ready', error });
             edited();
-            void agents()?.setWithout(another ? WITH_HELPERS : {});  // a new way to think is a new start for the helpers too
-            another = false;
+            const before = came;
+            if (!error) came = wayKey();
+            void agents()?.setWithout(came === before ? {} : WITH_HELPERS);
             return { ok: !error, error };
         };
         if (!way) return settled();
@@ -302,7 +306,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     }
     function adoptPreview(response) {
         state.listProposed = response.source === 'onboarding_default';  // else the install's own, shown and kept as it is
-        if (state.failure?.canSkip) state.failure = null;  // what Start was refused for has come after all
+        state.assignmentsMoved = false;  // this answer read the saved agents anew
         const settings = response.model_settings;
         if (settings && !foreign(settings)) {
             proposeModels((slot) => settings[slot.settingKey], previewed);
@@ -310,7 +314,6 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         }
         state.spendGaps = response.known_spend_gaps;  // what this draft's limits cannot count
         state.partlyCounted = response.partly_counted_spend;
-        sync();
     }
 
     // ---- What was read --------------------------------------------------------------------------------------------
@@ -319,7 +322,6 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     let modelSources = [];
     function adoptSources() {
         modelSources = (sourceRead.model_sources || []).filter((source) => state.modelsConnected.includes(source.credentialHarness));
-        agents()?.adoptSources({ ...sourceRead, model_sources: modelSources, sourceDescriptors: sourceRead.model_sources });
         // The plan that is saved as Main is asked for its list once: whether it still offers that model.
         const saved = !state.way && !automatic.has('mainModel') && !localSlot('main') && wayOfMain(state.mainModel);
         if (saved && saved.kind === 'subscription' && !saved.remote && signedPlan(saved.source) && !lists[saved.source]) void readList(saved.source).then(sync);
@@ -332,11 +334,16 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         return keys.every((row) => row.profile === KIMI_CODE.profile) && (keys.length > 0 || modelSources.length > 0);
     }
     const roster = () => agents()?.availableSubagents;
-    // The programs that give no helper, where helpers are this run's to say: Start waits for a word about them. The host
-    // judged the ways on for the access setup had then, so one that lost its mind since is not offered them.
-    function refusal() {
-        const named = (FIRST || proposing()) && agents()?.refusal;
-        return named ? { ...named, canExclude: named.canExclude && !blocked('summary') } : null;
+    const helpersAreOurs = () => FIRST || proposing();  // else setup ran before and nothing here touched them
+    // A save that is out, or one whose outcome still stands, has the last word: an older question waits.
+    const saveSpeaks = () => state.saving || Boolean(state.failure && state.failure.saved !== false);
+    /** What about the helpers waits for a word before Start, `{ programs, detail, way }`; null for nothing. The host's word
+     *  alone offers the `way` on, and none mends a Main without access. */
+    function question() {
+        const refused = helpersAreOurs() && !saveSpeaks() && agents()?.refusal;
+        if (!refused || refused.code === NO_MAIN) return null;
+        const way = blocked('summary') ? null : refused.way;
+        return refused.programs.length || way ? { ...refused, way } : null;
     }
 
     // ---- The steps ------------------------------------------------------------------------------------------------
@@ -348,16 +355,11 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         failure: () => state.failure,
         facts: () => ({ api: hasApi(), subscription: modelSources.length > 0, quota: quotaOnly(), local: hasLocalModel(), profile: profile(),
             sources: sourceRead.model_sources || [], draft: draftSettings(), catalog: roster(),
-            agents: { snapshot: agents()?.snapshot, catalogKnown: Boolean(agents()?.catalogKnown), previewError: agents()?.previewError || '',
-                refusal: refusal(), without: agents()?.without || WITH_HELPERS, asking: Boolean(agents()?.previewPending), ready: Boolean(agents()?.generatedPreviewReady),
-                saved: Boolean(agents()?.generatedPreviewReady) && !state.listProposed },
+            agents: { snapshot: agents()?.snapshot, catalogKnown: Boolean(agents()?.catalogKnown), previewError: agents()?.previewError || '', unchecked: Boolean(agents()?.unchecked),
+                question: question(), without: agents()?.without || WITH_HELPERS, asking: trying || Boolean(agents()?.previewPending), ready: Boolean(agents()?.generatedPreviewReady) },
             thinks: thinking() }),
         recover: {
-            goWithout,
-            askAgain() {
-                say('');
-                return Promise.allSettled([agents()?.refreshStatus(), readSources(), agents()?.refreshSubagentsPreview({ force: true })]);
-            },
+            goWithout, askAgain,
             allowNoReviewers(on = true) { state.allowNoReviewers = Boolean(on); state.failure = null; edited(); },
             mainAtDefaultSpeed() {
                 state.modelProcessingPreferences = { ...state.modelProcessingPreferences };
@@ -370,6 +372,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         },
         agentsOptions: {
             isVisible: () => ['accounts', 'budget'].includes(state.currentStep),
+            held: () => state.saving,
             onChange(connected, models) {
                 Object.assign(state, { agentsConnected: connected, modelsConnected: models });
                 adoptSources();
@@ -383,7 +386,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             onSetupPreview: adoptPreview,
             onPreviewStatus() {
                 sync();
-                if (owed && !agents()?.previewPending) { owed = false; void saveWizard({ answered: true }); }
+                if (owed && !agents()?.previewPending && !trying) { owed = false; void saveWizard({ answered: true }); }
             },
         },
     };
@@ -447,7 +450,6 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         } : {
             back: (index > 0 || face.back) && { disabled: busy },
             skip: forward && index < ORDER.length - 2 && { disabled: busy || waits },
-            skipDefaults: last && offersPresetSkip() && { disabled: busy },
             reloadAgents: last && assignmentsMoved() && { disabled: busy },
             next: forward && { disabled: busy || waits, primary: !unknown,
                 label: !last ? 'Continue' : state.saving ? 'Saving...' : unknown ? 'Retry save' : 'Start Ouroboros' },
@@ -522,7 +524,6 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         if (name === 'next') return state.currentStep === 'summary' ? saveWizard() : forward(ORDER[index + 1]);
         if (name === 'back') { const own = here().face?.()?.back; return own ? own() : navigate(ORDER[index - 1]); }
         if (name === 'check') return checkSaveStatus();
-        if (name === 'skipDefaults') return goWithout({ skip: true });
         return reloadSavedAgents();
     }
 
@@ -652,13 +653,42 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         try { await saveLanguageChoice(choice); state.languageChoice = ''; return true; } catch (error) { console.warn('onboarding: language not applied yet; choose it in Settings → Appearance', error); return error?.status !== 503; }
     }
 
-    /** Go on without every helper (`skip`) or without the programs `leftOut`, and the way back from it. Nothing is saved:
-     *  the list follows, Review says what stands, and only Start saves. */
-    function goWithout(change) {
-        if (state.saving) return;
+    /** Go on without programs (`{ leftOut, skip }`), and the way back from it. Nothing is saved: the list follows, Review
+     *  says what stands, and only Start saves. */
+    async function goWithout(change) {
+        if (state.saving) return undefined;
         edited();
-        void agents()?.setWithout(change);
+        const answer = agents()?.setWithout(change);
         summary.lead(sheet.body);
+        await answer;
+        return agents()?.previewFailure?.code === NO_MAIN ? sayNoMain() : undefined;
+    }
+
+    let trying = false;
+    /** Try again is one act: the accounts, what their plans offer now, then the helpers for both. The question and Start
+     *  wait for the last of them, and a Main that is gone by then is said on the first step. */
+    async function askAgain() {
+        if (trying || state.saving) return undefined;
+        const { kind, source } = thinking() || {}, plan = kind === 'subscription' ? source : '';
+        trying = true;
+        say('');
+        await Promise.allSettled([agents()?.refreshStatus(), readSources(), plan && readList(plan)]);
+        if (plan && lists[plan]?.rows) reopenLost(plan);
+        if (!disposed) await agents()?.refreshSubagentsPreview({ force: true });
+        const waited = owed;
+        trying = owed = false;
+        if (disposed) return undefined;
+        sync();
+        if (state.currentStep !== 'summary') return undefined;
+        if (blocked('summary') || agents()?.previewFailure?.code === NO_MAIN) return leadToMind();
+        return waited ? saveWizard({ answered: true }) : undefined;
+    }
+    // A role proposed here from a model its plan does not list any more is open again; a model somebody chose stays.
+    function reopenLost(plan) {
+        for (const { slot, stateKey } of SLOTS.filter(mayPropose)) {
+            if (slot === 'main' || parseModelSource(state[stateKey]).source !== `subscription:${plan}` || offers(plan, state[stateKey])) continue;
+            state[stateKey] = proposed[stateKey] = previewed[stateKey] = '';
+        }
     }
 
     let owed = false;  // Start was pressed while the helpers were still being asked for: it goes on once they answered
@@ -669,10 +699,12 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const stop = blocked('summary');
         if (stop) { navigate(stop.id); return say(stop.why); }
         if (signin.waits?.(() => saveWizard())) return sync();
-        if ((FIRST || proposing()) && agents()?.previewPending) { owed = true; return sync(); }
-        if (refusal()) return chooseAbove();
-        // Helpers that did not come are asked for anew by the press itself; a second failure is said, not asked again.
-        if (proposing() && !agents()?.generatedPreviewReady) {
+        const ours = helpersAreOurs();
+        if (ours && (trying || agents()?.previewPending)) { owed = true; return sync(); }
+        if (question()) return chooseAbove();
+        // Nothing is sent that was not shown. Helpers that did not come are asked for anew by the press itself; a second
+        // failure is said, not asked again.
+        if (ours && !agents()?.generatedPreviewReady) {
             if (agents()?.previewFailure?.code === NO_MAIN) return sayNoMain();
             if (answered) return say(agents()?.previewSaid || 'I could not get my helpers ready for what you chose. Try again.');
             owed = true;
@@ -709,40 +741,39 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     });
 
     const assignmentsMoved = () => state.assignmentsMoved || agents()?.previewFailure?.code === 'settings_changed_elsewhere';
-    // The way on without helpers, only while something about them holds Start; healthy ones keep their normal path.
-    const offersPresetSkip = () => !agents()?.without?.skip && (refusal() ? refusal().canSkip
-        : proposing() && (Boolean(state.failure?.canSkip) || (state.agentsConnected.length > 0 && Boolean(agents()?.previewError))));
     async function reloadSavedAgents() {  // Start then waits for the fresh read
         const ready = await agents()?.setWithout(WITH_HELPERS);
         if (disposed) return;
         state.assignmentsMoved = !ready;
-        if (refusal()) return chooseAbove();
+        if (question()) return chooseAbove();
         say(ready ? 'Saved agents reloaded. You can start now.' : agents()?.previewSaid || '');
     }
 
-    /** Start stopped at the programs Review names: the eye and the focus go there, nothing is saved. */
+    /** Start stopped at the question over Review's rows: the eye and the focus go there, nothing is saved. */
     const CHOOSE_ABOVE = 'Choose above how to go on.';
     function chooseAbove() {
         say(CHOOSE_ABOVE);
         summary.lead(sheet.body);
     }
-    /** The host finds no access for the chosen Main: the first step says what is missing. */
+    /** The host finds no access for the chosen Main: the first step says what is missing, once it has read the accounts too. */
     const NO_MAIN = 'main_without_access';
-    function sayNoMain() {
+    async function sayNoMain() {
+        await agents()?.refreshStatus();
+        if (!disposed && state.currentStep === 'summary') leadToMind();
+    }
+    function leadToMind() {
         navigate(ORDER[0]);
         say(thinkHold() || fmt('{name} is not connected here.', { name: thinking().name }));
     }
-    /** Start checks the host's own list once more. Refused for it, the page asks for the list anew by itself and answers
-     *  whether it is another one now; the server's sentence about it names a setting nobody here knows. */
+    /** Start checks the host's own list once more. Refused for it, in a sentence about a setting nobody here knows, the page
+     *  asks for the list anew by itself. The words that say so, or why there is no list now; '' for any other refusal. */
     async function listMoved({ code, saved, text }) {
-        const { generatedSubagents, OUROBOROS_SUBAGENTS: list } = starts.at(-1) || {};
-        if (!generatedSubagents || saved !== false || code !== 'invalid_onboarding_settings') return false;
-        await agents().refreshSubagentsPreview({ force: true });
-        return JSON.stringify(roster()) !== JSON.stringify(list) || text.includes('OUROBOROS_SUBAGENTS');
+        if (!starts.at(-1)?.generatedSubagents || saved !== false || code !== 'invalid_onboarding_settings' || !text.includes('OUROBOROS_SUBAGENTS')) return '';
+        return await agents().refreshSubagentsPreview({ force: true }) ? tx('My helpers changed while I was starting. Look once more, then start.') : agents().previewSaid;
     }
 
-    // The wizard STAYS OPEN with the real reason. A typed preset refusal wrote nothing, so the offered escape is
-    // honest: go on without helpers and keep everything editable in Settings. An unknown outcome keeps
+    // The wizard STAYS OPEN with the real reason, and the outcome of the save comes before an older question. A refusal
+    // about helpers wrote nothing and says so once; what it asks stands over Review's rows. An unknown outcome keeps
     // its attempt for "Check status"; a refusal that wrote nothing keeps the earlier unknown one, and says so.
     async function showCompletionFailure(error, sent = {}, earlier = {}) {
         const notice = completionFailureNotice(error);
@@ -751,15 +782,16 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         if (disposed) return;
         const kept = notice.saveUnknown ? sent : (notice.saved === false && earlier.attempt ? earlier : {});
         Object.assign(state, { saving: false, receipt: null, saveAttempt: kept.attempt || '', saveAttemptDraft: kept.draft || '', saveAttemptEdited: Boolean(kept.edited),
-            failure: { code: notice.code || '', text: notice.text, canSkip: notice.canSkip } });
+            failure: { code: notice.code || '', text: notice.text, saved: notice.saved } });
         if (notice.code === 'settings_changed_elsewhere') state.assignmentsMoved = true;
         if (notice.code === 'starter_source_changed') void skills.reconfirm(error?.items);
         if (notice.code === NO_MAIN) return sayNoMain();
-        agents()?.refusedAtStart(error);  // the programs it names stand on Review with the ways on
-        const own = refusal() ? CHOOSE_ABOVE : moved ? 'My helpers changed while I was starting. Look once more, then start.' : '';
-        say(kept === earlier ? fmt('{error} — {kept}', { error: own ? { own } : notice.text, kept: { own: EARLIER_SAVE_KEPT_TEXT } })
+        if (notice.saved === false) agents()?.refusedAtStart(error);
+        const asks = notice.saved === false && Boolean(error?.programs || error?.canSkip || moved) && question();
+        const own = asks ? fmt('{saved} {next}', { saved: { own: 'Nothing was saved.' }, next: { own: CHOOSE_ABOVE } }) : moved;
+        say(kept === earlier ? fmt('{error} — {kept}', { error: own?.raw || own || notice.text, kept: { own: EARLIER_SAVE_KEPT_TEXT } })
             : own || (notice.authored ? { raw: notice.text } : notice.text));
-        if (refusal()) summary.lead(sheet.body);
+        if (asks) summary.lead(sheet.body);
     }
 
     window.addEventListener('ouro:language-changed', sync);

@@ -31,11 +31,12 @@ export function agentsDouble(options, more = {}) {
             const held = options.heldPreview(body, answer);
             if (held) agents.asked.push(structuredClone(held));
             options.onSetupPreview(answer);
+            if (!agents.slow) options.onPreviewStatus();  // `slow`: a test says itself when the answer has settled
             return true;
         },
         previewSettled: () => options.onPreviewStatus(),
         connect(harnesses, models = harnesses) { agents.connected = harnesses; options.onChange(harnesses, models); },
-        invalidateGeneratedPreview() {}, adoptSources() {},
+        invalidateGeneratedPreview() {},
         async disposeForCompletion() { agents.disposed = true; },
         ...more,
     };

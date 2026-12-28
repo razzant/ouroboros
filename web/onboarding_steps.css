@@ -195,7 +195,7 @@
 /* ---- Review: one quiet row for each choice. ---- */
 .review-rows { display: grid; gap: 6px; }
 .review-rows > div { display: contents; }
-.review-row { display: grid; grid-template-columns: 20px 168px minmax(0, 1fr) auto; align-items: center; gap: 12px; box-sizing: border-box; min-height: 48px; padding: 5px 8px 5px 14px;
+.review-row { display: grid; grid-template-columns: 20px 124px minmax(0, 1fr) auto; align-items: center; gap: 12px; box-sizing: border-box; min-height: 48px; padding: 5px 8px 5px 14px;
     border-radius: 14px; background: var(--surface-tray); }
 .review-row-icon { display: grid; place-items: center; color: var(--text-meta); }
 .review-row-title { color: var(--text-secondary); font-size: var(--type-body); line-height: 1.3; }
@@ -204,7 +204,7 @@
 .review-row-value small { color: var(--text-meta); font-size: var(--type-meta); line-height: 1.35; }
 .review-row .btn { color: var(--text-secondary); }
 .review-out { display: grid; gap: 10px; outline: none; }
-.review-out:empty { display: none; }
+.review-out:empty { margin-top: calc(0px - var(--step-gap)); }  /* stands for a screen reader, takes no place */
 .review-out:focus-visible { border-radius: 14px; outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .review-answer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; border-radius: 14px; background: var(--surface-tray); font-size: var(--type-body); line-height: 1.4; }
 .review-answer > span { flex: 1 1 200px; }

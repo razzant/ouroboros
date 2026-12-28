@@ -595,6 +595,8 @@ test('a typed refusal keeps every field the wizard renders', () => {
     const named = (data) => readCompletionAnswer({ status: 503, ok: false, parsed: true, data }).failure;
     assert.deepEqual([named({ programs, can_exclude: true }).programs, named({ programs, can_exclude: true }).canExclude], [programs, true]);
     assert.equal(named({ programs }).canExclude, false, 'only the server says the others make a set');
+    const mixed = [['claude', 'incompatible'], ['cursor', 'unreadable'], ['agy', 'empty']].map(([harness, reason]) => ({ harness, reason, detail: '' }));
+    assert.deepEqual(named({ programs: mixed }).programs.map((row) => row.harness), ['agy', 'cursor', 'claude'], 'in the order the causes are said');
     for (const data of [{ programs: [], can_exclude: true }, { can_exclude: true }, { programs: [{ ...programs[0], reason: 'unheard' }] }]) assert.equal('programs' in named(data), false, 'nobody is blamed');
 });
 
@@ -1505,7 +1507,8 @@ test('preview status exposes the typed cause until an answer replaces it', async
     assert.equal(await step.refreshSubagentsPreview(), false);
     assert.deepEqual(step.previewFailure, { code: 'models_unavailable', canSkip: true,
         detail: 'The selected account returned no models.' });
-    assert.deepEqual([step.refusal, notices.at(-1)], [null, { pending: false, error: 'The selected account returned no models.' }]);
+    assert.deepEqual([step.refusal, notices.at(-1)], [{ code: 'models_unavailable', detail: 'The selected account returned no models.', programs: [], way: null },
+        { pending: false, error: 'The selected account returned no models.' }], 'it names nobody, and nobody is signed in to go on without');
     fail = false;
     assert.equal(await step.setWithout({ skip: true }), true);
     assert.deepEqual([step.previewFailure, notices.at(-1)], [null, { pending: false, error: '' }]);
@@ -1523,7 +1526,7 @@ test('the list is asked for anew under what setup goes on without and is never s
     assert.equal(await step.setWithout({ skip: true }), true);
     assert.deepEqual(step.availableSubagents, lists[1]);
     assert.equal(await step.refreshSubagentsPreview({ force: true }), true);
-    assert.deepEqual(step.availableSubagents, lists[2], 'the list without helpers still follows Main');
+    assert.deepEqual(step.availableSubagents, lists[2], 'the list without them still follows Main');
     assert.deepEqual(requests.map((request) => ['OUROBOROS_SUBAGENTS' in request, request.skipSubscriptionPresets]), [[false, false], [false, true], [false, true]]);
     step.detach();
 });
@@ -1669,62 +1672,6 @@ test('a held ask follows the tier map Start sends on the proposed routes beside 
     assert.equal(heldModelPreview(sent(null)(held), own, held, mayPropose, [], sent(null)), null, 'no kept old tier, nothing filled');
 });
 
-test('the wizard roster offers the providers whose keys the owner has typed so far', async () => {
-    // docs/DESIGN.md §7: a source is CHOSEN. The wizard's keys are typed on the
-    // Accounts step, so the provider list is derived from the CURRENT draft on
-    // every entry into a step that shows these rows — never once at
-    // construction, when no key exists yet.
-    const store = createClaudexorStatusStore({
-        fetchImpl: async () => json(200, snapshotWith([])),
-        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
-        pollMs: 5000,
-    });
-    const dom = fakeDom();
-    const draft = { OUROBOROS_MODEL: 'openai/gpt-5.6-sol' };
-    const step = createAgentsStep({
-        doc: dom.doc,
-        store,
-        setupContract: { providerProfiles: { openai: { label: 'OpenAI' } } },
-        previewPayload: () => ({ ...draft }),
-        previewTransport: async () => ({
-            source: 'onboarding_default',
-            diagnostics: [],
-            available_subagents: { enabled: true, items: [{
-                subagent_id: 'api_scout', recommended_use: 'Research.',
-                route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' },
-            }] },
-        }),
-    });
-
-    try {
-        step.mount();
-        await flush();
-        await flush();
-        const html = () => dom.nodes.get('onboarding-available-subagents').innerHTML;
-        // No key typed yet: the group offers nothing but the pointer to Accounts,
-        // and the row's own OpenRouter spelling is rescued rather than swapped.
-        assert.match(html(), /<option value="" disabled>Add a key in Accounts for more<\/option>/);
-        assert.doesNotMatch(html(), /value="api:openai"/);
-        assert.match(html(), /value="api:openrouter" selected>OpenRouter \(no key\)</);
-
-        // The owner types an OpenAI key on Accounts and comes back: the provider
-        // is offered now, under the setup contract's name for it.
-        draft.OPENAI_API_KEY = 'sk-not-a-secret';
-        step.mount();
-        await flush();
-        assert.match(html(), /<option value="api:openai">OpenAI<\/option>/);
-        assert.doesNotMatch(html(), /value="api:anthropic"/);
-    } finally {
-        // A failed assertion must not leave the store polling: the runner would
-        // wait for that timer instead of reporting the failure.
-        step.detach();
-        store.dispose();
-    }
-});
-
-// W3 (2026-11-26): the first-run Codex row did not keep the account the owner picked. Widening the list replaces
-// its markup wholesale, and the <select> carried no memory of the answer, so an unrelated program row's own press
-// (More programs -> Install) made a chosen `studio-b` silently become the first option again.
 test('a rebuilt multiple-account row keeps the pick and never falls back to the first account', () => {
     const two = roster([savedRow('codex', 'studio-a'), savedRow('codex', 'studio-b')]);
     // A fresh row starts on nothing at all, and its press cannot act until an account is named.

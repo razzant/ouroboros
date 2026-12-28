@@ -202,6 +202,7 @@ export function createSigninStep(env) {
 
     const kimiMembership = (source) => (state.connections || []).some((row) => `${row.kind}@${row.name}` === source && kimiRowPlan(row) === KIMI_CODE);
     const WORK = { subscription: 'Thinks for me and my helpers', key: 'Thinks for me, paid by use', server: 'Thinks for me, on your server', local: 'Thinks for me, free' };
+    const helps = (way) => way?.kind !== 'subscription' || agents.helps(harnessOf(way.source));
     function inHtml() {
         const way = env.thinking() || {}, ready = inside(), open = ready && untried();
         const waits = (way.state === 'reading' && !way.unread) || (way.kind === 'local' && (under() || local.now.step === 'other'));
@@ -216,7 +217,7 @@ export function createSigninStep(env) {
             : open ? '' : (way.source || '').startsWith(SERVER) ? (server.stands === way.source ? (way.kind === 'server' ? 'It answers' : 'Key works') : '')
                 : keyChecks.about(way.source) ? 'Key works' : 'Key saved';
         return `${hello(title, copy)}
-            <div class="sheet-row signin-who" data-who="${escapeHtml(way.kind || '')}"><span class="signin-words"><b data-i18n-authored>${escapeHtml(way.name || '')}</b><small>${kimiMembership(way.source) ? 'Thinks for me, on your membership' : WORK[way.kind] || ''}</small></span>${
+            <div class="sheet-row signin-who" data-who="${escapeHtml(way.kind || '')}"><span class="signin-words"><b data-i18n-authored>${escapeHtml(way.name || '')}</b><small>${kimiMembership(way.source) ? 'Thinks for me, on your membership' : helps(way) ? WORK[way.kind] || '' : 'Thinks for me'}</small></span>${
             word ? readyHtml(word) : way.unread ? '<button type="button" class="btn btn-default" data-again>Try again</button>' : ''}<button type="button" class="btn btn-ghost" data-turn="home">Change</button></div>
             <section class="signin-helpers" aria-labelledby="signin-also"><h3 id="signin-also">My helpers can use your other plans too<small>Optional</small></h3>
                 <div id="agents-status-row" class="wizard-access-row" hidden><div id="agents-status-note" class="wizard-inline-note agent-service-note"></div>
@@ -776,7 +777,7 @@ export function createSigninStep(env) {
     // "You're in." stays true to what is true now: its words, the state of the row, never the helpers under them.
     let shownIn = '';
     function freshen() {
-        const way = env.thinking(), said = JSON.stringify([way?.name, way?.kind, way?.state, way?.error, inside(), way?.unread, way?.kind === 'local' && !inside() ? localWords() : '', untried()?.text]);
+        const way = env.thinking(), said = JSON.stringify([way?.name, way?.kind, way?.state, way?.error, inside(), way?.unread, helps(way), way?.kind === 'local' && !inside() ? localWords() : '', untried()?.text]);
         if (said === shownIn) return;
         shownIn = said;
         const fresh = document.createElement('div');

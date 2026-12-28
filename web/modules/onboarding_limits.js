@@ -86,12 +86,12 @@ export function createLimitsStep(env) {
         if (value('day') === 0) return tx('At $0 a day I don’t wake on my own.');
         const studies = offer.autonomy === 'observe' || offer.maxTasks === 0, { paid, kind, name, claude } = thinks();
         if (short) {
-            const holds = kind === 'local' ? tx(here() ? 'It runs on this computer, free.' : 'It runs on this server, free.')
-                : !paid && ['subscription', 'membership'].includes(kind) && fmt(spare() ? 'Your {name} plan comes first, then the Fallback models.' : 'Your {name} plan is the limit.', { name: claude ? 'Claude' : name });
+            const holds = paid ? '' : kind === 'local' ? tx(here() ? 'It runs on this computer, free.' : 'It runs on this server, free.')
+                : ['subscription', 'membership'].includes(kind) && fmt(spare() ? 'Your {name} plan comes first, then the Fallback models.' : 'Your {name} plan is the limit.', { name: claude ? 'Claude' : name });
             return [tx(studies ? 'I study on my own and start no work.' : 'I find work myself while you’re away.'), holds].filter(Boolean).join(' ');
         }
         const doing = { own: studies ? 'While you’re away I study on my own and start no work' : 'While you’re away I find work myself' };
-        if (kind === 'local') return fmt(here() ? '{doing}, right on this computer. It costs nothing.' : '{doing}, right on this server. It costs nothing.', { doing });
+        if (kind === 'local' && !paid) return fmt(here() ? '{doing}, right on this computer. It costs nothing.' : '{doing}, right on this server. It costs nothing.', { doing });
         if (claude) return fmt('{doing}, on your Claude plan. Its limit stops me, unless usage credits are on.', { doing });
         // The Fallback models are asked before any wait, and they can cost money (loop_model_call.py).
         if (kind === 'subscription') return fmt(spare() ? '{doing}, on your {name} plan. When its limit is reached, I try the Fallback models, then wait for the reset.'

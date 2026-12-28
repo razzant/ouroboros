@@ -85,11 +85,11 @@ export function subscriptionDeclaration({ connected = [], skipPresets = false, l
 // Why a signed-in program gives no helper (`OnboardingProgramFailure`), as its row says it; Review has the sentences.
 const PROGRAM_TROUBLE = { empty: 'No models listed', unreadable: 'Models not read', incompatible: 'No model that fits' };
 
-/** The programs a typed refusal names (`OnboardingPresetFailureResponse`) and whether the others make a set without
- *  them. A refusal about the engine or its accounts names none. */
+/** The programs a typed refusal names (`OnboardingPresetFailureResponse`), in the order their causes are said, and
+ *  whether the others make a set without them. A refusal about the engine or its accounts names none. */
 const namedPrograms = (body) => (Array.isArray(body?.programs) && body.programs.length && body.programs.every(
     (row) => typeof row?.harness === 'string' && Object.hasOwn(PROGRAM_TROUBLE, row.reason))
-    ? { programs: body.programs, canExclude: body.can_exclude === true } : {});
+    ? { programs: Object.keys(PROGRAM_TROUBLE).flatMap((reason) => body.programs.filter((row) => row.reason === reason)), canExclude: body.can_exclude === true } : {});
 
 /** Open provider/local/model draft shared by preview and final completion. */
 export function onboardingSettingsDraft({
@@ -445,6 +445,7 @@ export const WITH_HELPERS = Object.freeze({ skip: false, leftOut: Object.freeze(
  * @param {object}   [options.store]      the shared Claudexor status store
  * @param {Function} [options.fetchImpl]  transport for the login card
  * @param {Function} [options.isVisible]  is the Agents step on screen right now
+ * @param {Function} [options.held]  is a save of this draft under way
  * @param {Function} [options.onChange]   called with the connected harness list and, of it, the families a model can use
  * @param {Function} [options.previewPayload] current open provider/local draft
  * @param {Function} [options.previewTransport] injectable preview request
@@ -460,6 +461,7 @@ export function createAgentsStep({
     store = claudexorStatus,
     fetchImpl = null,
     isVisible = () => true,
+    held = () => false,
     onChange = () => {},
     previewPayload = () => ({}),
     previewTransport = (payload) => apiClient.previewOnboardingSubagents(payload),
@@ -477,8 +479,8 @@ export function createAgentsStep({
         connected: [],
         subscriptions: [],  // of them, those that can give a helper; an unanswered poll does not cancel an earlier request to check
         models: [],
-        without: WITH_HELPERS,  // what setup goes on without: every helper (`skip`) or the programs `leftOut`. Nobody else holds it
-        refused: null,  // the last refusal that named programs, of the preview or of Start, until a preview answers otherwise
+        without: WITH_HELPERS,  // the programs setup goes on without, `leftOut`; `skip`: the host is told all of them. Nobody else holds it
+        refused: null,  // the last refusal about helpers, of the preview or of Start, until a preview answers otherwise
         disposed: false,
         unsubscribe: null,
         pageHideBound: null,
@@ -577,8 +579,21 @@ export function createAgentsStep({
     // A list Start sends goes with the read of the saved agents it descends from: the server refuses once those moved.
     const assignmentGuard = () => (subagents.assignmentsRead ? { assignments_if_unchanged: subagents.assignmentsRead } : {});
 
-    const declaration = () => subscriptionDeclaration({ connected: state.subscriptions, skipPresets: state.without.skip, leftOut: state.without.leftOut });
+    const declaration = () => subscriptionDeclaration({ connected: state.subscriptions, skipPresets: state.without.skip, leftOut: state.without.skip ? [] : state.without.leftOut });
     const failedPrograms = () => (state.without.skip ? [] : (state.refused?.programs || []).filter((row) => !state.without.leftOut.includes(row.harness)));
+    /** Whether `harness`, signed in, gives a helper as far as is known: it is not left out, and no refusal names it. */
+    const helps = (harness) => !state.without.skip && !state.without.leftOut.includes(harness) && !failedPrograms().some((row) => row.harness === harness);
+
+    /** What going on without the refused programs is, `{ names, change }`; null where the host offers none. By name while
+     *  another program still gives a helper, else all that are signed in; Main's own plan is one of them only if it is
+     *  refused itself or is alone. */
+    function wayOn(programs) {
+        const { canExclude, canSkip } = state.refused, named = programs.map((row) => row.harness);
+        if (named.length && canExclude && state.subscriptions.some(helps)) return { names: named, change: { leftOut: [...state.without.leftOut, ...named] } };
+        const rest = state.subscriptions.filter((harness) => !named.includes(harness)), others = rest.filter((harness) => harness !== omit());
+        const names = [...named, ...(named.length || others.length ? others : rest)];
+        return canSkip && names.length ? { names, change: { skip: true, leftOut: names } } : null;
+    }
 
     /** The one change of what setup goes on without, `{ skip, leftOut }`: the list is asked for anew at once, nothing is saved. */
     function setWithout(change = {}) {
@@ -594,6 +609,7 @@ export function createAgentsStep({
         return JSON.stringify(previewRequest());
     }
 
+    const refuse = (failure) => { state.refused = failure.programs || failure.canSkip ? failure : null; };
     let latest = null;  // the newest read, `{ signature, status, answer }`; null once the draft moved from under it
     /** Ask for this draft's list. A press for the draft that is being read joins that read, unless the accounts moved since. */
     function refreshSubagentsPreview({ force = false } = {}) {
@@ -631,7 +647,6 @@ export function createAgentsStep({
                 state.previewFailure = { detail: result.error || tx('Available subagents preview was not applied.') };
                 return false;
             }
-            state.previewAppliedSignature = request.signature;
             onSetupPreview(response);
             state.previewAppliedSignature = currentPreviewSignature();
             return true;
@@ -640,7 +655,7 @@ export function createAgentsStep({
             const failure = { code: error?.body?.code || '', canSkip: Boolean(error?.body?.can_skip),
                 detail: String(error?.body?.detail || error?.message || error), ...namedPrograms(error?.body) };
             state.previewFailure = failure;
-            state.refused = failure.programs ? failure : null;
+            refuse(failure);
             subagents.setPreviewFailure(error);
             return false;
         } finally {
@@ -693,7 +708,7 @@ export function createAgentsStep({
                 others: programs.others({ waitSaid: recovering }),
                 chosen: state.accountChoice,
                 omit: omit(), nameOf, here: here(), waiting: waitingRow(),
-                trouble: (harness) => (state.without.leftOut.includes(harness) ? 'Left out'
+                trouble: (harness) => (state.without.skip || state.without.leftOut.includes(harness) ? 'Left out'
                     : PROGRAM_TROUBLE[failedPrograms().find((row) => row.harness === harness)?.reason] || ''),
             });
             if (html !== state.listHtml) {
@@ -775,7 +790,11 @@ export function createAgentsStep({
             ? `${where} [data-agent-account]` : `${where || '[data-programs-unknown]'} [${control}="${active.getAttribute(control)}"]`)?.focus({ preventScroll: true });
     }
 
+    // While a save is out the draft it sent stands: what is read meanwhile is taken in once that save was refused.
+    let missed = null;
     function adopt(view) {
+        missed = null;
+        if (held()) { missed = view; return; }
         const read = view && view.reads && view.reads.accounts === 'ok';
         const next = read ? connectedHarnesses(store.snapshot) : [];
         if (read) state.subscriptions = presetHarnesses(store.snapshot, view.reads.catalog);
@@ -820,18 +839,8 @@ export function createAgentsStep({
         programs.observe({ remount: true });
         paint();
         subagents.mount();
-        // The keys of the draft are typed on this very step: its providers are derived anew at every entry.
-        applySourceContext();
         refreshSubagentsPreview();
         store.refresh();
-    }
-
-    /** The roster editor offers the providers the current draft has keys for. */
-    function applySourceContext() {
-        subagents.setSourceContext({
-            settings: previewPayload() || {},
-            providerProfiles: setupContract.providerProfiles,
-        });
     }
 
     /**
@@ -910,18 +919,28 @@ export function createAgentsStep({
         repaintLogin: () => login?.render(),
         get reads() { return store.reads; },
         refreshStatus() { return store.refresh(); },
-        adoptSources(data) {
-            subagents.adoptSources(data);
-            paint();
-        },
         get availableSubagents() { return subagents.setting; },
         get assignmentGuard() { return assignmentGuard(); },  // Start sends it beside the draft
         get without() { return state.without; },
         setWithout, declaration,
-        /** The programs a refusal names that stand in Start's way, `{ programs, canExclude, canSkip, detail }`; null for none. */
-        get refusal() { const programs = failedPrograms(); return programs.length ? { ...state.refused, programs } : null; },
-        /** Start refused programs by name: they stand as those of a refused preview do. */
-        refusedAtStart(failure) { if (failure?.programs) { state.refused = failure; paint(); } },
+        helps,
+        /** The refusal about helpers that stands, `{ code, detail, programs, way }`: the programs it names that are not left
+         *  out yet, none where it names nobody, and the way on without them (`wayOn`). Null for none. */
+        get refusal() {
+            const { refused, without } = state, programs = failedPrograms();
+            return refused && !without.skip && (programs.length || !refused.programs) ? { code: refused.code, detail: refused.detail, programs, way: wayOn(programs) } : null;
+        },
+        /** Start's refusal stands as that of a preview does; what was read under the save is taken in now. */
+        refusedAtStart(failure) {
+            if (missed) adopt(missed);
+            if (failure?.programs || failure?.canSkip) refuse(failure);
+            paint();
+        },
+        /** The accounts were asked for and have not answered, or not yet. A stopped engine was asked nothing. */
+        get unchecked() {
+            const note = store.unavailableNote('accounts');
+            return store.reads.accounts === 'unread' || Boolean(note && (note.recovering || note.tone !== 'muted'));
+        },
         get generatedPreviewReady() {
             try {
                 return subagents.loaded && !state.previewPending && !state.previewFailure

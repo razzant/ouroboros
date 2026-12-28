@@ -48,7 +48,6 @@ const railHtml = (steps) => steps.map(({ id, title }, index) => `<li><button typ
 const FOOT = `<div class="wizard-footer">
     <div class="wizard-error scroll-fade-y" hidden><div role="status"></div></div>
     <button type="button" class="btn btn-ghost" id="back-btn" hidden>Back</button><span class="sheet-gap"></span>
-    <button type="button" class="btn btn-default" id="skip-presets-btn" hidden>Go on without helpers</button>
     <button type="button" class="btn btn-default" id="reload-agents-btn" hidden>Reload saved agents</button>
     <button type="button" class="btn btn-ghost" id="skip-btn" hidden>Skip to review</button>
     <button type="button" class="btn btn-primary sheet-go" id="next-btn" hidden>Continue</button>
@@ -70,7 +69,7 @@ function set(node, values) {
 
 /**
  * Draw the sheet into `root`. `steps`: `[{ id, title }]` in order; `press(name, id)` hears every press of the sheet's own
- * controls: `step` with its id, `back`, `skip`, `next`, `check`, `skipDefaults`, `reloadAgents`; `language` binds the
+ * controls: `step` with its id, `back`, `skip`, `next`, `check`, `reloadAgents`; `language` binds the
  * corner's chip (`{ staged(), stage(value) }`).
  */
 export function createSheet({ root, steps, press, language }) {
@@ -87,7 +86,7 @@ export function createSheet({ root, steps, press, language }) {
     const [body, sign, mood, rail, pill, foot, said] = ['.sheet-body', '.sheet-snake', '.sheet-mood', '.sheet-rail', '.sheet-pill',
         '.wizard-footer', '.wizard-error'].map((selector) => root.querySelector(selector));
     const rows = steps.map(({ id }) => ({ id, row: root.querySelector(`.wizard-step[data-step="${id}"]`) }));
-    const button = Object.fromEntries([['back', 'back-btn'], ['skipDefaults', 'skip-presets-btn'], ['reloadAgents', 'reload-agents-btn'],
+    const button = Object.fromEntries([['back', 'back-btn'], ['reloadAgents', 'reload-agents-btn'],
         ['skip', 'skip-btn'], ['next', 'next-btn'], ['check', 'check-save-btn']].map(([name, id]) => [name, document.getElementById(id)]));
     for (const { id, row } of rows) row?.addEventListener('click', () => press('step', id));
     for (const [name, node] of Object.entries(button)) node?.addEventListener('click', () => press(name));

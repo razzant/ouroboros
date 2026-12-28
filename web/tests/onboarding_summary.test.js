@@ -12,17 +12,18 @@ import { BOOTSTRAP, settle, signedIn } from './helpers/setup_page.js';
 
 const PLAN = { kind: 'subscription', source: 'codex', name: 'ChatGPT', state: 'ready', error: '', before: null };
 const reviewer = (id, target_id, more = {}) => ({ subagent_id: id, enabled: true, review_eligible: true, effort: 'high', route: { kind: 'api_model', target_id }, ...more });
-const ROSTER = { enabled: true, items: [reviewer('review-1', 'claudexor::codex=gpt-test')] };
+const helper = (harness, more = {}) => ({ subagent_id: harness, route: { kind: 'agent_session', target_id: `${harness}=${harness}-model` }, ...more });
+const listOf = (...harnesses) => ({ enabled: true, items: [...harnesses.map((harness) => helper(harness)), reviewer('review-1', 'claudexor::codex=gpt-test')] });
+const ROSTER = listOf();
 
 /** Review on a page of its own. `read` is what the wizard has read; `refused` what the last Start answered. */
 function reviewOf(t, { read = {}, agents = {}, state = {}, refused = null, said = {}, bootstrap = BOOTSTRAP } = {}) {
     const dom = installCardDom();
     t.after(() => dom.restore());
     const body = dom.doc.createElement('div'), went = [], pressed = [];
-    Object.getPrototypeOf(body).getBoundingClientRect ??= () => ({ top: 0, bottom: 0, left: 0, right: 0 });
     dom.doc.body.append(body);
     const facts = { thinks: PLAN, quota: true, api: false, catalog: ROSTER, draft: {}, ...read,
-        agents: { snapshot: null, catalogKnown: false, previewError: '', refusal: null, without: WITH_HELPERS, asking: false, ready: true, ...agents } };
+        agents: { snapshot: null, catalogKnown: false, previewError: '', unchecked: false, question: null, without: WITH_HELPERS, asking: false, ready: true, ...agents } };
     const env = { bootstrap, contract: BOOTSTRAP.contract, state: { agentsConnected: ['codex'], runtimeMode: 'advanced', ...state }, facts: () => facts, localSlot: () => false, edited() {} };
     const answer = { failure: refused };
     const step = createSummaryStep({ ...env, reads: env.facts, limitsRows: createLimitsStep(env).summaryRows, go: (id) => went.push(id), keySaid: (key) => said[key] || '', failure: () => answer.failure,
@@ -36,31 +37,35 @@ function reviewOf(t, { read = {}, agents = {}, state = {}, refused = null, said 
 }
 
 test('each choice is one row in the order of the steps, with what holds it, and its Change goes to its step', (t) => {
-    const page = reviewOf(t, { state: { agentsConnected: ['codex', 'cursor', 'claude'] } });
+    const page = reviewOf(t, { read: { catalog: listOf('codex', 'cursor', 'claude') } });
     assert.deepEqual(page.rows(), [['Sign-in', 'ChatGPT', 'helpers: Cursor, Claude Code'], ['Access', 'Advanced', 'Also my own skills and outer code'],
         ['Consciousness', 'On', 'I find work myself while you’re away. Your ChatGPT plan is the limit.'], ['Spending limit', '$200 a month', 'Only for paid keys, if you add one']]);
     page.body.querySelectorAll('[data-review-change]').forEach((button) => button.click());
     assert.deepEqual(page.went, ['accounts', 'budget', 'budget', 'budget']);
     assert.ok(page.body.querySelector('[data-starter-skills="row"]'), 'the skills step paints its own rows between');
-    assert.equal(page.body.querySelector('[data-review-part="out"]').textContent.trim(), '', 'nothing under the rows while nothing is wrong');
+    assert.deepEqual(page.body.querySelectorAll('.review-out').map((part) => part.innerHTML), ['', ''], 'nothing over the rows and nothing under them while nothing is wrong');
     assert.doesNotMatch(page.body.innerHTML, /model-source-mark|setup-language/, 'words, no logos, and the language has its chip');
 });
 
 test('the sign-in row says what is known of the way: ChatGPT as a helper, the way before, a key not answered yet', (t) => {
     const key = { ...PLAN, kind: 'key', source: 'openrouter', name: 'OpenRouter' };
-    const page = reviewOf(t, { read: { thinks: { ...key, before: { name: 'ChatGPT' } } }, state: { openrouterKey: 'sk-or-x' }, said: { openrouterKey: 'Could not reach OpenRouter.' } });
+    const page = reviewOf(t, { read: { thinks: { ...key, before: { name: 'ChatGPT' } }, catalog: listOf('codex') }, state: { openrouterKey: 'sk-or-x' }, said: { openrouterKey: 'Could not reach OpenRouter.' } });
     assert.deepEqual(page.rows()[0], ['Sign-in', 'OpenRouter', 'Could not reach OpenRouter. · before: ChatGPT · helpers: ChatGPT']);
     page.facts.thinks = { ...key, state: 'failed', error: 'OpenRouter is not connected here.' };
     page.step.refresh(page.body);
     assert.match(page.rows()[0][2], /^OpenRouter is not connected here\./);
 });
 
-test('a program left out is no helper in the sign-in row either', (t) => {
-    const page = reviewOf(t, { state: { agentsConnected: ['codex', 'cursor', 'claude'] }, agents: { without: { skip: false, leftOut: ['cursor'] } } });
-    assert.equal(page.rows()[0][2], 'helpers: Claude Code');
-    page.facts.agents = { ...page.facts.agents, without: { skip: true, leftOut: [] } };
-    page.step.refresh(page.body);
-    assert.equal(page.rows()[0][2], '');
+test('the sign-in row names who is saved as a helper: the programs of the list Start would save, and nobody while there is none', (t) => {
+    // Claude Code is signed in with an API key, so the host made no helper of it.
+    const page = reviewOf(t, { read: { catalog: listOf('codex', 'cursor', 'agy') }, state: { agentsConnected: ['codex', 'cursor', 'agy', 'claude'] } });
+    const helpers = (agents, catalog = page.facts.catalog) => { page.facts.agents = { ...page.facts.agents, question: null, previewError: '', unchecked: false, without: WITH_HELPERS, ...agents }; page.facts.catalog = catalog; page.step.refresh(page.body); return page.rows()[0][2]; };
+    assert.equal(helpers({}), 'helpers: Cursor, Antigravity');
+    assert.equal(helpers({ without: { skip: false, leftOut: ['cursor'] } }), 'helpers: Antigravity');
+    for (const none of [{ without: { skip: true, leftOut: ['cursor', 'agy'] } }, { previewError: 'The agent engine is not running.' }, { question: question(['cursor', 'empty']) }]) assert.equal(helpers(none), '');
+    assert.equal(helpers({ previewError: 'The agent engine is not running.', unchecked: true }), 'accounts not checked', 'no word is made of a read that did not come');
+    assert.equal(helpers({}, { enabled: true, items: [helper('cursor', { enabled: false }), helper('agy')] }), 'helpers: Antigravity');
+    assert.equal(helpers({}, { ...listOf('cursor'), enabled: false }), '');
 });
 
 test('a late read rewrites only the row whose words moved', (t) => {
@@ -99,14 +104,17 @@ test('Main that was on Ultrafast and moved elsewhere may take the default speed;
     assert.equal(page.body.querySelector('[data-review-speed]'), null);
 });
 
-const refusal = (...programs) => ({ programs: programs.map(([harness, reason]) => ({ harness, reason, detail: `The engine listed no models for ${harness}.` })), canExclude: true, canSkip: true, detail: 'The engine listed no models for cursor.' });
+const question = (...programs) => ({ programs: programs.map(([harness, reason]) => ({ harness, reason, detail: `The engine listed no models for ${harness}.` })), detail: 'The engine listed no models for cursor.',
+    way: { names: programs.map(([harness]) => harness), change: { leftOut: programs.map(([harness]) => harness) } } });
 const words = (node) => node.textContent.replace(/\s+/g, ' ').trim();
-/** What stands under the rows, in reading order: the words, then each press. */
-const under = (page) => page.body.querySelectorAll('.review-ways').map((row) => [words(row.querySelector('span')), ...row.querySelectorAll('button').map(words)]);
+/** What stands over the rows, in reading order: the words, then each press. */
+const over = (page) => page.body.querySelectorAll('.review-ways').map((row) => [words(row.querySelector('span[data-i18n-fmt="review"]') || row), ...row.querySelectorAll('button').map(words)]);
 
-test('a program that lists no models is named with its cause and the ways on, Try again first; the host\'s words wait folded', (t) => {
-    const page = reviewOf(t, { agents: { refusal: refusal(['cursor', 'empty']) } });
-    assert.deepEqual(under(page), [['Cursor listed no models.', 'Try again', 'Go on without Cursor']]);
+test('a program that lists no models is asked about over the rows, Try again first and one way on; the host\'s words wait folded', (t) => {
+    const page = reviewOf(t, { agents: { question: question(['cursor', 'empty']) } });
+    const order = page.body.querySelectorAll('[data-review-part], .step-copy').map((node) => node.dataset.reviewPart || 'copy');
+    assert.deepEqual(order, ['copy', 'ask', 'above', 'below', 'out'], 'what waits for the person comes before what is settled');
+    assert.deepEqual(over(page), [['Cursor listed no models.', 'Try again', 'Go on without Cursor']]);
     const details = page.body.querySelector('details');
     assert.deepEqual([details.hasAttribute('open'), words(details.querySelector('pre')), details.querySelector('pre').hasAttribute('data-i18n-server')], [false, 'The engine listed no models for cursor.', true]);
     page.body.querySelector('[data-review-again]').click();
@@ -114,91 +122,90 @@ test('a program that lists no models is named with its cause and the ways on, Tr
     assert.deepEqual(page.pressed, ['again', { leftOut: ['cursor'] }]);
     page.facts.agents = { ...page.facts.agents, asking: true };
     page.step.refresh(page.body);
-    assert.deepEqual(under(page), [['Cursor listed no models.']], 'nobody is left out while the answer is out');
+    assert.deepEqual(over(page), [['Cursor listed no models.']], 'nobody is left out while the answer is out');
     assert.equal(words(page.body.querySelector('.signin-wait')), 'Asking again');
 });
 
-test('two causes at once are said once each, a program left out before stays left out, and an answer without the others offers no way on by name', (t) => {
-    const named = refusal(['claude', 'unreadable'], ['cursor', 'empty'], ['agy', 'empty'], ['codex', 'incompatible']);
-    const page = reviewOf(t, { read: { thinks: { ...PLAN, kind: 'key', source: 'openrouter', name: 'OpenRouter' } }, agents: { refusal: named } });
-    assert.deepEqual(under(page), [['Cursor, Antigravity listed no models. I could not read the models of Claude Code. ChatGPT does not list a model my helpers need.',
-        'Try again', 'Go on without Claude Code, Cursor, Antigravity, ChatGPT']]);
-    page.facts.agents = { ...page.facts.agents, refusal: { ...refusal(['cursor', 'empty']), canExclude: false }, without: { skip: false, leftOut: ['claude'] } };
-    page.step.refresh(page.body);
-    assert.deepEqual(under(page), [['Cursor listed no models.', 'Try again'], ['I start without Claude Code. It stays signed in; you can add it later in Settings › Agents.', 'Take it back']]);
-    page.facts.agents.refusal = refusal(['cursor', 'empty']);
-    page.step.refresh(page.body);
+test('each cause is said once, in the order of the names in the press; a refusal that names nobody has words of its own, and no way where the host offers none', (t) => {
+    const named = question(['cursor', 'empty'], ['agy', 'empty'], ['claude', 'unreadable'], ['codex', 'incompatible']);
+    const page = reviewOf(t, { read: { thinks: { ...PLAN, kind: 'key', source: 'openrouter', name: 'OpenRouter' } }, state: { agentsConnected: ['claude', 'cursor'] }, agents: { question: named } });
+    const now = (agents) => { page.facts.agents = { ...page.facts.agents, ...agents }; page.step.refresh(page.body); return over(page); };
+    assert.deepEqual(over(page), [['Cursor and Antigravity listed no models. I could not read the models of Claude Code. ChatGPT does not list a model my helpers need.',
+        'Try again', 'Go on without Cursor, Antigravity, Claude Code and ChatGPT']]);
+    assert.deepEqual(now({ question: { ...question(['cursor', 'empty']), way: null }, without: { skip: false, leftOut: ['claude'] }, ready: false, previewError: 'No.' }), [['Cursor listed no models.', 'Try again'],
+        ['I start without Claude Code. It stays signed in; you can add it later in Settings › Agents. I could not choose who checks my work yet.', 'Take it back']]);
+    assert.deepEqual(now({ question: { programs: [], detail: 'The agent engine is not running.', way: { names: ['cursor'], change: { skip: true, leftOut: ['cursor'] } } }, without: WITH_HELPERS }),
+        [['I could not get my helpers ready.', 'Try again', 'Go on without Cursor']]);
     page.body.querySelector('[data-review-without]').click();
-    page.facts.agents = { ...page.facts.agents, refusal: null, without: { skip: false, leftOut: ['claude', 'cursor'] } };
-    page.step.refresh(page.body);
-    assert.deepEqual(under(page), [['I start without Claude Code, Cursor. They stay signed in; you can add them later in Settings › Agents.', 'Take it back']]);
-    page.body.querySelector('[data-review-back]').click();
-    assert.deepEqual(page.pressed, [{ leftOut: ['claude', 'cursor'] }, { leftOut: [] }]);
+    assert.deepEqual(page.pressed, [{ skip: true, leftOut: ['cursor'] }]);
 });
 
 test('the plan that thinks goes on thinking: only its helper is left out, and the words say so', (t) => {
-    const page = reviewOf(t, { agents: { refusal: refusal(['codex', 'incompatible']) } });
-    assert.deepEqual(under(page), [['ChatGPT does not list a model my helpers need.', 'Try again', 'Go on without ChatGPT as a helper']]);
-    page.facts.agents = { ...page.facts.agents, refusal: null, without: { skip: false, leftOut: ['codex'] } };
+    const page = reviewOf(t, { agents: { question: question(['codex', 'incompatible']) } });
+    assert.deepEqual(over(page), [['ChatGPT does not list a model my helpers need.', 'Try again', 'Go on without ChatGPT as a helper']]);
+    page.facts.agents = { ...page.facts.agents, question: null, without: { skip: false, leftOut: ['codex'] } };
     page.step.refresh(page.body);
-    assert.match(under(page)[0][0], /^I start without ChatGPT as a helper\. It stays signed in;/);
+    assert.match(over(page)[0][0], /^I start without ChatGPT as a helper\. It stays signed in;/);
 });
 
-test('going on without helpers names who checks the work only from the answer Start would save, and can be taken back', (t) => {
-    const page = reviewOf(t, { agents: { without: { skip: true, leftOut: ['cursor'] }, asking: true, ready: false } });
-    assert.deepEqual(under(page), [['I start without helpers.', 'Take it back']], 'the list of before is no answer');
+test('what is left out is said with who checks the work, only from the answer Start would save, and is taken back whole', (t) => {
+    const page = reviewOf(t, { state: { agentsConnected: ['codex', 'cursor', 'claude'] }, agents: { without: { skip: true, leftOut: ['cursor', 'claude'] }, asking: true, ready: false } });
+    const LEFT = 'I start without Cursor and Claude Code. They stay signed in; you can add them later in Settings › Agents.';
+    assert.deepEqual(over(page), [[LEFT, 'Take it back']], 'the list of before is no answer');
     assert.equal(words(page.body.querySelector('.signin-wait')), 'Choosing who checks my work');
-    const say = (agents, catalog = page.facts.catalog) => { page.facts.agents = { ...page.facts.agents, ...agents }; page.facts.catalog = catalog; page.step.refresh(page.body); return under(page)[0][0]; };
-    assert.equal(say({ asking: false, previewError: 'No answer.' }), 'I start without helpers. I could not choose who checks my work yet.');
-    assert.equal(say({ previewError: '', ready: true }), 'I start without helpers. My work is checked by gpt-test. Start Ouroboros saves this.');
+    const say = (agents, catalog = page.facts.catalog) => { page.facts.agents = { ...page.facts.agents, ...agents }; page.facts.catalog = catalog; page.step.refresh(page.body); return over(page)[0][0]; };
+    assert.equal(say({ asking: false, previewError: 'No answer.' }), `${LEFT} I could not choose who checks my work yet.`);
+    assert.equal(say({ previewError: '', ready: true }), `${LEFT} My work is checked by gpt-test.`);
     const panel = ['google/gemini-4-hydrogen', 'openai/gpt-6.1-sol', 'anthropic/claude-opus-5.5'].map((model, index) => reviewer(`review-${index + 1}`, model));
-    assert.equal(say({}, { enabled: true, items: panel }), 'I start without helpers. My work is checked by gemini-4-hydrogen, gpt-6.1-sol, claude-opus-5.5. Start Ouroboros saves this.');
-    assert.match(say({}, { enabled: true, items: [] }), /My main model checks its own work\./);
+    assert.equal(say({}, { enabled: true, items: panel }), `${LEFT} My work is checked by gemini-4-hydrogen, gpt-6.1-sol and claude-opus-5.5.`);
+    assert.equal(say({}, { enabled: true, items: [] }), `${LEFT} My main model checks its own work.`);
+    assert.match(say({ without: { skip: false, leftOut: ['cursor'] } }, listOf('codex', 'claude')), /^I start without Cursor\. It stays .+ My work is checked by gpt-test\.$/, 'a named omission says it too');
+    page.state.agentsConnected = [];  // no read says so now
+    assert.match(say({}), /^I start without Cursor\. You can add it later in Settings › Agents\. My/);
+    page.state.saving = true;
+    page.step.refresh(page.body);
+    assert.ok(page.body.querySelector('[data-review-back]').disabled, 'nothing is taken back under a save');
+    page.state.saving = false;
+    page.step.refresh(page.body);
     page.body.querySelector('[data-review-back]').click();
-    assert.deepEqual(page.pressed, [{ skip: false }], 'the program left out before it stays left out');
+    assert.deepEqual(page.pressed, [WITH_HELPERS]);
 });
 
 test('a press that is gone leaves the focus to the words that stand there now; one that stays keeps it', (t) => {
-    const page = reviewOf(t, { agents: { refusal: refusal(['cursor', 'empty']) } });
-    const at = (selector) => page.body.ownerDocument.activeElement === page.body.querySelector(selector), out = '[data-review-part="out"]';
+    const page = reviewOf(t, { agents: { question: question(['cursor', 'empty']) } });
+    const at = (selector) => page.body.ownerDocument.activeElement === page.body.querySelector(selector), ask = '[data-review-part="ask"]';
+    const now = (agents) => { page.facts.agents = { ...page.facts.agents, ...agents }; page.step.refresh(page.body); };
     page.body.querySelector('[data-review-again]').focus();
-    page.facts.agents = { ...page.facts.agents, asking: true };
-    page.step.refresh(page.body);
-    assert.ok(at(out));
-    page.facts.agents = { ...page.facts.agents, asking: false };
-    page.step.refresh(page.body);
+    now({ asking: true });
+    assert.ok(at(ask));
+    now({ asking: false });
     page.body.querySelector('[data-review-without]').focus();
-    page.facts.agents.refusal = refusal(['cursor', 'unreadable']);
-    page.step.refresh(page.body);
+    now({ question: question(['cursor', 'unreadable']) });
     assert.ok(at('[data-review-without]'));
+    page.body.scrollTop = 200;
     page.step.lead(page.body);
-    assert.ok(at(out));
-    page.facts.agents.refusal = null;
-    page.step.refresh(page.body);
-    assert.ok(at('.step-title'), 'nothing waits any more');
+    assert.deepEqual([at(ask), page.body.scrollTop], [true, 0], 'the eye goes there too');
+    now({ question: null });
+    assert.ok(at('.step-title') && page.body.querySelector('.step-title').getAttribute('tabindex') === '-1', 'nothing waits any more');
 });
 
-test('programs that are named come into sight once and stay in it while a row above grows; one who scrolled away is left there', async (t) => {
-    const page = reviewOf(t, { agents: { refusal: refusal(['cursor', 'empty']) } }), sheet = page.body, out = sheet.querySelector('[data-review-part="out"]');
-    let top = 380;
-    const pro = () => page.rows()[1][1] === 'Pro';
-    Object.assign(sheet, { clientHeight: 400, scrollHeight: 900, scrollTop: 100, getBoundingClientRect: () => ({ top: 0, bottom: 400, left: 0, right: 0 }) });
-    out.getBoundingClientRect = () => ({ top: top + (pro() ? 40 : 0), bottom: top + (pro() ? 40 : 0) + 80, left: 0, right: 0 });
-    const refresh = async () => { page.step.refresh(sheet); await settle(); return [pro(), sheet.scrollTop]; };
-    assert.deepEqual(await refresh(), [false, 160], 'at the opening');
-    assert.deepEqual(await refresh(), [false, 160], 'nothing reads otherwise, nothing moves');
-    top = 320;  // where that left them: just clear of the lower edge
-    page.state.runtimeMode = 'pro';  // the row above them reads otherwise now, a line longer
-    assert.deepEqual(await refresh(), [true, 200]);
-    for (top of [340, 500]) {  // the person went up to the rows: a part of the words is still seen, or none
-        page.state.runtimeMode = pro() ? 'advanced' : 'pro';
-        assert.equal((await refresh())[1], 200);
-    }
-    page.step.lead(sheet);
-    assert.equal(sheet.scrollTop, 420, 'Start leads there again');
-    page.step.html();  // Review is opened anew
-    sheet.scrollTop = 0;
-    assert.deepEqual(await refresh(), [true, 220]);
+test('taken back, what was left out is asked about where it stood: the place and the focus stay until the question returns', (t) => {
+    const page = reviewOf(t, { agents: { without: { skip: false, leftOut: ['cursor'] } } }), ask = page.body.querySelector('[data-review-part="ask"]');
+    const now = (agents) => { page.facts.agents = { ...page.facts.agents, ...agents }; page.step.refresh(page.body); return [over(page), page.body.ownerDocument.activeElement === ask]; };
+    page.body.querySelector('[data-review-back]').focus();
+    assert.deepEqual(now({ without: WITH_HELPERS, asking: true, ready: false }), [[['Asking again']], true]);
+    assert.deepEqual(now({ asking: false, question: question(['cursor', 'empty']) }), [[['Cursor listed no models.', 'Try again', 'Go on without Cursor']], true]);
+    assert.equal(ask.getAttribute('aria-live'), 'polite', 'and each of these words is heard');
+    page.facts.agents.question = null;
+    page.body.innerHTML = page.step.html();
+    assert.deepEqual(now({ asking: true })[0], [], 'an answer that is only awaited is no question');
+});
+
+test('Details come into sight when they are opened, and only then', (t) => {
+    const page = reviewOf(t, { agents: { question: question(['cursor', 'empty']) } }), details = page.body.querySelector('details'), seen = [];
+    details.scrollIntoView = (how) => seen.push(how);
+    for (const open of [true, false]) { details.open = open; details.dispatch('toggle'); }
+    assert.deepEqual(seen, [{ block: 'nearest' }]);
 });
 
 test('a new install is told who writes first; one in use owes no first conversation', (t) => {
