@@ -13,7 +13,7 @@ import json
 import logging
 import os
 import stat
-import tempfile
+import sys
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -45,14 +45,9 @@ def settle(root: Path) -> None:
 
 
 def temp_parents() -> List[Path]:
-    """Where runs of this user leave such folders: the short parents and the user's own temporary directory."""
-    own = [tempfile.gettempdir()]
-    if hasattr(os, "confstr"):
-        try:
-            own.append(os.confstr(_DARWIN_USER_TEMP_DIR) or own[0])
-        except (OSError, ValueError):
-            pass  # not macOS
-    return list(dict.fromkeys([*test_environment.temp_parents(), *(Path(parent).resolve() for parent in own)]))
+    """Where runs of this user leave such folders by default: the short parents and, on macOS, the user's own directory."""
+    own = os.confstr(_DARWIN_USER_TEMP_DIR) if sys.platform == "darwin" else None
+    return list(dict.fromkeys([*test_environment.temp_parents(), *([Path(own).resolve()] if own else [])]))
 
 
 def sweep(parents: Iterable[Path], *, grace_sec: float = GRACE_SEC,
@@ -75,7 +70,7 @@ def sweep(parents: Iterable[Path], *, grace_sec: float = GRACE_SEC,
                 return removed
             try:
                 info = root.lstat()
-                if (not stat.S_ISDIR(info.st_mode) or not stat.S_ISREG(marker.lstat().st_mode)
+                if (test_environment._linked(root) or not stat.S_ISREG(marker.lstat().st_mode)
                         or uid is not None and info.st_uid != uid):
                     continue
                 record = json.loads(marker.read_text(encoding="utf-8"))
@@ -92,7 +87,7 @@ def sweep(parents: Iterable[Path], *, grace_sec: float = GRACE_SEC,
                 for entry in os.scandir(root):  # the record goes last: a sweep that is cut off is taken up again
                     if entry.name == OWNER_MARKER:
                         continue
-                    if entry.is_dir(follow_symlinks=False):
+                    if entry.is_dir(follow_symlinks=False) and not test_environment._linked(entry.path):
                         remove_scratch_tree(entry.path)
                     else:
                         os.unlink(entry.path)

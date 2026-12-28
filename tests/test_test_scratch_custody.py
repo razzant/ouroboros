@@ -153,7 +153,7 @@ def test_a_commit_gate_looks_after_abandoned_folders_too(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the user's own temporary directory of macOS")
 def test_the_users_own_temporary_directory_is_looked_at_whatever_this_process_was_given(tmp_path, monkeypatch):
-    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
     parents = custody.temp_parents()
-    assert tmp_path.resolve() in parents and Path("/private/tmp") in parents
+    assert Path("/private/tmp") in parents
     assert [path for path in parents if path.parts[1:4] == ("private", "var", "folders") and path.name == "T"]
