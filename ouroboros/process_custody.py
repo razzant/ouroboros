@@ -37,7 +37,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from ouroboros.platform_layer import (
-    IS_WINDOWS,
+    IS_LINUX, IS_WINDOWS,
     current_process_group_id,
     kill_process_group_id,
     kill_process_tree,
@@ -353,10 +353,10 @@ _LAUNCH_PURPOSES = ("service:", "workspace_service:", "foreground_command:")
 
 
 def _led_group(entry: Dict[str, Any]) -> int:
-    """The process group a row's process leads, else 0: an older release also recorded the group a worker was born
-    into, before its own session, and that is the server's."""
+    """Only a leader can name its group. Old worker rows can name the server's group.
+    On Linux even a recorded worker leader is stopped through descriptors alone."""
     pid = int(entry.get("pid") or 0)
-    return pid if pid == int(entry.get("pgid") or 0) else 0
+    return pid if pid == int(entry.get("pgid") or 0) and not (IS_LINUX and str(entry.get("purpose")).startswith("worker:")) else 0
 
 
 def _service_group_survives_leader(entry: Dict[str, Any]) -> bool:
@@ -700,8 +700,8 @@ def start_parent_lifeline(*, poll_sec: float = 5.0, label: str = "", stop_socket
     alike); a plain subprocess falls back to its ppid, which changes when the
     parent dies (orphans go to init/launchd or the nearest subreaper). A ppid
     change still fires inside a multiprocessing child too: under forkserver it
-    means the forkserver died, which the supervisor already reads as this
-    worker's exit 255. Arbitrary-argv services and skills cannot get a watchdog
+    means the forkserver died, and nobody is left to tell the supervisor how
+    this worker ends. Arbitrary-argv services and skills cannot get a watchdog
     injected -- they are covered by the ledger + reaper instead.
     """
     if os.name == "nt" and stop_socket is None:
@@ -886,6 +886,8 @@ def _owned_service_row(entry: Dict[str, Any]) -> bool:
 
 def _launch_target(entry: Dict[str, Any], copy: Any = ()) -> Dict[str, Any]:
     """``copy``: what the launch's ownership copy names, folded in like a pending copy: held unless the row names it."""
+    from ouroboros.process_census import launch_token
+
     pid, birth = int(entry.get("pid") or 0), str(entry.get("scope_birth") or "")
     if not birth and pid > 0 and "start_time" in (measured_identity_mismatch(entry).get("mismatches") or ()):
         # A measured BIRTH that differs refutes the leader: that pid is another process, no leader left to
@@ -893,7 +895,7 @@ def _launch_target(entry: Dict[str, Any], copy: Any = ()) -> Dict[str, Any]:
         # and birth: it stays the unmeasured leader, held unknown and unsignalled, never proven ended.
         pid = 0
     known = [item for item in entry.get("known_members") or [] if isinstance(item, dict)]
-    return {"key": id(entry), "pid": pid, "birth": birth, "markers": [str(entry.get("scope_marker") or "")],
+    return {"key": id(entry), "pid": pid, "birth": birth, **launch_token(entry), "markers": [str(entry.get("scope_marker") or "")],
             "leads": bool(_led_group(entry)), "known": owed_after(known, (), copy, stale=True) if copy else known}
 
 
@@ -1032,24 +1034,11 @@ def launch_pass_outcome(root: Any, entry: Dict[str, Any], row: Dict[str, Any], d
 
 
 def owed_after(current: Any, judged: Any, observed: Any, *, stale: bool = False) -> List[Dict[str, Any]]:
-    """What a launch still owes once one stop's answer ``observed`` meets the identities ``current`` names (what
-    other stops of that launch recorded meanwhile). Only a stop that judged an identity can discharge it: one in
-    ``judged`` (the exact identities that stop measured) and left out of its answer. Every other identity stays,
-    and one either side holds stays held. ``stale``: ``observed`` may be older than ``current`` (a contended
-    copy), so one only it names comes back held, without signal authority until a stop judges its chain."""
-    from ouroboros.process_census import canonical_birth
+    """Only a stop that judged an identity can discharge it. Preserve both stores' holds and birth
+    requirements. An identity only a stale copy names stays held until its chain is judged."""
+    from ouroboros.process_census import merge_members
 
-    def name(item: Dict[str, Any]) -> tuple:
-        return int(item.get("pid") or 0), canonical_birth(item.get("birth"))
-
-    current = [item for item in current or [] if isinstance(item, dict)]
-    named, held = {name(item) for item in current}, {name(item) for item in current if item.get("held")}
-    judged = {name(item) for item in judged or () if isinstance(item, dict)}
-    answer = [{**item, "held": True}
-              if not item.get("held") and (name(item) in held or stale and name(item) not in named) else item
-              for item in observed or [] if isinstance(item, dict)]
-    answered = {name(item) for item in answer}
-    return answer + [item for item in current if name(item) not in answered and name(item) not in judged]
+    return merge_members(current, observed, judged, stale=stale)
 
 
 def _lock_wait() -> float:
@@ -1062,8 +1051,7 @@ def _lock_wait() -> float:
 
 
 def custody_lock_budget() -> Any:
-    """One step's wait for the ledger lock (a pass's writes before its signals, or those that settle it), shared by them,
-    so a held lock costs the step one ``_lock_wait`` however many launches it publishes: returns what is left of it."""
+    """Remaining ledger lock budget, one ``_lock_wait`` shared by every launch in this publication step."""
     until = time.monotonic() + _lock_wait()
     return lambda: max(0.0, until - time.monotonic())
 
@@ -1087,9 +1075,10 @@ def _publish_owed(drive_root: Any, entry: Dict[str, Any], known: List[Dict[str, 
 
 
 def _owed_names(items: Any) -> set:
-    from ouroboros.process_census import canonical_birth
+    from ouroboros.process_census import member_key, member_marks
 
-    return {(int(item.get("pid") or 0), canonical_birth(item.get("birth")), bool(item.get("held")))
+    return {(member_key(item), bool(item.get("held")), "linux_birth" in item,
+             frozenset(member_marks(item["markers"])) if "markers" in item else None)
             for item in items or [] if isinstance(item, dict)}
 
 
@@ -1195,6 +1184,7 @@ def settle_launch(custody: tuple, outcome: Dict[str, Any], judged: List[Dict[str
     unverified, kept and never signalled. A pass without the leader's birth judged no group; one that judged it met a
     table that did not show it whole, and that is a failed reading, which nothing waives."""
     from ouroboros.held_launches import met_leader_unconfirmed
+    from ouroboros.process_census import member_key
     from ouroboros.process_scope import UNVERIFIED_CENSUS, UNVERIFIED_GROUP, gone_identities
 
     drive_root, entry = custody
@@ -1206,8 +1196,8 @@ def settle_launch(custody: tuple, outcome: Dict[str, Any], judged: List[Dict[str
     known = outcome["known_members"]
     row = note_owed(drive_root, entry, known, judged=judged, lock_timeout_sec=lock_wait(),
                     **({"unmeasured": True} if met_leader_unconfirmed(entry, outcome) else {}))
-    answered = {(int(item["pid"]), str(item.get("birth"))) for item in known}
-    others = [item for item in _copy_names(row) if (int(item["pid"]), str(item.get("birth"))) not in answered]
+    answered = set(map(member_key, known))
+    others = [item for item in _copy_names(row) if member_key(item) not in answered]
     gone = gone_identities(others) if others else []
     if gone:
         row = note_owed(drive_root, entry, known, judged=[*judged, *gone], lock_timeout_sec=lock_wait())

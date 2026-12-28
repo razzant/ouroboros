@@ -6,7 +6,20 @@ from pathlib import Path
 
 import pytest
 
-from ouroboros import delegate_custody, review_owner_custody, review_state
+from ouroboros import delegate_custody, platform_layer, process_containment, review_owner_custody, review_state
+
+
+_SYNTHETIC = {101, 202, 303, *range(50001, 50025)}
+
+
+@pytest.fixture(autouse=True)
+def bearers(monkeypatch):
+    """Whichever of the synthetic owners' numbers somebody bears just now; the system is asked about none of them."""
+    borne, gone = set(), platform_layer.pid_provably_gone
+    monkeypatch.setattr(platform_layer, "pid_provably_gone",
+                        lambda pid: pid not in borne if pid in _SYNTHETIC else gone(pid))
+    monkeypatch.setattr(process_containment, "pid_is_zombie", lambda _pid: False)
+    return borne
 
 
 def _attempt(pid, *, status="reviewing", operation=None):
@@ -128,6 +141,30 @@ def test_archive_discovery_releases_lock_and_preserves_concurrent_checkpoint(tmp
     assert [item.review_owner_pid for item in result["reconciled"]] == [202]
 
 
+@pytest.mark.parametrize("since", ["before the first read", "between the reads"])
+def test_a_successor_under_the_dead_owners_number_keeps_its_review(tmp_path, monkeypatch, bearers, since):
+    """A row names its owner by number alone, and the system may have given that number to a new worker with a review of
+    its own. Nothing under it is settled while somebody bears it, whichever of the two locked reads sees that first."""
+    _write_state(tmp_path, [_attempt(101), _attempt(202)])
+    if since == "before the first read":
+        bearers.add(101)
+
+    def discover(_root):  # after the first read, with the lock released
+        bearers.add(101)
+        return {}
+
+    def settle():
+        settled = review_owner_custody.reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {101, 202})
+        rows = {item.review_owner_pid: item.status for item in review_state.load_state(tmp_path).attempts}
+        return [item.review_owner_pid for item in settled["reconciled"]], rows
+
+    with monkeypatch.context() as race:
+        race.setattr(review_owner_custody, "_recoverable_review_invocations", discover)
+        assert settle() == ([202], {101: "reviewing", 202: "failed"})
+    bearers.discard(101)
+    assert settle() == ([101], {101: "failed", 202: "failed"}), "the next pass after the number is free"
+
+
 def test_failed_discovery_retains_unknown_custody_without_save(tmp_path, monkeypatch):
     path = _write_state(tmp_path, [_attempt(101)])
     before = path.read_bytes()
@@ -205,7 +242,7 @@ def pool(tmp_path, monkeypatch):
 
 def test_idle_24_worker_update_reconciles_once_without_history_or_rewrite(tmp_path, monkeypatch, pool):
     workers, add = pool
-    pids = set(range(50001, 50025))
+    pids = {pid for pid in _SYNTHETIC if pid > 50000}
     for pid in pids:
         add(pid)
     path = _write_state(tmp_path, [_attempt(0, status="succeeded")])
@@ -227,14 +264,17 @@ def test_idle_24_worker_update_reconciles_once_without_history_or_rewrite(tmp_pa
     assert snapshot["worker_total"] == 0 and snapshot["reason"] == "kill_workers"
 
 
-def test_update_fallback_reconciles_newly_dead_owner_but_retains_survivor(tmp_path, pool):
+def test_update_fallback_reconciles_newly_dead_owner_but_retains_survivor(tmp_path, pool, monkeypatch):
+    """The pool's stop had already let both go as alive: the claims of the one that ends only now are owed here."""
     workers, add = pool
     dead = add(50001, dies_after=3)  # first kill + backstop + updater's final kill
     survivor = add(50002, dies_after=None)
     _write_state(tmp_path, [_attempt(dead.proc.pid), _attempt(survivor.proc.pid)])
+    owed = []
+    monkeypatch.setattr("supervisor.worker_health.owe_worker_exit", lambda worker, root=None: owed.append(worker))
 
     assert workers.kill_workers_for_update(result_reason="Managed update") == ["worker:50002"]
     by_pid = {item.review_owner_pid: item for item in review_state.load_state(tmp_path).attempts}
     assert dead.proc.kills == 3 and not dead.proc.alive
-    assert by_pid[50001].status == "failed"
+    assert by_pid[50001].status == "failed" and owed == [dead]
     assert by_pid[50002].status == "reviewing" and survivor.proc.alive

@@ -58,6 +58,7 @@ def test_every_child_is_told_the_spawners_transport_policy(monkeypatch):
 
     monkeypatch.delenv(utils.TRANSPORT_NO_PROXY_ENV, raising=False)
     monkeypatch.delenv(utils.WORKER_PROCESS_ENV, raising=False)
+    monkeypatch.setattr(platform_layer, "can_hold_children", lambda: True)  # else a host without descriptors spawns
     for macos, method in ((mac, name) for mac in (True, False) for name in ("spawn", "forkserver", "fork")):
         captured.clear()
         monkeypatch.setattr(platform_layer, "IS_MACOS", macos)
@@ -67,6 +68,40 @@ def test_every_child_is_told_the_spawners_transport_policy(monkeypatch):
     captured.clear()
     worker_process.spawn_worker_process(Ctx("spawn"), 0, None, None, "/repo", "/data")
     assert captured[0][-1] is True
+
+
+@pytest.mark.parametrize("linux, holds, method, taken", [
+    (True, True, "forkserver", "forkserver"), (True, False, "forkserver", "spawn"), (True, False, "spawn", "spawn"),
+    (True, False, "fork", "fork"), (False, False, "forkserver", "forkserver")])
+def test_a_linux_without_process_descriptors_starts_a_worker_that_can_still_be_forced_to_end(
+        monkeypatch, linux, holds, method, taken):
+    """Only its descriptor names a forkserver's child for a signal. Where the system gives none, the choice falls before
+    the launch: a child of this very process keeps its number until its exit is read here. Every other start stays."""
+    import multiprocessing
+
+    from ouroboros import platform_layer
+    from supervisor import worker_process
+
+    started, told = [], []
+
+    class Ctx:
+        def __init__(self, name):
+            self.name = name
+
+        def get_start_method(self):
+            return self.name
+
+        def Process(self, **_how):
+            started.append(self.name)
+            return _FakeProcess()
+
+    monkeypatch.setattr(platform_layer, "IS_LINUX", linux)
+    monkeypatch.setattr(platform_layer, "can_hold_children", lambda: holds)
+    monkeypatch.setattr(multiprocessing, "get_context", Ctx)
+    monkeypatch.setattr(worker_process, "log", SimpleNamespace(warning=lambda text, *how: told.append(text % how)))
+    worker_process.spawn_worker_process(Ctx(method), 7, None, None, "/repo", "/data")
+    assert started == [taken]
+    assert len(told) == int(taken != method)
 
 
 def test_only_a_preparatory_start_tells_its_child_to_warm_its_code(monkeypatch):

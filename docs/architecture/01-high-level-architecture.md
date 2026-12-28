@@ -30,7 +30,7 @@ Code: `android/install.py`, `android/host/build.py`, `android/provision/runtime.
 
 **Locks.** Temporary locks expire by age or owner death. A Windows reader can prevent deletion. Early recovery while the owner lives needs its completed stamp and a fresh `LockFileEx` or `flock` on that file. Without kernel locks, only one process can create the name but the kernel does not protect the hold. Callers may refuse these name-only locks; the server must for its data folder. Never proceed on refusal or loss of a hold.
 
-**Processes.** Their numbers are reused, so a process is known by its birth, the time it was started. One whose identity cannot be settled is spared: its row stays, and nothing signals it. The few paths that still signal without this proof are defects, not examples (§9 "Process custody"). A command's result comes back when the command ends, even if some of its processes still run, unless one of them holds its output open; the host sees to their end later, for example when the task finishes, but on Windows it can stay unknown.
+**Processes.** Numbers are reused. Hold the process from launch or verify its birth, the time it started (§9 "Process custody"). A command's result comes back when it ends unless a descendant holds its output open. The host checks later for processes left running, for example at task end. On Windows their fate can stay unknown.
 
 Code: `platform_layer.py`, `platform_lock_stamp.py`, `process_identity.py`, `tools/shell_process.py`, `node_runtime.py` (the pinned Node).
 

@@ -521,7 +521,8 @@ def owe_worker_exit(worker: Any, root: Any = None) -> None:
 
     The positive evidence is the joined retained Process (exit code read, not
     alive). The write is owed in memory and applied off the queue lock
-    (``local_custody_repair.retire_exited_process``), across every task and
+    (``local_custody_repair.retire_exited_process``: never while a process that
+    can be a successor of the same number and birth runs), across every task and
     attempt the process served, so an idle retirement leaves nothing behind.
     ``root`` names a task's own budget store when it is not the pool's.
     """

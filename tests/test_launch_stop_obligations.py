@@ -135,6 +135,43 @@ def test_only_a_stop_that_judged_an_identity_discharges_it(current, judged, obse
     assert owed_after(current, judged, observed, stale=stale) == expected
 
 
+@pytest.mark.parametrize("invalid", [[], None, "bad", ["bad"], [None]])
+def test_an_unsatisfied_marker_requirement_survives_a_merge(invalid):
+    from ouroboros import process_census as pc, process_custody as custody
+    from tests._launch_stop_shared import synthetic_birth
+
+    plain = {"pid": 7, "birth": "b"}
+    exact = {**plain, "linux_birth": synthetic_birth(1001)}
+    valid = {**exact, "markers": [pc.mint_marker(pc.TASK_SCOPE_PREFIX)]}
+    damaged = {**plain, "markers": invalid}
+    expected = {**exact, "markers": []}
+    for first, second in ((valid, damaged), (damaged, valid), (damaged, exact)):
+        assert custody.owed_after([first], (), [second], stale=False) == [expected]
+        assert pc._merge_known_members([first], [second]) == [expected]
+    assert custody._owed_names([damaged]) != custody._owed_names([plain])
+    assert custody._owed_names([expected]) != custody._owed_names([valid])
+    if invalid:
+        mixed = {**plain, "markers": [*valid["markers"], invalid]}
+        assert custody.owed_after([valid], (), [mixed]) == [expected]
+
+
+def test_owed_launch_members_merge_requirements_only_for_the_same_birth():
+    from ouroboros import process_census as pc, process_custody as custody
+    from tests._launch_stop_shared import synthetic_birth
+
+    left, right = (pc.mint_marker(pc.TASK_SCOPE_PREFIX) for _ in range(2))
+    plain = {"pid": 7, "birth": "b"}
+    old = {**plain, "linux_birth": synthetic_birth(1001), "markers": [left]}
+    new = {**plain, "linux_birth": synthetic_birth(1002), "markers": [right]}
+    also = {**plain, "markers": [right]}
+    for other in (also, {**also, "linux_birth": ""}, {**also, "linux_birth": old["linux_birth"]}):
+        assert custody.owed_after([old], (), [other], stale=False) == [{**old, "markers": sorted([left, right])}]
+    assert custody.owed_after([old], [plain], [], stale=False) == [old]
+    assert custody.owed_after([old, new], [old], [], stale=False) == [new]
+    assert custody.owed_after([old], [old], [new], stale=False) == [new]
+    assert custody._owed_names([old]) != custody._owed_names([{**old, "linux_birth": new["linux_birth"]}])
+
+
 @pytest.fixture
 def scripts(tmp_path):
     from tests._launch_stop_shared import write_scripts

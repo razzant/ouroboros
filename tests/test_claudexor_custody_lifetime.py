@@ -314,7 +314,7 @@ def test_the_worker_kill_itself_signals_no_number_of_an_ended_worker(monkeypatch
     monkeypatch.setattr(queue, "_retained_daemon_pids", lambda: {4002})
     monkeypatch.setattr(platform_layer, "process_start_time", lambda _pid: "its birth")
     monkeypatch.setattr(platform_layer, "kill_pid_tree",
-                        lambda pid, *, exclude_pids, birth, left, force: asked.append((pid, exclude_pids, birth)))
+                        lambda pid, *, exclude_pids, birth, **_how: asked.append((pid, exclude_pids, birth)))
     monkeypatch.setattr(platform_layer, "windows_end_tree",
                         lambda pid, _born, spared, *, force, own: asked.append((pid, spared, own)) or True)
 
@@ -329,6 +329,43 @@ def test_the_worker_kill_itself_signals_no_number_of_an_ended_worker(monkeypatch
         assert asked == []
     else:
         assert kill() is None and asked == ([(4001, {4002}, "its birth")] if state == "alive" else [])
+
+
+@pytest.mark.parametrize("force", [True, False])
+@pytest.mark.parametrize("runs", [True, False, None])
+def test_the_worker_kill_asks_a_held_child_itself_and_never_an_unproven_number(monkeypatch, caplog, runs, force):
+    """``is_alive`` says yes each time: no forkserver has told of an end. ``runs`` None: nothing proves whose the number
+    is. A stop that forces then leaves the asking to the worker's own ``kill``, which says what it could not do; an
+    update, which must not lose the proof, asks nobody. Either way that worker stays on record. The birth that the tree
+    is asked by comes from the launch: nobody looks at the number for it."""
+    from ouroboros import platform_layer
+    from ouroboros.platform_process_target import HeldChild
+    from supervisor import queue, worker_pool_lifecycle
+
+    asked, refused = [], []
+
+    def kill():
+        refused.append(4001)
+        raise OSError("it was only asked, on its channel, to end")
+
+    popen = type("Popen", (HeldChild,), {"runs": lambda _self: runs, "began": 0 if runs is None else 4242})()
+    proc = SimpleNamespace(pid=4001, exitcode=None, is_alive=lambda: True, _popen=popen, kill=kill)
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", False)
+    monkeypatch.setattr(queue, "_retained_daemon_pids", lambda: {4002})
+    monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: pytest.fail(f"{pid} was looked at"))
+    monkeypatch.setattr(platform_layer, "_proc_boot_id", lambda: "the-boot")
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid, *, exclude_pids, birth, left, force, child: (
+        asked.append((pid, exclude_pids, birth, force, child)) or True))
+
+    answer = worker_pool_lifecycle.kill_worker_tree(4001, proc=proc, force=force)
+
+    assert asked == ([(4001, {4002}, "4242.the-boot", force, popen)] if runs else [])
+    assert answer is (False if runs is None else None) and refused == ([4001] if runs is None and force else [])
+    assert worker_pool_lifecycle._LEFT_RUNNING == ({4001: {4001: ""}} if runs is None else {})
+    warnings = [record for record in caplog.records if record.args == (4001,) and record.levelname == "WARNING"]
+    assert len(warnings) == int(runs is None)
+    if warnings:
+        assert bool(warnings[0].exc_info) is bool(refused)
 
 
 def test_every_supervisor_worker_tree_kill_is_the_shared_one():
