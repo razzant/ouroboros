@@ -483,8 +483,8 @@ test('a failure AFTER the bytes reached disk never claims nothing was saved', ()
     assert.match(notice.text, /settings WERE written/i);
     assert.match(notice.text, /supervisor_start/);
     assert.doesNotMatch(notice.text, /nothing was saved/i);
-    // And the escape hatch is withdrawn: with bytes on disk, "finish without
-    // agent defaults" would be a SECOND write, not an alternative to the first.
+    // And the escape hatch is withdrawn: with bytes on disk, "go on without
+    // helpers" would be a SECOND write, not an alternative to the first.
     assert.equal(notice.canSkip, false);
 
     // The `stage` above was hand-built, so it proved the PROSE and not the
@@ -828,7 +828,7 @@ test('a preview sent the roster carries its confirmed empty pool, as Start does'
     }
 });
 
-// Skip agent defaults after a refused preview sends the team shown and takes the list returned for it (applyOwnerPreview).
+// Go on without helpers after a refused preview sends the team shown and takes the list returned for it (applyOwnerPreview).
 // The owner's "Save without reviewers" stays with that same team; a different team returned asks for it again.
 test('Skip after a refused preview keeps the confirmed empty pool for the same team only', async () => {
     const scout = { subagent_id: 'api_scout', recommended_use: 'Research.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } };
@@ -1752,7 +1752,7 @@ test('a held ask follows the tier map Start sends on the proposed routes beside 
     assert.equal(heldModelPreview(sent(null)(held), own, held, mayPropose, [], sent(null)), null, 'no kept old tier, nothing filled');
 });
 
-// Summary says Main changed after Skip agent defaults when this binding moved since (onboarding_summary.js `recoveryMain`).
+// Summary says Main changed after Go on without helpers when this binding moved since (onboarding_summary.js `recoveryMain`).
 test('Main\'s binding holds the kept old tier it runs on until a tier is picked for Main, Default too', () => {
     const state = { mainModel: 'claudexor::codex=main', modelAccounts: {}, modelProcessingPreferences: {}, tierChoices: [],
         retainedTier: { tier: 'fast', launch: {} } };

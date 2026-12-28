@@ -126,7 +126,7 @@ export function ownChanges(draft, opened, starts) {
     return Object.fromEntries(Object.entries(draft).filter(([key]) => !left.includes(key)));
 }
 
-/** Main as Skip agent defaults prepares the reviewers for it: its model, account and the tier it runs on, its own, else
+/** Main as Go on without helpers prepares the reviewers for it: its model, account and the tier it runs on, its own, else
  *  the kept old tier until one is picked for Main, Default too (model_role_values.retainedTierOf). */
 export function setupMainBinding(state) {
     const { tier = '', chosen = [] } = state.retainedTier || {};

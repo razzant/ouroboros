@@ -729,7 +729,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     }
 
     // The wizard STAYS OPEN with the real reason. A typed preset refusal wrote nothing, so the offered escape is
-    // honest: finish without the agent defaults and keep everything editable in Settings. An unknown outcome keeps
+    // honest: go on without helpers and keep everything editable in Settings. An unknown outcome keeps
     // its attempt for "Check status"; a refusal that wrote nothing keeps the earlier unknown one, and says so.
     async function showCompletionFailure(error, sent = {}, earlier = {}) {
         const notice = completionFailureNotice(error);
