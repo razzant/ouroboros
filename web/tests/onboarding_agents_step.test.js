@@ -1371,6 +1371,29 @@ test('the Models step mounts the same step without family rows, and asks the eng
     } finally { step.detach(); store.dispose(); }
 });
 
+test('the end of setup does not wait for a sign-in the host has not begun, and still cancels one it begins', async (t) => {
+    let answer = null, cancels = 0;
+    const fetchImpl = async (url, init) => {
+        const u = String(url), method = init?.method || 'GET';
+        if (u === '/api/claudexor/login' && method === 'POST') return new Promise((resolve) => { answer = resolve; });
+        if (u.startsWith('/api/claudexor/login') && method === 'DELETE') { cancels += 1; return json(200, { job: { state: 'cancelled', phase: 'cancelled' } }); }
+        return json(200, snapshotWith([]));
+    };
+    const store = createClaudexorStatusStore({ fetchImpl, doc: { hidden: false, addEventListener() {}, removeEventListener() {} }, pollMs: 5000 });
+    const step = createAgentsStep({ doc: fakeDom().doc, store, fetchImpl });
+    t.after(() => { step.detach(); store.dispose(); });
+    step.mount();
+    await flush();
+    void step.signIn('codex');
+    await flush();
+    assert.ok(answer, 'the start is out and has no answer');
+    void step.leaveLogin();
+    assert.equal(await Promise.race([step.disposeForCompletion(), flush().then(() => 'waited')]), 'unknown');
+    answer(json(200, { job_id: 'j1', job: { state: 'running' } }));
+    await flush(); await flush();
+    assert.ok(cancels >= 1, 'a sign-in that began after all is given up');
+});
+
 test('unknown sign-in cleanup stays retryable until explicit local detach', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let cancels = 0;

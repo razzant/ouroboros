@@ -826,9 +826,14 @@ export function createAgentsStep({
 
     /** Resolve sign-in custody as far as the bounded completion window proves. */
     async function disposeForCompletion() {
+        // A start the host has not answered (its engine is still being installed) names no sign-in to stop yet. Setup, which
+        // is saved, does not wait for that; the cancel still goes out if the answer finds this page.
+        const unanswered = Boolean(login?.active?.preparingRuntime);
         // A known retained job cannot be improved by repeating cancel; only an unknown transport
         // result remains retryable. Local detach still makes no claim the daemon released custody.
-        let custody = await dispose();
+        const ending = dispose();
+        if (unanswered) return 'unknown';
+        let custody = await ending;
         for (let attempt = 0; custody === 'unknown' && attempt < LOGIN_RELEASE_RETRIES; attempt += 1) {
             await new Promise((resolve) => setTimeout(resolve, LOGIN_RELEASE_RETRY_MS));
             custody = await dispose();
