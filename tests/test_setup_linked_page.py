@@ -50,7 +50,11 @@ at.server = (call, body) => {
     const path = call.split(' ')[1].split('?')[0];
     if (at.held && call.includes(at.held)) return new Promise((done) => held.push(() => done(at.server(call, body))));
     if (at.lost && path.endsWith('/preview')) { at.lost -= 1; throw new Error('no network'); }
-    if (path.startsWith('/api/onboarding/subagents/') || path === '/api/onboarding/complete') return exchange({ path, body });
+    if (path.startsWith('/api/onboarding/')) {
+        const reply = exchange({ path: call.split(' ')[1], body });  // without a body it is read back
+        // `late`: Start's answer is still on its way while other things are read; 'lost': it never comes.
+        return at.late && body && path.endsWith('/complete') ? new Promise((done) => held.push(async () => { const said = await reply; done(at.late === 'lost' ? new Error('no network') : said); })) : reply;
+    }
     if (path === '/api/claudexor/status' && at.down) { const { body: said } = serve(call, body); return { body: { ...said, reads: { ...said.reads, accounts: 'failed', catalog: 'failed' } } }; }
     return serve(call, body);
 };
@@ -95,10 +99,15 @@ def _walk(onboarding, scenario, *, document=None):
     if document is not None:
         onboarding.settings_path.write_text(json.dumps(document), encoding="utf-8")
         cfg.load_settings(migrate=True)
-    app = Starlette(routes=[Route("/api/onboarding/bootstrap", onboarding_host.api_onboarding_bootstrap)])
+    app = Starlette(routes=[Route("/api/onboarding/bootstrap", onboarding_host.api_onboarding_bootstrap),
+                            Route("/api/onboarding/complete", onboarding_host.api_onboarding_attempt)])
     app.state.drive_root = cfg.DATA_DIR
     with TestClient(app) as client:
-        bootstrap = client.get("/api/onboarding/bootstrap").json()["bootstrap"]
+        return _answered(onboarding, client, scenario)
+
+
+def _answered(onboarding, client, scenario):
+    bootstrap = client.get("/api/onboarding/bootstrap").json()["bootstrap"]
     node = subprocess.Popen([str(resolve_node()), "--input-type=module", "-e", _PAGE.replace("SCENARIO", scenario)], cwd=REPO,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
     timer = threading.Timer(90, node.kill)
@@ -116,7 +125,7 @@ def _walk(onboarding, scenario, *, document=None):
             elif "hello" in message:
                 answer = {"bootstrap": bootstrap, "models": LISTED["codex"], "typed": KEY}
             else:
-                reply = onboarding.client.post(message["path"], json=message["body"])
+                reply = onboarding.client.post(message["path"], json=message["body"]) if "body" in message else client.get(message["path"])
                 answer = {"status": reply.status_code, "body": reply.json()}
             node.stdin.write(json.dumps(answer) + "\n")
             node.stdin.flush()
@@ -238,3 +247,22 @@ def test_a_plan_that_was_only_tried_cancels_no_omission(onboarding):
     assert (seen["tried"], seen["back"]) == ("I can’t think with ChatGPT yet", "You’re in.")
     assert seen["left"].startswith("I start without Cursor.")
     assert _programs(_rows(onboarding)) == {"codex", "claude"}
+
+
+@pytest.mark.parametrize("ends", ["a-later-step-failed", "the-answer-was-lost"])
+def test_a_save_that_landed_is_what_the_sheet_speaks_of_whatever_was_read_meanwhile(onboarding, monkeypatch, ends):
+    """Cursor lists nothing any more, and one more program is signed in, by the time the save is answered."""
+    import ouroboros.gateway.settings as gw_settings
+
+    failed = ends == "a-later-step-failed"
+    if failed:
+        monkeypatch.setattr(gw_settings, "_start_supervisor_if_needed_for_request", lambda *_: 1 / 0)
+    seen = _walk(onboarding, f"""await start(); await chatgpt(); at.late = {json.dumps("answered" if failed else "lost")}; await page.press('next-btn');
+        await engine({{ signed: ['codex', 'claude', 'cursor', 'agy'], trouble: ['cursor'] }}); await page.signin.agents.refreshStatus(); await quiet();
+        const during = page.over(); await release(); const {{ said, over }} = page.seen(), foot = page.shown();
+        if (foot.includes('check-save-btn')) await page.press('check-save-btn'); return {{ during, answer: [said, over], foot, awake: page.one('.wizard-shell').hasAttribute('data-awake') }};""")
+    said, over = seen["answer"]
+    assert (seen["during"], over, seen["posted"]) == ([], [], 1)
+    assert ("Your settings WERE written" if failed else "The save result is unknown") in said
+    assert (seen["foot"], seen["awake"]) == (["back-btn", "next-btn", *([] if failed else ["check-save-btn"])], not failed)
+    assert _programs(_rows(onboarding)) == {"codex", "claude", "cursor"}
