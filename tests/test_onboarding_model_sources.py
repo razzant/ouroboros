@@ -5,7 +5,7 @@ import json
 import pytest
 
 from ouroboros.settings_setup_contract import ONBOARDING_COMPLETED_KEY
-from tests.test_onboarding_complete_endpoint import (
+from tests._onboarding_shared import (
     LIVE_SNAPSHOT, WIZARD_PAYLOAD, _pool, _profile,
     onboarding as onboarding,  # explicit fixture re-export, not another settings writer
 )
@@ -154,18 +154,14 @@ def test_factory_reviewers_top_up_only_a_catalog_nobody_marked(pool_seams):
     assert len(with_factory_review_rows(full, {})["items"]) == MAX_CONFIGURED_SUBAGENTS
 
 
-def test_main_review_recovery_moves_only_marked_rows_onto_main_and_keeps_their_identity():
-    """Finishing without agent defaults while subscriptions are connected: each row marked
-    Reviewer keeps its id, switch, provenance and effort (a compound session effort becomes
-    the row's), takes Main with Main's account and processing, and reads the work itself;
-    an unmarked row is untouched."""
-    from ouroboros.gateway.onboarding import review_rows_on_main
+def test_recovery_keeps_the_original_session_as_a_helper_and_the_api_rows_choices():
+    from ouroboros.gateway.onboarding import recovery_reviewers
 
     main = "claudexor::codex=main"
     settings = {"OUROBOROS_MODEL": main, "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "account"}),
                 "OUROBOROS_MODEL_PROCESSING_PREFERENCES": json.dumps({"main": "standard"})}
     helper = {"subagent_id": "helper", "recommended_use": "Helps.", "route": {"kind": "agent_session", "target_id": "codex"}}
-    moved = review_rows_on_main({"enabled": False, "items": [
+    moved = recovery_reviewers({"enabled": False, "items": [
         {"subagent_id": "own-session", "recommended_use": "Reads.", "review_eligible": True, "access": "full",
          "route": {"kind": "agent_session", "target_id": "cursor=gpt-5.6-sol-xhigh"}},
         helper,
@@ -176,24 +172,27 @@ def test_main_review_recovery_moves_only_marked_rows_onto_main_and_keeps_their_i
 
     on_main = {"kind": "api_model", "target_id": main, "credential_profile_id": "account"}
     assert moved["enabled"] is False and moved["items"][1] == helper
-    assert moved["items"][0] == {"subagent_id": "own-session", "recommended_use": "Reads.", "review_eligible": True,
-                                 "route": on_main, "effort": "xhigh", "processing_preference": "standard"}
+    assert moved["items"][3]["route"] == on_main and moved["items"][3]["processing_preference"] == "standard"
+    assert moved["items"][0] == {"subagent_id": "own-session", "recommended_use": "Reads.", "access": "full",
+                                 "route": {"kind": "agent_session", "target_id": "cursor=gpt-5.6-sol-xhigh"}}
     assert moved["items"][2] == {"subagent_id": "own-api", "recommended_use": "Checks.", "enabled": False,
-                                 "review_eligible": True, "minted_from": "review_lane",
-                                 "route": on_main, "effort": "low", "processing_preference": "standard"}
+                                 "review_eligible": True, "minted_from": "review_lane", "delivery": "packet",
+                                 "route": {"kind": "api_model", "target_id": "openai/gpt-5.6-luna"}, "effort": "low"}
 
 
 @pytest.mark.parametrize("settings, message", [
     ({"OUROBOROS_MODEL": ""}, "Choose a Main model"),
     ({"OUROBOROS_MODEL": "openai/gpt-5.6-sol", "OPENROUTER_API_KEY": "fixture-no-network",
       "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "pin"})}, "managed model source"),
-    ({"OUROBOROS_MODEL": "claudexor::codex=gpt-main (local)"}, "Main's model id ends in"),  # it has access; no row can hold it
+    ({"OUROBOROS_MODEL": "claudexor::codex=gpt-main (local)"}, "agent row cannot use this Main route"),
+    ({"OUROBOROS_MODEL": "claudexor@lab::codex=model", "OUROBOROS_ENGINE_CONNECTIONS": [
+        {"name": "lab", "ssh_host": "lab.invalid"}]}, "agent row cannot use this Main route"),
 ])
 def test_main_review_recovery_refuses_a_main_it_cannot_honour(settings, message):
-    from ouroboros.gateway.onboarding import review_rows_on_main
+    from ouroboros.gateway.onboarding import with_factory_review_rows
 
     with pytest.raises(ValueError, match=message):
-        review_rows_on_main({"enabled": True, "items": []}, settings)
+        with_factory_review_rows({"enabled": True, "items": []}, settings, recovery=True)
 
 
 @pytest.mark.parametrize("safety_pin", [None, "", "claudexor::codex=owner-checker"],
@@ -382,14 +381,13 @@ def test_a_first_accepted_main_is_the_one_its_reviewers_and_limits_are_made_for(
 
 
 @pytest.mark.parametrize("main_tier", ["standard", "ultrafast"])
-def test_explicit_preset_recovery_previews_main_reviews_then_saves_visible_draft(onboarding, pool_seams, monkeypatch, main_tier):
+def test_explicit_preset_recovery_previews_main_reviews_then_saves_visible_draft(onboarding, main_tier):
     """A broken CLI inventory does not replace a working Main with keyless API defaults:
     every reviewer row the preview proposes runs on Main, and the visible draft is saved
     as shown, not recomputed."""
     from ouroboros.subscription_install_presets import PRESET_MARKER_KEY
 
     model = "claudexor::codex=chosen-model"
-    monkeypatch.setitem(FACTORY_ROWS[0], "processing_preference", "economy")
     onboarding.calls["snapshot_payload"] = RuntimeError("model inventory unavailable")
     draft = {
         "subscriptionsConnected": True, "skipSubscriptionPresets": True,
@@ -403,12 +401,10 @@ def test_explicit_preset_recovery_previews_main_reviews_then_saves_visible_draft
     assert onboarding.calls["snapshot"] == 0
     assert not onboarding.settings_path.exists()
     visible = preview.json()["available_subagents"]
-    reviewers = [row for row in visible["items"] if row["subagent_id"] in {r["subagent_id"] for r in FACTORY_ROWS}]
-    assert [row["effort"] for row in reviewers] == [row["effort"] for row in FACTORY_ROWS]
-    assert all(row["route"] == {"kind": "api_model", "target_id": model, "credential_profile_id": "chosen-account"}
-               for row in reviewers)
-    assert [row.get("processing_preference", "") for row in reviewers] == [
-        row.get("processing_preference", "") if main_tier == "ultrafast" else main_tier for row in FACTORY_ROWS]
+    reviewers = [row for row in visible["items"] if row.get("review_eligible")]
+    assert len(reviewers) == 1 and reviewers[0]["effort"] == "high"
+    assert reviewers[0]["route"] == {"kind": "api_model", "target_id": model, "credential_profile_id": "chosen-account"}
+    assert reviewers[0].get("processing_preference", "") == ("" if main_tier == "ultrafast" else main_tier)
 
     # A later owner edit to the displayed proposal is saved as shown, not recomputed.
     reviewers[0]["recommended_use"] = "Owner refinement."
@@ -931,8 +927,9 @@ def test_a_main_on_another_computer_judges_only_the_fallback_a_body_sends(onboar
     blank instead of refusing a label nobody typed; that label typed over it with the box cleared is an id on another
     computer, refused before anything is saved."""
     from ouroboros import config as cfg
-    from tests.test_onboarding_complete_endpoint import SUBAGENTS_SETTING, _row
-    from tests.test_remote_recipients import THERE, _grant, _settings
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+    from tests._onboarding_shared import _row
+    from tests._remote_recipient_fixtures import THERE, _grant, _settings
 
     monkeypatch.delenv(FALLBACKS, raising=False)
     # A returning install already chose its server and its reviewers. The factory cannot mint a reviewer on remote Main.

@@ -30,8 +30,7 @@ function summaryOf(draft = {}, read = {}, { offer = BOOTSTRAP.consciousnessOffer
     const reads = () => {
         const held = { api: false, subscription: true, local: false, profile: 'openrouter', connected: SOURCES, sources: SOURCES,
             draft: onboardingSettingsDraft({ state, providerFields: BOOTSTRAP.contract.providerFields, modelSlots: BOOTSTRAP.contract.modelSlots }),
-            catalog: SUBSCRIPTION.preview.available_subagents, agents: { snapshot: null, catalogKnown: false }, mainBinding: 'main-now',
-            ...read };
+            catalog: SUBSCRIPTION.preview.available_subagents, agents: { snapshot: null, catalogKnown: false }, ...read };
         return { ...held, agents: { ...held.agents, seats: seatsOf(held.catalog, computers) } };  // as the wizard reads them from the editor
     };
     const step = createSummaryStep({ contract: BOOTSTRAP.contract, state, consciousness: createConsciousnessStep(offer),
@@ -103,6 +102,17 @@ test('Main among the choices names its source, its model and a pinned account; i
     }
     // A blank budget is said as unknown, never $0.00.
     assert.deepEqual(rows(summaryOf({ totalBudget: '' }, { api: true }).step.html(), 'limits')[0], ['Total API budget', '—']);
+});
+
+test('accounts nobody could read are said as not checked: neither "API/local access only" nor a provider stands in for them', () => {
+    const said = (accountsKnown, read = {}, draft = {}) => {
+        const html = summaryOf({ agentsConnected: [], ...draft }, { subscription: false, ...read, agents: { snapshot: null, catalogKnown: false, accountsKnown } }).step.html();
+        return [rows(html, 'choices')[0][1], rows(html, 'assignments')[6][1]];
+    };
+    assert.deepEqual(said(false), ['Not checked', '1 Available subagent · accounts not checked']);
+    assert.deepEqual(said(false, { api: true }), ['OpenRouter', '1 Available subagent · accounts not checked'], 'a key is known all the same');
+    assert.deepEqual(said(false, { api: true }, { skipSubscriptionPresets: true }), ['OpenRouter', '1 Available subagent · accounts not checked · agent defaults skipped']);
+    assert.deepEqual(said(true, { api: true }), ['OpenRouter', '1 Available subagent · API/local access only'], 'read, and none is connected');
 });
 
 test('a repository model beside a subscription names the GGUF, not the cloud id, and does not use its quota', () => {
@@ -212,33 +222,22 @@ test('the assignments open by themselves when a note starts asking to check them
     html = packet.html();
     assert.doesNotMatch(html, /data-summary-assignments open/, 'the same note asking again does not reopen what the owner closed');
     assert.match(html, /data-review-pool-warning/, 'the warning itself stays');
-    // A recovery the owner pressed: the note says what happened and asks to check; the assignments open with it.
-    const { step, state } = summaryOf();
-    assert.doesNotMatch(step.html(), /data-summary-assignments open|data-recovery-note>/);
-    Object.assign(state, { recoveryPrepared: true, recoveryMain: 'main-now', skipSubscriptionPresets: true });
-    html = step.html();
-    assert.match(html, /data-summary-assignments open>/);
-    assert.match(html, /<div class="wizard-inline-note" data-recovery-note>Automatic subscription presets were skipped\. Skipping kept the assigned reviewers if there was a saved list, and otherwise chose the Main model for them\. Check the assignments/);
-    assert.match(html, /data-recovery-note>[\s\S]*<div class="form-section" data-i18n-settings/, 'before the Language control');
-    assert.match(rows(html, 'assignments').at(-2)[1], /automatic subscription preset skipped$/);
-    state.recoveryMain = 'main-before';  // Main changed after the recovery
-    assert.match(step.html(), /Main changed; reviewers keep the assignments shown above\./);
-});
-
-test('the recovery note is true of a fresh list moved onto Main and of a saved one it kept', () => {
-    const fresh = { enabled: true, items: [{ subagent_id: 'reviewer', review_eligible: true, route: { kind: 'api_model', target_id: CODEX } }] };
-    const kept = { enabled: true, items: [{ subagent_id: 'saved', review_eligible: true, route: { kind: 'agent_session', target_id: 'codex=gpt-saved' } }] };
-    const rest = 'Check the assignments, then Start Ouroboros to save this draft. Later changes in Settings are manual.';
-    for (const [catalog, reviewer] of [[fresh, CODEX], [kept, 'codex=gpt-saved']]) {
-        const { step, state } = summaryOf({ recoveryPrepared: true, recoveryMain: 'main-now', skipSubscriptionPresets: true }, { catalog });
-        const note = () => step.html().match(/data-recovery-note>([^<]*)</)?.[1];
-        assert.ok(rows(step.html(), 'assignments').at(-1)[1].startsWith(reviewer), 'the list the note points at is the one Start saves');
-        assert.match(rows(step.html(), 'assignments').at(-1)[1], /^\S+ · Computer: This computer · Auto rotation · Effort: Auto/, 'and says where each of its seats runs');
-        assert.equal(note(), `Automatic subscription presets were skipped. Skipping kept the assigned reviewers if there was a saved list, and otherwise chose the Main model for them. ${rest}`);
-        state.recoveryMain = 'main-before';  // Main changed after Skip agent defaults: no list of either kind moves with it
-        assert.equal(note(), `Automatic subscription presets were skipped. Main changed; reviewers keep the assignments shown above. ${rest}`);
-        assert.doesNotMatch(note(), /assigned to Main|again|update them/);
+    // Setup without agent defaults, or without one program's, asks to check the list it leaves; the assignments open with it.
+    for (const [choice, agents] of [[{ skipSubscriptionPresets: true }, /Codex, Cursor connected · agent defaults skipped$/],
+        [{ leftOut: ['cursor'] }, /Codex, Cursor connected · no agents added for Cursor$/]]) {
+        const { step, state } = summaryOf({ agentsConnected: ['codex', 'cursor'] });
+        assert.doesNotMatch(step.html(), /data-summary-assignments open|data-recovery-note>/);
+        Object.assign(state, choice);
+        html = step.html();
+        assert.match(html, /data-summary-assignments open>/);
+        assert.match(html, /<div class="wizard-inline-note" data-recovery-note>Check the agents and reviewers above\. Start saves them as shown\.</);
+        assert.match(html, /data-recovery-note>[\s\S]*<div class="form-section" data-i18n-settings/, 'before the Language control');
+        assert.match(rows(html, 'assignments').at(-2)[1], agents);
+        // The rows that name the programs, with the way on and the way back, stand above the card.
+        assert.match(html, /id="onboarding-programs-row"[\s\S]*id="onboarding-left-out-row"[\s\S]*<div class="summary-card">/);
     }
+    const { step } = summaryOf({ agentsConnected: ['codex'], leftOut: ['cursor'] });
+    assert.match(step.html(), /no agents added for Cursor/, 'the choice stands independently of the latest poll');
 });
 
 test('late reads paint the live warning and its rows without re-opening a manually closed disclosure', () => {

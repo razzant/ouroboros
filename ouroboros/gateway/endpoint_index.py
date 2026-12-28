@@ -333,8 +333,9 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/onboarding/bootstrap": Shape("200:OnboardingBootstrapResponse 409:ErrorResponse",
                                            note="read-only; writes nothing; 409 reset_interrupted: finish Reset in Settings"),
     "POST /api/onboarding/subagents/preview": Shape(
-        "200:OnboardingSubagentsPreviewResponse 400,409,503:SettingsWriteRefusal", "OnboardingCompleteRequest",
-        note="read-only draft with selected proposals applied; for matching completion send a nonblank Main, all shown models and the roster"),
+        "200:OnboardingSubagentsPreviewResponse 400,409:SettingsWriteRefusal 503:SettingsWriteRefusal|OnboardingPresetFailureResponse",
+        "OnboardingCompleteRequest",
+        note="read-only draft. On can_exclude, retry or explicitly add the reported programs to skipSubscriptionPresetsFor. Send the nonblank Main, all shown models and roster to Start"),
     "POST /api/onboarding/model-catalog": Shape(
         "200:ModelCatalogResponse 400,409:SettingsWriteRefusal", "OnboardingCompleteRequest", query="provider_id",
         note="read-only; the model catalog of the access an unsaved setup draft names (its access fields alone)"),
@@ -343,7 +344,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="writes nothing; the declared function of a built-in skill's connection card names the token's account"),
     "POST /api/onboarding/complete": Shape(
         "200:OnboardingCompleteResponse 400,403,409,500,503:SettingsWriteRefusal|OnboardingPresetFailureResponse",
-        "OnboardingCompleteRequest", note="the one atomic setup writer; 409 reset_interrupted: finish Reset first; a 503 with can_skip offers completion without agent presets"),
+        "OnboardingCompleteRequest", note="atomic setup writer. For an untouched posted proposal set generatedSubagents to recheck session models. On 503 retry Preview or offer skipSubscriptionPresets (can_skip) or skipSubscriptionPresetsFor (can_exclude). Finish Reset first on 409 reset_interrupted"),
     "GET /api/onboarding/complete": Shape(
         "200:OnboardingAttemptResponse 400:ErrorResponse", query="attempt",
         note="read-only; what became of the completion attempt whose attempt_id is given"),

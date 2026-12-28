@@ -830,8 +830,12 @@ textarea::placeholder {
   margin-top: 8px;
 }
 
-/* A discovery note beside its Retry, on the row the two share. */
+/* A note beside its presses, on the row they share: the models read, the programs setup can make no agents for, and
+   what it goes on without. A press that names programs grows a line instead of leaving the page; one line stays the
+   control's 34 px, or the touch minimum on a phone. */
 .wizard-access-row {
+  --control-h: auto;
+  --control-pad-y: 7.5px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -851,7 +855,15 @@ textarea::placeholder {
 
 .wizard-access-row > .btn {
   margin-left: auto;
+  overflow-wrap: anywhere;
 }
+
+@media (pointer: coarse) {
+  .wizard-access-row { --control-pad-y: calc((var(--touch-target-min) - 1lh - 2px) / 2); }
+}
+
+.wizard-access-row > .btn + .btn { margin-left: 0; }
+.wizard-access-row > .ui-disclosure { flex-basis: 100%; }
 
 /* The shared login card (harness_login_cards.js) renders the same markup here
    as in Settings, but Settings' stylesheets are never loaded by this page — so
@@ -1234,6 +1246,7 @@ textarea:not(.ui-control):not(.ui-checkbox):not(.ui-radio):focus {
   font-weight: 600;
 }
 .key-check-again:focus-visible,
+.wizard-access-row > .wizard-inline-note:focus-visible,
 .skills-starter-change:focus-visible,
 .skills-starter-bulk button:focus-visible {
   outline: 2px solid var(--focus-accent-border);

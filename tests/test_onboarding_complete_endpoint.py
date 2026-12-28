@@ -21,28 +21,14 @@ from ouroboros.settings_setup_contract import ONBOARDING_COMPLETED_KEY
 from ouroboros.subscription_install_presets import PRESET_MARKER_KEY
 from ouroboros.configured_subagents import SUBAGENTS_RECEIPT_KEY, SUBAGENTS_SETTING
 from ouroboros.settings_defaults import OPENROUTER_HELPER_DEFAULTS
+from tests._onboarding_shared import (
+    LIVE_SNAPSHOT, WIZARD_PAYLOAD, _PROVIDER_ENV, _pool, _profile, _routed, _row, onboarding as onboarding,
+)
 
 OPENROUTER_HELPERS = [model for _row_id, model, _use in OPENROUTER_HELPER_DEFAULTS]
 
-_PROVIDER_ENV = (
-    "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MINIMAX_API_KEY",
-    "CLOUDRU_FOUNDATION_MODELS_API_KEY", "GIGACHAT_CREDENTIALS", "GIGACHAT_USER",
-    "GIGACHAT_PASSWORD", "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_BASE_URL",
-    "USE_LOCAL_MAIN", "USE_LOCAL_HEAVY", "USE_LOCAL_LIGHT", "USE_LOCAL_FALLBACK",
-    "USE_LOCAL_CONSCIOUSNESS", "LOCAL_MODEL_SOURCE", PRESET_MARKER_KEY,
-    "OUROBOROS_REVIEWER_SLOTS", SUBAGENTS_SETTING, "OUROBOROS_SUBAGENT_HARNESS",
-    "OUROBOROS_SAFETY_MODE",
-    ONBOARDING_COMPLETED_KEY,
-)
 
-# Shapes copied from the LIVE daemon (GET /v2/credential-profiles, GET
-# /v2/agent-capabilities) through the same projection the accounts panel uses:
-# the unified roster (Claudexor 3.6.0+) — every account a named registry row
-# carrying `credential_kind` + availability, and per harness the engine's own
-# routing pointer in `accountPools[].next_up`. A fake without `next_up` is a
-# fake of an engine that does not exist. A pre-unified roster never reaches the
-# preset (the status read refuses it): its native row below serves only the
-# negative tests that prove it is never read.
+# This pre-unified row appears only in negative tests of the retired account format.
 def _native_account(harness, *, route="local_session", detected=True, enabled=True):
     return {
         "harness_id": harness,
@@ -51,128 +37,6 @@ def _native_account(harness, *, route="local_session", detected=True, enabled=Tr
         "identity": {"email": "owner@example.com", "plan": "claude_max"},
         "next_up": {"kind": "native", "route": route},
     }
-
-
-def _pool(harness, next_up):
-    return {"harness_id": harness, "next_up": next_up}
-
-
-def _profile(harness, profile_id, *, kind="config_dir_login", enabled=True,
-             availability="available", verification="passed"):
-    return {
-        "profile": {"profile_id": profile_id, "harness_id": harness,
-                    "display_name": profile_id, "credential_kind": kind,
-                    "enabled": enabled},
-        "status": {"profile_id": profile_id, "harness_id": harness,
-                   "availability": availability, "verification": verification,
-                   "verification_source": "vendor"},
-        "identity": {"email": "owner@example.com", "plan": "pro"},
-    }
-
-
-def _routed(*harnesses):
-    """Each harness's migrated default login, next up for its own pool."""
-    return {"profiles": [_profile(harness, f"{harness}-default") for harness in harnesses],
-            "harnessAccounts": [],
-            "accountPools": [_pool(harness, {"kind": "profile", "profileId": f"{harness}-default"})
-                             for harness in harnesses]}
-
-
-LIVE_SNAPSHOT = {
-    "daemon": {"state": "running"},
-    "harnesses": [
-        {
-            "id": "claude", "status": "ok", "enabled": True,
-            "access_profiles_supported": ["readonly", "workspace_write"],
-            "models": [{"id": "claude-opus-5-5"}, {"id": "claude-opus-5"}, {"id": "claude-sonnet-5"},
-                       {"id": "claude-fable-5"}, {"id": "claude-opus-4-6"}],
-        },
-        {
-            "id": "codex", "status": "ok", "enabled": True,
-            "models": [{"id": "gpt-5.6-sol"}, {"id": "gpt-5.6-terra"}, {"id": "gpt-5.5"}],
-        },
-    ],
-    "profiles": _routed("claude", "codex"),
-}
-
-WIZARD_PAYLOAD = {
-    "OPENROUTER_API_KEY": "sk-or-v1-abcdefghijklmnop",
-    "OUROBOROS_MODEL": "openai/gpt-5.6-luna",
-    "OUROBOROS_RUNTIME_MODE": "advanced",
-    "TOTAL_BUDGET": 25.0,
-    "OUROBOROS_PER_TASK_COST_USD": 5.0,
-}
-
-
-class _Harness:
-    """One isolated onboarding server plus the calls it made."""
-
-    def __init__(self, client, settings_path, calls):
-        self.client = client
-        self.settings_path = settings_path
-        self.calls = calls
-
-    def saved(self) -> dict:
-        if not self.settings_path.exists():
-            return {}
-        return json.loads(self.settings_path.read_text(encoding="utf-8"))
-
-
-@pytest.fixture
-def onboarding(monkeypatch, tmp_path):
-    """Build the endpoint over an isolated settings file (real writes)."""
-    import ouroboros.config as config
-    import ouroboros.gateway.onboarding as gw_onboarding
-    import ouroboros.gateway.settings as gw_settings
-
-    for key in _PROVIDER_ENV:
-        monkeypatch.delenv(key, raising=False)
-    settings_path = tmp_path / "settings.json"
-    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(config, "SETTINGS_PATH", settings_path)
-
-    calls: dict = {"snapshot": 0, "env": [], "supervisor": 0, "side_effects": 0}
-
-    def _snapshot():
-        calls["snapshot"] += 1
-        payload = calls.get("snapshot_payload", LIVE_SNAPSHOT)
-        if isinstance(payload, Exception):
-            raise payload
-        return payload
-
-    monkeypatch.setattr(gw_onboarding, "_read_harness_snapshot", _snapshot)
-    original_apply_settings = config.apply_settings_to_env
-
-    def apply_settings(settings, *, environ=None):
-        if environ is not None:
-            return original_apply_settings(settings, environ=environ)
-        calls["env"].append(dict(settings))
-
-    monkeypatch.setattr(config, "apply_settings_to_env", apply_settings)
-
-    def _supervisor(_request, _settings):
-        calls["supervisor"] += 1
-        return True
-
-    def _side_effects(*_a, **_k):
-        calls["side_effects"] += 1
-
-    monkeypatch.setattr(gw_settings, "_start_supervisor_if_needed_for_request", _supervisor)
-    monkeypatch.setattr(gw_settings, "_apply_settings_save_side_effects", _side_effects)
-    # The starter installer runs in the background after a completed save (tests below).
-    monkeypatch.setattr(gw_onboarding, "after_onboarding",
-                        lambda drive_root, ids, **_k: calls.setdefault("starter", []).append((drive_root, ids)))
-
-    app = Starlette(routes=[
-        Route("/api/onboarding/subagents/preview",
-              endpoint=gw_onboarding.api_onboarding_subagents_preview, methods=["POST"]),
-        Route("/api/onboarding/complete",
-              endpoint=gw_onboarding.api_onboarding_complete, methods=["POST"]),
-    ])
-    app.state.drive_root = tmp_path
-    app.state.repo_dir = tmp_path / "repo"
-    with TestClient(app) as client:
-        yield _Harness(client, settings_path, calls)
 
 
 def test_reopened_roster_preview_projects_only_its_comparison_assignments(onboarding, monkeypatch):
@@ -205,11 +69,6 @@ def test_reopened_roster_preview_projects_only_its_comparison_assignments(onboar
 
 _SETUP = {**WIZARD_PAYLOAD, "subscriptionsConnected": False}
 _GUARD = "assignments_if_unchanged"
-
-
-def _row(ident, review, pin="", **route):
-    return {"subagent_id": ident, "recommended_use": "Reviews.", **({"review_eligible": True} if review else {}),
-            "route": {"kind": "agent_session", "target_id": "codex=gpt-5.6-sol", "credential_profile_id": pin, **route}}
 
 
 def _old_rows():
@@ -821,7 +680,8 @@ const step = createAgentsStep({ doc: editorOnly, previewPayload: () => draft, pr
 const done = { first: await step.refreshSubagentsPreview() };
 if (!steps) {
     const ids = () => step.availableSubagents.items.map((row) => row.subagent_id);
-    done.useMain = await step.setSkipPresets(true, { replaceReviewers: true });
+    dom.row(0).querySelector('[data-subagent-field="recommended_use"]').emit('input', 'Edited by hand.');
+    done.skip = await step.setSkipPresets(true);
     done.again = await step.refreshSubagentsPreview({ force: true });
     done.before = ids();
     done.copies = dom.pool['copies-text'].textContent;
@@ -883,18 +743,21 @@ def _through_the_real_client(onboarding, draft, *, steps=None):
             raise
 
 
-def test_use_main_then_another_preview_then_keep_one_through_the_real_client_and_endpoint(onboarding):
-    # An old-format remote row (lab, with its pin) beside a local row of the same pin, and a genuine duplicate pair.
+def test_skip_over_an_edited_saved_list_then_keep_one_through_the_real_client_and_endpoint(onboarding):
+    # An old-format remote row (lab, with its pin) beside a local row of the same pin, and a genuine duplicate pair. The
+    # list is saved, so Skip agent defaults leaves its reviewers alone; edited, it goes with each preview.
     _install(onboarding, [_row("kept", True, engine="test-box"), _row("twin", True, engine="test-box"),
                           _row("old", True, "remote-a", engine="lab"), _row("mac", True, "remote-a")])
     done, requests, responses = _through_the_real_client(onboarding, _SETUP)
 
-    assert (done["first"], done["useMain"], done["again"]) == (True, True, True)
+    assert (done["first"], done["skip"], done["again"]) == (True, True, True)
     assert len(requests) == 3 and "OUROBOROS_SUBAGENTS" not in requests[0]
     assert (requests[0]["skipSubscriptionPresets"], requests[1]["skipSubscriptionPresets"]) == (False, True)
     for request in requests[1:]:
         posted = request["OUROBOROS_SUBAGENTS"]["items"]
-        assert [row["subagent_id"] for row in posted] == ["kept", "twin", "old", "mac"]
+        assert [(row["subagent_id"], row["review_eligible"]) for row in posted] == [
+            ("kept", True), ("twin", True), ("old", True), ("mac", True)]
+        assert posted[0]["recommended_use"] == "Edited by hand."
         assert all("engine" not in row["route"] for row in posted), "the client never sends a place"
         assert request[_GUARD] == responses[0][_GUARD], "a draft stays on the read it came from"
     returned = {row["subagent_id"]: row["route"] for row in responses[1]["available_subagents"]["items"]}
@@ -2061,7 +1924,7 @@ def _routable_snapshot(pools=(), profiles=(), harnesses=None, *, legacy_accounts
         roster["accountPools"] = list(pools)
     return {
         "daemon": {"state": "running"},
-        "reads": {"accounts": "ok"},
+        "reads": {"accounts": "ok", "catalog": "ok"},
         "harnesses": harnesses if harnesses is not None else [
             {"id": "claude", "status": "ok", "enabled": True, "models": [{"id": "claude-opus-5"}]},
             {"id": "codex", "status": "ok", "enabled": True, "models": [{"id": "gpt-5.6-sol"}]},
@@ -2326,14 +2189,16 @@ def test_no_routable_account_is_a_typed_failure_that_names_the_reason():
 def test_an_engine_with_no_accounts_authority_vouches_nothing():
     from ouroboros.gateway.onboarding import verified_harness_discoveries
 
-    answered = {"daemon": {"state": "running"}, "harnesses": [], "profiles": {}, "reads": {"accounts": "ok"}}
+    reads = {"accounts": "ok", "catalog": "ok"}
+    answered = {"daemon": {"state": "running"}, "harnesses": [], "profiles": {}, "reads": reads}
     discoveries, failure = verified_harness_discoveries(answered)
 
     assert discoveries == ()
     assert failure is not None and failure.code == "no_verified_account"
-    for said in ("not_read", "failed"):  # a sign-in ended meanwhile, or one read failed: nobody was counted
-        _none, failure = verified_harness_discoveries({**answered, "reads": {"accounts": said}})
-        assert failure.code == "daemon_unavailable" and "not read" in failure.detail
+    for facet in reads:
+        for said in ("not_read", "failed"):  # a sign-in ended meanwhile, or one read failed: nothing was counted
+            _none, failure = verified_harness_discoveries({**answered, "reads": {**reads, facet: said}})
+            assert failure.code == "daemon_unavailable" and "not read" in failure.detail and failure.programs == ()
 
 
 def test_generic_settings_save_cannot_author_or_clear_preset_facts():
@@ -3160,9 +3025,9 @@ def test_an_operators_catalog_with_a_switched_off_recommended_reviewer_is_kept_a
 
 
 # ---------------------------------------------------------------------------
-# Codex's eligible catalog (owner 2026-11-22): a model its account view lists counts when that account is a
+# A model in an account's catalog counts when that account is a
 # subscription seat by the durable verdict routability uses; quota never decides. A flattened inventory names
-# no account and keeps every id, and other harnesses keep every listed id, as before.
+# no account and keeps every id.
 # ---------------------------------------------------------------------------
 
 _SPENT = {"code": "subscription_window_exhausted", "message": "Window is spent", "context": {}}
@@ -3187,7 +3052,7 @@ def _account_view_snapshot(harness, accounts=(), *, flat=None, extra_profiles=()
             return [{"id": model} for model in flat]
 
     row = {"id": harness, "status": "ok", "enabled": True, **_harness_models(Engine(), harness, flat is None)}
-    return {"daemon": {"state": "running"}, "harnesses": [row],
+    return {"daemon": {"state": "running"}, "reads": {"accounts": "ok", "catalog": "ok"}, "harnesses": [row],
             "profiles": {"profiles": [_profile(harness, f"{harness}-default"), *extra_profiles],
                          "harnessAccounts": [],
                          "accountPools": [_pool(harness, {"kind": "profile", "profileId": f"{harness}-default"})]}}
@@ -3257,23 +3122,73 @@ def test_codex_never_answers_from_a_model_only_an_ineligible_account_lists(onboa
     assert not onboarding.settings_path.exists()
 
 
-@pytest.mark.parametrize(("harness", "accounts", "extra", "expected"), [
-    ("claude", (("claude-default", "available", ("claude-sonnet-5",)),
-                ("claude-api", "available", ("claude-opus-5-5",))),
-     (_profile("claude", "claude-api", kind="api_key"),), "claude=claude-opus-5-5"),
-    ("agy", (("agy-default", "available", ("gemini-3.8-flash-high",)),
-             ("agy-old", "unavailable", ("gemini-4-hydrogen-high",))),
-     (_profile("agy", "agy-old", enabled=False),), "agy=gemini-4-hydrogen-high"),
-], ids=["claude", "agy"])
-def test_other_harnesses_keep_every_listed_model_whatever_its_account(onboarding, harness, accounts, extra, expected):
-    """Only Codex reads which account lists a model; another harness answers from every listed id as before."""
-    from ouroboros.gateway.onboarding import verified_harness_discoveries
+@pytest.mark.parametrize("other, availability, chosen", [
+    ({"kind": "api_key"}, "available", "claude-opus-5-5"),
+    ({"enabled": False}, "available", "claude-opus-5-5"),
+    ({"verification": "failed"}, "unknown", "claude-opus-5-5"),
+    ({}, "unavailable", "claude-opus-5-6"),  # spent window, still a verified subscription
+    (None, None, "claude-opus-5-6"),  # older engine with a flat list
+], ids=["api-key", "disabled", "unverified", "spent", "flat"])
+def test_claude_helper_and_reviewer_follow_eligible_subscription_catalogs(onboarding, other, availability, chosen):
+    accounts = (("claude-default", "available", ("claude-opus-5-5",)),
+                ("claude-other", availability, ("claude-opus-5-6",)))
+    snapshot = (_account_view_snapshot("claude", flat=("claude-opus-5-5", "claude-opus-5-6")) if other is None
+                else _account_view_snapshot("claude", accounts, extra_profiles=(_profile("claude", "claude-other", **other),)))
+    assert _preview_and_finish(onboarding, snapshot, "claude") == [
+        (f"claude={chosen}", "", False), (f"claude={chosen}", "", True)]
 
+
+@pytest.mark.parametrize("lost", [{"kind": "api_key"}, {"enabled": False}], ids=["api-only", "disabled"])
+def test_start_refuses_a_generated_model_that_only_an_ineligible_account_still_lists(onboarding, lost):
+    def inventory(**profile):
+        accounts = (("claude-default", "available", ("claude-opus-5-5",)),
+                    ("other", "available", ("claude-opus-5-6",)))
+        return _account_view_snapshot("claude", accounts, extra_profiles=(_profile("claude", "other", **profile),))
+
+    onboarding.calls["snapshot_payload"] = inventory()
+    shown = _preview(onboarding, subscriptionsConnected=True).json()
+    assert any(row["route"]["target_id"] == "claude=claude-opus-5-6" for row in shown["available_subagents"]["items"])
+    onboarding.calls["snapshot_payload"] = inventory(**lost)
+    refused = _start(onboarding, shown, subscriptionsConnected=True, generatedSubagents=True)
+    assert refused.status_code == 503
+    body = refused.json()
+    assert (body["code"], body["saved"], body["can_skip"]) == ("model_not_in_discovery", False, True)
+    assert [(p["harness"], p["reason"]) for p in body["programs"]] == [("claude", "incompatible")]
+    assert body["can_exclude"] is True and "claude-opus-5-6" in body["detail"]
+    assert onboarding.calls["snapshot"] == 2 and not onboarding.settings_path.exists()
+    # Retry can offer the next preference. Only a new Start saves it.
+    revised = _preview(onboarding, subscriptionsConnected=True).json()
+    assert not onboarding.settings_path.exists()
+    assert _start(onboarding, revised, subscriptionsConnected=True, generatedSubagents=True).status_code == 200
+    saved = json.loads(onboarding.saved()[SUBAGENTS_SETTING])
+    assert saved == revised["available_subagents"] and "claude-opus-5-5" in str(saved)
+    assert onboarding.calls["snapshot"] == 4
+
+
+def test_claude_does_not_propose_an_opus_listed_only_by_an_api_key(onboarding):
+    accounts = (("claude-default", "available", ("claude-sonnet-5",)), ("claude-api", "available", ("claude-opus-5-5",)))
+    onboarding.calls["snapshot_payload"] = _account_view_snapshot(
+        "claude", accounts, extra_profiles=(_profile("claude", "claude-api", kind="api_key"),))
+    for path in ("subagents/preview", "complete"):
+        response = onboarding.client.post(f"/api/onboarding/{path}", json={**WIZARD_PAYLOAD, "subscriptionsConnected": True})
+        assert response.status_code == 503 and response.json()["code"] == "model_not_in_discovery"
+        assert response.json()["programs"][0]["harness"] == "claude"
+    assert not onboarding.settings_path.exists()
+
+
+@pytest.mark.parametrize(("harness", "accounts", "extra"), [
+    ("cursor", (("cursor-default", "unavailable", ("grok-4.6-high", "grok-4.6-medium")),
+                ("cursor-api", "available", ("grok-4.7-high", "grok-4.7-medium"))),
+     (_profile("cursor", "cursor-api", kind="api_key"),)),
+    ("agy", (("agy-default", "unavailable", ("gemini-3.8-flash-high",)),
+             ("agy-old", "available", ("gemini-4-hydrogen-high",))),
+     (_profile("agy", "agy-old", enabled=False),)),
+], ids=["cursor", "agy"])
+def test_cursor_and_agy_use_the_spent_subscription_over_an_ineligible_account(onboarding, harness, accounts, extra):
+    """The preferred model is listed only by an API key or a disabled account."""
     snapshot = _account_view_snapshot(harness, accounts, extra_profiles=extra)
-    [discovery], failure = verified_harness_discoveries(snapshot)
-    assert failure is None
-    assert discovery.model_ids == tuple(model for _profile_id, _state, ids in accounts for model in ids)
-    assert {target for target, _pin, _mark in _preview_and_finish(onboarding, snapshot, harness)} == {expected}
+    targets = {target for target, _pin, _mark in _preview_and_finish(onboarding, snapshot, harness)}
+    assert targets == {f"{harness}={model}" for model in accounts[0][2]}
 
 
 # What setup's form sends for the built-in model once the owner chose the cloud (``onboarding_wizard.js``): no

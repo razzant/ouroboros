@@ -9,9 +9,9 @@
       {"id": "claude", "display_name": "Claude Code", "enabled": true, "status": "ok", "models": [{"id": "claude-test"}]},
       {"id": "cursor", "display_name": "Cursor", "enabled": true, "status": "ok", "models": []}
     ],
-    "profiles": {"harnessAccounts": [], "profiles": [
-      {"profile": {"profile_id": "personal", "harness_id": "codex", "enabled": true}, "status": {"verification": "passed", "availability": "available"}, "identity": {"label": "Personal"}},
-      {"profile": {"profile_id": "work", "harness_id": "codex", "enabled": true}, "status": {"verification": "passed", "availability": "available"}, "identity": {"label": "Work"}}
+    "profiles": {"harnessAccounts": [], "accountPools": [{"harness_id": "codex", "next_up": {"kind": "profile", "profileId": "personal"}}], "profiles": [
+      {"profile": {"profile_id": "personal", "harness_id": "codex", "credential_kind": "config_dir_login", "enabled": true}, "status": {"verification": "passed", "availability": "available"}, "identity": {"label": "Personal"}},
+      {"profile": {"profile_id": "work", "harness_id": "codex", "credential_kind": "config_dir_login", "enabled": true}, "status": {"verification": "passed", "availability": "available"}, "identity": {"label": "Work"}}
     ]},
     "quota": []
   },

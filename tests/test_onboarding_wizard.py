@@ -5,6 +5,8 @@ import pytest
 from ouroboros.onboarding_wizard import build_onboarding_html, prepare_onboarding_settings
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 from ouroboros.settings_setup_contract import (
+    GENERATED_SUBAGENTS_FIELD,
+    LEFT_OUT_FIELD,
     SKIP_SUBSCRIPTION_PRESETS_FIELD,
     SUBSCRIPTIONS_CONNECTED_FIELD,
     build_setup_bootstrap,
@@ -577,19 +579,15 @@ def test_agents_share_accounts_in_the_seven_step_onboarding():
 
 
 def test_wizard_declares_the_subscription_intent_the_endpoint_expects():
-    """The completion payload carries exactly the two declarations the shared
-    setup contract names, and the owner's explicit escape hatch has a button."""
+    """The bootstrap serves the names the endpoint reads, and the owner's explicit escape hatch has a button. What the
+    page sends under them, and that the escape saves nothing before Start, is observed on its real requests in
+    web/tests/onboarding_wizard_render.test.js ("a refusal at Start names the program and saves nothing: …")."""
+    contract = build_setup_bootstrap({}, "web")["contract"]
+    assert {row["payloadKey"] for row in contract["subscriptionFields"]} == {
+        SUBSCRIPTIONS_CONNECTED_FIELD, SKIP_SUBSCRIPTION_PRESETS_FIELD, LEFT_OUT_FIELD, GENERATED_SUBAGENTS_FIELD}
     source = (REPO / "web/modules/onboarding_wizard.js").read_text(encoding="utf-8")
-
-    assert f"{SUBSCRIPTIONS_CONNECTED_FIELD}: state.agentsConnected.length > 0" in source
-    assert f"{SKIP_SUBSCRIPTION_PRESETS_FIELD}: state.skipSubscriptionPresets" in source
     assert 'id="skip-presets-btn"' in source
     assert "Skip agent defaults" in source and "Use Main for reviewers" not in source
-    recovery = source.split("async function prepareMainReviewers", 1)[1].split("async function saveWizard", 1)[0]
-    assert "await agentsStep?.setSkipPresets(true, { replaceReviewers: true })" in recovery
-    assert "render()" in recovery and "completeOnboardingAtomically" not in recovery
-    save = source.split("async function saveWizard", 1)[1]
-    assert "setSkipPresets(true)" not in save
 
 
 def test_build_onboarding_html_accepts_web_host_mode():
