@@ -228,6 +228,20 @@ def test_the_list_made_without_a_program_is_the_one_start_saves(onboarding, used
     assert not before.get(SUBAGENTS_SETTING)
 
 
+@pytest.mark.parametrize("left", [{"skipSubscriptionPresetsFor": ["claude"]}, {"skipSubscriptionPresets": True}],
+                         ids=["without-one-program", "without-helpers"])
+def test_a_saved_list_stays_as_it_is_whatever_a_second_setup_leaves_out(onboarding, left):
+    """The page sends no list there and says that the saved helpers stay as they are."""
+    harnesses = [{**row, "models": []} if row["id"] == "claude" else row for row in LIVE_SNAPSHOT["harnesses"]]
+    onboarding.calls["snapshot_payload"] = {**LIVE_SNAPSHOT, "profiles": _routed("codex", "claude"), "harnesses": harnesses, "model_catalog": CATALOG}
+    before = _keep(onboarding, {**USED, SUBAGENTS_SETTING: ROSTER, ONBOARDING_COMPLETED_KEY: "2026-12-01T00:00:00+00:00"})
+    body = {**PAGE, MAIN: PLAN, "LOCAL_ROUTING_MODE": "cloud", "subscriptionsConnected": True, "skipSubscriptionPresets": False, **left}
+    shown = onboarding.client.post(PREVIEW, json=body)
+    assert shown.status_code == 200 and shown.json()["source"] != "onboarding_default", shown.text
+    _start(onboarding, body)
+    assert onboarding.saved()[SUBAGENTS_SETTING] == before[SUBAGENTS_SETTING]
+
+
 @pytest.mark.parametrize("main,pinned", [
     ("claudexor::codex=gpt-5.6-terra", True), ("claudexor::claude=claude-opus-5-5", False), ("openai/gpt-5.6-luna", False)])
 def test_a_main_moved_without_its_maps_leaves_the_account_and_the_size_of_the_old_one(onboarding, main, pinned):
