@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any
 
-from ouroboros.owner_commands import read_command
+from ouroboros.owner_commands import message_command, read_command
 from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.process_logging import RecordHandoff
 
@@ -272,7 +272,7 @@ def dispatch_accepted_restart(bridge, text: str, *, callback=None, **message) ->
     import threading
 
     callback = callback or getattr(bridge, "startup_owner_command", None)
-    if read_command(text).name != "/restart" or not callable(callback):
+    if message_command(text, message.get("transport")).name != "/restart" or not callable(callback):
         bridge.enqueue_local_message(text, **message)
         return
     from supervisor.message_bus import send_with_budget

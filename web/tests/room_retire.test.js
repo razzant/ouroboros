@@ -529,6 +529,29 @@ test("each room's own selection is kept when it leaves and given back when it re
     assert.equal(w.instances.size, 2, 'both rooms stay');
 });
 
+test('a covered room is told once, at its root: it lives on with its Find open, and its selection waits for the cover to lift', () => {
+    const w = world(), r = room(), heard = [], words = { room: r };
+    let selected = { rangeCount: 1, isCollapsed: false, anchorNode: words, focusNode: words,
+        getRangeAt: () => ({ startContainer: words, startOffset: 2, endContainer: words, endOffset: 9 }) };
+    r.page.ownerDocument = { getSelection: () => selected };
+    r.page.dispatchEvent = ({ type, bubbles }) => heard.push([type, bubbles, 'covered' in r.page.dataset, r.keptRanges?.length]);
+    r.search = { close: () => r.calls.push('find closed') };
+    w.instances.set('p1', r);
+    const press = () => w.rooms.forgetShownSelections();  // an ordinary press anywhere on the page
+    w.rooms.cover(r, false);
+    assert.deepEqual(heard, [], 'nothing lay over it');
+    w.rooms.cover(r, true);
+    w.rooms.cover(r, true);
+    assert.deepEqual([heard.splice(0), r.calls, r.ws.paused], [[['ouro:room-covered', true, true, 1]], [], false]);
+    selected = null;  // what covers the room took the focus: a selection ends with it in WebKit
+    press();
+    w.rooms.cover(r, false);
+    assert.deepEqual(heard, [['ouro:room-covered', true, false, 1]], 'a press in what covers it took nothing of it');
+    press();
+    assert.equal(r.keptRanges, null, 'in a room nothing covers a press ends it');
+    w.rooms.cover(undefined, true);  // no Project is open
+});
+
 test('a room away hears only its own sends\' custody; back, it hears everything and catches up as after a reconnect', () => {
     const listeners = new Map();
     let connected = true;

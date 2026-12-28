@@ -22,7 +22,7 @@ from ouroboros.delegate_documents import (
     DOCUMENT_IMPORT_REQUESTED, carried_receipts, material_id, task_document_imports,
 )
 from ouroboros.delegate_pending import request_body
-from ouroboros.gateways.claudexor import ClaudexorUnavailable
+from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable
 from tests import _delegate_plan_shared
 from tests._delegate_documents_shared import BRIEF, IMPORT_DESCRIPTOR, STORE, DocumentEngine
 from tests._delegated_transport_shared import (  # noqa: F401
@@ -97,13 +97,13 @@ def _settle(docs, run_id):
     custody._CUSTODY.clear()
 
 
-def _child(docs):
-    """A declared child copy of brief.md made by the real scheduling materializer."""
+def _child(docs, paths=None):
+    """A declared child copy made by the real scheduling materializer."""
     from ouroboros.tools.control_scheduling import _materialize_child_attachment_manifest
 
     authority, error = _materialize_child_attachment_manifest(
         docs.ctx.task_metadata["task_contract"], docs.root, "t-kid", owner_drive=docs.root, owner_task_id="t-docs",
-        custody_drive=docs.root, selected=["attachments/brief.md"], declared=True)
+        custody_drive=docs.root, selected=paths or ["attachments/brief.md"], declared=True)
     assert not error, error
     child = _delegating_ctx(docs.root, acting=False, task_id="t-kid")
     child.task_metadata = {**child.task_metadata, "task_contract": authority}
@@ -160,6 +160,62 @@ def test_a_start_refused_for_another_reason_imports_nothing(docs):
     refused = _start(docs.ctx, attachment_paths=["attachments/brief.md"], continue_from="run-that-never-existed")
     assert refused["status"] == "refused" and refused["definitely_unrun"] is True, refused
     assert docs.engine.of("import") == [] and not _chain(docs.root, DOCUMENT_IMPORT_REQUESTED)
+
+
+def _admit_images(docs):
+    docs.engine.inputs.append({"kind": "image", "mime_types": ["image/png"], "max_bytes": 4096,
+                               "max_count": 1, "transport": "file_path"})
+
+
+def test_mixed_native_inputs_preserve_kind_order_and_continuation_selection(docs, monkeypatch):
+    import wave
+
+    from ouroboros.artifacts import attachment_manifest_projection, stage_task_attachments
+
+    with wave.open(str(docs.sources / "tone.wav"), "wb") as tone:
+        tone.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        tone.writeframes(b"\0\0" * 16)
+    [audio] = stage_task_attachments(docs.root, "t-docs", [str(docs.sources / "tone.wav")])
+    docs.rows[audio["relpath"]] = audio
+    docs.ctx.task_metadata["task_contract"] = attachment_manifest_projection(docs.root, "t-docs", list(docs.rows.values()))
+    _admit_images(docs)
+    docs.engine.inputs.append({"kind": "file", "mime_types": ["audio/wav"], "max_bytes": 4096,
+                               "max_count": 1, "transport": "base64_inline"})
+    paths = ["attachments/tone.wav", "attachments/photo.png", "attachments/brief.md"]
+    first = _entry(docs, monkeypatch, attachment_paths=paths)
+    assert first["status"] == "started", first
+    declarations = [call[2] for call in docs.engine.of("import") if "content" in call[2]]
+    assert [(item["kind"], item["mime"]) for item in declarations] == [
+        ("file", "audio/wav"), ("image", "image/png"), ("file", "text/markdown")]
+    assert all("purpose" not in item for item in declarations)
+    assert [item["content"]["sha256"] for item in declarations] == ["sha256:" + docs.rows[p]["sha256"] for p in paths]
+    assert [call[2] for call in docs.engine.of("put")] == [_retained(docs, p).read_bytes() for p in paths]
+    body = docs.engine.of("run")[-1][2]
+    assert body["attachments"] == [{"resourceId": f"res_{i}"} for i in (1, 2, 3)]
+    _settle(docs, first["run_id"])
+    continued = _entry(docs, monkeypatch, continue_from=first["run_id"], attachment_paths=paths[1::-1])
+    assert continued["status"] == "started", continued
+    assert docs.engine.of("run")[-1][2]["attachments"] == [{"resourceId": f"res_{i}"} for i in (2, 1)]
+    assert len(docs.engine.of("put")) == 3
+
+
+def test_image_import_keeps_parent_key_and_rejects_a_model_purpose_receipt(docs):
+    from ouroboros.contracts.task_contract import normalize_engine_import_receipts
+
+    _admit_images(docs)
+    path = "attachments/photo.png"
+    assert _start(docs.ctx, attachment_paths=[path])["status"] == "started"
+    original = _record(docs, path)
+    child, authority = _child(docs, [path])
+    [row] = authority["attachment_manifest"]
+    [receipt] = row["engine_imports"]
+    assert receipt["request"]["kind"] == "image"
+    assert not normalize_engine_import_receipts([{**receipt, "request": {**receipt["request"], "purpose": "model"}}], row)
+    assert not normalize_engine_import_receipts([{**receipt, "request": {**receipt["request"], "kind": "file"}}], row)
+    answer = _start(child, attachment_paths=[path])
+    assert answer["status"] == "started", answer
+    assert _record(docs, path, "t-kid")["import_key"] == original["import_key"]
+    assert len(docs.engine.of("put")) == 1
 
 
 def test_a_second_run_reuses_the_resource_by_lookup_without_reading_any_source(docs):
@@ -382,6 +438,95 @@ def test_a_definite_no_effect_answer_leaves_a_fresh_intent_unsent(docs):
 
 # -- capability and selection ---------------------------------------------------------------
 
+@pytest.fixture
+def attachment_catalog_reads(docs, monkeypatch):
+    """Drive the real gateway's two metadata readers through a strict legacy / opt-in catalog double."""
+    read_catalog, request = docs.engine.agent_capabilities, docs.engine._request
+    reads = []
+
+    def exchange(method, path, *, headers=None, **kwargs):
+        if method != "GET" or path not in ("/v2/agent-capabilities", "/v2/harnesses"):
+            return request(method, path, headers=headers, **kwargs)
+        extension = (headers or {}).get("X-Claudexor-Attachment-Input-Limits")
+        reads.append((path, extension))
+        body = read_catalog()
+        if extension != "1":
+            for row in body["harnesses"]:
+                for item in row["attachmentInputs"]:
+                    item.pop("max_total_bytes", None)
+                    item.pop("max_turn_bytes", None)
+        if path == "/v2/harnesses":
+            return {"harnesses": [{"id": row["id"], "manifest": {"capability_profile": {
+                "attachment_inputs": row["attachmentInputs"]}}} for row in body["harnesses"]]}
+        return body
+
+    monkeypatch.setattr(docs.engine, "_request", exchange)
+    monkeypatch.setattr(docs.engine, "agent_capabilities", ClaudexorGateway.agent_capabilities.__get__(docs.engine))
+    return reads
+
+
+@pytest.mark.parametrize("case, refused_on", [
+    ("legacy", ""), ("class-boundary", ""), ("class-over", "max_total_bytes"),
+    ("turn-boundary", ""), ("turn-over", "max_turn_bytes"), ("inactive-class", ""),
+    ("overlap-admits", ""), ("overlap-refuses", "max_total_bytes"), ("invalid-limit", "max_turn_bytes"),
+])
+def test_selected_attachments_use_advertised_aggregate_limits_before_import(
+        docs, attachment_catalog_reads, monkeypatch, case, refused_on):
+    from ouroboros import delegate_documents
+
+    _admit_images(docs)
+    paths = ["attachments/notes.txt", "attachments/photo.png", "attachments/brief.md"]
+    class_bytes = sum(docs.rows[path]["size"] for path in paths if not path.endswith(".png"))
+    turn_bytes = sum(docs.rows[path]["size"] for path in paths)
+    file_class = docs.engine.inputs[0]
+    if case.startswith(("class", "overlap")):
+        file_class["max_total_bytes"] = class_bytes - int(case != "class-boundary")
+    if case.startswith("turn"):
+        file_class["max_turn_bytes"] = turn_bytes - int(case == "turn-over")
+    if case == "invalid-limit":
+        file_class["max_turn_bytes"] = True  # JSON booleans are not bytes
+    if case == "inactive-class":
+        docs.engine.inputs.append({**file_class, "mime_types": ["application/pdf"], "max_turn_bytes": 1})
+    if case.startswith("overlap"):
+        # A narrower class suffices for that file; it does not remove the file from the broad class's sum.
+        for path in ([paths[0], paths[-1]] if not refused_on else [paths[0]]):
+            row = docs.rows[path]
+            docs.engine.inputs.append({**file_class, "mime_types": [row["mime"]], "max_total_bytes": row["size"]})
+    if refused_on:
+        monkeypatch.setattr(delegate_documents, "_retained_bytes", lambda row: pytest.fail(f"read {row['relpath']}"))
+
+    result = _start(docs.ctx, attachment_paths=paths)
+    assert ("/v2/agent-capabilities", "1") in attachment_catalog_reads
+    if refused_on:
+        assert result["reason"] == "document_route_unsupported" and result["definitely_unrun"] is True, result
+        assert refused_on in result["detail"]
+        assert not docs.engine.of("import") and not docs.engine.of("put") and not docs.engine.of("run")
+        assert not _chain(docs.root, DOCUMENT_IMPORT_REQUESTED) and not _chain(docs.root, custody.START_REQUESTED)
+    else:
+        assert result["status"] == "started", result
+        assert [call[2] for call in docs.engine.of("put")] == [_retained(docs, path).read_bytes() for path in paths]
+        (_, _, run), = docs.engine.of("run")
+        assert run["attachments"] == [{"resourceId": f"res_{i}"} for i in (1, 2, 3)]
+        # These file-path imports establish resources, not whether the agent read any of the files.
+        assert result["documents"] == [{"path": path, "resource_id": ref["resourceId"], "origin": "imported"}
+                                       for path, ref in zip(paths, run["attachments"], strict=True)]
+
+
+def test_only_opted_in_gateway_reads_receive_the_extended_attachment_catalog(docs, attachment_catalog_reads):
+    docs.engine.inputs[0].update(max_total_bytes=60, max_turn_bytes=100)
+    agent = docs.engine.agent_capabilities
+    harnesses = ClaudexorGateway.harnesses.__get__(docs.engine)
+    for requested in (False, True):
+        kwargs = {"include_attachment_input_limits": True} if requested else {}
+        [row_a], [row_h] = agent(**kwargs)["harnesses"], harnesses(**kwargs)
+        assert row_a["attachmentInputs"] == row_h["manifest"]["capability_profile"]["attachment_inputs"]
+        actual = row_a["attachmentInputs"][0]
+        assert (actual.get("max_total_bytes"), actual.get("max_turn_bytes")) == (
+            (60, 100) if requested else (None, None))
+    assert attachment_catalog_reads == [("/v2/agent-capabilities", None), ("/v2/harnesses", None),
+                                        ("/v2/agent-capabilities", "1"), ("/v2/harnesses", "1")]
+
+
 def test_an_engine_without_keyed_import_refuses_an_explicit_selection_and_keeps_old_starts(docs):
     docs.engine.catalog = [{**IMPORT_DESCRIPTOR, "requestSchema": "ControlUploadCreateRequest"}]
     refused = _start(docs.ctx, attachment_paths=["attachments/brief.md"])
@@ -403,6 +548,37 @@ def test_route_admission_and_store_identity_come_from_the_engine(docs):
     docs.engine.store_identity = ""
     assert _start(docs.ctx, attachment_paths=["attachments/brief.md"])["reason"] == "document_store_identity_unknown"
     assert docs.engine.of("import") == [] and not _chain(docs.root, DOCUMENT_IMPORT_REQUESTED)
+
+
+def test_wrong_attachment_kind_or_overlapping_count_refuses_before_first_import(docs):
+    first = docs.engine.inputs[0]
+    first["mime_types"].append("image/png")  # the wrong kind cannot admit a known image
+    refused = _start(docs.ctx, attachment_paths=["attachments/brief.md", "attachments/photo.png"])
+    assert refused["reason"] == "document_route_unsupported" and "image/png" in refused["detail"]
+    assert docs.engine.of("import") == []
+    # The small file would pass the narrower one-MIME class. The large file
+    # cannot use it, and the broader class counts both, not just assigned rows.
+    docs.engine.inputs = [{**first, "mime_types": ["text/plain"], "max_bytes": 12, "max_count": 1},
+                          {**first, "max_count": 1}]
+    refused = _start(docs.ctx, attachment_paths=["attachments/notes.txt", "attachments/brief.md"])
+    assert refused["reason"] == "document_route_unsupported" and "brief.md" in refused["detail"]
+    assert docs.engine.of("import") == [] and not _chain(docs.root, DOCUMENT_IMPORT_REQUESTED)
+
+
+def test_attachment_recipient_change_after_import_reservation_never_sends_bytes(docs, monkeypatch):
+    reserve = docs.engine._import
+
+    def replace_after_reservation(body, key):
+        answer = reserve(body, key)
+        docs.engine.store_identity = "replaced-store"
+        return answer
+
+    monkeypatch.setattr(docs.engine, "_import", replace_after_reservation)
+    refused = _start(docs.ctx, attachment_paths=["attachments/brief.md"])
+    assert refused["reason"] == "document_import_recipient_mismatch" and refused["definitely_unrun"] is True
+    assert docs.engine.of("put") == docs.engine.of("run") == []
+    binding = _record(docs)
+    assert binding["store_id"] == STORE and binding["state"] == "send_possible"
 
 
 def test_a_recorded_octet_stream_markdown_row_still_refuses(docs):
@@ -680,8 +856,8 @@ def test_schedule_refuses_a_selection_the_parent_does_not_hold(docs, monkeypatch
     selected = configure_test_subagent(monkeypatch, kind="agent_session", target="some-route=model")
     ctx = _scheduler_ctx(docs)
     result = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary",
-                                    attachment_paths=["attachments/photo.png"], input_sources="declared")
-    assert "attachment_image_unsupported" in result
+                                    attachment_paths=["attachments/not-retained.png"], input_sources="declared")
+    assert "attachment_path_unknown" in result
     result = control._schedule_task(ctx, subagent_id=selected, objective="Read", expected_output="Summary",
                                     attachment_import="new")
     assert "attachment_import='new' needs a nonempty attachment_paths" in result
@@ -769,9 +945,8 @@ def test_a_child_copy_reuses_the_parents_resource_through_its_receipt(docs):
     assert len(docs.engine.resources) == 1
 
 
-def test_copying_only_images_reads_no_import_records_and_a_document_copy_does(docs, monkeypatch):
-    """Images never become documents, so their copy reads no custody marks; a staged document's
-    copy still reads them once even when nothing is selected (its receipts serve a later selection)."""
+def test_ordinary_image_copy_survives_unreadable_custody_without_allowing_silent_reimport(docs, monkeypatch):
+    """Preserve the old image-only child path, but do not silently mint a native import later."""
     from ouroboros import delegate_documents
     from ouroboros.store import StoreError
     from ouroboros.tools import control
@@ -782,7 +957,9 @@ def test_copying_only_images_reads_no_import_records_and_a_document_copy_does(do
 
     def unreadable(drive, task_id):
         reads.append(task_id)
-        raise StoreError("custody store unreadable")
+        if task_id == "t-docs":
+            raise StoreError("parent custody store unreadable")
+        return {}
 
     monkeypatch.setattr(delegate_documents, "task_document_imports", unreadable)
     selected = configure_test_subagent(monkeypatch, kind="api_model", target="openai/test-model")
@@ -793,13 +970,24 @@ def test_copying_only_images_reads_no_import_records_and_a_document_copy_does(do
     queued = control._schedule_task(ctx, subagent_id=selected, objective="Describe the photo",
                                     expected_output="A caption")
     events = [row for row in ctx.pending_events if row["type"] == "schedule_subagent"]
-    assert len(events) == 1 and reads == [], queued
-    copied, = read_result(ctx.drive_root, events[0]["task_id"])["task_contract"]["attachment_manifest"]
+    assert len(events) == 1 and reads == ["t-docs"], queued
+    child_id = events[0]["task_id"]
+    child_contract = read_result(ctx.drive_root, child_id)["task_contract"]
+    copied, = child_contract["attachment_manifest"]
     assert copied["relpath"] == "attachments/photo.png" and copied["is_image"] and "engine_imports" not in copied
+    assert copied["engine_import_unavailable"] is True
     ctx.task_metadata = {**ctx.task_metadata, "task_contract": contract}
     refused = control._schedule_task(ctx, subagent_id=selected, objective="Read the notes", expected_output="A summary")
-    assert "SUBTASK_ATTACHMENT_ERROR: document_import_custody_unavailable" in refused and reads == ["t-docs"]
+    assert "SUBTASK_ATTACHMENT_ERROR: document_import_custody_unavailable" in refused and reads == ["t-docs"] * 2
     assert len([row for row in ctx.pending_events if row["type"] == "schedule_subagent"]) == 1
+    from ouroboros.delegate_documents import attach_selected_documents
+
+    _admit_images(docs)
+    child = _delegating_ctx(docs.root, acting=False, task_id=child_id)
+    child.task_metadata = {**child.task_metadata, "task_contract": child_contract}
+    with pytest.raises(ClaudexorUnavailable) as held:
+        attach_selected_documents(child, docs.engine, "some-route", [copied["relpath"]])
+    assert held.value.code == "document_import_custody_unavailable" and docs.engine.of("import") == []
 
 
 # -- a scheduled child's first start refused before any run ------------------------------------

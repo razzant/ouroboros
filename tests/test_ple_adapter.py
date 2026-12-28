@@ -19,7 +19,7 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
-from devtools.benchmarks.common import server_runner
+from devtools.benchmarks.common import run_profile, server_runner
 from devtools.benchmarks.common.model_slots import CLEANROOM_REVIEW_DELIVERY, runtime_actor_snapshot
 from devtools.benchmarks.ple import make_entry, policy, runtime
 from devtools.benchmarks.ple import serve as adapter
@@ -33,6 +33,7 @@ from ouroboros.task_status import FINAL_STATUSES
 from ouroboros.tools.control_scheduling import _build_child_subagent_contract
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.tools.registry_guards import _disabled_tools
+from tests._benchmark_servers import state_of
 
 ENV = {
     "MODEL_API": "google-cloud/claude-opus-5-5",
@@ -225,6 +226,7 @@ def test_admission_sends_the_tool_policy_and_only_a_real_budget(trial_server, mo
     [(method, path, body)] = seen
     assert (method, path, body["task_id"]) == ("POST", "/api/tasks", task_id)
     assert body["disabled_tools"] == list(policy.withheld_tools())
+    assert body["allowed_resources"] == {"web": False}
     assert body["review_answer"] is True  # the required result review gets the answer when the host sees no file
     assert body.get("execution_timeout_sec") == body.get("timeout_sec") == budget
 
@@ -485,19 +487,30 @@ def test_silence_deadline_fails_a_live_server_whose_task_reads_never_answer(tmp_
 @pytest.mark.parametrize(("limit", "delay", "end"), [(100, 1.0, "done"), (2, 1.7, "error")])
 def test_delayed_start_sets_the_budget_at_dispatch(tmp_path, monkeypatch, limit, delay, end):
     seen = {}
+    # Adding 100 s crosses 2048 and rounds the deadline up. After exactly 1 s of
+    # preparation, taskbridge sees 99.00000000000023 s left.
+    now = 2000.0000000000007
+
+    def prepare(_n):
+        nonlocal now
+        now += delay
 
     def budget(settings, left):
         seen.update(grace=settings[GRACE_KEY], left=left, budget=task_budget(settings, left))
         return seen["budget"]
 
+    monkeypatch.setattr(adapter.taskbridge, "time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(adapter, "task_budget", budget)
-    server, log = scripted(results=[done()], prepare=lambda _n: time.sleep(delay))
+    server, log = scripted(results=[done()], prepare=prepare)
     frames = run_trial(tmp_path, monkeypatch, server, limit=limit)
-    assert frames[-1]["type"] == end and seen["left"] <= limit - delay
+    assert frames[-1]["type"] == end
+    assert seen["left"] == pytest.approx(limit - delay, abs=1e-12, rel=0)
     if end == "done":
+        assert (seen["grace"], seen["budget"]) == (25, 49)  # 99 s less 24.75 s reserve and 25 s grace
         assert 0 < seen["budget"] < task_budget({GRACE_KEY: seen["grace"]}, limit)
         assert log == [("prepare", 1), ("submit", 1, seen["budget"]), ("stop", 1)]
     else:
+        assert seen["budget"] == 0
         assert "too little of the evaluator's time" in frames[-1]["message"]
         assert log == [("prepare", 1), ("stop", 1)]
 
@@ -601,6 +614,22 @@ def _no_boot(monkeypatch):
     monkeypatch.setattr(server_runner.IsolatedServer, "start", lambda self, ready_timeout=180: self)
 
 
+def _serves(monkeypatch, server, seen, **changes):
+    """The settled server's answers to the profile read, logged beside the trial's own requests."""
+    settings = {**run_profile.expected_view(server.document), **changes}
+    answers = {"/api/health": {"runtime_version": "7.14.8"}, "/api/settings": settings,
+               "/api/state": state_of(settings),
+               "/api/extensions": {"skills": []}}
+
+    def get(base_url, path, _timeout):
+        assert base_url == server.base_url
+        seen.append(("GET", path, None))
+        return dict(answers[path])
+
+    monkeypatch.setattr(run_profile, "_get", get)
+    monkeypatch.setattr("ouroboros.server_process.serves_data_root", lambda _url, root: root == server.data_root)
+
+
 def test_prepare_waits_until_the_task_tools_are_published(trial_server, monkeypatch):
     """A complete listing whose catalog publication failed is not ready: a fresh worker would load no task tool."""
     _no_boot(monkeypatch)
@@ -613,14 +642,34 @@ def test_prepare_waits_until_the_task_tools_are_published(trial_server, monkeypa
         {"status": 200, "body": {"servers": [listed | {"publication_error": "disk full"}]}},
         {"status": 200, "body": {"servers": [listed]}},
     )
-    trial_server().prepare([{"id": "container"}], threading.Event())
+    server = trial_server()
+    _serves(monkeypatch, server, seen)
+    server.prepare([{"id": "container"}], threading.Event())
     assert [(method, path) for method, path, _body in seen] == [
         ("POST", "/api/skills/unix_computer_use/toggle"),
         ("POST", "/api/skills/windows_computer_use/toggle"),
         ("POST", "/api/skills/ui_look/toggle"),
         ("GET", "/api/mcp/status"),
         ("GET", "/api/mcp/status"),  # the unpublished listing did not settle the trial
+        ("GET", "/api/health"),  # only the settled server is held to the trial's settings
+        ("GET", "/api/state"),
+        ("GET", "/api/settings"),
+        ("GET", "/api/extensions"),
     ]
+    assert server.observation["refuse"] == [] and server.observation["serves_expected_data_root"] is True
+
+
+def test_prepare_refuses_a_settled_server_that_serves_other_settings(trial_server, monkeypatch):
+    _no_boot(monkeypatch)
+    seen = replies(monkeypatch, *[{"status": 404, "body": {}}] * 3, {"status": 200, "body": {"servers": []}})
+    server = trial_server()
+    mode = run_profile.expected_view(server.document)["OUROBOROS_CONTEXT_MODE"]
+    _serves(monkeypatch, server, seen, OUROBOROS_CONTEXT_MODE="max" if mode != "max" else "low",
+            OUROBOROS_MAIN_WEB_SEARCH="on")
+    with pytest.raises(RuntimeError, match="does not serve the trial's settings"):
+        server.prepare([], threading.Event())
+    assert {"OUROBOROS_CONTEXT_MODE", "web:provider_search"} <= set(server.observation["refuse"])
+    assert "/api/tasks" not in {path for _method, path, _body in seen}
 
 
 def test_prepare_fails_when_the_task_tools_never_publish(trial_server, monkeypatch):

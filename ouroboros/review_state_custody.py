@@ -45,12 +45,9 @@ _ACTIVE_REVIEW_OPERATION_STATES = frozenset({"in_flight", "custody_lost"})
 # settled row, so a start token such a row still carries is a lease nobody released, never custody (#2710). An
 # outcome merged without an operation (``review_change_custody._merge_seat``) proves nothing: its row keeps the token.
 _CLOSED_OPERATION_STATES = frozenset({"settled", "late_settled"})
-# How long a seat launch waits for the shared review-state lock before binding its start token
-# (``checkpoint_pending_review_invocation``). That binding is bookkeeping before a paid start, so
-# other writers of the file are waited out instead of refusing the seat. A transport bound, not a
-# judgment: longer than the lock's 90 s stale-holder horizon (``acquire_review_state_lock``), so a
-# lock left by a dead writer is reclaimed inside the wait; only a live writer wedged mid-write
-# outlasts it, and that refusal carries the lock facts.
+# Wait out review-state writers before binding the seat's paid start token. This exceeds
+# acquire_review_state_lock's 90 s grace for old files; proven kernel release permits earlier
+# recovery. A timeout alone cannot identify the holder. The refusal carries the lock facts.
 SEAT_LAUNCH_LOCK_WAIT_SEC = 120.0
 
 

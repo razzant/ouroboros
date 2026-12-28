@@ -502,7 +502,7 @@ def _reconcile_each(drive_root: Any, runs: List[RunCustody],
     miss's replay; a row neither admits is retained. ``watched`` rows, whose owner holds
     them, are only read and bound. ``retiring``: the registrations (engine, project id) the caller's own
     task made, retired after its runs settled. The installation's other owned registrations are never
-    walked here: that reads history, and a Stop, a Restart or a finish would wait for it (``retire_registrations``).
+    walked here: a Stop, a Restart or a finish would wait for it (``retire_registrations``).
     Each engine (``execution_domain.engine_groups``) sees only its own rows: a lost create is re-POSTed
     only where it was bound and one engine's answer never settles another's work.
     """
@@ -568,9 +568,9 @@ def retire_registrations(drive_root: Any, look: Callable[[], Optional[Tuple[Any,
                          gateway_factory: Optional[Callable[[], Any]] = None) -> None:
     """The ``registration-retirement`` duty: every registration this installation still owns, engine by engine (#5845).
 
-    Each one asked reads its project's custody history, so the pass lasts as long as that history is; no settlement,
-    finish, Stop or Restart waits for it. ``look()`` gives the current ``(live task ids, protected handles)``, asked
-    again before each duty, and None once this generation stops serving: the rest stays owed for a later pass.
+    Each one reads its own runs and, once none of them needs it, asks the engine for its release; no settlement,
+    finish, Stop or Restart waits for the pass. ``look()`` gives the current ``(live task ids, protected handles)``,
+    asked again before each duty, and None once this generation stops serving: the rest stays owed for a later pass.
     Attach-only."""
     from ouroboros.delegate_continuation import still_continuable
     from ouroboros.delegate_custody_current import held_runs, owed_registrations
@@ -588,7 +588,7 @@ def retire_registrations(drive_root: Any, look: Callable[[], Optional[Tuple[Any,
     snapshot, owed_rows = list(held_runs(drive_root).values()), owed_registrations(drive_root)
     owned = {(registration_engine(row), row.project_id) for row in snapshot if row.project_owned and row.project_id}
     owned |= {(registration_engine(row), str(row.get("project_id") or "")) for row in owed_rows}
-    in_use: set = set()  # asked before any history: one unsettled or continuable row keeps the whole project
+    in_use: set = set()  # one unsettled or continuable row keeps the whole project
 
     read = set()
 

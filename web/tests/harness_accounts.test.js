@@ -1902,6 +1902,36 @@ test('Settings explicit Connect recreates a cached controller disposed by recove
     }
 });
 
+test('Settings signs ChatGPT in as setup does: its ordinary page in the desktop app, a code in a browser, the other way beside once the engine has said which it is', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const prior = { document: globalThis.document, window: globalThis.window, fetch: globalThis.fetch };
+    for (const [bridge, way, flow, other] of [[{ pywebview: { api: {} } }, 'browser_callback', 'chatgpt', 'Sign in with a code'],
+        [{}, 'device_auth', 'chatgptDeviceCode', 'Sign in without a code']]) {
+        const { elements, doc, win } = mountSection();
+        const asked = [];
+        Object.assign(globalThis, { document: doc, window: Object.assign(doc.defaultView = win, bridge), fetch: async (url, init = {}) => {
+            if (init.method === 'POST') asked.push([url, JSON.parse(init.body)]);
+            return fakeResponse(200, { job_id: 'invented-job', job: { state: 'waiting_for_input' },
+                ...(init.method === 'POST' ? {} : { deviceCode: { flow, verificationUrl: 'https://auth.example/', userCode: '' } }) });
+        } });
+        const store = createClaudexorStatusStore({ doc, fetchImpl: async () => fakeResponse(200, {
+            daemon: { state: 'running', runtime: {} }, harnesses: [{ id: 'codex' }], profiles: { profiles: [] }, quota: [] }) });
+        try {
+            await initHarnessAccounts({ store });
+            await startLogin('codex', '');
+            assert.deepEqual(asked, [['/api/claudexor/login', { harness: 'codex', login_flow: way }]]);
+            assert.doesNotMatch(elements['harness-login-card'].innerHTML, /data-login-other-way/, way);
+            t.mock.timers.tick(3000);
+            for (let i = 0; i < 60; i += 1) await Promise.resolve();
+            assert.ok(elements['harness-login-card'].innerHTML.includes(`data-login-other-way>${other}<`), way);
+        } finally {
+            destroyHarnessAccounts();
+            store.dispose();
+            Object.assign(globalThis, prior);
+        }
+    }
+});
+
 // ---------------------------------------------------------------------------
 // Provenance invariants carried over from the pre-store panel (9 review
 // rounds), re-bound to the store-oriented structure: daemonAnswered /
@@ -2057,7 +2087,16 @@ test('a live agent daemon that does not answer is not called stopped; a stopped 
     const stopped = 'Claudexor 4.3.0 is installed; the agent daemon is not running.';
     assert.deepEqual(line({ self_started: true }), ['muted', `${silent} Ouroboros checks again by itself.`]);
     assert.deepEqual(line({ self_started: true, engine_standing: 'It stands.' }), ['muted', `${silent} It stands.`]);
-    for (const daemon of [{ self_started: false }, {}]) {
+    // Nobody here can see the process of an engine that something else started: the line claims no running engine.
+    for (const state of ['stale', 'unreachable']) {
+        assert.deepEqual(line({ state, self_started: false, silent: true }),
+            ['muted', 'Claudexor 4.3.0 is not answering. Ouroboros checks again by itself.'], state);
+    }
+    assert.equal(line({ state: 'unreachable', silent: false })[0], 'error');
+    assert.deepEqual(line({ state: 'unreachable', self_started: true, silent: false }),
+        ['muted', `${silent} Ouroboros checks again by itself.`]);
+    assert.equal(line({ state: 'foreign_daemon', self_started: true, silent: false })[0], 'warn');
+    for (const daemon of [{ self_started: false, silent: false }, {}]) {
         assert.deepEqual(line(daemon), ['muted', `${stopped} It starts automatically on the next login or delegated run.`]);
     }
 });

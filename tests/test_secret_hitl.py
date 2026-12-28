@@ -224,11 +224,20 @@ def test_secret_fields_is_appended_so_positional_manifest_construction_keeps_eve
 
     from ouroboros.contracts.skill_manifest import SkillManifest
 
-    # Later additions append after it (mcp_servers), never before it.
-    assert [item.name for item in dataclasses.fields(SkillManifest)][-2:] == ["secret_fields", "mcp_servers"]
+    # New fields can follow the historical positional slots.
+    prefix = (
+        "name description version type when_to_use requires os runtime timeout_sec env_from_settings "
+        "scripts entry permissions conflicts subscribe_events companion_processes scheduled_tasks ui_tab "
+        "contributes plugin_api model_experience context_snapshot always_in_context body raw_extra "
+        "schema_version secret_fields mcp_servers window_preview_mcp_server"
+    ).split()
+    slots = dataclasses.fields(SkillManifest)[:len(prefix)]
+    assert [item.name for item in slots] == prefix
+    assert all(item.init and not item.kw_only for item in slots)
     positional = SkillManifest("n", "d", "1", "script", "", [], "any", "python3", 30, ["K"], [{"name": "run.py"}])
     assert positional.env_from_settings == ["K"] and positional.scripts == [{"name": "run.py"}]
     assert positional.secret_fields == {} and positional.mcp_servers == []
+    assert positional.window_preview_mcp_server == ""
 
 
 # ------------------------------------------------------------------ the tool
@@ -493,6 +502,13 @@ def test_values_must_match_the_request_and_be_keepable(env):
     assert not _settings(env) and _block(env, quiz_id)["state"] == "open"
     assert "secret_save" not in _block(env, quiz_id)
     _assert_absent(env, CANARY, CANARY_B)
+
+
+def test_a_secret_shaped_like_an_earlier_mask_is_kept_as_reading_settings_keeps_it(env):
+    """Eight characters after a space: only trimmed text of a mask's own length is one the saved Settings would drop."""
+    quiz_id = _ask(env)
+    assert _save(env, quiz_id, {"botToken": " Bonjour..."}).status_code == 200
+    assert _settings(env)["FAKEPLUG_TOKEN"] == " Bonjour..."
 
 
 def test_an_old_request_never_gains_a_changed_mapping_but_survives_an_unrelated_update(env):

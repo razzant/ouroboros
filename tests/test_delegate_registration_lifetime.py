@@ -51,9 +51,16 @@ def seed(root, *, task_id='owner', root_task_id='', source='', project='project'
     return row
 
 
-def settle(root, gateway, row):
+def settle(root, gateway, row, *, collect=True):
     assert custody.settle_run(root, gateway, row, {'summary': {
         'state': 'cancelled', 'spendUsd': 0, 'spendEstimated': False}})['settled']
+    if collect:
+        collected(root, gateway, row.run_id)
+
+
+def collected(root, gateway, run_id):
+    """The body's collector took its turn at the settled run's answer, as it does within a tick."""
+    delegate_collection.collect_terminal(root, run_id, gateway=gateway)
 
 
 def sweep(root, gateway, live, handles=()):
@@ -64,8 +71,7 @@ def sweep(root, gateway, live, handles=()):
     retire_registrations(root, lambda: (live, set(handles)), gateway_factory=lambda: gateway)
 
 
-@pytest.mark.parametrize('check', ['first', 'final'])
-def test_busy_workspace_read_keeps_the_ordinary_duty_without_a_failed_release(tmp_path, monkeypatch, check):
+def test_a_busy_store_under_the_last_hold_keeps_the_ordinary_duty_without_a_failed_release(tmp_path, monkeypatch):
     from contextlib import closing, contextmanager
 
     from ouroboros import delegate_custody_current as current, delegate_workspace_hold as hold, store
@@ -85,9 +91,10 @@ def test_busy_workspace_read_keeps_the_ordinary_duty_without_a_failed_release(tm
     @contextmanager
     def workspace_lock(root, engine, *, timeout_sec=None):
         with lock(root, engine, timeout_sec=timeout_sec):
-            if not blocked and (timeout_sec == 0) == (check == 'final'):
+            if not blocked:
+                assert timeout_sec == 0, 'the one hold of a release never waits'
                 with closing(exclusive_hold(store.store_path(root), wait_sec=0)) as blocker:
-                    blocked.append(check)
+                    blocked.append(True)
                     try:
                         yield
                     finally:
@@ -98,7 +105,7 @@ def test_busy_workspace_read_keeps_the_ordinary_duty_without_a_failed_release(tm
     monkeypatch.setattr(hold, 'workspace_lock', workspace_lock)
     with project_retirement_lock(tmp_path, row.project_id, engine=row):
         outcome = custody.retire_registration_locked(tmp_path, gateway, row, live_task_ids=set())
-    assert blocked == [check] and not gateway.removed
+    assert blocked == [True] and not gateway.removed
     assert outcome == (False, 'registration_store_busy')
     assert current.run(tmp_path, row.run_id).project_owned
     assert not _rows(tmp_path, custody.PROJECT_RETIRE_FAILED)
@@ -247,14 +254,81 @@ def test_unknown_authority_or_reserved_owner_keeps_registration(tmp_path, monkey
     assert custody.replay(tmp_path)['run'].project_owned
 
 
-@pytest.mark.parametrize('invocation,path_fact', [
-    ('inv-a', 'different'), ('', 'different'), ('inv-a', 'same'), ('inv-a', 'folderless'),
-    ('inv-a', 'missing'), ('inv-a', 'unreadable'),
-])
-def test_reserved_handle_keeps_only_its_registration_until_released(tmp_path, invocation, path_fact):
-    """A reservation keeps its run and any workspace it may be using, not every project in the store."""
-    from ouroboros import delegate_custody_current as current, delegate_workspace_hold as hold, store
-    from ouroboros.observability import write_blob
+@pytest.mark.parametrize('adopter', [False, True])
+@pytest.mark.parametrize('read, released', [('not_yet', False), ('transient', False), ('older_final', False),
+                                            ('final', True), ('whole', True), ('final_beside_a_passing_failure', True),
+                                            ('saved_final_gone', True)])
+def test_an_ended_run_whose_answer_is_still_to_be_read_keeps_its_registration(tmp_path, read, released, adopter):
+    """An ordinary run settled, its task line over: even a short final may have an earlier part that only the collector's
+    read returns, and after a release there is nothing left to read. The registration stays until the answer is kept here
+    or that read ended for good; an end that belongs to an earlier final says nothing about this one. What failed beside
+    the output, or before the collector got to it, never keeps the registration for ever."""
+    from ouroboros import delegate_capture_attempt as capture, delegate_custody_current as current
+
+    gateway = Gateway()
+    row = seed(tmp_path)
+    if adopter:  # another task's run under the same registration: not its creator
+        settle(tmp_path, gateway, row)
+        row = custody.RunCustody(run_id='adopter', task_id='owner', project_id='project', daemon_store_id=STORE,
+                                 ledger_root=str(tmp_path), route_id='route', model='model')
+        assert custody.record_started(tmp_path, row, shape={'access': 'readonly', 'mode': 'ask'})
+    result(tmp_path, 'owner')
+
+    def ended(text):
+        return custody.settle_run(tmp_path, gateway, row, {
+            'summary': {'state': 'succeeded', 'spendUsd': 0, 'spendEstimated': False},
+            'primaryOutput': {'path': 'final/answer.md', 'text': text, 'bytes': len(text), 'truncated': False}})
+
+    assert ended('the end')['settled']
+    if read not in ('not_yet', 'whole'):
+        entry = current.run(tmp_path, row.run_id)
+        output = {} if read == 'saved_final_gone' else {'terminal_sha': entry.terminal_source['sha256'], 'generation': 'body',
+                                                        'retry': 'transient' if read == 'transient' else 'changed_input'}
+        assert capture.record_attempt(tmp_path, entry, output=output, generation='body',
+                                      retry='changed_input' if read in ('final', 'older_final') else 'transient')
+    if read == 'older_final':
+        ended('another end')
+    if read == 'whole':
+        collected(tmp_path, gateway, row.run_id)
+    sweep(tmp_path, gateway, set())
+    assert gateway.removed == (['project'] if released else [])
+
+
+@pytest.mark.parametrize('engine', ['gone', 'away'])
+def test_a_vanished_final_ends_the_wait_only_once_the_engine_has_no_such_run(tmp_path, engine):
+    """The first read of the answer failed for a passing reason; later the saved final itself is gone. While the engine
+    cannot be asked its run may still hold the answer, and the registration stays. Once the engine says that it has no
+    such run, nothing is left to wait for."""
+    from ouroboros import delegate_capture_attempt as capture, delegate_custody_current as current
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from tests._shared import run_absent_in
+
+    class Unread(Gateway):
+        def get_run(self, run_id, **_kw):
+            raise run_absent_in(STORE) if engine == 'gone' else ClaudexorUnavailable('daemon_unreachable', 'away')
+
+    gateway = Unread()
+    row = seed(tmp_path)
+    result(tmp_path, 'owner')
+    settle(tmp_path, gateway, row, collect=False)
+    entry = current.run(tmp_path, 'run')
+    assert capture.record_attempt(tmp_path, entry, generation='body', retry='transient', output={
+        'terminal_sha': entry.terminal_source['sha256'], 'generation': 'body', 'retry': 'transient'})
+    sweep(tmp_path, gateway, set())
+    assert gateway.removed == []
+    [saved] = [path for path in tmp_path.rglob('*') if path.is_file() and 'delegated-terminal-run' in path.name]
+    saved.unlink()
+    delegate_collection.collect_terminal(tmp_path, 'run', gateway=gateway, generation='next body', background=True)
+    assert ('output' in current.run(tmp_path, 'run').collection_attempt) is (engine == 'away')
+    sweep(tmp_path, gateway, set())
+    assert gateway.removed == (['project'] if engine == 'gone' else [])
+
+
+@pytest.mark.parametrize('invocation', ['inv-a', ''])
+def test_reserved_handle_keeps_only_its_registration_until_released(tmp_path, invocation):
+    """A reservation keeps its ended run's own registration, not every project in the store: another project's
+    registration of the very folder that run worked in goes."""
+    from ouroboros import delegate_custody_current as current, store
 
     roots = {'project-a': ROOT + '-a', 'project-b': ROOT + '-b'}
 
@@ -268,53 +342,23 @@ def test_reserved_handle_keeps_only_its_registration_until_released(tmp_path, in
 
     gateway = TwoRegistrations()
     root_a, root_b = roots.values()
-    gateway.aliases = {root_b + '-alias': root_b}
-    start = {'task_id': 'owner', 'project_id': 'project-a', 'invocation_id': 'inv-a', 'daemon_store_id': STORE}
-    body = {'prompt': 'Work', 'scope': {'kind': 'project', 'root': root_a},
-            'execution': {'workspaceRoot': root_b + '-alias' if path_fact == 'same' else root_a}}
-    if path_fact == 'unreadable':
-        ref = write_blob(tmp_path / 'retained', body, kind='json')
-        assert custody.emit(tmp_path, custody.START_REQUESTED, {**start, 'request_ref': ref})
-    elif path_fact != 'missing':
-        assert custody.record_start_requested(tmp_path, **start, request={'prompt': 'Work'}
-                                               if path_fact == 'folderless' else body)
-    assert custody.record_start_requested(tmp_path, task_id='owner', project_id='project-b', invocation_id='inv-b',
-                                          daemon_store_id=STORE, request={'prompt': 'Work',
-                                          'execution': {'workspaceRoot': root_b}})
-    first = seed(tmp_path, run_id='run-a', invocation_id='inv-a', project='project-a', registration_root=root_a)
-    second = seed(tmp_path, run_id='run-b', invocation_id='inv-b', project='project-b', registration_root=root_b)
+    for name, root, folder in (('a', root_a, root_b), ('b', root_b, root_b)):
+        assert custody.record_start_requested(tmp_path, task_id='owner', project_id='project-' + name,
+            invocation_id='inv-' + name, daemon_store_id=STORE, request={
+                'prompt': 'Work', 'scope': {'kind': 'project', 'root': root}, 'execution': {'workspaceRoot': folder}})
+    rows = [seed(tmp_path, run_id='run-' + name, invocation_id='inv-' + name, project='project-' + name,
+                 registration_root=root) for name, root in (('a', root_a), ('b', root_b))]
     result(tmp_path, 'owner')
-    for row in (first, second):
+    for row in rows:
         settle(tmp_path, gateway, row)
     with store.open_store(tmp_path, write=False) as txn:
-        assert all(txn.get_row(current.OWED, current.owed_key(pid, {'daemon_store_id': STORE})) is None for pid in roots)
-    recorded = current.run(tmp_path, 'run-a').request_event
-    assert hold._recorded_folders(tmp_path, vars(first), recorded) == {
-        'different': [root_a], 'same': [root_b + '-alias'], 'folderless': [], 'missing': [], 'unreadable': [None],
-    }[path_fact]
-    if path_fact == 'folderless':
-        assert recorded['registration_workspace'] == ''  # known no folder, unlike a missing START
+        assert not txn.set_rows(current.OWED), 'each creator owns its registration by its own run'
     sweep(tmp_path, gateway, set(), {('owner', 'run-a', invocation)})
-    distinct = path_fact in {'different', 'folderless'}
-    assert gateway.removed == (['project-b'] if distinct else [])
-    assert custody.replay(tmp_path)['run-a'].project_owned
-    assert custody.replay(tmp_path)['run-b'].project_owned == (not distinct)
-    assert getattr(gateway, 'asked', []) == {
-        'different': [('project-b', root_a)], 'same': [('project-b', root_b + '-alias')],
-        'folderless': [], 'missing': [], 'unreadable': [],
-    }[path_fact]
+    assert gateway.removed == ['project-b']
+    assert custody.replay(tmp_path)['run-a'].project_owned and not custody.replay(tmp_path)['run-b'].project_owned
     sweep(tmp_path, gateway, set())
     sweep(tmp_path, gateway, set())
-    if path_fact in {'missing', 'unreadable'}:
-        assert gateway.removed == ['project-a'], 'dropping the handle is not proof of the missing workspace'
-        if path_fact == 'missing':
-            return
-        assert write_blob(tmp_path, body, kind='json')['sha256'] == ref['sha256']  # the exact source is readable again
-        sweep(tmp_path, gateway, set())
-        assert gateway.removed == ['project-a', 'project-b']
-    assert sorted(gateway.removed) == ['project-a', 'project-b']
-    if distinct:
-        assert gateway.removed == ['project-b', 'project-a']
+    assert gateway.removed == ['project-b', 'project-a']
 
 
 @pytest.mark.parametrize('handle', [('other', 'run', 'inv'), ('owner', 'run', 'other')])
@@ -362,6 +406,7 @@ def test_no_settlement_finish_or_restart_walks_the_installations_registrations(t
     asked.clear()
     custody.reconcile_task_runs(tmp_path, 'worker', gateway_factory=lambda: gateway)
     assert custody.replay(tmp_path)['run-3'].settled
+    collected(tmp_path, gateway, 'run-3')
     assert asked == [] and gateway.removed == []  # its own is continuable too, so it waits for the duty with the rest
     retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: gateway)
     assert sorted(gateway.removed) == ['project-0', 'project-1', 'project-2', 'project-3']
@@ -428,7 +473,7 @@ def test_upgraded_system_review_keeps_its_preexisting_generic_terminal_reader(tm
         daemon_store_id=STORE, source='deep_self_review', request={'prompt': 'Before a review operation was recorded'})
     row = seed(tmp_path, source='deep_self_review', invocation_id='legacy-system')
     result(tmp_path, row.task_id)
-    settle(tmp_path, gateway, row)
+    settle(tmp_path, gateway, row, collect=False)
     custody._CUSTODY.clear()
     retire_registrations(tmp_path, lambda: (set(), ()), gateway_factory=lambda: gateway)
     assert not gateway.removed and not custody.replay(tmp_path)[row.run_id].output_source
@@ -847,13 +892,12 @@ def test_a_registrations_gates_hold_out_a_continue_of_every_work_they_name(tmp_p
     assert free() == [True, True]
 
 
-@pytest.mark.parametrize('path', ['direct-before-observe', 'direct-before-gate',
-                                  'custody-alias-before-gate', 'historical-alias-before-gate',
-                                  'historical-direct-before-gate', 'historical-child-root-before-gate'])
+@pytest.mark.parametrize('path', ['direct-before-gate', 'historical-direct-before-gate',
+                                  'historical-child-root-before-gate'])
 @pytest.mark.parametrize('press', [False, True], ids=['offer-only', 'admitted'])
 def test_late_owner_continue_is_not_an_author_stop_offer(request, monkeypatch, path, press):
     """A real Continue is already queued, but has not published a START or used the engine."""
-    from ouroboros import delegate_continuation, delegate_workspace_hold as hold, owner_keep, store
+    from ouroboros import delegate_continuation, owner_keep, store
     from ouroboros.delegate_custody_current import run as custody_run
     from ouroboros.delegate_continuation import still_continuable
     from ouroboros.owner_continue import continuation_offer, recorded_continuation
@@ -864,14 +908,13 @@ def test_late_owner_continue_is_not_an_author_stop_offer(request, monkeypatch, p
     from tests._budget_pause_exact_helpers import _install_queue
     from tests._owner_continue_helpers import NONCE, _running_predecessor
     from tests.test_continue_author_stop import STOP_AXES
-    from tests.test_delegate_workspace_hold import X, _ended, _owed, _rows, _sweep, _walked
+    from tests.test_delegate_workspace_hold import X, _owed, _rows, _sweep, _walked
 
     historical = path.startswith('historical')
     env = request.getfixturevalue('w' if historical else 'x')
     if historical:
         folder, retire = _walked(env)
-        env.root_x, env.alias = str(folder), str(folder.with_name('alias'))
-        env.engine.aliases = {env.alias: env.root_x}
+        env.root_x = str(folder)
         (folder / 'work.txt').write_text('kept', encoding='utf-8')
     else:
         def retire():
@@ -889,11 +932,7 @@ def test_late_owner_continue_is_not_an_author_stop_offer(request, monkeypatch, p
         seed_result(root, task, {**load_task_result(root, task), 'status': 'completed',
                                  'reason_code': 'final_message', 'outcome_axes': STOP_AXES})
 
-    if '-alias-' in path:
-        owner = pred = 'pred-alias'
-        _ended(env, pred, env.alias, 'run-alias', end=author_stop)
-        row = custody_run(env.root, 'run-alias')
-    elif historical:
+    if historical:
         row = custody_run(env.root, 'run-q')
     else:
         row = custody.RunCustody(run_id='run-owner', task_id=owner, project_id=X,
@@ -902,8 +941,7 @@ def test_late_owner_continue_is_not_an_author_stop_offer(request, monkeypatch, p
         row.task_id, row.root_task_id = owner, pred
         with store.open_store(env.root, write=True) as txn:
             txn.put_custody(row.run_id, vars(row), state='closed')
-    if '-alias-' not in path:
-        author_stop(env.root, pred)
+    author_stop(env.root, pred)
     assert continuation_offer(load_task_result(env.root, pred), pred)['eligible']
     assert not still_continuable(env.root, row, set()), 'an offer alone does not retain the registration'
 
@@ -931,32 +969,21 @@ def test_late_owner_continue_is_not_an_author_stop_offer(request, monkeypatch, p
                 return verdict
 
             patch.setattr(delegate_continuation, 'still_continuable', observe_authority)
-        if path.endswith('observe'):
-            observe = hold.FolderView.observe
+        gate = owner_keep.gate
 
-            def after_direct(view):
-                if view.project_id == X:
-                    late()
-                return observe(view)
+        def before_gate(root, task_id, **kw):
+            if task_id == pred:
+                late()
+            return gate(root, task_id, **kw)
 
-            patch.setattr(hold.FolderView, 'observe', after_direct)
-        else:
-            gate = owner_keep.gate
-
-            def before_gate(root, task_id, **kw):
-                if task_id == pred:
-                    late()
-                return gate(root, task_id, **kw)
-
-            patch.setattr(owner_keep, 'gate', before_gate)
+        patch.setattr(owner_keep, 'gate', before_gate)
         first = retire()
     assert fired == [True], 'test reached the selected release boundary'
     if press:
         sid, = admitted
         assert not env.engine.deletes and env.engine.registered_root(X) == env.root_x, first
         if historical:
-            expected = ('workspace_wait', 'run_unsettled') if '-alias-' in path else ('held', 'continuable')
-            assert first == expected and reproved == [(True, True)], (first, reproved)
+            assert first == ('held', 'continuable') and reproved == [(True, True)], (first, reproved)
         else:
             assert _owed(env.root) == [X]
         assert still_continuable(env.root, row, set()), 'the actual successor holds'
@@ -990,7 +1017,7 @@ def test_a_project_with_many_settled_adopters_leaves_other_starts_free(w, monkey
     use_journal(monkeypatch, 'PERSIST')
     _bound_real_lock_wait(monkeypatch)
     monkeypatch.setenv('OUROBOROS_REVIEW_SESSION_ROUTE', 'some-route=weak-model:low')
-    engine = w.use(_SlowEngine(''))
+    engine = w.use(_SlowEngine(slow=False))
     folder, _ = _walked(w)
     (w.root / 'Other').mkdir()
     artifact = folder / 'work.txt'

@@ -191,6 +191,11 @@ class _LiveProc:
         """
         return self._proc.poll()
 
+    @property
+    def sentinel(self):
+        """Mirror `multiprocessing.Process.sentinel` on Windows: the starter's own handle, by which a stop proves the root."""
+        return getattr(self._proc, "_handle", None)
+
     def join(self, timeout=None):
         try:
             self._proc.wait(timeout=timeout)
@@ -199,6 +204,9 @@ class _LiveProc:
 
     def terminate(self):
         self._proc.terminate()
+
+    def kill(self):
+        self._proc.kill()
 
 @pytest.fixture(autouse=True)
 def _reap_spawned_live_procs():

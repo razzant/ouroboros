@@ -356,7 +356,6 @@ def _lifecycle(launcher, monkeypatch, generations, events, *, intent="owner"):
     monkeypatch.setattr(launcher, "_shutdown_event", Latch())
     monkeypatch.setattr(launcher, "hold_computer_awake", lambda: None)
     monkeypatch.setattr(launcher, "_agent_exit_before_ready", threading.Event())
-    monkeypatch.setattr(launcher, "_agent_restart_requested", threading.Event())
     monkeypatch.setattr(launcher, "_launch_intent", intent)
     monkeypatch.setattr(launcher, "_pre_generation_cleanup", lambda: events.append("cleanup") or [])
     monkeypatch.setattr(launcher, "_clear_port_file", lambda: True)

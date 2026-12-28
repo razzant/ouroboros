@@ -70,8 +70,9 @@ from ouroboros.review_session_custody import (
 from ouroboros.review_session_preparation import (
     effective_route_carries_schema, first_start_slot, outwait_peers, prepare_review_session_request, prepare_review_transfer,
     render_review_session_prompt, review_poll_window, review_rejoin_prompt, review_route_capabilities,
-    require_review_start_current, sent_review_output_schema, staged_start_options,
+    require_review_start_current, seat_checking, sent_review_output_schema, staged_start_options,
 )
+from ouroboros.review_execution_projection import reviewer_name
 from ouroboros.review_seat_outcome import contract_parts
 from ouroboros.review_session_usage import (pending_custody_facts, review_event_identity, session_custody_attribution,
                                              session_failure_identity, session_invocation_fields, session_usage_facts, session_usage_chain)
@@ -254,6 +255,7 @@ class ReviewSlotExecutor:
         self.attempt_costs = ReviewAttemptCosts()
         self.usage_observer: Optional[Callable[[Dict[str, Any]], None]] = None
         self.answer_observer: Optional[Callable[[], None]] = None
+        self.progress_observer: Optional[Callable[[str], None]] = None
 
     def _observe_usage(self, usage: Optional[Dict[str, Any]]) -> None:
         self.attempt_costs.observe(usage, self.usage_observer)
@@ -539,6 +541,8 @@ class SessionInvocation:
     review_record_id: str = ""
     continuation_sends: Optional[Dict[str | tuple[str, str], bool]] = None  # the call's own ledger (review_price)
     host_sources: Optional[Dict[str, Any]] = None  # a staged result seat's typed host files
+    reviewer: str = ""  # the seat's name in the owner's lines (``reviewer_name``)
+    progress: Optional[Callable[[str], None]] = None  # the owner's line for a step that lasts before the send
 
 
 def _complete_review_observation(gateway: Any, run_id: str, detail: Dict[str, Any],
@@ -637,7 +641,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     from ouroboros.remote_deadline import start_proven_unrun
     from ouroboros.subagents import delegated_run_shape
     from ouroboros.usage_accounting import current_usage_scope
-    from ouroboros.review_checking import bind_checking_thread, session_checking, terminal_seat_evidence
+    from ouroboros.review_checking import bind_checking_thread, terminal_seat_evidence
     task_id, surface, slot_id, timeout_sec, logical_key_extra, output_schema, \
         session_route, instructions, retry_state = session_invocation_fields(invocation)
     use_thread, thread_id = bool(invocation.use_thread), str(invocation.thread_id or "")
@@ -706,10 +710,9 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             gateway, route, shape, run_request, check_headroom=not (recovering or use_thread and thread_id))
         if not recovering:
             from ouroboros.delegate_registration_policy import minted_root, resolve_for_start
-            if shape.investigation:  # a thread advances its own clone; a run gets a copy per operation
-                checking = session_checking(gateway, facts=checking, custody_drive=custody_drive, task_id=task_id, root=root,
-                    operation_id=str(invocation.operation_id or ""), source=invocation.checking_source, shape=shape, route_id=route.route_id,
-                    thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=invocation.thread_id, delivery_facts=delivery_facts)
+            if shape.investigation:
+                checking = seat_checking(gateway, invocation, launch_source, custody_drive, root=root, route=route, shape=shape,
+                                         use_thread=use_thread, facts=checking, delivery_facts=delivery_facts)
             invocation_id = custody.new_invocation_id()
             schema_asked = bool(output_schema) and effective_route_carries_schema(gateway, route.route_id)
             key = custody.idempotency_key(
@@ -718,8 +721,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             )
             project_id, owned_project_id, persistent, ephemeral, registration_resolution = resolve_for_start(
                 custody_drive, gateway, root, "", shape.access, minted=minted_root(root, custody_drive), thread=use_thread,
-                task_id=task_id, invocation_id=invocation_id, preparation=registry_preparation,
-                used_workspace=checking.get("custody", {}).get("execution_root", ""))
+                task_id=task_id, invocation_id=invocation_id, preparation=registry_preparation)
             # Thread creation can bind the project even if its response is lost.
             existing_project = project_id if use_thread or not owned_project_id else ""
             if use_thread:
@@ -1289,6 +1291,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
                                  or (self._first_send_only and not self._handoff_entered)),
                 review_record_id=self.assignment.review_record_id,
                 continuation_sends=self._continuation_sends,
+                reviewer=reviewer_name(request.reporting_surface, slot.model), progress=self.progress_observer,
             )
         except BaseException as exc:
             if not self._retry_state and not request.reconcile_only:

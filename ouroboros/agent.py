@@ -68,6 +68,7 @@ from ouroboros.subagents import (
 )
 from ouroboros.settings_setup_contract import resolve_total_budget_usd
 from ouroboros.usage_origin import payer_root
+from ouroboros.presence_message_facts import with_told_objective
 from ouroboros.project_placement import live_card_origin_meta
 from ouroboros.subagent_messages import stamp_progress_observations, subagent_message_meta
 from ouroboros.realtime_turn import prepare_turn_step, recovery_refusal, refuse_call_authority
@@ -675,7 +676,7 @@ class OuroborosAgent:
         if realtime_refusal := recovery_refusal(task, getattr(self, "_realtime_turn", None)):
             return None, [], {"realtime_refusal": realtime_refusal}
         drive_logs = self.env.drive_path("logs")
-        task = attach_task_contract(apply_consciousness_authority(task))
+        task = with_told_objective(attach_task_contract(apply_consciousness_authority(task)))
         from types import SimpleNamespace
         from ouroboros.settings_integrity import restore_cognition
         saved_start = _load_start_continuation(SimpleNamespace(

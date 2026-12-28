@@ -51,7 +51,7 @@ mask checks (macOS also says a succeeding exit failed). A warm source handoff re
 thread, in the turn that found every window out of full screen (``transfer_when_windowed``): once no window refuses, one
 in full screen is asked once to leave, and the handoff follows its DidExit (isolated macOS 26.4 probes saw an exec in
 full screen leave its Space briefly windowless, one after DidExit not). No window, or one no ``before_show`` has
-registered (not yet shown, or the setup window), refuses at once, before anything is queued; one hidden in full screen,
+registered (not yet shown, or a notice before the main window), refuses at once, before anything is queued; one hidden in full screen,
 a failed exit, a Stop before the windows agree, or no confirmation within ``MACOS_HANDOFF_FULLSCREEN_WAIT_SEC`` also
 keeps the running shell: nothing is torn down.
 
@@ -78,8 +78,8 @@ before the held URL's page painted.
 
 On Windows a window can open larger than its screen shows. pywebview 5.4 gives the WinForms form the size and minimum
 it was asked for, the form scales both by the display's DPI (``AutoScaleMode.Dpi``), and a form taller than its screen's
-working area (the screen less the taskbar) opens top-aligned, its bottom edge under the taskbar and the setup window's
-Continue with it: both desktop windows already on a 1366×768 laptop at 100 %, more so at a larger scale.
+working area (the screen less the taskbar) opens top-aligned, its bottom edge under the taskbar and setup's
+Continue with it: the main window already on a 1366×768 laptop at 100 %, more so at a larger scale.
 ``fit_to_work_area`` hooks the form's ``Load`` and, once, its ``Shown``, because which of ``Load`` and the DPI scaling
 comes first is unproven: each lowers the minimum where it exceeds the area (WinForms otherwise restores it), then sizes
 the form to the area at most and moves it inside, in the form's own pixels. A form that lies inside is not touched,
@@ -940,14 +940,14 @@ def transfer_when_windowed(final: Callable[[], None], cancelled: Callable[[], bo
     the very turn that found every window of this process out of full screen, so no window input comes between.
 
     False: refused, ``final`` never ran (at once, before anything is queued, while no window exists or one is not
-    observed: not yet shown, or the setup window; one hidden in full screen or kept by a failed exit;
+    observed: not yet shown, or a notice before the main window; one hidden in full screen or kept by a failed exit;
     ``cancelled`` in a turn, so a Stop asks no window to leave; no main-thread turn or AppKit confirmation within
     ``MACOS_HANDOFF_FULLSCREEN_WAIT_SEC``). True: ``final`` returned; its exception is raised on the worker, where
     the caller's recovery may wait. The deadline abandons only an attempt the main thread has not claimed; a later
     turn of an abandoned one does nothing."""
     global _transfer
     observers = _observers()
-    if not observers or None in observers:  # an exit 42 before the setup or main window exists or is observed
+    if not observers or None in observers:  # an exit 42 before the main window exists or is observed
         log.warning("No window is observed yet, so none can be confirmed out of full screen; this shell keeps running.")
         return False
     transfer = _transfer = _Transfer(final, cancelled)

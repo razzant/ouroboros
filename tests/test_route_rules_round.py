@@ -191,6 +191,16 @@ def test_a_router_abstaining_at_a_reached_limit_never_makes_a_paid_default_the_l
         assert metadata[APPROVAL] == row["metadata"][APPROVAL] == "a1"
 
 
+def test_the_router_and_my_human_read_which_limit_is_spent(monkeypatch, tmp_path):
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", tmp_path / "settings.json")
+    for settings, limit in (("{}", "total budget is spent"), ('{"OUROBOROS_MONTHLY_BUDGET_USD": 20}', "monthly limit is reached")):
+        (tmp_path / "settings.json").write_text(settings, encoding="utf-8")
+        _halt, ctx, _metadata, _row, asked, _priced = _abstained(monkeypatch, tmp_path, paid=True, approval="a1")
+        assert asked[0]["options"][0]["reason"] == f"The {limit}, and this option's model would be paid."
+        assert ctx.model_routing_result["reason"] == (f"The router chose no option; the {limit}, and the default "
+                                                      "option's model would be paid.")
+
+
 def test_a_default_whose_agreement_fell_halts_even_where_it_would_be_paid(monkeypatch, tmp_path):
     halt, ctx, metadata, row, _asked, priced = _abstained(monkeypatch, tmp_path, paid=True, approval="")
     assert priced == [(False, ("exact",))]  # consent is decided before rechecking the tariff

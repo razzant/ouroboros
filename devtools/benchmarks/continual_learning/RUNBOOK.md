@@ -72,6 +72,8 @@ Both ship in the run handoff bundle (`bench-config/`).
   skipped. Confirms clone → image → container → bridge → typed final-answer delivery.
 - **One seed**: `run-all --name <name> --runs 1` → `final_results/runs/<name>/` (the same
   artifact layout the leaderboard consumes; includes own baselines → mean gain).
+  Its servers are checked only with the exports of `operator_patches/README.md`, item 13;
+  the budget is then the `TOTAL_BUDGET` of that settings file.
 - **Submission** (per continual-learning-bench.com/docs/submitting): `run-all --name <name>`
   WITHOUT `--runs` (default schedules = 5 rollouts/task), recovery via `--missing-only`
   (task-granular; keep `--system-params` byte-identical between resume invocations).

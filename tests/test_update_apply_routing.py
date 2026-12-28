@@ -22,8 +22,11 @@ def _reset_writer_admission(monkeypatch):
     import supervisor.restart_retention as retention
     import supervisor.workers as workers
     from ouroboros import store_switch
-    from supervisor import queue, queue_publication, queue_snapshot
+    from supervisor import queue, queue_publication, queue_snapshot, update_merge
 
+    # Only a conflict compares the two histories, in its preflight and at its resolver's start: no other path here.
+    monkeypatch.setattr(update_merge, "detect_duplicate_local_commits",
+                        lambda *_a: pytest.fail("this path must not compare histories"))
     monkeypatch.setattr(retention, "_update_returns", {})
     monkeypatch.setattr(queue_snapshot, "_RESTORING", {})  # this process's boot owes or failed no restore (#5136)
     monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {})
@@ -216,6 +219,24 @@ def test_preflight_returns_plan_and_target_bound_effects(monkeypatch):
     assert payload["effects"]["target_sha"] == TARGET
 
 
+def test_preflight_compares_the_histories_of_a_conflict_only(monkeypatch):
+    from ouroboros.gateway.contracts import UpdatePreflightResponse
+    from ouroboros.gateway.schema import validate_ingress
+    from supervisor import update_merge
+
+    found = {"scan": "partial", "matches": [{"sha": "c" * 40, "subject": "feat: tariffs", "kind": "patch"}]}
+    compared = []
+    monkeypatch.setattr(update_merge, "detect_duplicate_local_commits", lambda *pins: compared.append(pins) or found)
+    for kind in ("clean", "current", "unknown", "unavailable", "conflicting"):
+        plan = _plan(kind=kind, code_conflict_paths=["odd-\udcff"] if kind == "conflicting" else [])
+        monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **_kwargs: dict(plan))
+        payload = _body(asyncio.run(control.api_update_preflight(None)))
+        leads = {"duplicate_local_commits": found} if kind == "conflicting" else {}
+        assert payload["merge_plan"] == {**plan, **leads}
+        assert not validate_ingress(payload, UpdatePreflightResponse)
+    assert compared == [(BASE, TARGET)]
+
+
 def test_fetching_update_endpoints_leave_the_event_loop(monkeypatch):
     loop_thread = threading.get_ident()
     calls = []
@@ -292,8 +313,6 @@ def test_unknown_strategy_is_400_and_never_falls_back_to_replace():
     response = asyncio.run(control.api_update_apply(_Request({"strategy": "force"})))
 
     assert response.status_code == 400
-    # ABI-3 ingress schema: the closed strategy vocabulary refuses at the
-    # derived-schema gate before the bespoke check.
     assert "strategy must be one of" in _body(response)["error"]
 
 
@@ -347,8 +366,41 @@ def _wire_smart(monkeypatch, plans):
     monkeypatch.setattr(control, "_unwind_stashed_update", lambda _tx, _context: "")
 
 
-def test_smart_update_routes_clean_plan_to_supervisor_apply(monkeypatch):
-    _wire_smart(monkeypatch, [_plan(merge_commit=""), _plan()])
+def _apply(strategy):
+    return asyncio.run(control.api_update_apply(_Request({
+        "strategy": strategy, "expected_base_sha": BASE, "expected_target_sha": TARGET,
+    })))
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["before-stop", "after-stash"])
+def test_auto_merge_requires_a_new_decision_for_conflicts(monkeypatch, late):
+    from supervisor.queue_snapshot import saved_queue_ready
+
+    assert saved_queue_ready()  # refusal must hold even when a resolver could start
+    conflict = _plan(kind="conflicting", merge_commit="", code_conflict_paths=["a.txt"])
+    first = _plan(local_dirty_count=1, merge_commit="") if late else conflict
+    _wire_smart(monkeypatch, [first, conflict])
+    events = []
+    monkeypatch.setattr(control, "_quiesce_repo_writers", lambda _: events.append("stop") or [])
+    monkeypatch.setattr(control, "_stash_local_work_fenced", lambda **_: ({"stash_sha": "saved"}, None))
+    monkeypatch.setattr(control, "_unwind_stashed_update", lambda tx, _: events.append(tx["stash_sha"]) or "restored")
+    monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: events.append("resume"))
+    monkeypatch.setattr(control, "_start_assisted_merge_fenced",
+                        lambda *_: events.append("resolver") or JSONResponse({"status": "assisted_started"}))
+
+    response = _apply("auto_merge")
+    body = _body(response)
+    assert response.status_code == 409, (body, events)
+    assert (body["outcome"], body["reason"]) == ("not_applied", "assisted_confirmation_required")
+    assert body["merge_plan"] == conflict and body["error"]
+    assert events == (["stop", "saved", "resume"] if late else [])
+    assert body.get("stash_note") == ("restored" if late else None)
+
+
+@pytest.mark.parametrize("strategy", ["auto_merge", "assisted"])
+def test_smart_update_routes_clean_plan_to_supervisor_apply(monkeypatch, strategy):
+    first = "conflicting" if strategy == "assisted" else "clean"
+    _wire_smart(monkeypatch, [_plan(kind=first, merge_commit=""), _plan()])
     monkeypatch.setattr(
         control,
         "_apply_clean_merge_fenced",
@@ -360,9 +412,7 @@ def test_smart_update_routes_clean_plan_to_supervisor_apply(monkeypatch):
         lambda *_args: (_ for _ in ()).throw(AssertionError("assisted should not run")),
     )
 
-    response = asyncio.run(control._apply_smart_update(
-        _Request(), expected_base_sha=BASE, expected_target_sha=TARGET
-    ))
+    response = _apply(strategy)
 
     assert _body(response) == {"route": "clean", "target": TARGET}
 
@@ -389,10 +439,7 @@ def test_smart_update_routes_clean_divergence_to_deterministic_git_path(monkeypa
 
 
 def test_smart_update_routes_conflicting_plan_to_assisted(monkeypatch):
-    """Stash-first supersession: the OLD contract routed a DIRTY plan to
-    assisted; since Q9 the apply-path replan runs post-stash on a clean tree,
-    so the assisted route is chosen by CONFLICTS alone (a dirty plan2 is the
-    late-local-changes abort, pinned by its own test below)."""
+    """Only a confirmed conflict that survives the replan needs the resolver."""
     conflicting = _plan(
         kind="conflicting", merge_commit="", code_conflict_paths=["ouroboros/loop.py"]
     )
@@ -408,9 +455,7 @@ def test_smart_update_routes_conflicting_plan_to_assisted(monkeypatch):
         lambda plan, _tx: JSONResponse({"route": "assisted", "conflicts": plan["code_conflict_paths"]}),
     )
 
-    response = asyncio.run(control._apply_smart_update(
-        _Request(), expected_base_sha=BASE, expected_target_sha=TARGET
-    ))
+    response = _apply("assisted")
 
     assert _body(response) == {"route": "assisted", "conflicts": ["ouroboros/loop.py"]}
 
@@ -509,13 +554,15 @@ def test_assisted_update_waits_for_the_saved_queue_restore_before_any_mutation(m
 
 
 @pytest.mark.parametrize("queue_state", ["undecided", "pre_init", "after_restore", "providerless"])
-def test_smart_apply_refuses_a_conflict_before_stopping_anything_while_the_queue_waits(monkeypatch, queue_state):
+@pytest.mark.parametrize("dirty", [0, 2])
+def test_smart_apply_refuses_a_conflict_before_stopping_anything_while_the_queue_waits(monkeypatch, queue_state, dirty):
     from ouroboros import config
     from supervisor import queue, queue_publication, queue_snapshot, update_merge
 
     monkeypatch.setattr(config, "load_settings", lambda **_: {}
                         if queue_state == "providerless" else {"OPENROUTER_API_KEY": "synthetic-key"})
-    monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **kw: _plan(kind="conflicting"))
+    monkeypatch.setattr(update_merge, "plan_managed_update_merge",
+                        lambda **kw: _plan(kind="conflicting", local_dirty_count=dirty))
     monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
     monkeypatch.setattr(update_merge, "acquire_update_lock", lambda: object())
     monkeypatch.setattr(update_merge, "release_update_lock", lambda lock: None)
@@ -528,16 +575,14 @@ def test_smart_apply_refuses_a_conflict_before_stopping_anything_while_the_queue
         monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: True)
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda *a: pytest.fail("refusal must not prepare a new door"))
     monkeypatch.setattr(control.update_progress, "begin", lambda **kw: pytest.fail("refusal is not an admitted attempt"))
-    reply = control._apply_smart_update_fenced(None, expected_base_sha=BASE, expected_target_sha=TARGET)
+    reply = _apply("assisted")
     needed = "Set up a model provider in Settings" if queue_state == "providerless" else "restored its saved task queue"
     assert reply.status_code == 409 and needed in _body(reply)["error"]
 
 
 @pytest.mark.parametrize("queue_state", ["undecided", "pre_init", "after_restore"])
-def test_a_dirty_conflict_is_stashed_and_its_clean_replan_applies_while_the_queue_waits(monkeypatch, queue_state):
-    """Only a conflict on an already clean base is refused before the stop: an unstaged edit that conflicts goes through
-    the stash, and the clean replan applies like any clean update; a conflict left after it meets the assisted refusal
-    (#5136)."""
+def test_a_clean_merge_with_dirty_edits_applies_while_the_queue_waits(monkeypatch, queue_state):
+    """Even edits that might conflict on return do not need the resolver's queue (#5136)."""
     from supervisor import queue, queue_publication, queue_snapshot
 
     if queue_state == "pre_init":
@@ -546,7 +591,7 @@ def test_a_dirty_conflict_is_stashed_and_its_clean_replan_applies_while_the_queu
         monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: False)
     else:
         monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: True)
-    dirty = _plan(kind="conflicting", local_dirty_count=2, merge_commit="", code_conflict_paths=["ouroboros/loop.py"])
+    dirty = _plan(local_dirty_count=2, local_snapshot="d" * 40, merge_commit="")
     stops = []
     _wire_smart(monkeypatch, [dirty, _plan()])
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda reason: stops.append(reason) or [])
@@ -555,15 +600,14 @@ def test_a_dirty_conflict_is_stashed_and_its_clean_replan_applies_while_the_queu
     monkeypatch.setattr(control, "_start_assisted_merge_fenced",
                         lambda *_args: pytest.fail("a clean replan never reaches the assisted lane"))
 
-    response = asyncio.run(control._apply_smart_update(_Request(), expected_base_sha=BASE, expected_target_sha=TARGET))
+    response = _apply("auto_merge")
 
     assert _body(response) == {"route": "clean", "target": TARGET} and stops == ["smart"]
 
 
-def test_a_conflict_left_after_the_clean_replan_restarts_the_pool_its_boot_spawned_before_the_first_tick(monkeypatch):
-    """The boot restored the saved queue and made its only spawn; its loop has not ticked. A dirty conflict passes the
-    early refusal and stops that pool, its clean replan still conflicts and the assisted lane refuses on the queue's
-    wait: the unwind restarts the pool exactly once, as no later boot step would (R4-06, #5136)."""
+def test_a_conflict_found_only_after_stashing_restarts_the_pool_its_boot_spawned_before_the_first_tick(monkeypatch):
+    """A late conflict (e.g. carrier resolution failed on the second pass) meets the queue wait after the stop.
+    The unwind restarts the pool exactly once, as no later boot step would (#5136)."""
     from ouroboros import config
     from supervisor import queue_publication, workers
 
@@ -575,7 +619,7 @@ def test_a_conflict_left_after_the_clean_replan_restarts_the_pool_its_boot_spawn
     spawned, stops = [], []
     monkeypatch.setattr(workers, "spawn_workers", lambda *args, **kwargs: spawned.append((args, kwargs)))
     conflict = {"kind": "conflicting", "merge_commit": "", "code_conflict_paths": ["ouroboros/loop.py"]}
-    _wire_smart(monkeypatch, [_plan(local_dirty_count=2, **conflict), _plan(**conflict)])
+    _wire_smart(monkeypatch, [_plan(local_dirty_count=2, local_snapshot="d" * 40, merge_commit=""), _plan(**conflict)])
 
     def quiesce(reason):  # the writer fence stops the pool behind a closed admission, as the real one does
         stops.append(reason)
@@ -584,7 +628,7 @@ def test_a_conflict_left_after_the_clean_replan_restarts_the_pool_its_boot_spawn
 
     monkeypatch.setattr(control, "_quiesce_repo_writers", quiesce)
 
-    response = asyncio.run(control._apply_smart_update(_Request(), expected_base_sha=BASE, expected_target_sha=TARGET))
+    response = _apply("assisted")
 
     assert response.status_code == 409 and "restored its saved task queue" in _body(response)["error"]
     assert stops == ["smart"] and len(spawned) == 1 and not workers.repo_writer_admission_closed()
@@ -801,6 +845,7 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
         "preload_owner_control_path",
         lambda: calls.append("preload") or [],
     )
+    monkeypatch.setattr(update_merge, "detect_duplicate_local_commits", lambda *_a: calls.append("compare"))
     monkeypatch.setattr(
         update_merge,
         "enqueue_assisted_resolution_task",
@@ -833,7 +878,7 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
         # The owner-control path is preloaded AFTER the resolver proof and BEFORE
         # the first destructive step writes conflict markers into the tree (#283).
         assert calls == [
-            "close_gate", f"resolver_ready:{BASE}", "preload", "rescue", "tx:materializing_assisted",
+            "close_gate", f"resolver_ready:{BASE}", "preload", "compare", "rescue", "tx:materializing_assisted",
             "materialize", "tx:assisted_resolution", "enqueue",
         ]
     else:
@@ -987,9 +1032,7 @@ def test_post_fence_sha_drift_aborts_and_respawns(monkeypatch):
 
 
 def test_late_local_changes_after_stash_abort_the_update(monkeypatch):
-    """The post-stash replan must describe a CLEAN tree: late dirt (a human
-    editing between the stash and the replan) aborts fail-closed instead of
-    riding the synthetic-snapshot path into committed history."""
+    """An edit between the stash and the replan would be at risk on checkout."""
     dirty_plan2 = _plan(local_dirty_count=2, merge_commit="")
     _wire_smart(monkeypatch, [_plan(merge_commit=""), dirty_plan2])
     calls = []

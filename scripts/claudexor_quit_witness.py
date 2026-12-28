@@ -12,13 +12,13 @@ launcher re-exec) are substituted, by counted stand-ins whose calls ``witness.js
 missing one of those names is refused before any generation starts, so the real sync never runs. Every
 other launcher function is the checkout's own. A foreign installation's engine runs throughout.
 
-In order: the settings recycle (``_request_agent_restart``) and a planned Restart must keep the
+In order: a planned Restart, the one setup asks for as well, must keep the
 engine's exact identity (ledger PID plus measured birth) and the active run; then, before Quit,
 the engine home's holders are observed by PID, birth, path and handle (Windows: Sysinternals
 ``handle.exe`` in CSV and text form, psutil beside it; macOS: ``lsof -F``; Linux: ``/proc``), and
 on Windows a rename of that home must be refused. Each source's full output is saved under
 ``--evidence-dir``. ``job-diagnostics`` records the generation's immediate Windows Job before engine
-start and the launcher's Job members around recycle, using the verification interpreter unchanged.
+start and the launcher's Job members around that Restart, using the verification interpreter unchanged.
 A holder counts only when its PID belongs to the engine identity, its path lies
 in the home and it names a handle or descriptor; anything else is ``unknown`` and fails the run.
 Then the real headless Quit runs (``_headless_signal_handler``, ``_run_headless_main``) and the
@@ -58,7 +58,7 @@ from scripts.claudexor_platform_smoke import SmokeFailure  # noqa: E402
 
 # Read-only diagnostics embedded in both children, so a base replay uses that checkout's platform ABI too.
 # A Windows venv redirector can put the executing Python in a different immediate Job from the launcher's.
-# Record both before recycle; an unknown observation never changes any lifecycle or acceptance decision.
+# Record both before the Restart; an unknown observation never changes any lifecycle or acceptance decision.
 _JOB_DIAGNOSTICS = r'''
 def job_snapshot(job=None):
     import ctypes, os, sys, time
@@ -288,12 +288,14 @@ if hasattr(launcher, "_quit"):
     launcher._quit.lifecycle = lifecycle
 lifecycle.start()
 for line in control:
-    if line.strip() == "recycle":
+    if line.startswith("restart "):  # the named generation's own planned Restart: exit 42 through the lifecycle loop
         with launcher._agent_lock:  # the Job handle cannot retire during this read
             before = job_snapshot(launcher._agent_job) if launcher._agent_job is not None else {"status": "no_job"}
-            before["managed_pid"] = getattr(launcher._agent_proc, "pid", None)
-        save_diagnostic(root, "before-recycle", before)
-        launcher._request_agent_restart()
+            leaving = launcher._agent_proc
+            before["managed_pid"] = getattr(leaving, "pid", None)
+        save_diagnostic(root, "before-restart", before)
+        (root / "control" / f"{line.split()[1]}.restart").touch()
+        leaving.wait()
         after = {"time_ns": __import__("time").time_ns(), "status": before["status"]}
         try:
             from ouroboros import platform_layer as pl
@@ -302,7 +304,7 @@ for line in control:
                  "pid_alive_now": pl.pid_is_alive(row["pid"])} for row in before.get("members", [])]
         except Exception as exc:
             after.update(status="unknown", error=f"{type(exc).__name__}: {exc}")
-        save_diagnostic(root, "after-recycle", after)
+        save_diagnostic(root, "after-restart", after)
     elif line.strip() == "stacks":  # every thread's stack, for a generation that never became ready
         with open(root / "launcher-stacks.tmp", "w", encoding="utf-8") as stacks:
             faulthandler.dump_traceback(stacks, all_threads=True)
@@ -661,16 +663,13 @@ def witness(repo, expect, quit_seconds, out, handle_exe, facts, state):
     harness = state["identities"]["owned-harness"] = harness_identity(root, identity, project, home)
     facts["harness_child"] = {"project": str(project), "tree": harness["tree"], "env": sorted(harness_env)}
     doors = facts["doors"] = {"first": {"generation": first, "engine": identity}}
-    driver.stdin.write("recycle\n")
+    driver.stdin.write(f"restart {first['pid']}\n")
     driver.stdin.flush()
-    for door in ("recycle", "planned_restart"):
-        generation = _next_generation(root, {row["generation"]["pid"] for row in doors.values()}, driver)
-        after = engine_identity(data)
-        doors[door] = {"generation": generation, "engine": after}
-        require(same_engine(identity, after) and generation["state"] == "running"
-                and generation["run_id"] == first["run_id"], f"{door}_replaced_engine_or_run", doors=doors)
-        if door == "recycle":  # the server's own planned Restart: exit 42 through the lifecycle loop
-            (root / "control" / f"{generation['pid']}.restart").touch()
+    generation = _next_generation(root, {first["pid"]}, driver)
+    after = engine_identity(data)
+    doors["planned_restart"] = {"generation": generation, "engine": after}
+    require(same_engine(identity, after) and generation["state"] == "running"
+            and generation["run_id"] == first["run_id"], "planned_restart_replaced_engine_or_run", doors=doors)
     require(len(_alive_rows(harness)) == 2, "harness_child_lost_before_quit", harness=harness)
     held = observe_holders(project, harness, out, "project-before-quit", handle_exe,
                            still=lambda: len(_alive_rows(harness)) == 2)

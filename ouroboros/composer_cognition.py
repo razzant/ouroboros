@@ -39,12 +39,14 @@ import hashlib
 import json
 import logging
 import os
-import re
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Mapping
 
+from ouroboros import room_choices
 from ouroboros.context_mode_compat import normalize_context_mode, owner_declared_low
+from ouroboros.room_choices import MAIN_REFERENCE, normalize_model_choice
+from ouroboros.room_choices import MODEL_CHOICE_KINDS, _room_choice_matches  # noqa: F401 -- existing callers
 from ouroboros.settings_scales import EFFORT_FORMAT_KEY, EFFORT_RANGE_KEYS, effort_range, normalize_subagents_mode
 
 log = logging.getLogger(__name__)
@@ -53,61 +55,6 @@ COGNITION_KEYS = ("OUROBOROS_CONTEXT_MODE", *EFFORT_RANGE_KEYS, "OUROBOROS_SUBAG
 # The Main chat's own model (a route label, blank: follows Main) and tier (blank: Default) for new work there.
 MAIN_CHAT_MODEL_KEY, MAIN_CHAT_PROCESSING_KEY = "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"
 MAIN_CHAT_RULES_KEY = "OUROBOROS_MAIN_CHAT_RULES"
-# A room follows Main (its owner's choice, and a row without one) or has one route; a reference is never a pin.
-MAIN_REFERENCE = {"kind": "main"}
-MODEL_CHOICE_KINDS = ("main", "model", "rules")
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-
-
-def normalize_model_choice(raw: Any) -> dict:
-    """The canonical room choice; ``ValueError`` names what is wrong. Empty is Main's reference.
-
-    A route is checked against the one route grammar only: the catalog suggests, it never admits, so an
-    unknown or unlisted model stays the owner's choice, and a route Settings holds for Main, however long,
-    is the same route in a room that begins on it and in the leads it gives. Locality is its own field (a
-    `` (local)`` label becomes it, except where the choice states the network lane: a network id may itself end
-    so, ``parse_model_route``); a subscription route is never local."""
-    if raw is None or raw == "":
-        return dict(MAIN_REFERENCE)
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            raise ValueError("The model choice must be a JSON object") from None
-    if not isinstance(raw, Mapping):
-        raise ValueError("The model choice must be an object with a kind")
-    kind = raw.get("kind")
-    if kind == "main":
-        return {"kind": kind}
-    if kind == "rules":
-        fallback = raw.get("fallback")
-        if isinstance(fallback, Mapping) and fallback.get("kind") == "model":
-            return {"kind": kind, "fallback": normalize_model_choice(fallback),
-                    **({"fallback_copied": True} if raw.get("fallback_copied") is True else {})}
-        return {"kind": kind, "fallback": dict(MAIN_REFERENCE)}
-    if kind != "model":
-        raise ValueError("The model choice kind must be main, model or rules")
-    from ouroboros.provider_models import parse_claudexor_model, parse_model_route
-
-    model, use_local = raw.get("model"), raw.get("use_local", False)
-    if not isinstance(model, str) or not model.strip() or _CONTROL.search(model):
-        raise ValueError("A chosen model is a route of printable characters")
-    if not isinstance(use_local, bool):
-        raise ValueError("use_local must be true or false")
-    # Only a stated network lane is passed on: on a stated local one the parser names any text local, which would
-    # skip the refusal of a local subscription below. A removed label leaves the route it labelled, read as written.
-    parts = parse_model_route(model, use_local=False if raw.get("use_local") is False else None)
-    if parts.local:
-        model, use_local = parts.model.strip(), True
-        parts = parse_model_route(model, use_local=False)
-    elif not parts.valid or not parts.model.strip():
-        raise ValueError(f"{model.strip()!r} is not a model route")
-    model = model.strip()
-    if parts.kind == "claudexor":
-        parse_claudexor_model(model)
-        if use_local:
-            raise ValueError("A subscription model never runs on the local lane")
-    return {"kind": "model", "model": model, "use_local": use_local}
 
 
 def _tolerant_choice(raw: Any, where: str) -> dict:
@@ -325,7 +272,7 @@ def saved_choice(drive_root: Any, project_id: str = "", *, project: Mapping[str,
         saved = {"model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project)}
         if saved["model_choice"]["kind"] == "model" and not model_choice_binds(project):
             saved["model_choice_copied"] = True
-        if saved["processing_choice"] and project.get("processing_choice_copied") is True:
+        if room_choices.processing_is_copy(project):
             saved["processing_choice_copied"] = True
     return {**saved, "choice_token": model_choice_token(project_id, saved["model_choice"])}
 
@@ -389,53 +336,80 @@ def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any, *, se
 
 
 def accepted_web_choices(root, chat_id, text, reply, token, attachments, shown=None):
-    """A letter's live sender keeps its model, without spending the room's pick. Still pin the recipient shown for a
-    fresh original at Send: ``work_reply.reply_media_route`` requires that same destination when delivering the words."""
+    """Bind the room choice and the original's recipient when the owner sends. A letter's author can take the words
+    without spending the room's pick; they get the original only if their addressed route matches the displayed one."""
+    from ouroboros.owner_commands import read_command
     from ouroboros.peer_letter_reply import captured
-    from ouroboros.work_reply import answered_elsewhere, letter_author_reads
+    from ouroboros.tools.vision_media_recipient import media_uploads
+    from ouroboros.work_reply import accepted_reply_attachment_route, letter_author, letter_author_reads
 
-    if answered_elsewhere(text, reply) or (token is not None and letter_author_reads(root, reply)):
-        if not captured(reply):
-            return None, None  # an ordinary work Reply uses its addressed route
-        token = None
-    from ouroboros.tools.vision_media import chosen_media_route, media_uploads
+    if read_command(text).name:  # a host command, in a Reply too, chooses neither and waits for no read below
+        return None, None
+    letter = bool(captured(reply))
+    original = media_uploads(attachments, root)
+    quoted = reply.get("work_task_id") if isinstance(reply, dict) else None
+    if not quoted and (token is not None or original) and letter_author_reads(root, reply):
+        quoted = letter_author(reply)
 
-    if not media_uploads(attachments):
-        return new_work_choice(root, chat_id, text, reply, token), None
-    from ouroboros.route_choice import live_route_scope, route_settings_view
+    if not original:
+        return (None if quoted else new_work_choice(root, chat_id, text, reply, token)), None
+    from ouroboros.route_choice import live_route_scope
 
     with live_route_scope() as read:
-        view = route_settings_view()
-        settings = view[0] if view and view[0] else None
-        assigned = new_work_choice(root, chat_id, text, reply, token, settings=settings)
-        if view is None:
-            return assigned, None  # no current route was confirmed from an unreadable Settings document
-        try:
-            saved = assigned or _room_saved_choice(root, chat_id, settings=settings)
-            if saved["model_choice"]["kind"] == "rules":
-                return assigned, {"none": "no model was picked by name in the chat; pick one to send the original"}
-            return assigned, _as_shown(chosen_media_route(saved["model_choice"], read=read), shown)
-        except (OSError, ValueError, RuntimeError):
-            return assigned, None  # unavailable route means no native original, not a lost message
+        if quoted:
+            pin = accepted_reply_attachment_route(root, quoted, attachments, reply=reply)
+            if letter and pin and pin.get("key"):
+                room_pin = _as_shown(accepted_room_attachment_route(root, chat_id, read=read), shown) or {}
+                if (pin["model"], pin["key"]) != (room_pin.get("model"), room_pin.get("key")):
+                    pin = {"task_id": pin["task_id"], "none":
+                           "the letter's author could not be confirmed as the recipient shown at Send"}
+            return None, pin
+        assigned = new_work_choice(root, chat_id, text, reply, token, settings=_route_settings())
+        return assigned, _as_shown(accepted_room_attachment_route(root, chat_id, assigned=assigned, read=read), shown)
+
+
+def _route_settings():
+    from ouroboros.route_choice import route_settings_view
+
+    view = route_settings_view()
+    return view[0] if view is not None else None
+
+
+def accepted_room_attachment_route(root, chat_id, *, assigned=None, read=None):
+    """Recipient in an owner ingress's live settings scope. The door proves which room it accepts for. Under the owner's
+    model rules nobody is named: their plugin may choose the work's lead, never who gets an original."""
+    from ouroboros.tools.vision_media_recipient import chosen_media_route
+
+    if (settings := _route_settings()) is None:
+        return None  # no current route was confirmed from an unreadable Settings document
+    try:
+        saved = assigned or _room_saved_choice(root, chat_id, settings=settings)
+        if saved["model_choice"]["kind"] == "rules":
+            return {"none": "no model was picked by name in the chat; pick one to send the original"}
+        return chosen_media_route(saved["model_choice"], read=read)
+    except (OSError, ValueError, RuntimeError):
+        return None  # unavailable recipient means no native original, not a lost message
 
 
 def _as_shown(pin, shown):
-    """``pin`` when the window showed its model and that model's recipient at Send, else why the original is
-    withheld. The recipient is the host's opaque word for the destination (``vision_media.media_recipient_witness``,
-    published in ``/api/state``): the same model name on another endpoint, key or account is another recipient."""
-    if not isinstance(pin, dict) or not pin.get("model"):
-        return pin
-    from ouroboros.tools.vision_media import media_recipient_witness
+    """``pin`` when the window showed its model and that model's recipient at Send, else why the original is withheld:
+    another one, or none. The recipient is the host's opaque word for one destination (``/api/state``,
+    ``vision_media_recipient.recipient_witnesses``): the same model name on another endpoint, key or account, or sent as
+    another role (Main's, or a chosen model's lead on Auto, read from the room's choice now), is another recipient."""
+    from ouroboros.tools.vision_media_recipient import media_recipient_witness
 
-    said = str(shown.get("model") or "") if isinstance(shown, dict) and shown.get("use_local") is not True else ""
+    shown = shown if isinstance(shown, dict) else {}
+    said = "a local model" if shown.get("use_local") is True else str(shown.get("model") or "")
+    if not isinstance(pin, dict) or not pin.get("model"):  # the rules, our own lane or nothing confirmed
+        if isinstance(pin, dict) and pin.get("none") or not shown.get("witness"):
+            return pin
+        return {"none": f"the window showed {said or 'a recipient'} when it was sent, and the room's own could not be confirmed"}
     if said != pin["model"]:
-        return {"none": (f"the window showed {said or 'no model'} when it was sent, and the room's model is now "
-                         f"{pin['model']}")}
-    witness = str(shown.get("witness") or "")
-    if witness and witness == media_recipient_witness(pin):
+        return {"none": f"the window showed {said or 'no model'} when it was sent, and the room's model is now {pin['model']}"}
+    if (witness := str(shown.get("witness") or "")) and witness == media_recipient_witness(pin):
         return pin
-    return {"none": (f"the connection of {said} the window showed when it was sent was "
-                     f"{'not confirmed' if not witness else 'another'} (endpoint, key or account)")}
+    return {"none": f"the connection of {said} the window showed when it was sent was "
+                    f"{'another' if witness else 'not confirmed'} (endpoint, key or account)"}
 
 
 def read_room(drive_root: Any, project_id: str = "", *, unregistered: bool = False) -> Mapping[str, Any] | None:
@@ -474,20 +448,22 @@ def _update_room(drive_root: Any, project_id: str, change) -> Any:
     return answer
 
 
-def _apply_project_model_choice(project: dict, current: dict) -> tuple[dict, dict, str, bool]:
-    from ouroboros.remote_recipients import judge_room_choice
+def _apply_project_model_choice(project: dict, previous: dict, current: dict) -> tuple[dict, dict, str, bool]:
+    """Apply a choice whose recipient was checked on this locked row."""
+    from ouroboros.remote_recipients import current_answer
 
-    previous = project_model_choice(project)
+    if (current_answer() or {}).get("media_scope"):  # the saved model's audio, PDF and video alone: no choice was made
+        return previous, previous, project_processing_choice(project), room_choices.processing_is_copy(project)
+    room_choices.advance_generation(project)
     if current["kind"] == "rules":
         current = {"kind": "rules", "fallback": ordinary_model_choice(previous),
                    **({"fallback_copied": True} if project.get("model_choice_copied") is True
                       or previous.get("fallback_copied") is True else {})}
-    else:
-        judge_room_choice(project, current)  # refuses before anything changes
-    project.pop("model_choice_copied", None)  # every write here is a choice made for this room
-    if current != previous and project.pop("processing_choice_copied", None) is True:
-        # A tier copied once from Main drops when the room rejoins Main or moves to another model.
-        project.pop("processing_choice", None)
+    project.pop("model_choice_copied", None)  # every other write here is a choice made for this room
+    if current != previous:
+        if room_choices.processing_is_copy(project):
+            project.pop("processing_choice")
+        project.pop("processing_choice_copied", None)
     if "rules" in (previous["kind"], current["kind"]) and _project_saved_tier(project) == "ultrafast":
         # No recipient is bound by the rules. A legacy tier left on a ruled room must not come back on exit either.
         project.pop("processing_choice", None)
@@ -496,15 +472,22 @@ def _apply_project_model_choice(project: dict, current: dict) -> tuple[dict, dic
         project.pop("model_choice", None)
     else:
         project["model_choice"] = current
-    return previous, current, project_processing_choice(project), project.get("processing_choice_copied") is True
+    return previous, current, project_processing_choice(project), room_choices.processing_is_copy(project)
 
 
 def update_project_model_choice_with_processing(drive_root: Any, project_id: str,
                                                 choice: Mapping[str, Any]) -> tuple[dict, dict, str, bool]:
     """Save this room's model choice and return ``(previous, current, processing_choice, processing_choice_copied)``
     from the same registry write lock, avoiding a second read after commit."""
+    from ouroboros.remote_recipients import judge_room_choice, room_choice_engines
+
     current = normalize_model_choice(choice)
-    return _update_room(drive_root, project_id, lambda project: _apply_project_model_choice(project, current))
+    known = room_choice_engines(current)
+
+    def change(project):
+        judge_room_choice(project, current, known=known)
+        return _apply_project_model_choice(project, project_model_choice(project), current)
+    return _update_room(drive_root, project_id, change)
 
 
 def update_project_model_choice(drive_root: Any, project_id: str, choice: Mapping[str, Any]) -> tuple[dict, dict]:
@@ -516,215 +499,147 @@ def update_project_model_choice(drive_root: Any, project_id: str, choice: Mappin
     return previous, current
 
 
-def _room_choice_matches(previous: Mapping[str, Any], match_model: str) -> bool:
-    """Whether a concrete ``kind == 'model'`` room choice matches ``match_model`` (exact route or lane/connection prefix).
+def _batch_registry(drive_root: Any) -> dict:
+    """Check the registry and preserve every unrelated field, including legacy rows without defaults."""
+    from ouroboros.project_admission import _strict_admission_snapshot
 
-    Never matches ``{"kind": "main"}`` rooms so batch filters cannot silently detach rooms following Main.
-    Local-lane rooms match only ``local``/``local::`` or exact ``<model> (local)`` filters.
-    """
-    if previous.get("kind") != "model":
-        return False
-    needle = str(match_model or "").strip()
-    if not needle:
-        return True
-    model = str(previous.get("model") or "").strip()
-    use_local = bool(previous.get("use_local"))
-    low_needle = needle.lower()
-    if low_needle in ("local", "local::"):
-        return use_local or model.lower().startswith("local::") or model.endswith(" (local)")
-    if use_local:
-        if low_needle.startswith("local::"):
-            rest = needle.split("::", 1)[1].strip()
-            return bool(rest) and (model == rest or model.startswith(rest) if rest.endswith("/") else model == rest or model.startswith(rest + "/"))
-        return needle == f"{model} (local)"
-    if model == needle:
-        return True
-    from ouroboros.provider_connections import PROVIDER_KINDS
-    from ouroboros.provider_models import parse_model_route
-
-    parsed = parse_model_route(model, use_local=False)
-    if not parsed.valid:
-        return False
-    # Normalize "<kind>@default" / "<kind>@default::..." to built-in default connection filters.
-    norm_needle = needle
-    default_only = False
-    if "@" in norm_needle:
-        head, tail = norm_needle.split("@", 1)
-        if head.lower() in PROVIDER_KINDS:
-            if tail.lower() == "default":
-                norm_needle, default_only = head.lower(), True
-            elif tail.lower().startswith("default::"):
-                norm_needle, default_only = f"{head.lower()}::{tail.split('::', 1)[1]}", True
-    low_norm = norm_needle.lower()
-    if "::" not in norm_needle and "/" not in norm_needle and "@" not in norm_needle:
-        return parsed.kind == low_norm and (not default_only or not parsed.connection)
-    if low_norm.endswith("::"):
-        prefix_head = norm_needle[:-2]
-        if "@" in prefix_head:
-            k, c = prefix_head.split("@", 1)
-            return parsed.kind == k.lower() and parsed.connection == c
-        return parsed.kind == prefix_head.lower() and not parsed.connection
-    if "@" in norm_needle and "::" not in norm_needle:
-        k, c = norm_needle.split("@", 1)
-        return parsed.kind == k.lower() and parsed.connection == c
-    if "::" in norm_needle:
-        head, rest = norm_needle.split("::", 1)
-        rest = rest.strip()
-        if "@" in head:
-            k, c = head.split("@", 1)
-            if parsed.kind != k.lower() or parsed.connection != c:
-                return False
-        else:
-            if parsed.kind != head.lower() or parsed.connection:
-                return False
-        if not rest:
-            return True
-        if rest.endswith(("/", "=", ":")):
-            return parsed.model.startswith(rest)
-        return parsed.model == rest or parsed.model.startswith(rest + "/") or parsed.model.startswith(rest + "=")
-    # Bare route or prefix (default OpenRouter storage e.g. "anthropic/claude-opus-5.5" or "anthropic/").
-    if parsed.kind == "openrouter" and not parsed.connection:
-        if norm_needle.endswith("/"):
-            return parsed.model.startswith(norm_needle)
-        return parsed.model == norm_needle or parsed.model.startswith(norm_needle + "/")
-    return False
+    try:
+        return _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=True, preserve_raw=True)[0]
+    except (OSError, ValueError) as exc:
+        raise room_choices.UnreadableRoomChoices("Cannot read the Project registry.") from exc
 
 
-def _choice_label(choice: Mapping[str, Any]) -> str:
-    if choice.get("kind") == "rules":
-        return "rules"
-    if choice.get("kind") != "model":
-        return "main"
-    model = str(choice.get("model") or "").strip()
-    return f"{model} (local)" if choice.get("use_local") else model
+def update_projects_model_choice(drive_root: Any, project_ids: Any, choice: Mapping[str, Any], *,
+                                 match_model: str = "") -> dict:
+    """Choose for open active rooms, validating the full selection and every consent before applying it.
 
-
-def update_projects_model_choice(
-    drive_root: Any,
-    project_ids: Any,
-    choice: Mapping[str, Any],
-    *,
-    match_model: str = "",
-) -> dict:
-    """Atomically update multiple active rooms' ``model_choice`` under a single registry write lock.
-
-    ``project_ids`` is ``"*"`` (every ``PROJECT_ACTIVE`` room; archived/closed rows skipped and counted)
-    or a non-empty list of explicit active room ids (missing/inactive ids raise ``ValueError``).
-    When ``match_model`` is non-empty, only rooms with concrete ``kind == "model"`` matching it are
-    updated; rooms following Main (``kind == "main"``) are never detached and are counted in
-    ``following_main_skipped_count``. Runs ``judge_room_choice`` on every matched row before mutating
-    any row (all-or-nothing).
+    A same-model choice can still turn a starting copy into an explicit binding. Keep the original counts
+    by model, and the exact prior facts of every changed binding (including a lost tier seed) by room.
     """
     from ouroboros import projects_registry as registry
-    from ouroboros.remote_recipients import judge_room_choice
+    from ouroboros.remote_recipients import judge_room_choice, room_choice_engines
 
     current = normalize_model_choice(choice)
     if current["kind"] == "rules":
         raise ValueError("Choose Rules separately for each room.")
     match_clean = str(match_model or "").strip()
-    wildcard = project_ids == "*"
-    explicit_ids: list[str] = []
-    if not wildcard:
-        if not isinstance(project_ids, (list, tuple)) or not project_ids:
-            raise ValueError("project_id must be a room id, a non-empty list of room ids, or '*'.")
-        seen: set[str] = set()
-        for raw in project_ids:
-            if not isinstance(raw, str) or not raw.strip():
-                raise ValueError("Each project_id entry must be a non-empty string.")
-            pid = raw.strip()
-            if pid not in seen:
-                seen.add(pid)
-                explicit_ids.append(pid)
-
+    known = room_choice_engines(current)
     with registry._file_write_lock(registry._registry_path(drive_root)):
-        data = registry._load(drive_root, strict=True)
-        rows = data.get("projects") or []
-        archived_skipped = 0
-        if wildcard:
-            candidates = []
-            for row in rows:
-                if row.get("lifecycle") == registry.PROJECT_ACTIVE:
-                    candidates.append(row)
-                else:
-                    archived_skipped += 1
-        else:
-            active_by_id = {
-                row["id"]: row for row in rows
-                if isinstance(row, dict) and row.get("id") and row.get("lifecycle") == registry.PROJECT_ACTIVE
-            }
-            missing = [pid for pid in explicit_ids if pid not in active_by_id]
-            if missing:
-                raise ValueError(f"Project {missing[0]!r} is unavailable")
-            candidates = [active_by_id[pid] for pid in explicit_ids]
+        data = _batch_registry(drive_root)
+        matched, skipped = room_choices.select(data["projects"], project_ids, match_clean)
+        for project, _ in matched:
+            judge_room_choice(project, current, known=known)
 
-        following_main_skipped = 0
-        matched: list[dict] = []
-        for project in candidates:
-            prev = project_model_choice(project)
-            if match_clean:
-                if prev.get("kind") != "model":
-                    following_main_skipped += 1
-                    continue
-                if not _room_choice_matches(prev, match_clean):
-                    continue
-            matched.append(project)
-
-        # All-or-nothing recipient/consent check BEFORE mutating any room.
-        for project in matched:
-            judge_room_choice(project, current)
-
-        updated_count = 0
-        unchanged_count = 0
-        copied_cleared_count = 0
-        previous_counts: dict[str, int] = {}
-        sample_ids: list[str] = []
-        for project in matched:
-            copied_before = "model_choice_copied" in project
-            previous, saved, _, _ = _apply_project_model_choice(project, current)
-            if copied_before and "model_choice_copied" not in project:
-                copied_cleared_count += 1
-            if previous == saved:
-                unchanged_count += 1
-            else:
-                updated_count += 1
-                lbl = _choice_label(previous)
-                previous_counts[lbl] = previous_counts.get(lbl, 0) + 1
+        updated = claimed = 0
+        previous_counts, before, sample_ids = {}, {}, []
+        for project, saved in matched:
+            previous = saved["model_choice"]
+            if previous == current and not saved["model_choice_copied"]:
+                continue
+            _apply_project_model_choice(project, previous, current)
+            room_choices.group(before, project["id"], **saved)
+            claimed += saved["model_choice_copied"]
+            if previous != current:
+                updated += 1
+                label = room_choices.choice_label(previous)
+                previous_counts[label] = previous_counts.get(label, 0) + 1
                 if len(sample_ids) < 20:
-                    sample_ids.append(str(project.get("id") or ""))
-        if updated_count > 0 or copied_cleared_count > 0:
+                    sample_ids.append(project["id"])
+        if before:
             registry._save(drive_root, data)
 
-    return {
-        "ok": True,
-        "scope": "room",
-        "model_choice": current,
-        "updated_count": updated_count,
-        "unchanged_count": unchanged_count,
-        "archived_skipped_count": archived_skipped,
-        "following_main_skipped_count": following_main_skipped,
-        "previous_counts": previous_counts,
-        "sample_project_ids": sample_ids,
-        **({"match_model": match_clean} if match_clean else {}),
-    }
+    return {"ok": True, "scope": "room", "model_choice": current, **skipped,
+            "updated_count": updated, "unchanged_count": len(matched) - updated,
+            "copied_cleared_count": claimed, "before": list(before.values()),
+            "previous_counts": previous_counts, "sample_project_ids": sample_ids,
+            **({"match_model": match_clean} if match_clean else {})}
+
+
+def _apply_project_processing_choice(project: dict, tier: str, *, copied: bool = False) -> tuple[str, str]:
+    """One room tier transition. A personal re-selection counts even when the displayed tier stays."""
+    if tier == "ultrafast" and project_model_choice(project)["kind"] == "rules":
+        raise ChatRouteUnconfirmed(RULES_ULTRAFAST_REFUSAL)
+    previous = project_processing_choice(project)
+    room_choices.advance_generation(project)
+    project.pop("processing_choice_copied", None)
+    if tier:
+        project.pop("processing_choice_cleared", None)
+        project["processing_choice"] = tier
+        if copied:
+            project["processing_choice_copied"] = True
+    else:
+        project.pop("processing_choice", None)
+        project["processing_choice_cleared"] = True  # even a later first migration must respect Default
+    return previous, tier
 
 
 def update_project_processing_choice(drive_root: Any, project_id: str, tier: Any) -> tuple[str, str]:
-    """Save just this room's processing tier (``""``: Default); its model choice stays."""
+    """Save just this room's processing tier ("" means Default)."""
     from ouroboros.model_slots import normalize_call_tier
 
     current = normalize_call_tier(tier)
+    return _update_room(drive_root, project_id, lambda row: _apply_project_processing_choice(row, current))
 
-    def change(project: dict) -> tuple[str, str]:
-        if current == "ultrafast" and project_model_choice(project)["kind"] == "rules":
-            raise ChatRouteUnconfirmed(RULES_ULTRAFAST_REFUSAL)
-        previous = project_processing_choice(project)
-        project.pop("processing_choice_copied", None)
-        if current:
-            project["processing_choice"] = current
-        else:
-            project.pop("processing_choice", None)
-        return previous, current
-    return _update_room(drive_root, project_id, change)
+
+def project_processing_batch(drive_root: Any, body: dict, *, profile_scope: str) -> dict:
+    """Read or conditionally change room tiers. Only a targeted restore can write a closed room.
+
+    A set is all-or-nothing. Restore returns conflicts individually so one personal change cannot
+    prevent other rooms getting their earlier choices back. No read or unmodified batch publishes.
+    """
+    from ouroboros import projects_registry as registry
+    from ouroboros.settings_integrity import guard_settings_snapshot_mutation
+
+    if not isinstance(profile_scope, str) or not profile_scope.strip():
+        raise room_choices.RoomProfileChanged("The server could not confirm the data profile.")
+    action = body["action"]
+    if action not in ("read", "set", "restore") or {"project_id", "scope", "confirmed", "if_unchanged",
+                                                    "recipient_confirmation"} & body.keys():
+        raise ValueError("Use read, set or restore with Project rooms only.")
+    groups = {}
+    if action == "read":
+        if "project_ids" not in body or "rooms" in body or "processing" in body:
+            raise ValueError("Read needs project_ids and optionally match_model.")
+        data = _batch_registry(drive_root)
+        matched, skipped = room_choices.select(data["projects"], body["project_ids"],
+                                                body.get("match_model", "").strip(), read=True)
+        for row, state in matched:
+            room_choices.group(groups, row["id"], profile_scope=profile_scope, expected=state, closed="closed" in row)
+        return {"ok": True, "rooms": list(groups.values()), **skipped}
+
+    targets = room_choices.processing_targets(body, profile_scope)
+    guard_settings_snapshot_mutation()
+    with registry._file_write_lock(registry._registry_path(drive_root)):
+        data = _batch_registry(drive_root)
+        by_id = {row["id"]: row for row in data["projects"]}
+        conflicts, changes, unchanged = [], [], 0
+        for pid, (expected, tier, copied) in targets.items():
+            project = by_id.get(pid)
+            if project is None or not room_choices.active(project):
+                conflicts.append({"project_id": pid, "reason": "unavailable"})
+            elif action != "restore" and "closed" in project:
+                conflicts.append({"project_id": pid, "reason": "closed"})
+            elif room_choices.saved_snapshot(project) != expected:
+                conflicts.append({"project_id": pid, "reason": "changed"})
+            elif expected["processing_choice"] == "ultrafast":
+                conflicts.append({"project_id": pid, "reason": "ultrafast"})
+            # A room on Rules or Follow Main may switch to a model before the old tier migrates.
+            elif ((expected["processing_choice"], expected["processing_choice_copied"]) != (tier, copied)
+                  or (action == "set" and not tier and not project.get("processing_choice_cleared"))):
+                changes.append((project, expected, tier, copied))
+            else:
+                unchanged += 1
+        if conflicts and action == "set":
+            changes.clear()
+        for project, expected, tier, copied in changes:
+            previous = {key: expected[key] for key in ("processing_choice", "processing_choice_copied")}
+            _apply_project_processing_choice(project, tier, copied=copied)
+            room_choices.group(groups, project["id"], profile_scope=profile_scope,
+                               expected=room_choices.snapshot(project), previous=previous)
+        if changes:
+            registry._save(drive_root, data)
+    return {"ok": not conflicts, "updated_count": len(changes), "unchanged_count": unchanged,
+            "conflicts": conflicts, "rooms": list(groups.values())}
 
 
 def cognition_from_settings(settings: Mapping[str, Any]) -> dict:
@@ -811,7 +726,7 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
     """One-time upgrade migration for retired ``OUROBOROS_PROCESSING_PREFERENCE`` on concrete Project rooms.
 
     Copies a valid non-empty legacy global tier onto active concrete Project rooms whose ``processing_choice`` is
-    blank, guarded by ``state/migrations.json`` so it runs at most once per install and never overwrites later edits.
+    blank and has never been explicitly cleared. Model edits share the choice generation but do not choose a tier.
     Leaves the watermark unstamped when targeting another data root or when settings/registry cannot be read cleanly,
     and preserves a pending tier in ``state/migrations.json`` if primary ``projects.json`` recovery is still in flight.
     """
@@ -839,17 +754,15 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
         marks = watermarks(drive_root)
         if marks.get("retired_global_processing_rooms_v1"):
             return 0
+    saved = raw_settings.get(PROCESSING_PREFERENCE_KEY) if isinstance(raw_settings, Mapping) else None
     legacy = ""
-    if isinstance(raw_settings, Mapping) and PROCESSING_PREFERENCE_KEY in raw_settings:
+    for value in (saved, marks.get("retired_global_processing_rooms_pending")):
         try:
-            legacy = normalize_processing_preference(raw_settings.get(PROCESSING_PREFERENCE_KEY))
+            legacy = normalize_processing_preference(value)
         except ValueError:
-            legacy = ""
-    if not legacy and marks.get("retired_global_processing_rooms_pending"):
-        try:
-            legacy = normalize_processing_preference(marks.get("retired_global_processing_rooms_pending"))
-        except ValueError:
-            legacy = ""
+            continue
+        if legacy:
+            break
     migrated = 0
     path = registry._registry_path(drive_root)
     if legacy:
@@ -862,10 +775,11 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
             with registry._file_write_lock(path):
                 data = registry._load(drive_root, strict=True, project_id="")
                 for row in data["projects"]:
-                    if ((row.get("lifecycle") or registry.PROJECT_ACTIVE) == registry.PROJECT_ACTIVE
-                            and project_model_choice(row)["kind"] == "model"
-                            and not project_processing_choice(row)):
+                    if (room_choices.active(row) and row.get("processing_choice", "") == ""
+                            and room_choices.saved_snapshot(row)["model_choice"]["kind"] == "model"
+                            and not row.get("processing_choice_cleared")):
                         row["processing_choice"] = legacy
+                        row.pop("processing_choice_copied", None)
                         migrated += 1
                 if migrated:
                     registry._save(drive_root, data)

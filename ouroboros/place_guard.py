@@ -132,6 +132,7 @@ def _call_destinations(ctx: Any, name: str, args: Mapping[str, Any], ext_tool: A
     targets = target_values(effect, args)
     touches, problem = touched_addresses(effect, args)
     call = _CallReach(effect, targets, touches, problem=effect.problem or problem)
+    records = (witnesses or {}).get("records")
     connector, root = connector_of(name, ext_tool), _drive_root(ctx)
     if call.problem or not connector or root is None:
         return call
@@ -141,7 +142,8 @@ def _call_destinations(ctx: Any, name: str, args: Mapping[str, Any], ext_tool: A
     owner = owner_bot_of(root, connector)
     fence = {"owner_bot": owner} if owner else {}
     try:
-        call.siblings = places.places_of_connector(root, connector)
+        call.siblings = ([p for p in records.places.values() if p.connector == connector] if records is not None
+                         else places.places_of_connector(root, connector))
     except places.PlaceError as exc:
         # An unreadable place store never blocks skills that connect no place; a
         # connector's writes wait for the repair (``dispatch_refusal`` names it).
@@ -154,11 +156,10 @@ def _call_destinations(ctx: Any, name: str, args: Mapping[str, Any], ext_tool: A
         return call
     destinations = _target_destinations(effect, targets, pairs, args)
     call.attributable = bool(destinations)
-    lookup = places.place_for_target if witnesses is None else partial(
-        places.place_for_target, snapshot=call.siblings, witnesses=witnesses)
+    lookup = partial(places.witnessed_target, call.siblings, witnesses) if witnesses is not None else None
+    target = partial(lookup, effect=effect.effect) if lookup else partial(places.place_for_target, root, connector=connector)
     for via, destination in destinations or [("target", targets)]:
-        place, known = lookup(root, connector=connector, targets=destination,
-                              conversation=effect.conversation, thread=effect.thread, **fence)
+        place, known = target(targets=destination, conversation=effect.conversation, thread=effect.thread, **fence)
         call.attributable = call.attributable and known
         if place is not None:
             account = _call_account(ctx, place, *(destination if via == "account" else targets).get("account_id", [])[:1])
@@ -204,12 +205,13 @@ def _reach_addresses(call: _CallReach, root: Any, connector: str, ctx: Any, prov
     from ouroboros.telegram_owner_bot import owner_bot_of
     owner = owner_bot_of(root, connector) if owner_bot is None and call.touches else owner_bot or ""
     fence = {"owner_bot": owner} if owner else {}
-    for address in call.touches:
+    for index, address in enumerate(call.touches):
         target = {"conversation_id": [address.conversation], **({"account_id": [address.account]} if address.account
                                                                 else {}),
                   **({"thread_id": [address.thread]} if address.thread else {})}
-        place, known = (lookup or places.place_for_target)(root, connector=connector, targets=target,
-            conversation="conversation_id", thread="thread_id", provider=provider, match=address.match, **fence)
+        resolve = partial(lookup, effect=address.effect, touch=index) if lookup else partial(
+            places.place_for_target, root, connector=connector, provider=provider)
+        place, known = resolve(targets=target, conversation="conversation_id", thread="thread_id", match=address.match, **fence)
         if address.effect != EFFECT_READ:
             call.attributable = call.attributable and known
         if place is not None:
@@ -219,7 +221,7 @@ def _reach_addresses(call: _CallReach, root: Any, connector: str, ctx: Any, prov
                                                                           address.thread)] if address.effect == call.effect.effect else [])
 
 
-def _reply_addresses(call: _CallReach, ctx: Any, args: Mapping[str, Any], root: Any, place: Any) -> str:
+def _reply_addresses(call: _CallReach, ctx: Any, args: Mapping[str, Any], root: Any, place: Any, available, witnesses) -> str:
     """The automatic final's further addresses: its selected anchor's literal ``message.reply_targets``, which the
     reply's subject carries as ``reply_anchor``, each met by its own match in the reply's verified route
     (``_reply_route``); why they cannot be read, else ``""``. A subject without them adds none (the legacy boundary)."""
@@ -236,7 +238,9 @@ def _reply_addresses(call: _CallReach, ctx: Any, args: Mapping[str, Any], root: 
         return str(exc)
     provider, account = _reply_route(place, args.get("destination"))
     call.touches = _reply_touches(entries, account)
-    _reach_addresses(call, root, place.connector, ctx, provider, as_routed=True)
+    lookup = partial(places.witnessed_target, [p for p in available if p.connector == place.connector
+                     and p.provider == provider], witnesses) if witnesses is not None else None
+    _reach_addresses(call, root, place.connector, ctx, provider, as_routed=True, lookup=lookup)
     return ""
 
 
@@ -418,16 +422,21 @@ def destination_line(label: str, entries: list[Mapping[str, Any]], tag: str = "[
 
     def standing(entry: Mapping[str, Any]) -> str:
         # My human's words through a placement I made still restrict; their consent needs their own placement.
+        if entry.get("candidate") and entry["author"] in places.OWNER_VOICE:
+            return " (a possible destination's restrictions only)"
         if entry["standing_delegation"]:
             return ""
         if entry["author"] in places.OWNER_VOICE:
             return " (they still restrict here; consent needs your human's placement)"
         return " (context, not your human's choice for this place)"
     notes = [json.dumps(entry["text"], ensure_ascii=False) for entry in entries
-             if "circle" not in entry and entry["standing_delegation"]]
+             if "circle" not in entry and (entry["standing_delegation"] or
+                                           entry.get("candidate") and entry["author"] in places.OWNER_VOICE)]
     circles = [f"; its circle {json.dumps(entry['circle'], ensure_ascii=False)}'s words, by {who(entry['author'])}, "
                f"placed there by {who(entry['placed_by'])}" + standing(entry)
                + f": {json.dumps(entry['text'], ensure_ascii=False)}" for entry in entries if "circle" in entry]
+    if any(entry.get("standing_only_for_place_rows") for entry in entries):
+        tag = "[DESTINATION · consent applies only to the confirmed routes]"
     return f"{tag} {label}: your human's notes for this place: " + ("; ".join(notes) or "none") + "".join(circles)
 
 
@@ -483,7 +492,7 @@ def this_turn_sends(ctx: Any, conversation_key: str) -> dict[str, Any]:
 
 
 def place_evidence(ctx: Any, place: dict[str, Any], place_ids: set[str], tool: str,
-                   args: Mapping[str, Any]) -> list[dict[str, Any]]:
+                   args: Mapping[str, Any], *, records=None) -> list[dict[str, Any]]:
     """Each named place's guidance for the Safety bundle, read now from one snapshot (``authored_notes``); the bundle's
     own place gets its current label and state, and a named place that is my human's linked Ouroboros its facts
     (``place["linked_ouroboros"]``: stored choices and what is in effect, ``peer_links.peer_facts_line``). The place
@@ -501,7 +510,7 @@ def place_evidence(ctx: Any, place: dict[str, Any], place_ids: set[str], tool: s
     circle_id = str(args.get("circle_id") or "") if tool == "configure_presence" else ""
     if not place_ids and not circle_id:
         return []
-    records, notes = places.place_records(canonical_data_root(ctx)), []
+    records, notes = records or places.place_records(canonical_data_root(ctx)), []
     if "owner_dm" in place:
         condition = owner_dm_condition(ctx)
         delivery = condition["delivery_place"] if condition else {}
@@ -519,12 +528,23 @@ def place_evidence(ctx: Any, place: dict[str, Any], place_ids: set[str], tool: s
     if place_ids and source and (source in linked or place_ids & linked):
         place_ids = {*place_ids, source}  # a link at one end: where the request came from is read beside it
     stated = occasion_place(_metadata(ctx))  # the occasion states its own link's facts (``letter_evidence``)
+    possible = {row["place_id"]: [] for row in place.get("places", ()) if row.get("candidate")}
+    for i, row in enumerate(place.get("places", ())):
+        if row.get("place_id") in possible and not row.get("candidate"):
+            possible[row["place_id"]].append(i)
     for record in records.places.values():
         if record.place_id not in place_ids:
             continue
         if record.place_id == place.get("place_id"):
             place.update(place_label=record.label, place_state=record.state)
-        notes.extend(authored_notes(records, record))
+        entries = authored_notes(records, record)
+        if record.place_id in possible:
+            for entry in entries:
+                if bound := possible[record.place_id]:
+                    entry["standing_only_for_place_rows"] = bound
+                else:
+                    entry.update(standing_delegation=False, candidate=True)
+        notes.extend(entries)
         if record.place_id in linked and record.place_id != stated:
             # Words or work for my human's linked Ouroboros leave for another installation: its facts ride beside
             # its notes, so "mine" is read as who it is, never as consent to what is sent there.
@@ -543,20 +563,15 @@ def place_evidence(ctx: Any, place: dict[str, Any], place_ids: set[str], tool: s
 
 def call_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: Any = None,
                      is_mcp: bool = False, routes: bool = False, witnesses=None) -> dict[str, Any]:
-    """Host facts about where a call lands, for the Supervisor's bundle.
-
-    ``{"effect", "declared", "targets": {arg: [values]}, "attributable", "places": [{"place_id",
-    "place_label", "place_state", "conversation_id" and "thread_id" (its own, if any), "account_id" (the account the
-    call acts with there, if known), "conversation_key", ...}]}``; ``{}`` when no place is involved. A call with group addresses also carries ``touches`` (each exact address with its effect,
-    argument, ``match`` when exact, and the place it reached), and a grouped call's rows their ``effects`` and ``via``;
-    its ``conversation_keys`` name only where the call's own effect lands; ``routes=True`` adds them unencoded.
-    An automatic final's retained destination owns its key and sending account; a blank account has no known sending
-    identity; a letter to a linked Ouroboros lands in its ``place_id``'s own conversation (``_ADDRESSED_WORDS``). The
-    place's scope and notes remain its own. Calls without a destination keep the legacy scope inference. The automatic
-    final's further addresses (its anchor's ``message.reply_targets``, carried in the reply's subject) are such ``write``
-    groups. A call whose addresses cannot be read carries ``problem`` and no place.
-    A place's notes are standing delegation: the bundle carries them once, beside the owner's rules.
+    """The call's declared targets, the places it reaches, and each group's address and effect in ``touches``.
+    Only the call's own effect contributes conversation keys. Safety sees their typed routes and whether all
+    writes are attributable even if an auxiliary read is uncertain. Candidate notes only restrict.
+    An automatic final takes its key and sender from its retained destination (blank means unknown), its write
+    groups from the anchor's reply_targets. Letters and legacy replies take the place's own scope.
+    Unreadable addresses yield ``problem`` and no place.
     """
+    if routes and witnesses is None:
+        witnesses = {}
     try:
         call = _call_destinations(ctx, name, args, ext_tool, is_mcp, witnesses=witnesses)
     except _PlacesUnreadable as exc:
@@ -575,7 +590,9 @@ def call_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: 
         targets = target_values(effect, destination if routed_reply else args)
         root = _drive_root(ctx)
         call.reaches = {}
-        for place in places.load_places(root) if root else []:
+        records = (witnesses or {}).get("records")
+        available = records.places.values() if records is not None else places.load_places(root) if root else []
+        for place in available:
             if place.place_id == args.get("place_id"):
                 if routed_reply:
                     provider, account = _reply_route(place, destination)
@@ -585,28 +602,34 @@ def call_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: 
                     account = _call_account(ctx, place, next(iter(targets.get("account_id", [])), ""))
                     found = _conversation_routes(place, effect, targets, account_id=account)
                 call.reach(place, EFFECT_MESSAGE, "target", account, found)
-                if problem := _reply_addresses(call, ctx, args, root, place):
+                if problem := _reply_addresses(call, ctx, args, root, place, available, witnesses):
                     return {"effect": EFFECT_MESSAGE, "declared": False, "targets": {}, "attributable": False,
                             "places": [], "problem": problem}
     if not call.reaches and not call.siblings and not call.touches:
         return {}
-    rows = []
+    if witnesses is not None:
+        witnesses["effect"] = effect
+    possible = (witnesses or {}).get("possible", {})
+    rows, accounts = list(possible.values()), (witnesses or {}).get("accounts")
     for reach in call.reaches.values():
         from ouroboros.place_arrivals import recent_identity
         place, account, keys = reach.place, reach.account, reach.keys
+        if place.place_id in possible and reach.effects == {EFFECT_READ}:
+            continue  # the exact read stays in touches; it cannot establish a sender
         focus = _metadata(ctx).get("focus") or {}
         known_sender = not routed_reply or (bool(account) and _reply_route(place, destination)[0] == place.provider)
         same_focus = known_sender and focus.get("place_id") == place.place_id and account == _call_account(ctx, place)
         identity = (focus.get("identity") if same_focus else recent_identity(_drive_root(ctx), place.place_id, account)
                     if known_sender else None)
         sending = (identity or {}).get("sends_as")
+        if sending and not same_focus and accounts is None:
+            accounts = _counted_accounts(ctx)
         rows.append({"place_id": place.place_id, "place_label": place.label, "place_state": place.state,
                      **({"conversation_id": place.conversation_id} if place.conversation_id else {}),
                      **({"thread_id": place.thread_id} if place.thread_id else {}),
                      **({"account_id": account} if account and account != "*" else {}),
                      **({"sends_as": dict(sending), "sends_as_owner": (sending.get("kind") == "user" and bool(focus.get("identity_owner")))
-                         if same_focus else places.writes_as_owner(place, identity, account,
-                                                                   _counted_accounts(ctx).get(place.place_id))}
+                         if same_focus else places.writes_as_owner(place, identity, account, accounts.get(place.place_id))}
                         if sending else {}),
                      "conversation_key": keys[0] if len(keys) == 1 else "", "conversation_keys": list(keys),
                      **({"routes": [dict(zip(_DELIVERY_TARGET_FIELDS, r)) for r in reach.routes or (  # account-level
@@ -614,14 +637,18 @@ def call_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: 
                      **({"effects": sorted(reach.effects), "via": sorted(reach.via)}
                         if call.touches or call.effect.touches else {})})
     facts = {"effect": effect.effect, "declared": effect.declared, "targets": targets,
-             "attributable": call.attributable, "places": rows}
+             "attributable": call.attributable and not any(p["possible_routes"] for p in possible.values()), "places": rows}
     if call.touches:
+        if routes:
+            facts["writes_attributable"] = call.attributable
+        uncertain = (witnesses or {}).get("possible_touches", {})
         facts["touches"] = [{"effect": address.effect, "argument": address.argument, "conversation": address.conversation,
                              **({"thread": address.thread} if address.thread else {}),
                              **({"account": address.account} if address.account else {}),
                              **({"match": address.match} if address.match != places.MATCH_SCOPE else {}),
-                             **({"place_id": call.touched[address]} if address in call.touched else {})}
-                            for address in call.touches]
+                             **({"place_id": call.touched[address]} if address in call.touched else {}),
+                             **({"candidate_places": uncertain[i]} if i in uncertain else {})}
+                            for i, address in enumerate(call.touches)]
     event = (_metadata(ctx).get("presence") or {}).get("event") or {}
     own = event.get("conversation_key")
     # Speech into this turn's own conversation is judged with what the turn already said there.

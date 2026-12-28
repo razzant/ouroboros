@@ -162,7 +162,8 @@ def test_reposting_the_masked_rows_keeps_the_saved_key(settings_client):
     assert "connection_references" not in response.json()
 
 
-def test_renaming_a_compatible_key_keeps_the_pasted_key_not_its_mask(settings_client):
+@pytest.mark.parametrize("old", [False, True])
+def test_renaming_a_compatible_key_keeps_the_pasted_key_not_its_mask(settings_client, old):
     from ouroboros.hopscotch import BASE_URL, PROFILE
 
     client, on_disk, _ = settings_client
@@ -170,7 +171,11 @@ def test_renaming_a_compatible_key_keeps_the_pasted_key_not_its_mask(settings_cl
     rows = [{**row, "name": "team", "profile": PROFILE, "api_key": "  fixture-key-for-profile  "},
             {**row, "name": "short", "api_key": "fixture8 "}, {**row, "name": "blank", "api_key": "   "},
             {**row, "name": "unset", "profile": PROFILE, "api_key": "   "}]
-    assert client.post("/api/settings", json={CONNECTIONS_KEY: rows}).status_code == 200
+    if old:
+        on_disk[CONNECTIONS_KEY] = copy.deepcopy(rows)
+    else:
+        assert client.post("/api/settings", json={CONNECTIONS_KEY: rows}).status_code == 200
+        rows[0]["api_key"], rows[1]["api_key"] = "fixture-key-for-profile", "fixture8"
     editable = client.get("/api/settings").json()[CONNECTIONS_KEY]
     # A blank-filled manual key keeps its old round trip; Hopscotch displays it as unset.
     assert [key["api_key"] for key in editable] == ["fixture-...", "***", "***", ""]
@@ -178,6 +183,24 @@ def test_renaming_a_compatible_key_keeps_the_pasted_key_not_its_mask(settings_cl
     assert client.post("/api/settings", json={CONNECTIONS_KEY: editable}).status_code == 200
     *kept, unset = on_disk[CONNECTIONS_KEY]
     assert kept == [{**rows[0], "label": "Studio"}, *rows[1:3]] and not unset["api_key"].strip()
+
+
+def test_a_provider_key_entered_with_outer_whitespace_is_saved_clean_and_no_other_secret_is(settings_client):
+    """A password's spaces, or those of a secret that is no provider key, may be its own; blanks alone stay as today."""
+    client, on_disk, _ = settings_client
+    on_disk["MCP_SERVERS"] = []
+    entered, clean, blank = " \tfixture-entered-0123456789\r\n", "fixture-entered-0123456789", "   "
+    others = dict.fromkeys(("GIGACHAT_PASSWORD", "OUROBOROS_NETWORK_PASSWORD", "GITHUB_TOKEN", "MY_CUSTOM_TOKEN"), entered)
+    server = {"id": "docs", "name": "Docs", "url": "https://mcp.example/mcp", "auth_token": entered}
+    giga = {"kind": "gigachat", "name": "corp", "user": "u", "credentials": entered, "password": entered}
+    anthropic, blanks = {"kind": "anthropic", "name": "k2", "api_key": entered}, {"kind": "zai", "name": "none", "api_key": blank}
+    response = client.post("/api/settings", json={
+        "OPENROUTER_API_KEY": entered, "GIGACHAT_CREDENTIALS": entered, "DEEPSEEK_API_KEY": blank, **others,
+        CONNECTIONS_KEY: [anthropic, giga, blanks], "MCP_SERVERS": [server]})
+    assert response.status_code == 200, response.text
+    assert [on_disk[key] for key in ("OPENROUTER_API_KEY", "GIGACHAT_CREDENTIALS", "DEEPSEEK_API_KEY")] == [clean, clean, blank]
+    assert {key: on_disk[key] for key in others} == others and on_disk["MCP_SERVERS"][0]["auth_token"] == entered
+    assert on_disk[CONNECTIONS_KEY] == [{**anthropic, "api_key": clean}, {**giga, "credentials": clean}, blanks]
 
 
 def test_a_malformed_row_is_refused_before_anything_is_saved(settings_client):
@@ -250,7 +273,8 @@ def _provider_test(payload):
     return response.status_code, json.loads(response.body.decode("utf-8"))
 
 
-def test_provider_test_reaches_the_named_connection_with_its_draft(monkeypatch):
+@pytest.mark.parametrize("padding,placeholder", [("", "sk-or-v1..."), (" ", "sk-or-v1..."), (" ", " sk-or-v...")])
+def test_provider_test_reaches_the_named_connection_with_its_draft(monkeypatch, padding, placeholder):
     probes = []
 
     def probe(self, model, *, settings, timeout=20.0):
@@ -259,12 +283,12 @@ def test_provider_test_reaches_the_named_connection_with_its_draft(monkeypatch):
         return {"ok": True, "status_code": 200, "exception_type": ""}
 
     saved = {"OPENROUTER_API_KEY": "builtin-key", "OUROBOROS_MODEL": "anthropic/claude-opus-5.5",
-             CONNECTIONS_KEY: [{**BYOK, "enabled": False}]}
+             CONNECTIONS_KEY: [{**BYOK, "api_key": padding + BYOK["api_key"], "enabled": False}]}
     monkeypatch.setattr(models_api, "load_settings", lambda: copy.deepcopy(saved))
     monkeypatch.setattr(LLMClient, "probe_provider_readiness", probe)
     # The saved, switched-off key: an explicit Test still reaches it; a placeholder keeps the saved value.
     assert _provider_test({"provider_id": "openrouter", "connection": "byok",
-                           "overrides": {"api_key": "sk-or-v1..."}}) == (200, {"ok": True})
+                           "overrides": {"api_key": placeholder}}) == (200, {"ok": True})
     # A draft row not saved yet is tested from its fields alone.
     assert _provider_test({"provider_id": "openrouter", "connection": "fresh",
                            "overrides": {"api_key": "draft-key"}}) == (200, {"ok": True})
@@ -390,14 +414,14 @@ def test_wizard_model_discovery_restores_only_the_selected_connection_secret(mon
         return [{"value": "openai-compatible::same-model"}]
 
     monkeypatch.setattr(models_api, "_fetch_openai_compatible_model_catalog", discover)
-    for name, key in (("beta", mask_connections(rows)[1]["api_key"]), ("alpha", ""), ("new", "x"), ("missing", "***set***")):
+    for name, key in (("beta", mask_connections(rows)[1]["api_key"]), ("beta", " fixture..."),  # an earlier version's mask
+                      ("alpha", ""), ("new", "x"), ("missing", "***set***")):
         async def body():
             return {"connection": name, "baseUrl": "http://localhost:41001/v1", "apiKey": key}
         response = asyncio.run(models_api.api_openai_compatible_models(SimpleNamespace(json=body)))
         assert response.status_code == 200
         assert json.loads(response.body) == {"models": ["same-model"]}
-    assert sent == [("fixture-beta-key", "http://localhost:41001/v1"),
-                    ("", "http://localhost:41001/v1"), ("x", "http://localhost:41001/v1"), ("", "http://localhost:41001/v1")]
+    assert sent == [(key, "http://localhost:41001/v1") for key in ("fixture-beta-key", "fixture-beta-key", "", "x", "")]
     assert rows == saved
 
 
@@ -511,6 +535,79 @@ _SAVED_ENDPOINTS = {
     "OPENAI_COMPATIBLE_API_KEY": "saved-builtin-key", "OPENAI_COMPATIBLE_BASE_URL": "https://saved.example/v1",
     CONNECTIONS_KEY: [{"kind": "openai-compatible", "name": "beta", "base_url": "https://beta.example/v1",
                        "api_key": "saved-beta-key"}]}
+
+
+@pytest.mark.parametrize("second_name, key", [("beta", "typed-key"), (" beta ", "saved-be...")],
+                         ids=["exact-name-typed-key", "padded-name-returned-mask"])
+def test_duplicate_connection_name_stops_listing_and_test_before_dispatch(monkeypatch, second_name, key):
+    settings = copy.deepcopy(_SAVED_ENDPOINTS)
+    row = settings[CONNECTIONS_KEY][0]
+    row["label"] = "Test one"
+    settings[CONNECTIONS_KEY].append({**row, "name": second_name, "label": "Test two", "api_key": "another-key"})
+    probes = []
+    monkeypatch.setattr(models_api, "_run_provider_test_with_settings", lambda *args: probes.append(args) or {"ok": True})
+    status, listing, sent = _discover(monkeypatch, settings, {
+        "connection": "beta", "apiKey": key, "baseUrl": row["base_url"]})
+    assert (status, sent) == (400, [])
+    status, body = _provider_test({"provider_id": "openai-compatible", "connection": "beta",
+                                   "overrides": {"api_key": key}})
+    assert (status, body.get("code"), probes) == (400, "duplicate_connection_name", [])
+    assert listing["error"] == body["error"]
+    assert isinstance(body["error"], str) and CONNECTIONS_KEY in body["error"]
+
+
+def test_a_namesake_of_another_kind_is_no_duplicate_for_listing_or_test(monkeypatch):
+    """Both endpoints use the compatible key even when an OpenRouter row with the same name comes first."""
+    settings = {**copy.deepcopy(_SAVED_ENDPOINTS), "OUROBOROS_MODEL": "openai-compatible@beta::llama-4"}
+    settings[CONNECTIONS_KEY].insert(0, {"kind": "openrouter", "name": "beta", "api_key": "saved-router-key"})
+    beta = settings[CONNECTIONS_KEY][1]
+    probed = []
+
+    def probe(self, model, *, settings, timeout=20.0):
+        target = self._resolve_remote_target(model, settings=settings)
+        probed.append((model, target["api_key"], target["base_url"]))
+        return {"ok": True}
+
+    monkeypatch.setattr(LLMClient, "probe_provider_readiness", probe)
+    assert _discover(monkeypatch, settings, {
+        "connection": "beta", "apiKey": "saved-be...", "baseUrl": beta["base_url"]}) == (
+            200, {"models": []}, [(beta["api_key"], beta["base_url"])])
+    assert _provider_test({"provider_id": "openai-compatible", "connection": "beta",
+                           "overrides": {"api_key": "saved-be..."}}) == (200, {"ok": True})
+    assert probed == [(settings["OUROBOROS_MODEL"], beta["api_key"], beta["base_url"])]
+
+
+def test_listing_reads_settings_off_the_event_loop_for_a_typed_key(monkeypatch):
+    import threading
+
+    reads = []
+    reader = models_api.skill_settings
+
+    def observe(load):
+        reads.append(threading.get_ident())
+        return reader(load)
+
+    monkeypatch.setattr(models_api, "skill_settings", observe)
+    status, _, sent = _discover(monkeypatch, {}, {"apiKey": "typed-key", "baseUrl": "https://example.invalid/v1"})
+    assert status == 200 and sent == [("typed-key", "https://example.invalid/v1")]
+    assert reads and threading.get_ident() not in reads
+
+
+@pytest.mark.parametrize("name", ["", "beta"])
+def test_only_an_explicit_key_can_follow_a_changed_address(monkeypatch, name):
+    saved = copy.deepcopy(_SAVED_ENDPOINTS)
+    field, address = ("api_key", "base_url") if name else ("OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL")
+    (saved[CONNECTIONS_KEY][0] if name else saved)[field] = " \r\nABCDE-secret"
+    new_url = "https://other.example/v1"
+    probes = []
+    monkeypatch.setattr(models_api, "_run_provider_test_with_settings", lambda *args: probes.append(args) or {"ok": True})
+    for value in (" \r\nABCDE...", " ABCDE...", " Bonjour..."):
+        status, _, sent = _discover(monkeypatch, saved, {"connection": name, "apiKey": value, "baseUrl": new_url})
+        result = models_api._run_provider_test("openai-compatible", {field: value, address: new_url}, name)
+        if value == " Bonjour...":
+            assert (status, sent, len(probes)) == (200, [("Bonjour...", new_url)], 1)
+        else:
+            assert (status, sent, result.get("code"), probes) == (400, [], "masked_key_endpoint_changed", [])
 
 
 @pytest.mark.parametrize("connection, requested, same", [

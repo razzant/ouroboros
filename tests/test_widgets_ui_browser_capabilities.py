@@ -60,7 +60,11 @@ def _beep_wav() -> bytes:
         handle.setnchannels(1)
         handle.setsampwidth(1)
         handle.setframerate(8000)
-        handle.writeframes(bytes(128 + (40 if (i // 10) % 2 else -40) for i in range(1600)))
+        handle.writeframes(b"\x80" * 1600)  # Unsigned PCM8 silence.
+    buffer.seek(0)
+    with wave.open(buffer) as audio:
+        assert audio.getsampwidth() == 1 and audio.getnframes() == 1600
+        assert audio.readframes(1600) == b"\x80" * 1600, "Only silent fixtures may reach the player"
     return buffer.getvalue()
 
 

@@ -15,7 +15,7 @@ import pathlib
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ouroboros.answer_facts import (
-    OWNER_CARD_INPUT, OWNER_PRESS, accepted_answer_stamp, form_reading_adds_facts, has_living_card, is_answered_card,
+    OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, accepted_answer_stamp, form_reading_adds_facts, has_living_card, is_answered_card,
     press_record, pressed_option_record, retained_card_input, retained_reads_more, submitted_fields_line,
     unavailable_submission, unrecorded_entry_input,
 )
@@ -322,10 +322,21 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     return rows
 
 
+def opening_forward(row: Any, retained: Any = None) -> Dict[str, Any]:
+    """The forward a bound opening is, as a corpus takes it: from its physical row, else as its start retained it; else {}."""
+    from ouroboros.presence_message_facts import forwarded_text
+
+    kept = retained if isinstance(retained, dict) and retained.get("source") == OWNER_FORWARD else {}
+    told = forwarded_text(row) or kept.get("content")
+    return {"source": OWNER_FORWARD, "content": told} if told and isinstance(told, str) else {}
+
+
 def opening_input(row: Optional[Dict[str, Any]], root: Any, *, retained: Any = None) -> Dict[str, Any]:
-    """A bound opening's card fact, not its display text; ``retained`` must name that same opening."""
+    """A bound opening's card or forward as the host reads it, not its display text; ``retained`` names that same opening."""
     from copy import deepcopy
 
+    if forward := opening_forward(row, retained):
+        return forward
     saved = {}
     if isinstance(retained, dict) and retained.get("source") in (OWNER_PRESS, OWNER_CARD_INPUT, "owner_quiz_answer", "owner_mailbox"):
         saved = {key: retained[key] for key in ("source", "source_task_id", "quiz_id", "card_id", "pressed", "content")
@@ -797,7 +808,7 @@ TASK_CAUSE_PHRASES = {
     "preparation_interrupted_by_generation_exit": "This subagent could not start because the preparation of its working folder was interrupted; it is not retried by itself",
     "root_owner_paused": "This subagent could not start because its work is paused; that work takes no new subagents until it is resumed",
     "delegation_rights_may_fan_out": "This subagent could not start because its parent may have only one",
-    "project_routing_fence_changed": "This work could not start because its Project changed while it was being prepared",
+    "project_routing_fence_changed": "This work could not start or go on because its Project changed",
     "consciousness_task_limit": "This task could not start because the limit on tasks Ouroboros runs on its own initiative was reached",
     # #869: the provider-death rail's terminal words; the amount of retained text is
     # said by the notice, this clause only names why the task ended.
@@ -1426,7 +1437,7 @@ def project_completion_delivery_outcome(
     if not tid:
         return MAIN_MIRROR_INELIGIBLE, False
     try:
-        from ouroboros.projects_registry import mirrored_answer, project_binding_for_task, task_presentation_snapshot
+        from ouroboros.projects_registry import project_binding_for_task, task_presentation_snapshot
 
         # Once publication was addressed, later Project deletion/rebinding cannot
         # invalidate the already accepted Main debt or change its exact content.
@@ -1499,7 +1510,7 @@ def project_completion_delivery_outcome(
             "role": "system", "system_type": "project_completion_summary",
             "delivery_id": f"project-completion:{tid}",
             "progress_meta": {
-                **completion_facts(drive_root, tid, task, result, task_done_event),
+                **completion_facts(drive_root, tid, task, result, task_done_event, phase=outcome_phase(result, task_done_event)),
                 "project_id": snapshot["project_id"],
                 "project_name": snapshot["project_name"],
                 "task_name": snapshot["task_name"],
@@ -1510,7 +1521,6 @@ def project_completion_delivery_outcome(
                 **({"continuation_offer": offer} if offer.get("eligible") or offer.get("successor_task_id") else {}),
                 **({"completion_reason": shown or OUTCOME_PHASE_HEADLINE[outcome_phase(result, task_done_event)]}
                    if shown or outcome_phase(result, task_done_event) != "done" else {}),
-                **mirrored_answer(result, outcome_phase(result, task_done_event)),
             },
         }
         return _enqueue_main_completion(drive_root, tid, event, event_queue=event_queue, receipts=receipts)

@@ -533,7 +533,7 @@
       {
         "id": "subscriptions-connected",
         "label": "Agent subscription connected",
-        "note": "Set by the wizard when at least one agent account was signed in during onboarding. The server re-reads the live account state before applying anything.",
+        "note": "Set when at least one connected program remains after individual omissions. Setup verifies the included subscriptions unless all agent defaults are skipped.",
         "payloadKey": "subscriptionsConnected"
       },
       {
@@ -541,6 +541,18 @@
         "label": "Finish without agent defaults",
         "note": "Completes onboarding without moving reviewers and subagents onto the connected subscriptions. Everything stays editable in Settings afterwards.",
         "payloadKey": "skipSubscriptionPresets"
+      },
+      {
+        "id": "skip-subscription-presets-for",
+        "label": "Programs left out",
+        "note": "List the program IDs to omit from suggestions in Preview and Start. Their accounts stay signed in.",
+        "payloadKey": "skipSubscriptionPresetsFor"
+      },
+      {
+        "id": "generated-subagents",
+        "label": "Generated agents",
+        "note": "Set only on Start with an untouched generated list. Setup checks that the included subscription models are still available.",
+        "payloadKey": "generatedSubagents"
       }
     ],
     "version": 1
@@ -591,6 +603,7 @@
     "openaiApiSurface": "",
     "openaiKey": "",
     "openrouterKey": "",
+    "ownAddressKinds": [],
     "perTaskCostUsd": 50.0,
     "providerProfile": "openrouter",
     "runtimeMode": "advanced",
@@ -644,9 +657,9 @@
     },
     "cloudru": {
       "consciousness": "",
-      "fallback": "cloudru::zai-org/GLM-4.7",
-      "light": "cloudru::zai-org/GLM-4.7",
-      "main": "cloudru::zai-org/GLM-4.7",
+      "fallback": "cloudru::zai-org/GLM-5.3",
+      "light": "cloudru::zai-org/GLM-5.3",
+      "main": "cloudru::zai-org/GLM-5.3",
       "safety": "",
       "vision": ""
     },
@@ -765,7 +778,7 @@
     "zai::glm-5.3",
     "zai::glm-5.3-flash",
     "openai-compatible::meta-llama/compatible",
-    "cloudru::zai-org/GLM-4.7",
+    "cloudru::zai-org/GLM-5.3",
     "minimax::MiniMax-M3",
     "minimax::MiniMax-M3.1-Flash"
   ],

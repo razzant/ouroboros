@@ -27,6 +27,16 @@ class OwnerCommand(NamedTuple):
 DIALOGUE = OwnerCommand()
 
 
+def message_command(text: object, transport: object = None) -> OwnerCommand:
+    """``read_command`` of a message as its ``transport`` delivered it: a text my human forwarded is another's and
+    orders nothing, except Panic, which stops whoever wrote it."""
+    from ouroboros.places import forwarded_message
+
+    command = read_command(text)
+    forwarded = forwarded_message(transport.get("message")) if isinstance(transport, dict) else False
+    return DIALOGUE if forwarded and command.name != "/panic" else command
+
+
 def read_command(text: object) -> OwnerCommand:
     """The command these words are, else ``DIALOGUE``."""
     said = str(text or "").strip().strip("\ufeff").strip()  # a pasted byte order mark is a blank, as in the page

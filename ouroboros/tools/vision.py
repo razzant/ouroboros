@@ -9,10 +9,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.config import (
     NESTED_SETTLEMENT_MARGIN_SEC,
-    get_vision_caption_timeout_sec,
     resolve_effort,
 )
-from ouroboros.deadline_utils import owner_deadline_exhausted, transport_timeout_with_deadline
+from ouroboros.deadline_utils import main_transport_timeout_sec, task_execution_window_sec
+from ouroboros.image_preparation import EXPLICIT_IMAGE_MAX_BYTES as _VLM_MAX_PROVIDER_BYTES
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
 from ouroboros.model_wait import current_model_wait, model_waitable
@@ -22,41 +22,17 @@ from ouroboros.observability import new_call_id
 log = logging.getLogger(__name__)
 
 
-def _vision_timeout_for_context(ctx: Any) -> float:
-    metadata = getattr(ctx, "task_metadata", {})
-    deadline_at = metadata.get("deadline_at") if isinstance(metadata, dict) else None
-    deadline_ts = getattr(ctx, "deadline_ts", None)
-    try:
-        from ouroboros.task_pacing import effective_finalization_reserve_sec
-
-        reserve = effective_finalization_reserve_sec(ctx)
-    except Exception:
-        reserve = 0
-    # Admission consumes the whole provider/child/finalization reserve. The
-    # transport helper repeats the same bound for an already-admitted call.
-    transport_reserve = reserve + (2 * NESTED_SETTLEMENT_MARGIN_SEC)
-    if owner_deadline_exhausted(
-        deadline_at=deadline_at, deadline_ts=deadline_ts, reserve_sec=transport_reserve,
-    ):
-        raise TimeoutError(
-            "insufficient owner-deadline window for VLM provider and settlement custody"
-        )
-    timeout = transport_timeout_with_deadline(
-        get_vision_caption_timeout_sec(),
-        deadline_at=deadline_at,
-        deadline_ts=deadline_ts,
-        reserve_sec=transport_reserve,
-    )
-    return timeout
-
-
 def _vision_deadline_kwargs(ctx: Any) -> dict:
     from ouroboros.task_pacing import effective_finalization_reserve_sec
+    from ouroboros.tools.shell_process import turn_stop_reader
 
+    # Only the parent holds the task. Read its pause-adjusted execution clock again after a wait or Switch.
     metadata = getattr(ctx, "task_metadata", {})
     return {"_deadline_at": metadata.get("deadline_at") if isinstance(metadata, dict) else None,
             "_deadline_ts": getattr(ctx, "deadline_ts", None),
-            "_finalization_reserve": effective_finalization_reserve_sec(ctx)}
+            "_finalization_reserve": effective_finalization_reserve_sec(ctx),
+            "_execution_ctx": ctx,
+            "_turn_stop": turn_stop_reader(ctx)}
 
 
 def _get_llm_client():
@@ -86,6 +62,26 @@ def _refuse(ctx: Any, message: str, code: str = "TOOL_ARG_ERROR") -> str:
     return _publish_tool_result(ctx, ToolResult(status="error", code=code, text=message))
 
 
+def _vision_phase(ctx: ToolContext, operation_id: str, phase: str) -> None:
+    """Every VLM phase is attributed to the same task attempt as the operation it measures."""
+    emit_cognitive_operation_event(getattr(ctx, "event_queue", None), task_id=getattr(ctx, "task_id", ""),
+                                   operation_id=operation_id, phase=phase, kind="vlm",
+                                   task_attempt=getattr(ctx, "task_attempt", None))
+
+
+def _send_vision_query(ctx: ToolContext, client: Any, operation_id: str, *, model: str, prompt: str,
+                       images: list, **options: Any) -> tuple[str, dict]:
+    """Send a prepared query with the shared bounds, then record completion and usage."""
+    text, usage = _vision_query_with_timeout(
+        client, prompt=prompt, images=images, model=model, **options,
+        reasoning_effort=resolve_effort("task"),
+        **_vision_deadline_kwargs(ctx),
+    )
+    _vision_phase(ctx, operation_id, "finished")
+    _emit_usage(ctx, usage, model)
+    return text, usage
+
+
 def _analyze_screenshot(ctx: ToolContext, prompt: str = "Describe what you see in this screenshot. Note any important UI elements, text, errors, or visual issues.", model: str = "") -> str:
     """Analyze the last browser screenshot via VLM."""
     b64 = ctx.browser_state.last_screenshot_b64
@@ -104,47 +100,14 @@ def _analyze_screenshot(ctx: ToolContext, prompt: str = "Describe what you see i
         if not vlm_model:
             return _no_image_route(ctx, client, model, shot)
         operation_id = new_call_id("vlm_analysis")
-        emit_cognitive_operation_event(
-            getattr(ctx, "event_queue", None),
-            task_id=getattr(ctx, "task_id", ""),
-            operation_id=operation_id,
-            phase="started",
-            kind="vlm",
-            task_attempt=getattr(ctx, "task_attempt", None),
-        )
+        _vision_phase(ctx, operation_id, "started")
         images = [_image_payload_from_base64(b64, "image/png")]
-        text, usage = _vision_query_with_timeout(
-            client,
-            prompt=prompt,
-            images=images,
-            model=vlm_model,
-            reasoning_effort=resolve_effort("task"),
-            timeout=_vision_timeout_for_context(ctx),
-            **_vision_deadline_kwargs(ctx),
-        )
-        emit_cognitive_operation_event(
-            getattr(ctx, "event_queue", None),
-            task_id=getattr(ctx, "task_id", ""),
-            operation_id=operation_id,
-            phase="finished",
-            kind="vlm",
-            task_attempt=getattr(ctx, "task_attempt", None),
-        )
-
-        _emit_usage(ctx, usage, vlm_model)
-
+        text, usage = _send_vision_query(ctx, client, operation_id, model=vlm_model, prompt=prompt, images=images)
         return _vlm_response(text, usage)
     except Exception as e:
         from ouroboros.llm_claudexor import propagate_model_error
         if "operation_id" in locals():
-            emit_cognitive_operation_event(
-                getattr(ctx, "event_queue", None),
-                task_id=getattr(ctx, "task_id", ""),
-                operation_id=operation_id,
-                phase="failed",
-                kind="vlm",
-                task_attempt=getattr(ctx, "task_attempt", None),
-            )
+            _vision_phase(ctx, operation_id, "failed")
         propagate_model_error(e)
         log.warning("analyze_screenshot failed: %s", e, exc_info=True)
         return _vlm_failure(ctx, "VLM_ANALYSIS_FAILED", e, locals().get("vlm_model") or model,
@@ -152,8 +115,6 @@ def _analyze_screenshot(ctx: ToolContext, prompt: str = "Describe what you see i
 
 
 _VLM_MAX_FILE_BYTES = 20 * 1024 * 1024
-# Existing host request budget, not a claim about every provider.
-_VLM_MAX_PROVIDER_BYTES = 6 * 1024 * 1024
 
 
 def _vlm_response(text: str, usage: dict) -> str:
@@ -162,57 +123,111 @@ def _vlm_response(text: str, usage: dict) -> str:
     return "\n\n".join(part for part in (note, text or "(no response from VLM)") if part)
 
 
-@model_waitable(client_parameter="client")
 def _vision_query_with_timeout(client: Any, *, model_role: str = "vision",
                                processing_preference: Optional[str] = None, **kwargs: Any) -> tuple[str, dict]:
-    """Wait around one image call while keeping inference in a tracked child."""
-    from ouroboros.provider_models import provider_for_model
-    from ouroboros.deadline_utils import dispatch_window_end_ts, dispatch_window_remaining_sec
-    from ouroboros.tools.vision_process import run_vision_child
+    """The parent owns the file binding across waits; each child sees just one prepared attempt."""
+    waiter = current_model_wait()
+    if waiter is None or not kwargs.get("media"):
+        return _vision_query_attempt(client, model_role=model_role, processing_preference=processing_preference, **kwargs)
+    from ouroboros.lead_fact import wait_card_switched
+    from ouroboros.tools.vision_media import repin_required_originals
+    from ouroboros.vision_image_limits import own_lane_without_media
 
-    subscription = provider_for_model(kwargs.get("model", ""), use_local=bool(kwargs.get("use_local"))) == "claudexor"
-    provider_timeout = float(kwargs.get("timeout") or get_vision_caption_timeout_sec())
-    # The deadline less both margins and the reserve, as an instant: the parent's remaining time and the child's
-    # send window both come from it, so time spent here cannot extend the window (#572).
+    held = waiter.overrides.get(model_role)
+
+    def prepare(values):
+        nonlocal held
+        if wait_card_switched(waiter, model_role, held):
+            choice = waiter.overrides[model_role]
+            if all(values.get(key) == value for key, value in choice.items()):
+                held = choice
+                if not own_lane_without_media(values.get("model", ""), bool(values.get("use_local"))):
+                    values["media"] = repin_required_originals(
+                        values["media"], choice["model"], choice["model_account_override"])
+        return values
+
+    with waiter.register_reprepare(model_role, prepare):
+        return _vision_query_attempt(client, model_role=model_role, processing_preference=processing_preference, **kwargs)
+
+
+@model_waitable(client_parameter="client")
+def _vision_query_attempt(client: Any, *, model_role: str = "vision",
+                          processing_preference: Optional[str] = None, **kwargs: Any) -> tuple[str, dict]:
+    """Run one Vision send in a tracked child, subject to the parent's clocks."""
+    from ouroboros.provider_models import provider_for_model
+    from ouroboros.deadline_utils import dispatch_window_end_ts, dispatch_window_remaining_sec, utc_now
+    from ouroboros.tools.vision_media import MediaRecipientChanged
+    from ouroboros.tools.vision_process import run_vision_child
+    from ouroboros.vision_image_limits import own_lane_without_media
+
+    model, local = kwargs.get("model", ""), bool(kwargs.get("use_local"))
+    if kwargs.get("media") and (lane := own_lane_without_media(model, local)):
+        raise MediaRecipientChanged(f"VLM_NO_MEDIA_ROUTE: our {lane} lane carries no video, audio or PDF original; nothing was sent")
+    subscription = provider_for_model(model, use_local=local) == "claudexor"
+    stop = kwargs.pop("_turn_stop", None)
+    if not subscription and stop is not None:
+        kwargs["stop"] = stop
+
+    # The outer tool wait reserves finalization from both explicit task bounds. End the send two margins
+    # earlier, at the same instant in the child, even after start-up, admission or a repair (#572).
     reserve = 2 * NESTED_SETTLEMENT_MARGIN_SEC + float(kwargs.pop("_finalization_reserve", 0) or 0)
     end = dispatch_window_end_ts(deadline_at=kwargs.pop("_deadline_at", None),
                                  deadline_ts=kwargs.pop("_deadline_ts", None), reserve_sec=reserve)
-    remaining = None if end is None else dispatch_window_remaining_sec(deadline_ts=end)
-    # A subscription call waits on its task's clocks only; ``None`` = none exists, and the
-    # child then has no timeout (its control watcher still ends it on Stop).
-    operation_timeout = _vision_execution_window() if subscription else provider_timeout
-    if remaining is not None:
-        operation_timeout = remaining if operation_timeout is None else min(operation_timeout, remaining)
-    if operation_timeout is not None and operation_timeout <= 0:
-        raise TimeoutError("VLM task execution window exhausted before child dispatch")
+    window, cutoff = _execution_bounds(kwargs.pop("_execution_ctx", None), utc_now().timestamp(), reserve)
+    if cutoff is not None:
+        # A subscription checks the send cutoff only up to its first create, never on rejoin or poll.
+        end = cutoff if end is None else min(end, cutoff)
+
+    # Only a task clock or an explicit bound on a direct call ends the process. The ordinary transport
+    # timeout belongs to each socket operation on the selected route, never to the whole viewing.
     if end is not None:
-        # ``vision_query``'s send window: the child's sends re-check it after its start-up, image preparation and
-        # recording, reserve already taken.
+        remaining = dispatch_window_remaining_sec(deadline_ts=end)
+        window = remaining if window is None else min(window, remaining)
         kwargs["caller_dispatch_deadline_ts"] = end
-    child_timeout = None if operation_timeout is None else operation_timeout + NESTED_SETTLEMENT_MARGIN_SEC
-    return run_vision_child(child_timeout=child_timeout, subscription=subscription,
+    explicit = kwargs.get("timeout")
+    if explicit is None:
+        kwargs["timeout"] = main_transport_timeout_sec(model, end, use_local=local)
+    elif not subscription:
+        window = float(explicit) if window is None else min(window, float(explicit))
+    if window is not None and window <= 0:
+        raise TimeoutError("VLM task execution window exhausted before child dispatch")
+    child_timeout = None if window is None else window + NESTED_SETTLEMENT_MARGIN_SEC
+    child_end = None if end is None else end + NESTED_SETTLEMENT_MARGIN_SEC
+    return run_vision_child(child_timeout=child_timeout, child_end_ts=child_end, subscription=subscription,
                             model_role=model_role, processing_preference=processing_preference, **kwargs)
 
 
-def _vision_execution_window() -> Optional[float]:
-    from ouroboros.deadline_utils import task_execution_window_sec
+def _execution_bounds(ctx: Any, opened: float, reserve: float) -> tuple[Optional[float], Optional[float]]:
+    """Count system sleep from the task's original start, retaining the frame's pause credits.
+    Only an explicit task budget also reserves finalization and settlement from execution time."""
+    from ouroboros.config import explicit_execution_timeout_sec
+    from ouroboros.deadline_utils import execution_window_bounds
+    from ouroboros.model_wait import explicit_execution_window_remaining
 
-    return task_execution_window_sec()
+    owner = getattr(ctx, "model_wait_context", None) or current_model_wait()
+    if (owner is not None and owner.owner_control is None
+            and (ctx is None or owner.task_id == str(getattr(ctx, "task_id", "") or ""))):
+        left, end = execution_window_bounds(owner, opened)
+        if left is None:
+            return None, None  # includes conversation turns exempt from the project ceiling
+        metadata = getattr(ctx, "task_metadata", None)
+        if isinstance(metadata, dict) and explicit_execution_timeout_sec(metadata) is not None:
+            return left - reserve, end - reserve
+        return left, end
+    left = explicit_execution_window_remaining(ctx)
+    window = _vision_execution_window() if left is None else left - reserve
+    return window, None if window is None else opened + window
+
+
+def _vision_execution_window() -> Optional[float]:
+    # A conversation lane can be exempt from the project ceiling. Only an unowned call or a custom
+    # controller with no task clock uses the installation's fallback.
+    owner = current_model_wait()
+    return owner.execution_window_remaining() if owner is not None and owner.owner_control is None else task_execution_window_sec()
 
 
 def _vision_tool_timeout(ctx: Any, tool_args: dict | None) -> Optional[float]:
-    """Only a subscription image call adopts the task's existing execution cap (``None`` = none)."""
-    from ouroboros.provider_models import provider_for_model
-
-    context = current_model_wait()
-    override = context.overrides.get("vision", {}) if context else {}
-    if override.get("use_local"):
-        return 0.0
-    model = override.get("model") or _resolve_vlm_model(
-        _get_llm_client(), str((tool_args or {}).get("model") or ""), ctx=ctx,
-    )
-    if provider_for_model(model, use_local=False) != "claudexor":
-        return 0.0
+    """All routes share the task's clocks, even if the owner switches routes during this call."""
     window = _vision_execution_window()
     return None if window is None else window + (2 * NESTED_SETTLEMENT_MARGIN_SEC)
 
@@ -241,8 +256,8 @@ def _image_payload_from_bytes(raw: bytes, mime: str) -> Dict[str, str]:
         prepared = prepare_image_bytes(raw, max_bytes=_VLM_MAX_PROVIDER_BYTES)
     except ImagePayloadTooLarge as exc:
         raise _ProviderCapExceeded(str(exc)) from exc
-    return {"base64": base64.b64encode(prepared.data).decode(), "mime": prepared.mime,
-            "note": prepared.note}
+    return {"base64": base64.b64encode(prepared.data).decode(), "mime": prepared.mime, "note": prepared.note,
+            "_attachment_image": "recovered" if prepared.recovered else "original" if prepared.data == raw else "prepared"}
 
 
 def _image_payload_from_base64(image_base64: str, mime: str) -> Dict[str, str]:
@@ -328,35 +343,38 @@ def _vision_capable_slot_candidates(client: Any, ctx: Any = None) -> List[Tuple[
     return candidate_routes([*out, following_route("main"), *chain_candidates()], set())
 
 
+def _route_refused(ctx: Any, model: str, images: Any, *, alone: bool = True) -> str:
+    """Why ``model``'s route may not be sent ``images`` (a server engine without Media sharing and a frame of the
+    owner's file, its known limits, or its refusal in this task), or "". One image ``alone`` is barred only by its own
+    refusal (``vision_routing.refusal_check``)."""
+    from ouroboros.tools.view_media import unshared_picture
+    from ouroboros.vision_image_limits import prepare_query_images
+    from ouroboros.vision_routing import query_image_digests, refusal_check
+
+    if why := unshared_picture(images, model, "vision"):
+        return why
+    try:
+        prepared = prepare_query_images(images, model)
+    except (OSError, ValueError) as exc:  # this route's known limits cannot carry the image
+        return f"this image could not be prepared for the route's known limits: {exc}"
+    check = refusal_check(getattr(ctx, "_accumulated_usage", None), query_image_digests(prepared),
+                          alone=alone and len(prepared) == 1)
+    return check(model) if check else ""
+
+
 def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
                images: Any = ()) -> Tuple[str, List[Tuple[str, str]]]:
-    """``(model, passed_over)`` for an image sub-call (``vision_routing.choose_image_model``).
-
-    An owner-switched vision route, an explicit ``model=`` and the configured
-    vision slot are called even when their metadata says no: the route answers,
-    and its refusal comes back typed. Otherwise the configured slots are
-    candidates (active -> vision -> light -> main -> fallback): a confirmed yes
-    first, then an unknown; a confirmed no and our own lanes that cannot carry
-    images are passed over. A route that refused one of ``images`` earlier in
-    this task is passed over too, even when it was named explicitly; one image
-    alone may go where a refusal was not certainly its own, at once when that
-    route was named, else when no other is left. Work its
-    routing rules keep on this computer (``route_rules.here_only``) asks only the
-    owner's switch on its own card, or a requested model or vision slot that runs
-    here: no other model off this computer."""
+    """Choose an image route and report passes. A wait choice, explicit name or saved Vision model can try despite
+    negative catalog metadata, never despite an earlier refusal for these pixels; one image alone may go where a
+    refusal was not certainly its own, at once when that route was named, else when no other is left. Otherwise prefer
+    a confirmed route over an unknown among active/Vision/Light/Main/fallback, passing over routes known to lack image
+    input. Local-only work can use its own wait or a named or saved route that runs here."""
     from ouroboros.route_choice import model_role_slot_override
     from ouroboros.route_rules import here_only, keeps_local
-    from ouroboros.vision_image_limits import prepare_query_images
-    from ouroboros.vision_routing import choose_image_model, query_image_digests, refusal_check
+    from ouroboros.vision_routing import choose_image_model
 
     def refused(model, alone=True):
-        try:
-            prepared = prepare_query_images(images, model)
-        except (OSError, ValueError) as exc:  # this route's known limits cannot carry the image
-            return f"this image could not be prepared for the route's known limits: {exc}"
-        check = refusal_check(getattr(ctx, "_accumulated_usage", None), query_image_digests(prepared),
-                              alone=alone and len(prepared) == 1)
-        return check(model) if check else ""
+        return _route_refused(ctx, model, images, alone=alone)
     wait = current_model_wait()
     override = wait.overrides.get("vision") if wait is not None else None
     if override:
@@ -364,17 +382,16 @@ def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
             return "", [(str(override["model"]), "our local llama.cpp transport lane cannot carry images")]
         return choose_image_model([(override["model"], False)], (), refused=refused)
     requested = str(requested_model or "").strip()
-    held = here_only(ctx)  # local-only routing rules: no image leaves this computer on its own
     if requested:
-        if held and not requested.endswith(" (local)") and keeps_local(ctx, requested, False):
+        if not requested.endswith(" (local)") and keeps_local(ctx, requested, False):
             return "", [(requested, "this work's routing rules keep it on this computer")]
         return choose_image_model([requested], (), refused=refused)
     explicit = model_role_slot_override({"model_role": "vision"})  # None: the slot is empty and follows Main
-    if held and explicit is not None and keeps_local(ctx, *explicit):  # the slot every work shares: not this one's
+    if explicit is not None and keeps_local(ctx, *explicit):  # the slot every work shares: not this one's
         return "", [(explicit[0], "this work's routing rules keep it on this computer")]
-    automatic = () if held else _vision_capable_slot_candidates(client, ctx)
-    chosen = choose_image_model([explicit or ""], automatic, refused=lambda model: refused(model, alone=False))
-    return chosen if chosen[0] else choose_image_model([explicit or ""], automatic, refused=refused)
+    other = () if here_only(ctx) else _vision_capable_slot_candidates(client, ctx)
+    chosen = choose_image_model([explicit or ""], other, refused=lambda model: refused(model, alone=False))
+    return chosen if chosen[0] else choose_image_model([explicit or ""], other, refused=refused)
 
 
 def _resolve_vlm_model(client: Any, requested_model: str = "", *, ctx: Any = None, images: Any = ()) -> str:
@@ -519,9 +536,15 @@ def _load_local_image_payload(ctx: ToolContext, file_path: str, *, retain_origin
                 f"⚠️ Relative image path {file_path!r} has no active workspace to resolve against: {e}. "
                 "Name the image by its absolute path."
             ))
+        if not fp.is_file() and len(parts := pathlib.Path(file_path).parts) == 2 and parts[0] == "attachments":
+            from ouroboros.tools.media import _resolve_local_file
+
+            staged, _ = _resolve_local_file(ctx, file_path, max_bytes=_VLM_MAX_FILE_BYTES)
+            if staged is not None:
+                fp = staged
     fp = fp.resolve()
-    allowed = _allowed_file_roots(ctx)
-    if not any(_path_is_under(fp, root) for root in allowed):
+    from ouroboros.tools.core_file_tools import reads_outside_roots
+    if not (any(_path_is_under(fp, root) for root in _allowed_file_roots(ctx)) or reads_outside_roots(ctx, fp)):
         return None, _refuse(ctx, (
             f"⚠️ file_path must be inside the uploads directory, the skill-state tree "
             f"(state/skills), or a resource root this profile can read "
@@ -553,8 +576,10 @@ def _load_local_image_payload(ctx: ToolContext, file_path: str, *, retain_origin
     except Exception as e:
         return None, _refuse(ctx, f"⚠️ Failed to read image file: {e}")
     source_path = str(fp)
-    if retain_original and not _canonical_task_source(ctx, fp, raw):
-        # Retain the admitted bytes BEFORE decoding/conversion, even on refusal.
+    from ouroboros.tools.view_media import cut_source
+    if retain_original and not _canonical_task_source(ctx, fp, raw) and not cut_source(fp, hashlib.sha256(raw).hexdigest()):
+        # Retain the admitted bytes BEFORE decoding/conversion, even on refusal. A frame or a page keeps its own
+        # address: the record of its source lies beside it.
         from ouroboros.image_preparation import retain_original as retain
         from ouroboros.tool_access import canonical_data_root
         try:
@@ -564,9 +589,10 @@ def _load_local_image_payload(ctx: ToolContext, file_path: str, *, retain_origin
     from ouroboros.image_preparation import image_mime
     try:
         payload = _image_payload_from_bytes(raw, image_mime(raw))
+        payload["input_path"] = str(fp)
+        payload["source_sha256"] = hashlib.sha256(raw).hexdigest()
         if retain_original:
             payload["source_path"] = source_path
-            payload["source_sha256"] = hashlib.sha256(raw).hexdigest()
         return payload, ""
     except _ProviderCapExceeded as e:
         return None, _refuse(ctx, f"{e}. Original: {source_path}", code="VLM_ERROR")
@@ -574,104 +600,144 @@ def _load_local_image_payload(ctx: ToolContext, file_path: str, *, retain_origin
         return None, _refuse(ctx, f"⚠️ Not a supported image representation: {e}. Original: {source_path}")
 
 
-def _vlm_query(ctx: ToolContext, prompt: str, image_url: str = "", image_base64: str = "", image_mime: str = "image/png", file_path: str = "", model: str = "") -> str:
+def _vision_file_reply(ctx: ToolContext, reply: str, by: str, *, source: dict, access: str) -> str:
+    evidence = {key: source[key] for key in ("source_path", "source_sha256", "coverage", "reason_code", "other")
+                if key in source}
+    return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=reply, meta={"attachment_delivered": {
+        **evidence, "access": access, "by": by, **({"other": True} if access == "sample" else {})}}))
+
+
+def _accepted_pixels(previous_attempt: Any, receipt: dict) -> frozenset:
+    """vlm_query sends one image at most: its digest in a new settled physical candidate, or nothing when unproven."""
+    from ouroboros.usage_accounting import last_physical_attempt_capture
+    from ouroboros.vision_routing import candidate_images
+
+    capture = last_physical_attempt_capture()
+    if capture is None or capture.attempt_id == previous_attempt or capture.state != "settled":
+        return frozenset()
+    pixels = candidate_images(capture) or frozenset()
+    prepared = frozenset(receipt.get("digests") or ())
+    return pixels if len(pixels) == 1 and (not prepared or prepared == pixels) else frozenset()
+
+
+def _accepted_by(receipt: dict) -> str:
+    """The model the dispatched request was prepared for (``LLMClient.vision_query``'s receipt), never a guess; a
+    Claudexor one only when its reply proved it (``llm_claudexor_inputs.accepted_recipient``)."""
+    from ouroboros.provider_models import provider_for_model
+
+    sent_to = str(receipt.get("model") or "")
+    claudexor = bool(sent_to) and provider_for_model(sent_to, use_local=False) == "claudexor"
+    return "" if claudexor and not receipt.get("recipient") else sent_to
+
+
+def _picture_evidence(ctx: ToolContext, image: dict, pixels: frozenset) -> Tuple[dict, str]:
+    """``(source, access)`` of a whole local picture: its original only when the file's own bytes went out, converted
+    neither here nor by the send."""
+    from ouroboros.context_images import admitted_path
+    from ouroboros.vision_routing import query_image_digests
+
+    form = image.get("_attachment_image")
+    source = {"source_path": admitted_path(getattr(ctx, "messages", None), image["input_path"]),
+              "source_sha256": image["source_sha256"], "other": True}
+    if form == "original" and pixels == frozenset(query_image_digests([image])):
+        return source, "original"
+    return {**source, "reason_code": "image_recovered" if form == "recovered" else "image_prepared"}, "sample"
+
+
+def _vlm_query(ctx: ToolContext, prompt: str, image_url: str = "", image_base64: str = "", image_mime: str = "image/png",
+               file_path: str = "", model: str = "") -> str:
     """Analyze one image from uploads file_path, public URL, or base64; a video, audio or PDF
     file_path goes as its original bytes to the one chosen route (``vision_media``)."""
     if not image_url and not image_base64 and not file_path:
         return _refuse(ctx, "⚠️ Provide one of: file_path, image_url, or image_base64.")
     from ouroboros.tools.vision_media import (
-        load_media_original, media_route, media_route_key, no_media_route, pin_required_original)
+        MediaRecipientChanged, load_media_original, no_media_route, pin_required_original,
+    )
+    from ouroboros.tools.vision_media_recipient import chosen_vision_recipient
+    from ouroboros.tools.view_media import picture_source, vision_cut_source
+    from ouroboros.usage_accounting import last_physical_attempt_capture
 
     chosen: Dict[str, str] = {}
 
-    def route(_kind: str) -> str:  # decided before the original is read, encoded or handed to a child
-        from ouroboros.route_choice import live_route_scope
-
-        try:  # the route and its destination (endpoint, key or account) from one settings reading
-            with live_route_scope():
-                chosen["model"], chosen["basis"], why = media_route(ctx, model)
-                chosen["key"] = media_route_key(chosen["model"]) if chosen["model"] else ""
-        except Exception as exc:
-            return f"the chosen Vision route could not be read ({type(exc).__name__})"
-        if not why and not chosen["key"]:
-            why = f"the connection of {chosen['model']} ({chosen['basis']}) could not be confirmed"
+    def route(kind: str, mime: str) -> str:  # decided before the original is read, encoded or handed to a child
+        held, why = chosen_vision_recipient(ctx, model, kind=kind, mime=mime)
+        chosen.update(held)
         return why
 
     media, refused = load_media_original(ctx, file_path, route) if file_path else (None, "")
     if refused:
         return refused
     images: List[Dict[str, Any]] = []
+    options = {}
+    source: dict = {}
     try:
         if media is not None:
+            source = vision_cut_source(ctx, media.path, media.sha256)
             vlm_model, basis = chosen["model"], chosen["basis"]
             # The destination chosen before the read (endpoint, key or account) is the only one the child sends to;
             # its dispatch refuses another (``vision_media.bind_projected_originals``).
             part = pin_required_original(media.part, vlm_model, chosen["key"])
             if part is None:
                 return no_media_route(ctx, media, f"the connection of {vlm_model} ({basis}) could not be confirmed")
+            options["media"] = [part]
         elif file_path:
             payload, err = _load_local_image_payload(ctx, file_path)
             if err:
                 return err
+            source = picture_source(payload)
             images.append(payload)
         elif image_url:
             images.append({"url": image_url})
         else:
             images.append(_image_payload_from_base64(image_base64, image_mime))
 
+        if "account" in chosen:
+            options["model_account_override"] = chosen["account"]
         client = _get_llm_client()
-        if media is None:
+        if options.get("media"):
+            vlm_model = chosen["model"]
+        else:
             vlm_model = _resolve_vlm_model(client, model, ctx=ctx, images=images)
             if not vlm_model:
                 return _no_image_route(ctx, client, model, images)
         operation_id = new_call_id("vlm_query")
-        emit_cognitive_operation_event(
-            getattr(ctx, "event_queue", None),
-            task_id=getattr(ctx, "task_id", ""),
-            operation_id=operation_id,
-            phase="started",
-            kind="vlm",
-            task_attempt=getattr(ctx, "task_attempt", None),
-        )
-        text, usage = _vision_query_with_timeout(
-            client,
-            prompt=media.prompt(prompt) if media else prompt,
-            images=images,
-            model=vlm_model,
-            **({"media": [part]} if media else {}),
-            reasoning_effort=resolve_effort("task"),
-            timeout=_vision_timeout_for_context(ctx),
-            **_vision_deadline_kwargs(ctx),
-        )
-        emit_cognitive_operation_event(
-            getattr(ctx, "event_queue", None),
-            task_id=getattr(ctx, "task_id", ""),
-            operation_id=operation_id,
-            phase="finished",
-            kind="vlm",
-            task_attempt=getattr(ctx, "task_attempt", None),
+        _vision_phase(ctx, operation_id, "started")
+        previous_attempt = getattr(last_physical_attempt_capture(), "attempt_id", None)
+        text, usage = _send_vision_query(
+            ctx, client, operation_id, prompt=media.prompt(prompt) if media else prompt,
+            images=images, model=vlm_model, **options,
         )
 
-        _emit_usage(ctx, usage, vlm_model)
-
+        receipt = usage.get("_vision_query_receipt") or {}
+        sent_to = _accepted_by(receipt)
         if media is None:
-            return _vlm_response(text, usage)
-        # The model the dispatched request was prepared for (``LLMClient.vision_query``'s receipt), never a guess.
-        sent_to = str((usage.get("_vision_query_receipt") or {}).get("model") or "")
-        return media.reply(text, sent_to, basis if sent_to == vlm_model else
-                           "the vision route the owner chose while this call waited")
+            reply = _vlm_response(text, usage)
+            pixels = _accepted_pixels(previous_attempt, receipt) if sent_to else frozenset()
+            if source:
+                return (_vision_file_reply(ctx, reply, sent_to, source=source, access="sample") if pixels
+                        else f"No accepted delivery of this cut's pixels was confirmed.\n\n{reply}")
+            if not pixels or not images or not images[0].get("input_path"):
+                return reply
+            source, access = _picture_evidence(ctx, images[0], pixels)
+            return _vision_file_reply(ctx, reply, sent_to, source=source, access=access)
+        if source:
+            where = (f"{sent_to} received only the local cut '{media.path.name}'." if sent_to
+                     else f"No accepted delivery of the local cut '{media.path.name}' was confirmed.")
+            reply = f"{where}\n\n{text or '(no response from the model)'}"
+        else:
+            reply = media.reply(text, sent_to, basis if sent_to == vlm_model else
+                                "the vision route the owner chose while this call waited")
+        if not sent_to:  # no receipt names who took it: no delivery is claimed
+            return reply
+        return _vision_file_reply(ctx, reply, sent_to, source=source or {
+            "source_path": str(media.path), "source_sha256": media.sha256}, access="sample" if source else "original")
     except Exception as e:
         from ouroboros.llm_claudexor import propagate_model_error
         if "operation_id" in locals():
-            emit_cognitive_operation_event(
-                getattr(ctx, "event_queue", None),
-                task_id=getattr(ctx, "task_id", ""),
-                operation_id=operation_id,
-                phase="failed",
-                kind="vlm",
-                task_attempt=getattr(ctx, "task_attempt", None),
-            )
+            _vision_phase(ctx, operation_id, "failed")
         propagate_model_error(e)
+        if isinstance(e, MediaRecipientChanged):
+            return _refuse(ctx, f"⚠️ {e}", code="VLM_ERROR")
         for code in ("VLM_MEDIA_RECIPIENT_CHANGED", "VLM_NO_MEDIA_ROUTE"):  # raised before dispatch, in the child
             if media is not None and code in str(e):
                 return _refuse(ctx, "⚠️ " + str(e)[str(e).index(code):], code="VLM_ERROR")
@@ -713,8 +779,8 @@ def attach_local_image_to_context(ctx: ToolContext, path: str, *, stamp: Any = N
     drift in trust boundary (allowed roots + protected-artifact policy + size cap +
     fail-closed MIME sniff via ``_load_local_image_payload``), durable-copy
     behavior (``uploads/views``) or message shape. Returns ``(ok, message)``;
-    never raises. Blind/local routes need no guard here — send-time routing
-    captions/omits image blocks for routes that cannot see them."""
+    never raises.
+    Blind/local routes need no guard: send-time routing captions/omits what they cannot see."""
     if not path:
         return False, _refuse(ctx, "⚠️ Provide a local image file path.")
     messages = getattr(ctx, "messages", None)
@@ -732,8 +798,10 @@ def attach_local_image_to_context(ctx: ToolContext, path: str, *, stamp: Any = N
     if observation is not None:
         observation.update(source_path=source_path, source_sha256=payload["source_sha256"])
     caption = f"[image: {src_name}; original: {source_path}" + (f"; {payload['note']}]" if payload.get("note") else "]")
+    from ouroboros.context_images import admitted_path
     from ouroboros.loop import _append_or_merge_user_content
 
+    admitted = admitted_path(messages, payload["input_path"])  # whose picture this copy is (``attachment_access``)
     _append_or_merge_user_content(messages, [
         {"type": "text", "text": caption},
         {
@@ -742,6 +810,8 @@ def attach_local_image_to_context(ctx: ToolContext, path: str, *, stamp: Any = N
             "_caption": caption,
             "_source_path": source_path,
             "_source_sha256": payload["source_sha256"],
+            **({"_admitted_path": admitted} if admitted != source_path else {}),
+            **({"_attachment_image": form} if (form := payload.get("_attachment_image")) else {}),
             **({"_capture_source": capture_source} if capture_source else {}),
         },
     ], stamp=stamp or ctx)  # a batch eviction of sent images names its origin on the live slot
@@ -774,6 +844,8 @@ def _view_image(ctx: ToolContext, path: str = "") -> str:
 
 
 def get_tools() -> List[ToolEntry]:
+    from ouroboros.tools.view_media import view_media_entry
+
     return [
         ToolEntry(
             name="analyze_screenshot",
@@ -804,35 +876,28 @@ def get_tools() -> List[ToolEntry]:
                 },
             },
             handler=_analyze_screenshot,
-            timeout_sec=(
-                get_vision_caption_timeout_sec() + (2 * NESTED_SETTLEMENT_MARGIN_SEC)
-            ),
+            timeout_sec=2 * NESTED_SETTLEMENT_MARGIN_SEC,  # _vision_tool_timeout supplies the task window
         ),
         ToolEntry(
             name="vlm_query",
             schema={
                 "name": "vlm_query",
                 "description": (
-                    "Ask a vision model, in a separate call, about one image, video, audio or PDF file. "
-                    "Give one of: file_path (a local file such as an attachment; preferred), "
-                    "image_url (public URL) or image_base64 (PNG/JPEG). "
-                    "A video, audio or PDF file_path goes unchanged only to the owner's Vision model (see model); "
-                    "you get its answer, not the file. "
-                    "Use for: charts, diagrams, screenshots, UI, what a recording shows or sounds like. "
-                    "NOTE: this DELEGATES to a separate model — when you are vision-capable yourself, "
-                    "prefer view_image (native inline vision, no second-model handoff) for "
-                    "anything you need to REASON about rather than merely describe."
+                    "Ask a separate model about one local file_path (preferred), public image_url or image_base64. "
+                    "Video, audio and PDF, including clips and subdocuments, go only to the owner's Vision model. "
+                    "Local-only work cannot use shared cloud Vision, even by naming it. "
+                    "Non-image files go unchanged. You get text only; use view_image to inspect pixels yourself."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "prompt": {
                             "type": "string",
-                            "description": "What to analyze or describe about the image",
+                            "description": "What to inspect in the file or image",
                         },
                         "file_path": {
                             "type": "string",
-                            "description": "Local image, video, audio or PDF path (preferred — avoids base64 in arguments): relative to the active workspace, or absolute inside the workspace, the uploads directory (data/uploads/), the skill-state tree (data/state/skills, e.g. a computer-use screenshot) or the task's artifact_store/task_drive (e.g. artifact_store/video_frames frames, artifact_store/attachments staged files).",
+                            "description": "Workspace path or absolute readable path, e.g. a staged attachment, upload, skill screenshot or task artifact.",
                         },
                         "image_url": {
                             "type": "string",
@@ -848,39 +913,36 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "model": {
                             "type": "string",
-                            "description": "Image: empty uses Vision, then active/Light/Main/fallback candidates. Video, audio or PDF: only the owner's Vision route (Settings or a wait); a name must match. Local-only work cannot use shared cloud Vision, even by naming it.",
+                            "description": (
+                                "Images, including extracted frames and pages: active/Vision, then Light/Main/fallback. "
+                                "A name for video, audio or PDF must match the owner's Vision choice (Settings or wait)."),
                         },
                     },
                     "required": ["prompt"],
                 },
             },
             handler=_vlm_query,
-            timeout_sec=(
-                get_vision_caption_timeout_sec() + (2 * NESTED_SETTLEMENT_MARGIN_SEC)
-            ),
+            timeout_sec=2 * NESTED_SETTLEMENT_MARGIN_SEC,  # _vision_tool_timeout supplies the task window
         ),
         ToolEntry(
             name="view_image",
             schema={
                 "name": "view_image",
                 "description": (
-                    "Bring a LOCAL image file natively into your own context so you can SEE and reason "
-                    "about it directly (vision-capable models). Resource class: local_file_to_model — it "
-                    "reads a local file and attaches it into your context; it is NOT a web tool and works "
-                    "even when web/network access is disabled. LOCAL PATHS ONLY (inside the task workspace, "
+                    "Bring a LOCAL image natively into your context to SEE it yourself (vision-capable models). "
+                    "Resource class: local_file_to_model — NOT a web tool; works even with web/network access "
+                    "disabled. LOCAL PATHS ONLY (inside the task workspace, "
                     "uploads dir, or the task's artifact_store/task_drive — e.g. staged attachments under "
-                    "artifact_store/attachments — and the frames extract_video_frames returns); no URLs. "
-                    "Typical flow: after list_files reveals an image file "
-                    "(.png/.jpg/.jpeg/.gif/.webp) — including one you rendered yourself, e.g. a chart or a "
-                    "rendered toolpath — call view_image(path) and then analyze it inline. Prefer this over "
-                    "vlm_query when you need to reason about the image yourself rather than ask a separate model."
+                    "artifact_store/attachments, or frames and page pictures from a local cut); no URLs. "
+                    "Prefer this over vlm_query when you need "
+                    "to reason about the image yourself rather than ask a separate model."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "Local image path: relative to the active workspace (list_files' default root), or absolute inside the workspace, uploads dir, the skill-state tree (data/state/skills) or the task's artifact_store/task_drive, or a frame path extract_video_frames returned.",
+                            "description": "Local image path: relative to the active workspace, an exact staged attachments/<name>, or absolute where read_file reaches.",
                         },
                     },
                     "required": ["path"],
@@ -889,4 +951,5 @@ def get_tools() -> List[ToolEntry]:
             handler=_view_image,
             timeout_sec=30,
         ),
+        view_media_entry(),
     ]

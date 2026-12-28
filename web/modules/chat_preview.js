@@ -28,7 +28,7 @@
  * the same Project's rooms under another profile keep theirs. Its imports are the feed's tie rule and the words a
  * bubble draws (a host notice's line), so neither the order nor the words fork. */
 import { compareTimelineOrder, nextRevisionOrder, timelineTime } from './chat_timeline_order.js';
-import { hostRowDisplayText } from './host_notice_text.js';
+import { forwardedWords, hostRowDisplayText } from './host_notice_text.js';
 import { tx } from './i18n.js';
 
 // The record names the form, under the one key every eraser of every earlier version removes: entries are read only
@@ -236,8 +236,9 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
             && !row.is_progress && !CARD_ROWS.includes(row.system_type) && !cardRows.has(row)).map(row => {
             const { ts: at, tsTail } = timelineTime(row.ts || now), position = row.history_position;
             const source = position ? String(position.source) : '';
+            const forwarded = row.role === 'user' && typeof row.forwarded_from === 'string' ? ` ${forwardedWords(row.forwarded_from)}` : '';
             return { id: String(row.history_id), role: row.role, text: hostRowDisplayText(row), speaker: label(row.role, false,
-                row.system_type, { source: row.source, senderLabel: row.sender_label, initiator: row.initiator }),
+                row.system_type, { source: row.source, senderLabel: row.sender_label, initiator: row.initiator }) + forwarded,
             ...(Number.isFinite(at) ? { at, ...(tsTail ? { tsTail } : {}) } : {}),
             ...(source ? { pos: [source, String(position.offset)] } : {}) };
         });

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import http.server
+import io
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ import threading
 import time
 import types
 import urllib.request
+import wave
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -249,6 +251,162 @@ def test_browser_tools_launch_real_webkit_mobile_device(tmp_path, static_page_ur
         assert "Browser smoke OK" in text
         assert getattr(ctx.browser_state, "_browser_engine", "") == "webkit"
         assert getattr(ctx.browser_state, "_browser_device", "") == "iPhone 13"
+    finally:
+        cleanup_browser(ctx)
+
+
+async def _check_quiet_web_audio(page, script):
+    # Record the native edges before the guard captures connect. No sources or microphone.
+    context = await page.context.browser.new_context()
+    try:
+        await context.add_init_script("""(() => {
+            const connect = AudioNode.prototype.connect;
+            window.edges = [];
+            AudioNode.prototype.connect = function (to, ...ports) {
+                edges.push([this, to]);
+                return connect.call(this, to, ...ports);
+            };
+        })();
+        """ + script)
+        probe = await context.new_page()
+        await probe.goto("data:text/html,<title>Web Audio</title>")
+        assert await probe.evaluate("""async () => {
+            const linked = (a, b) => edges.some(([from, to]) => from === a && to === b);
+            const offline = new OfflineAudioContext(1, 128, 8000), gain = offline.createGain();
+            gain.connect(offline.destination);
+            const rendered = await offline.startRendering();
+            const ctx = new AudioContext(), out = ctx.destination;
+            try {
+                const node = ctx.createScriptProcessor(4096, 1, 1), tap = ctx.createGain();
+                const returned = node.connect(tap).connect(out, 0, 0);
+                const param = node.connect(tap.gain);
+                tap.disconnect(out, 0, 0);
+                tap.connect(out);
+                tap.disconnect(out, 0);
+                tap.connect(out);
+                tap.disconnect(out);
+                node.disconnect(tap.gain);
+                node.disconnect(0);
+                tap.disconnect();
+                return {
+                    offline: linked(gain, offline.destination) && rendered.length,
+                    tap: linked(node, tap), param: linked(node, tap.gain) && param === undefined,
+                    returned: returned === out,
+                    speakerGains: edges.filter(([, to]) => to === out)
+                        .map(([from]) => linked(tap, from) ? from.gain.value : null)
+                };
+            } finally { await ctx.close(); }
+        }""") == {"offline": 128, "tap": True, "param": True, "returned": True, "speakerGains": [0]}
+    finally:
+        await context.close()
+
+
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+def test_quiet_browser_preserves_real_playback_across_documents(tmp_path, engine):
+    """Only silent input, even if the guard is missing. Never construct a speech utterance."""
+    from ouroboros.tools.browser import _ensure_browser, quiet_browser_script
+    from tests._browser_fakes import run_on
+
+    expected = engine in _EXPECTED_BROWSER_ENGINES or "all" in _EXPECTED_BROWSER_ENGINES
+    if engine == "chromium":
+        _pinned_chromium_or_skip()
+    elif not expected:
+        pytest.importorskip("playwright.async_api")
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path,
+                      task_constraint=TaskConstraint(mode="local_readonly_subagent", allow_enable=False))
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setparams((1, 2, 8000, 0, "NONE", ""))
+        wav.writeframes(bytes(16000))
+    source = "data:audio/wav;base64," + base64.b64encode(buffer.getvalue()).decode()
+    document = tmp_path / "player.html"
+    document.write_text("""<!doctype html><audio autoplay></audio>
+        <iframe name="child" srcdoc="<script>window.early = new Audio().muted</script>"></iframe>
+        <button>Play</button><script>
+          const a = new Audio();
+          window.early = a.muted;
+          a.muted = false;
+          document.body.insertAdjacentHTML("beforeend", "<div><video autoplay></video></div>");
+          document.querySelector("button").onclick = async () => {
+            const markup = `<audio autoplay controls src="${a.src}"></audio>`;
+            const host = window.closedHost = document.body.appendChild(document.createElement("div"));
+            const root = host.attachShadow({mode: "closed"});
+            root.innerHTML = markup;
+            const detached = document.createElement("audio");
+            const video = document.createElementNS("http://www.w3.org/1999/xhtml", "video");
+            window.created = [detached.muted, video.muted];
+            detached.toggleAttribute("autoplay", true);
+            video.setAttributeNS(null, "autoplay", "");
+            detached.src = video.src = a.src;
+            const container = document.body.appendChild(document.createElement("div"));
+            container.setHTMLUnsafe(`<div><template shadowrootmode="open">${markup}</template></div>`);
+            const parsed = Document.parseHTMLUnsafe(
+              `<section><div><template shadowrootmode="open">${markup}</template></div></section>`);
+            const tree = document.body.appendChild(parsed.body.firstChild);
+            const players = window.players = [root.firstChild, detached, video,
+              container.firstChild.shadowRoot.firstChild, tree.firstChild.shadowRoot.firstChild];
+            // Check after mutation delivery, before a late play/volumechange event could hide a leak.
+            queueMicrotask(() => { window.beforePlayback = players.map(m => m.muted); });
+            const states = window.states = [a.muted];
+            const playing = a.play();
+            window.promise = playing instanceof Promise;
+            a.muted = false;
+            states.push(a.muted);
+            await playing;
+            a.muted = false;
+            states.push(a.muted);
+          };
+        </script>""", encoding="utf-8")
+
+    async def exercise(page):
+        muted = engine == "webkit"
+        for _ in range(2):
+            await page.goto(document.as_uri())
+            assert await page.frame(name="child").evaluate("window.early") is muted
+            states = await page.evaluate("[early, ...Array.from(document.querySelectorAll('audio,video'), m => m.muted)]")
+            assert states == [muted] * 3
+        await page.evaluate("src => { a.src = src; }", source)
+        await page.click("button")
+        await page.wait_for_function("states.length === 3 && a.currentTime > 0", timeout=10_000)
+        assert await page.evaluate("[promise, ...states]") == [True, muted, muted, muted]
+        assert await page.evaluate("""closedHost.shadowRoot === null &&
+            players[0].matches("audio[autoplay][controls]:not([muted])")""")
+        assert await page.evaluate("created") == [muted, muted]
+        assert await page.evaluate("beforePlayback") == [muted] * 5
+        assert await page.evaluate("players.map(m => m.muted)") == [muted] * 5
+        # The first call comes before any mutation observer, on an element created outside the document.
+        assert await page.evaluate("""() => {
+            const video = document.createElement("video");
+            video.play().catch(() => {});
+            const immediately = video.muted;
+            video.pause();
+            return immediately;
+        }""") is muted
+        # Native speak rejects a plain EventTarget before it could queue any speech.
+        probe = """
+            const utterance = new EventTarget(), events = [];
+            utterance.addEventListener("error", event => events.push(event.error));
+            window.speechSynthesis.speak(utterance);
+            await Promise.resolve();
+            return events;
+        """
+        for frame in (page.main_frame, page.frame(name="child")):
+            assert await frame.evaluate("async () => {" + probe + "}") == ["not-allowed"]
+        assert await page.evaluate("""async () => {
+            class SpeechSynthesis { speak() { throw Error("speech reached the device"); } }
+            const window = {SpeechSynthesis, speechSynthesis: new SpeechSynthesis()};
+            """ + quiet_browser_script("chromium") + ";" + probe + "}") == ["not-allowed"]
+        if muted:
+            await _check_quiet_web_audio(page, quiet_browser_script(engine))
+
+    try:
+        try:
+            page, generation = _ensure_browser(ctx, engine=engine)
+        except RuntimeError as exc:
+            if not expected and "webkit is not already installed" in str(exc):
+                pytest.skip(str(exc))
+            raise
+        run_on(generation, exercise(page))
     finally:
         cleanup_browser(ctx)
 

@@ -201,7 +201,6 @@ def test_execution_state_counts_project_slots_only(pool):
 
 def test_spawn_workers_starts_the_lane_spare_first(pool, monkeypatch):
     workers.WORKERS.clear()
-    monkeypatch.setattr(workers, "_record_worker_processes", lambda *a, **k: None)
     monkeypatch.setattr(workers.threading, "Thread", lambda **kw: type("T", (), {"start": lambda self: None})())
     monkeypatch.setattr(workers, "events_log_cursor", lambda: (0, 0, 0))
     monkeypatch.setattr(workers, "event_queue_generation", lambda: "gen")
@@ -221,7 +220,6 @@ def test_a_failed_boot_spawn_is_recorded_and_the_next_generation_clears_it(pool,
     degraded executor instead of a typed retry forever; the next started generation clears it."""
     workers.WORKERS.clear()
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", None)  # the boot: no generation has armed yet
-    monkeypatch.setattr(workers, "_record_worker_processes", lambda *a, **k: None)
     monkeypatch.setattr(workers.threading, "Thread", lambda **kw: type("T", (), {"start": lambda self: None})())
     monkeypatch.setattr(workers, "events_log_cursor", lambda: (0, 0, 0))
     monkeypatch.setattr(workers, "event_queue_generation", lambda: "gen")

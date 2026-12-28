@@ -3568,11 +3568,14 @@ test('the addressed work answers with a visible relay_reply under the owner repl
     await f.refresh();
     const [replyBubble] = userReplies(f);
     assert.equal(replyBubble.parentElement, f.messages);
-    f.emit({ ...workAnswer, content: workAnswer.text });
+    const delivered = { ...workAnswer, attachment_access: [{ n: 1, name: 'clip.mp4', kind: 'video', access: 'path' }] };
+    f.emit({ ...delivered, content: workAnswer.text });
     const answerOf = () => [...f.messages.querySelectorAll('.chat-bubble.assistant')]
         .find(node => node.dataset.rowAddress === workAnswer.row_address);
     const answer = answerOf();
     assert.ok(answer, 'the work answer is drawn');
+    const receipt = answer.querySelector('.msg-attachment-access');
+    assert.match(receipt?.firstElementChild?.dataset.access ?? '', /^clip\.mp4: not opened;/);
     assert.equal(answer.parentElement, f.messages, 'the answer is the feed\'s node, not tucked in the card');
     const quote = answer.querySelector('.chat-quote');
     assert.ok(quote, 'the answer carries the quote of the owner message');
@@ -3580,9 +3583,21 @@ test('the addressed work answers with a visible relay_reply under the owner repl
     const kids = [...f.messages.children];
     assert.ok(kids.indexOf(replyBubble) < kids.indexOf(answer), 'the answer stands after the owner reply');
     const count = f.messages.querySelectorAll('.chat-bubble.assistant').length;
-    await f.refresh(page([workCardHistory, localWorkReply, workAnswer]));
+    await f.refresh(page([workCardHistory, localWorkReply, delivered]));
     assert.equal(answerOf(), answer, 'replay keeps the one answer node');
+    assert.equal(answer.querySelector('.msg-attachment-access'), receipt);
     assert.equal(f.messages.querySelectorAll('.chat-bubble.assistant').length, count, 'no second answer');
+});
+
+test('history shows what a proactive answer received of the owner file', async t => {
+    const answer = row('chat:912', 'The PDF did not reach the model.', {
+        system_type: 'proactive_message', task_id: 'reply-work',
+        attachment_access: [{ n: 1, name: 'report.pdf', kind: 'pdf', access: 'omitted' }],
+    });
+    const f = fixture(t, page([answer]));
+    await f.refresh();
+    const receipt = f.bubbles()[0]?.querySelector('.msg-attachment-access');
+    assert.match(receipt?.firstElementChild?.dataset.access ?? '', /^report\.pdf: not shown to the model/);
 });
 
 test('authoritative history reconciles only derived_question quotes on mounted bubbles while preserving explicit Reply, focus and reading place', async t => {
@@ -3984,6 +3999,47 @@ test('a focused parent heading holds the earlier helper row that places it, even
     await f.clickOlder();
     assert.equal(parent.isConnected, false, 'after focus leaves, the last child and its parent retire normally');
     assert.equal(child.isConnected, false);
+});
+
+// The host's carrier names a helper no row of the newest page tells of and has no address of its own (CLIENT_CONTRACT §5).
+const quietHelper = (id, parent, ending = { task_phase: 'unfinished' }) => ({ task_id: id, ts: '', role: 'system', system_type: 'task_evidence', text: '',
+    is_progress: false, narration: false, delegation_role: 'subagent', subagent_task_id: id, parent_task_id: parent, root_task_id: 'A',
+    task_attempt: 1, last_line: `${id} said this`, last_line_at: '2026-09-12T11:00:00Z', ...ending });
+const quietPage = (rows, helpers, teams) => ({ ...page([...rows, ...helpers]), window: { complete: true, truncated_by: [], teams } });
+
+test('a helper only a carrier tells of leaves with the last row of its task\'s tree, and holds no card after that', async (t) => {
+    offScreenCards(t);
+    const said = (n) => row(`chat:${n}`, `A says ${n}`, { task_id: 'A', is_progress: true, narration: true });
+    const newest = (...rows) => quietPage(rows, [quietHelper('lead', 'A'), quietHelper('leaf', 'lead')], { A: ['lead'], lead: ['leaf'] });
+    const f = fixture(t, newest(said(10), said(11)));
+    await f.refresh();
+    const cards = ['A', 'lead', 'leaf'].map(id => walkCard(f.messages, id));
+    assert.ok(cards[0].contains(cards[1]) && cards[1].contains(cards[2]), 'each stands in its own lead\'s card');
+    await f.refresh(newest(said(11), said(12)));
+    assert.deepEqual(cards.map(card => card.isConnected), [true, true, true], 'its first row left: the task is still here');
+    await f.refresh(page([row('chat:20', 'The conversation went on')]));
+    assert.deepEqual(cards.map(card => card.isConnected), [false, false, false]);
+    assert.equal(liveCards(f).length, 0, 'no card of it stays behind');
+});
+
+test('a quiet helper stays while the page names it, though its working task has no row left there, and leaves with that page', async (t) => {
+    offScreenCards(t);
+    const done = { task_terminal_status: 'completed', outcome_phase: 'done', outcome_final: true };
+    const newest = (...rows) => quietPage(rows, [quietHelper('ended', 'A', done), quietHelper('open', 'A')], { A: ['ended', 'open'] });
+    // What such a page says of the task itself: evidence of its calls, with no address either.
+    const working = { task_id: 'A', ts: TS, role: 'system', system_type: 'task_evidence', text: '', is_progress: false, narration: false,
+        task_phase: 'unfinished', tool_evidence: { observations: [], coverage: { scope: 'task', complete: true } } };
+    const f = fixture(t, newest(row('chat:10', 'A says it hands out two checks', { task_id: 'A', is_progress: true, narration: true })));
+    await f.refresh();
+    f.instance.hydrateStateSnapshot({ supervisor_ready: true, active_chat_activities_complete: true,
+        active_chat_activities: [{ activity_id: 'A', chat_id: 2, kind: 'managed_task', phase: 'working' }] }, Infinity, 1);
+    const cards = ['ended', 'open'].map(id => walkCard(f.messages, id));
+    for (const n of [20, 21]) {
+        await f.refresh(newest(row(`chat:${n}`, 'Another talk goes on'), working));
+        assert.deepEqual(['ended', 'open'].map(id => walkCard(f.messages, id)), cards, 'the very cards');
+    }
+    await f.refresh(page([row('chat:30', 'And on')]));
+    assert.deepEqual(cards.map(card => card.isConnected), [false, false]);
 });
 
 test('the middle episode\'s page leaving takes only its Details; the loaded one stays folded, returned ones fold back', async (t) => {

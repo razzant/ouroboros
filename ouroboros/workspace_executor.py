@@ -1253,12 +1253,10 @@ def validate_process_env(value: Any) -> dict[str, str]:
 def resolve_process_env(
     env: Any = None, env_from_settings: Any = None, *, settings: dict[str, Any] | None = None,
 ) -> tuple[dict[str, str], tuple[str, ...]]:
-    """Resolve admitted references over literal env, retaining Settings secrecy.
-
-    The caller owns authority to supply settings. Ordinary literal values and
-    ordinary Settings fields are not secrets merely because they are selected.
-    """
+    """The caller authorizes the settings read. References override literal env.
+    Mask secrets as handed to the program, not ordinary fields or literals."""
     from ouroboros.config import SETTINGS_DEFAULTS
+    from ouroboros.provider_models import clean_key
     from ouroboros.secret_masking import MASKED_SECRET_SETTING_KEYS, is_custom_secret_setting_key
 
     literal, refs = validate_process_env(env), validate_process_env(env_from_settings)
@@ -1266,7 +1264,7 @@ def resolve_process_env(
     for name, reference in refs.items():
         if not reference or settings is None or reference not in settings:
             raise ValueError(f"env_from_settings: setting for {name!r} is missing")
-        value = settings[reference]
+        value = clean_key(reference, settings[reference])
         if not isinstance(value, str) or "\x00" in value:
             raise ValueError(f"env_from_settings: setting for {name!r} must be a string without NUL")
         key = name.upper() if IS_WINDOWS else name

@@ -64,7 +64,7 @@ def capture_commit_review_evidence(ctx: Any) -> dict:
     from ouroboros.tool_capabilities import STATEFUL_BROWSER_TOOLS
 
     trace = getattr(ctx, "_execution_trace", None) or {}
-    visual = STATEFUL_BROWSER_TOOLS | {"view_image", "vlm_query", "analyze_screenshot"}
+    visual = STATEFUL_BROWSER_TOOLS | {"view_image", "view_media", "vlm_query", "analyze_screenshot"}
     selected = [row for row in trace.get("tool_calls", []) if isinstance(row, dict)
                 and (row.get("tool") in visual or row.get("image_attachment"))]
     if not selected:

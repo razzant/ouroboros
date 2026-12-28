@@ -10,6 +10,7 @@ from ouroboros.physical_attempt_context import ContextAttemptFact  # noqa: F401 
 from ouroboros.delegate_custody_usage import CostCustody
 from ouroboros.gateway.reference_contracts import (  # noqa: F401 -- public contract facade
     ChatInbound, ChatReferenceFields, ConnectionProfileOutbound, HostNoticeField, ReplyExcerpt, SharedRowFrame,
+    TransportMetadata,
 )
 from ouroboros.storage import (  # noqa: F401 -- public re-exports
     StorageAttempt, StorageCount, StorageCounting, StorageError, StorageMeasured, StoragePart, StoragePlace,
@@ -31,14 +32,14 @@ from ouroboros.gateway.claudexor_contracts import (  # noqa: F401 -- public re-e
     ClaudexorStatusResponse, ClaudexorAccountCredit, ClaudexorAccountCredits, ClaudexorAccountCreditsPatchRequest,
 )
 from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-exports
-    ComputersFields, MainChatChoice, ProcessingTiers, RecipientConfirmation, TaskCancelRequest, WorkLeadFields,
+    ComputersFields, MainChatChoice, ProcessingTier, ProcessingTiers, RecipientConfirmation, TaskCancelRequest, WorkLeadFields,
     WorkStateFields, ModelRoutingResult, ModelRoutingResultFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, CallEngineField, ChatHistoryResponse, ChildEndingFields, CompletionLineFields, PeerLetterCardFact, PresenceContact, ProjectEndingFields, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.attachment_contracts import (  # noqa: F401 -- public re-exports
-    AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
+    AnswerAttachmentFields, AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
 )
 from ouroboros.gateway.contributions import UiContribution, UiContributionsResponse, UiPreferencesResponse
 from ouroboros.gateway.widgets import (
@@ -53,9 +54,10 @@ from ouroboros.gateway.decision_contracts import (  # noqa: F401 -- public re-ex
 from ouroboros.gateway.card_contracts import CardOutbound, CardStateOutbound  # noqa: F401 -- public re-exports
 from ouroboros.gateway.cost_breakdown import TaskCostBreakdown, TaskCostSlice  # noqa: F401 -- public re-exports
 from ouroboros.gateway.update_contracts import (  # noqa: F401 -- public re-exports
-    UpdateApplyErrorResponse, UpdateApplyRequest, UpdateApplySuccessResponse, UpdateDescriptionErrorResponse,
-    UpdateDescriptionLatestResponse, UpdateDescriptionRequest, UpdateDescriptionResponse, UpdateMergePlan,
-    UpdatePreflightRequest, UpdatePreflightResponse, UpdateProgressChangedOutbound, UpdateStatusReadyOutbound,
+    DuplicateLocalCommit, DuplicateLocalCommits, UpdateApplyErrorResponse, UpdateApplyRequest,
+    UpdateApplySuccessResponse, UpdateDescriptionErrorResponse, UpdateDescriptionLatestResponse,
+    UpdateDescriptionRequest, UpdateDescriptionResponse, UpdateMergePlan, UpdatePreflightRequest,
+    UpdatePreflightResponse, UpdateProgressChangedOutbound, UpdateStatusReadyOutbound,
 )
 from ouroboros.gateway.local_model_contracts import (  # noqa: F401 -- public re-exports
     LocalModelInstallRequest, LocalModelRuntimeMissingResponse, LocalModelStartRequest, LocalModelStartResponse,
@@ -120,16 +122,10 @@ class ExtensionInbound(TypedDict, total=False):
     data: Any
 
 
-class TransportMetadata(TypedDict, total=False):
-    """Generic external transport provenance for bridge skills."""
-
-    kind: str
-    conversation_id: str
-    sender_label: str
-
-
-class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields,
-                   ChildEndingFields, ProjectEndingFields, CallEngineField):
+class ChatOutbound(
+    ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields, ChildEndingFields,
+    ProjectEndingFields, CallEngineField, AnswerAttachmentFields,
+):
     """Outbound WS chat frame."""
 
     presence_contact: NotRequired[PresenceContact]
@@ -540,9 +536,7 @@ class ExtensionLifecycleOutbound(TypedDict):
 
 
 class ProjectsChangedOutbound(TypedDict):
-    """Outbound notice that the project registry changed server-side (e.g. the agent's ``promote_chat_to_task``
-    created/bound a project). The client refreshes its project nav + WS-fan-out ``projectChatIds`` on receipt;
-    ``chat_id`` lets it learn the new project thread immediately, before the /api/state round-trip."""
+    """Registry changed. Refresh navigation and projectChatIds. Use chat_id before /api/state returns."""
 
     type: Literal["projects_changed"]
     project_id: NotRequired[str]
@@ -612,8 +606,7 @@ class ProjectClosure(TypedDict):
 
 
 class ProjectEntry(TypedDict, total=False):
-    """Create/update: full row, ``created: false`` on repeat. List: compact, with ``has_thread_activity``.
-    ``provenance`` and ``clone_url`` record history; current Git facts come from ``.git``."""
+    """Full on create/update (repeat: created false), compact with has_thread_activity on lists."""
 
     id: str
     name: str
@@ -626,10 +619,12 @@ class ProjectEntry(TypedDict, total=False):
     cognition: ProjectCognition
     model_choice: ChatModelChoice  # the room's own model for new owner work: a new room starts with one
     model_choice_copied: bool  # true while that is the starting model, not an owner's choice in the room
-    processing_choice: Literal["", "standard", "fast", "economy", "ultrafast"]  # the room's own tier for new owner work; '' = Default
-    processing_choice_copied: bool  # true while that is Main's tier copied at creation, not a choice in the room
+    processing_choice: ProcessingTier  # new work, '' = Default
+    processing_choice_copied: bool  # an ordinary seed
+    processing_choice_cleared: bool  # explicit Default
+    choice_generation: int  # model or tier saves
     provenance: str  # attached|cloned|genesis|none
-    clone_url: str
+    clone_url: str  # historical like provenance, current facts come from .git
     trusted_at: str
     origin: str
     created_at: str
@@ -822,7 +817,8 @@ class StateResponse(WorkStateFields, ComputersFields):
     main_route: ChatModelRoute  # Main the role's route now: what follows Main runs on it
     processing_tiers: ProcessingTiers  # Main the role's own tier and the default one (Settings values)
     main_chat: MainChatChoice  # the Main chat's own model and tier for new work there; POST /api/owner/chat-model, /chat-processing
-    media_recipients: Dict[str, str]  # "<model>|<0|1>" -> opaque recipient word; Send returns it (ChatInbound.attachment_recipient)
+    media_recipients: Dict[str, str]  # "<model>|<0|1>|<main|model>" (bare: one recipient only) -> opaque word; Send returns it
+    main_account: Optional[str]  # the subscription profile Main's route is pinned to in that same reading ('' Auto, None unread)
     safety_mode: str
     skills_repo_configured: bool
     github_token_configured: bool
@@ -855,7 +851,7 @@ class StateResponse(WorkStateFields, ComputersFields):
 
 
 from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
-    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingSubagentsPreviewResponse, RetainedTier,
+    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingProgramFailure, OnboardingSubagentsPreviewResponse, RetainedTier,
     ServedUiState, SettingsNetworkMeta, SettingsPolicyAxis, SettingsPolicyState, SettingsReceipt, SettingsRestartState,
     SettingsTiming,
 )
@@ -1406,12 +1402,14 @@ class LogTailResponse(TypedDict, total=False):
     error: str
 
 
-class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding/subagents/preview accepts this same draft and declarations and returns an editable actor list without saving it.
-    """Setup draft and choices; subscriptionsConnected requests a live account read, and the server re-proves fresh install."""
+class OnboardingCompleteRequest(TypedDict, total=False):
+    """Setup draft shared with Preview. Start rechecks eligibility and any requested live subscriptions."""
     role_tiers_if_unchanged: str  # the bootstrap's tier token: Start refuses 409 tiers_changed_elsewhere once it moved; the role map is then sent only as a choice
     connections_if_unchanged: str  # with OUROBOROS_CONNECTIONS: bootstrap's read token, stale draft gets 409
-    subscriptionsConnected: bool
+    subscriptionsConnected: bool  # at least one subscription is expected after individual omissions
     skipSubscriptionPresets: bool
+    skipSubscriptionPresetsFor: List[str]  # distinct program ids from the refusal, leaving their accounts signed in
+    generatedSubagents: bool  # Start only, for a posted untouched proposal. Check its session targets again.
     OUROBOROS_SUBAGENTS: Dict[str, Any]
     allow_empty_review_pool: bool  # confirms saving agents that leave no review row
     starter_skills: List[str]  # catalog ids installed once after completion; absent: the default starter list
@@ -1471,18 +1469,20 @@ class SettingsPostCommitFailureResponse(SettingsReceipt):
     status: str  # saved_with_post_commit_error.
     saved: bool  # always true.
     post_commit_failed: str
+    ignored_keys: NotRequired[Dict[str, str]]  # masked fields the settings write kept
 
 
 class OnboardingPresetFailureResponse(TypedDict):
-    """503: the connected agent accounts could not be verified, so
-    NOTHING was persisted. ``can_skip`` tells the wizard the secondary
-    "finish without agent defaults" action will succeed."""
+    """Preview or Start 503, nothing saved. Only a verified roster can identify individual program failures."""
 
     error: str
     code: str
     detail: str
     can_skip: bool
     saved: bool
+    programs: NotRequired[List[OnboardingProgramFailure]]
+    can_exclude: NotRequired[bool]  # remaining programs or the chosen Main can supply agents
+    diagnostics: NotRequired[List[Dict[str, Any]]]  # Preview
 
 
 # Human/test-visible contract index; routers own executable Route objects.
@@ -1523,7 +1523,7 @@ __all__ = [
     "TypingOutbound", "LogOutbound", "HeartbeatOutbound", "ExtensionLifecycleOutbound",
     "ProjectsChangedOutbound", "UiPreferencesChangedOutbound", "MessageAnnotationOutbound",
     "UpdateMergePlan", "UpdatePreflightRequest", "UpdatePreflightResponse", "UpdateApplyRequest",
-    "UpdateApplySuccessResponse", "UpdateApplyErrorResponse",
+    "UpdateApplySuccessResponse", "UpdateApplyErrorResponse", "DuplicateLocalCommit", "DuplicateLocalCommits",
     "UpdateDescriptionRequest", "UpdateDescriptionResponse", "UpdateDescriptionLatestResponse",
     "UpdateDescriptionErrorResponse",
     "UpdateStatusReadyOutbound", "UpdateProgressChangedOutbound",
@@ -1542,7 +1542,7 @@ __all__ = [
     "OwnerSkillPresenceRuntimeRequest", "OwnerSkillPresenceRuntimeResponse",
     "OnboardingCompleteRequest", "OnboardingCompleteResponse", "OnboardingAttemptResponse",
     "OnboardingSubagentsPreviewResponse",
-    "OnboardingPresetFailureResponse",
+    "OnboardingPresetFailureResponse", "OnboardingProgramFailure",
     "OnboardingPresetProjection",
     "SettingsPostCommitFailureResponse",
     "SkillGrantResponse", "SkillDeleteResponse",

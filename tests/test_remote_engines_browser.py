@@ -409,7 +409,9 @@ def test_silent_period_conflict_keeps_the_old_connection_draft_until_discard(eng
     assert [(path, status) for method, path, status, _ in ui["answers"] if method == "POST"] == [
         (endpoint, 409), (endpoint, 200),
     ]
-    assert not [exchange for exchange in ui["exchanges"] if exchange[0] == "POST"]
+    # No Settings write: the page's no-save media previews (ouroboros/remote_recipients.py) save nothing.
+    assert not [exchange for exchange in ui["exchanges"] if exchange[0] == "POST"
+                and not exchange[2].get("recipient_confirmation", {}).get("preview")]
     assert not host.ssh_calls()
     flush_misses()
     payload = json.dumps(misses, ensure_ascii=False)

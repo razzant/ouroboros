@@ -1,4 +1,4 @@
-"""Keeping the pool populated: readiness gate, pid records, reaping, respawn.
+"""Keeping the pool populated: readiness gate, measured births, reaping, respawn.
 
 A spawned or respawned slot is installed unassignable (``reaping=True``) and opens
 only when the child's own ``worker_ready`` row is observed, which is also where the
@@ -7,13 +7,13 @@ a child alive but silent past the readiness window is
 torn down and replaced through the same respawn path, a bounded number of times;
 a stop it cannot confirm keeps the slot charged with that attempt until the reaper
 observes the death. Its own entry-progress row permits one extension, still bounded
-from its birth. Each worker's pid is recorded durably once, so an orphan surviving
-a restart can be reaped; a replaced worker's queue is closed under the lock before
-the new one takes its slot.
+from its birth. Each worker records itself once as it starts (``worker_process``), so an
+orphan surviving a restart can be reaped; a replaced worker's queue is closed under the
+lock before the new one takes its slot.
 
 Assignment and free counts need a live current PID/birth-bound ``worker_ready``:
 ``_births_agree`` compares births only when both sides measured one, else the PID
-(``_record_worker_processes``). SHA equality proves neither loaded code nor review.
+(``_measure_worker_births``). SHA equality proves neither loaded code nor review.
 ``worker_starting`` grants one bounded extension (``runtime_limits``); watcher
 errors use bounded replace/park. Readiness finiteness is ``pool_admission``'s rule.
 
@@ -461,7 +461,7 @@ def _verify_worker_sha_after_spawn(
     is torn down and replaced; its own ``worker_starting`` row permits one extension to
     ``WORKER_READY_CEILING_SEC`` from birth. Replacement still runs through ``respawn_worker`` — at
     most ``WORKER_READY_MAX_ATTEMPTS`` consecutive times for one slot, then the slot is parked and
-    reported. A child that DIED during boot is released to the crash detector, which already owns
+    reported. Registration failures count too. Other boot deaths go to the crash detector, which owns
     process death (``worker_dead_detected``, the one retry). This is a contract
     distinct from process liveness and from the task idle rail: a deadlocked child is alive and
     holds no task. ``spawned_at`` is the instant before ``proc.start()``: the window and the
@@ -473,9 +473,9 @@ def _verify_worker_sha_after_spawn(
     """
     pending = dict(slots)
     started = float(spawned_at or 0.0) or time.time()
-    # This spawn's own thread pays the custody ledger (three ``ps`` per child on macOS),
-    # never the supervisor loop; its slots stay unassignable until this thread opens them.
-    _record_worker_processes(slots)
+    # This spawn's own thread measures its children, never the supervisor loop; their slots
+    # stay unassignable until this thread opens them.
+    _measure_worker_births(slots)
     try:
         _watch_booting_slots(pending, events_cursor, attempt, started)
     except Exception as exc:
@@ -521,10 +521,14 @@ def _watch_booting_slots(
                     expected_branch=expected_branch):
                 pending.pop(wid)
             elif not slot.proc.is_alive():
-                _release_booting_slot(
-                    wid, slot, started, attempt, "died_during_boot",
-                    exitcode=getattr(slot.proc, "exitcode", None),
-                )
+                from supervisor.worker_process import WORKER_CUSTODY_FAILED
+
+                code = getattr(slot.proc, "exitcode", None)
+                if code == WORKER_CUSTODY_FAILED and _booting_slot_current(wid, slot):
+                    # A persistently unwritable ledger must not start a fresh series on every crash tick.
+                    _replace_or_park_unready_slot(wid, slot, owner_chat_id, started, attempt)
+                else:
+                    _release_booting_slot(wid, slot, started, attempt, "died_during_boot", exitcode=code)
                 pending.pop(wid)
         if not pending:
             break
@@ -930,39 +934,28 @@ def _replace_or_park_unready_slot(wid: int, slot: Any, owner_chat_id: int, start
         _pool().disable_exhausted_worker_pool()
 
 
-def _record_worker_processes(slots: Optional[Dict[int, Any]] = None) -> None:
-    """Record worker identity in the process ledger for restart custody.
+def _measure_worker_births(slots: Dict[int, Any]) -> None:
+    """Measure each fresh child's births between two answers that it lives, for ``_births_agree`` and the exit door
+    (``worker_health``). They admit or refuse a row and never allow a signal.
 
-    A captured birth means the row exists: a spawn records only its fresh child,
-    never every survivor again (linear in spawns, not pool size times churn).
-    A spawn's readiness thread passes its own ``slots``; without them the whole
-    pool is visited. The birth is written under Q, beside the readiness owner.
+    The ledger row that does is the child's own (``worker_process._register_own_process``): ``is_alive()`` can learn
+    of an end after the system has given the number away, so a row written from here could name a stranger.
     """
     try:
-        from ouroboros.process_custody import record_process
+        from ouroboros.platform_layer import process_start_time
+        from ouroboros.process_identity import process_kernel_birth
 
-        for w in list((_pool().WORKERS if slots is None else slots).values()):
-            if w.proc.pid and is_worker_slot(w) and not getattr(w, "process_birth", ""):
-                was_alive = w.proc.is_alive()
-                record = record_process(
-                    _pool().DRIVE_ROOT,
-                    pid=int(w.proc.pid),
-                    cmd=f"ouroboros-worker-{w.wid}",
-                    purpose=f"worker:{w.wid}",
-                    scope="session",
-                )
-                if was_alive and w.proc.is_alive():
-                    from ouroboros.process_identity import process_kernel_birth
-
-                    fingerprint = record["fingerprint"]
-                    kernel = process_kernel_birth(int(w.proc.pid)) or ""
-                    with _queue_lock:
-                        w.process_birth = (w.process_birth or fingerprint.get("start_time_boot")
-                                           or fingerprint.get("start_time") or "")
-                        # beside the legacy birth: kernel evidence for _births_agree and the exit door (worker_health)
-                        w.kernel_birth = getattr(w, "kernel_birth", "") or (kernel if w.proc.is_alive() else "")
+        for slot in slots.values():
+            pid = _slot_pid(slot)
+            if pid <= 0 or getattr(slot, "process_birth", "") or not slot.proc.is_alive():
+                continue
+            birth, kernel = process_start_time(pid), process_kernel_birth(pid) or ""
+            if slot.proc.is_alive():
+                with _queue_lock:
+                    slot.process_birth = slot.process_birth or birth
+                    slot.kernel_birth = getattr(slot, "kernel_birth", "") or kernel
     except Exception:
-        log.warning("Failed to ledger worker pids; readiness falls back to the child's birth or pid", exc_info=True)
+        log.warning("Failed to measure worker births; readiness falls back to the child's birth or pid", exc_info=True)
 
 
 def remember_launch_groups(doomed: Any, *, startup: bool = False) -> str:
@@ -1187,7 +1180,7 @@ def _replacement_waits(wid: int, slot: Any, reading: Any, ready_attempt: int = 1
 def retire_worker(wid: int, slot: Any) -> bool:
     """Forget only a confirmed-dead slot; parked tasks never mint replacements.
 
-    A fenced pool forgets nothing: its stop owns the captured membership. Survivors' rows are not re-ledgered.
+    A fenced pool forgets nothing: its stop owns the captured membership.
     """
     with _queue_lock:
         if project_fenced(slot) or _pool().WORKERS.get(wid) is not slot or slot.proc.is_alive():
@@ -1461,7 +1454,7 @@ def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lan
             old.in_q.cancel_join_thread()
         except Exception:
             log.debug("Failed to close old worker queue on respawn", exc_info=True)
-    # The readiness thread ledgers the child first (``_verify_worker_sha_after_spawn``).
+    # The readiness thread measures the child first (``_verify_worker_sha_after_spawn``).
     threading.Thread(
         target=_pool()._verify_worker_sha_after_spawn,
         args=({wid: fresh}, events_cursor, int(ready_attempt), spawned_at), daemon=True,

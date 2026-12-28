@@ -174,7 +174,7 @@ def hung_editor(tmp_path, monkeypatch):
     try:
         slot = workers.Worker(0, child, stdqueue.Queue(), busy_task_id="root")
         monkeypatch.setattr(workers, "WORKERS", {0: slot})
-        worker_pool_lifecycle._record_worker_processes()
+        worker_pool_lifecycle._measure_worker_births(workers.WORKERS)
         end = time.monotonic() + 30
         while not (tmp_path / "inside").exists() and child.is_alive() and time.monotonic() < end:
             time.sleep(0.02)

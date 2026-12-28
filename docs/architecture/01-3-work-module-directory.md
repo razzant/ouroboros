@@ -2,7 +2,7 @@
 
 Files of my tools, review, delegation, skills and Projects.
 
-Related files share one row, whose first name carries the folder of the names after it (`ouroboros/` is left out), and `query_code` with `module_map` gives the first words of each file.
+Related files share one row, where a name without a folder takes the last one shown before it (`ouroboros/` is left out), and `query_code` with `module_map` gives the first words of each file.
 
 **Tools: files, code, commands, media and outside services.** Each tool file offers its tools through `get_tools()`, collected by `ouroboros/tools/registry_core.py`. Start in `ouroboros/tools/core.py` for files, `query_code.py` for questions about code, `shell.py` for commands, `ouroboros/mcp_client.py` for outside tools.
 
@@ -28,7 +28,8 @@ service_sign_in.py, service_sign_in_declaration.py, sign_in_offers.py — my hum
 watch_reader.py — repeat one read for a watching schedule (§5)
 window_preview.py, preview_ticket.py — pictures and commands of the Window panel, and who may see them
 tools/imagegen.py, video_tools.py, ouroboros/video_routes.py — make, edit and recover images and videos (IMAGE_GENERATION, VIDEO_GENERATION)
-tools/vision.py, vision_process.py, vision_media.py, media.py, ouroboros/archive_reader.py — view images and media, read PDFs and archives (§6.14)
+tools/vision.py, vision_process.py, vision_media.py, vision_media_recipient.py — route images and originals to models (§6.14)
+tools/view_media.py, video_window.py, media.py, ouroboros/archive_reader.py — view and cut media, read PDFs and archives (§6.14)
 ```
 
 **Review of changes, results and plans; tests before a commit.** The ways in are `ouroboros/tools/review_change.py`, `plan_review.py` and the commit tools, which first run tests through `ouroboros/preflight_runner.py`. `reduce_verdict` in `ouroboros/review_ledger.py` says what counts as PASS.
@@ -37,7 +38,7 @@ tools/vision.py, vision_process.py, vision_media.py, media.py, ouroboros/archive
 tools/review_change.py, review_change_binding.py, review_change_custody.py, review_collection.py — review without a commit, read again later (§6.4)
 tools/parallel_review.py, review.py, review_multi_model.py, review_admission.py, review_response.py, review_helpers.py — one round: money, reviewers, findings (§6.10)
 ouroboros/tools/review_subject.py — freeze the exact change that reviewers are shown (§6.4 "Subject operation")
-tools/review_checkout.py, ouroboros/review_checking.py, review_checking_prune.py — reviewers' separate copies and their removal (§6.10)
+tools/review_checkout.py, ouroboros/review_copy_write.py, review_checking.py, review_checking_prune.py — reviewers' separate copies and their removal (§6.10)
 tools/review_checklist.py, governance_context.py, book_matches.py, ouroboros/review_body_fact.py — which checklist and rule books a review gets (§6.10)
 tools/review_prompt_text.py, review_brief_coupling.py, scope_required_sources.py, scope_review_contract.py, scope_window.py, review_synthesis.py — the two-part brief of a reviewer that reads files (§6.10)
 tools/review_context_atlas.py, review_file_pack.py, review_binary_context.py, ouroboros/review_words.py, review_source_closure.py, review_frames.py — the map, files and pictures given to reviewers (§6.10)
@@ -73,7 +74,7 @@ subagent_route_health.py, subagent_dispatch_notes.py, claudexor_observations.py,
 tools/control_task_results.py, task_result_views.py, join_ledger.py, ouroboros/child_result_handoff.py — wait for, read and settle helpers' results (§6.3)
 tools/task_tree.py, ouroboros/task_tree_ledger.py, depth_evidence.py — a task tree's shared notes, depth and limits
 tools/delegate.py, ouroboros/delegate_shared.py, subagent_bootstrap.py, subagent_work_order.py, delegate_start_instructions.py, delegated_owner_projection.py — the delegate tools, a run's first start and its work order (§6.9)
-delegate_documents.py, delegate_readonly_inputs.py, delegate_git_range.py, delegate_source_coverage.py — documents and inputs given to a run (DELEGATED_ADMISSION)
+delegate_documents.py, delegate_readonly_inputs.py, delegate_git_range.py, delegate_source_coverage.py — attachments and input files given to a run (DELEGATED_ADMISSION)
 delegate_continuation.py, delegate_plan.py — continue a finished run or turn its plan into work
 delegate_start_claims.py, delegate_engine_claims.py, delegate_invocation.py, delegate_bootstrap_identity.py — save a delegated start before it is sent
 delegate_pending.py, delegate_unsent_start.py, delegate_accepted.py, delegate_resume.py — starts whose reply was lost or that never left (§6.9)

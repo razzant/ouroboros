@@ -486,7 +486,8 @@ def test_explicit_settings_mapping_is_authoritative(monkeypatch, model, settings
             "OUROBOROS_MODEL_LIGHT": "anthropic::light",
             "CLAUDE_CODE_MODEL": "claude-name-only",
         }, "anthropic::light"),
-        ("cloudru", {}, "cloudru::zai-org/GLM-4.7"),
+        ("cloudru", {}, "cloudru::zai-org/GLM-5.3"),
+        ("cloudru", {"OUROBOROS_MODEL": "cloudru::zai-org/GLM-4.7"}, "cloudru::zai-org/GLM-4.7"),  # a saved one stays
         ("openai-compatible", {}, ""),
     ],
 )
@@ -495,8 +496,7 @@ def test_provider_test_model_selection(provider, settings, expected):
 
 
 def test_provider_test_of_an_added_key_takes_a_model_its_own_server_serves():
-    """Two compatible servers list different models: Test on one never sends the other's; a fixed
-    provider's ids serve on every key of it."""
+    """Compatible servers and Cloud.ru keys keep their own choices. Anthropic still shares models."""
     settings = {"OUROBOROS_MODEL": "openai-compatible@alpha::only-alpha",
                 "OUROBOROS_MODEL_LIGHT": "openai-compatible@beta::only-beta",
                 "OUROBOROS_MODEL_FALLBACKS": "anthropic::light"}
@@ -505,6 +505,9 @@ def test_provider_test_of_an_added_key_takes_a_model_its_own_server_serves():
     assert pick("openai-compatible", settings, "alpha") == "openai-compatible@alpha::only-alpha"
     assert pick("openai-compatible", settings, "gamma") == ""  # its own catalog decides
     assert pick("anthropic", settings, "k2") == "anthropic@k2::light"
+    cloud = {"OUROBOROS_MODEL": "cloudru@work::tenant/selected"}
+    assert pick("cloudru", cloud, "work") == cloud["OUROBOROS_MODEL"]
+    assert pick("cloudru", cloud) == "cloudru::zai-org/GLM-5.3"
 
 
 def test_draft_ollama_test_uses_native_window_without_saving_capabilities(monkeypatch, tmp_path, install_http):
@@ -910,6 +913,80 @@ def test_failure_and_malformed_success_never_retry_or_learn(monkeypatch):
         }
         assert len(remote.calls) == 1
     assert len(observed) == 2
+
+
+def _wire_answers(monkeypatch, answer):
+    """Every provider's own client, its send answered below it: httpx (the OpenAI SDK, GigaChat's token too) and requests
+    (Anthropic). ``answer`` is a status, or the exception a send dies of. Returns the hosts asked."""
+    import requests
+
+    asked = []
+
+    def httpx_send(_self, request):
+        asked.append(request.url.host)
+        if isinstance(answer, type):
+            raise answer("fixture", request=request)
+        return httpx.Response(answer, json={"error": {"message": "fixture"}}, request=request)
+
+    def requests_send(_self, request, **_kwargs):
+        asked.append(httpx.URL(request.url).host)
+        reply = requests.Response()
+        reply.status_code, reply.url, reply.request, reply._content = answer, request.url, request, b"{}"
+        return reply
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", httpx_send)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", requests_send)
+    return asked
+
+
+_TYPED_KEYS = {kind: {next(flat for _field, flat, secret in spec.fields if secret): "fixture-typed-key"}
+               for kind, spec in provider_api.PROVIDER_KINDS.items() if kind != "openai-compatible"}
+
+
+@pytest.mark.parametrize("kind", sorted(_TYPED_KEYS))
+def test_every_built_in_provider_says_a_refused_key_in_the_one_word_setup_stops_at(install, monkeypatch, tmp_path, kind):
+    """Setup holds Continue on this literal alone (web/modules/onboarding_key_check.js ``WRONG``, pinned from its side in
+    web/tests/onboarding_key_check.test.js), before the first save: with no settings file and none written."""
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    asked = _wire_answers(monkeypatch, 401)
+    status, body = _post({"provider_id": kind, "overrides": _TYPED_KEYS[kind]})
+    assert (status, body, len(asked)) == (200, {"ok": False, "error": "Invalid key"}, 1)
+    assert not install.exists()
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["first-key", "added-beside-a-saved-model"])
+def test_a_typed_cloudru_key_is_tried_once_on_the_model_setup_proposes(install, monkeypatch, tmp_path, named):
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    asked, sent = _wire_answers(monkeypatch, 500), []
+    draft = {"overrides": _TYPED_KEYS["cloudru"]}
+    if named:
+        install.write_text(json.dumps({"CLOUDRU_FOUNDATION_MODELS_API_KEY": "fixture-saved-key",
+                                       "OUROBOROS_MODEL": "cloudru::zai-org/GLM-4.7"}))
+        draft = {"connection": "new", "draft_only": True, "overrides": {"api_key": "fixture-typed-key"}}
+    before = install.read_bytes() if named else None
+
+    def answer(_self, request):
+        sent.append((str(request.url), request.headers["Authorization"], json.loads(request.content)))
+        return httpx.Response(200, json=_Completion().model_dump(), request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", answer)
+    assert _post({"provider_id": "cloudru", **draft}) == (200, {"ok": True})
+    [(url, key, body)] = sent
+    assert (url, key) == ("https://foundation-models.api.cloud.ru/v1/chat/completions", "Bearer fixture-typed-key")
+    assert (body["model"], body["max_tokens"]) == ("zai-org/GLM-5.3", 16)
+    assert not asked and (install.read_bytes() if install.exists() else None) == before
+
+
+@pytest.mark.parametrize("answer, reason", [
+    (402, "No credits"), (403, "Access denied"), (429, "Rate limited"), (500, "Provider unavailable"),
+    (httpx.ReadTimeout, "Timed out"), (httpx.ConnectError, "Could not reach provider"),
+])
+def test_the_answers_setup_lets_go_on_keep_the_words_it_has_sentences_for(install, monkeypatch, tmp_path, answer, reason):
+    """The other keys of that module's ``SENTENCES``: a reworded reason would fall back to the general line."""
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("ouroboros.net_transport.configured_proxies", lambda: {"all": ""})
+    _wire_answers(monkeypatch, answer)
+    assert _post({"provider_id": "openrouter", "overrides": _TYPED_KEYS["openrouter"]}) == (200, {"ok": False, "error": reason})
 
 
 def test_typed_payment_required_maps_to_no_credits():

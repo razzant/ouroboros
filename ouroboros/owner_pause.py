@@ -93,11 +93,12 @@ class OwnerPauseRefused(Exception):
 
 
 class LaunchBusy(OwnerPauseRefused):
-    """A root submission lock could not be acquired; the physical reason is retained."""
+    """A submission lock could not be acquired. Keep the cause and its host checkpoint separate."""
 
-    def __init__(self, reason="unknown"):
+    def __init__(self, reason="unknown", *, wait_kind="launch_lock_wait"):
         super().__init__("owner_launch_authority_unavailable")
         self.reason = reason
+        self.wait_kind = wait_kind
 
 
 # --- the durable fence --------------------------------------------------------------
@@ -706,7 +707,6 @@ def admit_delegated_start(drive_root: Any, payload: Dict[str, Any], *,
     from ouroboros._usage_wait import retry_presend
     from ouroboros.delegate_custody import emit, START_REQUESTED
     from ouroboros.delegate_custody_current import defer_outbox
-    from ouroboros.delegate_workspace_hold import start_fence
     from ouroboros.model_wait import current_model_wait
     from ouroboros.usage_admission import task_billing_fields
     from ouroboros.utils import utc_now_iso
@@ -738,14 +738,14 @@ def admit_delegated_start(drive_root: Any, payload: Dict[str, Any], *,
                 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
                 raise PhysicalDispatchInterrupted(reason)
         retrying = True
-        with start_fence(drive_root, payload), launch_admission(source, wait=False), (
+        with launch_admission(source, wait=False), (
             request_write_scope() if request_write_scope is not None else nullcontext()
-        ) as unwritten:  # links and claim: one fence
+        ) as unwritten:
             if unwritten is not None:
                 return emit(drive_root, START_REQUESTED, payload, propagate_contention=True, on_unwritten=unwritten)
             return emit(drive_root, START_REQUESTED, payload, propagate_contention=True)
 
-    with defer_outbox():  # Drain outside both fences, and outside the proven-unsent retry.
+    with defer_outbox():  # Drain outside the launch fence, and outside the proven-unsent retry.
         return retry_presend(claim_once, check=False)
 
 
@@ -1404,7 +1404,7 @@ def admitted_again(*, create: bool = False, before_admission: Optional[Callable[
                 for owner in dict.fromkeys((current_model_wait(), caller_owner)):
                     if owner is not None:
                         if not owner.lock.acquire(blocking=False):
-                            raise LaunchBusy("contention")
+                            raise LaunchBusy("contention", wait_kind="model_control_wait")
                         admission.callback(owner.lock.release)
             if isinstance(function, CheckedSubmission):
                 admission.enter_context(function.admission(**({} if wait else {"wait": False})))

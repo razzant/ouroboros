@@ -505,3 +505,35 @@ test('ready resolves when the parent accepts the channel', async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(ready, true);
 });
+
+test('input is a promise of its own: the card\'s object or null, settled before ready, which stays true', async () => {
+    const own = (value) => ({ ...value });
+    for (const [sent, seen] of [[{ input: { exhibit: 7 } }, { exhibit: 7 }], [{ input: {} }, {}], [{}, null], [{ input: null }, null],
+        [{ input: [1, 2] }, null], [{ input: 7 }, null], [{ input: 'seven' }, null], [{ input: true }, null]]) {
+        const { window, deliver, flush } = bridgeHarness();
+        const { input, ready } = window.OuroborosWidget;
+        const order = [];
+        ready.then((value) => order.push(['ready', value]));  // asked for first, and still second
+        input.then((value) => order.push(['input', value]));
+        await flush();
+        assert.deepEqual(order, [], 'both wait for the parent');
+        deliver({ type: 'ouro-widget-ready', routeBase: 'https://h/api/extensions/s/', ...sent });
+        await flush();
+        assert.deepEqual(order.map(([name, value]) => [name, value && typeof value === 'object' ? own(value) : value]),
+            [['input', seen], ['ready', true]]);
+        // A later message cannot change what the document was given.
+        deliver({ type: 'ouro-widget-ready', routeBase: 'https://h/api/extensions/s/', input: { exhibit: 8 } });
+        assert.deepEqual(await window.OuroborosWidget.input, seen);
+    }
+});
+
+test('a frame stopped before the parent accepted it settles neither input nor ready', async () => {
+    const { window, deliver, flush } = bridgeHarness();
+    const settled = [];
+    for (const name of ['input', 'ready']) window.OuroborosWidget[name].then(() => settled.push(name), () => settled.push(name));
+    deliver({ type: 'ouro-widget-dispose' });
+    await flush();
+    deliver({ type: 'ouro-widget-ready', routeBase: '', input: { exhibit: 7 } });
+    await flush();
+    assert.deepEqual(settled, []);
+});

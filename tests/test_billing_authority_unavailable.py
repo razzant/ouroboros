@@ -406,10 +406,9 @@ def test_review_wave_discloses_unknown_without_a_new_gate_and_names_the_authorit
 
 
 def test_a_non_contention_launch_fault_surfaces_once_and_contention_still_waits(monkeypatch):
-    from ouroboros import budget_pause, llm_attempt, loop_round_limits, owner_pause
+    from ouroboros import budget_pause, loop_round_limits, owner_pause
     from ouroboros.model_wait import ModelWaitInterrupted
 
-    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
     monkeypatch.setattr(budget_pause, "_HOLD_POLL_SEC", 0.0)
     probes = []
 
@@ -431,6 +430,39 @@ def test_a_non_contention_launch_fault_surfaces_once_and_contention_still_waits(
     assert loop_round_limits._handle_model_wait_control(
         SimpleNamespace(), ModelWaitInterrupted("owner_launch_authority_unavailable")) is None
     assert probes == []
+
+
+@pytest.mark.parametrize(("at_read", "kind"), [(1, "contention"), (2, "unknown")],
+                         ids=["control-read-contention", "launch-read-unavailable"])
+def test_the_unsent_launch_control_rail_rechecks_only_contention(data_root, monkeypatch, at_read, kind):
+    from ouroboros import budget_pause, owner_pause
+    from ouroboros.loop_round_limits import _handle_model_wait_control
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.store import StoreBusy
+
+    read_fence, reads, parks = owner_pause.read_fence, [], []
+
+    def fence(*args, **kwargs):
+        reads.append(1)
+        if len(reads) == at_read:
+            raise StoreBusy("synthetic failure reading launch authority", reason=kind)
+        return read_fence(*args, **kwargs)
+
+    monkeypatch.setattr(owner_pause, "read_fence", fence)
+    monkeypatch.setattr(budget_pause, "_HOLD_POLL_SEC", 0.0)
+    monkeypatch.setattr(budget_pause, "request_pause", lambda _ctx, **kw: parks.append((kw["rail"], kw["cause"])))
+    original = ModelWaitInterrupted("owner_launch_authority_unavailable", role="main")
+    with ua.usage_scope(_task_scope(data_root, "ctl", "ctl")):
+        if kind == "contention":
+            assert _handle_model_wait_control(SimpleNamespace(), original) is None
+            assert len(reads) == 3 and not parks
+        else:
+            with pytest.raises(ModelWaitInterrupted) as ended:
+                _handle_model_wait_control(SimpleNamespace(), original)
+            assert ended.value.previous_error is original and ended.value.model_role == "main"
+            assert ended.value.control_reason == "owner_launch_authority_unavailable:unknown"
+            assert len(reads) == 2 and parks == [(budget_pause.RAIL_CONTROL_AUTHORITY, ended.value.control_reason)]
+    assert _kinds(data_root, "attempt") == []
 
 
 def test_a_broken_store_ends_the_authority_rail_truthfully_instead_of_holding(tmp_path, monkeypatch):

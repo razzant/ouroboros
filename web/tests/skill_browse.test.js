@@ -392,7 +392,7 @@ function browseDom() {
     scroller.className = 'skills-scroll';
     scroller.append(pane);
     doc.body.append(chrome, scroller);
-    class Observer { observe() {} disconnect() {} }
+    class Observer { observe() {} disconnect() {} takeRecords() { return []; } }
     const globals = { document: doc, CSS: { escape: String }, ResizeObserver: Observer, MutationObserver: Observer,
         requestAnimationFrame: (fn) => fn(), localStorage: { getItem: () => null } };
     const previous = Object.fromEntries(Object.keys(globals).map((key) => [key, globalThis[key]]));

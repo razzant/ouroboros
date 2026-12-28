@@ -579,7 +579,8 @@ def gateway_target(name: str, args: Any) -> tuple:
 def unwrap_tool_call_function(function: Any) -> tuple[str, Any, str]:
     """Unwrap a transcript ``call['function']`` dict for post-hoc readers without mutating the transcript.
 
-    Returns ``(resolved_name, resolved_args_dict_or_none, resolved_arguments_str)``.
+    Returns ``(resolved_name, resolved_args_dict_or_none, resolved_arguments_str)``. The arguments' text can be stored:
+    half a surrogate pair, which a model may escape in one, stays the escape it wrote, as in a direct call.
     """
     if not isinstance(function, Mapping):
         return "", None, ""
@@ -594,7 +595,7 @@ def unwrap_tool_call_function(function: Any) -> tuple[str, Any, str]:
     target, inner = gateway_target(raw_name, parsed)
     if target == raw_name or not isinstance(inner, dict):
         return raw_name, None, raw_args_str
-    return target, inner, json.dumps(inner, ensure_ascii=False)
+    return target, inner, json.dumps(inner, ensure_ascii=False).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _outer_gateway_admitted(

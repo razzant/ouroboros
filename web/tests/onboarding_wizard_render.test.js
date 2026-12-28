@@ -20,6 +20,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { overlaid } from './helpers/overlay_page.js';
+import { accessEditorDom } from './helpers/subagents_editor.js';
 
 // The SAME bootstrap the server injects into the page (`build_setup_bootstrap`
 // on an empty settings document); tests/test_onboarding_wizard.py pins the
@@ -527,9 +528,11 @@ const SUMMARY_FIRST = {
 };
 const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
-function completionServer({ posted = SAVE_TIMEOUT, attempts = {}, language = null, starter = {} } = {}) {
+function completionServer({ posted = SAVE_TIMEOUT, attempts = {}, language = null, starter = {}, offered = '' } = {}) {
     const server = { requests: [], sent: [], bodies: [], attempts, replaced: [], held: [], hold: () => false };
-    const answer = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => '', json: async () => body });
+    // `offered`: the Access a first setup's answer offers to restart into (setup_restart.js).
+    const headers = { get: (name) => (name === 'X-Ouroboros-First-Access' ? offered || null : null) };
+    const answer = (status, body) => ({ ok: status >= 200 && status < 300, status, headers, text: async () => '', json: async () => body });
     server.fetch = async (url, init = {}) => {
         const call = `${init.method || 'GET'} ${String(url)}`;
         if (!PASSIVE_READS.has(call)) server.requests.push(call);
@@ -637,9 +640,44 @@ test('a confirmed restart comes from the attempt\'s own receipt, never from a gu
     }, { fetch: server.fetch, location: server.location });
 });
 
+test('a first setup\'s own answer says that its restart is offered, whether it came at once or was read back', async () => {
+    // Offered: a plain tab goes to the main page, which restarts. Any other keeps the card. The readiness probe is never read.
+    for (const [offered, late] of [['pro', false], ['pro', true], ['', false]]) {
+        const server = completionServer({ offered, ...(late ? {} : { posted: { status: 200, body: receipt('pro', true) } }) });
+        await withWizard(SUMMARY_FIRST, `save=first-setup-${offered || 'used'}-${late}`, async ({ doc }) => {
+            doc.getElementById('next-btn').fire('click');
+            await settle();
+            if (late) {
+                server.attempts[server.sent[0]] = { saved: true, receipt: receipt('pro', true) };
+                doc.getElementById('check-save-btn').fire('click');
+                await settle();
+            }
+            assert.deepEqual(server.replaced, offered ? ['/'] : []);
+            assert.equal(/restart to apply it/.test(doc.getElementById('root').innerHTML), !offered);
+            assert.ok(!server.requests.includes('GET /api/onboarding'));
+        }, { fetch: server.fetch, location: server.location });
+    }
+});
+
+test('an older app\'s setup window gets the exact receipt: the page reads nothing more and goes nowhere', async () => {
+    const server = completionServer({ offered: 'pro', posted: { status: 200, body: receipt('pro', true) } });
+    await withWizard(SUMMARY_FIRST, 'save=older-launcher', async ({ doc }) => {
+        const finished = [];
+        window.pywebview = { api: { onboarding_finished: (message) => finished.push(message) } };
+        try {
+            doc.getElementById('next-btn').fire('click');
+            await settle();
+            assert.deepEqual(finished, [{ ok: true, restart_required: true, runtime_mode: 'pro' }]);
+            assert.deepEqual([server.requests, server.replaced], [['POST /api/onboarding/complete'], []]);
+        } finally {
+            delete window.pywebview;
+        }
+    }, { fetch: server.fetch, location: server.location });
+});
+
 test('a framed wizard tells its host the chosen access level by its label as well as its id', async () => {
     // The browser twin of the restart screen (onboarding_overlay.js) prints the label; without it a person reads only "The chosen access…".
-    const server = completionServer();
+    const server = completionServer({ offered: 'cyber_pro' });
     await withWizard(SUMMARY_FIRST, 'save=framed-restart', async ({ doc }) => {
         const posted = [];
         window.parent = { postMessage: (message) => posted.push(message) };
@@ -648,8 +686,8 @@ test('a framed wizard tells its host the chosen access level by its label as wel
         server.attempts[server.sent[0]] = { saved: true, receipt: receipt('cyber_pro', true) };
         doc.getElementById('check-save-btn').fire('click');
         await settle();
-        assert.deepEqual(posted.map((message) => [message.type, message.restart_required, message.runtime_mode, message.runtime_label]),
-            [['ouroboros:onboarding-complete', true, 'cyber_pro', 'Cyber Pro']]);
+        assert.deepEqual(posted, [{ type: 'ouroboros:onboarding-complete', restart_required: true, runtime_mode: 'cyber_pro',
+            runtime_label: 'Cyber Pro', restart_offered: true }]);
     }, { fetch: server.fetch, location: server.location });
 });
 
@@ -683,7 +721,7 @@ test('Start carries the saved-agents read of its draft; once refused, Reload sav
         await settle();
         await press('next-btn');   // Accounts → Summary
         await press('next-btn');   // "Start Ouroboros": refused, nothing saved
-        assert.deepEqual(server.bodies[0].assignments_if_unchanged, { read: 'before' });
+        assert.deepEqual([server.bodies[0].assignments_if_unchanged, server.bodies[0].generatedSubagents], [{ read: 'before' }, undefined], 'saved agents are not setup\'s own');
         assert.match(html(), /id="reload-agents-btn"[^>]*>Reload saved agents</);
         assert.deepEqual(server.replaced, []);
         saved = preview(['first', 'added'], 'after');   // another window added an agent
@@ -718,28 +756,148 @@ test('the API section is badged by what is entered: a key or a local model reads
     assert.match(html, /id="wizard-more-providers-badge" class="selection-badge">Optional</);
 });
 
-test('typing a key or a local source updates the inner disclosure badges live; clearing it reverts the badge', async () => {
+// A provider test answered per key: `answers[key]` is its body, held while it is a function's promise; `asked` collects the requests.
+function keyServer(answers, rest = () => ({})) {
+    const asked = [];
+    const fetch = async (url, init = {}) => {
+        let body = rest(String(url), init);
+        if (String(url) === '/api/providers/test') {
+            const request = JSON.parse(init.body);
+            asked.push(request);
+            body = answers[Object.entries(request.overrides).find(([key]) => key.endsWith('_KEY'))[1]];
+            if (typeof body === 'function') body = await body();
+        }
+        return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+    };
+    return { asked, fetch };
+}
+const typeInto = (doc) => (id, value) => { const input = doc.getElementById(id); input.value = value; input.fire('input'); };
+const leaveField = (doc) => async (id) => { doc.getElementById('root').fire('change', { target: { id } }); await settle(); };
+
+test('a typed key turns its disclosure\'s badge to Configured once its provider took it, a local source at once; clearing it reverts the badge', async () => {
+    const { asked, fetch } = keyServer({ 'zai-test-key-not-real': { ok: true }, 'zai-test-key-refused': { ok: false, error: 'Invalid key' } });
     await withWizard(BOOTSTRAP, 'badge=live-typing', async ({ doc }) => {
         const badgeText = (id) => doc.getElementById(id).textContent;
-        const type = (id, value) => { const input = doc.getElementById(id); input.value = value; input.fire('input'); };
+        const type = typeInto(doc), leave = leaveField(doc);
         // The outer Accounts badge is drawn by accessRowState (its own test); here the two inner ones, which
         // used to stay as rendered until the next full render.
         type('zai-key', 'zai-test-key-not-real');
-        assert.equal(badgeText('wizard-more-providers-badge'), 'Configured', 'typing a "more options" key live-badges that disclosure');
+        assert.deepEqual([badgeText('wizard-more-providers-badge'), asked], ['Optional', []], 'typed is not yet configured');
+        await leave('zai-key');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Configured', 'answered it is');
         assert.equal(badgeText('wizard-local-model-badge'), 'Optional', 'unrelated to the local model disclosure');
         type('zai-key', '');
         assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'clearing it by typing reverts the badge the same way');
         // A region or plan holds the section open but is no credential: no connection becomes ready, so it stays Optional.
         type('zai-plan', 'coding');
         type('minimax-region', 'cn_zh');
-        assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'a plan or region alone configures nothing');
+        await leave('zai-plan');
+        assert.deepEqual([badgeText('wizard-more-providers-badge'), asked.length], ['Optional', 1], 'a plan or region alone configures and asks nothing');
+        type('zai-key', 'zai-test-key-refused');
+        await leave('zai-key');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'a refused key configures nothing');
         type('zai-key', 'zai-test-key-not-real');
-        assert.equal(badgeText('wizard-more-providers-badge'), 'Configured', 'its key makes the connection ready');
-        type('zai-key', '');
-        assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'the plan and region left behind configure nothing');
+        await leave('zai-key');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Configured');
+        assert.deepEqual(asked.at(-1), { provider_id: 'zai', overrides: { ZAI_API_KEY: 'zai-test-key-not-real', ZAI_PLAN: 'coding' } });
         type('local-source', '/models/local-test.gguf');
         assert.equal(badgeText('wizard-local-model-badge'), 'Configured', 'typing a local source live-badges that disclosure');
-    });
+    }, { fetch });
+});
+
+test('Continue hears the provider first: a refused key holds it with one sentence, an edit frees it, no credits goes on and Summary says so', async () => {
+    let answer;
+    const { asked, fetch } = keyServer({ 'sk-or-mistyped': () => new Promise((resolve) => { answer = resolve; }),
+        'sk-or-unpaid': { ok: false, error: 'No credits' } }, () => ({ items: [], model_sources: [], errors: [] }));
+    const REFUSED = 'OpenRouter rejected this key. Copy it again or clear it.';
+    const held = { ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, zaiKey: BOOTSTRAP.secretPlaceholder } };  // a key saved before
+    await withWizard(held, 'key-refused', async ({ doc }) => {
+        const line = doc.getElementById('root').querySelector('.wizard-error').firstElementChild, next = doc.getElementById('next-btn');
+        const title = () => doc.getElementById('root').innerHTML.match(/class="step-title">([^<]*)/)[1];
+        const type = typeInto(doc), click = async (id) => { doc.getElementById(id).fire('click'); await settle(); };
+        await leaveField(doc)('zai-key');
+        type('openrouter-key', 'sk-or-mistyped');
+        assert.deepEqual([line.textContent, next.disabled], ['', false], 'nothing is asked while the key is typed');
+        await click('next-btn');
+        assert.deepEqual([title(), line.textContent, next.disabled], ['Accounts', 'Checking the key…', true]);
+        answer({ ok: false, error: 'Invalid key' });
+        await settle();
+        assert.deepEqual([title(), line.textContent, next.disabled], ['Accounts', REFUSED, true]);
+        type('openrouter-key', 'sk-or-unpaid');
+        assert.deepEqual([line.textContent, next.disabled], ['', false]);
+        await click('next-btn');
+        assert.equal(title(), 'Choose models', 'a key without credits is told and goes on');
+        assert.deepEqual(asked, ['sk-or-mistyped', 'sk-or-unpaid'].map((key) => ({ provider_id: 'openrouter', overrides: { OPENROUTER_API_KEY: key } })),
+            'each key typed here is asked about once, a saved one never');
+        await click('back-btn');
+        await click('next-btn');
+        assert.equal(asked.length, 2, 'and not again on the way back');
+        for (let step = 1; step < BOOTSTRAP.stepOrder.length - 1; step += 1) await click('next-btn');
+        assert.match(doc.getElementById('root').innerHTML, /<strong>Z\.ai \(GLM\)<\/strong><span>configured<\/span>[\s\S]*<strong>OpenRouter<\/strong><span>This key has no credits<\/span>/);
+    }, { fetch });
+});
+
+test('a key this install sends to an address of its own is not tried by setup: the bootstrap names its kind and Continue goes on', async () => {
+    const { asked, fetch } = keyServer({}, () => ({ items: [], model_sources: [], errors: [] }));
+    const own = { ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, ownAddressKinds: ['cloudru'] } };
+    await withWizard(own, 'key-own-address', async ({ doc }) => {
+        typeInto(doc)('cloudru-key', 'fixture-cloudru');
+        await leaveField(doc)('cloudru-key');
+        assert.equal(doc.getElementById('wizard-more-providers-badge').textContent, 'Configured', 'it counts as entered');
+        doc.getElementById('next-btn').fire('click');
+        await settle();
+        assert.deepEqual([doc.getElementById('root').innerHTML.match(/class="step-title">([^<]*)/)[1], asked], ['Choose models', []]);
+    }, { fetch });
+});
+
+test('a refusal goes with the answer that replaces it: after Try again nothing of it stands beside an open Continue', async () => {
+    const answers = [{ ok: false, error: 'Invalid key' }, { ok: true }];
+    const { asked, fetch } = keyServer({ 'sk-or-fixture': () => answers.shift() }, () => ({ items: [], model_sources: [], errors: [] }));
+    await withWizard(BOOTSTRAP, 'key-again', async ({ doc }) => {
+        const root = doc.getElementById('root'), line = root.querySelector('.wizard-error').firstElementChild, next = doc.getElementById('next-btn');
+        typeInto(doc)('openrouter-key', 'sk-or-fixture');
+        next.fire('click');
+        await settle();
+        assert.deepEqual([line.textContent, next.disabled], ['OpenRouter rejected this key. Copy it again or clear it.', true]);
+        const again = { closest: (at) => (at.includes('key-check-again') ? { closest: () => ({ dataset: { keyCheck: 'openrouter-key' } }) } : null) };  // Try again in that key's line
+        root.fire('click', { target: again });
+        await settle();
+        assert.deepEqual([asked.length, line.textContent, next.disabled], [2, '', false]);
+    }, { fetch });
+});
+
+test('an edit takes back a press of Continue that waits: nobody is carried off the key he is typing', async () => {
+    let answer;
+    const { asked, fetch } = keyServer({ 'sk-or-first': () => new Promise((resolve) => { answer = resolve; }) }, () => ({ items: [], model_sources: [], errors: [] }));
+    await withWizard(BOOTSTRAP, 'key-edited', async ({ doc }) => {
+        const root = doc.getElementById('root'), line = root.querySelector('.wizard-error').firstElementChild, next = doc.getElementById('next-btn');
+        typeInto(doc)('openrouter-key', 'sk-or-first');
+        next.fire('click');
+        await settle();
+        assert.deepEqual([line.textContent, next.disabled], ['Checking the key…', true]);
+        typeInto(doc)('openrouter-key', 'sk-or-first-and-mo');
+        assert.deepEqual([line.textContent, next.disabled], ['', false]);
+        answer({ ok: true });
+        await settle();
+        assert.deepEqual([root.innerHTML.match(/class="step-title">([^<]*)/)[1], asked.length], ['Accounts', 1], 'and the unfinished key is not sent');
+    }, { fetch });
+});
+
+test('Review & start waits for the answer about a key typed there, and a refused one keeps it on Accounts', async () => {
+    const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
+    for (const [query, answer, reached] of [['quick-refused', { ok: false, error: 'Invalid key' }, 'Accounts'], ['quick-limited', { ok: false, error: 'Rate limited' }, 'Consciousness']]) {
+        const { asked, fetch } = keyServer({ 'sk-ant-fixture': answer }, (url) => (url === '/api/claudexor/status' ? subscription.status
+            : url.includes('model-catalog') ? subscription.catalog : url === '/api/onboarding/subagents/preview' ? subscription.preview : {}));
+        await withWizard(BOOTSTRAP, query, async ({ doc }) => {
+            await settle();
+            assert.equal(doc.getElementById('quick-start-btn').hidden, false);
+            typeInto(doc)('anthropic-key', 'sk-ant-fixture');
+            doc.getElementById('quick-start-btn').fire('click');
+            await settle();
+            assert.equal(doc.getElementById('root').innerHTML.match(/class="step-title">([^<]*)/)[1], reached, query);
+            assert.deepEqual(asked, [{ provider_id: 'anthropic', overrides: { ANTHROPIC_API_KEY: 'sk-ant-fixture' } }]);
+        }, { fetch });
+    }
 });
 
 test('setup says why the built-in model runs on the processor, offers Stop while it loads, and takes an 80,000 window', async () => {
@@ -2026,7 +2184,8 @@ test(`after a ${status} preview, a model edit ${status === 400 ? 'asks again' : 
             assert.equal(el('skip-presets-btn').hidden, false, 'it stands, with the offer to finish without agent defaults');
             el('skip-presets-btn').fire('click'); await settle();
             assert.equal(sent.at(-1).skipSubscriptionPresets, true);
-            assert.match(el('root').innerHTML, /data-recovery-note>Automatic subscription presets were skipped\./);
+            assert.match(el('onboarding-left-out-note').textContent, /defaults are skipped.*stay signed in/);
+            assert.equal(el('skip-presets-btn').hidden, true, 'its way back stands with these words instead');
         }
     }, { fetch, prepare });
 });
@@ -2115,6 +2274,359 @@ test(`${scenario}: subscription proposals leave local Vision and the held Main a
     assert.equal(setup.posted[0][visionKey], scenario === 'local' ? '' : scenario === 'cloud-again' ? offeredVision : ownerVision);
 });
 }
+
+// Codex and Cursor signed in, over a preview and a Start that answer as the endpoints do: a draft that includes a program of
+// `setup.broken` is refused by that name (`setup.away`: the engine does not answer, which names none); any other gets an
+// agent for each included program, else the factory reviewer. `setup.saves`: what a Start that is not refused answers.
+const CURSOR_MODEL = 'claudexor::cursor=grok-test';
+function programSetup({ broken = ['cursor'], proposes = () => TEST_MODEL, connected = ['codex', 'cursor'], canExclude = (_draft, failed) => failed.length < 2 } = {}) {
+    const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
+    const [personal] = subscription.status.profiles.profiles;
+    const profiles = connected.map((harness_id) => ({ ...personal, profile: { ...personal.profile, harness_id } }));
+    const accountPools = connected.map((harness_id) => ({ harness_id, next_up: { kind: 'profile', profileId: personal.profile.profile_id } }));
+    const status = { ...subscription.status, profiles: { profiles, accountPools } };
+    const catalog = { ...subscription.catalog, model_sources: [...subscription.catalog.model_sources, { id: 'cursor', label: 'Cursor', credentialHarness: 'cursor' }],
+        items: [...subscription.catalog.items, { ...subscription.catalog.items[0], id: 'grok-test', value: CURSOR_MODEL, source_id: 'cursor' }] };
+    const reply = (body, answer = 200) => ({ ok: answer < 400, status: answer, headers: { get: () => null }, json: async () => body, text: async () => JSON.stringify(body) });
+    const setup = { status, broken, reason: 'empty', models: {}, away: false, accountsRead: true, previews: [], posted: [], checked: [], replaced: [],
+        saves: { status: 200, body: { ok: true, runtime_mode: 'advanced', restart_required: false } },
+        location: { origin: 'http://127.0.0.1:8765', href: 'http://127.0.0.1:8765/onboarding', search: '', hash: '', pathname: '/onboarding', replace: (href) => setup.replaced.push(href) } };
+    const included = (draft) => (draft.skipSubscriptionPresets ? [] : connected.filter((harness) => !draft.skipSubscriptionPresetsFor?.includes(harness)));
+    const refusal = (draft) => {
+        if (setup.away && included(draft).length) return reply({ ok: false, error: 'Agent defaults were not made.', code: 'daemon_unavailable',
+            detail: 'The engine did not answer.', can_skip: true, saved: false }, 503);
+        const programs = included(draft).filter((harness) => setup.broken.includes(harness))
+            .map((harness) => ({ harness, reason: setup.reason, detail: `The engine listed no models for ${harness}.` }));
+        return programs.length ? reply({ ok: false, error: 'Agent defaults were not made.', code: 'models_unavailable', detail: programs[0].detail,
+            can_skip: true, saved: false, programs, can_exclude: canExclude(draft, programs) }, 503) : null;
+    };
+    setup.fetch = async (url, init = {}) => {
+        const path = String(url), draft = init.body ? JSON.parse(init.body) : {};
+        if (path === '/api/claudexor/status') return setup.accountsRead ? reply(status) : reply({ error: 'The engine did not answer.', code: 'daemon_unreachable' }, 503);
+        if (path.startsWith('/api/model-catalog') || path.startsWith('/api/onboarding/model-catalog')) return reply(catalog);
+        if (path === '/api/onboarding/complete') {
+            setup.posted.push(draft);
+            return refusal(draft) || reply(setup.saves.body, setup.saves.status);
+        }
+        const attempt = /^\/api\/onboarding\/complete\?attempt=(.+)$/.exec(path)?.[1];
+        if (attempt) { setup.checked.push(attempt); return reply({ saved: null }); }
+        if (path !== '/api/onboarding/subagents/preview') return reply({});
+        setup.previews.push(draft);
+        const main = draft.OUROBOROS_MODEL || proposes(draft);
+        const items = included(draft).map((harness) => ({ subagent_id: harness, recommended_use: 'General tasks.', review_eligible: true,
+            route: { kind: 'agent_session', target_id: `${harness}=${setup.models[harness] || `${harness}-test`}` } }));
+        return refusal(draft) || reply({ ...subscription.preview, ok: true, known_spend_gaps: [], partly_counted_spend: [],
+            model_settings: draft.propose_models.includes('OUROBOROS_MODEL') && main !== draft.OUROBOROS_MODEL ? { OUROBOROS_MODEL: main } : {},
+            available_subagents: { enabled: true, items: items.length ? items : [{ subagent_id: 'review-1', recommended_use: 'Independent review.',
+                review_eligible: true, minted_from: 'factory_default', route: { kind: 'api_model', target_id: main } }] } });
+    };
+    return setup;
+}
+// A first setup reached through subscriptions alone: Main awaits a proposal.
+const NO_KEYS = { ...BOOTSTRAP, freshInstall: true, initialState: { ...BOOTSTRAP.initialState, mainModel: '' },
+    modelDefaults: { ...BOOTSTRAP.modelDefaults, openrouter: { ...BOOTSTRAP.modelDefaults.openrouter, main: '', light: '', fallback: '' } } };
+const hand = (doc) => {
+    const el = (id) => doc.getElementById(id), press = async (id) => { el(id).fire('click'); await settle(); };
+    return { el, press, line: () => el('root').querySelector('.wizard-error').firstElementChild.textContent,
+        named: () => (el('onboarding-programs-row').hidden ? '' : el('onboarding-programs-note').textContent),
+        toSummary: async () => { for (const id of ['quick-start-btn', 'next-btn', 'next-btn']) await press(id); } };
+};
+const agents = (draft) => draft.OUROBOROS_SUBAGENTS.items.map((row) => row.subagent_id);
+
+test('a program that lists no models holds Review & start with the choice above; without it setup goes on and Start says the same', async () => {
+    const setup = programSetup();
+    await withWizard(NO_KEYS, 'left-out-at-accounts', async ({ doc }) => {
+        const { el, press, line, named, toSummary } = hand(doc);
+        await settle();
+        assert.match(named(), /Cursor.*no models/);
+        assert.equal(el('onboarding-access-row').hidden, true, 'the models row beneath does not repeat it');
+        await press('quick-start-btn');
+        assert.deepEqual([line(), /Start Ouroboros/.test(el('root').innerHTML)], ['Choose above how to continue.', false]);
+        // Try again reads the accounts, the models and the set once more; Cursor still lists none.
+        const asked = setup.previews.length;
+        await press('onboarding-programs-retry');
+        assert.ok(setup.previews.length > asked);
+        assert.match(named(), /^Cursor listed no models\./);
+
+        await press('onboarding-programs-skip');
+        assert.deepEqual(setup.previews.at(-1).skipSubscriptionPresetsFor, ['cursor']);
+        assert.deepEqual([named(), line()], ['', ''], 'chosen: nothing is asked any more');
+        await toSummary();
+        assert.match(el('root').innerHTML, /Codex, Cursor connected · no agents added for Cursor/, 'Summary says it in the Agents row');
+        assert.equal(setup.posted.length, 0, 'no press but Start saves');
+        await press('next-btn');
+    }, { fetch: setup.fetch, location: setup.location });
+    assert.equal(setup.posted.length, 1);
+    assert.deepEqual([setup.posted[0].subscriptionsConnected, setup.posted[0].skipSubscriptionPresets, setup.posted[0].skipSubscriptionPresetsFor], [true, false, ['cursor']]);
+    assert.deepEqual([agents(setup.posted[0]), setup.posted[0].OUROBOROS_MODEL], [['codex'], TEST_MODEL]);
+    assert.equal(setup.posted[0].generatedSubagents, true, 'an untouched list of agent defaults is told as such');
+    assert.ok(setup.previews.every((draft) => !('generatedSubagents' in draft)), 'to Start alone');
+});
+
+// The list was made while Cursor answered; Start checks again and refuses it by name. Each way on makes the untouched
+// list anew: it is never sent back as if the owner had written it.
+for (const [query, choose, expected, declared] of [
+    ['try-again', async ({ press }, setup) => { setup.broken = []; await press('onboarding-programs-retry'); }, ['codex', 'cursor'], { generatedSubagents: true }],
+    ['without-cursor', ({ press }) => press('onboarding-programs-skip'), ['codex'], { skipSubscriptionPresetsFor: ['cursor'], generatedSubagents: true }],
+    ['skip', ({ press }) => press('skip-presets-btn'), ['review-1'], { skipSubscriptionPresets: true, generatedSubagents: undefined }],
+]) {
+test(`a refusal at Start names the program and saves nothing: ${query} makes the list anew for the next Start`, async () => {
+    const setup = programSetup({ broken: [] });
+    await withWizard(NO_KEYS, `refused-at-start-${query}`, async ({ doc }) => {
+        const page = hand(doc), { el, press, line, named, toSummary } = page;
+        await settle();
+        await toSummary();
+        assert.deepEqual([named(), el('skip-presets-btn').hidden], ['', true]);
+        setup.broken = ['cursor'];
+        await press('next-btn');  // Start Ouroboros
+        assert.equal(setup.posted.length, 1);
+        assert.match(named(), /Cursor.*no models/);
+        assert.match(line(), /Nothing was saved.*Choose above/);
+        assert.equal(el('skip-presets-btn').hidden, false);
+
+        await choose(page, setup);
+        assert.equal('OUROBOROS_SUBAGENTS' in setup.previews.at(-1), false, 'nobody edited the list');
+        assert.deepEqual([named(), line(), el('skip-presets-btn').hidden], ['', '', true]);
+        assert.equal(setup.posted.length, 1, 'the choice saves nothing');
+        if (query !== 'try-again') assert.deepEqual([el('onboarding-left-out-row').hidden, el('onboarding-left-out-undo').disabled], [false, false], 'the way back may be pressed');
+        await press('next-btn');
+    }, { fetch: setup.fetch, location: setup.location });
+    assert.deepEqual([setup.posted.length, agents(setup.posted.at(-1)), setup.replaced], [2, expected, ['/']]);
+    for (const [key, value] of Object.entries({ subscriptionsConnected: true, skipSubscriptionPresets: false, ...declared })) assert.deepEqual(setup.posted.at(-1)[key], value, key);
+});
+}
+
+test('a model gone by Start is said as gone, and Try again puts what is listed now into the next Start', async () => {
+    const setup = programSetup({ broken: [] });
+    await withWizard(NO_KEYS, 'model-gone-at-start', async ({ doc }) => {
+        const { press, named, toSummary } = hand(doc);
+        await settle();
+        await toSummary();
+        Object.assign(setup, { broken: ['cursor'], reason: 'incompatible' });
+        await press('next-btn');
+        assert.match(named(), /missing from Cursor/);
+        Object.assign(setup, { broken: [], models: { cursor: 'cursor-newer' } });
+        await press('onboarding-programs-retry');
+        assert.equal(named(), '');
+        await press('next-btn');
+    }, { fetch: setup.fetch, location: setup.location });
+    assert.deepEqual(setup.posted.map((draft) => [draft.generatedSubagents, ...draft.OUROBOROS_SUBAGENTS.items.map((row) => row.route.target_id)]),
+        [[true, 'codex=codex-test', 'cursor=cursor-test'], [true, 'codex=codex-test', 'cursor=cursor-newer']]);
+});
+
+for (const [query, saves, checks] of [['unknown', SAVE_TIMEOUT, true],
+    ['stored', { status: 500, body: { ok: false, saved: true, post_commit_failed: 'supervisor start', error: 'The supervisor did not start.' } }, false]]) {
+test(`the ways on of a named refusal end with the next Start's answer (${query}), and only that Start is checked`, async () => {
+    const setup = programSetup({ broken: [] });
+    await withWizard(NO_KEYS, `named-then-${query}`, async ({ doc }) => {
+        const { el, press, line, named, toSummary } = hand(doc);
+        await settle();
+        await toSummary();
+        setup.broken = ['cursor'];
+        await press('next-btn');
+        assert.match(named(), /^Cursor listed no models\./);
+        Object.assign(setup, { broken: [], saves });
+        await press('next-btn');  // Start once more, with the list as it was
+        assert.deepEqual([setup.posted.length, named(), el('skip-presets-btn').hidden], [2, '', true]);
+        assert.match(line(), checks ? /The save result is unknown/ : /Your settings WERE written/);
+        assert.equal(/id="check-save-btn"/.test(el('root').innerHTML), checks);
+        if (checks) await press('check-save-btn');
+        assert.deepEqual(setup.checked, checks ? [setup.posted[1].attempt_id] : []);
+        assert.notEqual(setup.posted[0].attempt_id, setup.posted[1].attempt_id);
+    }, { fetch: setup.fetch, location: setup.location });
+});
+}
+
+for (const [outcome, saves] of [['unknown', SAVE_TIMEOUT],
+    ['stored', { status: 500, body: { ok: false, saved: true, error: 'Supervisor failed.' } }], ['refused', null]]) {
+test(`Start with an edited list keeps its ${outcome} result when the earlier Preview answers last`, async () => {
+    const setup = programSetup({ broken: [] }), editor = accessEditorDom();
+    const prepare = (doc) => {
+        const byId = doc.getElementById;
+        doc.getElementById = (id) => id === 'onboarding-available-subagents' ? editor.doc.getElementById() : byId(id);
+    };
+    let hold = false, release;
+    const fetch = async (url, init) => {
+        const answer = await setup.fetch(url, init);
+        if (hold && String(url) === '/api/onboarding/subagents/preview') {
+            return new Promise((resolve) => { release = () => resolve(answer); });
+        }
+        return answer;
+    };
+    await withWizard(NO_KEYS, `late-preview-${outcome}`, async ({ doc }) => {
+        const { el, press, line, named } = hand(doc);
+        await settle();
+        await press('next-btn');
+        editor.row().querySelector('[data-subagent-field="recommended_use"]').emit('input', 'My helper');
+        for (const step of NO_KEYS.stepOrder.slice(2)) {
+            hold = step === 'summary';
+            setup.broken = hold && saves ? ['cursor'] : [];
+            await press('next-btn');
+        }
+        assert.equal(typeof release, 'function');
+        if (saves) setup.saves = saves;
+        setup.broken = saves ? [] : ['cursor'];
+        await press('next-btn');
+        assert.equal(setup.posted[0].OUROBOROS_SUBAGENTS.items[0].recommended_use, 'My helper');
+        hold = false;
+        release();
+        await settle();
+        assert.equal(el('skip-presets-btn').hidden, Boolean(saves));
+        if (saves) {
+            assert.equal(named(), '');
+            assert.match(line(), outcome === 'unknown' ? /unknown/ : /WERE written/);
+        } else {
+            assert.match(named(), /Cursor.*no models/);
+            assert.match(line(), /Nothing was saved/);
+            assert.equal(el('onboarding-programs-retry').disabled, false);
+        }
+        if (outcome === 'unknown') await press('check-save-btn');
+        assert.deepEqual(setup.checked, outcome === 'unknown' ? [setup.posted[0].attempt_id] : []);
+        assert.equal(setup.posted.length, 1);
+        assert.deepEqual(setup.replaced, []);
+    }, { fetch, location: setup.location, prepare });
+});
+}
+
+test('OpenRouter Main can continue without Cursor when Claude Code has only an API key', async () => {
+    const setup = programSetup({ connected: ['cursor'] });
+    const { profiles, accountPools } = setup.status.profiles;
+    profiles.push({ ...profiles[0], profile: { ...profiles[0].profile, harness_id: 'claude', credential_kind: 'api_key' } });
+    accountPools.push({ harness_id: 'claude', next_up: { kind: 'api_key_route' } });
+    const bootstrap = { ...BOOTSTRAP, freshInstall: true, initialState: { ...BOOTSTRAP.initialState, openrouterKey: BOOTSTRAP.secretPlaceholder } };
+    await withWizard(bootstrap, 'key-only-claude', async ({ doc }) => {
+        const { el, press } = hand(doc);
+        await settle();
+        assert.match(el('agents-outcome').textContent, /Signed in to Claude Code and Cursor/);
+        assert.equal(setup.previews.at(-1).subscriptionsConnected, true);
+        assert.equal(el('onboarding-programs-skip').textContent, 'Continue without Cursor');
+        await press('onboarding-programs-skip');
+        assert.equal(setup.previews.at(-1).subscriptionsConnected, false);
+        for (const _step of bootstrap.stepOrder) await press('next-btn');
+    }, { fetch: setup.fetch, location: setup.location });
+    assert.deepEqual(setup.replaced, ['/']);
+    const [sent] = setup.posted;
+    assert.deepEqual([sent.OUROBOROS_MODEL, sent.subscriptionsConnected, sent.skipSubscriptionPresetsFor, agents(sent)],
+        [SHIPPED.main, false, ['cursor'], ['review-1']]);
+});
+
+test('with only Cursor signed in, going on without it is offered while a key can carry setup: refused or cleared, it goes at once', async () => {
+    // As the server judges it: by the key as the form spells it.
+    const setup = programSetup({ connected: ['cursor'], canExclude: (draft) => Boolean(draft.OPENROUTER_API_KEY) });
+    const keys = keyServer({ 'sk-or-refused': { ok: false, error: 'Invalid key' }, 'sk-or-works': { ok: true }, 'sk-or-other': { ok: false, error: 'Rate limited' } });
+    const fetch = (url, init) => (String(url) === '/api/providers/test' ? keys : setup).fetch(url, init);
+    const clear = Object.assign(inertElement(), { getAttribute: () => 'openrouter-key' });
+    const prepare = (doc) => { const root = doc.getElementById('root'), all = root.querySelectorAll; root.querySelectorAll = (selector) => (selector === '[data-clear]' ? [clear] : all(selector)); };
+    await withWizard(NO_KEYS, 'key-opens-the-way-on', async ({ doc }) => {
+        const { el, press, named } = hand(doc), type = typeInto(doc);
+        const offered = () => (el('onboarding-programs-skip').hidden ? '' : el('onboarding-programs-skip').textContent);
+        await settle();
+        assert.deepEqual([/^Cursor listed no models\./.test(named()), offered()], [true, '']);
+        const typed = async (key) => {
+            const since = setup.previews.length;
+            type('openrouter-key', key);
+            await settle();
+            const typing = offered();
+            assert.equal(setup.previews.length, since, 'nothing is asked while a key is typed');
+            await leaveField(doc)('openrouter-key');
+            assert.match(named(), /^Cursor listed no models\./, 'the program stays named');
+            return [typing, setup.previews.length - since, offered()];
+        };
+        const ON = 'Continue without Cursor';
+        assert.deepEqual(await typed('sk-or-refused'), ['', 0, ''], 'a refused key opens nothing');
+        assert.deepEqual(await typed('sk-or-works'), ['', 1, ON]);
+        assert.deepEqual(await typed('sk-or-refused'), ['', 0, ''], 'the key that opened it was replaced by one its provider refused');
+        await press('onboarding-programs-retry');
+        assert.equal(offered(), '', 'nor does the server, which counts that key, bring it back');
+        assert.deepEqual((await typed('sk-or-other')).slice(2), [ON], 'a provider that says nothing of the key holds nobody');
+        assert.deepEqual((await typed('')).filter((said) => said === ON), [], 'emptied, the offer goes with the last letter');
+        assert.deepEqual((await typed('sk-or-works')).slice(2), [ON]);
+        clear.fire('click');
+        assert.equal(offered(), '', 'and at once with Clear');
+        await settle();
+        assert.deepEqual([offered(), Boolean(setup.previews.at(-1).OPENROUTER_API_KEY)], ['', false]);
+        assert.deepEqual((await typed('sk-or-works')).slice(2), [ON]);
+        await press('onboarding-programs-skip');
+        assert.deepEqual([named(), setup.previews.at(-1).skipSubscriptionPresetsFor], ['', ['cursor']]);
+    }, { fetch, location: setup.location, prepare });
+});
+
+test('Summary says that accounts were not checked where their read did not answer', async () => {
+    const setup = programSetup({ broken: [] });
+    setup.accountsRead = false;
+    const saved = { ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, openrouterKey: BOOTSTRAP.secretPlaceholder } };
+    await withWizard(saved, 'accounts-unread', async ({ doc }) => {
+        const { el, press } = hand(doc);
+        await settle();
+        for (const _step of saved.stepOrder.slice(1)) await press('next-btn');
+        assert.match(el('root').innerHTML, /<strong>Agents<\/strong><span>[^<]* · accounts not checked<\/span>/);
+    }, { fetch: setup.fetch, location: setup.location });
+});
+
+test('a program left out takes its proposed Main with it; a Main the owner chose there stays', async () => {
+    const proposes = (draft) => (draft.skipSubscriptionPresetsFor?.includes('cursor') ? TEST_MODEL : CURSOR_MODEL);
+    for (const own of [false, true]) {
+        const setup = programSetup({ broken: [], proposes });
+        await withWizard(NO_KEYS, `left-out-main-${own}`, async ({ doc }) => {
+            const { el, press, named, toSummary } = hand(doc);
+            await settle();
+            if (own) {
+                await press('next-btn');  // Accounts → Models
+                el('main-model').value = 'claudexor::cursor=owner-model'; el('main-model').fire('input'); await settle();
+                await press('back-btn');
+            }
+            await toSummary();
+            setup.broken = ['cursor'];
+            await press('next-btn');
+            assert.match(named(), /^Cursor listed no models\./);
+            assert.equal(setup.posted[0].OUROBOROS_MODEL, own ? 'claudexor::cursor=owner-model' : CURSOR_MODEL);
+            await press('onboarding-programs-skip');
+            await press('next-btn');
+        }, { fetch: setup.fetch, location: setup.location });
+        assert.deepEqual([setup.posted.length, setup.posted.at(-1).OUROBOROS_MODEL], [2, own ? 'claudexor::cursor=owner-model' : TEST_MODEL]);
+    }
+});
+
+test('with nothing left to set up without the programs that failed, the way on is by hand and through Skip agent defaults', async () => {
+    const setup = programSetup({ broken: ['codex', 'cursor'] });
+    const bootstrap = { ...NO_KEYS, initialState: { ...NO_KEYS.initialState, openrouterKey: BOOTSTRAP.secretPlaceholder, mainModel: 'openai/gpt-test',
+        automaticModels: BOOTSTRAP.initialState.automaticModels.filter((key) => key !== 'mainModel') } };
+    await withWizard(bootstrap, 'nothing-left-without-them', async ({ doc }) => {
+        const { el, press, line, named } = hand(doc);
+        await settle();
+        assert.match(named(), /Codex, Cursor.*no models.*skip agent defaults.*Review/);
+        assert.equal(el('onboarding-programs-skip').hidden, true);
+        for (const _step of bootstrap.stepOrder.slice(1)) await press('next-btn');  // … → Summary, by hand
+        assert.match(el('root').innerHTML, />Start Ouroboros</);
+        await press('next-btn');
+        assert.deepEqual([setup.posted.length, line(), el('skip-presets-btn').hidden], [0, 'Choose above how to continue.', false]);
+        await press('skip-presets-btn');
+        assert.deepEqual([named(), line(), el('onboarding-left-out-undo').textContent], ['', '', 'Use agent defaults']);
+        await press('next-btn');
+    }, { fetch: setup.fetch, location: setup.location });
+    assert.deepEqual([setup.posted.length, setup.posted[0].skipSubscriptionPresets, agents(setup.posted[0])], [1, true, ['review-1']]);
+});
+
+test('Skip agent defaults needs a Main it can use: without one it leads to Models, and nothing is skipped yet', async () => {
+    const setup = programSetup({ broken: [], proposes: () => CURSOR_MODEL });
+    await withWizard(NO_KEYS, 'skip-needs-main', async ({ doc }) => {
+        const { el, press, line, named, toSummary } = hand(doc);
+        await settle();
+        await toSummary();
+        setup.broken = ['cursor'];
+        await press('next-btn');
+        setup.away = true;
+        await press('onboarding-programs-skip');  // Main was Cursor's own proposal and went with it; the engine proposes no other now
+        assert.deepEqual([named(), el('skip-presets-btn').hidden], ['', false]);
+        const asked = setup.previews.length;
+        await press('skip-presets-btn');
+        assert.match(el('root').innerHTML, /id="onboarding-model-roles"/, 'Models, where Main is chosen');
+        assert.equal(line(), 'Confirm the Main model before starting Ouroboros.');
+        assert.ok(setup.previews.slice(asked).every((draft) => !draft.skipSubscriptionPresets));
+        assert.equal(el('onboarding-left-out-undo').textContent, 'Include Cursor', 'the earlier choice stands');
+    }, { fetch: setup.fetch, location: setup.location });
+    assert.equal(setup.posted.length, 1, 'only the refused Start');
+});
 
 // A kept Light, cleared or shipped, is compiled as kept in the one read. A slot asked again that the catalog no longer
 // fills keeps its last value, so exactly the held values are asked once more, with nothing proposed over them.

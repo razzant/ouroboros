@@ -73,24 +73,17 @@ def live_url() -> str:
     return f"http://127.0.0.1:{int(os.environ.get('OUROBOROS_SERVER_PORT', '8765'))}"
 
 
-def _sibling_text(name: str) -> str:
-    try:
-        return Path(__file__).resolve().with_name(name).read_text(encoding="utf-8")
-    except OSError:
-        return ""
+REFERENCES = Path(__file__).resolve().parent
+try:
+    MEASURE_JS = (REFERENCES / "measure.js").read_text(encoding="utf-8")
+except OSError:
+    MEASURE_JS = ""
 
-
-MEASURE_JS = _sibling_text("measure.js")  # the ui_design snippet beside this file; measure() calls it on every screen
-
-def _sibling_module(name: str):
-    """A Python file beside this one, loaded by its path, never by a search of sys.path."""
-    spec = importlib.util.spec_from_file_location(f"ui_design_{name}", Path(__file__).resolve().with_name(f"{name}.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-place_plan = _sibling_module("place_plan").place_plan   # the places a change touches: place_plan.py beside this file
+# The place plan beside this file, never one found by searching sys.path.
+_spec = importlib.util.spec_from_file_location("ui_design_place_plan", REFERENCES / "place_plan.py")
+_plan = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_plan)
+place_plan = _plan.place_plan
 
 
 _JS = r"""
@@ -221,7 +214,8 @@ class Stand:
         self.url = url or live_url()
         self.executable_path = str(executable_path or "")   # an exact Chromium build: launched alone, never replaced
         self.engine = "chromium" if self.executable_path else engine
-        self.launch_args = [str(arg) for arg in launch_args or ()]   # browse_page's own, for that build
+        self.launch_args = [str(arg) for arg in launch_args or ()]
+        self.launch_args.extend(flag for flag in ("--disable-audio-output", "--mute-audio") if flag not in self.launch_args)
         self.sandbox, self.fallback, self.keep_intercepted = bool(sandbox), bool(fallback), bool(keep_intercepted)
         self.touch = self.width < 700 if touch is None else bool(touch)
         self.want_twin, self.twin, self.twin_error = bool(twin and self.web_root), None, ""
@@ -245,19 +239,22 @@ class Stand:
             self.version = str(getattr(self._browser, "version", "") or "")
             self.ctx = self._context(draft=True)
             self.page = self.ctx.new_page()
-            self.page.set_default_timeout(30000)
             if self.want_twin:
                 self.twin_ctx = self._context(draft=False)
                 self.twin = self.twin_ctx.new_page()
-                self.twin.set_default_timeout(30000)
         except BaseException:
             self._close()
             raise
         return self
 
     def _context(self, draft):
+        quiet = (REFERENCES / "browser_quiet.js").read_text(encoding="utf-8").strip()
+        if not quiet:
+            raise RuntimeError("Empty browser_quiet.js")
         ctx = self._browser.new_context(viewport={"width": self.width, "height": self.height}, device_scale_factor=self.scale,
                                         color_scheme=self.theme, service_workers="block", has_touch=self.touch)
+        ctx.add_init_script(f"{quiet}({json.dumps(self.engine)})")
+        ctx.set_default_timeout(30000)
         ctx.route("**/*", lambda route: self._http(route, draft))
         ctx.route_web_socket(re.compile(r".*"), self._ws)
         return ctx
@@ -265,6 +262,8 @@ class Stand:
     def _launch(self):
         if self.executable_path:   # Ouroboros's pinned headless shell, sandboxed and with browse_page's arguments
             return self._pw.chromium.launch(headless=True, executable_path=self.executable_path, chromium_sandbox=self.sandbox, args=self.launch_args)
+        if self.engine == "chromium":
+            return self._pw.chromium.launch(args=self.launch_args)
         try:
             engine, carried = getattr(self._pw, self.engine), None
             if self.engine == "webkit" and not (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or (wanted := Path(engine.executable_path)).is_file()):
@@ -272,11 +271,11 @@ class Stand:
                 carried = Path(importlib.util.find_spec("playwright").origin).parent.joinpath("driver/package/.local-browsers", *wanted.parts[-2:])
             return engine.launch(executable_path=carried if carried and carried.is_file() else None)
         except Exception as exc:   # the engine is not installed in this browsers root
-            if self.engine == "chromium" or not self.fallback:
+            if not self.fallback:
                 raise
             print(f"[live_stand] {self.engine} unavailable ({str(exc).splitlines()[0][:120]}); using chromium", flush=True)
             self.engine = "chromium"
-            return self._pw.chromium.launch()
+            return self._pw.chromium.launch(args=self.launch_args)
 
     def _close(self):
         try:
@@ -929,6 +928,7 @@ def look(spec: dict, report_path) -> dict:
     known: dict = {}
     outcomes = []
     if plan["all"] or plan["pages"] or plan["classes"] or rooms:
+        report["notes"].append("Speech is blocked; Chromium output is disabled. WebKit forces media mute in the page, which can change controls and autoplay.")
         for engine in spec["engines"]:
             report["engines"].append({"engine": engine["engine"], "status": "not started"})
             for viewport in spec["viewports"]:

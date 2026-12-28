@@ -691,9 +691,6 @@ def _run_retrieving_review(
         usable_window_tokens=review_native_transcript_bound(
             sendable, output_reserve=_DEEP_MAX_OUTPUT_TOKENS, **reviewer_window_binding(row)) // 4,
         ask=ask)
-    policy = {"output_contract": _REPORT_CONTRACT, "native_data_root": str(drive_root)}
-    policy.update(native_required_sources=task_facts["required_sources"],
-                  native_required_sources_ref=required_sources_ref or {})
     request = ReviewRequest(
         surface="deep_self_review",
         goal=ask.effective_goal,
@@ -705,7 +702,9 @@ def _run_retrieving_review(
         # REAL runtime root (R5), readable by the reviewer's own tools; memory
         # coverage itself is the inline whitelist in the task (byte-exact,
         # disposition-disclosed) — never receipts.
-        policy=policy,
+        policy={"output_contract": _REPORT_CONTRACT, "native_data_root": str(drive_root),
+                "native_required_sources": task_facts["required_sources"],
+                "native_required_sources_ref": required_sources_ref or {}},
         deadline_at=deadline_at,
     )
     # The logical window: what truly bounds either retrieving delivery — an explicit review
@@ -752,6 +751,7 @@ def _run_retrieving_review(
 
         executor = NativeToolRoundReviewExecutor(assignment, llm=llm)
     executor._logical_deadline_monotonic = None if window is None else opened_at + window
+    executor.progress_observer = emit_progress
     delivery = "agent_session" if row.is_session else "native_tool_rounds"
     emit_progress(
         f"Deep self-review via {delivery} on {sendable}: {_memory_line(task_facts['memory'])}, "

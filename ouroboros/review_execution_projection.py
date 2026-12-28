@@ -471,6 +471,10 @@ def _reviewer_verb(surface: str, phase: str, actor: Any) -> str:
     return "returned an unreadable verdict" if getattr(actor, "parse_status", "") == "malformed" else "answer received, verdict being read"
 
 
+def reviewer_name(surface: str, model: str) -> str:
+    return f"{_SURFACE_LABELS.get(surface) or surface.replace('_', ' ') + ' reviewer'} {model or 'not specified'}"
+
+
 def review_actor_progress_text(surface: str, phase: str, slot: Any, actor: Any = None) -> str:
     """One owner sentence per reviewer row: who it is (the frozen route display name),
     what it was asked for at start, and at settlement whether it answered, how it ran
@@ -478,9 +482,8 @@ def review_actor_progress_text(surface: str, phase: str, slot: Any, actor: Any =
     or that this was not reported) or why it did not
     (the engine's reported sentence, quoted; a spent window's reset instant). No code,
     id or custody state reaches the row; the record keeps them."""
-    label = _SURFACE_LABELS.get(surface) or f"{surface.replace('_', ' ')} reviewer"
     verb = _reviewer_verb(surface, phase, actor)
-    text = f"{label} {getattr(slot, 'model', '') or 'not specified'} {verb}"
+    text = f"{reviewer_name(surface, getattr(slot, 'model', ''))} {verb}"
     usage = getattr(actor, "usage", {}) or {} if actor is not None else {}
     reset_at = str(getattr(actor, "reset_at", "") or "") if actor is not None else ""
     if verb == "started":

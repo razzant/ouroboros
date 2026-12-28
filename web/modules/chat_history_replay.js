@@ -31,6 +31,8 @@ export function ownerMessageBubble(feed, row, chatId) {
             ? 'Button pressed; no quotable text was recorded. The label is the asking task’s text.'
             : row.opening_input_kind === 'owner_card_input'
                 ? 'Card input received. Any button label is the asking task’s text, not the owner’s words.'
+            : row.opening_input_kind === 'owner_forward'
+                ? 'Forwarded message. Its words are their writer’s.'
                 : 'Card answer. Any button label is the asking task’s text, not part of the answer.';
         bubble.setAttribute?.('aria-description', explanation);
         if (!bubble.title) bubble.title = explanation;
@@ -722,7 +724,7 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
     if (outcome && !summary.terminal && record.finished) return false;
     const isCardRow = dedupeKey.startsWith('cardrow|'), lifecycle = dedupeKey.startsWith('subagent-lifecycle:');
     const evolving = summary.terminal || outcome || lifecycle || isCardRow;
-    const activity = summary.activity ? { activity: summary.activity } : {};
+    const activity = summary.activity ? { activity: summary.activity, attempt: summary.attempt } : {};
     const anchorAddress = isCardRow ? exactRowAnchorAddress(anchor) : '';
     const matchesAnchor = Boolean(anchorAddress && String(row?.row_address || '') === anchorAddress
         && summary.replyAddress === anchorAddress

@@ -110,6 +110,31 @@ def test_an_unreadable_catalog_answer_is_read_again_on_the_same_descriptor(tmp_p
     assert metadata.known_operations(gateway) == readable["operations"]
 
 
+def test_an_engine_replaced_behind_one_descriptor_leaves_its_catalog_to_no_other(tmp_path):
+    """A tunnel's address and token outlive the engine behind it. The newer handshake ends what the earlier engine listed,
+    a read still under way included; a gateway of the earlier one reads for itself and leaves nothing in its place. A
+    local read, which shakes no hands, takes what the generation holds."""
+    endpoint = _generation(tmp_path)._endpoint
+
+    def shaken(sha):
+        gateway = SimpleNamespace(_endpoint=endpoint, engine_version="7.2.0", engine_build_sha=sha)
+        metadata.remember_handshake(gateway, {"engine": {"version": "7.2.0", "sha": sha}, "servingMode": "normal"})
+        return gateway
+
+    def read(gateway, said, meanwhile=lambda: None):
+        return metadata.operations(gateway, lambda: (meanwhile(), {"operations": [_route(said)]})[1])["operations"]
+
+    earlier = shaken("one")
+    assert read(earlier, "one") == [_route("one")] == metadata.known_operations(shaken("one"))  # one engine, met again
+    newer = shaken("two")
+    assert metadata.known_operations(newer) is metadata.known_operations(earlier) is None
+    assert read(earlier, "one") == [_route("one")] and metadata.known_operations(newer) is None
+    assert read(newer, "two", meanwhile=lambda: shaken("three")) == [_route("two")]
+    assert metadata.known_operations(shaken("three")) is None
+    assert read(shaken("three"), "three") == [_route("three")] == metadata.known_operations(shaken("three"))
+    assert read(SimpleNamespace(_endpoint=endpoint), "asked again") == [_route("three")]
+
+
 def test_waiters_share_one_unreadable_answer_and_the_next_read_asks_again(tmp_path):
     import threading
 

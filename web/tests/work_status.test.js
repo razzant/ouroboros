@@ -22,9 +22,10 @@ import {
     OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, behindWords, cardControlGuard, cardControls, cardMenuActions, cardWorkView, clock,
     emptyWorkState, indexDeadlineExpired, memberDeadlineExpired, memberPaused, memberState, ownStopPress, promoteChildCard, reasonText, reconcileWorkState, resumeAttemptClause,
     resayCardWorkView, resumeAttemptWords,
-    resumeTargets, roomAmber, roomStatusView, workControls, workLine, workMenuActions, workQuestion, workRowView,
+    resumeTargets, returnsOn, roomAmber, roomStatusView, workControls, workLine, workMenuActions, workQuestion, workRowView,
 } from '../modules/work_status.js';
 import { SERVER_REASONS, SERVER_SLEEPS, projection, room, serverMark, work as builtWork } from './work_fixture.js';
+import { inZone } from './helpers/time_zone.js';
 
 setMissTransport(() => Promise.resolve(null));
 const CASES = JSON.parse(readFileSync(new URL('./fixtures/work_projection_cases.json', import.meta.url), 'utf8')).cases;
@@ -198,6 +199,33 @@ test('a turn still preparing says its start step beside Preparing on the bar and
     // Only a preparing room says a line in the bar: a working room's reason stays beside its work.
     assert.equal(workLine(stateOf('held_continue').works[0]), 'Continue starts when 3 subagents of the earlier attempt finish');
     assert.equal(roomStatusView(stateOf('held_continue')).text, 'Working');
+});
+
+test('work the monthly limit stopped says when it goes on by itself, by the member of its live episode', (t) => {
+    const at = (returns_on, more = {}) => {
+        const stopped = { ...work('monthly_limit'), ...more };
+        stopped.members.states[stopped.episode.task_id].returns_on = returns_on;
+        return stopped;
+    };
+    const january = 'Monthly limit reached · goes on by itself on January 1';
+    // The same first of the month at the limit's midnight in Moscow, New York and Auckland, whatever zone reads it.
+    for (const reader of ['America/New_York', 'UTC', 'Pacific/Auckland']) {
+        inZone(t, reader);
+        for (const midnight of ['2100-12-31T21:00:00+00:00', '2101-01-01T05:00:00+00:00', '2100-12-31T11:00:00+00:00']) {
+            assert.equal(workLine(at(midnight)), january, `${midnight} read in ${reader}`);
+        }
+    }
+    const stopped = work('monthly_limit');  // as the server sends it
+    assert.equal(workRowView(stopped).secondary, january);
+    assert.equal(cardWorkView(stopped).secondary, january);
+    assert.equal(workLine(stopped.members.states[stopped.episode.task_id]), january, 'a helper\'s card says its own');
+    // Its moment has come: it only waits for its turn, and a date would be wrong.
+    assert.equal(workLine(at('2026-01-01T00:00:00+00:00')), 'Monthly limit reached · goes on by itself soon');
+    // An older server, or work that waits for a person: today's words.
+    assert.equal(workLine(work('spending_limit')), 'Spending limit reached');
+    // Past its deadline nothing continues it, and another stop's words stay its own.
+    assert.equal(workLine(at('2100-12-31T21:00:00+00:00', { deadline_expired: true })), 'Spending limit reached');
+    assert.match(workLine(at('2100-12-31T21:00:00+00:00', { because: work('paused_by_owner').because })), /^You paused it/);
 });
 
 test('reasons read their code through the catalog; counts stay parameters; an unknown code reads its sentence', () => {
@@ -1186,7 +1214,7 @@ test('on every surface the word is the work\'s word alone and the line carries i
         for (const item of works) {
             const word = activityWord(item);
             const line = workLine(item);
-            const reason = reasonText(item.because[0]);
+            const reason = returnsOn(item) ? 'Monthly limit reached' : reasonText(item.because[0]);
             if (reason && reason !== word) assert.ok(line.startsWith(reason), `${name}: the episode's sentence leads the line`);
             // Helpers and external runs still working side by side are one sentence; every other tail says its own.
             const both = ['helpers_running', 'delegated_running'].every((code) => item.tails.some((tail) => tail.code === code));

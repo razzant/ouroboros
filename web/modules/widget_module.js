@@ -25,6 +25,8 @@ export const WIDGET_BOARD_FRAME_BORDER_RESERVE = 0;
 // widget's code can read the nonce and post directly. The kinds and clips are the frame's (widget_frame.js).
 export const WIDGET_FAULT_REPORTS_PER_MOUNT = 10;
 const FAULT_KINDS = ['error', 'rejection', 'csp'];
+// The object a message's card carries for its widget. The tag, not the prototype: it reads the same from another realm.
+const isPlainObject = (value) => Object.prototype.toString.call(value) === '[object Object]';
 const faultText = (value, max) => (typeof value === 'string'
     ? value.replace(/(\/api\/widget-(?:assets|resources)\/)[A-Za-z0-9_-]+/g, '$1[redacted]').slice(0, max) : '');
 
@@ -190,8 +192,9 @@ export async function mountRouteIframeWidget(mount, tab, render, mountSignal = n
 // `messageHandlers` is the page's Set of WebSocket message handlers (fanned from
 // `ctx.ws.on('message')`); the frame's event subscription registers into it. `inline` is a
 // frame shown in a message instead (a living card, card_frames.js): `{fit(contentHeight),
-// fault(text)}` — the message's size policy replaces the board's, and a fault is the card's
-// to show. `board`: as for mountRouteIframeWidget.
+// fault(text), input}` — the message's size policy replaces the board's, a fault is the card's
+// to show, and `input` is the card's own object for the widget, which travels only on the
+// frame's port (attachFrameBridge). `board`: as for mountRouteIframeWidget.
 export async function mountModuleWidget(mount, tab, render, mountSignal = null, messageHandlers = null, inline = null,
     board = null) {
     // The parent owns API I/O and WebSocket forwarding. Native imports and
@@ -233,8 +236,11 @@ export async function mountModuleWidget(mount, tab, render, mountSignal = null, 
     }
     if (mountSignal?.aborted) { revokeWidgetAssetLease(lease); return; }
     if (resp && !resp.ok) {
-        mount.innerHTML = `<div class="skills-load-error">${escapeHtml(fmt('module load failed: {error}', { error: moduleSource || `HTTP ${resp.status}` }))}</div>`;
-        return;
+        // A failed start, as any other: its host says it (the card in a message in its own words, with Retry). The
+        // refusal is JSON `{error}`; the error carries it as fetchJson's do, so a host that words a server's answer can.
+        let body = null;
+        try { body = JSON.parse(moduleSource); } catch { /* another answer is said as written */ }
+        throw Object.assign(new Error(body?.error || moduleSource || `HTTP ${resp.status}`), { status: resp.status, body });
     }
     const expectedPrefix = extensionRoutePrefix(tab.skill);
     const nonce = frameNonce();
@@ -613,7 +619,10 @@ function attachFrameBridge(iframe, mount, tab, {
         port = next;
         port.onmessage = onMessage;
         helloSinceLoad = true;
-        post({ type: 'ouro-widget-ready', routeBase: `${window.location.origin}${expectedPrefix}` });
+        // The card's `input` goes only here, to the document that has proven itself: never into the srcdoc, which carries
+        // the bridge's text unescaped, nor into a URL or the tab other mounts share.
+        post({ type: 'ouro-widget-ready', routeBase: `${window.location.origin}${expectedPrefix}`,
+            ...(isPlainObject(inline?.input) ? { input: inline.input } : {}) });
         const fit = fitBeforeHello || {};
         fitBeforeHello = null;
         refit(fit);

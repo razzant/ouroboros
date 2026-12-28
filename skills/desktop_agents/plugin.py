@@ -6,8 +6,8 @@ import http.client
 import json
 import os
 import pathlib
-import stat
 import urllib.parse
+from datetime import datetime
 from typing import Any, Optional
 
 from .lib import common as c
@@ -122,7 +122,7 @@ def panic_input_quiet(data_dir: pathlib.Path) -> bool:
     """Is the installation's Panic input certainly absent, by ``stat`` alone? True when nothing is at its name
     (the host's own proof of absence) or an emptied regular file is; anything else needs the full reading
     (``installation_panic``)."""
-    from ouroboros.installation_stop import confirm_absent, panic_input_path
+    from ouroboros.installation_stop import _regular, confirm_absent, panic_input_path
 
     path = panic_input_path(data_dir)
     try:
@@ -135,7 +135,7 @@ def panic_input_quiet(data_dir: pathlib.Path) -> bool:
         return True
     except OSError:
         return False
-    return stat.S_ISREG(entry.st_mode) and entry.st_size == 0
+    return _regular(entry) and entry.st_size == 0
 
 
 def register(api: Any) -> None:
@@ -172,12 +172,14 @@ def register(api: Any) -> None:
         """The host's return door for this exact send's later answer (``POST /late_result``)."""
         return host("/late_result", report)
 
-    def origin(record: dict) -> str:
-        """Would the work that sent a letter still take its answer? The host's one reading, as a later report of the
-        same send is read: '' yes, 'held' (Pause, another hold, anything unreadable), 'gone'."""
+    def origin(record: dict, *, room_matches=None) -> tuple[str, datetime | None]:
+        """Would the work that sent a letter still take its answer? The host checks the work and its room once,
+        returning '' for yes, 'busy' (store), 'held' (Pause or unreadable) or 'gone', and the earliest deadline."""
         from ouroboros.extension_late_result import letter_source_state
-        return letter_source_state(data_dir, str(record.get("call_ref") or ""),
-                                   str(record.get("origin_task_id") or "")) if data_dir else "held"
+        if not data_dir:
+            return "held", None
+        return letter_source_state(data_dir, str(record.get("call_ref") or ""), str(record.get("origin_task_id") or ""),
+                                   distinguish_busy=True, room_matches=room_matches, with_deadline=True)
 
     def room(task_id: str) -> dict:
         """The host's current placement of a work (its open Project and that room's incarnation, or Main); ``{}``

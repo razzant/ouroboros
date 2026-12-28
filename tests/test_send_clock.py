@@ -26,6 +26,7 @@ from ouroboros.client_surface import normalize_client_surface, normalize_timezon
 from ouroboros.llm import LLMClient
 from ouroboros.llm_attempt import _attempt_request, _canonical_candidate_bytes
 from ouroboros.loop_llm_call import call_llm_with_retry
+from tests._main_loop import _forced_ctx
 from tests.test_processing_transport import transport  # noqa: F401 - fixture
 from tests._ollama import install_http  # noqa: F401 - fixture
 
@@ -644,17 +645,6 @@ def _tokenizer_sees_digits(monkeypatch):
     monkeypatch.setattr(llm, "_attempt_request", measured)
     # One price per token for the fence and the admission alike (the same shared function).
     monkeypatch.setattr(ua, "_reservation_cost", lambda request: round(request.prompt_tokens_estimate * 1e-4, 6))
-
-
-def _forced_ctx(client, root, model):
-    from ouroboros import loop
-
-    return SimpleNamespace(
-        tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, context_fit_plan=None, model_turn_state=None)),
-        llm=client, messages=[{"role": "user", "content": "finish the report"}], active_model=model,
-        tool_schemas=None, active_effort="high", max_retries=1, drive_logs=root / "logs", task_id="processing",
-        round_idx=3, event_queue=queue.Queue(), accumulated_usage={}, task_type="task", active_use_local=False,
-        deadline_ts=None, model_role=""), loop
 
 
 @pytest.mark.parametrize("room_usd,admitted", [(1.0, True), (0.05, False)])

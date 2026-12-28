@@ -1411,10 +1411,9 @@ def test_local_and_model_operation_transports_receive_no_stream_option(isolated,
         seen.append(kwargs)
         return {"content": "operation"}, {}
     monkeypatch.setattr(client, "_chat_local", local)
-    monkeypatch.setattr(client, "_resolve_remote_target", lambda model: target("claudexor"))
     monkeypatch.setattr(operations, "chat_claudexor", operation)
     for use_local in (True, False):
-        result = client.chat(messages=MESSAGES, model="claudexor::fixture::model", stream=True, use_local=use_local)
+        result = client.chat(messages=MESSAGES, model="claudexor::fixture=model", stream=True, use_local=use_local)
         assert result[0]["content"] == ("local" if use_local else "operation")
     assert all("stream" not in kwargs and "stream_options" not in kwargs for kwargs in seen)
 

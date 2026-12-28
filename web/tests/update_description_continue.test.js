@@ -42,6 +42,7 @@ function harness(apiClient, initialStatus, operation = {}) {
         let latestStatus = initialStatus, latestTicket = 0;
         let phase = '';
         let restartNeeded = false;
+        const checkQuestion = null; // No conflict or Replace dialog is open during these reads.
         let letterRefreshError = null;
         let unrefreshedReceipt = operation.receipt || null;
         const officialTagsDiv = { childElementCount: 1 };

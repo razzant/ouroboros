@@ -157,6 +157,8 @@ test('the phase of an engine someone waits for is read from typed facts, and an 
         [{ state: 'running', servingMode: 'recovery_only', self_started: true }, 'recovers'],
         [{ state: 'stale', self_started: true }, 'silent'],
         [{ state: 'unreachable', self_started: true }, 'silent'],
+        [{ state: 'stale', self_started: false, silent: true }, 'silent'],  // another process started it; its check timed out
+        [{ state: 'stale', self_started: false, silent: false }, 'stopped'],
         [{ state: 'stale', self_started: false, last_error: 'daemon_recovery_only: still recovering' }, 'stopped'],  // never by its words
         [{ state: 'foreign_daemon' }, 'stopped'], [{ state: 'not_provisioned' }, 'stopped'],
         [{ state: 'unreachable' }, ''], [{}, ''], [null, ''], [undefined, ''],
@@ -1108,6 +1110,9 @@ test('claudexorPreparationLine phases by runtime state and daemon liveness', () 
     assert.equal(claudexorPreparationLine({
         daemon: { state: 'stale', runtime: { state: 'ready' } },
     }), 'Starting the Claudexor daemon…');
+    assert.equal(claudexorPreparationLine({
+        daemon: { state: 'stale', self_started: false, silent: true, runtime: { state: 'ready' } },
+    }), 'Checking Claudexor…', 'an engine another process started may serve already');
     assert.equal(claudexorPreparationLine({
         daemon: { state: 'running', runtime: { state: 'ready' } },
     }), 'Checking Claudexor…', 'a serving engine is being checked, not started');

@@ -14,7 +14,7 @@ import { createProjectsNav, whenWords } from './modules/projects_nav.js';
 import { bindRowMenuGesture } from './modules/row_menu_gesture.js';
 import { initFiles } from './modules/files.js';
 import { initCircles } from './modules/circles.js';
-import { draftPort, getContributions, widgetCardOf } from './modules/contributions.js';
+import { draftPort, getContributions } from './modules/contributions.js';
 import { modelCatalog } from './modules/model_catalog_store.js';
 import { bridgeContributedActions } from './modules/message_actions.js';
 import { registerMessageShare } from './modules/message_share.js';
@@ -26,6 +26,7 @@ import { createNotificationActivation, getNotifier } from './modules/notificatio
 import { showToast } from './modules/toast.js';
 import { captureObserverMode, createSharedSeenReader, noteReadAhead, onReadAheadChange, ownerReads, readAheadFor, readInitialPreferences, unreadCount } from './modules/read_ahead.js';
 import { openNewProjectDialog, openProjectRowMenu, repositionProjectRowMenu } from './modules/project_create.js';
+import { createProjectPin } from './modules/project_pin.js';
 
 import { initLogs } from './modules/logs.js';
 import { initEvolution } from './modules/evolution.js';
@@ -166,6 +167,10 @@ navProjectsList?.classList.add('scroll-fade-y');
 if (navProjectsList) bindScrollFade(navProjectsList);
 // A Project row holds messages past the shared cursor, less those read in another room (DESIGN "Unread").
 const projectUnread = (row) => unreadCount(row.visible_revision, state.projectSeenRevision?.[row.id], readAheadFor(row.chat_id)) > 0;
+// Pin and Unpin of a Project (project_pin.js), made before the list that offers them.
+const projectPin = createProjectPin({ sidebar: primarySidebar, nav: () => projectsNav, rows: () => lastProjectRows,
+    snapshots: () => stateSnapshots, paint: paintProjectsNav, refresh: refreshProjectsNav,
+    repaint: () => { knownProjectsJson = ''; renderProjectsNav(lastProjectRows, Array.from(state.projectChatIds)); } });
 // The Projects list (projects_nav.js): the feed's rows as renderProjectsNav decides them (with their state read's
 // generation and the state's complete set of Project rooms), and, when the owner asks, every older Project by its
 // name or by Show more; a row opens through openProjectPanel. Its own list reads and confirmed changes take their
@@ -182,7 +187,7 @@ const projectsNav = createProjectsNav({ header: navProjectsHeader, list: navProj
     onListRead: () => { mergeProjectSeenRevisions(); if (projectsNav.unreadRows().length) refreshSharedProjectSeen(); },
     onShown: () => { patchProjectActivityMarkers(); },
     open: (project, { pointer }) => openProjectPanel(project, { openOnly: true, pointer, map: true }), openMenu: openProjectMenu,
-    pin: setProjectPin, isPinPending: (id) => pendingProjectPins.has(id) });
+    pin: projectPin.save, isPinPending: projectPin.saving });
 const projectInstances = new Map();
 const projectPaintRequests = new Map();
 // The question reveal the current showing is still making (revealProjectQuestion):
@@ -191,7 +196,6 @@ const projectReveals = new Map();
 let knownProjectsJson = '';
 let lastProjectRows = [];
 let projectsFeedOrder = 0;  // the generation of the state read that carried `projects`, set with those rows
-const pendingProjectPins = new Set();
 let projectRooms = new Map();
 // The facts the rooms were last read from (`{}` while unconfirmed), read again for a new interface language (below): not
 // the sequencer's latest(), which a confirmed pin's retire() clears while the rooms stand.
@@ -233,13 +237,13 @@ async function showPage(name, options = {}) {
 function commitPage(pageName, options = {}) {
     const changingPage = state.activePage !== pageName;
     if (changingPage) {
-        // Main behind another page: a document it opened closes, what it plays goes on; a Project over it keeps its
-        // selection now, as the page shown next takes focus (which ends a selection in WebKit).
-        if (state.activePage === 'chat') { mainChat?.closeTransient?.(); rooms.suspend(mainChat); rooms.rememberSelection(projectInstances.get(navState.activeProjectId)); }
+        // Main behind another page: a document it opened closes, what it plays goes on.
+        if (state.activePage === 'chat') { mainChat?.closeTransient?.(); rooms.suspend(mainChat); }
         restorePlaces.take();  // the scrolls of the page going, still waiting for their frame (page_places.js)
         document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
         document.getElementById(`page-${pageName}`)?.classList.add('active');
         state.activePage = pageName;
+        coverRooms();  // before the page shown next takes the focus, which ends a selection in WebKit
         window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: pageName, reveal: Boolean(options.reveal) } }));
         updateUnreadBadge();  // Main's number shows only away from Main
     }
@@ -279,8 +283,9 @@ function mainOnScreen() {
 // Selection commits before the drawer, inert layer and arriving room finish moving. A feed may load underneath;
 // only its exposure can earn read credit. Main beside an open non-covering Project shows; a leaving one still hides it.
 function isReadExposed(page) {
-    if (state.activePage !== 'chat' || !page.isConnected || page.hidden || page.closest('[inert], [data-leaving]')) return false;
-    if (navState.mobileDrawerOpen || shellMotion.coversReading()) return false;
+    if (state.activePage !== 'chat' || !page.isConnected || page.hidden) return false;
+    // Asked before `inert`: the shell offers a read again only for a cover it was asked about (setup's makes the app inert).
+    if (shellMotion.coversReading() || navState.mobileDrawerOpen || page.closest('[inert], [data-leaving]')) return false;
     if (page !== mainChat?.page) return page === shownRoom()?.page && shellMotion.panelExposed(projectPanel);
     return projectPanel?.hidden !== false || (Boolean(navState.activeProjectId) && !roomCoversMain());
 }
@@ -412,6 +417,7 @@ function syncNavigationState(resample = false) {
     const focused = document.activeElement; // before a closing layer hides or restores its focus
     const activeProjectId = navState.activeProjectId;
     syncMainLifetime();
+    coverRooms();
     const drawerOpen = Boolean(navState.mobileDrawerOpen);
     const scene = { page: state.activePage, project: activeProjectId || null };
     const exposureChanged = shellMotion.syncScene(scene, drawerOpen, projectPanel);
@@ -711,7 +717,7 @@ contributions.attach({ ws }); modelCatalog.attach({ ws });  // and another windo
 const visibleDraft = draftPort(() => projectInstances.get(navState.activeProjectId) || mainChat);
 bridgeContributedActions({ store: contributions, draft: visibleDraft });
 registerMessageShare();
-startVoice({ hosts: startHostModules({ store: contributions, draft: visibleDraft }) });
+startVoice({ hosts: startHostModules({ store: contributions, draft: visibleDraft, ws }) });
 startConversations({ hosts: startHostModules(), openSettings, roomOptions: projectRoomOptions({ rows: () => lastProjectRows, nav: navState, state, title: projectPanelTitle, freshProjectRow, openProjectPanel, showPage, putAway: (pid) => rooms.putAway(pid) }) });
 // The starts the previous page did not outlive are named in the chat that owns each item (holds.js, POST /api/ui/holds).
 reportFoundHolds(getHolds(), (payload) => apiClient.reportUiHolds(payload));
@@ -736,10 +742,23 @@ function cancelProjectPaint(pid, inst) {
 // A Project room that is left keeps its content while it leaves and while it is away (room_retire.js); app.js says when.
 const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: cancelProjectPaint, restorePlaces, latestSnapshot: stateSnapshots.latestSnapshot });
 
-// Main is away while nothing of it shows (behind another page, covered by a Project); back, it returns. A hidden window
-// changes neither: Main shown in it stays live (chat.js draws what it kept once shown), Main away waits to be shown.
+// Two questions about a room on screen. Does something cover it: an open place, or over Main a Project that takes its
+// whole column, the phone's card or a finger's (`covered`)? May it go on living there, drawing and reading (`mayLive`)?
+function covered(room) {
+    return state.activePage !== 'chat' || (room === mainChat && Boolean(navState.activeProjectId) && roomCoversMain());
+}
+function mayLive(room) {
+    return !covered(room);
+}
+// Both rooms on screen hear whether something covers them (room_retire.js `cover`); one away hears it as it is shown again.
+function coverRooms() {
+    for (const room of [mainChat, projectInstances.get(navState.activeProjectId)]) rooms.cover(room, covered(room));
+}
+
+// Main is away while nothing of it shows; back, it returns. A hidden window changes neither: Main shown in it stays live
+// (chat.js draws what it kept once shown), Main away waits to be shown.
 function syncMainLifetime(how = 'return', showEvent) {
-    if (state.activePage !== 'chat' || (navState.activeProjectId && roomCoversMain())) rooms.suspend(mainChat);
+    if (!mayLive(mainChat)) rooms.suspend(mainChat);
     else if (!document.hidden && mainChat.ws.paused) {
         rooms.restore(mainChat, showEvent);
         enterMain(how);
@@ -748,8 +767,10 @@ function syncMainLifetime(how = 'return', showEvent) {
 document.addEventListener('visibilitychange', (event) => {
     syncMainLifetime('window', event);
     if (document.hidden) return;
-    // The Project shown stayed live; its inner boxes take back a place an engine dropped while hidden.
-    rooms.restore(projectInstances.get(navState.activeProjectId));
+    // The Project shown stayed live; its inner boxes take back a place an engine dropped while hidden. One that rests
+    // under an open place waits for it to close.
+    const project = projectInstances.get(navState.activeProjectId);
+    if (mayLive(project)) rooms.restore(project);
     // Back on screen the live selection is the rooms' own; a copy kept for a room away would undo its later end. A room
     // under the drawer holds none: its copy waits for the drawer to close.
     rooms.forgetShownSelections([mainChat], { keepCovered: true });
@@ -758,9 +779,14 @@ document.addEventListener('visibilitychange', (event) => {
 });
 
 let projectNavigationGeneration = 0;
-function closeProjectPanel({ sync = true, reveal = false } = {}) {
+// What every navigation of the rooms does, whether or not it closes a Project: a lookup, a jump or a reveal still on its
+// way lands nowhere.
+function supersedeLandings() {
     projectNavigationGeneration += 1;
     projectReveals.clear();
+}
+function closeProjectPanel({ sync = true, reveal = false } = {}) {
+    supersedeLandings();
     const activeId = navState.activeProjectId;
     navState.activeProjectId = null;
     // Anything left is a room away (room_retire.js): hidden, quiet, its paint cancelled when it was put away.
@@ -1313,8 +1339,8 @@ function openProjectMenu(item, { anchor = null, point = null } = {}) {
         apiClient, anchorEl: anchor || item.querySelector('.nav-project-row'), point,
         menuButton: anchor === kebab ? kebab : null, fallbackFocus: projectsNav.keyboardHome(),
         ...said(project), follow: () => { const row = projectsNav.row(id); return row && said(row); },
-        isPinPending: () => pendingProjectPins.has(project.id),
-        onPin: (pinned) => setProjectPin(project, pinned),
+        isPinPending: () => projectPin.saving(project.id),
+        onPin: (pinned) => projectPin.save(project, pinned),
         onChanged: (change = {}) => {
             if (change.optimistic && change.projectId) {
                 const row = lastProjectRows.find(p => p.id === change.projectId);
@@ -1338,44 +1364,6 @@ const disposeProjectRowGesture = navProjectsList ? bindRowMenuGesture({
     },
     open: openProjectMenu,
 }) : () => {};
-
-// Pin or Unpin, in the row's menu or its own glyph, asks for the state its label named, so
-// one shown before another window changed the pin never flips it back. The row moves only once saved.
-async function setProjectPin(project, pinned) {
-    if (pendingProjectPins.has(project.id)) return;
-    pendingProjectPins.add(project.id);
-    const focused = document.activeElement;
-    try {
-        paintProjectsNav();  // menu and glyph read the same in-flight save; neither predicts its result
-        const { project: saved } = await apiClient.projectUpdate(project.id, { pinned });
-        if (saved?.id !== project.id || saved.pinned !== pinned) throw new Error('Pin state was not confirmed');
-        // Pre-response reads cannot overwrite this confirmation. The next forced
-        // read shares the existing sequencer; only pinned is merged into the summary.
-        stateSnapshots.retire();
-        const row = lastProjectRows.find(p => p.id === project.id);
-        if (row) row.pinned = saved.pinned;
-        projectsNav.noteChange(project.id, { pinned: saved.pinned });  // a row beyond the feed too, newest now
-        knownProjectsJson = '';
-        renderProjectsNav(lastProjectRows, Array.from(state.projectChatIds));
-        let keyboard = false;
-        try { keyboard = focused?.matches(':focus-visible') === true; } catch { /* older selector support */ }
-        if (keyboard && focused === document.activeElement && focused?.isConnected
-                && focused.closest('.nav-project-item')?.dataset.navProjectId === project.id) {
-            focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-            const head = primarySidebar.querySelector('.sidebar-head');
-            if (head && getComputedStyle(head).position === 'sticky') {
-                const overlap = head.getBoundingClientRect().bottom - focused.getBoundingClientRect().top;
-                if (overlap > 0) primarySidebar.scrollTop -= overlap;
-            }
-        }
-    } catch (err) {
-        showToast(fmt('Could not save project pin: {error}', { error: err?.body?.error || err.message }), 'error');
-    } finally {
-        pendingProjectPins.delete(project.id);
-        paintProjectsNav();
-        refreshProjectsNav();
-    }
-}
 
 document.getElementById('nav-projects-add')?.addEventListener('click', async (event) => {
     event.stopPropagation();
@@ -1422,23 +1410,6 @@ window.addEventListener('ouro:open-project', (event) => {
     if (!project?.id) return;
     openProjectPanel({ id: String(project.id), name: project.name }, { openOnly: true, taskId: event.detail.task_id || '',
         quizId: event.detail.quiz_id || '', pointer: event.detail.pointer === true, answer: event.detail.answer || null });
-});
-
-// A contribution's `open.tab` or a placed card's door (contributions.js): the Widgets page, at the card it names once
-// it is drawn (the tab its key names; a skill alone, that skill's first card).
-window.addEventListener('ouro:open-widgets', async (event) => {
-    const named = { skill: String(event?.detail?.skill || ''), key: String(event?.detail?.key || '') };
-    const page = document.getElementById('page-widgets');
-    if (!named.skill || !page || !await showPage('widgets')) return;
-    const card = () => widgetCardOf(page, named);
-    if (card()) return card().scrollIntoView({ block: 'nearest' });
-    const observer = new MutationObserver(() => {
-        if (!card()) return;
-        observer.disconnect();
-        card().scrollIntoView({ block: 'nearest' });
-    });
-    observer.observe(page, { childList: true, subtree: true });
-    setTimeout(() => observer.disconnect(), 10000);  // a card that never comes leaves the page as it is
 });
 
 onReadAheadChange(() => { updateUnreadBadge(); mergeProjectSeenRevisions(); });  // a message read in full elsewhere
@@ -1490,16 +1461,16 @@ ws.on('close', () => {
 ws.on('projects_changed', (msg) => {
     const cid = Number(msg && msg.chat_id) || 0;
     if (cid) state.projectChatIds.add(cid);
-    const openId = navState.activeProjectId;
-    const navigation = projectNavigationGeneration;
+    const openId = navState.activeProjectId, room = projectInstances.get(openId);
     if (openId) {
         // A complete-list refresh may not include the open room. Re-read its exact registry row so a deletion started
-        // elsewhere cannot leave a panel with a title for a room that no longer exists. Read failures keep the panel:
-        // an unavailable answer is not proof of deletion.
+        // elsewhere cannot leave a panel with a title for a room that no longer exists. Read failures keep the panel, an
+        // answer without its list too: neither proves a deletion. The answer is about this room, so it holds while the
+        // very same room is the open one, whatever else was navigated meanwhile.
         void apiClient.projectById(openId).then((data) => {
             const row = projectAnswer(openId, data);
-            if (navigation !== projectNavigationGeneration || navState.activeProjectId !== openId) return;
-            if (!row || row.lifecycle === 'deleting') closeProjectPanel();
+            if (navState.activeProjectId !== openId || projectInstances.get(openId) !== room) return;
+            if (row?.lifecycle === 'deleting' || (Array.isArray(data?.projects) && !data.projects.length)) closeProjectPanel();
         }).catch(() => {});
     }
     refreshProjectsNav();

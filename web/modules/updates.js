@@ -14,7 +14,7 @@ import {
     staleRestartCheckoutRefusal, updateCheckoutUnverified,
 } from './update_status.js';
 import {
-    checkFailure, checkFailureCause, checkingDescription, headlineAction, letterContentKey, requestFailureText,
+    checkFailure, checkFailureCause, checkingDescription, conflictHistoryHtml, headlineAction, letterContentKey, requestFailureText,
     provenanceWords, requestView, retainUnreadLetter, shortRange, preflightDescription, preflightDescriptionNote, preflightEvidenceRows,
     unsavedRequestWords, updateLetterView,
 } from './update_letter_view.js';
@@ -48,7 +48,7 @@ function extraWarnings(data) {
 const LOCAL_CHANGES = { absent: 'none', present: 'present', unknown: 'unknown' };
 
 // Why an available update is a caution: content of the checkout's own, an
-// unknown comparison, or uncommitted work (stashed and restored around the update).
+// unknown comparison, or uncommitted work that may conflict on restore.
 function unsafeUpdateHint(data) {
     const parts = [];
     if (data.local_changes === 'present') {
@@ -56,11 +56,19 @@ function unsafeUpdateHint(data) {
     } else if (data.local_changes !== 'absent') {
         parts.push('Could not compare this checkout with the official line; applying merges any local changes.');
     }
-    if (data.dirty) parts.push('Uncommitted changes are stashed and restored around the update.');
+    if (data.dirty) parts.push('Git stashes uncommitted changes. Restoring them after the update may cause conflicts.');
     return parts.join(' ');
 }
 
 export { statusReadFailed };
+// Only a sent Apply can have taken effect. A gateway's error alone gives no outcome,
+// but even a 500 can carry the host's rollback or local recovery instructions.
+function unconfirmedApply(sent, err) {
+    const { status, body } = err || {};
+    return sent && (!status || status === 408 || (status >= 500
+        && !(body?.reason || body?.outcome || body?.restart_required || body?.rollback || body?.stash_note)));
+}
+
 export function applyFailureText(err) {
     const body = err?.body || {};
     const parts = [failureWords(err)];
@@ -460,7 +468,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 </section>
                 <details class="ui-disclosure updates-recovery">
                     <summary>Recovery</summary>
-                    <p class="updates-recovery-copy">Replace the active checkout with the exact official version from the selected channel. A rescue copy is saved first, but this is intentionally more destructive than an ordinary update.</p>
+                    <p class="updates-recovery-copy">Replace installs the official version from the selected channel without merging local changes. Save any separately staged version first.</p>
                     <div class="updates-recovery-actions">
                         <button type="button" class="btn btn-danger btn-sm" id="btn-update-replace">Replace with the official version</button>
                         <button type="button" class="btn btn-default btn-sm" id="updates-promote">Save recovery point</button>
@@ -491,6 +499,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     const primaryBtn = page.querySelector('#btn-update-primary'), checkBtn = page.querySelector('#btn-update-check');
     let restartNeeded = false;  // panel-lifetime restart continuation (no durable marker exists for fence/rollback refusals)
     let replaceInFlight = false; // latch: a pending recovery request keeps Replace disabled across re-renders (tab reopen included)
+    let checkQuestion = null;  // only while a conflict or replacement decision stands
     const replaceBtn = page.querySelector('#btn-update-replace');
     const dot = page.querySelector('.updates-mark');
     const summary = page.querySelector('#updates-summary');
@@ -928,6 +937,15 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             || ['preflighting', 'updating', 'restarting'].includes(phase);
     }
 
+    // One gate for Recovery and the alternative in a conflict. A failed status read proves
+    // nothing about the durable transaction, so wait for a successful read.
+    function recoveryBlocked(verdict) {
+        return verdict.managed || statusReadFailed(latestStatus) || [
+            'loading', 'checking', 'updating', 'preflighting', 'restarting',
+            'restart_required', 'restart_needed', 'resolving', 'unmanaged',
+        ].includes(verdict.state);
+    }
+
     const paintSummary = (verdict) => setDashboardAnswerText(summary, sayUpdate(verdict, false, summary));
     function render() {
         if (letterRefreshError && checkedSince(latestStatus?.checked_at, letterRefreshError.checkedAt)) letterRefreshError = null; // a check recorded since ends it for every later read (checkFailure)
@@ -967,20 +985,15 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         if (action) {
             // The crimson is this place's own action, an update; a check or a restart is a neutral capsule.
             primaryBtn.className = `btn ${action.id === 'update' ? 'btn-primary' : 'btn-default'}`;
-            primaryBtn.disabled = Boolean(action.disabled);
+            primaryBtn.disabled = replaceInFlight || Boolean(action.disabled);
             primaryBtn.textContent = action.label;
         }
         // Beside Update, the check that writes nothing: the sidebar's Check gives way to its Update badge there.
         checkBtn.hidden = action?.id !== 'update' || Boolean(action.disabled);
         checkBtn.disabled = Boolean(pendingDescription);
         checkBtn.textContent = pendingDescription === 'check' ? 'Checking…' : 'Check again';
-        // Replace gating fails CLOSED: a status read that failed (synthesized
-        // status_error) proves nothing about the durable transaction, so the
-        // recovery action stays disabled until a successful re-read.
-        replaceBtn.disabled = replaceInFlight || statusReadFailed(latestStatus) || [
-            'loading', 'checking', 'updating', 'preflighting', 'restarting',
-            'restart_required', 'restart_needed', 'resolving', 'unmanaged',
-        ].includes(verdict.state);
+        replaceBtn.disabled = replaceInFlight || recoveryBlocked(verdict);
+        checkQuestion?.();
         renderAttempt(verdict);
         renderLetter();
         paintedOffer = action?.id === 'update' && !action.disabled
@@ -1155,7 +1168,8 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                     else render();
                 }
             }
-        })().finally(() => { statusRefreshPromise = null; });
+        })().finally(() => { statusRefreshPromise = null; checkQuestion?.(); });
+        checkQuestion?.(); // A reconnect keeps the preflight phase. The read itself suspends its choices.
         return statusRefreshPromise;
     }
 
@@ -1201,10 +1215,53 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         }
     }
 
+    // A fresh read may change the offer while either question is open. A description arriving for
+    // the same offer leaves it alone. The server still checks the exact pins when it receives Apply.
+    function captureUpdateChoice({ requireOffer = false } = {}) {
+        const shown = latestStatus, selection = selectionSaves;
+        const target = data => data?.checked_target_sha || data?.latest_sha;
+        return () => {
+            // A reconnect is a read, not a withdrawal. Keep the question but suspend confirmation until it answers.
+            const verdict = updateVerdict(latestStatus, requireOffer || phase === 'loading' ? '' : phase, lastAppVersion(), Boolean(letterRefreshError));
+            return livePageShown('updates') && selection === selectionSaves && sameHead(shown, latestStatus)
+                && target(shown) === target(latestStatus) && !recoveryBlocked(verdict)
+                && (!requireOffer || (phase === 'preflighting' && waitsForUpdate(verdict)));
+        };
+    }
+
+    async function askUpdate(options, current) {
+        if (!current) return openConfirmDialog(options);
+        if (!current()) return false;
+        const owner = new AbortController();
+        let suspend;
+        const check = () => {
+            if (!current()) owner.abort();
+            else suspend?.(Boolean(statusRefreshPromise));
+        };
+        checkQuestion = check;
+        try { return await openConfirmDialog({ ...options, signal: owner.signal,
+            onActionsReady(hold) { suspend = hold; check(); } }); }
+        finally { if (checkQuestion === check) checkQuestion = null; }
+    }
+
+    // The button that asked was disabled while the dialog gave the keyboard back.
+    function returnToButton(button) {
+        if (document.activeElement === document.body && inView() && !button.disabled && !button.hidden) restoreFocusWithoutReveal(button);
+    }
+
+    async function cancelUpdate() {
+        if (phase !== 'preflighting') return;
+        setPhase('');
+        returnToButton(primaryBtn);
+        // The pin served the confirmation only. Include a description saved while the dialog was open.
+        if (!statusRefreshPromise && !statusReadFailed(latestStatus)) await loadStatus({ fetchRemote: false, preservePhase: true });
+    }
+
     async function applyUpdate() {
         if (!latestStatus?.available) return;
-        const newest = captureQuestionTurn();
+        const newest = captureQuestionTurn(), current = captureUpdateChoice({ requireOffer: true });
         const shownStatus = latestStatus;
+        let sent = false;
         setPhase('preflighting');
         try {
             const preflight = await apiClient.updatePreflight();
@@ -1213,34 +1270,35 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 throw new Error(preflight?.merge_plan?.error || 'The update plan could not be verified. No files were changed.');
             }
             const { plan, strategy } = verified;
-            const conflictCount = (plan.code_conflict_paths || []).length + (plan.doc_conflict_paths || []).length;
             const assisted = strategy === 'assisted';
             const description = preflightDescription(preflight);
-            const descriptionNote = preflightDescriptionNote(preflight, shownStatus, Boolean(description));
-            // The description reads first, whether or not one exists. The review history stays in this dialog's own
-            // Details, from this preflight's facts: the range it pins, even where the page showed another.
-            const remote = await remoteImpactText(apiClient, plan.target_sha || latestStatus?.checked_target_sha || '');
-            // The description reads as rendered prose in its own region; the consequences of
-            // applying stay plain text below it, and the per-commit evidence sits in Details.
-            const asks = newest(), proceed = asks && await openConfirmDialog({ ...asks,
-                title: applyTitle(shownStatus, plan),  // the pinned range's versions, else neutral; commits lead Details
-                content: description ? { label: "What's new", mount: (el) => mountDescription(el, description) } : null,
-                body: (descriptionNote ? `${descriptionNote}\n\n` : '') + tx(assisted
-                    ? `${conflictCount} conflict(s) need resolution. Ouroboros will resolve the merge as a reviewed task (model spend applies); progress lands in chat, and the server restarts after the reviewed commit.`
-                    : `Git applies this update directly (${plan.local_dirty_count || 0} uncommitted file(s) are stashed and restored). The server restarts when it lands.`)
-                    + '\n\n' + updateEffectsText(preflight) + remote,
+            const remote = await remoteImpactText(apiClient, plan.target_sha);
+            const copy = () => ({
+                body: [preflightDescriptionNote(preflight, shownStatus, Boolean(description)),
+                    tx(assisted ? 'The server restarts after the reviewed merge.' : 'Git applies this update directly and the server restarts.'),
+                    plan.local_dirty_count ? fmt('Git stashes {count} uncommitted file(s). Restoring them after restart may cause conflicts.',
+                        { count: plan.local_dirty_count }) : '',
+                updateEffectsText(preflight) + remote].filter(Boolean).join('\n\n'),
                 details: { summary: 'Checks for this range', rows: preflightEvidenceRows(preflight).map((row) => ({ ...row,
                     label: row.commit ? row.label : tx(row.label), authored: Boolean(row.commit || row.authored) })) },
-                confirmLabel: tx(assisted ? 'Start reviewed resolution' : 'Update now'), composed: true,
+                confirmLabel: tx(assisted ? 'Start reviewed resolution' : 'Update now'),
             });
-            if (!proceed) {
-                setPhase('');
-                // The pin served the confirmation only: the panel reads the record as it is now,
-                // a description saved while the dialog was open included.
-                await loadStatus({ fetchRemote: false, preservePhase: true });
-                return;
-            }
+            let recovery;
+            const asks = newest(), proceed = asks && await askUpdate({
+                ...asks, ...copy(), composed: true, recompose: copy, focusCancel: assisted || asks.focusCancel,
+                title: applyTitle(shownStatus, plan),
+                content: assisted || description ? { label: assisted ? 'Update conflicts' : "What's new", mount(el) {
+                    if (assisted) el.innerHTML = conflictHistoryHtml(plan);
+                    return mountDescription(el, description);
+                } } : null,
+                // The neutral exit cancels this question. Capture the next turn at that press, before yielding.
+                alternative: assisted && { label: 'Replace…', choose() { recovery = captureQuestionTurn(); } },
+            }, assisted && current);
+            if (assisted && (statusRefreshPromise || !current())) return cancelUpdate();
+            if (recovery?.()) return replaceWithOfficial({ preflight, remote, current });
+            if (proceed !== true) return cancelUpdate();
             setPhase('updating');
+            sent = true;
             const data = await apiClient.updateApply(strategy, plan);
             if (data.status === 'assisted_started') {
                 // Said of the admission, which a later status read may already have outlived.
@@ -1255,7 +1313,10 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 enterRestarting();
             }
         } catch (err) {
-            showToast(fmt('Update request did not complete: {error}', { error: applyFailureText(err) }), 'error');
+            if (unconfirmedApply(sent, err)) showToast('Update outcome unconfirmed. Checking update status.', 'error');
+            else if (err?.status === 409 && err.body?.reason === 'assisted_confirmation_required') {
+                showToast([tx(err.message, '', { said: 'server' }), err.body.stash_note].filter(Boolean).join(' '), 'warn', { translate: false });
+            } else showToast(fmt('Update request did not complete: {error}', { error: applyFailureText(err) }), 'error');
             // An error carrying restart_required does NOT mean the update landed (a failed writer fence or a failed
             // rollback also sets it): re-read the durable transaction state, and when no marker survived (writer-fence
             // refusals leave none) keep an honest restart continuation instead of restoring the ordinary action.
@@ -1264,27 +1325,39 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         }
     }
 
-    async function replaceWithOfficial() {
-        if (replaceBtn.disabled) return;
-        const newest = captureQuestionTurn();
+    async function replaceWithOfficial(pinned) {
+        if (replaceInFlight || (!pinned && replaceBtn.disabled)) return;
+        const newest = captureQuestionTurn(), current = pinned?.current ?? captureUpdateChoice();
+        let sent = false;
         // In-flight latch, not a bare .disabled: a tab reopen re-renders the panel mid-request, and render() would
         // otherwise re-enable Replace while this destructive recovery is still pending (final-review finding, round 3).
         replaceInFlight = true;
         render();
         try {
-            const preflight = await apiClient.updatePreflight();
+            const preflight = pinned?.preflight ?? await apiClient.updatePreflight();
             const plan = preflight?.merge_plan || {};
             if (!plan.base_sha || !plan.target_sha) {
                 throw new Error(plan.error || 'Could not resolve an exact recovery target.');
             }
-            const remote = await remoteImpactText(apiClient, plan.target_sha);
-            const asks = newest(), proceed = asks && await openConfirmDialog({ ...asks,
-                title: 'Replace with official version',
-                body: `${tx('Recovery will reset the active checkout to the exact official version. A rescue snapshot and local keep branch preserve your work.')}\n\n`
-                    + updateEffectsText(preflight, { replace: true }) + remote,
-                confirmLabel: tx('Replace checkout'), danger: true, composed: true,
+            const remote = pinned?.remote ?? await remoteImpactText(apiClient, plan.target_sha);
+            const copy = () => ({
+                body: [fmt('Reset to the official version ({range})?', { range: shortRange(plan) }),
+                    tx('This removes all local work from the active checkout, including commits with no match.'),
+                    tx('The rescue copy saves changes to your working files for manual recovery. Without a stash, a different staged version can be lost.'),
+                    tx('If the local branch has commits outside the official history, Git saves them on a separate branch.'),
+                    updateEffectsText(preflight, { replace: true }) + remote].join('\n\n'),
+                confirmLabel: tx('Replace checkout'),
             });
-            if (!proceed) return;
+            const asks = newest(), proceed = asks && await askUpdate({ ...asks, ...copy(),
+                title: 'Replace with the official version', danger: true, focusCancel: true, composed: true, recompose: copy,
+                fromAlternative: Boolean(pinned),
+            }, current);
+            if (proceed !== true || statusRefreshPromise || !current()) {
+                if (pinned) await cancelUpdate();
+                return;
+            }
+            if (pinned) setPhase('updating');
+            sent = true;
             const data = await apiClient.updateApply('replace', plan, { confirmRecovery: true });
             if (data.status === 'restart_required') {
                 showToast('Recovery needs a restart that could not be requested. Restart Ouroboros to finish.', 'error');
@@ -1296,7 +1369,8 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 enterRestarting();
             }
         } catch (err) {
-            showToast(fmt('Recovery failed: {error}', { error: `${failureWords(err)}${restartSuffix(err?.body)}` }), 'error');
+            if (unconfirmedApply(sent, err)) showToast('Recovery outcome unconfirmed. Checking update status.', 'error');
+            else showToast(fmt('Recovery failed: {error}', { error: `${failureWords(err)}${restartSuffix(err?.body)}` }), 'error');
             if (err?.body?.restart_required) restartNeeded = true;
             // Fail-closed: ANY replace failure (the tx-active 409 included)
             // re-reads durable state, and render() alone owns the Replace
@@ -1305,6 +1379,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         } finally {
             replaceInFlight = false;
             render();
+            returnToButton(pinned ? primaryBtn : replaceBtn);
         }
     }
 
@@ -1341,7 +1416,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         }
     });
     checkBtn.addEventListener('click', () => { if (!checkBtn.disabled && !checkBtn.hidden) checkChannel(); });
-    replaceBtn.addEventListener('click', replaceWithOfficial);
+    replaceBtn.addEventListener('click', () => replaceWithOfficial());
     attemptRestore.addEventListener('click', () => {
         if (attemptSection.hidden || attemptRestore.hidden || attemptRestore.disabled) return;
         rollback({ target: attemptRestore.dataset.target, label: 'the version before this update', version: tx('the version before this update') });
@@ -1406,8 +1481,8 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     }
     // Another surface's whole read (update_status.js shareStatusRead). A channel it names first is a save this page leaves
     // (channelSaved), unless it was asked before the reading held. Of the channel held it is the last confirmed reading (a
-    // channel's first one too), ends a failed check recorded before it, and replaces what an idle or loading page shows
-    // unless that outranks it, an own read out or not: its answer is ordered against this one, and its failure says itself.
+    // channel's first one too), ends a failed check recorded before it, and replaces an older reading even during
+    // preflight: before the question opens or while it stands a new reading can withdraw the choice.
     window.addEventListener('ouro:update-status-read', ({ detail: { status, ticket, source } }) => {
         if (source === 'page' || !status.update_channel) return;
         const restart = phase === 'restarting' && restartObservation(status, ticket);
@@ -1420,7 +1495,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         if (outranks && (refused || heldRefusal)) return;
         tookRead(status, ticket, false);
         if (left && !refused && !heldRefusal && !restart) return void render();
-        if (!outranks && (restart || ['', 'loading', 'checking'].includes(phase) || refused || heldRefusal)) {
+        if (!outranks && (restart || ['', 'loading', 'checking', 'preflighting'].includes(phase) || refused || heldRefusal)) {
             latestStatus = keepUnreadLetter(status); latestTicket = ticket;
             if (!statusRefreshPromise && !status.letter_unavailable) unrefreshedReceipt = null;
             if (restart?.settles) return settleRestart();
@@ -1520,5 +1595,5 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         if (how === 'returned') return void queueMicrotask(readInView);
         loadStatus({ fetchRemote: false });
         versions.load();
-    }, hidden() { watchOffer(null); paintedOffer.drawn = false; queueMicrotask(sayShown); } });
+    }, hidden() { checkQuestion?.(); watchOffer(null); paintedOffer.drawn = false; queueMicrotask(sayShown); } });
 }

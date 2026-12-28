@@ -444,6 +444,8 @@ def test_outbox_has_one_carrier_and_never_resends_a_crashed_send(skill, tmp_path
 def test_the_flag_is_never_cleared_by_an_older_check_after_a_newer_change(skill, tmp_path):
     """Two processes share the outbox. A check that found nothing owed holds the write lock until its file change is
     made, so another process's letter commits after it and sets the flag again: the watcher never sleeps on it."""
+    from ouroboros.store import busy
+
     st = skill.store
     box, other = st.Outbox(tmp_path / "state"), st.Outbox(tmp_path / "state")
     cid = box.begin(corr_id="dag-000000000003", program="codex", session_id="s")["corr_id"]
@@ -452,6 +454,9 @@ def test_the_flag_is_never_cleared_by_an_older_check_after_a_newer_change(skill,
     class Flag:  # the real flag; at the moment the check clears it, another process tries to commit
         def __init__(self, path):
             self.path = path
+
+        def stat(self):
+            return self.path.stat()
 
         def touch(self):
             self.path.touch()
@@ -462,7 +467,9 @@ def test_the_flag_is_never_cleared_by_an_older_check_after_a_newer_change(skill,
                 conn.execute("BEGIN IMMEDIATE")
                 raced.append("committed in between")
                 conn.execute("ROLLBACK")
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not busy(exc, exact=True):
+                    raise
                 raced.append("waited")
             finally:
                 conn.close()
@@ -4689,6 +4696,351 @@ def test_antigravity_paths_closed_chats_and_the_turn_boundary(skill, home, tmp_p
     assert ag.progress({"path": str(cut), "offset": 0}, "dag-0123456789ab", "live-1")[0] == "queued"  # no proof
 
 
+def test_old_sidecar_and_ping_can_reach_the_watcher_while_the_default_pool_is_full(skill, home, tmp_path, monkeypatch):
+    """Real three-second client and watcher. Only the socket route and agentapi are synthetic."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    state, calls, events = tmp_path / "state", [], []
+    sidecar = _hook_module("antigravity_sidecar")
+    _register_test_sidecar(skill.connect, state)
+    monkeypatch.setattr(sidecar, "_agentapi", lambda: (["agentapi"], "path"))
+    monkeypatch.setattr(sidecar, "_run", lambda argv, *_: calls.append(argv) or ("exit_0", _receipt(argv)))
+    service = skill.service.Service(state, log=lambda level, message: events.append((threading.get_ident(), message)))
+    service.epoch, service.secret = "synthetic-epoch", "synthetic-secret"
+    service._live.set()
+    service._epoch_run = service._live
+    handler, pending = [], []
+
+    async def listen(callback, **kwargs):
+        handler.append(callback)
+        return SimpleNamespace(sockets=[SimpleNamespace(getsockname=lambda: ("test", 1))], close=lambda: None)
+
+    async def serve(sock):
+        reader, writer = await asyncio.open_connection(sock=sock)
+        await handler[0](reader, writer)
+        await writer.wait_closed()
+
+    async def test():
+        loop = asyncio.get_running_loop()
+        gate, started = threading.Event(), threading.Event()
+
+        def occupy():
+            started.set()
+            gate.wait(10)
+
+        def connect(address, *, timeout):
+            assert timeout == 3.0 and address == ("127.0.0.1", 1)
+            client, server = socket.socketpair()
+            pending.append(asyncio.run_coroutine_threadsafe(serve(server), loop))
+            return client
+
+        monkeypatch.setattr(asyncio, "start_server", listen)
+        monkeypatch.setattr(socket, "create_connection", connect)
+        listener = await service._serve_authority()
+        service._publish()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        busy = asyncio.create_task(asyncio.to_thread(occupy))
+        with ThreadPoolExecutor(max_workers=1) as client:
+            try:
+                assert await loop.run_in_executor(client, started.wait, 3)
+                assert await loop.run_in_executor(client, service._live_epoch) == service.epoch
+                ref = service.outbox.begin(program="antigravity", session_id="c-1", authority_epoch=service.epoch,
+                                           expires_at="2999-01-01T00:00:00+00:00")["corr_id"]
+                text = f"[Message from Ouroboros · room: Main · ref: {ref} · hop: 1]\nprivate words"
+                request = {"op": "send", "conversation_id": "c-1", "text": text, "corr_id": ref,
+                           "epoch": service.epoch, "protocol": sidecar.PROTOCOL}
+                assert (await loop.run_in_executor(client, sidecar.handle, request, state))["ok"]
+                assert (await loop.run_in_executor(client, sidecar.handle, request, state))["refused"]
+                _, waiting = await asyncio.wait([asyncio.wrap_future(task) for task in pending], timeout=1)
+                assert not waiting
+                assert events and all(thread != threading.get_ident() for thread, _ in events)
+                assert not busy.done() and len(calls) == 1 and service.outbox.get(ref)["granted_at"]
+            finally:
+                gate.set()
+                listener.close()
+                await busy
+                await asyncio.gather(*(asyncio.wrap_future(task) for task in pending))
+
+    asyncio.run(test())
+    events = [line for _, line in events]
+    assert any("desktop ping" in line and "elapsed_ms=" in line for line in events)
+    assert any("grant ref=dag-" in line and "stage=reply" in line for line in events)
+    assert all("private words" not in event and service.secret not in event for event in events)
+
+
+def _moved_clock(monkeypatch):
+    """The authority's clock and ``bounded_wait``'s as ``clock[0]``, moved only by the test from 100.0."""
+    clock = [100.0]
+    moved = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(importlib.import_module("desktop_agents.lib.authority"), "time", moved)
+    monkeypatch.setattr("ouroboros.store_access.time", moved)  # ``bounded_wait`` counts the same deadline
+    return clock
+
+
+def _listener_loop_on(monkeypatch, server, clock):
+    """The listener's own loop counts its timers by ``clock`` too, so ``asyncio.wait_for`` expires on it."""
+    loop = server.listener.get_loop()
+    monkeypatch.setattr(loop, "time", lambda: clock[0])  # this loop alone
+    return loop
+
+
+def _fire_due_timers(loop):
+    """From a worker, before it returns: ``loop`` wakes and acts on every timer the moved clock made due, so a wait
+    already over has given up before this worker's result can reach it."""
+    async def turns():
+        for _ in range(5):
+            await asyncio.sleep(0)
+    asyncio.run_coroutine_threadsafe(turns(), loop).result(5)
+
+
+def _after_each_grant(monkeypatch, service, loops, after):
+    """Run ``after(answer)`` on the worker behind each ``service._grant``, then let the listener's loop act on what
+    the moved clock made due, before that answer can reach it. The listener reads a worker's exception as a refusal,
+    so the returned list keeps how each call ended, ``None`` for well."""
+    decide, ends = service._grant, []
+
+    def grant(*args):
+        try:
+            answer = decide(*args)
+            after(answer)
+            _fire_due_timers(loops[0])
+        except BaseException as exc:
+            ends.append(exc)
+            raise
+        ends.append(None)
+        return answer
+
+    monkeypatch.setattr(service, "_grant", grant)
+    return ends
+
+
+@pytest.mark.parametrize(("checked_at", "handled_at", "meanwhile", "written", "sent"), [
+    pytest.param(2.4, 2.6, "", True, True, id="written-in-time-handled-late"),
+    pytest.param(2.4, 2.6, "commit", True, True, id="commit-crosses-decision-cutoff"),
+    pytest.param(2.6, 2.6, "", False, False, id="checked-late"),
+    pytest.param(2.4, 3.0, "", True, False, id="handled-past-the-askers-wait"),
+    pytest.param(2.4, 2.6, "slow", True, False, id="out-of-time-checking-a-late-reply"),
+    pytest.param(2.4, 2.4, "cross", True, False, id="stop-while-checking-panic"),
+    pytest.param(2.4, 2.4, "stop-at-expiry", True, False, id="stop-and-cutoff-passed-checking-expiry"),
+    pytest.param(2.4, 2.6, "disabled", True, False, id="connection-disabled-during-return"),
+    pytest.param(2.4, 2.6, "expired", True, False, id="letter-expired-during-return"),
+    pytest.param(2.4, 2.4, "panic", True, False, id="panic-before-the-next-watcher-tick"),
+    pytest.param(2.4, 2.6, "panic", True, False, id="panic-after-the-decision"),
+    pytest.param(2.4, 2.6, "panic-in-recheck", True, False, id="panic-during-the-recheck"),
+    pytest.param(2.4, 2.4, "panic-requested", True, False, id="panic-requested-before-its-input-shows"),
+    pytest.param(2.4, 2.6, "latch-in-recheck", True, False, id="panic-accepted-during-the-recheck"),
+    pytest.param(2.4, 2.4, "input-unchanged", True, True, id="acknowledged-input"),
+    pytest.param(2.4, 2.6, "input-unchanged", True, True, id="acknowledged-input-after-recheck"),
+    pytest.param(2.4, 2.4, "input-replaced", True, False, id="panic-replaced-after-last-read"),
+    pytest.param(2.4, 2.6, "input-replaced", True, False, id="panic-replaced-after-rechecked-read"),
+    pytest.param(2.4, 2.6, "gone", True, False, id="stop-during-return"),
+    pytest.param(2.4, 2.6, "held", True, False, id="pause-during-return"),
+    pytest.param(2.4, 2.6, "off", True, False, id="skill-off-during-return"),
+    pytest.param(2.4, 2.6, "epoch-over", True, False, id="epoch-over-after-the-decision"),
+])
+def test_a_grant_written_in_time_outlives_a_late_reply_and_a_late_check_grants_nothing(
+        skill, home, long_state, monkeypatch, checked_at, handled_at, meanwhile, written, sent):
+    """The watcher's real listener and the sidecar's ``handle`` under a clock the test moves (seconds from the first
+    request), its loop's timers included: no time is waited out and ``agentapi`` is a double."""
+    clock, decided, runs, events, loops, panicked = _moved_clock(monkeypatch), [], [], [], [], []
+    logged = threading.Event()
+    reread = []
+
+    def source(_record):  # a check of the letter that comes before the grant is written
+        if decided:
+            reread.append(True)
+        clock[0] = max(clock[0], 100.0 + checked_at)
+        if decided and meanwhile == "slow":
+            clock[0] = 103.1
+        if decided and meanwhile == "panic-in-recheck":
+            panicked.append(True)  # the fake Panic reads true only from inside the recheck
+        if decided and meanwhile in ("cross", "stop-at-expiry"):
+            return "gone"
+        return meanwhile if decided and meanwhile in ("gone", "held") else ""
+
+    def panic():
+        if decided and meanwhile == "cross":
+            clock[0] = 102.6  # a full Panic read can itself run into the reply reserve
+        return bool(panicked) or bool(decided) and meanwhile == "panic"
+
+    def log(_level, message):
+        events.append(message)
+        logged.set()
+
+    requested = meanwhile in ("panic-requested", "latch-in-recheck")  # the disk still shows nothing
+    if requested:  # only the host's public reader is faked: no Panic is begun
+        latch = reread if meanwhile == "latch-in-recheck" else decided
+        monkeypatch.setattr("ouroboros.server_control.panic_termination_requested", lambda: bool(latch))
+    service = skill.service.Service(long_state, origin=source, panic=panic, log=log,
+                                    panic_quiet=(lambda: True) if requested else None,
+                                    admitted=lambda: not decided or meanwhile != "off")
+    if meanwhile.startswith("input-"):
+        from ouroboros import installation_stop as stop
+
+        data = home / "data"
+        flag = stop.panic_input_path(data)
+        flag.parent.mkdir(parents=True)
+        flag.write_bytes(b"panic")  # already acknowledged, but the file could not be emptied
+        receipt = {stop.PANIC_RECEIPT: stop.panic_input(data)}
+        (flag.parent / "state.json").write_text(json.dumps(receipt), encoding="utf-8")
+        newer = flag.with_name("newer")
+        newer.write_bytes(b"panic")
+        quiet = importlib.import_module("desktop_agents.plugin").panic_input_quiet
+        readings, final = [], []
+        service.installation = str(data)
+        service.panic_quiet = lambda: quiet(data)
+        service.panic = lambda: readings.append(stop.installation_panic(data)) or readings[-1]
+        assert not service.panic() and not service.panic_quiet()
+
+    def handled(answer):
+        if meanwhile == "commit" and not decided:
+            assert clock[0] == 102.55  # the clock changed in COMMIT itself
+        decided.append(answer["ok"])
+        clock[0] = max(clock[0], 100.0 + handled_at)  # the listener takes up the finished answer only now
+        if meanwhile == "disabled":
+            skill.connect.set_declined(long_state, "antigravity_sidecar", True)
+        elif meanwhile == "epoch-over":
+            service._live.clear()
+
+    ends = _after_each_grant(monkeypatch, service, loops, handled)
+    sidecar = _hook_module("antigravity_sidecar")
+    _register_test_sidecar(skill.connect, long_state)
+    monkeypatch.setattr(sidecar, "_agentapi", lambda: (["agentapi"], "path"))
+    monkeypatch.setattr(sidecar, "_run", lambda argv, *_: runs.append(argv) or ("exit_0", _receipt(argv)))
+    service._live.set()
+    service._open_epoch(service._live)
+    ref = service.outbox.begin(program="antigravity", session_id="c-1", authority_epoch=service.epoch,
+                               expires_at="2999-01-01T00:00:00+00:00")["corr_id"]
+    if meanwhile in ("expired", "stop-at-expiry"):
+        def wall():  # the wall clock a letter's expiry is read by
+            if decided and meanwhile == "stop-at-expiry":
+                clock[0] = max(clock[0], 102.6)  # the decisions' cutoff passes during that read
+            return 4e10 if decided and meanwhile == "expired" else time.time()
+
+        monkeypatch.setattr(skill.store, "time", SimpleNamespace(time=wall))
+    if meanwhile == "commit":
+        opening = service.outbox._connect
+
+        def trace(sql):
+            if sql == "COMMIT":  # SQLite has already passed the watcher's last rollback point
+                clock[0] = 102.55
+
+        def tracked():
+            db = opening()
+            db.set_trace_callback(trace)
+            return db
+
+        monkeypatch.setattr(service.outbox, "_connect", tracked)
+    letter = f"[Message from Ouroboros · room: Main · ref: {ref} · hop: 1]\nhi"
+    request = {"op": "send", "conversation_id": "c-1", "text": letter, "title": "T", "corr_id": ref,
+               "epoch": service.epoch, "protocol": sidecar.PROTOCOL}
+    with _authority(service) as server:
+        loops.append(_listener_loop_on(monkeypatch, server, clock))
+        if meanwhile.startswith("input-"):
+            run = server.run
+
+            async def taken(by, check, *args):
+                due = bool(decided) and (handled_at < 2.5 or bool(reread))
+                seen = len(readings)
+                answer = await run(by, check, *args)
+                if due and len(readings) > seen and not final:  # worker finished, listener still awaits the result
+                    final.append(readings[-1])
+                    if meanwhile == "input-replaced":
+                        newer.replace(flag)
+                return answer
+
+            monkeypatch.setattr(server, "run", taken)
+        first = sidecar.handle(request, long_state)
+        assert decided == [written]  # what the watcher decided before its answer was handled
+        assert first["outcome"] == ("accepted" if sent else "not_started"), first
+        assert logged.wait(5) and ("outcome=granted" in events[0]) is sent
+        assert "outcome=unconfirmed" not in events[0]  # no refusal that is only something raising
+        if sent:
+            assert ("recheck:" in events[0]) is (handled_at > 2.5), events
+        if meanwhile.startswith("input-"):
+            assert final == [False] and service.panic() is not sent
+            assert ("outcome=stopped" in events[0]) is not sent, events
+        if meanwhile == "commit":
+            assert ",commit:150," in events[0] and ",return:50," in events[0], events
+        if sent and not meanwhile:
+            assert ",commit:0," in events[0] and ",return:200," in events[0], events
+        if meanwhile == "slow":
+            assert "stage=recheck outcome=expired" in events[0]
+        if meanwhile == "panic-in-recheck":  # the look before the recheck had passed
+            assert panicked and "outcome=stopped" in events[0]
+        if meanwhile == "latch-in-recheck":
+            assert reread and "outcome=stopped" in events[0]
+        assert bool(service.outbox.get(ref).get("granted_at")) is written
+        if written:
+            assert sidecar.handle(request, long_state)["refused"] is True  # one grant, whether or not it arrived
+        server.workers.shutdown(wait=True)  # no worker outlives the test; the loop still serves what each awaits
+        assert ends == [None] * (2 if written else 1)
+    assert runs == ([["agentapi", "send-message", "--title=T", "c-1", letter]] if sent else [])
+
+
+@pytest.mark.parametrize("asked", ["cursor", "ping", "verify"])
+def test_a_yes_that_is_no_sidecar_letter_is_refused_when_handled_after_the_decision_cutoff(
+        skill, home, long_state, monkeypatch, asked):
+    """Only a committed sidecar letter may use the time up to the asker's own limit: a Cursor grant, a ping and a
+    ``verify`` decided at once and taken up at 2.6 s are refused."""
+    clock, decided, events, loops = _moved_clock(monkeypatch), [], [], []
+    logged = threading.Event()
+
+    def log(_level, message):
+        events.append(message)
+        logged.set()
+
+    service = skill.service.Service(long_state, log=log)
+
+    def handled(answer):
+        decided.append(answer["ok"])
+        clock[0] = 102.6
+
+    ends = _after_each_grant(monkeypatch, service, loops, handled)
+    _register_test_sidecar(skill.connect, long_state)
+    service._live.set()
+    service._open_epoch(service._live)
+    if asked == "cursor":
+        _hook_letter(service, "conv-c", "dag-00000000000c")
+    request = {
+        "cursor": {"op": "grant", "kind": "cursor", "session_id": "conv-c", "corr_id": "dag-00000000000c"},
+        "ping": {"op": "ping"},
+        "verify": {"op": "grant", "kind": "verify", "session_id": "c-1",
+                   "protocol": skill.antigravity.SIDECAR_PROTOCOL},
+    }[asked]
+    with _authority(service) as server:
+        loops.append(_listener_loop_on(monkeypatch, server, clock))
+        assert skill.common.fence().ask(long_state, {**request, "epoch": service.epoch}) == {"ok": False}
+        assert logged.wait(5) and "outcome=expired" in events[0], events
+        server.workers.shutdown(wait=True)
+        assert ends == [None] and decided == [True]  # decided yes and nothing raised: the refusal is the time's alone
+
+
+def test_the_askers_time_runs_from_acceptance_before_the_connections_first_turn(skill, home, long_state, monkeypatch):
+    clock, calls = _moved_clock(monkeypatch), []
+    listen = asyncio.start_server
+
+    def busy_loop(accepted, **kwargs):
+        def connected(reader, writer):
+            coroutine = accepted(reader, writer)
+            clock[0] = 102.6  # the callback has run; the coroutine has not had a turn
+            return coroutine
+        return listen(connected, **kwargs)
+
+    monkeypatch.setattr(asyncio, "start_server", busy_loop)
+    service = skill.service.Service(long_state, origin=lambda _: calls.append("source") or "")
+    service._live.set()
+    _register_test_sidecar(skill.connect, long_state)
+    service._open_epoch(service._live)
+    ref = service.outbox.begin(program="antigravity", session_id="c-1", authority_epoch=service.epoch,
+                               expires_at="2999-01-01T00:00:00+00:00")["corr_id"]
+    with _authority(service):
+        answer = skill.common.fence().ask(long_state, {"op": "grant", "kind": "sidecar", "epoch": service.epoch,
+                                                       "session_id": "c-1", "corr_id": ref,
+                                                       "protocol": skill.antigravity.SIDECAR_PROTOCOL})
+    assert answer == {"ok": False} and not calls and not service.outbox.get(ref).get("granted_at")
+
+
 def test_the_antigravity_sidecar_sends_only_a_granted_signed_letter_once(skill, home, long_state, monkeypatch):
     sidecar = _hook_module("antigravity_sidecar")
     _register_test_sidecar(skill.connect, long_state)
@@ -5956,7 +6308,9 @@ def test_agy_transcript_replaced_while_the_letter_was_prepared_is_ambiguous(skil
     _append_peer_rows(log, {"type": "USER_INPUT", "content": "A fresh transcript."}, AGY_LETTER, AGY_FINAL)
     mark = {**skill.antigravity.watermark(chosen), "letter_sha256": skill.common.letter_digest(PEER_LETTER)}
     state, reply, mark = skill.antigravity.progress(mark, PEER_CORR, SID)
-    assert (state, reply, mark.get("took")) == ("ambiguous", None, None)
+    # The exact system record proves receipt. The other input rules out a separate answer.
+    assert (state, reply, mark["took"], mark["turn_effect"]) == ("ambiguous", None, True, "unknown")
+    assert "said" not in mark and not mark.get("steered")
 
 
 def _plugin_tools(skill, monkeypatch, state, stop):

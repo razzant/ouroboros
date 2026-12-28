@@ -1,9 +1,14 @@
 """xAI's native function and caption events through fake sockets."""
 import asyncio
+import json
+from contextlib import asynccontextmanager
 
 import pytest
 
+from ouroboros import call_protocol as cp
+from ouroboros.call_peers import LiveCallHub
 from ouroboros.contracts.live_conversation import ContextUpdate, ToolOutputs
+from tests._live_conversation_host import Host, until
 from tests.test_grok_openai_protocol import providers as providers, deny_network as deny_network, make, drain
 from tests._live_world import host_world as host_world
 
@@ -328,6 +333,95 @@ def test_an_old_cancelled_receipt_cannot_release_the_next_unanswered_vad_turn(pr
                 reader.cancel()
                 await asyncio.gather(reader, return_exceptions=True)
             await native.close()
+    asyncio.run(scenario())
+
+
+@asynccontextmanager
+async def told(providers):
+    """A driver reading xAI's synthetic wire, with every turn its page was told so far, in order."""
+    from skills.live_conversation.driver import _Call
+    native, wire = make(providers, 'grok')
+    host, seen = Host(), []
+    host.state['greeted'] = True
+    host.hub = LiveCallHub(cp.CallSpec('synthetic-turns', 1, 'grok', 'test'))
+    host.hub.join(cp.PeerInfo('owner', cp.PEER_OWNER, True, True), 24000)
+    call = _Call(host)
+    call.session = native
+
+    def turns():
+        while (sent := host.hub.next_outgoing('owner')) is not None:
+            if isinstance(sent, str) and 'turn' in (message := json.loads(sent)):
+                seen.append(message['turn'])
+        return seen
+
+    await native.open()
+    reader = asyncio.create_task(call.provider())
+    try:
+        await until(call.connected.is_set)
+        yield call, wire, turns
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        await native.close()
+
+
+@pytest.mark.parametrize('receipts', [('cut', 'new'), ('new', 'cut')], ids=['during the new answer', 'after it'])
+def test_an_answer_cut_by_barge_in_is_over_before_its_receipt(providers, receipts):
+    """The next answer is news to the page although it has not sounded yet, and the cut one's receipt, however late,
+    says nothing of it: neither that something is still awaited nor that it ended."""
+    async def scenario():
+        async with told(providers) as (call, wire, turns):
+            wire.put({'type': 'response.created', 'response': {'id': 'cut'}})
+            wire.put({'type': 'response.audio.delta', 'response_id': 'cut', 'item_id': 'words', 'delta': 'AAA='})
+            await until(lambda: 'words' in call.audio_ms)
+            wire.put({'type': 'input_audio_buffer.speech_started', 'item_id': 'barge-in'})
+            wire.put({'type': 'input_audio_buffer.speech_stopped', 'item_id': 'barge-in'})
+            wire.put({'type': 'response.created', 'response': {'id': 'new'}})
+            await until(lambda: turns() == ['answering', 'idle', 'answering'])
+            for response in receipts:
+                wire.put({'type': 'response.done', 'response': {
+                    'id': response, 'status': 'cancelled' if response == 'cut' else 'completed'}})
+                await until(lambda: response not in call.active_responses)
+                assert turns()[3:] == ([] if 'new' in call.active_responses else ['idle'])
+            assert not call.active_responses and not call.response_open, 'the scheduling record still closes both'
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('silent', [(), ('call',)])
+def test_a_context_ack_can_release_a_queued_tool_result(providers, monkeypatch, silent):
+    async def scenario():
+        async with told(providers) as (call, wire, turns):
+            held = []
+            with monkeypatch.context() as patch:
+                patch.setattr(wire, 'put', held.append)
+                await call.session.send(ContextUpdate(({'role': 'user', 'content': 'Context'},), respond=False))
+            result = {'role': 'tool', 'tool_call_id': 'call', 'content': 'result'}
+            await call.send(ToolOutputs((result,), (), silent=silent))
+            assert call.session.context_queue and turns() == []
+            wire.put(held[0])
+            await until(lambda: not call.session.outstanding)
+            assert result in call.session.held_context_rows
+            assert turns() == ([] if silent else ['awaiting'])
+            if not silent:
+                wire.put({'type': 'response.created', 'response': {'id': 'answer'}})
+                wire.put({'type': 'response.done', 'response': {'id': 'answer', 'status': 'completed'}})
+                await until(lambda: turns() == ['awaiting', 'answering', 'idle'])
+    asyncio.run(scenario())
+
+
+def test_a_result_queued_behind_an_answer_is_awaited_from_that_answers_end(providers):
+    """xAI takes a tool's result only between answers: until the one being given ends, the result asks for nothing."""
+    async def scenario():
+        async with told(providers) as (call, wire, turns):
+            wire.put({'type': 'response.created', 'response': {'id': 'talk-over'}})
+            await until(lambda: call.active_responses)
+            await call.send(ToolOutputs(({'role': 'tool', 'tool_call_id': 'call', 'content': 'result'},), ()))
+            assert not any('item' in row for row in wire.sent) and turns() == ['answering']
+            wire.put({'type': 'response.done', 'response': {'id': 'talk-over', 'status': 'completed'}})
+            await until(lambda: turns() == ['answering', 'awaiting'])
+            wire.put({'type': 'response.created', 'response': {'id': 'answer'}})
+            wire.put({'type': 'response.done', 'response': {'id': 'answer', 'status': 'completed'}})
+            await until(lambda: turns()[2:] == ['answering', 'idle'])
     asyncio.run(scenario())
 
 

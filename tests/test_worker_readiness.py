@@ -12,7 +12,7 @@ What is pinned, on fake process objects (no child is ever forked here):
   wait and reason; its own entry progress permits one extension to the birth-relative ceiling;
 * the replacement loop is bounded: at ``WORKER_READY_MAX_ATTEMPTS`` the slot is parked (kept
   ``reaping``, no further respawn) and the owner is told;
-* a child that DIED during boot is released to the crash detector, which already owns death;
+* a refused custody registration costs a readiness attempt; other boot deaths go to the crash detector;
 * the event reader treats a missing ``events.jsonl`` as an EMPTY read (not written yet at spawn,
   the rotator's rename->touch instant, removed by hand): the watcher keeps polling and the row is
   found on whichever side of a rotation it landed;
@@ -40,6 +40,7 @@ import pytest
 
 from ouroboros.host_notice import mind_text
 from ouroboros.utils import append_jsonl
+from tests.worker_pool_support import double_tree_kill
 
 
 class _FakeProc:
@@ -90,7 +91,6 @@ def pool(monkeypatch, tmp_path):
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "")
     monkeypatch.setattr(workers, "load_state", lambda: {"current_sha": "abc123", "owner_chat_id": 0})
-    monkeypatch.setattr(workers, "_record_worker_processes", lambda: None)
     # A prior TestClient lifespan in the same xdist worker leaves the process-lifetime
     # event bus latched (server shutdown calls shutdown_event_q()); these tests pin the
     # readiness seam, never the bus, so the latch is isolated here — the precedent of
@@ -197,8 +197,6 @@ def seam(pool, monkeypatch, request):
     through the indirect parameter ``"missing"``, for the log not to exist at spawn.
     """
     lifecycle = pool.lifecycle
-    import ouroboros.platform_layer as platform_layer
-
     killed, respawned, sent = [], [], []
     monkeypatch.setattr(lifecycle, "WORKER_READY_WINDOW_SEC", 0.3)
     def kill(pid, **_k):
@@ -206,7 +204,7 @@ def seam(pool, monkeypatch, request):
         for slot in pool.workers.WORKERS.values():
             if slot.proc.pid == pid:
                 slot.proc._alive = False
-    monkeypatch.setattr(platform_layer, "kill_pid_tree", kill)
+    double_tree_kill(monkeypatch, kill)
     def respawn(wid, *, expected_worker, **kw):
         assert pool.workers.WORKERS[wid] is expected_worker
         respawned.append((wid, kw))
@@ -755,6 +753,19 @@ def test_the_replacement_loop_is_bounded_then_parked_and_reported(pool, seam, mo
     assert disabled == [True] * (3 if lane == "project" else 1)
 
 
+def test_custody_failure_spends_the_same_readiness_attempt_without_a_second_stop(pool, seam, monkeypatch):
+    from supervisor.worker_process import WORKER_CUSTODY_FAILED
+
+    monkeypatch.setattr(pool.lifecycle, "WORKER_READY_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(pool.workers, "disable_exhausted_worker_pool", lambda: None)
+    for attempt in (1, 2):
+        slot = _booting_slot(pool, 1, 5010 + attempt, alive=False, exitcode=WORKER_CUSTODY_FAILED)
+        seam.run({1: slot}, seam.cursor, attempt)
+    assert seam.killed == [] and seam.respawned == [(1, {"ready_attempt": 2})]
+    assert slot.readiness_exhausted and slot.reaping and not slot.booting
+    assert not _rows(seam.supervisor, "worker_ready_released")
+
+
 def test_a_child_that_died_during_boot_is_released_to_the_crash_detector(pool, seam):
     slot = _booting_slot(pool, 0, 5003, alive=False, exitcode=1)
 
@@ -798,8 +809,6 @@ def test_a_generation_change_during_the_watcher_s_native_teardown_never_lets_its
     while the generation change runs through the same serializer."""
     import threading
 
-    import ouroboros.platform_layer as platform_layer
-
     lifecycle, workers = pool.lifecycle, pool.workers
     stale = _booting_slot(pool, 2, 5020)
     fresh = workers.Worker(wid=2, proc=_FakeProc(5021), in_q=MagicMock(), busy_task_id=None, reaping=True, process_birth="test-birth")
@@ -817,7 +826,7 @@ def test_a_generation_change_during_the_watcher_s_native_teardown_never_lets_its
         assert release.wait(10), "the test never released the watcher"
         stale.proc._alive = False  # the stop lands: the watcher reaches its replace step
 
-    monkeypatch.setattr(platform_layer, "kill_pid_tree", _kill)
+    double_tree_kill(monkeypatch, _kill)
     watcher = threading.Thread(
         target=lifecycle._replace_unready_slot, args=(2, stale, 0, time.time(), 1), daemon=True,
     )
@@ -995,7 +1004,6 @@ def _queued(pool_queue):
 @pytest.mark.parametrize("cause", ["child_survives_kill", "kill_raises", "watcher_error"])
 def test_unconfirmed_teardown_keeps_the_attempt_until_the_reaper_observes_death(pool, seam, monkeypatch, cause):
     """Reviewer counterexample: attempt 1 was marked exhausted, and its later death was never seen."""
-    import ouroboros.platform_layer as platform_layer
     from supervisor import queue, task_reaper
 
     lifecycle, workers = pool.lifecycle, pool.workers
@@ -1008,7 +1016,7 @@ def test_unconfirmed_teardown_keeps_the_attempt_until_the_reaper_observes_death(
         if cause != "child_survives_kill":
             raise RuntimeError("process tree unreadable")
 
-    monkeypatch.setattr(platform_layer, "kill_pid_tree", kill)
+    double_tree_kill(monkeypatch, kill)
     if cause == "watcher_error":
         monkeypatch.setattr(lifecycle, "_worker_events_since", lambda *_a: (_ for _ in ()).throw(OSError("log")))
     slot = _booting_slot(pool, 0, 5001)
@@ -1036,7 +1044,6 @@ def test_unconfirmed_teardown_keeps_the_attempt_until_the_reaper_observes_death(
 
 
 def test_unconfirmed_final_attempt_parks_only_once_its_death_is_observed(pool, seam, monkeypatch):
-    import ouroboros.platform_layer as platform_layer
     from supervisor import queue
     from supervisor.task_reaper import TerminalFileRecoveryPending
 
@@ -1045,7 +1052,7 @@ def test_unconfirmed_final_attempt_parks_only_once_its_death_is_observed(pool, s
     monkeypatch.setattr(workers, "disable_exhausted_worker_pool", lambda: disabled.append(True))
     monkeypatch.setattr(lifecycle, "WORKER_READY_MAX_ATTEMPTS", 2)
     monkeypatch.setattr(workers, "load_state", lambda: {"current_sha": "abc123", "owner_chat_id": 7})
-    monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid, **_k: seam.killed.append(pid))
+    double_tree_kill(monkeypatch, lambda pid, **_k: seam.killed.append(pid))
     slot = _booting_slot(pool, 1, 5012)
 
     seam.run({1: slot}, seam.cursor, 2)
@@ -1054,6 +1061,7 @@ def test_unconfirmed_final_attempt_parks_only_once_its_death_is_observed(pool, s
     assert job["attempt"] == 2 and not slot.readiness_exhausted and not seam.sent and not disabled
     with pytest.raises(TerminalFileRecoveryPending):
         lifecycle.finish_unready_teardown(job)
+    assert seam.killed == [5012, 5012]
     slot.proc._alive = False
     lifecycle.finish_unready_teardown(job)
     assert slot.readiness_exhausted and slot.reaping and workers.WORKERS[1] is slot

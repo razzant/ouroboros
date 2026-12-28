@@ -18,8 +18,8 @@ import pytest
 
 from ouroboros import _usage_open_sets as open_sets
 from ouroboros import usage_accounting as ua
+from ouroboros import usage_days, usage_store
 from ouroboros import usage_ledger as ledger
-from ouroboros import usage_store
 from ouroboros._usage_money import billing_group_key, monetary_scope_key
 from tests import _legacy_usage_rows_oracle as oracle
 from tests._cost_meter import CostMeter, tagged
@@ -76,7 +76,8 @@ def _assert_summaries_equal_oracle(root):
 def _assert_txn_summaries_equal_oracle(txn):
     rows = txn.attempts()
     stored = {(record["scope"], record["key"]) for record in txn.conn.execute(
-        "SELECT scope, key FROM summaries WHERE rows > 0")}
+        "SELECT scope, key FROM summaries WHERE rows > 0 AND scope != ?", (usage_days.DAY_SCOPE,))}
+    assert usage_days.agree(txn)  # the sums of local days hold money and counts only: tests/test_usage_days.py
     expected: dict = {}
     for row in rows:
         for address in _addresses(row):

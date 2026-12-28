@@ -256,11 +256,19 @@ def _4549_fixture(tmp_path, *, settled=True):
     _write(tmp_path, chat_lines=chat, progress_lines=_root_flood(task_id="other"), results=results)
 
 
-def test_settled_readers_of_an_absent_parent_keep_their_whole_reports_and_mint_no_parent(tmp_path):
+def _reader_ended_quietly(messages):
+    """The readers' parent stands by its stored ending alone, and no lifecycle row of the tree came back."""
+    [parent] = [m for m in messages if m.get("task_id") == "reader"]
+    assert (parent["system_type"], parent["parent_task_id"], parent["task_terminal_status"], parent["outcome_phase"]) == (
+        "task_evidence", "root", "cancelled", "cancelled")
+    assert not [m for m in messages if m.get("is_progress") and m.get("task_id") in {"reader", "reader1", "reader2"}]
+
+
+def test_settled_readers_of_a_quiet_parent_keep_their_whole_reports_under_its_own_ending(tmp_path):
     """#4549: the readers' reports are their own words to their parent. Each keeps its whole text and its lineage, so
-    the client places it in that reader's own card (shown alone until its parent can be placed, CLIENT_CONTRACT §5),
-    never as an assistant bubble or a new message. Nothing on the page stands for the off-page parent: no row, no
-    evidence carrier, so no card of it can be minted, Working or otherwise. The root's digest stays the one answer."""
+    the client places it in that reader's own card, never as an assistant bubble or a new message. Their parent, a helper
+    of the root this page shows, has no row of its own here: one evidence row states its stored ending, so its card can
+    only say Stopped, never Working, and no lifecycle row returns. The root's digest stays the one answer."""
     _4549_fixture(tmp_path)
     payload = _run_full(tmp_path)
     messages = payload["messages"]
@@ -278,8 +286,7 @@ def test_settled_readers_of_an_absent_parent_keep_their_whole_reports_and_mint_n
             "subagent", "reader", "root", report["task_id"], "reader")
         assert report["task_terminal_status"] == "completed"
         assert not report["is_progress"]
-    assert not [m for m in messages if m.get("task_id") == "reader" or m.get("is_progress")
-                and m.get("task_id") in {"reader1", "reader2"}]
+    _reader_ended_quietly(messages)
     [digest] = [m for m in messages if m.get("task_id") == "root"]
     assert (digest["text"], digest["delegation_role"]) == ("The digest.", "root")
     assert payload["window"]["latest_message"]["history_id"] == digest["history_id"], "a report is no new message"
@@ -288,8 +295,8 @@ def test_settled_readers_of_an_absent_parent_keep_their_whole_reports_and_mint_n
 def test_a_child_without_a_stored_ending_keeps_its_own_words_unfinished(tmp_path):
     """A missing outcome is no ending, and the row's own recorded lineage is no guess (no result lends one): each reader
     whose stored result is gone keeps its identity, so its words stay in its own card, and its plain words say no
-    confirmed ending (``task_phase: unfinished``) instead of being called done. Its typed note keeps its own kind. No
-    parent is placed, no lifecycle row returns, and the root's digest stays the room's newest message."""
+    confirmed ending (``task_phase: unfinished``) instead of being called done. Its typed note keeps its own kind. Their
+    parent comes by its own stored ending, no lifecycle row returns, and the root's digest stays the newest message."""
     _4549_fixture(tmp_path, settled=False)
     payload = _run_full(tmp_path)
     messages = payload["messages"]
@@ -303,8 +310,7 @@ def test_a_child_without_a_stored_ending_keeps_its_own_words_unfinished(tmp_path
         assert not row["is_progress"] and "task_terminal_status" not in row and not row.get("outcome_final")
     assert [row["text"].split("\n")[0] for row in rows if "report" in row["text"]] == [
         "reader1 full working report", "reader2 full working report"]
-    assert not [m for m in messages if m.get("task_id") == "reader" or m.get("is_progress")
-                and m.get("task_id") in {"reader1", "reader2"}]
+    _reader_ended_quietly(messages)
     [digest] = [m for m in messages if m.get("task_id") == "root"]
     assert payload["window"]["latest_message"]["history_id"] == digest["history_id"]
 

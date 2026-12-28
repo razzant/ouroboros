@@ -872,7 +872,7 @@ class ClaudexorLoginRequest(TypedDict):
     harness: str
     profile_id: NotRequired[str]  # a named account; created if needed
     transport: NotRequired[Literal["client_pty"]]
-    login_flow: NotRequired[str]  # codex only, for example device_auth
+    login_flow: NotRequired[str]  # codex only: device_auth (a one-time code) or browser_callback (its ordinary page, on this computer)
 
 
 class ClaudexorLoginInputRequest(TypedDict):

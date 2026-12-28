@@ -18,7 +18,7 @@ from tests._main_loop import call
 from tests._main_loop import main_loop as main_loop
 
 
-@pytest.mark.parametrize("carrier", ["messages", "anthropic_system", "local_string", "split_before_task",
+@pytest.mark.parametrize("carrier", ["messages", "anthropic_system", "local_string", "split_before_task", "split_in_system",
                                      "local_compatible", "local_ollama_native", "local_after_answer"])
 @pytest.mark.parametrize("carried_in_accepted_input", [True, False])
 def test_late_helper_delivery_uses_the_first_accepted_owner_words(
@@ -80,8 +80,8 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
         if carrier == "local_string":  # a string-system lane folds the declared blocks into one string
             target, built = lane._build_local_candidate(source, None, 512, "auto")
             return {**candidate, "messages": built["messages"]}, target.get("wire_layout")
-        if carrier == "split_before_task":  # the Codex/OpenAI projection: leading items, then one notice row
-            sent, moved = split_leading_system_prefix(source, placement="before_task")
+        if carrier.startswith("split_"):  # leading items, then one notice row: Codex's and OpenAI's, or Claude Code's
+            sent, moved = split_leading_system_prefix(source, placement=carrier.removeprefix("split_"))
             assert moved, "the fixture's composed system message declares no splittable stable prefix"
             return {**candidate, "messages": sent}, {"system_prefix_split": True, "moved_blocks": moved}
         if carrier in ("local_compatible", "local_after_answer"):
@@ -276,11 +276,12 @@ def test_a_helpers_owner_words_are_attested_in_a_send_laid_out_for_its_cache(mai
     assert digest not in helper_owner_rows_in_system(f.ctx, sent["messages"], sent.get("system"))
 
 
-def test_a_helpers_owner_words_are_attested_in_both_forms_of_the_item_end_split(main_loop, tmp_path):
+def test_a_helpers_owner_words_are_attested_in_every_form_of_the_item_end_split(main_loop, tmp_path):
     """A helper with a story is sent resident memory as two leading items by an item-end cache (its shared head,
     then the story: ``llm_messages._item_blocks``) and as one by a route whose marks are breakpoints
-    (``keep_marked``). The words in C's notice are attested in either form of that projection; a send whose leading
-    items hold another text, or that cut the block elsewhere, attests nothing and keeps the ordinary delivery."""
+    (``keep_marked``), and C's notice before the task or, on Claude Code, as the last leading item. The words in it are
+    attested in each form of that projection; a send whose leading items hold another text, that cut the block
+    elsewhere, or whose notice has another role, place or byte attests nothing and keeps the ordinary delivery."""
     import dataclasses
 
     from ouroboros import context, dialogue_store, owner_relay
@@ -312,15 +313,19 @@ def test_a_helpers_owner_words_are_attested_in_both_forms_of_the_item_end_split(
     cut, whole = (split_leading_system_prefix(source, keep_marked=marked)[0] for marked in (False, True))
     stable = len(content) - 1
     assert [sum(item["role"] == "system" for item in sent) for sent in (cut, whole)] == [stable + 1, stable]
-    assert digest in helper_owner_rows_in_system(f.ctx, cut) and digest in helper_owner_rows_in_system(f.ctx, whole)
+    inside = split_leading_system_prefix(source, placement="in_system")[0]
+    assert [item["role"] for item in inside] == ["system"] * (stable + 2) + ["user"]
+    assert all(digest in helper_owner_rows_in_system(f.ctx, sent) for sent in (cut, whole, inside))
     elsewhere = deepcopy(cut)  # the same text, the block cut one character later: no form of the projection
     moved = elsewhere[stable]["content"][0]["text"][0]
     elsewhere[stable - 1]["content"][0]["text"] += moved
     elsewhere[stable]["content"][0]["text"] = elsewhere[stable]["content"][0]["text"][1:]
-    other = deepcopy(whole)
+    other, role, place, byte = (deepcopy(sent) for sent in (whole, inside, inside, inside))
     other[0]["content"][0]["text"] += " "
-    assert digest not in helper_owner_rows_in_system(f.ctx, elsewhere)
-    assert digest not in helper_owner_rows_in_system(f.ctx, other)
+    role[-2]["role"], byte[-2]["content"] = "user", byte[-2]["content"] + " "
+    place[-2:] = place[:-3:-1]
+    for sent in (elsewhere, other, role, place, byte):
+        assert digest not in helper_owner_rows_in_system(f.ctx, sent)
 
 
 @pytest.mark.parametrize("standing", ["context", "tree"])

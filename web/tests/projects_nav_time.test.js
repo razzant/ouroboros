@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { applyPayload, CODE_PREFIX, setMissTransport } from '../modules/i18n.js';
 import { rowLine, whenWords } from '../modules/projects_nav.js';
 import { absoluteTime, clockTime, dayHeading, dayTime, formatMsgTime, listTime, sinceLocalTime, terminalTimeNote } from '../modules/utils.js';
+import { inZone } from './helpers/time_zone.js';
 
 setMissTransport(() => Promise.resolve(null));
 const EN = { language: '', english: true, revision: 0, entries: {} };
@@ -16,11 +17,6 @@ const RU = { language: 'ru', english: false, revision: 1, entries: {
 // The stand's clock: Sunday, 29 November 2026, 00:20 in Moscow.
 const NOW = Date.parse('2026-11-28T21:20:00Z');
 
-function inZone(t, zone) {
-    const prior = process.env.TZ;
-    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
-    process.env.TZ = zone;
-}
 function inLanguage(t, payload) {
     t.after(() => applyPayload(EN));
     applyPayload(payload);
@@ -126,7 +122,7 @@ test('a zone changed under an open page renames its days as a reload would, from
         ...rows.map((row) => u.listTime(row, now))];
     const page = { absoluteTime, dayTime, listTime, sinceLocalTime };
     const moscow = say(page);
-    process.env.TZ = 'America/New_York';  // the system zone changes under the open page
+    inZone(t, 'America/New_York');  // the system zone changes under the open page
     const Real = Intl.DateTimeFormat;
     let made = 0;
     Intl.DateTimeFormat = new Proxy(Real, { construct: (target, args) => { made += 1; return new target(...args); } });

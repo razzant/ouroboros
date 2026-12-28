@@ -302,15 +302,15 @@ DECLARATION = re.compile(r"^\s*(--[a-z0-9-]+)\s*:", re.MULTILINE)
 
 
 def _js_sources() -> str:
-    """Every first-party web script, concatenated: the two page scripts (app.js
-    and theme.js, beside the vendored *.min.js bundles) and the modules.
+    """Every first-party web script, concatenated: the three page scripts (app.js,
+    theme.js and early_looks.js, beside the vendored *.min.js bundles) and the modules.
 
     JS participates in the variable contract from both ends: it writes measured
     values with ``setProperty('--chat-composer-height', …)`` and it reads themed
     ones with ``getComputedStyle(...).getPropertyValue('--diagram-bg')``. A
     token at either end is live even though no CSS rule mentions it: app.js's
     handles write the dragged box's ``--drag-width``."""
-    scripts = [WEB / "app.js", WEB / "theme.js", *sorted((WEB / "modules").rglob("*.js"))]
+    scripts = [WEB / "app.js", WEB / "theme.js", WEB / "early_looks.js", *sorted((WEB / "modules").rglob("*.js"))]
     return "".join(path.read_text(encoding="utf-8") for path in scripts)
 
 

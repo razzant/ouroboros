@@ -1521,6 +1521,30 @@ def test_late_question_read_never_steals_reading_or_offers_back(room_ui, interru
     assert transport.decision_posts() == []
 
 
+def test_a_late_question_lands_and_leaves_the_cursor_where_the_owner_went_on_typing(room_ui):
+    """View question while its read is held, then the message field: the question lands, and the next letters go on in
+    the message. With the focus left alone the landing takes it (`test_view_question_reaches_the_exact_question…`)."""
+    transport = Transport(room_ui["page"], history={1: [owner(ASK_TEXT, "cm-ask", 0), *reading(14, 1)]}, details={
+        "rw-ask": quiz_detail("rw-ask", "q-main", "Which evidence should the weekly summary cite first?", chat_id=1)},
+        activities=[activity("rw-ask", kind="direct_chat", client_message_id="cm-ask", **waited("q-main"))])
+    page = open_app(room_ui, transport, viewport={"width": 1100, "height": 722})
+    place_main_reader(page, 0.4)
+    trigger(page).click()
+    wait_facts(page, "main", lambda f: row(f, "rw-ask") and row(f, "rw-ask")["question"], "View question")
+    transport.hold.add("rw-ask")
+    with page.expect_request(lambda request: urlparse(request.url).path == "/api/tasks/rw-ask") as read:
+        page.locator("#page-chat .rw-row[data-id='rw-ask'] .rw-pill-question").click()
+    held = setup_browser.held_route(page, lambda: [route for _, route in transport.held], read.value, "GET")
+    page.locator("#chat-input").click()
+    page.keyboard.type("Half a ")
+    release_and_record(transport, held, "rw-ask", None, quiz_id="q-main")
+    page.locator('#chat-messages .chat-quiz-card[data-task-id="rw-ask"][data-quiz-id="q-main"]').wait_for(state="visible")
+    page.keyboard.type("message")
+    typed = page.locator("#chat-input").evaluate("field => [field.value, field === document.activeElement]")
+    assert typed == ["Half a message", True], typed
+    assert transport.decision_posts() == []
+
+
 # ------------------------------------------------------------------------------------------------
 # Project: its Shade lists only its room; holds, outside press, close, switch and its latest root.
 

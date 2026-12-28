@@ -8,7 +8,7 @@
 // owner left it. The step reads the wizard's draft and writes nothing of it.
 import { escapeHtmlAttr as escapeHtml, formatUsd2 } from './utils.js';
 import { resolveModelRoleAssignments } from './model_role_values.js';
-import { familyLabels } from './onboarding_agents_step.js';
+import { familyLabels, programRowsHtml } from './onboarding_agents_step.js';
 import { saidMetaParts, sourcePresentation } from './harness_presentation.js';
 import { fmt } from './i18n.js';
 import { languageBlockHtml } from './settings_language.js';
@@ -32,7 +32,8 @@ export function subscriptionQuotaNote({ codex, fallback }) {
     const wait = fallback ? 'tries the Fallback models before waiting for the reset' : 'waits for the reset';
     return `${INCLUDED_QUOTA} ${codex ? `${CODEX_CREDITS} ` : ''}If no account can run the model, it ${wait}.`;
 }
-// The keys a draft can hold, in Accounts' words; a value beside the label replaces «configured».
+// The keys a draft can hold, in Accounts' words; a value beside the label replaces «configured», and so does what the
+// provider said of a key it did not take (`keySaid`).
 const KEY_ROWS = [['anthropicKey', 'Anthropic'], ['zaiKey', 'Z.ai (GLM)'], ['deepseekKey', 'DeepSeek'], ['minimaxKey', 'MiniMax'],
     ['aimlapiKey', 'AI/ML API'], ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
 // A kind whose key's own note (the setup contract's field) says who routes its requests. Its field may stand folded in
@@ -53,13 +54,15 @@ const noteHtml = (attr, text) => `<div class="wizard-inline-note" ${attr}${text 
  * The Summary step over the wizard's draft. `contract`: the setup contract (its model slots, provider profiles, local
  * routing choices and the step's words); `state`: the draft, read only; `consciousness`: that step (its row, and
  * Summary's lead where a first state is still to come); `localSlot(slot)`: the local runtime serves the role;
- * `accessLabel(mode)`: an Access level in words; `keyWords(key)`: a built-in key's choices in words; `reads()`: what the
+ * `accessLabel(mode)`: an Access level in words; `keyWords(key)`: a built-in key's choices in words; `keySaid(key)`:
+ * what its provider answered instead of taking it, '' for a key that works or was saved; `reads()`: what the
  * wizard has read of this draft, `{ api, subscription, local, profile, connected, sources, draft, catalog, agents:
- * { snapshot, catalogKnown, seats, loaded, previewError }, mainBinding, tiers }`; `seats` maps an agent's id to its review
- * seat (`reviewSeat`); `loaded` false: the list is a placeholder its first preview has not answered (`previewError`: refused);
+ * { snapshot, accountsKnown, catalogKnown, seats, loaded, previewError }, tiers }`; `accountsKnown` false: nobody read
+ * which accounts are connected, so none shown is no "none"; `seats` maps an agent's id to its review seat (`reviewSeat`);
+ * `loaded` false: the list is a placeholder its first preview has not answered (`previewError`: refused);
  * `tiers`: the kept old tier and the roles picked since (`{ tier, chosen }`), which Start fills as it shows (setupTiers).
  */
-export function createSummaryStep({ contract = {}, state, consciousness, localSlot, accessLabel, keyWords, reads }) {
+export function createSummaryStep({ contract = {}, state, consciousness, localSlot, accessLabel, keyWords, keySaid, reads }) {
     const slots = contract.modelSlots || [];
     const profiles = contract.providerProfiles || {};
     const meta = (contract.steps || []).find((step) => step.id === 'summary') || {};
@@ -93,12 +96,13 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
     const unread = ({ agents }) => agents.loaded === false ? (agents.previewError ? 'Could not be prepared' : 'Being prepared') : '';
 
     function agentsValue(read) {
-        const labels = familyLabels(state.agentsConnected, read.agents.snapshot, { catalogKnown: read.agents.catalogKnown });
+        const names = (harnesses) => familyLabels(harnesses, read.agents.snapshot, { catalogKnown: read.agents.catalogKnown }).join(', ');
         const count = (read.catalog?.items || []).length;
         const actors = unread(read) || `${count} Available subagent${count === 1 ? '' : 's'}`;
-        if (!labels.length) return `${actors} · API/local access only`;
-        if (state.skipSubscriptionPresets) return `${actors} · ${labels.join(', ')} connected · automatic subscription preset skipped`;
-        return `${actors} · ${labels.join(', ')} connected`;
+        const access = state.agentsConnected.length ? `${names(state.agentsConnected)} connected`
+            : read.agents.accountsKnown === false ? 'accounts not checked' : 'API/local access only';
+        const left = state.leftOut || [], without = state.skipSubscriptionPresets ? ' · agent defaults skipped' : left.length ? ` · no agents added for ${names(left)}` : '';
+        return `${actors} · ${access}${without}`;
     }
 
     // Its seat's computer and account are what the Agents editor reads for the row (`read.agents.seats`): the pin shown
@@ -126,14 +130,17 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
             ? `${read.connected.filter((source) => state.agentsConnected.includes(source.credentialHarness))
                 .map((source) => sourcePresentation(source.id, read.connected).label).join(', ')} subscription · no API key`
             : read.local && !read.api ? (profiles.local?.label || 'Local-first')
-                : profiles[read.profile]?.label || profiles.openrouter?.label || 'OpenRouter';
+                : !read.api && read.agents.accountsKnown === false ? 'Not checked'
+                    : profiles[read.profile]?.label || profiles.openrouter?.label || 'OpenRouter';
         const local = localArtifact(read.draft);
         // OPENAI_BASE_URL belongs to the built-in OpenAI key independently of which pair the compatible route selects.
         const legacyAddress = trim(read.draft.OPENAI_BASE_URL);
-        const special = { zaiKey: trim(state.zaiPlan) === 'coding' ? 'configured · coding plan' : '',
-            openaiKey: legacyAddress ? fmt('configured for the legacy address {address}', { address: legacyAddress }) : '' };
-        const keys = KEY_ROWS.filter(([key]) => trim(state[key]))
-            .map(([key, label]) => [label, saidMetaParts([special[key] || 'configured', ...keyWords(key)])]);
+        const special = { openaiKey: legacyAddress ? fmt('configured for the legacy address {address}', { address: legacyAddress }) : '' };
+        const plan = { zaiKey: trim(state.zaiPlan) === 'coding' ? 'coding plan' : '' };
+        // GigaChat signs in with its authorization key, or without one with the user and password.
+        const gigachat = trim(state.gigachatCredentials) ? 'gigachatCredentials' : trim(state.gigachatUser) && 'gigachatPassword';
+        const keys = [...KEY_ROWS, [gigachat, 'GigaChat']].filter(([key]) => trim(state[key]))
+            .map(([key, label]) => [label, saidMetaParts([special[key] || keySaid(key) || 'configured', plan[key], ...keyWords(key)])]);
         const roles = resolveModelRoleAssignments(read.draft, slots, localSlot, read.tiers).filter((role) => role.local || role.model);
         const main = roles.find((role) => role.slot === 'main');
         const usesSubscription = roles.some(({ local, source }) => !local && isSubscriptionSource(source));
@@ -172,8 +179,8 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
     }
 
     function assignmentNotes(read) {
-        const recovery = state.recoveryPrepared ? `Automatic subscription presets were skipped. ${state.recoveryMain === read.mainBinding
-            ? 'Skipping kept the assigned reviewers if there was a saved list, and otherwise chose the Main model for them.' : 'Main changed; reviewers keep the assignments shown above.'} Check the assignments, then Start Ouroboros to save this draft. Later changes in Settings are manual.` : '';
+        const recovery = !unread(read) && (state.skipSubscriptionPresets || state.leftOut?.length)
+            ? 'Check the agents and reviewers above. Start saves them as shown.' : '';
         return { 'data-review-pool-warning': packetOnlyReviewPool(read.catalog) ? PACKET_ONLY_POOL_WARNING : '', 'data-recovery-note': recovery };
     }
 
@@ -204,7 +211,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
                     <h2 class="step-title">${escapeHtml(meta.title || 'Review before launch')}</h2>
                     <p class="step-copy">${escapeHtml(consciousness.summaryLead() || meta.copy || '')}</p>
                 </div>
-            </div>
+            </div>${programRowsHtml()}
             <div class="summary-card">
                 <div class="summary-card-rows" data-summary-part="choices">${rowsHtml(choices)}</div>
                 <div data-starter-skills="row"></div>

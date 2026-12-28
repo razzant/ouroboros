@@ -11,6 +11,10 @@
 // here. A producer that moves to a notice moves its prefixes to RETIRED_HOST_NOTICE_PREFIXES for the rows it wrote.
 import { fmt, isEnglish, sentence, tr } from './i18n.js';
 
+/** After the owner's name over a message they forwarded: whose words stand under it (`''`: its chat named nobody). */
+export const forwardedWords = (from, options) => `· ${from ? fmt('forwarded from {name}', { name: from }, undefined, options)
+    : tr('chat.forwarded', 'forwarded', 'forwarded', options)}`;
+
 /** The typed refusal shared by Talk and Calls Save (RealtimeSetupError.notice). These HTTP responses
  * can also carry arbitrary diagnostic text: only the exact host template gets offered to the dictionary. */
 export function callModelRefusal(body) {
@@ -60,7 +64,7 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     light_local_box_notice: ['⚙️ An empty Light model now follows its “Use the local model for this role” box everywhere.'],
     subscription_roles_notice: ['⚙️ Main runs on a subscription here, so roles you have not set '],
     processing_preference_retired_notice: ['⚙️ Global Processing (', '⚙️ Environment variable '],
-    budget_notice: ['🚫 Model budget reached. '],
+    budget_notice: ['🚫 Model budget reached. ', '🚫 The monthly limit is reached'],
     runtime_liveness_notice: ['⚠️ A chat turn looks wedged '],
     initialization_notice: ['⚠️ Ouroboros could not confirm that this ', '⚠️ The data store is still being prepared ',
         '⚠️ Startup failed before the chat could accept messages', '⚠️ The chat is not accepting messages right now',

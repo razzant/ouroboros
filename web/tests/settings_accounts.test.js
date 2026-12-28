@@ -68,17 +68,18 @@ function statusAnswer({ daemon = { state: 'running', engine_version: '3.8.0', ru
 
 /** What the settings server takes for its own mask of a stored key (secret_masking.looks_masked_settings_secret), and the
  *  mask it shows for one (mask_settings_secret): it counts characters, as Python does. */
-const takenForMask = (key, value) => {
+const takenForMask = (key, value, stored) => {
     const text = Array.from(value.trim()), said = text.join('');
-    return said === '***set***' || (!/PASSWORD|CREDENTIALS/.test(key) && (said === '***' || (text.length === 11 && said.endsWith('...'))));
+    const old = Array.from(stored || '').length > 8 && maskOf(key, stored);
+    return said === '***set***' || (!/PASSWORD|CREDENTIALS/.test(key) && (said === '***' || (text.length === 11 && said.endsWith('...'))
+        || (old && (value === old || value === old.replace(/[\r\n]/g, '')))));
 };
 const maskOf = (key, value) => (/PASSWORD|CREDENTIALS/.test(key) ? '***set***'
     : Array.from(value).length > 8 ? `${Array.from(value).slice(0, 8).join('')}...` : '***');
 
 /** The settings server: the document as a read masks it, tokens, a receipt for every write, and a 409 for a list that
- *  changed since the token was read. A stored key sent as its mask, or as the very value it holds, changes nothing, and
- *  the answer is the same for both. Every request is recorded. */
-function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
+ *  changed since the token was read. Only a mask that differs from the stored value is reported as ignored. */
+function server(t, { values = {}, status = statusAnswer(), skills = [], legacy = false } = {}) {
     forgetSettingRows();
     const env = setup(t);
     const state = {
@@ -87,7 +88,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
             GITHUB_REPO: 'studio/home', TEAM_HOOK: 'https://hook', OUROBOROS_MODEL: 'openrouter::z-ai/glm-5.3',
             OUROBOROS_CONNECTIONS: [{ kind: 'openrouter', name: 'research-credits', label: 'Research credits', api_key: 'sk-or-second' }], ...values },
     };
-    const secret = (key) => /KEY|TOKEN|HOOK|PASSWORD|CREDENTIALS/.test(key), shown = (key, value) => (/_API_KEY$/.test(key) ? MASK : maskOf(key, value));
+    const secret = (key) => /KEY|TOKEN|HOOK|PASSWORD|CREDENTIALS/.test(key), shown = (key, value) => (/_API_KEY$/.test(key) ? MASK : maskOf(key, legacy ? value : value.trim()));
     state.document = () => {
         const now = state.values;
         // The server reads a row's kind and name without the blanks around them (provider_connections.find_row).
@@ -124,15 +125,24 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
                     || (wanted?.connection_edit && !state.document()._meta.connections.some((row) => row.edit_revision === wanted.connection_edit))) {
                 return response({ saved: false, code: 'settings_changed_elsewhere', error: 'Changed on another device. Reload the current value before saving.' }, 409);
             }
-            const changes = {};
+            const changes = {}, ignored_keys = {};
             for (const [key, value] of Object.entries(changed)) {
                 if (key === 'OUROBOROS_CONNECTIONS') {
                     // A mask a row sends back keeps the stored secret of the row with that identity.
-                    state.values[key] = value.map((row) => ({ ...row, ...(row.api_key === MASK
-                        ? { api_key: state.values[key].find((old) => old.kind.trim() === row.kind && old.name.trim() === row.name)?.api_key || '' } : {}) }));
+                    const rows = value.map((row, index) => {
+                        const stored = state.values[key].find((old) => old.kind.trim() === row.kind && old.name.trim() === row.name)?.api_key;
+                        if (row.api_key === MASK) return { ...row, api_key: stored || '' };
+                        if (!row.api_key || !takenForMask('api_key', row.api_key, stored)) return row;
+                        if (row.api_key !== stored) ignored_keys[`${key}[${index}].api_key`] = 'POST /api/settings';
+                        return { ...row, api_key: stored || '' };
+                    });
+                    if (JSON.stringify(rows) === JSON.stringify(state.values[key])) continue;
+                    state.values[key] = rows;
                     state.revision += 1;
                     changes[key] = { withheld: 'structure', token: `list-${state.revision}` };
-                } else if (!(secret(key) && (takenForMask(key, value) || state.values[key] === value))) {
+                } else if (secret(key) && value !== state.values[key] && takenForMask(key, value, state.values[key])) {
+                    ignored_keys[key] = 'POST /api/settings';
+                } else if (!secret(key) || state.values[key] !== value) {
                     changes[key] = secret(key) ? { withheld: 'secret' } : { old: state.values[key], new: value, token: 'repo-2' };
                     state.values[key] = value;
                 }
@@ -141,7 +151,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
             const id = wanted?.connection_edit?.split('#')[0];
             if (state.advanceBuiltinRevision && id && !id.includes('@') && !Object.hasOwn(changed, 'OUROBOROS_CONNECTIONS')) state.bindingVersion += 1;
             const installed = state.document()._meta.connections.find((row) => row.id === id)?.edit_revision;
-            return response({ status: 'saved', saved: true, changes, ...(Object.keys(changes).length ? {} : { no_changes: true }),
+            return response({ status: 'saved', saved: true, changes, ignored_keys, ...(Object.keys(changes).length ? {} : { no_changes: true }),
                 ...(installed ? { connection_edit: installed } : {}), ...(state.references ? { connection_references: state.references } : {}) });
         }
         if (path === '/api/settings/github-origin' && state.githubOrigin) return response(await state.githubOrigin(method, body, init.headers));
@@ -202,6 +212,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
     const mount = async (path) => {
         mountedPath = path;
         const handle = await settingsPageFor(path).mount(container, { path, row: '', ctx });
+        t.after(() => handle?.unmount?.());  // a test that failed leaves no page to the next
         show(path);
         await settle();
         return handle;
@@ -1629,6 +1640,36 @@ test('Discard drops what was typed, refused before or not: nothing more is writt
     list.unmount();
 });
 
+// While nothing is saved, the document holds the token as a blank and leaves out a key that a skill asks for.
+for (const [id, given] of [['GITHUB_TOKEN', { values: { GITHUB_TOKEN: '' } }],
+    ['SLACK_KEY', { skills: [{ name: 'slack', title: 'Slack', grants: { requested_keys: ['SLACK_KEY'] } }] }]]) test(`Escape in the field of ${id} drops what was typed there, asked about or refused; the next one is the page’s`, async (t) => {
+    const world = server(t, given), list = await world.mount('accounts'), row = keyRow(world, id);
+    let spent = 0;
+    const escape = () => row.send('keydown', '[data-setting-control]', { key: 'Escape', preventDefault: () => { spent += 1; } });
+    const stands = () => [spent, row.field.value, row.asks(), row.opener.hidden, focused() === row.field, list.unsaved()];
+    await row.press('[data-secret-open]');
+    await row.type('wrong');
+    await escape();
+    assert.deepEqual(stands(), [1, '', '', false, true, false], 'nothing is saved yet');
+    await row.type('ghp_mine');
+    world.state.values[id] = 'ghp_elsewhere';
+    await readElsewhere();
+    assert.equal(row.asks(), SAVED_SINCE);
+    await escape();
+    assert.deepEqual(stands(), [2, '', '', false, true, false]);
+    world.state.refuse = LOCKED;
+    await row.type('ghp_other');
+    await row.press('[data-secret-keep]');
+    assert.deepEqual([row.says(), world.posts().length], ['Not saved. The file is locked.', 1]);
+    row.field.focus();
+    await escape();
+    assert.deepEqual([spent, row.field.value, row.asks(), row.says()], [3, '', '', '']);
+    await escape();
+    await row.leave();
+    await readElsewhere();
+    assert.deepEqual([spent, row.field.value, world.posts().length], [3, '', 1], 'nothing more is written, and no later paint brings it back');
+});
+
 for (const answer of ['Save', 'Discard']) test(`a key no skill asks for any more keeps its row while something is typed there, until ${answer}`, async (t) => {
     const asking = (...keys) => ({ name: 'slack', title: 'Slack', grants: { requested_keys: keys } });
     const skills = [asking('SLACK_A_KEY', 'SLACK_B_KEY', 'SLACK_C_KEY')], world = server(t, { skills }), list = await world.mount('accounts');
@@ -2449,11 +2490,12 @@ test('a token typed after Replace asks once the saved one was replaced elsewhere
     list.unmount();
 });
 
-test('a token saved here and typed again asks nothing when the next read shows its own new mask', async (t) => {
+for (const token of ['next one of mine', ' Bonjour...']) test(`a token saved here and typed again asks nothing when the next read shows its own new mask (${token})`, async (t) => {
     const world = server(t), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
     await enter(row, 'ghp_mine');
     const reads = heldReads(world);
-    await enter(row, 'next one of mine');
+    await enter(row, token);
+    assert.equal(world.state.values.GITHUB_TOKEN, token);
     assert.equal(row.isOpen(), false);
     world.show('accounts');
     await settle();
@@ -2485,12 +2527,12 @@ test('Replace over the very value typed, whose own answer was lost, ends as a sa
 
 // The server takes a text in the shape of its own masks for no change and answers as if all went well (#3469). Such a
 // text is refused here unsent: nothing calls it saved, and it stays for the owner to correct. Refused too is the mask a
-// read shows for a value that was saved with a blank before it: that one the server would not know, and would store.
+// read from an earlier server shows for a value saved with a blank before it.
 const NO_MASK = /^Not saved\..* mask/;
 const MASKS = ['***', '***set***', 'ghp_orig...', ' ghp_orig... ', '\u{1f511}hp_orig...'];
 for (const [press, stored, own] of [['Add', ''], ['Replace', ' ghp_real_one', ' ghp_rea...']]) {
     test(`a mask typed after ${press} is refused unsent and stays; a value that only resembles one is saved`, async (t) => {
-        const world = server(t, { values: { GITHUB_TOKEN: stored } }), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
+        const world = server(t, { values: { GITHUB_TOKEN: stored }, legacy: true }), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
         assert.equal(row.opener.textContent, press);
         await row.press('[data-secret-open]');
         for (const mask of own ? [...MASKS, own] : MASKS) {
@@ -2506,6 +2548,25 @@ for (const [press, stored, own] of [['Add', ''], ['Replace', ' ghp_real_one', ' 
         list.unmount();
     });
 }
+
+for (const [key, failed] of [['TEAM_HOOK'], ['GITHUB_TOKEN'], ['TEAM_HOOK', true]]) test(
+    `Replace keeps an old mask as a refused draft under today's display of ${key}${failed ? ' after a hot-reload failure' : ''}`, async (t) => {
+    const stored = ' Bonjour-original', echo = ' Bonjour...';
+    const world = server(t, { values: { [key]: stored } }), list = await world.mount('accounts'), row = keyRow(world, key);
+    assert.equal(world.state.document()[key], 'Bonjour-...');
+    const before = world.state.calls.length;
+    if (failed) landsWith({ status: 'saved_with_post_commit_error', post_commit_failed: 'hot-reload', error: DISK }, 500);
+    await enter(row, echo);
+    assert.equal(world.state.values[key], stored);
+    assert.match(row.says(), NO_MASK);
+    if (failed) assert.match(row.says(), /hot-reload/);
+    assert.deepEqual([row.field.value, row.isOpen(), list.unsaved()], [echo, true, true]);
+    assert.deepEqual(world.state.calls.slice(before).map(({ method, body }) => [method, body]), [['POST', { [key]: echo }]]);
+    await row.type(stored);
+    await row.leave();
+    assert.deepEqual([row.says(), list.unsaved()], ['Saved', false]);
+    list.unmount();
+});
 
 test('Replace pressed over a mask leaves the question and the text; the real value ends both, also the one the server holds already', async (t) => {
     const world = server(t, { values: { GITHUB_TOKEN: '' } }), list = await world.mount('accounts'), row = keyRow(world, 'GITHUB_TOKEN');
@@ -2983,6 +3044,58 @@ test('the Accounts section names membership keys separately from API keys', asyn
     const list = await world.mount('accounts');
     assert.match(world.container.textContent, /API and membership keys/);
     list.unmount();
+});
+
+for (const [suffix, rename] of [[''], ['/research-credits'], ['/research-credits', true]]) test(
+    `a provider key keeps a refused replacement: openrouter${suffix}${rename ? ' with a new label' : ''}`, async (t) => {
+    const world = server(t), stored = ' Bonjour-original';
+    const current = suffix ? world.state.values.OUROBOROS_CONNECTIONS[0] : world.state.values;
+    current[suffix ? 'api_key' : 'OPENROUTER_API_KEY'] = stored;
+    const page = await world.mount(`accounts/key/openrouter${suffix}`);
+    const field = () => world.find('[data-connection-field="api_key"]');
+    if (rename) world.find('[data-connection-label]').value = 'New label';
+    for (const text of ['abcdefgh...', ' Bonjour...', 'other-key']) {
+        field().value = text;
+        await world.container.fire('input', { target: field() });
+        await world.container.fire('click', { target: world.find('[data-editor-save]') });
+        await settle();
+        if (text === 'other-key') break;
+        assert.match(world.find('[data-editor-result]').textContent, NO_MASK);
+        assert.equal(field().value, text);
+        if (rename && text === ' Bonjour...') {
+            assert.match(world.find('[data-editor-result]').textContent, /Other changes were saved/);
+            const [row] = world.state.values.OUROBOROS_CONNECTIONS;
+            assert.deepEqual([row.label, row.api_key], ['New label', stored]);
+        }
+    }
+    assert.equal(world.posts().length, 2);
+    assert.equal(suffix ? world.state.values.OUROBOROS_CONNECTIONS[0].api_key : world.state.values.OPENROUTER_API_KEY, 'other-key');
+    if (rename) assert.equal(world.state.values.OUROBOROS_CONNECTIONS[0].label, 'New label');
+    assert.equal(page.unsaved(), false);
+    page.unmount();
+});
+
+test('a rename beside a refused key cannot rebase over another window’s later key', async (t) => {
+    const world = server(t);
+    world.state.values.OUROBOROS_CONNECTIONS[0].api_key = ' Bonjour-original';
+    const page = await world.mount('accounts/key/openrouter/research-credits');
+    const field = world.find('[data-connection-field="api_key"]');
+    world.find('[data-connection-label]').value = 'New label';
+    field.value = ' Bonjour...';
+    await world.container.fire('input', { target: field });
+    const release = holdBuiltinReply(t, world);
+    await pressOn(world.container, '[data-editor-save]');
+    await settle();
+    const [row] = world.state.values.OUROBOROS_CONNECTIONS;
+    assert.equal(row.label, 'New label');
+    row.api_key = 'different-key';
+    world.state.revision += 1;
+    release();
+    await settle();
+    assert.equal(field.value, ' Bonjour...');
+    assert.equal(world.find('[data-editor-save]').disabled, true);
+    assert.equal(world.posts().length, 1);
+    page.unmount();
 });
 
 test('a key\'s page: Save sends only what changed, Test says what the provider said, Remove asks first', async (t) => {

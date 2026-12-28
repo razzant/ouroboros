@@ -248,7 +248,8 @@ def test_the_state_endpoint_reports_what_the_tick_then_admits(tmp_path, monkeypa
     if case in {"unknown", "disabled_unknown"}:
         def unreadable(*_args, **_kwargs):
             raise OSError("usage store unreadable")
-        monkeypatch.setattr(ua, "usage_projection", unreadable)
+        for name in ("usage_writer_snapshot", "usage_projection"):  # the state's one reading, the tick's own
+            monkeypatch.setattr(ua, name, unreadable)
     request = Request({"type": "http", "method": "GET", "path": "/api/state", "headers": [], "query_string": b"",
                        "scheme": "http", "server": ("test", 80), "client": ("test", 1),
                        "app": types.SimpleNamespace(state=types.SimpleNamespace(drive_root=tmp_path, app_start=0.0))})
@@ -549,7 +550,7 @@ def test_budget_remaining_uses_valid_projection_and_self_computes_on_limit_misma
 def test_the_state_endpoint_projection_is_reused_under_its_exact_limit_and_reread_under_any_other(tmp_path, monkeypatch):
     """#4834: the real GET /api/state renders one global projection under the live limit and the
     evolution snapshot reuses it, also under the k100 stand's non-terminating 100 * (100 / 30): one
-    global usage_projection call per fresh state publication, the same remaining as a read of its own.
+    reading of the ledger per fresh state publication, the same remaining as a read of its own.
     A projection rendered under any other limit, however close, is read again: it may show room the
     live limit no longer has."""
     import asyncio
@@ -565,8 +566,9 @@ def test_the_state_endpoint_projection_is_reused_under_its_exact_limit_and_rerea
     _owner_campaign(tmp_path, monkeypatch)
     monkeypatch.setenv("TOTAL_BUDGET", repr(100 * (100 / 30)))  # repr round-trips the exact float
     _settle(tmp_path, "earlier-work", 0.5)
-    real, reads, handed = ua.usage_projection, [], []
+    real, state_reading, reads, state_reads, handed = ua.usage_projection, ua.usage_writer_snapshot, [], [], []
     monkeypatch.setattr(ua, "usage_projection", lambda *a, **k: reads.append(k) or real(*a, **k))
+    monkeypatch.setattr(ua, "usage_writer_snapshot", lambda *a, **k: state_reads.append(k) or state_reading(*a, **k))
     snapshot = queue.get_evolution_status_snapshot
     monkeypatch.setattr(queue, "get_evolution_status_snapshot",
                         lambda **k: handed.append(k.get("budget_projection")) or snapshot(**k))
@@ -575,8 +577,8 @@ def test_the_state_endpoint_projection_is_reused_under_its_exact_limit_and_rerea
                        "app": types.SimpleNamespace(state=types.SimpleNamespace(drive_root=tmp_path, app_start=0.0))})
 
     asyncio.run(api_state(request))
-    assert [k for k in reads if not k.get("root_task_id")] == [
-        {"global_limit_usd": 100 * (100 / 30), "include_roots": False, "allow_stale": True}], "no second read"
+    assert state_reads == [{"allow_stale": True, "limit_usd": 100 * (100 / 30), "month": True}]
+    assert [k for k in reads if not k.get("root_task_id")] == [], "no second read"
 
     def remaining(projection):
         reads.clear()

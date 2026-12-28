@@ -204,6 +204,23 @@ def test_effort_and_cache_hints_take_only_documented_values_on_qwencloud(qwen, m
         assert generic["body"]["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
 
+def test_a_recording_takes_qwencloud_s_data_url_spelling_and_every_other_server_the_usual_one(qwen, monkeypatch):
+    """Its API documents ``input_audio.data`` as a data URL (docs.qwencloud.com multimodal speech, read 2026-12-20),
+    where OpenAI's and a generic server's take bare base64. A video's ``video_url`` is the same on both."""
+    from ouroboros.tools.vision_media import media_part, media_token_proxy, pin_required_original
+
+    voice, clip = media_part(b"ID3 voice", "audio/mpeg", "audio", "v.mp3"), media_part(b"clip", "video/mp4", "video", "c.mp4")
+    bare = voice["input_audio"]["data"]
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([ROW, LAB, MANUAL]))
+    for route, host, data in ((ROUTE, None, f"data:audio/mpeg;base64,{bare}"), (MANUAL_ROUTE, None, bare),
+                              ("openai-compatible@lab::m", "llm.example.com", bare)):
+        parts = [{"type": "text", "text": "What is said?"}, *(pin_required_original(part, route) for part in (voice, clip))]
+        _chat(model=route, messages=[{"role": "user", "content": parts}], max_tokens=16)
+        sent = (qwen.chats(host) if host else qwen.chats())[-1]["body"]["messages"][0]["content"][1:]
+        assert sent == [{"type": "input_audio", "input_audio": {"data": data, "format": "mp3"}}, clip]
+        assert media_token_proxy(sent[0]) == media_token_proxy(voice)
+
+
 def test_streamed_tool_call_round_trip_replays_reasoning_and_reaches_a_final_answer(qwen):
     messages = [{"role": "user", "content": "What is the weather in Paris?"}]
     first, usage = _chat(messages=messages, tools=TOOLS, tool_choice="auto", reasoning_effort="low", stream=True)

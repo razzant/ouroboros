@@ -287,6 +287,7 @@ def test_the_pin_launches_inside_its_sandbox_by_default(monkeypatch):
     (kwargs,) = chromium.calls
     assert kwargs["executable_path"] == "/pinned/chrome-headless-shell" and kwargs["chromium_sandbox"] is True
     assert kwargs["headless"] is True and "--use-angle=swiftshader" in kwargs["args"]
+    assert {"--disable-audio-output", "--mute-audio"} <= set(kwargs["args"])
     assert not any("no-sandbox" in arg or "site-per-process" in arg for arg in kwargs["args"])
 
 
@@ -324,7 +325,8 @@ def test_another_build_answering_is_closed_and_refused():
 
 def _fake_session(monkeypatch, chromium):
     page = types.SimpleNamespace(main_frame=object(), set_default_timeout=lambda _ms: None, on=lambda *_a: None)
-    context = types.SimpleNamespace(new_page=coro(lambda: page), route=coro(lambda *_a: None), close=coro(lambda: None))
+    context = types.SimpleNamespace(add_init_script=coro(lambda script: None), new_page=coro(lambda: page),
+                                    route=coro(lambda *_a: None), close=coro(lambda: None))
     starts = []
 
     async def launch(**kwargs):

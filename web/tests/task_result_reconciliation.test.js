@@ -820,6 +820,24 @@ test('a requeued child entering Working before the retry\'s typed start says sin
     } finally { fx.close(); }
 });
 
+test('what a helper\'s executor said in the attempt before leaves the clock with its line, so a silent retry says when it started', async () => {
+    const {fx, member, scheduled, started, at, line} = childClockHarness();
+    try {
+        await fx.instance.refreshHistory({revision: 1});
+        fx.handlers.get('chat')({chat_id: 1, role: 'assistant', is_progress: true, task_id: 'root', content: 'Root still works'});
+        scheduled();
+        started('2026-11-22T10:07:00Z', {task_attempt: 1});
+        fx.handlers.get('chat')({chat_id: 1, role: 'system', is_progress: true, narration: false, task_id: 'child', content: 'run-1', ts: '2026-11-22T10:08:00Z',
+            subagent_event: 'progress', delegation_role: 'subagent', subagent_task_id: 'child', parent_task_id: 'root', subagent_role: 'reader', task_attempt: 1,
+            delegated_activity: {v: 1, task_id: 'child', run_id: 'run-1', after_seq: 0, through_seq: 1, source: {kind: 'run_events', read_through: 1, events: 1},
+                parts: [{kind: 'message', actor: 'codex/a01', text: 'Reading.', seq: 1}]}});
+        assert.ok(line().includes(`updated ${at('2026-11-22T10:08:00Z')}`), line());
+        for (const activity of ['queued', 'working']) { fx.states = {child: member(activity, {queue_attempt: 2})}; await fx.hydrate(); }
+        started('2026-11-22T10:20:00Z', {task_attempt: 2});
+        assert.ok(line().includes(`started ${at('2026-11-22T10:20:00Z')}`), line());
+    } finally { fx.close(); }
+});
+
 test('a requeued child\'s clock holds no earlier start while Queued and preserves an early retry start across both arrival orders', async () => {
     const {fx, member, scheduled, started, at, line} = childClockHarness();
     try {
@@ -1627,6 +1645,34 @@ test('a fork card keeps its selected model fact when the run count and the fact 
         assert.equal(model(), chosen, 'the repaint from followRuns must not replace the selected fact');
         assert.equal(model().firstChild, name);
     } finally { applyPayload(prior || { language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
+});
+
+test('a card\'s Window door asks for its words as it first shows and takes them in place when a dictionary brings them', async () => {
+    const { applyPayload, currentPayload, pendingMisses, setMissTransport } = await import('../modules/i18n.js');
+    const prior = currentPayload(), listeners = {};
+    setMissTransport(() => Promise.resolve(null));
+    const fx = makeInstance([], {}, () => { window.addEventListener = (type, fn) => { (listeners[type] ||= []).push(fn); }; });
+    const asked = () => pendingMisses().filter((key) => key.includes('window_preview'));
+    try {
+        globalThis.pywebview = { api: { window_preview_ticket() {} } };
+        await fx.instance.refreshHistory({ revision: 1 });
+        fx.handlers.get('chat')({ chat_id: 1, role: 'assistant', task_id: 'root', is_progress: true, content: 'Root works' });
+        applyPayload({ language: 'ru', revision: 1, entries: {} });
+        const activity = { activity_id: 'root', chat_id: 1, kind: 'managed_task', phase: 'working' };
+        const members = { ids: ['root'], states: { root: { activity: 'working', transition: 'none', live: true, confirmed: true,
+            task_attempt: 1, window_previews: ['a'.repeat(32), 'b'.repeat(32)] } } };
+        fx.instance.hydrateStateSnapshot({ active_chat_activities: [activity], active_chat_activities_complete: true, supervisor_ready: true,
+            ...projection(1, [work(activity, { members })], room('working')) }, Infinity, 2);
+        const door = () => fx.card('root').querySelector('.chat-live-window-door');
+        const first = door();
+        assert.deepEqual([first.textContent, asked()],
+            ['2 windows', ['code:window_preview.door', 'code:window_preview.panel_all', 'code:window_preview.doors']]);
+        applyPayload({ language: 'ru', revision: 2, entries: {
+            'code:window_preview.doors': { forms: { one: '{n} окно', few: '{n} окна', many: '{n} окон' } } } });
+        for (const fn of listeners['ouro:language-changed'] || []) fn();
+        assert.equal(door(), first);
+        assert.deepEqual([first.textContent, asked()], ['2 окна', []], 'what the dictionary still lacks is not asked for by the re-say');
+    } finally { delete globalThis.pywebview; applyPayload(prior || { language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
 });
 
 // #1698. A child's own final and the host's terminal notice carry one report. The card keeps both lines and, while the host's ids

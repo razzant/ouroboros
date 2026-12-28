@@ -12,7 +12,9 @@ Combines for ANY route (OpenRouter, direct API, Claudexor subscriptions, local):
    An answer's outcome is not its bill: ``accepted``/``failed``/``unresolved`` say what the
    send returned (a provider-stated failure, or a stream received whole and rejected, is
    ``failed`` and a cut wire ``unresolved``, priced or not; a price applied later proves money,
-   never an answer), ``settled_calls`` whose bill settled.
+   never an answer), ``settled_calls`` whose bill settled. ``unresolved_causes`` partitions unknown outcomes.
+   ``post_response_accounting_failed_calls`` includes known replies whose accounting also failed. Both are
+   counted in total and by upstream.
 4. Deterministic conditional cold/warm counterfactual arithmetic via ``pricing.py``
    (facts only — zero host-side scoring, ranking, or auto-routing).
 5. Full compatibility with configured subagents (delegates to ``inspect_subagent``,
@@ -61,6 +63,29 @@ def _response_outcome(provider, row, recorded):
     return ("accepted_calls" if accepted else "unresolved_calls"), None, ""
 
 
+def _unresolved_cause(row):
+    """Report only closed causes. A network event may precede a good answer, an incomplete stream can be malformed,
+    and a task's eventual end explains neither. Only the raised error and its explicit transport cause count. httpx's
+    ``RemoteProtocolError`` and urllib3's ``ProtocolError`` also name a malformed status line or framing: without a
+    typed loss beside them they stay unknown."""
+    from ouroboros.usage_ledger import WAIT_INTERRUPTION_CAUSES
+
+    if row["accounting_failed"]:
+        return "post_response_accounting_failed"
+    if row["interruption_cause"] in WAIT_INTERRUPTION_CAUSES:
+        return row["interruption_cause"]
+    if row["failure_stage"] == "raised_exception":
+        if row["failure_exception"] == "CancelledError":
+            return "cancelled"
+        errors = row["failure_exception"], row["transport_cause"]
+        if any(name in ("ReadTimeout", "WriteTimeout", "ReadTimeoutError", "APITimeoutError") for name in errors):
+            return "host_timeout"
+        if any(name in ("ReadError", "WriteError", "RemoteDisconnected", "ConnectionResetError",
+                        "ConnectionAbortedError", "BrokenPipeError") for name in errors):
+            return "connection_lost"
+    return "unknown"
+
+
 def _empirical_route_stats(
     drive_root: pathlib.Path,
     *,
@@ -72,7 +97,7 @@ def _empirical_route_stats(
 ) -> Dict[str, Any]:
     """Bounded indexed read of settled/failed attempts for one route over ``period``."""
     from ouroboros import usage_store
-    from ouroboros.usage_ledger import UsageLockUnavailable
+    from ouroboros.usage_ledger import UsageLockUnavailable, WAIT_INTERRUPTION_CAUSES
 
     until = time.time() if now is None else float(now)
     since = until - PERIODS[period]
@@ -99,6 +124,12 @@ def _empirical_route_stats(
                     "json_extract(extra, '$.physical_failure.provider_status_code') AS failure_status, "
                     "json_extract(extra, '$.physical_failure.stream_rejected') AS failure_rejected, "
                     "json_extract(extra, '$.physical_failure.exception_type') AS failure_exception, "
+                    "json_extract(extra, '$.physical_failure.transport_cause_type') AS transport_cause, "
+                    "json_extract(extra, '$.interruption_cause') AS interruption_cause, "
+                    # Administrative closure moves the original host reason. Never project its text.
+                    "CASE WHEN state='unresolved' OR settle_reason IN ('abandoned','late_receipt') THEN "
+                    "COALESCE(json_extract(extra, '$.unresolved_reason'), json_extract(extra, '$.reason')) "
+                    "GLOB 'post_response_accounting_failed:?*' END AS accounting_failed, "
                     "json_extract(extra, '$.physical_failure.words') AS failure_words, "
                     "json_extract(extra, '$.model_response.outcome') AS model_outcome, "
                     "json_extract(extra, '$.model_response.status') AS model_status, "
@@ -138,6 +169,9 @@ def _empirical_route_stats(
     total_calls = 0
     settled_calls = 0
     outcomes = {"accepted_calls": 0, "failed_calls": 0, "unresolved_calls": 0}
+    unresolved_causes = dict.fromkeys((*WAIT_INTERRUPTION_CAUSES, "connection_lost",
+                                       "post_response_accounting_failed", "unknown"), 0)
+    accounting_failures = 0
     priced_calls = 0
     unpriced_calls = 0
     open_calls = 0
@@ -167,8 +201,9 @@ def _empirical_route_stats(
         if expected_conn and row_conn and row_conn != expected_conn:
             continue
         if state in ("reserved", "dispatched"):
-            # A recovery can prove the reply while its bill is still at dispatch.
-            if state == "reserved" or provider != "claudexor" or row.get("model_outcome") not in ("accepted", "failed"):
+            # A local wait can end, or a recovered reply arrive, while its bill is still at dispatch.
+            recovered = provider == "claudexor" and row["model_outcome"] in ("accepted", "failed")
+            if state == "reserved" or not (recovered or row["interruption_cause"] in WAIT_INTERRUPTION_CAUSES):
                 open_calls += 1
                 continue
         elif state not in ("settled", "unresolved"):
@@ -179,7 +214,8 @@ def _empirical_route_stats(
         upstream = str(row.get("response_provider") or "").strip() or "(unlabelled)"
         up = by_upstream.setdefault(upstream, {
             "provider": upstream, "calls": 0, "settled_calls": 0, "accepted_calls": 0, "failed_calls": 0,
-            "unresolved_calls": 0, "priced_calls": 0,
+            "unresolved_calls": 0, "unresolved_causes": dict.fromkeys(unresolved_causes, 0),
+            "post_response_accounting_failed_calls": 0, "priced_calls": 0,
             "cost": 0.0, "prompt_tokens": 0, "priced_prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
             "cache_counted_calls": 0, "cache_counted_prompt": 0, "zero_cache_calls": 0,
             "_durations": [], "_ttfts": [],
@@ -192,6 +228,13 @@ def _empirical_route_stats(
         outcome, status, words = _response_outcome(provider, row, recorded)
         outcomes[outcome] += 1
         up[outcome] += 1
+        if row["accounting_failed"]:
+            accounting_failures += 1
+            up["post_response_accounting_failed_calls"] += 1
+        if outcome == "unresolved_calls":
+            cause = _unresolved_cause(row)
+            unresolved_causes[cause] += 1
+            up["unresolved_causes"][cause] += 1
         if outcome == "failed_calls":
             f_status = status if type(status) is int else None
             f_words = str(words or "").strip()[:160]
@@ -279,6 +322,8 @@ def _empirical_route_stats(
             "accepted_calls": up["accepted_calls"],
             "failed_calls": up["failed_calls"],
             "unresolved_calls": up["unresolved_calls"],
+            "unresolved_causes": up["unresolved_causes"],
+            "post_response_accounting_failed_calls": up["post_response_accounting_failed_calls"],
             "priced_calls": up["priced_calls"],
             "cost": round(up["cost"], 6) if up["priced_calls"] else None,
             "prompt_tokens": up["prompt_tokens"],
@@ -306,6 +351,8 @@ def _empirical_route_stats(
         "calls": total_calls,
         "settled_calls": settled_calls,
         **outcomes,
+        "unresolved_causes": unresolved_causes,
+        "post_response_accounting_failed_calls": accounting_failures,
         "open_calls": open_calls,
         "priced_calls": priced_calls,
         "unpriced_calls": unpriced_calls,

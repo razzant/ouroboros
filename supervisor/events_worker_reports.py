@@ -362,6 +362,14 @@ def _handle_mcp_signed_in(evt: Dict[str, Any], ctx: Any) -> None:
     threading.Thread(target=_list, name="mcp-signed-in", daemon=True).start()
 
 
+def _handle_mcp_call_answered(evt: Dict[str, Any], ctx: Any) -> None:
+    """A worker's call was answered by an MCP server whose latest listing failed: this process owns the tool catalog, so
+    it asks that server for its tools again, on the lister's thread and only while that listing still stands failed."""
+    from ouroboros.mcp_client import get_manager
+
+    get_manager().discovery.relist("call_answered", [str(evt.get("server_id") or "")], failed=True)
+
+
 def _handle_update_progress_changed(evt: Dict[str, Any], ctx: Any) -> None:
     """A turn saved the update description (``record_update_description``); this process
     holds the windows, so it asks them to read the update status again. The record is the

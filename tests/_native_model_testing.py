@@ -20,10 +20,18 @@ from tests._context_fit_fixtures import _plan
 
 
 MODEL = "claudexor::codex=exact-model"
+ANOTHER_MODEL = "claudexor::codex=another-model"
 ROUTE = {"source": "codex", "credentialProfileId": "account-a", "accountFingerprint": "fingerprint-a", "model": "exact-model"}
 ROUTE_B = {**ROUTE, "credentialProfileId": "account-b", "accountFingerprint": "fingerprint-b"}
 ROUTE_C = {**ROUTE, "credentialProfileId": "account-c", "accountFingerprint": "fingerprint-c"}
 REF = {"resourceId": "res-one", "sha256": "sha256:" + "a" * 64, "sizeBytes": 99}
+
+
+def substituted(route=None, *, served="cheaper-model", outcome="completed"):
+    """One terminal generation the engine says came from another model."""
+    value = result(outcome=outcome, route={**(route or ROUTE), "model": served})
+    value["modelMismatch"] = {"requested": "exact-model", "observed": served}
+    return value
 
 
 def result(*, outcome="completed", cash=None, knowledge="unknown", route=None, problem=None):
@@ -380,7 +388,8 @@ def real_engine(tmp_path, monkeypatch, answers):
     """``(connect, asked, closed)``: ``connect`` opens a handshaken ClaudexorGateway on one descriptor whose
     ``/v2/operations`` answers pop from ``answers["operations"]`` (an int is an HTTP status, a ``httpx.Response`` is
     answered as it is), every other path is
-    ``answers[path](request)``; ``asked`` records each request's path and query."""
+    ``answers[path](request)``; ``asked`` records each request's path and query. Its handshake names the build
+    ``answers.build`` (``None``: a version without its build sha), so another one from then on is an engine replaced."""
     import json
 
     import httpx
@@ -397,8 +406,9 @@ def real_engine(tmp_path, monkeypatch, answers):
     def answer(request):
         path = request.url.path
         if path == "/v2/handshake":
+            version, sha = getattr(answers, "build", (wire.CLAUDEXOR_MIN_VERSION, "r4")) or (wire.CLAUDEXOR_MIN_VERSION, "")
             return httpx.Response(200, json={"compatible": True, "protocolMajor": wire.CLAUDEXOR_PROTOCOL_MAJOR,
-                "engine": {"version": wire.CLAUDEXOR_MIN_VERSION, "sha": "r4"}, "servingMode": "normal"})
+                "engine": {"version": version, "sha": sha}, "servingMode": "normal"})
         asked.append(path + (f"?{request.url.query.decode()}" if request.url.query else ""))
         if path == "/v2/operations":
             body = answers["operations"].pop(0)
@@ -508,11 +518,12 @@ _UNDELIVERED = (result(outcome="failed", problem={
     "context": {"proof": "connection_not_written", "bodyBytes": 3_000_000, "handedToSocketBytes": 65_536}}), "not_started")
 
 
-def _scripted_round(main_call, monkeypatch, fallbacks, steps, *, metadata=None, switch_to=None,
+def _scripted_round(main_call, monkeypatch, fallbacks, steps, *, metadata=None, switch_to=None, switch_account="",
                     accounts=("account-b", "account-c"), served=None, on_wait=None, probe=None):
     """The real round loop over a scripted engine, with no real sleep: what went out, to whom, and how the run ended.
     ``served``: the account an Auto request to a model was served on (its engine's own answer).
-    ``switch_to``: the owner presses Switch to that model on the run's first wait card (any later card is a Retry).
+    ``switch_to``: the owner presses Switch to that model on the run's first wait card (any later card is a Retry), on
+    ``switch_account`` ("": Auto).
     ``on_wait``: called with the sleep's place in ``waits`` before each sleep (Settings may change meanwhile).
     ``probe``: the recovery probe's every answer (``{}``: nothing found, so a lost reply is not redialed)."""
     ctx, gateway, owner, events, decide, _observations = main_call
@@ -536,7 +547,7 @@ def _scripted_round(main_call, monkeypatch, fallbacks, steps, *, metadata=None, 
         if switch_to and wait and not switched:
             switched.append(decide({"request_id": "switch-once", "decision_id": f"model_wait:task-one:{wait['wait_id']}",
                                     "revision": wait["revision"], "action": "switch", "model": switch_to,
-                                    "credential_profile_id": "", "use_local": False, "persist_role": False}).status_code)
+                                    "credential_profile_id": switch_account, "use_local": False, "persist_role": False}).status_code)
             return {}
         return {"source": source, "credentialProfileId": account, "models": [{"id": requested_model}]}
 

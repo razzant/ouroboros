@@ -30,7 +30,7 @@ from ouroboros.server_control import (PanicIngress, drain_display_projections, e
                                       SUPERVISOR_JOIN_SEC, dialogue_exit_facts, finish_supervisor_progress,
                                       restart_current_process as _restart_current_process_impl)  # noqa: F401 — restart lifecycle binding
 from ouroboros.card_store import is_card_press
-from ouroboros.owner_commands import DIALOGUE, read_command
+from ouroboros.owner_commands import DIALOGUE, message_command, read_command
 from ouroboros.owned_shutdown import (begin_owned_stop, finish_unconfirmed_stops, start_inherited_import,
                                        stop_begun, stop_owned_work)
 from ouroboros.server_auth import (
@@ -45,7 +45,7 @@ from ouroboros.launcher_bootstrap import automatic_launch_allowed
 from ouroboros import body_adoption, display_projections, host_notice, places, server_boot, starlette_backport, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
 from ouroboros.config import resolve_port_file
-from ouroboros import usage_store  # the boot import of the retired journal (run_startup_phase below)
+from ouroboros import usage_days, usage_store  # the boot import of the retired journal (run_startup_phase below), its calls by day
 from ouroboros.gateway import collect_routes
 from ouroboros.gateway import settings as _gateway_settings
 from ouroboros.gateway.ws import (
@@ -329,10 +329,10 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             client_message_id = f"host-{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}"
 
         # Words that arrived as something else than a typed message are no command: an agent's note (its accepted row's
-        # recorded author), a card's label its author wrote, a late answer to a question. Panic typed as one here stops;
+        # recorded author), a card's label its author wrote, a forward, a late answer to a question. Panic typed as one here stops;
         # a skill's answer names no phone, so it could only register one that is not there.
         is_external_transport = source != "web"
-        command = DIALOGUE if declared or is_card_press(client_message_id) else read_command(text)
+        command = DIALOGUE if declared or is_card_press(client_message_id) else message_command(text, msg.get("transport"))
         panic = command.name == "/panic"
         if (msg.get("accepted_source_row") or {}).get("late_answer") and (is_external_transport or not panic):
             command, panic = DIALOGUE, False
@@ -633,7 +633,7 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
         except Exception:
             log.debug("Failed to stop previous consciousness instance", exc_info=True)
         _consciousness = None
-    prior_worker_pids: set[int] | None = None
+    prior_worker_pids: dict[int, dict] | None = None
     _watchdog_stop = threading.Event()  # per-generation: set on EVERY exit of this generation
     def stop_requested(stop=_watchdog_stop, *, include_restart=True) -> bool:
         return (stop.is_set() or (body_stop is not None and body_stop.is_set())
@@ -1053,7 +1053,6 @@ routes = [
     *collect_routes(
         data_dir=DATA_DIR,
         settings_handlers={
-            "api_onboarding": _gateway_settings.api_onboarding,
             "api_settings_get": api_settings_get,
             "api_settings_post": api_settings_post,
         },
@@ -1208,6 +1207,7 @@ async def lifespan(app):
         ("owned_stops", lambda: live and finish_unconfirmed_stops(lifespan_drive_root)),  # before any extension/replacement process (§9)
         ("inherited_records", lambda: live and start_inherited_import(lifespan_drive_root)),  # the one-time disk walk, off the ready path
         ("usage_store", _usage_store),
+        ("usage_days", lambda: live and usage_days.start_count(lifespan_drive_root)),  # the calls by day, off the ready path
         ("event_queue_preparation", lambda: live and startup_provider_ready and server_boot.prepare_event_queue(lifespan_drive_root, stopping)),
         ("pinned_node", lambda: live and server_boot.prepare_pinned_node(lifespan_drive_root)),  # local, before any Playwright
         ("skills", lambda: live and server_boot.seed_skills(lifespan_drive_root, settings, provider_ready=startup_provider_ready)),

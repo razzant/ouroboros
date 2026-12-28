@@ -8,6 +8,7 @@ import math
 from time import monotonic
 from hashlib import sha256
 
+from ouroboros import call_protocol as cp
 from ouroboros.contracts.live_conversation import CallTool, Video
 from ouroboros.contracts.realtime import RealtimeSetupError
 from ouroboros.tool_call_log import current_tool_call_id
@@ -69,6 +70,22 @@ class Attention:
         # A blind stream retains its latest source but offers no turn per frame.
         if self.mode == 'stream' and self.host.model.vision:
             await self.deliver(session)
+
+    def shared(self, event):
+        """The host fact of a share a peer began or ended; none for one already known."""
+        peer, message = event.peer_id, event.message
+        before, kind = self.kinds.get(peer), message['kind']
+        if message['sharing']:
+            if before == kind:
+                return None
+            self.kinds[peer] = kind
+        else:
+            if before != kind:
+                return None
+            self.kinds.pop(peer, None)
+            self.forget(peer)
+        actor = 'The owner' if event.role == cp.PEER_OWNER else f'Meeting peer {peer}'
+        return f"{actor} {'started' if message['sharing'] else 'stopped'} showing the {kind}."
 
     def forget(self, peer):
         self.frames.pop(peer, None)

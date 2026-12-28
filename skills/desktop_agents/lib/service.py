@@ -90,7 +90,8 @@ class Service(Notices, Authority):
                  notify: Optional[Callable[[Optional[str], str, str, str], tuple[int, dict]]] = None,
                  stop_state: Optional[Callable] = None, panic: Optional[Callable[[], bool]] = None,
                  late_result: Optional[Callable[[dict], tuple[int, dict]]] = None,
-                 origin: Optional[Callable[[dict], str]] = None, room: Optional[Callable[[str], dict]] = None,
+                 origin: Optional[Callable[..., str | tuple[str, datetime | None]]] = None,
+                 room: Optional[Callable[[str], dict]] = None,
                  panic_quiet: Optional[Callable[[], bool]] = None, log: Optional[Callable] = None,
                  admitted: Optional[Callable[[], bool]] = None, installation: str = "") -> None:
         self.state_dir = pathlib.Path(state_dir)
@@ -100,7 +101,7 @@ class Service(Notices, Authority):
         self.stop_state = stop_state  # the Stop of the tool call running here; a watcher thread reads ``unbound``
         self.panic = panic  # the installation's Panic, readable anywhere in this server
         self.late_result = late_result  # the host's POST /late_result: (http status, body)
-        self.origin = origin  # the host's reading of a letter's sending work: '' may go, 'held' or 'gone'
+        self.origin = origin  # the sending work: '' may go, 'held' or 'busy' waits, 'gone' withdraws
         self.room = room  # the host's placement of a task: {chat_id, project_id, incarnation}, {} for none
         self.panic_quiet = panic_quiet  # a stat-only look: True while Panic's input is certainly absent
         self.admitted = admitted  # the host's reading at an effect: is this skill still the one switched on here?
@@ -531,6 +532,26 @@ class Service(Notices, Authority):
         """Why a call may not act now, as its result says it."""
         return "the task was stopped" if not self._running() else "this skill was turned off or removed"
 
+    def _panic_stamp(self) -> tuple | None:
+        """Identify the entry and, for a link, the regular file the host reads. None cannot prove continuity."""
+        from ouroboros.installation_stop import _identity, _regular, panic_input_path
+
+        if not self.installation:  # no file behind an injected reader; the plugin's own reader vetoes a missing root
+            return ()
+        path = panic_input_path(self.installation)
+        try:
+            entry = path.lstat()
+            if not (entry.st_dev and entry.st_ino):
+                return None
+            if _regular(entry):
+                return (_identity(entry),)
+            target = path.stat()
+            if not (_regular(target) and target.st_dev and target.st_ino):
+                return None
+            return _identity(entry), _identity(target)
+        except (OSError, ValueError):
+            return None
+
     def _host_ok(self) -> bool:
         """The installation's Panic (any thread); an unreadable answer is Panic."""
         if not self.panic:
@@ -564,28 +585,34 @@ class Service(Notices, Authority):
         return row, refusal, reason
 
     def _source_state(self, record: dict) -> str:
-        """The host's reading of the work that wrote ``record``: '' (its answer would still be taken), 'held' or
-        'gone'; a reading that fails is 'held', so its letter is neither handed over nor dropped. A letter with the
-        host's reference is read there together with its room. One a Project or Main sent without a reference has
-        that room only in our record, so the host's current placement of its work (``room``, one lookup) is compared
-        with it here: closed, reopened or moved is 'gone'. A letter kept in a bucket of work without a local room is
-        that work's only while it still has none (the same lookup): an earlier version put the letters of a closed or
-        unreadable Project there too, so a Project, Main or closed placement now is 'gone'."""
+        return self._source_check(record)[0]
+
+    def _source_check(self, record: dict) -> tuple[str, datetime | None]:
+        """A reference includes its room. Otherwise compare the recorded address inside the host's
+        verified read. A task bucket is valid only while the work has no local room. A closed
+        Project is never such a bucket. Busy or unreadable controls keep the letter for later."""
         if not self.origin:
-            return ""
+            return "", None
+
+        def read(**kwargs):
+            result = self.origin(record, **kwargs)
+            return (result, None) if isinstance(result, str) else result
+
         try:
-            state, where = str(self.origin(record) or ""), record.get("return_to") or {}
-            task_id = str(record.get("origin_task_id") or "")
-            if state or record.get("call_ref") or not where or not self.room or "local" in where and not task_id:
-                return state
-            place = self.room(task_id)
-            if "local" in where:
-                if not isinstance(place, dict):
-                    return "held"
-                return "gone" if _where(place) or place.get("unavailable") else ""
-            return "" if _where(place) == where else "gone"
+            where = record.get("return_to") or {}
+            if record.get("call_ref") or not where or not self.room:
+                return read()
+            if not record.get("origin_task_id"):
+                return read() if "local" in where else ("held", None)
+
+            def matches(place):
+                if "local" in where:
+                    return not (_where(place) or place.get("unavailable"))
+                return _where(place) == where
+
+            return read(room_matches=matches)
         except Exception:
-            return "held"
+            return "held", None
 
     def _watermark(self, program: str, target: dict) -> dict:
         if program == "codex":

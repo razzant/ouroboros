@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -89,6 +90,45 @@ def test_a_start_step_speaks_only_while_preparing_and_a_started_call_reads_the_c
     # Sending is the census's own observation of the request going out.
     sending = row("d", "working", kind="direct_chat", turn_phase="requested", model_activity={"phase": "dispatching"})
     assert ws.classify_member(sending)["call"] == "sending"
+
+
+SAID_AT = "2026-12-26T10:00:00+00:00"
+SAID = {"last_line": "Reading the queue", "last_line_at": SAID_AT}
+BEGAN = datetime.fromisoformat(SAID_AT).timestamp() - 60
+
+
+@pytest.mark.parametrize("phase, raw, extra, expected", [
+    ("working", {"running": True}, {}, {**SAID, "started_at": BEGAN}),
+    ("working", {"running": True}, {"started_at": BEGAN + 61}, {"started_at": BEGAN + 61}),
+    ("working", {"running": True}, {"last_line": "", "last_line_at": ""}, {"started_at": BEGAN}),
+    ("budget_paused", {"owner_pause_warm": True}, {"pause_cause": "owner"}, {**SAID, "started_at": BEGAN}),
+    ("budget_paused", {}, {"pause_cause": "owner", "started_at": BEGAN + 61}, SAID),
+    ("queued", {}, {"started_at": BEGAN + 61}, SAID),
+    ("queued", {}, {"started_at": BEGAN + 61, "task_attempt": 2}, {}),
+    ("budget_paused", {}, {"pause_cause": "owner", "task_attempt": 2}, {}),
+    ("budget_paused", {"owner_pause_warm": True}, {"pause_cause": "owner", "task_attempt": 2}, {**SAID, "started_at": BEGAN}),
+    ("unknown", {"running": True}, {}, {}),
+    ("working", {"running": True}, {"required_question_unavailable": True}, {}),
+    ("working", {"running": True}, {"parent_task_id": ""}, {}),
+], ids=["works", "said-by-an-earlier-run", "silent", "parked-warm", "parked", "resumed-and-queued", "queued-retry",
+        "parked-retry", "parked-warm-retry", "unknown", "unread-question", "a-root"])
+def test_a_helper_says_its_last_words_and_when_its_attempt_began(tmp_path, phase, raw, extra, expected):
+    """A row that is not running carries the time it was queued in ``started_at``: never a start, nor a bound on its words."""
+    member = row("kid", phase, **{"parent_task_id": "root", "root_task_id": "root", "started_at": BEGAN, **SAID, **extra})
+    works = wp.works_snapshot(tmp_path, [row("root"), member], {"kid": raw})["works"]
+    [state] = [state for work in works for task_id, state in work["members"]["states"].items() if task_id == "kid"]
+    assert {key: state[key] for key in ("last_line", "last_line_at", "started_at") if key in state} == expected
+
+
+def test_a_long_line_is_cut_as_the_page_cuts_it_with_no_mark_left_open():
+    def line(words):
+        helper = row("kid", parent_task_id="root", last_line=words, last_line_at=SAID_AT)
+        return ws.member_with_words(helper, {}, {}, {})["last_line"]
+
+    long = line("**Checked** the [queue](https://example.test/a) and\n\n" + "`one` more **bold** step, " * 40)
+    assert long.startswith("Checked the queue and one more bold step") and len(long) <= 240 and long.endswith("…")
+    assert not any(mark in long for mark in ("*", "`", "](", "\n"))
+    assert line("**Checked** the queue") == "**Checked** the queue", "short words go whole: the page reads their marks"
 
 
 def test_writer_held_continue_waits_and_is_never_the_owners_turn():
@@ -197,6 +237,12 @@ def test_a_warm_sleep_names_only_the_helpers_it_chose_that_a_stop_holds_and_who_
     assert [(tail["code"], tail["ids"], tail["text"]) for tail in work["tails"]] == [
         ("awaited_helpers_owner", ["panic"], "1 subagent it waits for is paused until you resume it"),
         ("awaited_helpers_paused", ["chosen"], "1 subagent it waits for is paused")]
+    # One the monthly limit stopped goes on by itself: Ouroboros need not resume it, and its own card names the day.
+    returning = helper("chosen", {"_budget_pause": {"reason": "budget", "returns_on": "2100-12-31T21:00:00+00:00"}})
+    root = sleeper("chosen")
+    work = ws.roll_up_work("root", [root, {**returning, "returns_on": "2100-12-31T21:00:00+00:00"}],
+                           episode={"task_id": "root", "state": root})
+    assert [tail["text"] for tail in work["tails"]] == ["1 subagent it waits for is paused"]
     # Without the saved selection (or once the episode ended) the line says no such thing.
     awake = ws.roll_up_work("root", [sleeper(), selected], episode={"task_id": "root", "state": sleeper()})
     assert awake["tails"] == []

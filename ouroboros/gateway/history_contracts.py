@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Union
 
-from ouroboros.gateway.attachment_contracts import ChatAttachmentView, QuizAnswerFile
+from ouroboros.gateway.attachment_contracts import AnswerAttachmentFields, ChatAttachmentView, QuizAnswerFile
 from ouroboros.gateway.reference_contracts import ChatReplyReference, HostNoticeField
 
 try:
@@ -290,7 +290,10 @@ class PeerLetterCardFact(TypedDict, total=False):
     answer_chars: int
 
 
-class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields, ChildEndingFields, ProjectEndingFields, CallEngineField, total=False):
+class ChatHistoryMessage(
+    HostNoticeField, AgentNoteFields, CompletionLineFields, ChildEndingFields, ProjectEndingFields, CallEngineField,
+    AnswerAttachmentFields, total=False,
+):
     """One ``GET /api/chat/history`` row. Every row has the six required keys; a stored row also
     has ``history_id`` and ``history_position``. Live frames call ``text`` ``content``.
 
@@ -340,8 +343,8 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     origin_id: str
     source_row_address: str  # the physical original of a retained copy, even outside this store
     origin_projected: bool  # a Project's start message rebuilt from its binding's own copy
-    # retained card input, not bubble text.
-    opening_input_kind: Literal["owner_press", "owner_card_input", "owner_quiz_answer", "owner_mailbox"]
+    # retained card input or forward, not bubble text.
+    opening_input_kind: Literal["owner_press", "owner_card_input", "owner_forward", "owner_quiz_answer", "owner_mailbox"]
     chat_id: int  # on that copy: the room its original was written in (its receipt's room)
     msg_type: Literal["document", "photo", "video", "links", "quiz", "card"]
     filename: str
@@ -422,6 +425,10 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     phase: str
     elapsed_sec: Any
     tool_evidence: Dict[str, Any]  # system_type task_evidence: the task's recorded tool calls
+    # On the evidence row of a helper that has no other row on the newest page (``history_lineage``): its newest words
+    # in this attempt, at most 240 characters, and when they were said. Absent: nothing said yet, or it is done.
+    last_line: str
+    last_line_at: str
     cancel_origin: Dict[str, Any]
     finalization_recovery: Dict[str, Any]  # an adopted answer's custody: answer, cause, delivery_id, attempt
     terminal_origin: str  # who wrote a child's own report, as its row was saved (absent: not recorded); on any other row, its attempt's ending
@@ -458,13 +465,17 @@ class ChatHistoryWindow(TypedDict, total=False):
     above earlier arrivals or before the recent read. With a null message, ``latest_before`` says
     the bounded search found none at or after that chat offset; older pages continue the search.
     ``latest_absent`` means the search reached the chat's start without a gap and found no eligible
-    message below the frozen upper bound, not that the chat has no stored rows."""
+    message below the frozen upper bound, not that the chat has no stored rows. ``teams`` (the newest page
+    only) names every helper of the tasks on the page, and of those helpers in turn, whether or not it has a
+    row there; {} says they have none. Absent, the server did not say: an older or addressed page, a read of
+    arrivals, a store that could not answer, or a server older than the field."""
 
     complete: Required[bool]
     truncated_by: Required[List[str]]
     latest_message: Optional[Dict[str, Any]]  # {history_id, out_of_order}
     latest_before: int
     latest_absent: bool
+    teams: Dict[str, List[str]]  # a parent's task id -> its helpers' ids, in the order they were created
 
 
 class ChatHistoryAnchor(TypedDict, total=False):

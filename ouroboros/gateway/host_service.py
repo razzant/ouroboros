@@ -14,6 +14,7 @@ import os
 import pathlib
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from contextlib import ExitStack, suppress
 from typing import Any, Callable, Deque, Dict, Optional
@@ -40,6 +41,7 @@ from ouroboros.skill_loader import (
     find_skill,
     grant_status_for_skill,
 )
+from ouroboros.telegram_owner_bot import accepted_private_attachment_route
 from ouroboros.utils import append_jsonl, read_json_dict, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -331,11 +333,9 @@ class HostServiceContext:
     ) -> None:
         """``loaded``: the skill an admission check just read, so both answer for one content hash."""
         loaded = loaded if loaded is not None else find_skill(self.data_dir, skill_name)
-        if loaded is not None:
-            status = grant_status_for_skill(self.data_dir, loaded)
-            granted = set(status.get("granted_permissions") or [])
-        else:
+        if loaded is None:
             raise HostServiceAuthError(f"skill {skill_name!r} is not installed")
+        granted = set(grant_status_for_skill(self.data_dir, loaded).get("granted_permissions") or [])
         if permission.startswith("subscribe_event:"):
             topic = permission.split(":", 1)[1]
             declared = set(str(item or "").strip() for item in (loaded.manifest.subscribe_events or []))
@@ -553,11 +553,11 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
     SAME message (same id, same text, same skill) REJOINS the accepted operation
     instead of enqueueing a second one; a different message under a reused id
     is refused (409), never mistaken for a replay. Without an id the historical
-    envelope is byte-identical.
+    envelope is byte-identical, except that a forward gets a name from the host.
     """
     ctx: HostServiceContext = request.app.state.host_service_context
     try:
-        skill_name, _token_payload = await _authenticated(ctx, request.headers.get("x-skill-token", ""), "inject_chat", urgent=True)
+        skill_name, token_payload = await _authenticated(ctx, request.headers.get("x-skill-token", ""), "inject_chat", urgent=True)
     except HostServiceAuthError as exc:
         return _json_error(str(exc), 403)
     bridge = None  # this service serves before the chat opens
@@ -595,10 +595,11 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
     subscription_id = ""
     pending_uploads = ExitStack()
     try:
-        from ouroboros.task_status import SETTLED_STATUSES
-
         from ouroboros.chat_references import (ReplyExcerptNotAuthored, ReplyExcerptUnavailable, ingress_reply,
                                                reply_identity, same_reply)
+        from ouroboros.places import forwarded_message
+        from ouroboros.task_status import SETTLED_STATUSES
+        from supervisor.message_ingress import NotAccepted, dispatch_facts, ui_control_fact
 
         try:
             requested_reply = reply_identity(payload)
@@ -607,6 +608,9 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
         text = str(payload.get("text") or "")
         image_caption = str(payload.get("image_caption") or "")
         client_message_id = str(payload.get("client_message_id") or "").strip()[:128]
+        transport = payload["transport"] if isinstance(payload.get("transport"), dict) else {}
+        if not client_message_id and forwarded_message(transport.get("message")):
+            client_message_id = f"forward-{uuid.uuid4().hex}"  # named, its accepted row tells a running work whose words it holds
         chat_id = int(payload.get("chat_id") or 0)
         if _inline_image_too_large(payload):  # refused on its encoded length, before any decode or queue
             return _json_error(f"image_base64: at most {_INLINE_IMAGE_MAX // (1024 * 1024)} MiB per image", 413)
@@ -653,8 +657,6 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
                     })
                 # A dispatch still owed (the acceptor died before the handoff): the named ingress below
                 # hands it over, once; anything else rejoins.
-                from supervisor.message_ingress import dispatch_facts
-
                 facts = dispatch_facts(inbound, ctx.data_dir)
                 rejoined = facts is None or facts["state"] != "pending"
         metadata: dict[str, Any] = {}
@@ -680,8 +682,6 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
                     metadata["reply_reference"] = await asyncio.to_thread(ingress_reply, ctx.data_dir, metadata)
                 except ValueError as exc:
                     return _json_error(str(exc), 400)
-        from supervisor.message_ingress import ui_control_fact
-
         try:  # a skill's control (an inline button) composed this text: the press is the owner's, not the words
             control = ui_control_fact(payload.get("ui_control"), pressed_at=utc_now_iso(), owner_text=False)
         except ValueError as exc:
@@ -709,19 +709,25 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
                 image_base64=inline,
                 image_mime=image_mime,
                 image_caption=image_caption,
-                transport=payload.get("transport") if isinstance(payload.get("transport"), dict) else {},
+                transport=transport,
                 **({"task_metadata": metadata} if metadata else {}),
                 **({"client_message_id": client_message_id} if client_message_id else {}),
             )
             if client_message_id:
                 from supervisor.message_bus import accept_local_message
-                from supervisor.message_ingress import NotAccepted
+
+                def verify_skill():  # asked by the acceptance: a token refused by then confers no recipient
+                    with suppress(HostServiceAuthError):
+                        return ctx._assert_active_token(skill_name, token_payload)
 
                 try:
                     _, rejoined = await run_sync_to_completion(
                         accept_local_message, bridge, ctx.data_dir, text,
                         retain_inputs=pending_uploads.pop_all,
-                        dispatch=functools.partial(dispatch_accepted_restart, bridge), **message,
+                        dispatch=functools.partial(dispatch_accepted_restart, bridge),
+                        recipient=functools.partial(
+                            accepted_private_attachment_route, ctx.data_dir, skill_name, payload, refs, verify_skill),
+                        **message,
                     )
                 except (ReplyExcerptNotAuthored, ReplyExcerptUnavailable) as exc:
                     return _json_error(str(exc), 400)  # the unnamed path's answer; 409 stays an id conflict
@@ -769,6 +775,9 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
         try:
             if subscription_id:
                 bridge.unsubscribe_response(subscription_id)
+        except Exception:
+            log.debug("Failed to unsubscribe host-service response callback", exc_info=True)
+        try:
             pending_uploads.close()
         except OSError:
             log.warning("Could not remove an unaccepted chat upload", exc_info=True)
@@ -964,7 +973,7 @@ async def _api_chat_decision(request: Request) -> JSONResponse:
     """
     ctx: HostServiceContext = request.app.state.host_service_context
     try:
-        skill_name, _token_payload = await _authenticated(ctx, request.headers.get("x-skill-token", ""), "inject_chat")
+        skill_name, token_payload = await _authenticated(ctx, request.headers.get("x-skill-token", ""), "inject_chat")
     except HostServiceAuthError as exc:
         return _json_error(str(exc), 403)
     if not ctx.rate_limiter.allow(f"{skill_name}:decision"):
@@ -993,8 +1002,9 @@ async def _api_chat_decision(request: Request) -> JSONResponse:
                 except ValueError as exc:
                     return _json_error(str(exc), 400)
             try:  # an ordinary answer's call stays as it was
-                status, payload = await answer_decision(ctx.data_dir, body, source=source, request=request,
-                                                        **({"attachments": refs} if refs is not None else {}))
+                status, payload = await answer_decision(ctx.data_dir, body, source=source, request=request, **(
+                    {"attachments": refs, "verify_skill": functools.partial(ctx._assert_active_token, skill_name, token_payload)}
+                    if refs is not None else {}))
             finally:  # even after a raise or cancellation here, the record alone decides the copies' fate
                 if refs:
                     decided = True

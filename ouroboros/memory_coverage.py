@@ -213,6 +213,14 @@ def _work(row: Mapping[str, Any]) -> str:
     return str(row.get("root_task_id") or row.get("task_id") or "")
 
 
+def _wordless(row: Mapping[str, Any]) -> bool:
+    """A host's row that holds nobody's words: a work is done, its counters, the runs it left. Any other may hold some: a gist,
+    why I stopped a work or closed a question, what a pause was for, a draft that was saved. It waits until it is read."""
+    return not row.get("wake_summary") and (
+        row.get("type") == "custody_notice" or row.get("outcome_authority") == "pre_finalization_host_facts"
+        or row.get("outcome_phase") == "done" and row.get("terminal_origin") != "host_salvage")
+
+
 def _ended(root: Any, works: Iterable[str]) -> Tuple[Dict[str, str], set]:
     """``({work: how it ended}, tasks not at an end)``: the works whose newest finish row names an end, but one the saved state
     of its task says goes on (it runs again, sleeps, is paused or held)."""
@@ -254,7 +262,7 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
       stands in a view only as its task's line, or a reply of mine the gist is established for. Never a row read, nor
       one another attempt of that work wrote (a Retry): that gist does not tell it;
     - ``unread``: the rest, a human row of such a work among them;
-    - ``ended``: of these, the host's facts about a work that has ended (``ends`` says how), but the row that holds its gist.
+    - ``ended``: of these, the host's facts about a work that has ended (``ends`` says how) which hold nobody's words.
       Nobody retells them and no view draws them as rows, so nobody was ever shown one: they stayed open for good after all
       of their conversation had been told, and its line with them (``with_facts`` says where they go)."""
     from ouroboros.dialogue_provenance import row_class
@@ -285,7 +293,7 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
         else:
             name = UNREAD
         out[name].append((room, entry))
-        if name == UNREAD and cls["lane"] != 1 and cls["author"].get("kind") == "host" and not row.get("wake_summary"):
+        if name == UNREAD and cls["lane"] != 1 and cls["author"].get("kind") == "host" and _wordless(row):
             facts.append(out[name][-1])
     ends, live = _ended(root, {_work(entry[1]) for _room, entry in facts})
     return {**out, ENDED: [placed for placed in facts if _work(placed[1][1]) in ends and str(placed[1][1].get("task_id")) not in live],
@@ -354,13 +362,14 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
 
 
 def whose(row: Mapping[str, Any], pos: Optional[int], lineage: Mapping[str, Any]) -> str:
-    """``his``: my human's message (``owner_speech``), and any person's in a messenger while the list of their accounts
-    cannot be read; ``other``: a person's there, not confirmed as my human's; else ''."""
+    """``his``: my human's message (``owner_speech``, a forward to Main too), and any person's in a messenger while the
+    list of their accounts cannot be read; ``other``: a person's there, not confirmed as my human's; else ''."""
     from ouroboros.dialogue_provenance import owner_speech, recorded_person, row_class, row_provenance
 
     author = row_class(row, pos=pos, **lineage)["author"]
     person = recorded_person(author) and row_provenance(row) == "place"
-    return "his" if owner_speech(row, author) or person and "owner_accounts" not in lineage else "other" if person else ""
+    return ("his" if owner_speech(row, author, forwards=True) or person and "owner_accounts" not in lineage
+            else "other" if person else "")
 
 
 def open_words(root: Any, placed: Iterable[_Placed], lineage: Mapping[str, Any], *, every: bool = False) -> List[_Placed]:

@@ -367,7 +367,8 @@ class LLMClient(
                 no_proxy = no_proxy or transport_no_proxy()
                 target = self._resolve_remote_target(model)
                 # An original reaches the resolved address or none, never a redirect's.
-                messages, target = bind_for_target(messages, model, target)
+                messages, target = bind_for_target(messages, model, target, role=model_role,
+                                                   account=model_account_override)
                 target = {**target, "processing_preference": processing_on_target(target, processing_preference, processing_connection),
                           "chat_conversation_id": chat_conversation_id}
                 temperature = resolve_temperature_hint(target, temperature, default_temperature)
@@ -563,8 +564,10 @@ class LLMClient(
         ``model`` is named explicitly, so the one image policy sends its pixels
         (``purpose`` "vlm" for a VLM tool, "caption" for a send-time caption);
         it never captions here, so a caption cannot recurse into another.
-        ``media`` are Chat content parts carrying a video, audio or PDF original
-        (``tools/vision_media``), sent as given; a route our lane cannot carry them on refuses.
+        ``media`` are Chat content parts carrying a video, audio or PDF original (``tools/vision_media``), sent as given
+        to the recipient they are pinned to. Only a Switch the owner makes on a
+        wait card during this call pins them anew (``lead_fact.wait_card_switched``); on a route Settings or an earlier
+        choice moved it to, or one our lane cannot carry them on, the call refuses and sends nothing.
         ``caller_dispatch_deadline_ts`` is ``chat``'s send window, reserve already subtracted."""
         from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
         from ouroboros.vision_image_limits import own_lane_without_media, query_image_messages
@@ -572,27 +575,35 @@ class LLMClient(
         from contextlib import nullcontext
 
         canonical = query_image_messages(prompt, images, media)
-        sent, pinned_for = {}, [(model, bool(use_local))]
+        sent, waiter = {}, current_model_wait()
+        held = waiter.overrides.get(model_role) if waiter else None  # a choice already standing is no Switch to apply
 
         def prepare(values):
-            nonlocal canonical
+            nonlocal canonical, held
+            from ouroboros.lead_fact import wait_card_switched
             from ouroboros.vision_routing import _has_image, _image_digest, _is_image
-            from ouroboros.tools.vision_media import repin_required_originals
+            from ouroboros.tools.vision_media import (
+                MediaRecipientChanged, refuse_uncarried_originals, repin_required_originals,
+            )
 
             route = (values["model"], bool(values.get("use_local", False)))
             if media and (lane := own_lane_without_media(*route)):
-                raise ValueError(f"VLM_NO_MEDIA_ROUTE: {values['model']}: our {lane} lane does not carry "
-                                 "a video, audio or PDF original; nothing was sent")
-            if media and route != pinned_for[0]:  # a new route only the owner's choice during a wait names
-                canonical = query_image_messages(prompt, images, repin_required_originals(media, route[0]))
-                pinned_for[0] = route
+                raise MediaRecipientChanged(f"VLM_NO_MEDIA_ROUTE: {values['model']}: our {lane} lane does not carry "
+                                            "a video, audio or PDF original; nothing was sent")
+            if media and wait_card_switched(waiter, model_role, held):  # a Settings move keeps the old pin
+                choice = waiter.overrides[model_role]
+                if all(values.get(key) == value for key, value in choice.items()):
+                    held, canonical = choice, query_image_messages(prompt, images, repin_required_originals(
+                        media, choice["model"], choice.get("model_account_override")))
+            refuse_uncarried_originals(media or [], route[0])
             messages = prepare_messages_for_send(canonical, routing=VisionRoutingContext(
                 values["model"], self, {}, use_local=values.get("use_local", False),
                 model_role=values.get("model_role", model_role),
                 model_account_override=values.get("model_account_override")), purpose=purpose)
             parts = [part for message in messages for part in message.get("content", [])]
             sent.update(model=values["model"], digests=[_image_digest(part) for part in parts if _is_image(part)],
-                        note=" ".join(part["text"] for part in parts[1:] if part.get("type") == "text"))
+                        note=" ".join(part["text"] for part in parts[1:] if part.get("type") == "text"),
+                        **({"originals": len(media)} if media else {}))
             if _has_image(canonical) and not sent["digests"]:
                 error = ValueError(f"VLM_NO_IMAGE_PIXELS: {values['model']}: {sent['note']}")
                 error.vision_query_receipt = dict(sent)
@@ -615,14 +626,14 @@ class LLMClient(
             **({"caller_dispatch_deadline_ts": caller_dispatch_deadline_ts}
                if caller_dispatch_deadline_ts is not None else {}),
         ))
-        waiter = current_model_wait()
         with waiter.register_reprepare(model_role, prepare) if waiter else nullcontext():
             try:
                 response_msg, usage = self.chat(**values)
             except Exception as exc:
                 exc.vision_query_receipt = dict(sent)
                 raise
-        usage = {**usage, "_vision_query_receipt": dict(sent)}
+        took = {"recipient": usage.pop("_media_recipient")} if "_media_recipient" in usage else {}  # a Claudexor reply's
+        usage = {**usage, "_vision_query_receipt": {**sent, **took}}  # own proof of who took its originals
         text = response_msg.get("content") or ""
         return text, usage
 

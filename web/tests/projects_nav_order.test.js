@@ -7,6 +7,7 @@ import { createProjectsNav, listOrder, whenWords } from '../modules/projects_nav
 import { SHELL_ICONS, controlIcon } from '../modules/page_icons.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { inZone } from './helpers/time_zone.js';
 
 // The Projects list's order (docs/DESIGN.md "Navigation", owner 2026-11-07): the pins, then the newest message, the
 // server's own order (projects_summary: time, then id, newest first) also where times are equal; unread is no rank.
@@ -129,7 +130,7 @@ test('the list\'s keyboard home is Find a project, or New project without the fi
         projectsNav: { row: () => menuRow, keyboardHome: () => input },
         projectActivityIndex: { byChat: new Map() }, IDLE_SUMMARY: { mark: '', owner: '' },
         openProjectRowMenu: (_project, options) => { fallback = options.fallbackFocus; when = options.when; return true; },
-        apiClient: {}, markView: () => ({}), markWords: () => '', whenWords, pendingProjectPins: new Set(),
+        apiClient: {}, markView: () => ({}), markWords: () => '', whenWords, projectPin: { saving: () => false },
     });
     vm.runInContext(liftApp('openProjectMenu'), menuContext);
     const item = new NodeStub('li');
@@ -347,9 +348,7 @@ test('a find with no match offers Clear search with ×, and Show all projects wi
 // (app.js patches them on every read), with no read of its own and no timer per row; each row's name ends with what its
 // time is (owner 28.11, T1 and T3).
 test('an open list says a new day with the next state read, and each row\'s name says what its time is', (t) => {
-    const prior = process.env.TZ;
-    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
-    process.env.TZ = 'Europe/Moscow';
+    inZone(t, 'Europe/Moscow');
     t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-28T20:59:00Z') });  // 23:59 in Moscow
     const { nav, list, feed } = listOf(t);
     feed.splice(0, feed.length,
@@ -443,9 +442,7 @@ test('a row\'s name keeps its room\'s name and time and says the rest in the int
 // again by the list's own paint, in place: the rows' times and names, their Pin's and ⋯'s words and the list's own
 // commands, the rows' nodes kept and the room's name as it was given.
 test('a new interface language is said again in place by the list\'s paint, with no read of its own', (t) => {
-    const prior = process.env.TZ;
-    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
-    process.env.TZ = 'Europe/Moscow';
+    inZone(t, 'Europe/Moscow');
     t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-29T09:00:00Z') });
     setMissTransport(() => Promise.resolve(null));
     const take = (payload) => {
@@ -498,9 +495,7 @@ test('a new interface language is said again in place by the list\'s paint, with
 // said follows midnight at the next state read, Try again and Show more read and show as ever, and the next complete
 // answer is the registry's word again.
 const inMoscow = (t, at) => {
-    const prior = process.env.TZ;
-    t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
-    process.env.TZ = 'Europe/Moscow';
+    inZone(t, 'Europe/Moscow');
     t.mock.timers.enable({ apis: ['Date'], now: Date.parse(at) });
 };
 

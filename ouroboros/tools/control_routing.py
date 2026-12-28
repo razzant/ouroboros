@@ -104,8 +104,9 @@ def _selected_source(ctx: ToolContext, handle: str, presence_carrier: Dict[str, 
     """``(row, refusal)``: the held owner row ``owner_source`` names to open the new work, read before any effect.
 
     Only a root the owner door stamped (``run_origin``'s ``owner_ingress``) and that acts for no place chooses; the
-    row must be one this run holds and still quotable now (``owner_relay.quote_rows``: a revoked account's or a
-    forwarded row is not). A quote rebuilt from the corpus keeps its words without becoming a source row.
+    row must be one this run holds and still quotable now (``owner_relay.quote_rows``: a revoked account's row or a
+    place's forward is not; what they forwarded to Main opens the work under its writer's name). A quote rebuilt from
+    the corpus keeps its words without becoming a source row.
     Choosing names which of the owner's messages the work answers; it grants nothing new.
     """
     from ouroboros.dialogue_provenance import run_origin
@@ -178,11 +179,16 @@ def _origin_file_refs(ctx: ToolContext, ref: Dict[str, Any]) -> list | None:
     A snapshot the owner door recorded answers for its row (one without ``attachments`` records no files). Where none
     was recorded (an older stamp; no writer keeps an empty one) the list is recovered from the one row the origin ref
     identifies: the row this run holds, else the canonical row that ref picks out uniquely and quotably, never one
-    matched by equal words. With neither, the files are a gap, not an empty list."""
+    matched by equal words. With neither, the files are a gap, not an empty list. Each file keeps the word of that
+    row's own acceptance (``vision_media_recipient.admitted_to``)."""
+    def files(facts: Dict[str, Any]) -> list:
+        word = {"admitted_to": facts["admitted_to"]} if facts.get("admitted_to") else {}
+        return [{**item, **word} for item in facts.get("attachments") or []]
+
     metadata = getattr(ctx, "task_metadata", None)
     snapshot = metadata.get("origin_message_snapshot") if isinstance(metadata, dict) else None
     if isinstance(snapshot, dict) and snapshot:
-        return snapshot.get("attachments") or []
+        return files(snapshot)
     from ouroboros.owner_relay import origin_snapshot, quotable_owner_row
     from ouroboros.owner_words import _held_origin
     from ouroboros.project_dialogue import resolve_owner_message_source
@@ -193,7 +199,7 @@ def _origin_file_refs(ctx: ToolContext, ref: Dict[str, Any]) -> list | None:
         if row is None:
             found = resolve_owner_message_source(canonical_data_root(ctx), ref)
             row = found if found and quotable_owner_row(found, canonical_data_root(ctx)) else None
-        return None if row is None else origin_snapshot(row, canonical_data_root(ctx)).get("attachments") or []
+        return None if row is None else files(origin_snapshot(row, canonical_data_root(ctx)))
     except Exception:
         log.debug("start_task: the files of the origin row could not be resolved", exc_info=True)
         return None

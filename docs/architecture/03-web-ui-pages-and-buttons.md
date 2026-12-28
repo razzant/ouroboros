@@ -12,6 +12,7 @@ Rooms and their feed (§3.1)
 Replies, search and actions on a message
   chat_reply.js, chat_reply_quote.js, chat_reply_excerpt.js, chat_search*.js — quotes and search
   chat_row_receipts.js, chat_media_rows.js — saved addresses of rows and pictures
+  chat_attachment_receipts.js — what of each file reached the answering model, live and on replay (DESIGN "Chat attachments")
   chat_relay_deck.js, earlier_words.js — notes between works; earlier messages in Main
   chat_row_menu.js, row_menu_gesture.js, message_actions.js — the menu of a row
   routing_receipt.js, text_fit.js — where a message went; fitting text
@@ -27,7 +28,7 @@ Works, questions and cards (§3.1)
   chat_decision.js, question_presentation.js, main_waiting.js — questions and what waits
   secret_hitl.js, panic_recovery.js, task_phase_chip.js — a secret's form; works held by a Panic; the phase
   work_portal.js, task_episodes.js, project_handoff.js, project_answer.js — a Project's work in Main
-  task_map*.js — the map of a tree
+  task_map*.js, child_lineage.js, helper_words.js — the map of a tree, its teams and what each helper said last
   chat_cards.js, card_components.js, card_frames.js — living cards and their apps
   project_reference.js, task_reference.js — links to a Project or a task
   project_activity.js, work_status.js, status_mark.js, room_work.js — marks and lists of works
@@ -35,25 +36,25 @@ Works, questions and cards (§3.1)
   delegated_activity.js, verification_presentation.js, task_activity_types.js — an outside agent's work; failed checks
   review_command.js, review_presentation.js, review_opinions.js, review_record_card.js, review_dom_patch.js, plan_record_presentation.js — reviews and plans
   harness_presentation.js, executor_card_facts.js — names of outside agents; who does a work
-  acceptance_incident_presentation.js, project_create.js — a note in old records; New Project
+  acceptance_incident_presentation.js, project_create.js, project_pin.js — a note in old records; New Project; Pin
 Pages
   dashboard.js, live_pages.js — the Dashboard and pages shared with Settings
   logs.js, task_checkpoints.js, cancel_presentation.js, worker_sha_presentation.js — Logs
   costs*.js, cost_project_days.js — Costs
   files.js, files_say.js — Files
   extensions.js, section_levels.js, skills.js, skill_*.js — Extensions
-  mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js, mcp_receipts.js, mcp_recovery.js — MCP servers
+  mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js, mcp_receipts.js, mcp_recovery.js, mcp_mend.js — MCP servers
   widgets.js, widget_*.js, masonry.js — Widgets
 Settings and accounts (§3.2)
   settings_ui.js, settings_home.js, settings_rows.js, settings_controls.js, settings_policy.js — the pages, search and saving
   settings_provider_cards.js, settings_catalog.js, settings_connections.js, *_preset.js, connection_*.js — providers and keys
   settings_secrets.js, settings_github_origin.js, settings_autostart.js — secrets, GitHub copy, autostart
   settings_local_model.js, local_model_status.js, settings_win_hosting.js, settings_win_hosting_passkeys.js — local model, Windows as a host
-  settings_models.js, model_roles.js, model_role_values.js, model_chooser.js, model_routing.js, settings_model_rules.js — models, roles, rules
+  settings_models.js, model_roles.js, model_role_values.js, model_chooser.js, model_routing.js, settings_model_rules.js, web_search_choice.js — models, roles, rules, web search
   subagents_settings.js, agent_reasoning_facets.js, subagent_status_primitives.js, route_editor_primitives.js — Agents
   harness_account*.js, account_resources.js, account_credits.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js, claude_model_source.js — accounts of outside agents
 First start (§2)
-  onboarding_agents_step.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js, onboarding_overlay.js — steps of setup, the connection card, the frame
+  onboarding_agents_step.js, onboarding_key_check.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js, onboarding_overlay.js, setup_restart.js — steps of setup, a typed key tried, the connection card, the frame, its restart
 Shared
   page_header.js, ui_interactions.js, scroll_fade.js, utils.js, ui_primitives.js — headers, dialogs, menus, helpers
   i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translation of the interface
@@ -68,7 +69,7 @@ The page learns from the server what a press achieved; its own timers and lists 
 
 **The language.** The interface is written in English, and `i18n.js` translates it on display from `state/i18n/<tag>.json`; a phrase without a translation stays English. My human's own wording of a phrase replaces any other (§10 invariant 29).
 
-**The desktop app** gives the page a bridge, `window.pywebview.api`. It asks in a native dialog before a change of Access or of automatic grants for reviewed skills, before a skill gets a key or permission, before Consciousness is switched on again after a Panic and before a prepared Windows hosting change. It also saves files from my server and opens them, shows alerts and offers Panic, which needs no server. A document opened from a chat gets one lasting copy in `data/opened_files`; one my human changed is never cleaned up.
+**The desktop app** gives the page a bridge, `window.pywebview.api`. It asks in a native dialog before Access is raised or automatic grants for reviewed skills are changed, before a skill gets a key or permission in Skills, before Consciousness is switched on again after a Panic and before a prepared Windows hosting change. It also saves files from my server and opens them, shows alerts and offers Panic, which needs no server. A chat's document opened in another program gets one lasting copy in `data/opened_files`; one my human changed is never cleaned up.
 
 **In Telegram** the page comes through the bridge of the Telegram skill, which marks its requests (`X-Ouroboros-Telegram-MiniApp: 1`). The mark proves nobody's identity, but limits this surface: among other things, the bot's owner and its server cannot be changed from there, and setup refuses the token or code of a connection card. Only a marked request from this computer can prepare a message for Telegram's share dialog.
 
@@ -82,41 +83,43 @@ The sidebar gets a limited number of Projects from `/api/state`, always with pin
 
 **What a restart of the app keeps.** Every `webview.start` passes `private_mode=False`, because pywebview's private mode erases the data of the page each time a window opens. On macOS the data also belongs to the identity of the app, so newer launcher code must keep that identity (§2).
 
-**Dialogs.** Questions of the page go through `openConfirmDialog`. Cancel, the backdrop, Escape, Back and a newer dialog never confirm. The native `window.prompt`, `window.confirm` and `window.alert` are forbidden in `web/modules`: they block the page, and in the macOS app `prompt` silently returns nothing.
+**Dialogs.** Questions of the page as a rule go through `openConfirmDialog`. Cancel, the backdrop, Escape, Back and a newer dialog never confirm. The native `window.prompt`, `window.confirm` and `window.alert` are forbidden in `web/modules`: they block the page.
 
-The Restart buttons warn, among other things, of an outside conversation that would be cut off; Restart in Updates sends its command without this dialog (§9). An unconnected page never sends a Restart later.
+The Restart buttons warn, among other things, of an outside conversation that would be cut off; Restart in Updates sends its command without this dialog (§9). An unconnected page never sends such a press later, but a typed `/restart` can wait and be sent.
 
 Code: `pages.js`, `projects_nav.js`, `panel_widths.js`, `layout.js`, `web/style.css`, `web/ui.css` (design tokens); `launcher_window_chrome.py`, `launcher_appearance.py`; `confirm_dialog.js`, `layers.js`, `ui_interactions.js`; `chat_activity.js` (Restart); `api_types.js`, `ui_helpers.js`, `desktop_shell.js`, `chat_markdown.js`.
 
 ### Theme, frames and alerts
 
-My human chooses Light, Dark or System, and only that choice decides the palette. As a rule a cookie named after the installation keeps the choice, so it survives a change of port. A skill's frame gets neither my design tokens nor this choice unasked, only a light or dark colour scheme.
+My human chooses Light, Dark or System, and only that choice decides the base theme. As a rule a cookie named after the installation keeps the choice, so it survives a change of port. A skill's frame gets neither my design tokens nor this choice unasked, only a light or dark colour scheme.
 
-One subscription for the whole page raises the alerts. It hears only live messages, so neither history nor a reconnect raises one. The desktop app offers each alert to the system first; if the system did not take it, the page shows it. An accepted alert does not prove that it was shown, because macOS can accept one that it hides.
+Adding or removing a module's stylesheet repaints charts, diagrams and app cards. The page saves URLs only on exit to leave room for edits. The next load waits up to a second before paint, skipping held modules (`?hold=all` skips all).
 
-Code: `web/theme.js`, `theme_palette.js`, `notifications.js`, `web/app.js`.
+One subscription for the whole page raises the alerts. It hears only live messages, so neither history nor a reconnect raises one. The desktop app offers each alert to the system first; if the system certainly did not take it, the page shows it. An accepted alert does not prove that it was shown, because macOS can accept one that it hides.
+
+Code: `web/theme.js`, `web/early_looks.js`, `theme_palette.js`, `host_modules.js`, `notifications.js`, `web/app.js`.
 
 ### Files
 
-Files shows one root folder, `OUROBOROS_FILE_BROWSER_DEFAULT` or else the home folder; from another computer it works only if the setting is filled in (§4). My human can view pictures, text and, in a sandbox, PDFs, edit text, and create, copy, move, download and delete. Files are uploaded only by dropping them on the page. **Open externally** opens the file itself, not a copy.
+Files shows one root folder, `OUROBOROS_FILE_BROWSER_DEFAULT` or else the home folder; from another computer it works only if the setting is filled in, but through the Telegram bridge always (§4). My human can view pictures, text and, in a sandbox, PDFs, edit text, and create, copy, move, download and delete. Files are uploaded only by dropping them on the page. **Open externally** opens the file itself, not a copy.
 
-Save is offered for a new draft and for a text that was read whole and exactly as UTF-8. If the file has changed since, the server refuses and the page asks before replacing it. The server decides which paths may be reached and refuses some protected files even to my human (§4 "Routes: files and uploads").
+Save is offered for a new draft and for a text that was read whole and exactly as UTF-8. If the file has changed since, the server refuses and the page asks before replacing it. While a work of mine runs, and once after it, the page keeps an open file up to date, but never touches a draft. The server decides which paths may be reached and refuses some protected files even to my human (§4 "Routes: files and uploads").
 
 Code: `files.js`, `files_say.js`.
 
 ### Extensions and Widgets
 
-**Extensions** holds Skills, MCP servers, Browse and Sources. *Browse* shows a saved catalog; Install checks that the release is still the one on the card and refuses files that do not match its digest.
+**Extensions** holds Skills, MCP servers, Browse and Sources. *Browse* shows a saved catalog and live registries. Install checks that a catalog's release is still the one on the card and refuses files that do not match its digest; a registry gives none. Why an MCP server does not work is judged once, from its status, so its page, the list and Ouroboros's card in Settings show the same cause and the same button.
 
-Merge, Replace and Keep (answers to a skill's update), Skip review, a grant of access and the deletion of a skill made here apply only to the exact files that were shown; if these have changed, the server refuses. Enable, Uninstall and Repair name only the skill (CLIENT_CONTRACT §11–12). Changes to skills wait in a queue; a later Off from my human wins over a waiting one.
+Merge, Replace and Keep (answers to a skill's update), Skip review, a grant of access and the deletion of a skill made here apply only to the exact files that were shown; if these have changed, the server refuses. Enable and Uninstall name only the skill, Repair also its folder (CLIENT_CONTRACT §11–12). Changes to skills wait in a queue; a later Off from my human wins over a waiting turn-on, not over an installation and its grants.
 
 Code: `extensions.js`, `skills.js`, `mcp_recovery.js`, `host_modules.js` (held page modules).
 
 #### Widgets page
 
-The board shows live widgets of skills and pinned cards; reading its list starts nothing. A widget's page or script runs in a frame that never gets `allow-same-origin`, so it cannot reach my page or its session.
+The board shows live widgets of skills and pinned cards; reading its list starts nothing. A widget's page or script runs in a frame that never gets `allow-same-origin`, so it cannot itself reach my page or its session.
 
-A widget that the page draws itself always starts when shown. For a widget in a frame, the first of these that applies decides if it starts: my human stopped it on this device; the page did not survive the widget's last start; my human's saved choice; the author's `render.start`. Without any, it waits for Start. The first two keep it off until Start is pressed; new files of the widget also end the second. Leaving the board ends a widget unless it is set to keep running. The widget **Beautiful Context** shows what a request to the model contained.
+A widget that the page draws itself always starts when shown. For a widget in a frame, the first of these that applies decides if it starts: my human stopped this copy on this device; the page did not survive the widget's last start; my human's saved choice; the author's `render.start`. Without any, it waits for Start. The first two keep it off until Start, Auto or Keep running is chosen; new files of the widget also end the second. Leaving the board ends a widget unless it is set to keep running. The widget **Beautiful Context** opens a report of a request to the model, as the host prepared it.
 
 Code: `widget_card.js` (starting), `widget_list.js`, `widget_job.js`, `widget_module.js`, `masonry.js`, `extension_ui_validation.py`; `context_attempt_reader.py`, `context_report_archive.py`. Rules: WIDGET_HOST_PROTOCOL.
 
@@ -124,11 +127,13 @@ Code: `widget_card.js` (starting), `widget_list.js`, `widget_job.js`, `widget_mo
 
 A skill can describe a widget from the parts in CREATING_SKILLS instead of programming it. What a widget draws from live events never contains active controls, so events cannot slip in unvalidated ones.
 
-Code: `card_components.js`.
+In a message, copies of one widget card share the latest edits to each field (never passwords) and each part’s answer and job until reload. A changed declaration keeps only compatible fields. Another widget or `input` starts clean.
+
+Code: `card_components.js`, `widgets.js`, `widget_memory.js`.
 
 #### Module widget bridge
 
-With `entry_type: module` a widget's script is a real module with a finite list of `assets`, captured in one step, so versions never mix. A **lease** is an address with a token through which a frame reads its files or the skill's own routes, by GET and HEAD and without cookies. Whoever copies such an address can read with it while the lease lasts. The frame of a module can open no other connection; a page from a skill's route keeps the policy of its skill.
+With `entry_type: module` a widget's script is a real module with a finite list of `assets`, captured in one step, so versions never mix. A **lease** is an address with a token through which a frame reads its files or the skill's own routes, by GET and HEAD and without needing cookies. Whoever copies such an address can read with it while the lease lasts. The policy of a module's frame allows no other connection, but cannot stop a navigation; a page from a skill's route keeps the policy of its skill. A widget in a message receives the card’s optional `input` only over its own verified channel, so another card of the same tab can open a different object (WIDGET_HOST_PROTOCOL §9).
 
 Code: `gateway/widget_assets.py`, `widget_assets.js`, `widget_frame_bridge.js`, `widget_frame.js`.
 
@@ -144,7 +149,7 @@ Code: `extension_route_stream.py`, `runtime_limits.py`.
 
 ### Circles
 
-Circles manages the outside conversations that are connected to me (§12.1) and the links to my human's other installations. As a rule a connector's answer about another account than the one asked for is refused.
+Circles manages the outside conversations that are connected to me (§12.1) and the links to my human's other installations.
 
 Code: `circles.js`, `place_connect.js`, `connector_places.js`, `place_history.js`, `peer_intro.js`, `own_ouroboroses.js`, `peer_links_api.js`, `peer_letter_card.js`.
 
@@ -152,26 +157,26 @@ Code: `circles.js`, `place_connect.js`, `connector_places.js`, `place_history.js
 
 Consciousness, Evolution, Costs, Updates and Storage also open from Settings.
 
-**Consciousness** shows its state and the wakes (§6.13) of the last 48 hours. A held wake offers Resume, Stop now and, after its deadline, Close; while a wake of my own clock is held, the clock starts no other.
+**Consciousness** shows its state and up to 50 wakes (§6.13) of the last 48 hours that called a model. A held wake offers Stop now and Resume or, after its deadline, Close instead; while a wake of my own clock is held, the clock starts no other.
 
-**Logs** joins live rows with the last 150 of each log; older rows are only in the files. Clear empties only the view.
+**Logs** joins live rows with the last 150 of each log; older rows are in the files or, for progress, in `state/dialog.sqlite`. Clear empties only the view.
 
-**Activity** shows the queue, what tasks left running, and schedules. A partial answer does not mean idle. When a schedule watches something, the page gets neither the arguments of its reads nor the values found.
+**Activity** shows the queue, what tasks left running, and schedules. It follows the queue by itself while something of mine works. A partial answer does not mean idle.
 
-**Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names the groups, such as Agents or Web search, whose spending the limits cannot fully count. A new total budget applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards, not to a Continue of an earlier one. Raising a limit alone resumes no held wake.
+**Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names the groups, such as Agents or Web search, whose spending the limits cannot fully count. While my human has a limit for each month, the first card shows this month's money and when it starts over. A new total budget or monthly limit applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards; a Continue keeps the limit of its work, and a lower new one holds for it too. It counts the work that waits for that month's money and goes on by itself. Raising any other limit resumes no held wake.
 
-**Storage** lists what can go, and *Remove* deletes the items chosen in this ordinary list, after checking each again; what it could not delete is named and tried again later. Stop ends a removal but brings nothing back. Two other choices accept a loss, so only my human can make them, not my tool `free_storage`: discarding something by hand, and the saved groups, kinds of saved work that are never removed automatically, such as reviewers' files of finished tasks. One of these groups, leftover environments, also deletes the temporary environments of the ordinary list that were not chosen there; the page names them first.
+**Storage** lists what can go, and *Remove* deletes the items chosen in this ordinary list, after checking each again; what it could not delete is named, and only what already lay in the trash is tried again. Stop asks the removal to end and brings nothing back. Two other choices accept a loss, so only my human can make them, not my tool `free_storage`: discarding something by hand, and the saved groups, kinds of saved work that are never removed automatically.
 
-**Evolution.** Stop campaign cancels the running cycle and closes the campaign for good. Start is disabled while Access is Light (§6.13).
+**Evolution.** Stop campaign cancels the cycles and, once none is alive, closes the campaign for good. Start is disabled while Access is Light (§6.13).
 
-Code: `live_pages.js`; `consciousness_dashboard.js`, `consciousness_held_wake.js`; `logs.js`, `log_events.js`, `logs_raw.js`; `activity.js`, `activity_clock.js`, `activity_watch.js`; `costs.js`; `storage.js`, `storage_free.js`, `storage_removers.js`; `evolution_history.py`.
+Code: `live_pages.js`; `consciousness_dashboard.js`, `consciousness_held_wake.js`; `logs.js`, `log_events.js`, `logs_raw.js`; `activity.js`, `activity_clock.js`, `activity_watch.js`; `costs.js`, `limit_words.js`; `storage.js`, `storage_free.js`, `storage_removers.js`; `evolution_history.py`.
 
 #### Updates
 
 A failed or missing check is never shown as "no update". My own commits and changed files are a caution beside Update and do not take it away.
 
-**Describe this update** starts at most one ordinary task in Main, which costs model calls. The confirmation of Update says what it does to running work, to the engine and to its data; it warns and never refuses. Then Git applies the update, uncommitted files are set aside and put back, and the server restarts. If it conflicts with my own commits, I first resolve them in a reviewed task, which also costs model calls. What is unknown about its checks never counts as passed and does not stop the update.
+**Describe this update** starts at most one Main task. Update shows effects on work, engine and data. Failed or unknown checks never block it or count as passed. Git sets edits aside and restores them after a healthy restart; conflicts on return stay in the stash. When commits conflict, patch matches (ignoring whitespace) or the same title and author time may predate reverts. Choose a reviewed merge (both tasks use model calls) or confirm Replace separately for the same commits. Replace drops local work from the checkout (§2).
 
-**Going back.** If the last attempt to update was applied, Restore previous version returns to the version before it; Recovery also restores recent commits and named versions. Save recovery point moves the branch `ouroboros-stable` to the present version. The next start falls back to it if the working branch is broken; each successful start of a clean checkout moves it too (§8). An installation managed by an administrator offers only Restart.
+**Going back.** If the last attempt to update was applied, Restore previous version returns to the version before it; Recovery also restores recent commits and tagged versions. Save recovery point moves the branch `ouroboros-stable` to the last commit of the working branch. If that branch cannot be imported, a start as a rule falls back to it; a successful start of a clean checkout moves it too (§8). An installation managed by an administrator offers neither Update nor Recovery.
 
 Code: `updates.js`, `update_status.js`, `update_announcement.js`, `update_letter_view.js`, `update_impact.py`, `gateway/update_progress.py`, `update_generation_facts.py`, `git_observation.py`.

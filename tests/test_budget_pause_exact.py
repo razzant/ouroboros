@@ -323,7 +323,7 @@ def test_pending_review_attempt_blocks_release_then_pauses_once_it_settles(tmp_p
     _quiet_external(monkeypatch, budget_pause)
     holds = []
     monkeypatch.setattr(budget_pause, "_publish_hold", lambda _c, row: holds.append(row))
-    open_attempt = rc.ActiveReviewAttempt(key="k", operation_id="op-open", wave_key="task_acceptance|busy-1|r")
+    open_attempt = rc.ActiveReviewAttempt(key="k", operation_id="op-open", recovery_binding={"task_id": "busy-1"})
     with rc._ACTIVE_LOCK:
         rc._ACTIVE["busy-k"] = open_attempt
     # The attempt settles through its OWN custody path after the first hold.
@@ -542,10 +542,10 @@ def test_light_extraction_is_not_dispatched_under_the_fence(monkeypatch):
 def test_local_review_drain_lists_unsettled_attempts_without_settling_them():
     from ouroboros import budget_pause, review_custody as rc
 
-    settled = rc.ActiveReviewAttempt(key="triad|t9|r", operation_id="op-settled", wave_key="task_acceptance|t9|r")
+    settled = rc.ActiveReviewAttempt(key="k1", operation_id="op-settled", recovery_binding={"task_id": "t9"})
     settled.event.set()
-    open_attempt = rc.ActiveReviewAttempt(key="triad|t9|r2", operation_id="op-open", wave_key="task_acceptance|t9|r2")
-    foreign = rc.ActiveReviewAttempt(key="triad|other|r", operation_id="op-foreign", wave_key="task_acceptance|other|r")
+    open_attempt = rc.ActiveReviewAttempt(key="k2", operation_id="op-open", recovery_binding={"task_id": "t9"})
+    foreign = rc.ActiveReviewAttempt(key="k3", operation_id="op-foreign", recovery_binding={"task_id": "other"})
     with rc._ACTIVE_LOCK:
         rc._ACTIVE.update({"k1": settled, "k2": open_attempt, "k3": foreign})
     try:
@@ -576,7 +576,7 @@ def test_detached_drain_spares_only_a_reviewer_its_live_registry_names(monkeypat
         return op
 
     attempts = {name: rc.ActiveReviewAttempt(key=f"change|t8|{name}", operation_id=f"op-{name}",
-                                             wave_key=f"change|t8|{name}", operation=op)
+                                             recovery_binding={"task_id": "t8"}, operation=op)
                 for name, op in {"live": operation("live"), "attached": operation("attached", detached=False),
                                  "closed": operation("closed", closed=True),
                                  "unregistered": operation("unregistered", registered=False)}.items()}

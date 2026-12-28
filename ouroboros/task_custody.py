@@ -483,11 +483,13 @@ def capture_unread_mail(root: Any, task_id: str) -> Optional[Dict[str, Any]]:
     return merge_unread_mail({"rows": rows, "read_complete": complete, "captured_at": utc_now_iso()})
 
 
-def _unread_mail_line(entry: Dict[str, Any], *, preview_chars: int, default_source: str, program: bool) -> str:
+def _unread_mail_line(entry: Dict[str, Any], *, preview_chars: int, program: bool) -> str:
     """An automatic unread-mail notice is not an exact source reader."""
     from ouroboros.dialogue_provenance import author_words, declared_author, late_program_locator
+    from ouroboros.presence_message_facts import forwarded_by
 
-    source = str(entry.get("source_task_id") or default_source)
+    theirs = (entry.get("kind") or "owner_text") in OWNER_MAIL_KINDS
+    source = str(entry.get("source_task_id") or (f"{forwarded_by(entry)}owner" if theirs else "not recorded"))
     if program:
         note = entry["agent_note"] if isinstance(entry.get("agent_note"), dict) else {}
         address = str(note.get("row_address") or "").strip()
@@ -515,9 +517,7 @@ def unread_mail_notice(custody: Any, *, preview_chars: int = 300, limit: int = 1
         except (TypeError, ValueError):
             entry = {}
         entry = entry if isinstance(entry, dict) else {}
-        default_source = "owner" if (entry.get("kind") or "owner_text") in OWNER_MAIL_KINDS else "not recorded"
-        shown.append(_unread_mail_line(entry, preview_chars=preview_chars, default_source=default_source,
-                                       program=entry.get("provenance") == PROVENANCE_AGENT_NOTE))
+        shown.append(_unread_mail_line(entry, preview_chars=preview_chars, program=entry.get("provenance") == PROVENANCE_AGENT_NOTE))
     more = held["total"] - len(shown)
     return (f"[UNREAD_MAILBOX] {held['total']} message(s) written to this task's mailbox were never read by "
             "its model" + ("" if held["read_complete"] else " (the last mailbox read was incomplete)") + ":\n"

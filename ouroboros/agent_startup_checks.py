@@ -179,6 +179,9 @@ def _automatic_predecessor_authority_projection(
     from ouroboros.contracts.task_contract import bounded_continuation_envelope
 
     authority = task_result_authority_projection(row, drive_root=drive_root)
+    opening = ((row.get("metadata") or {}).get("origin_message_snapshot") or {}).get("input") or {}
+    if opening.get("source") == "owner_forward" and authority.get("origin_message_text"):
+        authority["origin_message_text"] = opening["content"]  # the brief says whose words opened that work
     if isinstance(authority.get("plan_review_state"), dict):
         from ouroboros.task_results import plan_review_authority_core
 
@@ -666,6 +669,22 @@ def _commands_of(pids: list[int]) -> dict[int, str]:
     return {pid: commands[pid] if pid in commands else process_command(pid) for pid in pids}
 
 
+def _ledgered_pids(drive_root: pathlib.Path) -> set[int]:
+    """Every pid the custody ledger names, as far as it reads."""
+    pids: set[int] = set()
+    try:
+        for line in (drive_root / "state" / "process_ledger.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(row.get("pid"), int):
+                pids.add(int(row["pid"]))
+    except Exception:
+        pass
+    return pids
+
+
 def check_stray_server_processes(env: Any) -> Tuple[Dict[str, Any], int]:
     """Report ouroboros-server processes that belong to NO current install (v6.70.0).
 
@@ -713,16 +732,7 @@ def check_stray_server_processes(env: Any) -> Tuple[Dict[str, Any], int]:
                     known.add(int(record[key]))
         except Exception:
             pass
-        try:
-            for line in (drive_root / "state" / "process_ledger.jsonl").read_text(encoding="utf-8").splitlines():
-                try:
-                    row = _json.loads(line)
-                except Exception:
-                    continue
-                if isinstance(row.get("pid"), int):
-                    known.add(int(row["pid"]))
-        except Exception:
-            pass
+        known |= _ledgered_pids(drive_root)
         server_shape = _re.compile(
             r"(ouroboros(\.cli)?\s+server|ouroboros/(repo/)?server\.py|-m\s+ouroboros\.cli\s+server)",
             _re.IGNORECASE,
@@ -785,6 +795,9 @@ def check_stray_server_processes(env: Any) -> Tuple[Dict[str, Any], int]:
                          if _names_our_server(command or "", same_install_paths)
                          else "foreign")
             stray.append({"pid": pid, "command": command[:160], "scope": scope})
+        if stray:  # a worker of ours enters the ledger and then leaves this group: one that did both meanwhile is no stray
+            entered = _ledgered_pids(drive_root)
+            stray = [row for row in stray if row["pid"] not in entered]
         if stray:
             log.warning("Stray ouroboros server process(es) outside this install: %s", stray)
             return {"status": "stray_processes", "processes": stray}, 1
@@ -921,14 +934,12 @@ def _reconcile_review_attempts_on_startup(env: Any) -> Dict[str, Any]:
 
 
 def _record_pending_owner_report(campaign: Dict[str, Any], tx: Dict[str, Any]) -> None:
-    """Stage the WS-13.5 owner absorb/abandon report ON THE CAMPAIGN for the
-    server to deliver.
+    """Stage the WS-13.5 owner absorb/abandon report ON THE CAMPAIGN for the server to deliver.
 
-    verify_restart runs in the WORKER process, where the message bus is not
-    init()'d (init happens only in server.py), so send_with_budget cannot reach
-    the owner from here. Instead we persist a ``pending_owner_report`` into the
-    campaign; the supervisor (server process, bus live) drains and delivers it
-    via enqueue_evolution_task_if_needed. Caller must persist the campaign.
+    verify_restart runs in the WORKER process, where the message bus is not init()'d (init happens only in
+    server.py), so send_with_budget cannot reach the owner from here. The supervisor (server process, bus live)
+    drains and delivers ``pending_owner_report`` via enqueue_evolution_task_if_needed. Caller must persist the
+    campaign.
     """
     outcome = str(tx.get("cycle_outcome") or "")
     if outcome not in ("absorbed", "abandoned"):
@@ -938,6 +949,7 @@ def _record_pending_owner_report(campaign: Dict[str, Any], tx: Dict[str, Any]) -
         "cycle_outcome": outcome,
         "commit_sha": str(tx.get("commit_sha") or "").strip(),
         "abandoned_reason": str(tx.get("abandoned_reason") or ""),
+        **{key: tx[key] for key in ("objective", "objective_fp") if tx.get(key)},  # the cycle's own, not a later one
     }
 
 

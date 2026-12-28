@@ -85,6 +85,27 @@ def standard_retry_sink(sink):
         _STANDARD_RETRY_SINK.reset(token)
 
 
+# The tier repair a refused, unsent Max was authorized for: the exact request (``processing_replacement_key``) it may go in.
+PROCESSING_REPLACEMENT: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
+    "claudexor_processing_replacement", default=None)
+
+
+def processing_replacement_key(target: dict, payload: dict, role: str) -> tuple:
+    account = payload["account"]
+    return (target.get("connection") or "", payload["source"], payload["model"], role,
+            account["mode"], account.get("profileId"), target.get("processing_preference"))
+
+
+@contextlib.contextmanager
+def replacing_processing_repair(key: tuple | None):
+    """An unsent Max's authorized tier repair may go in its own Low replacement, not a later retry or role."""
+    token = PROCESSING_REPLACEMENT.set(key)
+    try:
+        yield
+    finally:
+        PROCESSING_REPLACEMENT.reset(token)
+
+
 def _http_answer(response: Any) -> bool | None:
     """Whether ``response`` is a real HTTP answer (an SDK's ``httpx`` or a lane's ``requests`` response with a valid
     status); None when it is no such response at all: a ``status_code`` without a response is not one."""
@@ -219,12 +240,6 @@ def _connect_phase_types() -> tuple:
     except Exception:  # pragma: no cover - httpx ships with the runtime
         return ()
     return tuple(getattr(httpx, name) for name in CONNECT_PHASE)
-
-
-def connect_phase_failure(exc: BaseException) -> str:
-    """The httpx error type that kept ``exc``'s own request from leaving, or ''. Only its direct explicit cause
-    counts: a connect failure further down the chain belongs to another leg and says nothing about this one."""
-    return type(exc.__cause__).__name__ if isinstance(exc.__cause__, _connect_phase_types()) else ""
 
 
 def is_pre_dispatch_transport_failure(exc: BaseException) -> bool:
@@ -416,29 +431,29 @@ def quiet_stream_verdict(capture: Any, error: BaseException | None) -> bool:
                 and not (getattr(error, "receiver_abandoned", False) or getattr(error, "explicit_timeout", False)))
 
 
-def _requests_protocol_death(exc: BaseException) -> Any:
-    """The innermost typed death inside a requests body-disconnect wrapper, or None.
+def _requests_transport_cause(exc: BaseException) -> Any:
+    """The innermost typed transport failure inside a requests wrapper, or None.
 
-    Both of requests' wrappers for a socket that died mid-request count, because
-    the Anthropic-native lane's non-streaming ``requests.post`` reads the body
-    inside the call: the ``ConnectionError`` raised while the request is in
-    flight, and the ``ChunkedEncodingError`` ``Response.iter_content`` raises
-    when urllib3 signals a ``ProtocolError`` while the BODY is being read.
+    The Anthropic-native lane reads its body through requests, plain or streamed.
+    The wrapper is ``ConnectionError`` while the request is in flight and when the
+    body falls silent (``ReadTimeoutError``), and ``ChunkedEncodingError`` when
+    urllib3 signals a ``ProtocolError`` while the BODY is being read.
     ``ChunkedEncodingError`` does NOT subclass ``ConnectionError`` (its MRO goes
     straight to ``RequestException``), so it has to be named here; it can only
     carry a body-read failure, so include it in diagnostic cause reporting.
 
-    requests wraps the urllib3 ``ProtocolError`` (whose own args carry the
-    ``RemoteDisconnected``) as the wrapper's first argument, and urllib3 keeps a
-    wrapped failure as ``reason`` on ``MaxRetryError`` — none of it is on
-    ``__cause__``. The deepest match wins so the durable cause type is the most
-    specific fact (``RemoteDisconnected`` over ``ProtocolError``). A
+    requests keeps the urllib3 error as the wrapper's first argument, urllib3
+    keeps the socket's own error in the args of its ``ProtocolError`` and a
+    wrapped failure as ``reason`` on ``MaxRetryError``; none of it is on the
+    wrapper's ``__cause__``, and ``__context__`` may be an earlier failure
+    already recovered from, so it is never read. The deepest match wins, so the
+    durable cause type is the most specific fact (``ConnectionResetError`` over
+    ``ProtocolError``, which alone may also mean malformed framing). A
     proxy-tunnel failure (a requests or urllib3 ``ProxyError`` anywhere on the
     walk) is not diagnosed as a lost provider response: the tunnel failed.
     The returned cause is evidence for reporting, not a decision to send again.
     """
     try:
-        import http.client
         import requests
         import urllib3
     except Exception:  # pragma: no cover - optional transport dependency
@@ -449,13 +464,16 @@ def _requests_protocol_death(exc: BaseException) -> Any:
         exc, (requests.exceptions.Timeout, requests.exceptions.ProxyError),
     ):
         return None
+    # ``http.client.RemoteDisconnected`` is a ``ConnectionResetError``.
+    typed = (urllib3.exceptions.ProtocolError, urllib3.exceptions.ReadTimeoutError,
+             ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
     found = None
     pending = list(getattr(exc, "args", ()))
     while pending:
         value = pending.pop(0)
         if isinstance(value, (urllib3.exceptions.ProxyError, requests.exceptions.ProxyError)):
             return None
-        if isinstance(value, (urllib3.exceptions.ProtocolError, http.client.RemoteDisconnected)):
+        if isinstance(value, typed):
             found = value
         if isinstance(value, BaseException):
             pending.extend((*getattr(value, "args", ()), getattr(value, "reason", None)))
@@ -839,10 +857,10 @@ def attempt_custody_event_fields(error: BaseException) -> dict:
     current: Any = error
     while isinstance(current, BaseException) and id(current) not in seen:
         seen.add(id(current))
-        death = _requests_protocol_death(current)
+        cause = _requests_transport_cause(current)
         module = type(current).__module__ or ""
-        if death is not None:
-            fields["transport_cause_type"] = type(death).__name__
+        if cause is not None:
+            fields["transport_cause_type"] = type(cause).__name__
             break
         if current is not error and (module.split(".")[0] in (
             "httpx", "httpcore", "requests", "urllib3", "ssl", "socket", "anyio",

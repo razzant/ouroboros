@@ -30,7 +30,7 @@ My human may choose Nano, for a small local model or for economy. The records th
 
 Running work usually goes to the rescue Nano only if even a fresh start of it in Low would not fit; work that has merely grown long gives up its older rows instead. My human usually gets one line that says why.
 
-A start that does not fit even in Nano sends nothing and ends with the reason `context_capacity`; a wake by my own clock, and a start in a Nano my human chose, may first try a shorter form of their input. The notice gives the size needed, the size accepted and what would change it. In an outside chat I say nothing about it: a text turn is kept as one whose outcome is unknown, so it is neither answered twice nor counted as answered, and the sizes reach my human with the result of the task.
+A start that does not fit even in Nano sends nothing and ends with the reason `context_capacity`; a wake by my own clock, and a start in a Nano my human chose, may first try a shorter form of their input. The notice gives the size needed, the size accepted and what would change it. In an outside chat I say nothing about it: a text turn is kept as one whose outcome is unknown, so it is neither answered twice nor counted as answered; only for a voice call does the result of the task give my human the sizes.
 
 Code: `window_learning.py` (into Nano and out of it), `context_input_selection.py` (the shorter input), `presence_recovery.py` (the turn kept without an answer).
 
@@ -40,15 +40,15 @@ A focus that the window moved to Low does not return to Max on its own, with one
 
 As a rule my next request decides the ask, once. The full view of Max is sent if it fits a window that is known for exactly this provider, model, account and address, because another account may have a smaller one. If not, the request goes out in Low, my fold stays, a line says why, and I may ask again. Through Claudexor only Codex proves which account answers, so on Claude Code a focus stays in Low.
 
-If the reply to such a request is lost on its way through Claudexor, the request may already be running and costing money. Until the host knows, the focus sends nothing else, and Low is sent instead only when it is proven that nothing started. If the request carried approval to spend account credit, the host only looks it up and does not send it again (§6.2 "Caller-owned subscription model calls").
+If the reply to such a request is lost on its way through Claudexor, the request may already be running and costing money. Until the host knows, or can no longer find out, the focus sends nothing else, and Low is sent instead only when it is proven that nothing started. If the request carried approval to spend account credit, the host only looks it up and does not send it again (§6.2 "Caller-owned subscription model calls").
 
 Code: `tools/compact_context.py` (the ask), `loop_routes.py` (the decision), `primary_route_observation.py` (the view kept for a return).
 
 ### What stands in view at a start
 
-**The Body Map** rides in my requests in every mode and every kind of work. It holds the introduction of this book, the title and opening of each chapter and the Reference Atlas, and it names the chapters of DEVELOPMENT. Counts, line numbers and versions stay out of it, because each release or edit inside a chapter would then change its bytes and cost the provider's cache. The whole manuals do not ride along, because with them Max would not open on common windows. If a single chapter of this book cannot be read, or has no opening paragraph under its title, there is no Map at all: a line names the chapter, and four addresses stand in its place.
+**The Body Map** rides in my requests in every mode and every kind of work. It holds the introduction of this book, the title and opening of each chapter and the Reference Atlas, and it names the chapters of DEVELOPMENT. Counts, line numbers and versions stay out of it, because each release or edit would then change its bytes and cost the provider's cache. The whole manuals do not ride along, because with them Max would not open on common windows. If a single chapter of this book cannot be read, or has no opening paragraph under its title, there is no Map at all: a line names the chapter, and four addresses stand in its place.
 
-**The Development handbook** is shown whole in a task that was started with `context_requires_development=true`. A Continue keeps this; helpers, follow-ups and schedules do not inherit it. Neither my memory nor my history is shortened for its sake. If the window cannot hold it even after DESIGN and, below Max, the Map have given way, the task ends with `context_capacity`, and the notice names the ways out; a focus that has already begun in Max first goes on in Low. If the handbook cannot be read, the task ends before its first request with `required_reference_unavailable`, because no part of a book stands in for the whole.
+**The Development handbook** is shown whole in a task that was started with `context_requires_development=true`. A Continue keeps this; helpers, follow-ups and schedules do not inherit it. Neither my memory nor my history is shortened for its sake. If the window cannot hold it even after DESIGN and, in Low, the Map have given way, the task ends with `context_capacity`, and the notice names the ways out; a focus that has already begun in Max first goes on in Low. If the handbook cannot be read, the task ends before its first request with `required_reference_unavailable`, because no part of a book stands in for the whole.
 
 **DESIGN** is shown in all my work that has no outside folder, because any chat may turn to my interface: the section "Design bible" whole, the rest as headings. Work in a folder known to be someone else's has only the address in the Map, unless it was started with `context_requires_self_body_docs=true`.
 
@@ -65,19 +65,21 @@ The order goes from what the host can write again to what my human said. Each st
 3. The Body Map becomes titles and addresses, but never in Max: there DESIGN yields first, and then the focus starts in Low.
 4. DESIGN becomes headings.
 5. The news from elsewhere since my human's previous message becomes shorter.
-6. My memory steps down below my tellings, and my human's open words in other conversations become one line each with an address.
+6. My memory steps down below my tellings, and my human's open words in other conversations become one line each with their first words and an address, where the room does not bring them back whole (§6.11).
 7. My map of the world, then the indexes of knowledge and the registry of sources, then the notes I hold open become headings, outlines and the summaries I wrote.
 8. Usually last, and only when the window itself cannot hold them: my human's words in this room that no telling covers.
+
+In a small window, one that would bind the start before Low's target could, the texts of my tools give way before step 6: while my memory does not fit even in my shortest tellings, the tools outside Nano's set and my human's pins stand in `## Connections`, in the end as names, and one call opens a full description. Wider windows keep every text.
 
 A target moves fewer steps than the window. Low's target moves only the first two, and it spares my memory of this room and all words of my human. The target of a chosen Nano also moves steps 3, 4 and 6 and does not spare this room, but it too leaves the words of step 8 alone.
 
 The short form of a host section keeps what I must not miss, such as what I may do, the budget, unfinished reviews, my human's advice on each helper and the reason why a skill cannot run. The exact full text is saved first, and if saving fails, the section stays whole. A Map that was reduced stays so in this focus, even if space becomes free, as a rule until Max is given back; the next focus begins again with the whole Map.
 
-Code: `memory_floor.py` (the order), `section_floor.py` (saving and shortening), `held_notes.py`; the short forms in `context_sections.py`, `subagent_runtime.py`, `work_stop_view.py`, `update_qualification.py`, `return_facts.py` (news).
+Code: `memory_floor.py` (the order), `start_frames.py` (the texts of the tools), `section_floor.py` (saving and shortening), `held_notes.py`; the short forms in `context_sections.py`, `subagent_runtime.py`, `work_stop_view.py`, `update_qualification.py`, `return_facts.py` (news).
 
 ### What I owe, and my tools
 
-The section `## Health Invariants` shows what was wrong or still owed when the focus started, and it is not renewed. It names delegated runs whose result this task has not read or whose patch waits for a decision. A run that was told to stop and may still be alive is marked CRITICAL, whoever started it. Seeing a run there gives no right to accept it: while the task that started it is alive, only that task, or its confirmed retry, decides the patch. After that any live top-level task of mine may reject it, or apply it to its original target if it may write there (§6.3).
+The section `## Health Invariants` shows what was wrong or still owed when the focus started, and it is not renewed. It names delegated runs whose result this task has not read or whose patch waits for a decision. A run whose stop failed or cannot be confirmed is marked CRITICAL, whoever started it. Seeing a run there gives no right to accept it: while the task that started it is alive, only that task, or its confirmed retry, decides the patch. After that any live top-level task of mine may reject it, or apply it to its original target if it may write there (§6.3).
 
 The list of tool definitions normally stays the same through a text task, because a change would lose the provider's cache. It is chosen again when the task enters or leaves Nano, when the limit of a model leaves out definitions or lets them back, and when the task comes back after its process ended. Then a permission that was withdrawn meanwhile does not come back. I may still call a tool whose definition is not loaded. Every helper may use `compact_context`, whatever its rights, so that it can fold a full window instead of ending.
 
@@ -99,7 +101,7 @@ Code: `context.py` (the sources), `context_fit.py`, `context_measurement.py`, `c
 
 The finished request is compared with the window once more, and if it is too large by the forecast, the host as a rule makes space before it sends. The built-in model's own server counts exactly, so there a count replaces the forecast. Stop, a deadline, the budget or an earlier send whose outcome is unknown can forbid the new send like any other. A row `context_fit_refused` is the host's own finding, not a refusal by the provider. No forecast stops the forced final call of a task (§6.1 "When a provider or a limit ends the work"); its view may be fitted once more, down to Nano.
 
-A start whose fixed parts alone exceed the known window even in Nano is, as a rule, refused before my memory is read. The notice names a setting only if that setting was the limit and raising it can help. No setting here makes a provider's window larger.
+A start whose fixed parts alone exceed the known window even in Nano is, as a rule, refused before my memory is read. The notice names a setting only if that setting was the limit and raising it can help. No setting here makes a cloud provider's window larger.
 
 Code: `context_start_bound.py` (the early refusal), `context_start_advice.py` (the window a Retry needs), `context_view_facts.py`.
 
@@ -113,7 +115,7 @@ The host makes space in one order, whether it foresaw the problem or the provide
 
 After a further refusal, or at once if the first pass saved nothing, the second pass shortens the Map if it is still whole, then takes results I have not been shown yet and the rest of my memory. A row stands in place of the removed results and names the calls that read the originals.
 
-**A result whose form I chose goes last, and as a rule not on a forecast**, because an estimate can be too high, and I would pay to read the same page again. If only such results are left, the request is normally sent once as it is. The host does not do this on an OpenAI-compatible server other than Ollama that was never seen to refuse a size, because such a server might cut my history without saying so.
+**A result whose form I chose goes last, and as a rule not on a forecast**, because an estimate can be too high, and I would pay to read the same page again. After a refusal by the provider, those I have already seen go with the other results. If only such results are left, the request is normally sent once as it is. The host does not do this on an OpenAI-compatible server other than Ollama that was never seen to refuse a size, because such a server might cut my history without saying so.
 
 **What a refusal teaches.** A limit that the provider states in tokens becomes, as a rule, the window of this route for up to 24 hours. A refusal without a number proves no window. It can confirm that a stated window counts the reply too; otherwise it leaves at most a guess at the limit, which ends after 24 hours or when a larger request is accepted.
 
@@ -129,9 +131,9 @@ If none of them answers, the task goes on in a fresh view from which whole rows 
 
 If no cut would let the next request pass, the task as a rule ends and names its largest parts. The reason is `context_overflow` if the host's forecast refused last, `llm_api_error` if the provider did, and `context_capacity` if only a required handbook is in the way. My human may press Continue on a root task, and the new task starts with the window learned meanwhile.
 
-A voice call goes through the same steps when a connection is opened fresh. If the opening still does not fit, the call does not start, or ends, with one System notice that gives the numbers (§13.1 "Keeping a call alive"). If the voice engine accepts the opening and then refuses the input, nothing is cut or sent again, because this does not prove that the size was the cause.
+A voice call goes through the same steps, on its own model, when a connection is opened fresh. If the opening still does not fit, the call does not start, or ends if no open connection can carry it, with one System notice that gives the numbers (§13.1 "Keeping a call alive"). If the voice engine accepts the opening and then refuses the input, nothing is cut or sent again, because size may not be the cause.
 
-`events.jsonl` records each step. In a `context_reclaim` row only the `status` `applied` says that something was removed; `context_view_renewed` marks a fresh view or a cut.
+`events.jsonl` records each step of text work, `conversation-wire.jsonl` those of a call. In a `context_reclaim` row only the `status` `applied` says that something was removed; `context_view_renewed` marks a fresh view or a cut.
 
 Code: `context_renewal.py` (the fresh view and the cut), `review_resident_rows.py` (a finished review), `realtime_setup.py` (a call).
 
@@ -139,12 +141,12 @@ Code: `context_renewal.py` (the fresh view and the cut), `review_resident_rows.p
 
 When the tools of a turn have finished, their results are fitted together. A result whose form I chose, for example by `offset` and `limit`, arrives as I asked for it, unless it alone is larger than the window can take. As a rule the others share one eighth of the window or of my human's target, whichever is smaller, so that one large output cannot use up the space of the work. They arrive whole if no window or target is known, and in a live call while they fit into the open connection. A cut result says which part it shows and how to read the rest, or that it cannot be read.
 
-**An interruption.** In a text task a Pause, a spending limit and a Wrap up keep every result already returned, while Stop and a passed deadline end a running batch before its results enter my view. A live call first writes down what was returned and then ends. Panic never waits (§9). A call that had begun keeps a record in `tools.jsonl`, `interrupted` or `host_error`, because its effect may have happened. So before I repeat it I check what it did, for example whether the mail was sent. A call that was never reached says `not_started`.
+**An interruption.** In a text task a Pause, a spending limit and a Wrap up keep every result already returned, while Stop and a passed deadline end a running batch before its results enter my view. A live call first writes down what was returned and then ends. Panic never waits (§9). A call that had begun keeps a record in `tools.jsonl`, `interrupted` or `host_error`, because its effect may have happened. So before I repeat it I check what it did, for example whether the mail was sent. A call that was never reached has no record there; its answer says `not_started`.
 
 The host stamps each result with the digest of its text. Code that rewrites the text must stamp it again; otherwise the outcome of the call reads as unknown.
 
 The answer of a delegated run counts as read only when the task that started it, or its recognised successor, has been shown all of it; a preview never counts.
 
-Pictures leave the view several at a time, because removing one in every round would lose the provider's cache each time. How many may stay is in §6.14 "Vision and local image evidence".
+Pictures leave the view several at a time, because removing one in every round would lose the provider's cache each time. `context_images.py` sets how many may stay in each mode.
 
 Code: `tool_result_delivery.py`, `loop.py` (the rows of the next request), `tool_capabilities.py` (what counts as a choice), `tool_result_record.py` (the stamp), `delegate_output.py` (what counts as read), `context_images.py`, `vision_image_limits.py`.

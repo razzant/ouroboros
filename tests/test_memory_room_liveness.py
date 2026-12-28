@@ -593,7 +593,7 @@ def test_one_row_several_rooms_hold_is_whole_once_and_my_humans_copy_keeps_its_f
     assert second and all(words in word["line"] and not word.get("again") for word in second)
     steps = {step: [ident for ident, *_ in elements] for step, elements in conversations.floor_steps(
         snapshot.conversations).items()}
-    assert f"1:{address}" in steps["F7"] and f"{alpha}:{address}" not in steps["F7"]
+    assert f"bare:1:{address}" in steps["F7"] and not any(ident.endswith(f"{alpha}:{address}") for ident in steps["F7"])
     assert f"{alpha}:{address}" not in steps["F6w"] and f"1:{address}" not in steps["F6w"]
     assert copies[alpha]["line"] in conversations_text(snapshot.conversations, {"F6w": list(steps["F6w"])})
     assert set(memory_floor.owner_rows(snapshot)) & {f"1:{address}", f"{alpha}:{address}"} == {f"1:{address}"}
@@ -602,6 +602,6 @@ def test_one_row_several_rooms_hold_is_whole_once_and_my_humans_copy_keeps_its_f
                  {"F6w": list(steps["F6w"]), "F6g": keys}):  # the group holding it lined, every group, the count
         shown = conversations_text(snapshot.conversations, gone)
         assert shown.count(f"{words}") == 1 + len(second), gone  # once, besides the other row's own copies
-    folded = conversations_text(snapshot.conversations, {"F7": [f"1:{address}"]})
+    folded = conversations_text(snapshot.conversations, {"F7": [f"bare:1:{address}"]})
     assert folded.count(words) == len(second)  # F7 alone turns it into its address
     assert f"[{copies['1']['mark']}] ({len(words)} chars)" in folded

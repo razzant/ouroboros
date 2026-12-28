@@ -9,7 +9,7 @@ into an exact set before the publication lock, in this order:
 2. *The read floor, for every author* (``memory_coverage.sort_rows``, ``knows``, over ``memory_reading``'s record):
    a row or record is taken when its author was shown it whole or read it; the author's own work's rows and the
    opening that work was delivered are its own; a finished work's task rows and established replies are taken
-   through that work's gist when the gist was carried whole, and the host's facts of a finished work with its end;
+   through that work's gist when the gist was carried whole, and the host's facts of a finished work, nobody's words, with its end;
    both are recorded as such (``over.through_gist``), never as rows read. A delegated author takes no row of running
    work. What is not taken is left where it stood and named with its exact reader (``over.left``); only when nothing at all is taken is the write refused.
 3. *My human's words* (``memory_coverage.owner_words``): a telling over them alone stands beside them. ``told`` without
@@ -109,9 +109,9 @@ def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken:
            held: List[Mapping[str, Any]], notes: Iterable[str], ends: Mapping[str, int]) -> Dict[str, Any]:
     """Facts of what was taken, read from the rows and records the write read; no verdict. ``mark_ids``: the marks it
     meets (``marks_on``), an offer's taken with it included. ``by_author`` counts
-    every speaker class; ``last_human`` the rooms whose last row taken is my human's by the owner-speech rule."""
+    every speaker class; ``last_human`` the rooms whose last row taken is my human's, their words or a forward to me."""
     classes = [(room, entry, (author := row_class(entry[1], pos=entry[2], **lineage)["author"]).get("kind"),
-                owner_speech(entry[1], author)) for room, entry in taken]
+                owner_speech(entry[1], author, forwards=True)) for room, entry in taken]
     shas, ids = {entry[0]["row_sha256"] for _room, entry in taken}, {str(found["id"]) for found in held}
     last = {room: (entry[2], owner) for room, entry, _kind, owner in sorted(classes, key=lambda each: each[1][2])}
     waiting = [room for room, (pos, owner) in sorted(last.items())

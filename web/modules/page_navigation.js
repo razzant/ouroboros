@@ -60,7 +60,8 @@ export function createPageNavigation({ layers, capture, canLeave, land = () => {
             }
             if (continues) continues.layer = id;
             commit();
-            if (!map && origin.key !== key && !row && !resume) land();
+            // A Project's room lands by itself, and Main, the page still active beside it, is not where the jump led.
+            if (!map && origin.key !== key && !row && !resume && !key.startsWith('project:')) land();
         });
         skipped?.release?.();
         if (through && !id) origin.release?.();  // it came back where the first was pressed: nothing to return to

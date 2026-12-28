@@ -7,7 +7,7 @@ import itertools
 import json
 
 from tests._bound_registration import ROOT, BoundRegistry, binding, owner_facts
-from ouroboros import delegate_custody as custody
+from ouroboros import delegate_collection, delegate_custody as custody
 from ouroboros import delegate_custody_current as current
 from ouroboros import delegate_registration_policy as policy
 from ouroboros.delegate_custody_reconcile import retire_registrations
@@ -49,6 +49,7 @@ def test_last_shared_project_sibling_retires_once_in_every_settlement_order(tmp_
         for run_id in order:
             row = custody.replay(root)[run_id]
             custody.settle_run(root, gateway, row, {"summary": {"state": "succeeded"}})
+            delegate_collection.collect_terminal(root, run_id, gateway=gateway)
 
         assert gateway.removals == [], order
         custody.retire_settled_registrations(root, gateway, live_task_ids=set())
@@ -260,13 +261,16 @@ def test_only_a_recognized_conflict_clears_the_mark_any_other_answer_repeats_the
         custody.retire_settled_registrations(root, gateway, live_task_ids=set())
         assert gateway.removals == ["prj-kept"]
         assert _of(root, custody.PROJECT_RETIRED) == []
-        [row] = _of(root, custody.PROJECT_RETIRE_FAILED)
-        assert row["code"] == str(getattr(exc, "code", "") or "")
-        assert row["status"] == int(getattr(exc, "status_code", 0) or 0)
-        assert str(exc) in row["reason"], "the daemon's text still rides the row"
+        definite = index == 0  # work in the folder is an ordinary answer: no failure row
+        failed = _of(root, custody.PROJECT_RETIRE_FAILED)
+        assert len(failed) == (0 if definite else 1)
+        for row in failed:
+            assert row["code"] == str(getattr(exc, "code", "") or "")
+            assert row["status"] == int(getattr(exc, "status_code", 0) or 0)
+            assert str(exc) in row["reason"], "the daemon's text still rides the row"
         custody._CUSTODY.clear()
         assert [c.run_id for c in custody.owned_project_registrations(root)] == ["run-a"]
-        definite = row["code"] == "project_has_active_run"  # anything else may have been applied: still marked
+        # Anything else may have been applied: still marked.
         assert current.removal_status(root, "prj-kept", policy.engine_facts(gateway))[0] == ("" if definite else "custody")
         gateway.exc = None
         custody.retire_settled_registrations(root, gateway, live_task_ids=set())

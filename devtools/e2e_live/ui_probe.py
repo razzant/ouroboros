@@ -17,6 +17,7 @@ from __future__ import annotations
 import pathlib
 from typing import Any, Callable
 
+REPO = pathlib.Path(__file__).resolve().parents[2]
 UI_METHODS = ("open", "goto", "color_scheme", "computed_property", "send_chat", "screenshot", "rebind", "close")
 SCREENSHOT_SETTLE_MS = 10_000
 
@@ -33,9 +34,19 @@ class UIProbe:
     def open(self) -> "UIProbe":
         from playwright.sync_api import sync_playwright
 
+        # Read the core's guard as a file: importing browser.py can set PLAYWRIGHT_BROWSERS_PATH.
+        quiet = (REPO / "ouroboros/tools/browser_quiet.js").read_text(encoding="utf-8").strip()
+        if not quiet:
+            raise RuntimeError("Empty browser_quiet.js")
         self._pw = sync_playwright().start()
-        self._browser = self._pw.chromium.launch(headless=True)
-        self.page = self._browser.new_page(viewport={"width": 1280, "height": 900})
+        try:
+            self._browser = self._pw.chromium.launch(headless=True, args=["--disable-audio-output", "--mute-audio"])
+            context = self._browser.new_context(viewport={"width": 1280, "height": 900})
+            context.add_init_script(f'{quiet}("chromium")')
+            self.page = context.new_page()
+        except Exception:
+            self.close()
+            raise
         return self
 
     def rebind(self, base_url: str) -> None:

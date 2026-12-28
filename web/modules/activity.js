@@ -1,7 +1,7 @@
 // Activity: scheduled, running and queued work, background consciousness and services kept running.
 // Controls use existing APIs; each schedule button names its audited action.
 
-import { fetchJson, isStoreMigrating, readStateJson } from './api_client.js';
+import { fetchJson, isStoreMigrating, readStateJson, withinRequestLifetime } from './api_client.js';
 import { setInlineStatus } from './ui_helpers.js';
 import { bindOptionPress } from './ui_interactions.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
@@ -12,7 +12,7 @@ import { taskCancelPending } from './log_events.js';
 import { waitingModel } from './project_activity.js';
 import {
     confirmedHelperAttemptInQueue, confirmedPausedHelperAttempt, deadlineExpiredState, indexCloseOffers, indexDeadlineExpired,
-    lineReason, memberState, openWorkControls, reasonText, resumeTargets, shownOutcome, workCloseOffer, workControls, workLine, workMenuActions,
+    lineReason, memberState, openWorkControls, reasonText, resumeTargets, returnsOn, shownOutcome, workCloseOffer, workControls, workLine, workMenuActions,
     workMenuTargetGuard, workOfEpisode, workRowView,
 } from './work_status.js';
 import { censusTaskFacts, censusTaskPhase, paintTaskPhase } from './task_phase_chip.js';
@@ -32,9 +32,13 @@ import { continuedRunName as runName, verifiedRunTitle } from './task_episodes.j
 import { patchMarkupRows } from './kept_rows.js';
 import { elapsedWords, queueClockWords, scheduleInstantHtml, scheduleTiming } from './activity_clock.js';
 import { isWatch, watchRow } from './activity_watch.js';
+import { nextRevisionOrder } from './chat_timeline_order.js';
+import { mayOmitWorks, whileWorking } from './state_snapshots.js';
 
 const esc = escapeHtml;
 const getJson = (url) => fetchJson(url, { cache: 'no-store' });
+// This view renders only the queue; queue_only skips the whole task-results scan server-side (v6.9x P2).
+const readQueue = () => withinRequestLifetime((signal) => fetchJson('/api/tasks?queue_only=1', { cache: 'no-store', signal }));
 const said = (text) => `<span data-i18n-skip>${esc(text)}</span>`;  // words a row already says in the owner's language
 const asWritten = (value) => `<span data-i18n-authored>${esc(value)}</span>`;  // a name, a reason, an address: never words of the page
 
@@ -447,7 +451,7 @@ export function keptStopToast(receipt, name) {
     }
 }
 
-export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
+export function initActivity({ mount, ws, openDashboardTab = null, stateSnapshots = null } = {}) {
     if (!mount) return { refresh: () => {} };
     const keptNotices = new Map();
     const sayKept = (id, message, tone) => {
@@ -489,6 +493,14 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         lastCloseOffers = indexCloseOffers(census);
         lastExpiredIds = indexDeadlineExpired(census);
     };
+    const acceptQueue = (data) => { lastQueue = Array.isArray(data?.queue?.running) && Array.isArray(data?.queue?.pending) ? data.queue : null; };
+    // The newest state at hand: a refresh reads its own, the page brings the others. By the order they were asked for in.
+    let newest = { data: null, dispatchOrder: 0 };
+    const newestState = (read = stateSnapshots?.latestSnapshot?.()) => {
+        if (read?.dispatchOrder > newest.dispatchOrder) newest = read;
+        return newest.data;
+    };
+    const rowsStand = () => Boolean(sections[0].content.querySelector('.activity-row'));
     // The state read the last refresh performed: the ONE accepted state. A Resume settles against this very
     // read — the same one its repaint draws from — never a second GET of its own.
     let stateRead = Promise.resolve(null);
@@ -567,8 +579,9 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const root = phases.has(ownId) || isRootTaskRow(t, ownId);
             const work = root ? ownWork : null;
             const budgetPaused = parked || resumable.has(ownId);
+            const returns = root && !expired && Boolean(returnsOn(shown));  // its tree's Pause keeps it from going on by itself
             const actions = work ? workMenuActions(workControls(work), { resume: true })
-                : taskControlActions({ budgetPaused: budgetPaused || expired, resume: resumable.has(ownId) && !expired, wholeTree: root });
+                : taskControlActions({ budgetPaused: budgetPaused || expired, resume: resumable.has(ownId) && !expired, wholeTree: root, returns });
             // A deadline that has passed leaves Resume, Hurry and Pause nothing to do: the set is the Stop the host
             // grants (a root's work control or census `cancelable`; for a helper outside the root-only census, its
             // own confirmed paused member joined to this exact child queue row by equal safe-integer attempt, never
@@ -578,7 +591,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const granted = work ? workControls(work).stop.length > 0
                 : root ? censusRow?.cancelable === true : helperAttempt !== null;
             const control = (expired && !granted) || (censusBehind && expiredIds.has(ownId)) ? ''
-                : `<button type="button" class="btn btn-sm btn-default" data-act="task-control" data-id="${id}"${budgetPaused || expired ? ' data-budget-paused="1"' : ''}${resumable.has(ownId) && !expired ? ' data-resume="1"' : ''}${root ? ' data-root="1"' : ''}${expired && helperAttempt !== null ? ` data-helper-expired-attempt="${helperAttempt}"` : ''}${work?.unbound_start ? ' data-unbound-start="1"' : ''} data-task-control-direct="1">${esc(taskControlTriggerLabel(actions))}</button>`;
+                : `<button type="button" class="btn btn-sm btn-default" data-act="task-control" data-id="${id}"${budgetPaused || expired ? ' data-budget-paused="1"' : ''}${resumable.has(ownId) && !expired ? ' data-resume="1"' : ''}${returns ? ' data-returns="1"' : ''}${root ? ' data-root="1"' : ''}${expired && helperAttempt !== null ? ` data-helper-expired-attempt="${helperAttempt}"` : ''}${work?.unbound_start ? ' data-unbound-start="1"' : ''} data-task-control-direct="1">${esc(taskControlTriggerLabel(actions))}</button>`;
             const nameId = `activity-name-${ownId}`;
             // The whole order is the record: it waits behind the row's Details (owner seed S2).
             const order = t._presence_turn ? '' : String(t.description || t.objective || t.text || '');
@@ -616,6 +629,8 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             }), ...tails.map((work) => ({ html: liveActivityRowHtml(null, Date.now(), phaseSlot, false, work),
                 rank: deadlineExpiredState(work) && work.activity !== 'working' ? RANKS.expired : (RANKS[work.activity] ?? RANKS.unknown) }))];
         if (!items.length) {
+            // Read past a closed socket or from a host that may leave works out, no rows are no proof that those on screen ended.
+            if (fresh && rowsStand() && (!census || mayOmitWorks(census) || ws?.isConnected?.() === false)) throw new Error('Works unknown');
             // An empty list needs BOTH completeness proofs: a complete census beside an incomplete work
             // projection (an unreadable delegated custody) can hide an ended task's unconfirmed helper
             // (#3428), so the unknown side says what is unknown — never "nothing".
@@ -700,10 +715,54 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         refitTaskControlMenu(section.root);
     };
 
+    // What comes or goes above the rows being read moves none of them (DESIGN principle 6). An engine's own hold on the
+    // reader's row fails where rows are size containers (`.ui-row`), so the box follows the row in view that moved least.
+    // A list at its top shows what came there.
+    const box = mount.firstElementChild;
+    function holdRows() {
+        if (!(box.scrollTop > 0)) return () => {};
+        const view = box.getBoundingClientRect();
+        const seen = [...box.querySelectorAll('.activity-row')].map((row) => [row, row.getBoundingClientRect()])
+            .filter(([, at]) => at.bottom > view.top && at.top < view.bottom);
+        return () => {
+            const [least = 0] = seen.filter(([row]) => row.getClientRects().length)
+                .map(([row, at]) => row.getBoundingClientRect().top - at.top).sort((a, b) => Math.abs(a) - Math.abs(b));
+            if (Math.abs(least) >= 1) box.scrollTop += least;
+        };
+    }
+
+    const paintSection = (index, outcome) => {
+        const section = sections[index], { root, status } = section, settle = holdRows();
+        root.removeAttribute('aria-busy');
+        try {
+            if ('reason' in outcome) throw outcome.reason;
+            section.fresh = true;
+            draw(index, outcome.value, true);
+            setInlineStatus(status, '');
+        } catch (error) {
+            // Last-known Background details may still help; an unread current switch provides no next action.
+            section.fresh = false;
+            if (index === 1) redraw(section, index);
+            if (isStoreMigrating(error)) {
+                setInlineStatus(status, 'Saved tasks are being upgraded…');
+                migrationTimer ??= setTimeout(refresh, 700);
+            } else {
+                setInlineStatus(status, section.drawn
+                    ? 'Could not refresh. Previously loaded values shown; current state is unknown. Reopen Activity to try again.'
+                    : 'Could not load. Current state is unknown. Reopen Activity to try again.', 'error');
+            }
+            // A pending task detail can open its menu before the translation overlay's next frame.
+            if (index === 0) translateNow(status);
+        } finally {
+            settle();
+            refitTaskControlMenu(root);
+        }
+    };
+
     async function refresh({ confirmedState } = {}) {
         if (destroyed) return;
         clearTimeout(migrationTimer); migrationTimer = null;
-        const revision = ++refreshRevision;
+        const revision = ++refreshRevision, order = nextRevisionOrder();
         // A refresh says nothing while it reads (aria-busy only): a line that came and went under each heading moved
         // every row below it (DESIGN principle 6). Only the first read and a failure speak.
         sections.forEach(({ root, status, drawn }) => {
@@ -712,19 +771,17 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         });
         // Share one read per endpoint. A Resume's queue and controls must not wait for schedules or kept services.
         stateRead = confirmedState ? Promise.resolve(confirmedState) : readStateJson();
-        // This view renders only the queue; queue_only skips the whole task-results scan server-side (v6.9x P2).
-        const queueRead = getJson('/api/tasks?queue_only=1');
+        const queueRead = readQueue();
         // Apply accepted queue/state immediately so work controls, the per-census Close index and expired-helper Stop
         // rechecks see changes at once and renderQueue reuses the already-indexed census.
-        queueRead.then((data) => {
-            if (!destroyed && revision === refreshRevision) lastQueue = Array.isArray(data?.queue?.running) && Array.isArray(data?.queue?.pending) ? data.queue : null;
-        }, () => { if (!destroyed && revision === refreshRevision) lastQueue = null; });
-        stateRead.then((census) => { if (!destroyed && revision === refreshRevision) acceptCensus(census); },
+        const accept = (data) => { if (!destroyed && revision === refreshRevision) acceptQueue(data); };
+        queueRead.then(accept, () => accept());
+        stateRead.then((data) => { if (!destroyed && revision === refreshRevision) { newestState({ data, dispatchOrder: order }); acceptCensus(newestState()); } },
             () => { if (!destroyed && revision === refreshRevision) lastHelperCensus = null; });
         const reads = [
             Promise.allSettled([queueRead, stateRead]).then(([queue, state]) => {
                 if (queue.status === 'rejected') throw queue.reason;  // an unreadable queue is unknown, never empty
-                return { rows: queue.value, census: state.status === 'fulfilled' ? state.value : null };
+                return { rows: queue.value, census: state.status === 'fulfilled' ? newestState() : null };
             }),
             Promise.allSettled([stateRead, getJson('/api/services/kept')]).then(([state, kept]) => {
                 if (state.status === 'rejected') throw state.reason;  // Background reads the state; kept degrades to null
@@ -732,37 +789,34 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             }),
             getJson('/api/schedules'),
         ];
-        const paintSection = (index, outcome) => {
-            const section = sections[index], { root, status } = section;
-            root.removeAttribute('aria-busy');
-            try {
-                if ('reason' in outcome) throw outcome.reason;
-                section.fresh = true;
-                draw(index, outcome.value, true);
-                setInlineStatus(status, '');
-            } catch (error) {
-                // Last-known Background details may still help; an unread current switch provides no next action.
-                section.fresh = false;
-                if (index === 1) redraw(section, index);
-                if (isStoreMigrating(error)) {
-                    setInlineStatus(status, 'Saved tasks are being upgraded…');
-                    migrationTimer ??= setTimeout(refresh, 700);
-                } else {
-                    setInlineStatus(status, section.drawn
-                        ? 'Could not refresh. Previously loaded values shown; current state is unknown. Reopen Activity to try again.'
-                        : 'Could not load. Current state is unknown. Reopen Activity to try again.', 'error');
-                }
-                // A pending task detail can open its menu before the translation overlay's next frame.
-                if (index === 0) translateNow(status);
-            } finally {
-                refitTaskControlMenu(root);
-            }
-        };
         await Promise.all(reads.map(async (read, index) => {
             const outcome = await read.then((value) => ({ value }), (reason) => ({ reason }));
             if (destroyed || revision !== refreshRevision) return;
             paintSection(index, outcome);
+            if (!index && again) void follow();
         }));
+    }
+
+    // Left open, Activity looks at the queue again with the states the page reads anyway (state_snapshots.js), one read at a
+    // time and one more for all that came meanwhile. An open menu keeps its rows under the pointer: the next state draws.
+    // Schedules and kept services keep their own reads.
+    let again = false;
+    const menuOpen = () => Boolean(sections[0].root.querySelector('[data-act][aria-expanded="true"]'));
+    async function follow() {
+        const { root } = sections[0];
+        if (destroyed || menuOpen() || !mount.getClientRects().length) return;
+        if (root.hasAttribute('aria-busy')) { again = true; return; }
+        const revision = refreshRevision;
+        again = false;
+        root.setAttribute('aria-busy', 'true');
+        const outcome = await readQueue().then((rows) => ({ value: { rows, census: newestState() } }), (reason) => ({ reason }));
+        if (destroyed || revision !== refreshRevision) return;  // a refresh asked since: its own rows are newer
+        if (menuOpen()) root.removeAttribute('aria-busy');
+        else {
+            acceptQueue(outcome.value?.rows);
+            paintSection(0, outcome);
+        }
+        if (again) void follow();
     }
 
     // The same bounded state read confirms Resume and supplies the work controls and row buttons on repaint.
@@ -843,6 +897,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 cancelPending,
                 budgetPaused: btn.dataset.budgetPaused === '1',
                 resume: !hasHelperAttempt && btn.dataset.resume === '1',
+                returns: btn.dataset.returns === '1',
                 // A child's Pause would not name its own tree (the server refuses it).
                 wholeTree: !hasHelperAttempt && btn.dataset.root === '1',
                 ...(hasHelperAttempt ? { actions: [ACTION_STOP_NOW], canAct: (action) => action === ACTION_STOP_NOW && canStopHelper(false) } : {}),
@@ -984,9 +1039,11 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
     const resay = () => sections.forEach(redraw);
     const listeners = [['ouro:dashboard-subtab-shown', shown], ['ouro:page-shown', shown], ['ouro:language-changed', resay]];
     listeners.forEach(([type, fn]) => window.addEventListener(type, fn));
+    const unfollow = stateSnapshots ? whileWorking(stateSnapshots, follow, rowsStand) : () => {};
 
     return { refresh, destroy() {
         destroyed = true;
+        unfollow();
         switchReads.abort();
         unbindTaskPress();
         mount.removeEventListener('click', onClick);

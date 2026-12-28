@@ -602,23 +602,27 @@ def test_pause_says_unknown_when_nothing_can_witness_the_stack_and_not_live_only
     assert _pause_doors(root, "no-such-task", "nobody")[0] == (404, "task_not_live")
 
 
-def test_the_author_census_observes_without_reclaiming_and_names_what_it_cannot_read(tmp_path):
+def test_the_author_census_observes_without_reclaiming_and_names_what_it_cannot_read(tmp_path, monkeypatch):
     from ouroboros.conversation_lease import live_authors, live_presence_roots
     from ouroboros.platform_layer import file_lock_exclusive
 
     gate = tmp_path / "state" / "presence_turn_gate"
-    gate.mkdir(parents=True)
-    ended = gate / "author-ended.live"
+    live = gate / "live"
+    live.mkdir(parents=True)
+    ended = live / "author-ended.live"
     ended.write_text(json.dumps({"task_id": "ended-turn"}), encoding="utf-8")  # its stack ended: nobody holds it
 
     def names():
-        return sorted(path.name for path in gate.iterdir())
+        return sorted(name for _folder, _folders, files in os.walk(gate) for name in files)
+
+    listed, real_listdir = [], os.listdir
+    monkeypatch.setattr(os, "listdir", lambda folder=".": listed.append(folder) or real_listdir(folder))
 
     # Without the census lock no witness is read safely, and reading creates none.
     assert live_presence_roots(tmp_path) == {"roots": [], "complete": False}
     assert names() == ["author-ended.live"]
     (gate / "authors-census.lock").touch()
-    held = os.open(gate / "author-held.live", os.O_CREAT | os.O_RDWR, 0o600)
+    held = os.open(live / "author-held.live", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         file_lock_exclusive(held)
         os.write(held, b"{not json")  # a held witness this read cannot name
@@ -630,11 +634,27 @@ def test_the_author_census_observes_without_reclaiming_and_names_what_it_cannot_
         os.write(held, json.dumps({"task_id": "held-turn"}).encode())
         assert live_presence_roots(tmp_path) == {"roots": [{"task_id": "held-turn", "local": False}], "complete": True}
         assert names() == before
+        # The gate keeps a lock file for every conversation there ever was; the census lists only the live stacks.
+        assert set(listed) == {live}
         # The same owner's cleanup branch still reclaims the ended witness, and only it.
         assert live_authors(drive_root=tmp_path) == ["held-turn"]
-        assert not ended.exists() and (gate / "author-held.live").exists()
+        assert not ended.exists() and (live / "author-held.live").exists()
     finally:
         os.close(held)
+
+
+def test_a_census_without_witnesses_is_whole_and_one_it_cannot_list_is_not(tmp_path):
+    """Every installation looks like the first case right after the version that moved the witnesses."""
+    from ouroboros.conversation_lease import live_presence_roots
+    from ouroboros.presence_runner import presence_execution_witness
+
+    gate = tmp_path / "state" / "presence_turn_gate"
+    gate.mkdir(parents=True)
+    (gate / "authors-census.lock").touch()
+    assert live_presence_roots(tmp_path) == {"roots": [], "complete": True} and not (gate / "live").exists()
+    (gate / "live").write_text("not a folder", encoding="utf-8")
+    assert live_presence_roots(tmp_path) == {"roots": [], "complete": False}
+    assert presence_execution_witness("turn-a", drive_root=tmp_path) is None  # unknown, never "not live"
 
 
 def _starting_turn(root, scenario, *, running=None):
@@ -903,8 +923,8 @@ def test_routing_keeps_a_local_reader_past_a_foreign_gap_and_makes_its_own_gap_t
     def scenario(author, task):
         tid = task["id"]
         chat = _move(root, tid, PROJECT)
-        gate = root / "state" / "presence_turn_gate"
-        foreign = os.open(gate / "author-foreign.live", os.O_CREAT | os.O_RDWR, 0o600)
+        live = root / "state" / "presence_turn_gate" / "live"
+        foreign = os.open(live / "author-foreign.live", os.O_CREAT | os.O_RDWR, 0o600)
         try:
             file_lock_exclusive(foreign)  # another process's stack this read cannot name
             os.write(foreign, b"{not json")
@@ -913,7 +933,7 @@ def test_routing_keeps_a_local_reader_past_a_foreign_gap_and_makes_its_own_gap_t
                                                                     client_message_id="owner-gap")
         finally:
             os.close(foreign)
-            (gate / "author-foreign.live").unlink(missing_ok=True)
+            (live / "author-foreign.live").unlink(missing_ok=True)
 
         def row_unreadable(drive_root, task_id, *args, strict=False, **kwargs):
             if task_id == tid and strict:
@@ -938,11 +958,11 @@ def test_a_refused_witness_delete_leaves_a_leftover_no_reader_believes_and_other
     from ouroboros.conversation_lease import PresenceTurnGate, live_authors, live_presence_roots
     from ouroboros.presence_runner import presence_execution_witness
 
-    gate_dir = tmp_path / "state" / "presence_turn_gate"
+    live = tmp_path / "state" / "presence_turn_gate" / "live"
     gate = PresenceTurnGate(state_root=tmp_path / "state")
     lease = gate.acquire("conversation-a")
     lease.bind_author("turn-a")
-    witness = next(gate_dir.glob("author-*.live"))
+    witness = next(live.glob("author-*.live"))
     real_unlink = pathlib.Path.unlink
 
     def refused(error):

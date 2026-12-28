@@ -85,6 +85,7 @@ warning | web/style.css | .harness-maintenance-notice[data-tone="warn"] | color
 warning | web/style.css | :is(.harness-model-program, .agent-other-programs) [data-tone="warn"] | color
 warning | web/style.css | .message-share-status[data-tone="warn"] | color
 warning | web/style.css | .model-fallback | color
+warning | web/style.css | .msg-attachment-gaps | color
 warning | web/style.css | .msg-attachment-outcome | color
 warning | web/style.css | .new-project-trust-note | background, color
 warning | web/style.css | .skills-skip-glyph | color
@@ -304,7 +305,7 @@ def test_the_sheets_scanned_are_every_first_party_sheet() -> None:
 
 
 def test_scripts_paint_no_amber_beyond_their_listed_counts() -> None:
-    scripts = [WEB / "app.js", WEB / "theme.js", *sorted((WEB / "modules").rglob("*.js"))]
+    scripts = [WEB / "app.js", WEB / "theme.js", WEB / "early_looks.js", *sorted((WEB / "modules").rglob("*.js"))]
     counts = {}
     for path in scripts:
         text = path.read_text(encoding="utf-8")

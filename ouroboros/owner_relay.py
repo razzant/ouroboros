@@ -32,6 +32,7 @@ from ouroboros.owner_held_state import held_copy as _held_copy
 from ouroboros.owner_held_state import owner_row_identity as owner_row_identity
 from ouroboros.owner_held_state import owner_source_row as owner_source_row
 from ouroboros.owner_held_state import persist_held_state as persist_held_state
+from ouroboros.owner_held_state import quote_content as quote_content
 from ouroboros.owner_held_state import takes_source as takes_source
 from ouroboros.owner_held_state import uncarried as _uncarried
 from ouroboros.owner_source import QUOTED_SPEECH, SPEECH, recognized_speech
@@ -69,6 +70,12 @@ def owner_text(row) -> str:
         from ouroboros.owner_quiz import late_answer_owner_text
         return late_answer_owner_text(row["quiz"])
     return "" if row.get("text_placeholder") else str(row.get("text") or "")
+
+
+def input_text(row) -> str:
+    """An owner row's words as a corpus and a model take them: a forward's stand under the host's line (``forwarded_text``)."""
+    from ouroboros.presence_message_facts import forwarded_text
+    return forwarded_text(row) or owner_text(row)
 
 
 def source_placeholder_text(row) -> str:
@@ -117,7 +124,7 @@ def source_upload_specs(ctx, refs) -> list:
     from ouroboros.chat_uploads import stored_refs, upload_id, uploads_dir
     from ouroboros.tool_access import canonical_data_root
     root, own, specs = canonical_data_root(ctx), None, []
-    for ref in stored_refs(refs):
+    for ref, held in zip(stored_refs(refs), [item for item in refs if isinstance(item, dict)]):
         upload, reason = upload_id(ref.get("upload")), str(ref.get("unavailable") or "")
         path = str(uploads_dir(root) / upload) if upload and not reason else ""
         if reason == "outside_store" and ref.get("sha256"):
@@ -125,7 +132,8 @@ def source_upload_specs(ctx, refs) -> list:
                 own = _own_staged_files(ctx, root)
             path = own.get((ref["sha256"], ref.get("size")), "")
         specs.append({**ref, "path": path, "label": str(ref.get("name") or "attachment"), "inherited": True,
-                      "path_only": True, **({} if path or reason else {"unavailable": "missing"})})
+                      "path_only": True, **({} if path or reason else {"unavailable": "missing"}),
+                      **({"admitted_to": held["admitted_to"]} if held.get("admitted_to") else {})})
     return specs
 
 
@@ -168,21 +176,26 @@ def mark_context_files(carried, own, reached=()) -> None:
 
 
 def origin_snapshot(row, root, *, include_reply=False) -> dict:
-    """Display facts attested by this exact row. A different store's files have no local download. A Place opening
-    must be checked even without files: keep that fact, not account data (``owner_source.place_source_rows``)."""
+    """Display facts attested by this exact row, its files with the word of their acceptance (``admitted_to``). A
+    different store's files have no local download. A Place opening must be checked even without files: keep that
+    fact, not account data (``owner_source.place_source_rows``)."""
     from ouroboros.chat_references import reference_from_row
     from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.presence_message_facts import door_message_facts
     from ouroboros.project_dialogue import opening_input
     from ouroboros.room_membership import binding_origin_allowed
+    from ouroboros.tools.vision_media_recipient import row_admitted_to
     clean = {k: v for k, v in row.items() if k not in ("carried", "_owner_source_root")}
     facts = {"projectable": binding_origin_allowed(_row_chat_id(clean), clean)}
     if typed := opening_input(row, root):
         facts["input"] = typed
+    elif row_provenance(clean) != "place" and (told := door_message_facts(clean)):
+        facts["message_facts"] = told
     if include_reply:
         facts["reply"] = reference_from_row(owner_source_row(row), row.get("_owner_source_root") or root)
     files = origin_files(row, root)
     if files:
-        facts.update(attachments=files, source=str(clean.get("source") or ""))
+        facts.update(attachments=files, source=str(clean.get("source") or ""), **row_admitted_to(clean))
     if row_provenance(clean) == "place" and row_provenance(facts) != "place":
         facts["from_place"] = True
     if placeholder := source_placeholder_text(clean):
@@ -325,12 +338,13 @@ def _with_captured_reply(row: dict, citation, targets: dict) -> dict:
 
 def owner_quote(root, row: dict, *, address: str = "") -> dict:
     """One retained owner row as a quote: exact words, attachments and where/when."""
-    from ouroboros.answer_facts import (OWNER_CARD_INPUT, card_reference_view, carried_form_reading,
+    from ouroboros.answer_facts import (OWNER_CARD_INPUT, OWNER_FORWARD, card_reference_view, carried_form_reading,
                                         late_quiz_input, living_card_input, press_record, row_source)
     from ouroboros.dialogue_provenance import RoomLabelResolver, row_provenance
     from ouroboros.owner_quiz import late_answer_ref, recorded_answer_frame, resolved_late_quiz
     from ouroboros.owner_words import answered_card_source
     from ouroboros import peer_letter_reply as peer_reply
+    from ouroboros.presence_message_facts import feed_facts, owner_forward
     from ouroboros.projects_registry import list_reserved_projects
     root = row.get("_owner_source_root") or root
     labels = {int(p["chat_id"]): p["name"] for p in list_reserved_projects(root)}
@@ -341,7 +355,8 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
              "source": {"chat_id": chat_id, "label": labels.get(chat_id, "Main"), "ts": clock.get("edited_at") or clock.get("sent_at") or str(row.get("ts") or ""),
                         "address": address or owner_row_address(row),
                         "client_message_id": str(row.get("client_message_id") or "")},
-             "owner_row": copy.deepcopy(_uncarried(row))}
+             "owner_row": copy.deepcopy(_uncarried(row)),
+             **({"input_source": OWNER_FORWARD, **feed_facts(row)} if owner_forward(row) else {})}  # the words stay exact
     reply = row.get("_owner_reply_target") or row.get("reply_to")
     peer = isinstance(reply, dict) and peer_reply.is_key(reply.get("address"))
     if root and (any(row.get(k) for k in ("late_answer", "card_press", "card_delivery")) or peer or isinstance(reply, dict) and reply.get("excerpt")):
@@ -445,7 +460,7 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
         entry["sender_origin"] = copy.deepcopy(sender_origin)
     if isinstance(host_carried, dict):
         entry["host_carried"] = dict(host_carried)
-    if work_reply:  # ``attachment_route``: its fresh original's recipient (``vision_media.addressed_media_route``)
+    if work_reply:  # ``attachment_route``: its fresh original's recipient (``vision_media_recipient.addressed_media_route``)
         entry.update(work_reply=True, **({"_attachment_route": dict(attachment_route)} if attachment_route else {}))
     with task_mail_lock(root, task_id) as locked:
         if not locked:
@@ -560,16 +575,17 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *,
                                         submitted_fields_line, unrecorded_entry_input, wordless_press)
     from ouroboros.dialogue_provenance import excerpt_citation, place_message_facts
     from ouroboros.owner_words import OWNER_PRESS, answered_card_source
+    from ouroboros.presence_message_facts import forwarded_text
     from ouroboros.reply_source import quote_context
 
-    root = row.get("_owner_source_root") or root
+    root, told = row.get("_owner_source_root") or root, ""
     living = card_input(row, root) if living is None else living
     if living:
         living = unrecorded_entry_input(living)
         text = (press_record(living["content"], living["source_task_id"], card=living)
                 if living["source"] == OWNER_PRESS else living["content"])
     else:
-        text = row_words(row, root)
+        text = (told := forwarded_text(row)) or row_words(row, root)
     # A living submission's own card is the snapshot it was pressed on; a rebuilt answer's is a reference by address
     # (``card_reference_view``). The frame stands only where a body is held, and says which kind it is; a rebuilt card
     # names this submission's retained pressed choice separately from the reference body.
@@ -586,7 +602,7 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *,
         body += quote_context({k: v for k, v in reply.items() if k != "excerpt"}, cited)
         if citation := excerpt_citation(reply):
             body += "\n" + citation
-    if facts := place_message_facts(owner_source_row(row), parent_reader="the reference above" if isinstance(reply, dict) and reply.get("text") else ""):
+    if not told and (facts := place_message_facts(owner_source_row(row), parent_reader="the reference above" if isinstance(reply, dict) and reply.get("text") else "")):
         body += "\n" + facts  # a selected passage, a link behind a word, an album: what its own room shows beside the words
     if card and card.get("text") and not row.get("late_answer"):
         frame = (f"{card.get('author')}: {card['text']}"
@@ -706,9 +722,9 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         source = reading.get("source") or row_source(row, "owner_mailbox", source_root)
         teller = entry.get("source_task_id")
         author = reading.get("source_task_id") or asker or carried_answer.get("source_task_id")
-        words = reading.get("content") if reading else owner_text(row)
+        words = reading.get("content") if reading else input_text(row)
         # File-only quotes still have a corpus row; others keep their files on the held owner row until selected.
-        files = origin_files({**row, "_owner_source_root": source_root}, root) if not str(words or "").strip() else None
+        files = origin_files({**row, "_owner_source_root": source_root}, root) if not str(owner_text(row)).strip() else None
         loop._record_owner_directive(ctx, source=source, content=words, msg_id=address, carried=not addressed,
                                      attachments=files,
                                      origin={"source_task_id": author or teller, "relayed_from_task_id": teller if author else None,
@@ -746,7 +762,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
     # The deferred ACK describes this injection, not a later account snapshot. In particular, revocation after
     # injection cannot erase a real read, while a row refused before it earns no read or return context.
     entry["_relay_delivery"] = retained_relay(entry, delivered)
-    if entry.get("work_reply") and entry["_relay_delivery"]:
+    if addressed and entry["_relay_delivery"]:
         entry["_relay_delivery"]["work_reply"] = True
     if ctx is not None:
         relays = getattr(ctx, "_open_relays", None)
@@ -1063,19 +1079,6 @@ def task_words_text(drive_root: Any, task: dict, *, audience: str = "child", ind
     return "\n\n".join(part for part in (words, schedule) if part)
 
 
-def quote_content(ctx, entry, row, body):
-    """The quoted row's content for the model: its body and, for a row with files, their copies staged here."""
-    if ctx is None or not row_attachments(row, row.get("_owner_source_root") or entry.get("relay_canonical_root")):
-        return body  # a card answer row's files are its recorded winner's (``row_attachments``)
-    from ouroboros.artifacts import attachment_manifest_projection
-    from ouroboros.gateway.tasks import _render_attachment_lines
-    from ouroboros.tools.vision_media import quoted_content
-    manifest = stage_quoted(ctx, entry, row)
-    body += "\n[Host attachment delivery]\n" + _render_attachment_lines(
-        attachment_manifest_projection(ctx.drive_root, ctx.task_id, manifest))
-    return quoted_content(entry, {"text": body, "attachment_manifest": manifest}, ctx.drive_root, ctx.task_id)
-
-
 def select_return(ctx, relay_id: str) -> tuple[dict, str]:
     if not owner_held_state.settle_seed(ctx):  # don't use an inherited address the unreadable record may have closed
         return {}, "RELAY_RETURN_UNRESOLVED: this start's own record could not be read; no return address is confirmed"
@@ -1303,7 +1306,7 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
     elif (whole := row.get(REPLY_ADDRESS)) and "answer_input" not in row:
         body = (targets or {}).get(_reply_body_key(whole)) or {}
         pristine["_owner_reply_target"] = peer_reply.restored_target(whole, copy.deepcopy(body))
-    if "answer_input" in row or row["source"] in ("owner_press", "owner_card_input"):
+    if "answer_input" in row or row["source"] in ("owner_press", "owner_card_input", "owner_forward"):
         fact = row.get("answer_input") or {}
         address = fact.get("reply_address")
         target = (targets or {}).get(_reply_body_key(address)) or {}

@@ -341,7 +341,7 @@ def _subscription_switch_refusal(ctx, model: str, use_local: bool, role: str) ->
     from ouroboros.capability_evidence import model_account_options
     from ouroboros.config import runtime_settings
     from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.model_slots import task_model_binding
+    from ouroboros.model_slots import task_model_binding, task_model_role
     from ouroboros.provider_models import provider_for_model
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
@@ -351,7 +351,7 @@ def _subscription_switch_refusal(ctx, model: str, use_local: bool, role: str) ->
     task = {"model_role": role, "task_metadata": ctx.task_metadata}
     plan = getattr(ctx, "context_fit_plan", None)
     overrides = getattr(getattr(ctx, "model_wait_context", None), "overrides", None) or {}
-    card = overrides.get(role or task_model_binding(task, context_fit_plan=plan)[0]) or {}
+    card = overrides.get(role or task_model_role(task, context_fit_plan=plan)) or {}
     hint = " Check the model and account in Settings → Models. Nothing was switched."
     if card.get("model_account_override") is not None and (
             card.get("model"), bool(card.get("use_local"))) != (model, use_local):
@@ -483,13 +483,13 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
             elif match_model:
                 pid_clean = str(project_id or "").strip()
                 if not pid_clean:
-                    return refused("With match_model, pass project_id='*' (all active rooms) or a list of room ids.")
+                    return refused("With match_model, pass project_id='*' (all open rooms) or a list of open room ids.")
                 project_id = [pid_clean]
                 batch_rooms = True
             else:
                 project_id = (str(project_id or "").strip() if isinstance(project_id, str) else "") or _inherited_project_scope(ctx)
                 if not project_id:
-                    return refused("This work has no room. Name project_id, pass project_id='*' for all active rooms, "
+                    return refused("This work has no room. Name project_id, pass project_id='*' for all open rooms, "
                                    "use scope='new' for new work in Main and new rooms, or scope='main' for Main itself.")
     except ValueError as exc:
         return refused(str(exc))

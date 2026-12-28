@@ -298,7 +298,7 @@ def _provider_card_cases():
     """The setup wizard's provider card in its providers panel: the bootstrap the host serves for a settings document
     (the parts that panel reads), without a compatible server and with one whose key the bootstrap only marks as set."""
     from ouroboros import config, store
-    from ouroboros.gateway import onboarding_host
+    from ouroboros.gateway import onboarding_host, owner_settings
     from ouroboros.provider_models import PROVIDER_KINDS
 
     compatible = PROVIDER_KINDS["openai-compatible"]
@@ -313,6 +313,8 @@ def _provider_card_cases():
     with TemporaryDirectory(prefix="card-gallery-providers-") as temporary, ExitStack() as restore:
         root = Path(temporary)
         restore.callback(store.close_connections_under, root)
+        # Fix only the process salt so bootstrap computes a reproducible connection list token.
+        restore.enter_context(patch.object(owner_settings, "_CONNECTION_SALT", b"x" * 32))
         path = root / "settings.json"
         request = SimpleNamespace(query_params={}, headers={}, app=SimpleNamespace(state=SimpleNamespace(drive_root=root)))
         for name, document in documents.items():

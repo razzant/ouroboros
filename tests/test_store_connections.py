@@ -1572,3 +1572,72 @@ def test_a_name_tier_lease_states_its_file_after_the_lock_it_waited_for(tmp_path
         os.replace(dialogue_store.path(new), dialogue_store.path(old))
     worker.join(30)
     assert not worker.is_alive() and failures == [] and seen == ["old", "new"]
+
+
+@pytest.mark.parametrize("journal", ["WAL", "PERSIST"])
+@pytest.mark.parametrize("kind", ["current", "usage", "dialogue"])
+def test_pooled_connections_bound_page_cache_and_spill_threshold(tmp_path, monkeypatch, journal, kind):
+    """Pooled connections (``shared=True``) across all three stores bound their idle page cache and set a
+    non-zero dirty-page spill threshold, while non-pooled opens (including nested leases) keep SQLite's default."""
+    from ouroboros import dialogue_store
+
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: journal)
+    if kind == "current":
+        db_path = publish(tmp_path)
+        tier = store.probe(tmp_path)[1]
+        lease = lambda: store.open_store(tmp_path, write=False)  # noqa: E731
+        conn_of = lambda held: held.conn  # noqa: E731
+    elif kind == "usage":
+        usage_store.migrate_from_journal(tmp_path)
+        db_path = tmp_path / usage_store.STORE_REL
+        tier = usage_store.store_tier(tmp_path, wait_sec=store.STORE_WAIT_SEC)
+        lease = lambda: usage_store.read(tmp_path)  # noqa: E731
+        conn_of = lambda held: held.conn  # noqa: E731
+    else:
+        dialogue_store.create(tmp_path)
+        db_path = dialogue_store.path(tmp_path)
+        tier = dialogue_store.header_tier(tmp_path)
+        lease = lambda: dialogue_store.transaction(tmp_path, write=False)  # noqa: E731
+        conn_of = lambda held: held  # noqa: E731
+    with contextlib.closing(sqlite3.connect(db_path)) as probe:
+        default_cache = probe.execute("PRAGMA cache_size").fetchone()[0]
+        default_spill = probe.execute("PRAGMA cache_spill").fetchone()[0]
+    with lease() as outer:
+        pooled = conn_of(outer)
+        assert pooled.execute("PRAGMA journal_mode").fetchone()[0] == journal.lower()
+        assert pooled.execute("PRAGMA cache_size").fetchone()[0] == store.SHARED_CACHE_SIZE_KIB
+        assert pooled.execute("PRAGMA cache_spill").fetchone()[0] == store.SHARED_CACHE_SPILL_PAGES > 0
+        with lease() as inner:
+            nested = conn_of(inner)
+            assert nested is not pooled
+            assert nested.execute("PRAGMA cache_size").fetchone()[0] == default_cache
+            assert nested.execute("PRAGMA cache_spill").fetchone()[0] == default_spill
+    with contextlib.closing(store.connect(db_path, tier, wait_sec=store.STORE_WAIT_SEC)) as direct:
+        assert direct.execute("PRAGMA cache_size").fetchone()[0] == default_cache
+        assert direct.execute("PRAGMA cache_spill").fetchone()[0] == default_spill
+
+
+def test_pooled_cache_spill_threshold_avoids_early_spill_but_spills_huge_writes(tmp_path, monkeypatch):
+    """A ~1.2 MiB transaction stays below ``SHARED_CACHE_SPILL_PAGES`` (no early WAL frames before COMMIT),
+    while a transaction well above the threshold spills dirty pages to the WAL before COMMIT."""
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "WAL")
+    db_path = publish(tmp_path)
+    wal_path = db_path.with_name(db_path.name + "-wal")
+    payload = "x" * 3800  # ~1 leaf page per row at 4 KiB page_size
+    with store.open_store(tmp_path, write=True) as txn:
+        assert txn.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        wal_before = wal_path.stat().st_size if wal_path.exists() else 0
+        txn.conn.executemany(
+            "INSERT INTO task_bodies(task_id, body) VALUES (?, ?)",
+            [(f"small-{i}", payload) for i in range(300)],
+        )
+        wal_during_small = wal_path.stat().st_size if wal_path.exists() else 0
+        assert wal_during_small == wal_before, "~1.2 MiB write must not spill before COMMIT"
+    with store.open_store(tmp_path, write=True) as txn:
+        wal_before = wal_path.stat().st_size if wal_path.exists() else 0
+        txn.conn.executemany(
+            "INSERT INTO task_bodies(task_id, body) VALUES (?, ?)",
+            [(f"huge-{i}", payload) for i in range(700)],
+        )
+        wal_during_huge = wal_path.stat().st_size if wal_path.exists() else 0
+        assert wal_during_huge > wal_before + (100 * 4096), "writes past SHARED_CACHE_SPILL_PAGES must spill"

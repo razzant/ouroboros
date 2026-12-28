@@ -64,6 +64,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/owner/chat-model",
     "POST /api/model-routing",
     "POST /api/owner/chat-processing",
+    "POST /api/owner/chat-processing/batch",
     "POST /api/owner/safety-mode",
     "POST /api/owner/safety-rules",
     "POST /api/owner/safety-model",
@@ -258,8 +259,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/skills/{skill}/update",
     "POST /api/skills/{skill}/uninstall",
     "GET /api/onboarding/starter-skills",
-    # The wizard PAGE (one onboarding host: desktop setup window, blocking
-    # overlay frame, plain browser). /api/onboarding stays the readiness probe.
+    # The wizard PAGE (one onboarding host: blocking overlay frame, a page of
+    # its own). /api/onboarding stays the readiness probe.
     "GET /onboarding",
     "GET /api/onboarding",
     "GET /api/onboarding/bootstrap",
@@ -268,6 +269,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/onboarding/connection/identity",
     "POST /api/onboarding/complete",
     "GET /api/onboarding/complete",
+    "POST /api/onboarding/restart",
+    "DELETE /api/onboarding/restart",
     "GET /api/files/list",
     "GET /api/files/read",
     "GET /api/files/content",
@@ -326,12 +329,13 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /onboarding": Shape("200:html 303:empty", query="builtin",
                              note="selected setup or builtin wizard; builtin=1 forces builtin; interrupted Reset redirects to the selected main interface"),
     "GET /api/onboarding": Shape("200:html 204:empty 409:ErrorResponse",
-                                note="204: a ready provider exists; 409 reset_interrupted: finish Reset in Settings"),
+                                note="204: a ready provider exists, with X-Ouroboros-First-Access while a first setup's restart is offered; 409 reset_interrupted: finish Reset in Settings"),
     "GET /api/onboarding/bootstrap": Shape("200:OnboardingBootstrapResponse 409:ErrorResponse",
                                            note="read-only; writes nothing; 409 reset_interrupted: finish Reset in Settings"),
     "POST /api/onboarding/subagents/preview": Shape(
-        "200:OnboardingSubagentsPreviewResponse 400,409,503:SettingsWriteRefusal", "OnboardingCompleteRequest",
-        note="read-only draft with selected proposals applied; for matching completion send a nonblank Main, all shown models and the roster"),
+        "200:OnboardingSubagentsPreviewResponse 400,409:SettingsWriteRefusal 503:SettingsWriteRefusal|OnboardingPresetFailureResponse",
+        "OnboardingCompleteRequest",
+        note="read-only draft. On can_exclude, retry or explicitly add the reported programs to skipSubscriptionPresetsFor. Send the nonblank Main, all shown models and roster to Start"),
     "POST /api/onboarding/model-catalog": Shape(
         "200:ModelCatalogResponse 400,409:SettingsWriteRefusal", "OnboardingCompleteRequest", query="provider_id",
         note="read-only; the model catalog of the access an unsaved setup draft names (its access fields alone)"),
@@ -340,10 +344,14 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="writes nothing; the declared function of a built-in skill's connection card names the token's account"),
     "POST /api/onboarding/complete": Shape(
         "200:OnboardingCompleteResponse 400,403,409,500,503:SettingsWriteRefusal|OnboardingPresetFailureResponse",
-        "OnboardingCompleteRequest", note="the one atomic setup writer; 409 reset_interrupted: finish Reset first; a 503 with can_skip offers completion without agent presets"),
+        "OnboardingCompleteRequest", note="atomic setup writer. For an untouched posted proposal set generatedSubagents to recheck session models. On 503 retry Preview or offer skipSubscriptionPresets (can_skip) or skipSubscriptionPresetsFor (can_exclude). Finish Reset first on 409 reset_interrupted"),
     "GET /api/onboarding/complete": Shape(
         "200:OnboardingAttemptResponse 400:ErrorResponse", query="attempt",
         note="read-only; what became of the completion attempt whose attempt_id is given"),
+    "POST /api/onboarding/restart": Shape(
+        "204:empty 409:ErrorResponse",
+        note="only while X-Ouroboros-First-Access is offered; asked for, not finished: read boot.since"),
+    "DELETE /api/onboarding/restart": Shape("204:empty", note="the person goes on without it; the offer is gone"),
     "GET /api/settings": Shape(
         "200:SettingsReadResponse|MainMemoryBudgetResponse|ResponseLimitPreview|WebSearchRoute 400:ErrorResponse",
         query="websearch_preview response_limit_preview main_memory_budget model account local backend role window window_from window_account",
@@ -429,6 +437,9 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/owner/chat-processing": Shape(f"200:OwnerChatProcessingResponse {_SETTINGS_REFUSAL} 404:SettingsWriteRefusal",
                                              "OwnerChatProcessingRequest",
                                              note="Default is the empty tier; project_id or scope: main_chat. Main chat Ultrafast uses confirmed with the destination and any API connection revision; if_unchanged is refused."),
+    "POST /api/owner/chat-processing/batch": Shape(
+        "200:OwnerChatProcessingBatchResponse 400,409,503:SettingsWriteRefusal", "OwnerChatProcessingBatchRequest",
+        note="Carry each group's profile_scope and expected unchanged. Set open rooms atomically, restore matching rooms even if closed."),
     "POST /api/owner/safety-rules": Shape(f"200:OwnerSafetyRulesResponse {_SETTINGS_REFUSAL} 500:SettingsPostCommitFailureResponse", "OwnerSafetyRulesRequest"),
     "POST /api/owner/safety-model": Shape(f"200:OwnerSafetyModelResponse {_SETTINGS_REFUSAL} 500:SettingsPostCommitFailureResponse", "OwnerSafetyModelRequest"),
     "POST /api/owner/safety-mode": Shape(f"200:OwnerSafetyModeResponse {_SETTINGS_REFUSAL} 500:SettingsPostCommitFailureResponse", "OwnerSafetyModeRequest"),
@@ -540,7 +551,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         query="attempt room session after",
         headers="X-Window-Preview! X-Profile-Scope! Content-Type!",
         note="local desktop owner only. Send at most 1024 bytes of UTF-8 JSON with exactly the keys for one op, "
-             "each once. Integer ranges are 1 <= seq < 2**63, 0 <= x,y < 2**31 and 0 <= hold_generation < 2**53. "
+             "each once. Integer ranges are seq [1, 2**63), x and y [0, 2**31) and hold_generation [0, 2**53). "
              "A successful guide returns the exact dated PNG with X-Window-Frame. Other commands return JSON. "
              "Verify checks an existing hold; "
              "a typed command refusal returns JSON with ok:false; a Guide 503 may also withhold both pictures as above; "

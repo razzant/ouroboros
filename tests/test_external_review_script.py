@@ -98,6 +98,7 @@ def test_contributor_trust_boundary_covers_functional_review_dependencies():
         "ouroboros/outcomes.py",
         "ouroboros/openrouter_attribution.py",
         "ouroboros/platform_layer.py",
+        "ouroboros/platform_lock_stamp.py",
         "ouroboros/pricing.py",
         # The v6.87.21 seam split moved route vocabulary, transport dispatch and
         # api_chat prompt rendering BELOW the substrate into review_execution.py;

@@ -697,8 +697,8 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
                   transferred: Any = (), gaps: List[Dict[str, str]] | None = None) -> List[Dict[str, str]]:
     """What this task still runs that a COLD sleep would leave unwatched.
 
-    Only exact bound ordinary external runs can be handed to the body. Local
-    producers, services and unknown starts still keep the actor. A queued or running
+    Only exact bound ordinary external runs can be handed to the body. Local producers, reviewers without
+    an outcome, services and unknown starts still keep the actor. A queued or running
     member of its tree never does: a sleep is this actor's wait, the member's own actor
     watches its custody and a writing one keeps its tree's folder lane (``project_lease.lane_holders``).
     An ended member's open custody, which no queued row carries to that lane, still holds a
@@ -715,24 +715,6 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     chosen = chosen if chosen is not None else (getattr(ctx, "_model_sleep", None) or {})
     detach = is_detach(chosen)  # a detach transfers its exact bound runs to the body like any cold sleep
     blockers: List[Dict[str, str]] = []
-    try:
-        observed = observe_task_runs(custody.custody_root(ctx), str(ctx.task_id), reason="cold_sleep_check",
-                                     request_stop=False)
-    except Exception as exc:
-        observed = {"custody_read": "failed", "error": str(exc), "runs": []}
-    if observed.get("custody_read") != "ok":
-        blockers.append({"kind": "custody_unreadable", "detail": str(observed.get("error") or "")})
-    allowed = {tuple(pair) for pair in transferred}
-    if allow_transfer:
-        try:
-            from ouroboros.sleep_custody import transferable_pairs
-            allowed.update(tuple(pair) for pair in transferable_pairs(custody.custody_root(ctx), str(ctx.task_id)))
-        except Exception:
-            pass  # the authoritative census below keeps unknown/untransferable work
-    blockers.extend({"kind": "delegated_run", "run_id": str(run.get("run_id") or ""),
-                     "invocation_id": str(run.get("invocation_id") or "")}
-                    for run in observed.get("runs") or [] if isinstance(run, dict)
-                    and (str(run.get("run_id") or ""), str(run.get("invocation_id") or "")) not in allowed)
     from ouroboros.tools import services
 
     with services._LOCK:
@@ -792,8 +774,10 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
                 own_sleep = next((operation for tool in sleep_tools
                                   if (operation := current_tool_operation(ctx, tool))), "")
             from ouroboros.tool_custody import retained_tool_custody
-            if retained_tool_custody(root, task_id, row, excluding=own_sleep):
-                blockers.append({"kind": "member_custody", "detail": task_id})
+            # This task's own held call is named by its tool and operation, any other custody by its member.
+            blockers.extend({"kind": "member_custody", "detail": detail} for detail in dict.fromkeys(
+                f"{held['tool']} {held['operation_id']}" if own and held["kind"] == "tool_handoff" else task_id
+                for held in retained_tool_custody(root, task_id, row, excluding=own_sleep)))
     except Exception as exc:
         blockers.append({"kind": "tree_custody_unreadable", "detail": str(exc)[:200]})
     try:
@@ -809,12 +793,48 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
                             unconfirmed_process_blocker(record, state))
     except Exception as exc:
         blockers.append({"kind": "tree_custody_unreadable", "detail": str(exc)[:200]})
-    return blockers
+    # The fence of a cold sleep refuses every request not sent yet. Each of these records what it hands on before it
+    # ends: a tool call its external start, its reviewers or the background review of a skill, that review its
+    # reviewers, a reviewer its external start. Read after the calls above and in this order, no handover is missed.
+    from ouroboros.review_operation import drain_local_review_attempts
+    from ouroboros.skill_lifecycle_queue import task_review_deliveries
+
+    blockers.extend({"kind": "skill_review", "name": name} for name in task_review_deliveries(str(ctx.task_id)))
+    reviews = drain_local_review_attempts(str(ctx.task_id), timeout_sec=0)
+    blockers.extend({"kind": "review_unsettled", "detail": row["operation_id"]} for row in reviews["unsettled"])
+    if reviews["registry"] != "ok":
+        blockers.append({"kind": "review_registry", "detail": reviews["registry"]})
+    external: List[Dict[str, str]] = []  # read last, reported first
+    try:
+        observed = observe_task_runs(custody.custody_root(ctx), str(ctx.task_id), reason="cold_sleep_check",
+                                     request_stop=False)
+    except Exception as exc:
+        observed = {"custody_read": "failed", "error": str(exc), "runs": []}
+    if observed.get("custody_read") != "ok":
+        external.append({"kind": "custody_unreadable", "detail": str(observed.get("error") or "")})
+    allowed = {tuple(pair) for pair in transferred}
+    if allow_transfer:
+        try:
+            from ouroboros.sleep_custody import transferable_pairs
+            allowed.update(tuple(pair) for pair in transferable_pairs(custody.custody_root(ctx), str(ctx.task_id)))
+        except Exception:
+            pass  # the authoritative census below keeps unknown/untransferable work
+    external.extend({"kind": "delegated_run", "run_id": str(run.get("run_id") or ""),
+                     "invocation_id": str(run.get("invocation_id") or "")}
+                    for run in observed.get("runs") or [] if isinstance(run, dict)
+                    and (str(run.get("run_id") or ""), str(run.get("invocation_id") or "")) not in allowed)
+    return external + blockers
+
+
+def _cold_blocker_label(blocker, *, show_pid=False) -> str:
+    pid = blocker.get("pid") if show_pid else None
+    label = (blocker.get("run_id") or blocker.get("invocation_id") or blocker.get("name")
+             or pid or blocker.get("detail") or "")
+    return f"{blocker['kind']} {label}".strip()
 
 
 def _cold_blocker_text(blockers, *, gaps=False) -> str:
-    detail = "; ".join(f"{b['kind']} {b.get('run_id') or b.get('name') or b.get('pid') or b.get('detail') or ''}"
-                       for b in blockers)
+    detail = "; ".join(_cold_blocker_label(b, show_pid=True) for b in blockers)
     if gaps:
         return detail
     if any(b["kind"] in {"process_exit_unconfirmed", "process_custody_unreadable"} for b in blockers):
@@ -1022,9 +1042,14 @@ def request_default_sleep(ctx: Any, chosen: Dict[str, Any]) -> Dict[str, Any]:
             return request_sleep(ctx, chosen, MODE_COLD)
         except ColdSleepBlocked as exc:
             kept = exc.blockers
-    outcome = request_sleep(ctx, chosen, MODE_WARM)
-    if kept and outcome.get("reason") == "sleep_armed":
-        named = [f"{b['kind']} {b.get('run_id') or b.get('name') or b.get('detail') or ''}".strip() for b in kept]
+    named = [_cold_blocker_label(b) for b in kept]
+    try:
+        outcome = request_sleep(ctx, chosen, MODE_WARM)
+    except ValueError as exc:
+        if not named:
+            raise
+        raise ValueError(f"warm sleep refused: {exc}. Cold sleep blocked by {'; '.join(named)}") from exc
+    if named and outcome.get("reason") == "sleep_armed":
         outcome.update(kept_process=named, note=outcome["note"] + " Your process stays (warm) for: "
                        + "; ".join(named) + ".")
     return outcome
@@ -1142,6 +1167,8 @@ def resumer_words(by: Any) -> str:
     actor = str(by.get("actor") or "") if isinstance(by, dict) else ""
     if actor == "owner":
         return "an explicit Resume by your human"
+    if actor == "host":  # its own act, in its own words (``control_actor.host_control``)
+        return str(by.get("text") or "")
     if actor != "ouroboros":
         return ""
     reason = " ".join(str(by.get("text") or "").split())  # whole: a resumer's reason is never cut

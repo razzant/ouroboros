@@ -56,7 +56,7 @@ owner succeeds; no failure authorizes unsafe WAL continuation.
 | `bindings` | the earliest root/group cap binding (`BindingIndex` semantics: carried, `legacy_live`, `legacy_default`, explicit unlimited `None`); scope `root_cap` materializes each root task's earliest confirmed sourced root cap (finite or proven unlimited `None`) — or an ambiguous older root-cap record — apart from group-only first rows; scope `work_cap` is the one row a later write replaces: a started work's whole cap, by its group (§3). |
 | `dirty_owners` | task/root projection debt, indexed by its dirty revision; one entry per owner, removed with acknowledged debt. |
 | `one_shots` | the identity of single-row kinds (external dispatch, subscription session, legacy rows). |
-| `meta` | `schema_version`, `lock_tier`, the import provenance and the publication marker. |
+| `meta` | `schema_version`, `lock_tier`, the import provenance, the publication marker and what the day sums cover (`days`, §11). |
 
 Scopes: `global`; `root` and `group` (with the cap multiset); `task`; `kind`;
 `model`/`provider`/`category` with `unattributed` for empty values (legacy
@@ -64,7 +64,8 @@ metadata/delta rows always unattributed); inside an address `root_<axis>`,
 `root_task`, `root_delegated` and `task_<axis>`, `task_root`, `task_delegated`
 (key `"<id>|<value>"`). A breakdown of one root or task is assembled from those
 rows; a pair of addresses with no scope of its own aggregates only that root's
-attempts.
+attempts. `day` holds the money of one local calendar day and is reduced more
+narrowly (§11).
 
 ## 2. One reducer
 
@@ -152,13 +153,15 @@ types match its encoding. No network work runs in the transaction.
   can point to work-cap control; a reached independent fence (including a request maximum)
   keeps its remedy even if another observed margin is smaller. An exhausted original cap with
   an unverified exported decision calls for verifying that record, not another raise.
-- `Txn.record_evidence` CAS-writes physical failure, its transport fact, account-credit
-  selection and opaque provider bindings in `extra`, without changing money. If a caller leaves or
-  retention, pricing or settlement fails, `Txn.keep_model_response` can still record a known
-  Claudexor outcome on the open bill; `unknown` never replaces it. Before retry, private CAS
-  retains the failure source, including HTTP-200 errors. Administrative closure,
-  answer completeness and final money are separate. Only bound host timings
-  (`physical_timing_fields`) supply `duration_ms`/`ttft_ms`; late receipts keep them.
+- `Txn.record_evidence` checks the revision and saves failure, transport, credit
+  selection and opaque provider bindings in `extra` without changing money. On a
+  `dispatched` row, `interruption_cause` records a witnessed cancellation, Restart
+  or host timeout. A late bill retains `unresolved_reason`. Closure proves no cause,
+  reply or bill. If the caller leaves or
+  retention, pricing or settlement fails,
+  `Txn.keep_model_response` preserves a known Claudexor outcome over unknown.
+  Private CAS keeps failures (even HTTP 200) before retry. Late receipts keep
+  `duration_ms`/`ttft_ms` from bound host timings alone (`physical_timing_fields`).
 - **Send facts** (`net_transport.send_facts_scope`) say how far the attempt's last HTTP
   request got, as this computer saw it. Any end writes them, a release and a late one too;
   a process that died first leaves none. They change no wait, retry, state or price and hold
@@ -263,14 +266,17 @@ Cleanup holds change neither axis. Counts are ledger-derived; this join does not
 fence later starts. Partial cash keeps its confirmed/estimated basis and unpriced
 remainder, with no bound.
 
-Custody changes owe task/root `cost_revision` in the existing `delegated_runs`
-set. No debt means no monetary read/write/emit. Refresh checks ownership at the
-addressed root and acknowledges only the observed revision after an available
-projection was published or already matches; concurrent changes and failed or
-unavailable reads keep debt. An absent optional carrier alone emits nothing.
-Missing/nonterminal owners await their terminal write without repeated projection
-attempts. Fold/import/rebuild derive debt only for still-open monetary custody,
-never a burst over closed history; no new poller or monetary backfill.
+Custody changes owe task/root `cost_revision` in `delegated_runs`. No debt means
+no monetary read/write/emit: refreshed evidence keeps its cost; one ledger read
+answers an unread cost, another settled count or a due first block. Either payer
+states the cost, its count and that block before it acknowledges; deferred debt
+keeps both. No write replaces a reading restated since unless its own counts more
+runs, nor, without one, a newer unread mark, which holds the receipt. Refresh
+checks ownership at the addressed root and pays only the observed revision, its
+projection published or matching; newer changes and failed or unavailable reads
+keep debt. An absent optional carrier emits nothing. Missing/nonterminal owners
+await their terminal write. Fold/import/rebuild derive debt only for open monetary
+custody: no burst over closed history, no new poller.
 
 Continue checks the effective group ceiling and its known spend in one money
 read. Review wave admission prices seats outside the store lock, then compares
@@ -409,8 +415,11 @@ file. `store.py` supplies connection, tier, identity and transaction mechanics.
 A busy usage lease entry confirms non-entry (`UsageLockUnavailable`). A handoff
 refusal after COMMIT never confirms rollback; failed writes keep their error.
 
-Per-thread leases (`store_connections`) open with full durability and roll back
-on return. On a published store, a cold usage hold shares one allowance across
+Per-thread cached leases (`store_connections`) open with full durability, a
+512 KiB page cache (`SHARED_CACHE_SIZE_KIB`) with a 500-page spill threshold
+(`SHARED_CACHE_SPILL_PAGES`), and roll back on return; a nested lease opens its
+own connection with SQLite's defaults. On a published store,
+a cold usage hold shares one allowance across
 readiness (process lock and metadata), any name sidecar, inode close, setup and
 transaction entry. Warm leases get their own requested allowance. Name-tier
 SQLite waits zero; enforced writers keep a separate COMMIT allowance.
@@ -621,8 +630,11 @@ failure does not lose the price lookup identity; contradictory IDs record a conf
 On a non-stream HTTP error to the original Chat POST, headers precede the body
 and the ID or conflict is stored with the physical failure.
 Ordinary generation makes no `GET /generation`; `--fetch` requires the recorded
-SDK API base (repeated separators kept) and exact key fingerprint. Legacy bindings
-stripped all trailing slashes, even on canonical-looking public records. They do
+SDK API base (repeated separators kept) and exact key fingerprint. One settings
+read including launch choices supplies each enabled key. Its original spelling
+can match a pre-trim fingerprint. Only after binding verification does the GET
+strip outer whitespace from a nonblank key. Receipts keep the original binding.
+Legacy bindings stripped all trailing slashes, even on public records. They do
 not establish a new GET's path. For one nonfinal attempt with no retained price,
 inspection or an unconfirmed fetch can show `legacy_endpoint_candidate`: the full
 GET address without a query, if exactly one configured recipient matches the old
@@ -813,3 +825,60 @@ generation, applies a price or corrects a session.
 - Absent owners keep `dirty_owners` debt. Successful absence rests until arrival,
   their own money change, repair or restart; a changed ledger epoch reselects all.
   Only a successful projection or explicit repair retires debt.
+
+## 11. Local days and the month a limit counts
+
+`usage_days.py` keeps one sum more: scope `day`, key `"2026-12|26"`, one row per
+local calendar day. The transaction that writes a call moves its day by the same
+signed difference as every other summary. A day carries the cash and the counts of
+`_usage_rows.spend_delta`, no tokens, tariffs or windows. One row with the empty key
+holds the money outside the days: calls from before the first month kept, folded
+and pre-ledger history, rows without a readable time. All `day` rows together equal
+`global` in rows and in the five cash sums (`usage_days.agree`).
+
+- **Whose day.** The local day the call was reserved; without that stamp the day it
+  was dispatched; for a one-time record (a session, an external dispatch) the day it
+  was recorded. The month that admitted a call pays for it: a December estimate of $8
+  that becomes $3 in January takes $5 off its December day and leaves January alone,
+  and a call reserved at 23:59:59 and sent two seconds later belongs to the old month.
+- **Without a price.** `unknown_unmetered` of a day counts only calls somebody is
+  billed for. Sessions, the subscription engine and the local lane settle without a
+  price by their nature and are left out (`day_delta`); `global` counts them all.
+- **`meta.days`** is `{zone, since, counted}`: the IANA zone whose midnights cut the
+  days (the one frozen with the monthly sum; before there is one, the computer's), the
+  first month kept, and when a count last landed (null while the first one is owed).
+- **A month** is the sum of its at most 31 rows (`Txn.month_bucket`), which leave the store as
+  one: every open page asks for them again and again. The clock names it
+  at each question, so on the first the sum is empty and nothing had to run or be
+  written. While a monthly sum is set (`settings_setup_contract.monthly_budget`),
+  whatever the store answers about the limit in force is that month's money:
+  `Txn.totals()`, `summary()` and `exceeds_limit()` without an address, the global
+  `usage_projection` and the writer's `_usage_projection`, both naming the month in
+  `period`. `resolve_total_budget_usd` is the other half of the pair, so a gate that
+  asks both knows nothing of months. A reader of all the money asks
+  `bucket("global")` by name: breakdowns, the persisted totals, the audit of §9.
+  With no monthly sum every answer is all-time and names no `period`.
+- **The count** (`usage_days.recount`). A ledger that an older version wrote keeps no
+  days, or days that no longer `agree`. The boot step `usage_days` then counts on a
+  thread of its own (`start_count`), so no start waits for it. One short write opens the
+  days, and from then on every writer moves them. One read takes the calls from the
+  first of the previous month on, together with the stored day rows; if an older version
+  wrote for longer than that, it begins with the month of the newest stored day. One
+  short write adds to each day what the calls say minus what was stored, and gives the
+  empty key the rest of `global`. So a writer in between loses nothing and is counted
+  once, and of two counts at a time only one lands. Older days stay as they are, and
+  `since` never moves forward. A count that fails or is cut short changes nothing that
+  was counted and is owed to the save of a first monthly sum or to the next start. The
+  page says "Counting" only while one runs in the server's process (`count_runs`).
+- **Before it lands.** The save of a first monthly sum counts the days before it is
+  written (`sum_zone`). After a return from an older version the gates go on with the
+  days as they stand. A month nobody counted, as in another data root an older version
+  wrote, or whose days are cut in another zone than the sum's, is answered from its calls:
+  slower, never "nothing spent".
+- **What it costs.** 300,000 calls (a 700 MB ledger) take about three seconds of
+  processor time, once, nearly all of it inside SQLite with the interpreter free, and
+  8 MB of memory. In WAL writers go on meanwhile; with a rollback journal (§1) a COMMIT
+  waits for that one read. A write carries one summary row more.
+- **An older version** does not read the scope and leaves its rows alone. The journal of
+  §7 does not carry them; the import that follows counts its days as it builds the
+  store, so a new ledger is counted from its birth.

@@ -530,7 +530,7 @@ def append_opening_reply(messages: list, ctx: Any, target: Any = None) -> None:
     if target is None:
         target = reply_target(root, reference)
         for entry in () if has_source(target) else getattr(ctx, "_owner_directives", None) or ():
-            saved = entry.get("reply_to") if isinstance(entry, Mapping) and entry.get("source") == "initial_user" else None
+            saved = entry.get("reply_to") if isinstance(entry, Mapping) and entry.get("source") in ("initial_user", "owner_forward") else None
             if (isinstance(saved, Mapping) and has_source(saved) and saved.get("address") == reference.get("address")
                     and saved.get("excerpt") == reference.get("excerpt")):
                 target = saved

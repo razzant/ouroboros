@@ -33,7 +33,6 @@ import {
     onboardingSettingsDraft,
     ownChanges,
     readCompletionAnswer,
-    setupMainBinding,
     subscriptionDeclaration,
     subagentPreviewStatusSignature,
 } from '../modules/onboarding_agents_step.js';
@@ -51,16 +50,14 @@ function snapshotWith(harnesses) {
     return {
         daemon: { state: 'running' },
         reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
-        harnesses: [{ id: 'claude' }, { id: 'codex' }, { id: 'cursor' }, { id: 'agy' }],
-        // The unified roster: a connected family is a verified named row (the
-        // engine's migrated default login), with `enabled` absent (fail-open).
+        harnesses: ['claude', 'codex', 'cursor', 'agy'].map((id) => ({ id, enabled: true })),
         profiles: {
             profiles: harnesses.map((harness) => ({
-                profile: { harness_id: harness, profile_id: `${harness}-default` },
+                profile: { harness_id: harness, profile_id: `${harness}-default`, enabled: true, credential_kind: 'config_dir_login' },
                 status: { verification: 'passed', verification_source: 'vendor' },
             })),
             harnessAccounts: [],
-            accountPools: [],
+            accountPools: harnesses.map((harness_id) => ({ harness_id, next_up: { kind: 'none' } })),
         },
         quota: [],
     };
@@ -315,6 +312,9 @@ test('the access row never offers what Continue refuses, and calls the API secti
     assert.equal(row({ connected: ['codex'], sources: [], read: 'failed' }).badge, 'Optional');
     assert.equal(row({ connected: ['codex'] }).badge, 'Optional');
     assert.equal(row({ connected: ['claude'], configured: true }).badge, 'Configured');
+    // A key entered and not answered yet is not Configured, yet it is access the list can be read again for.
+    const entered = { connected: ['claude'], configured: true, proven: false };
+    assert.deepEqual([row(entered).badge, row(entered).retryHidden], ['', false]);
     // Retry: hidden with nothing connected and after a healthy agents-only read; a failed preview brings it back.
     assert.equal(row({ connected: [] }).retryHidden, true);
     assert.equal(row({ connected: ['claude'] }).retryHidden, true);
@@ -423,6 +423,7 @@ test('family sign-in counts stay independent of enabled-only preset admission', 
 
     // Absent stays connected: the fail-open default, exactly like the panel.
     const absent = snapshotWith(['claude']);
+    delete absent.profiles.profiles[0].profile.enabled;
     assert.deepEqual(connectedHarnesses(absent), ['claude']);
 });
 
@@ -463,7 +464,8 @@ test('an unread account facet claims nothing — a gap is not a zero', () => {
     const rows = familyListHtml(snapshotWith(['claude']), { accountsKnown: false });
     assert.ok(rows.includes('Not checked'));
     assert.doesNotMatch(rows, /No account connected|Signed in/);
-    assert.match(agentsOutcomeText([], { accountsKnown: false }), /could not be checked/i);
+    // Why they were not read is the note's one sentence above the rows, never said a second way under them.
+    assert.equal(agentsOutcomeText([], { accountsKnown: false }), '');
     // A recovering engine's accounts are read by themselves later: no failed check and no Refresh is named.
     assert.equal(agentsOutcomeText([], { accountsKnown: false, recovering: true }), 'Your draft is kept.');
     // Beside Continue: until an access is confirmed, waiting is one of the ways, whatever was read of the accounts.
@@ -478,11 +480,9 @@ test('the owner skip produces a declaration that asks for NO preset', () => {
     assert.deepEqual(subscriptionDeclaration({ connected: ['claude', 'codex'], skipPresets: true }), {
         subscriptionsConnected: true, skipSubscriptionPresets: true,
     });
-    const text = agentsOutcomeText(['claude'], { skipPresets: true });
-    assert.match(text, /skip the automatic subscription preset/i);
-    assert.match(text, /saved exactly as you edit it/i);
-    assert.match(text, /Available subagents draft/i);
-    assert.doesNotMatch(text, /subagents stay on your API access/i);
+    const text = agentsOutcomeText(['claude'], { suggested: [] });
+    assert.match(text, /^Signed in to Claude Code\. /);
+    assert.doesNotMatch(text, /Check the suggestions|review/, 'nothing is suggested; the row beneath says why (onboarding_left_out_programs.test.js)');
 });
 
 test('preview and completion can share one open provider/local/model draft', () => {
@@ -736,6 +736,11 @@ test('a typed refusal keeps every field the wizard renders', () => {
         message: 'models could not be verified', status: 503, code: 'daemon_unavailable',
         detail: 'engine unreachable', canSkip: true, saved: false, stage: '',
     });
+    const programs = [{ harness: 'cursor', reason: 'empty', detail: 'The engine listed no models for cursor.' }];
+    const named = (data) => readCompletionAnswer({ status: 503, ok: false, parsed: true, data }).failure;
+    assert.deepEqual([named({ programs, can_exclude: true }).programs, named({ programs, can_exclude: true }).canExclude], [programs, true]);
+    assert.equal(named({ programs }).canExclude, false, 'only the server says the others make a set');
+    for (const data of [{ programs: [], can_exclude: true }, { can_exclude: true }]) assert.equal('programs' in named(data), false, 'nobody is blamed');
 });
 
 // ---------------------------------------------------------------------------
@@ -761,11 +766,12 @@ function fakeDom() {
                     : []
             ),
             buttons: [],
+            addEventListener: (type, fn) => { node[`on${type}`] = fn; },
         };
         return node;
     };
     for (const id of [
-        'agents-family-list', 'agents-status-note', 'agents-outcome',
+        'agents-family-list', 'agents-status-row', 'agents-status-note', 'agents-retry', 'agents-outcome',
         'agents-login-host', 'onboarding-available-subagents',
     ]) {
         nodes.set(id, make(id));
@@ -825,6 +831,90 @@ test('the step reads the shared store — it never fetches the status endpoint i
     assert.equal(dom.documentListeners.length, 0, 'pagehide must never bind to Document');
     assert.equal(dom.windowListeners.length, 0, 'the step must leave no Window listener behind');
     store.dispose();
+});
+
+test('accounts that could not be read are said once, with Try again that reads them; a gap nobody tried to read offers none', async (t) => {
+    const unread = (daemon, accounts, error = null) => ({ ...snapshotWith([]), daemon, profiles: {},
+        reads: { catalog: accounts, accounts, quota: accounts }, facets: { accounts: { observed_at: null, stale: false, error } } });
+    let settle, reads = 0;
+    const store = createClaudexorStatusStore({
+        fetchImpl: () => { reads += 1; return new Promise((resolve) => { settle = resolve; }); },
+        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
+        pollMs: 5000,
+    });
+    const dom = fakeDom();
+    const step = createAgentsStep({ doc: dom.doc, store, previewTransport: async () => { throw new Error('not asked here'); } });
+    t.after(() => { step.detach(); store.dispose(); });
+    const [row, note, retry, outcome] = ['agents-status-row', 'agents-status-note', 'agents-retry', 'agents-outcome'].map((id) => dom.nodes.get(id));
+    const read = async (status, body) => { const settled = store.refresh(); settle(json(status, body)); await settled; await flush(); };
+
+    step.mount();
+    assert.deepEqual([retry.hidden, note.textContent, outcome.textContent], [true, 'Reading your agent accounts…', ''], 'the first read is out');
+    settle(json(200, unread({ state: 'not_provisioned', runtime: { state: 'missing' } }, 'not_read')));
+    await flush();
+    assert.match(note.textContent, /were not read for this view/);
+    assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'a first launch: no engine yet, so no check failed');
+    await read(200, unread({ state: 'stale', self_started: true, runtime: { state: 'ready' } }, 'not_read'));
+    assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'the engine the first Connect is starting: not asked yet');
+    await read(200, unread({ state: 'running', self_started: true }, 'not_read'));
+    assert.match(note.textContent, /were not read for this view/);
+    assert.deepEqual([retry.hidden, outcome.textContent], [true, ''], 'a read the host discarded for a sign-in made meanwhile did not fail either');
+
+    // Our own engine runs, and its handshake for this read got no answer: that read did fail.
+    await read(200, unread({ state: 'unreachable', self_started: true }, 'not_read', 'daemon_timeout'));
+    assert.match(note.textContent, /could not be read \(daemon_timeout\)/);
+    assert.equal(retry.hidden, false);
+
+    await read(200, unread({ state: 'running' }, 'failed', 'daemon_unreachable'));
+    assert.match(note.textContent, /could not be read \(daemon_unreachable\)/);
+    assert.deepEqual([row.hidden, retry.hidden, outcome.textContent], [false, false, ''], 'one sentence, with its way on');
+
+    const before = reads;
+    const pressed = retry.onclick({ currentTarget: retry });
+    assert.deepEqual([reads - before, retry.disabled], [1, true], 'the press reads at once');
+    settle(json(200, snapshotWith(['codex'])));
+    await pressed;
+    assert.deepEqual([row.hidden, retry.hidden, retry.disabled], [true, true, false], 'read: the row takes no room');
+    assert.match(outcome.textContent, /Signed in to Codex/);
+
+    await read(503, { error: 'no answer' });
+    assert.equal(retry.hidden, false, 'a server that did not answer can be asked again');
+    assert.equal(step.declaration().subscriptionsConnected, true, 'a failed read keeps the last request to check subscriptions');
+    await read(200, unread({ state: 'running', servingMode: 'recovery_only' }, 'failed', 'daemon_recovery_only'));
+    assert.deepEqual([retry.hidden, outcome.textContent], [true, 'Your draft is kept.'], 'a recovering engine is read by itself');
+});
+
+test('a subscription declaration follows changes to the verified seat and program, independently of sign-in and quota', async (t) => {
+    const snapshot = snapshotWith(['claude']);
+    const [account] = snapshot.profiles.profiles, [program] = snapshot.harnesses;
+    const store = createClaudexorStatusStore({ fetchImpl: async () => json(200, structuredClone(snapshot)), doc: fakeDom().doc });
+    const previews = [];
+    const step = createAgentsStep({ store, doc: fakeDom().doc, previewTransport: async (draft) => {
+        previews.push(draft.subscriptionsConnected);
+        return { available_subagents: { enabled: true, items: [] } };
+    } });
+    t.after(() => { step.detach(); store.dispose(); });
+    step.mount();
+    await flush();
+    const expect = async (requested) => {
+        await store.refresh();
+        await flush();
+        assert.deepEqual([step.connected, step.declaration().subscriptionsConnected, previews.at(-1)], [['claude'], requested, requested]);
+    };
+    account.profile.credential_kind = 'api_key';
+    await expect(false);
+    account.profile.credential_kind = 'oauth_token';
+    await expect(true);  // pool says none, an enabled subscription still counts
+    account.status.availability = 'missing';
+    await expect(false);
+    account.status.availability = 'available';
+    await expect(true);
+    program.enabled = false;
+    await expect(false);
+    program.enabled = true;
+    await expect(true);
+    snapshot.profiles.accountPools = [];
+    await expect(false);
 });
 
 test('the generated onboarding draft shows a credentialed one-harness API scout and stays editable', async () => {
@@ -971,7 +1061,7 @@ test('a preview sent the roster carries its confirmed empty pool, as Start does'
     }
 });
 
-// Skip agent defaults after a refused preview sends the team shown and takes the list returned for it (applyOwnerPreview).
+// A confirmed empty pool authors the roster even when nobody edited the rows.
 // The owner's "Save without reviewers" stays with that same team; a different team returned asks for it again.
 test('Skip after a refused preview keeps the confirmed empty pool for the same team only', async () => {
     const scout = { subagent_id: 'api_scout', recommended_use: 'Research.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } };
@@ -1006,14 +1096,14 @@ test('Skip after a refused preview keeps the confirmed empty pool for the same t
             assert.ok(step.previewError, 'the preview was refused');
             assert.equal(step.allowEmptyReviewPool, true, 'a refused preview leaves the confirmation as it was');
             items = returned;
-            assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
+            assert.equal(await step.setSkipPresets(true), true);
             assert.equal(previews.at(-1)[ALLOW_EMPTY_REVIEW_POOL], true, 'Skip sends the team shown with its confirmation');
             assert.equal(step.availableSubagents.items.length, returned.length);
             assert.equal(step.allowEmptyReviewPool, kept);
             assert.equal(/data-review-pool-allow-empty checked/.test(editor.html()), kept, 'the tick shows what Start sends');
             if (kept) assert.deepEqual(step.validateSubagents(), []);
             else assert.match(step.validateSubagents().join(' '), /Save without reviewers/);
-            await step.refreshSubagentsPreview({ force: true });  // the next request carries it as Start would
+            await step.refreshSubagentsPreview({ force: true });
             assert.equal(ALLOW_EMPTY_REVIEW_POOL in previews.at(-1), kept);
         } finally {
             step.detach();
@@ -1693,8 +1783,9 @@ test('the skip choice is reflected in the outcome the owner reads before finishi
     step.mount();
     await flush();
 
+    assert.match(dom.nodes.get('agents-outcome').textContent, /Check the suggestions/);
     await step.setSkipPresets(true);
-    assert.match(dom.nodes.get('agents-outcome').textContent, /skip the automatic subscription preset/i);
+    assert.doesNotMatch(dom.nodes.get('agents-outcome').textContent, /Check the suggestions/);
     assert.deepEqual(step.declaration(), {
         subscriptionsConnected: true, skipSubscriptionPresets: true,
     });
@@ -1744,9 +1835,8 @@ test('the skip choice refreshes a failed subscription preview before completion'
     store.dispose();
 });
 
-test('preview status exposes the typed cause and explicit recovery replacement lasts one request', async () => {
+test('preview status exposes the typed cause until an answer replaces it', async () => {
     const dom = fakeDom();
-    const calls = [];
     const notices = [];
     let fail = true;
     const response = { source: 'api_default', diagnostics: [], available_subagents: { enabled: true, items: [] } };
@@ -1760,41 +1850,30 @@ test('preview status exposes the typed cause and explicit recovery replacement l
             return response;
         },
         onPreviewStatus: () => notices.push({ pending: step.previewPending, error: step.previewError }),
-        onSetupPreview: (_, { replaceReviewers }) => calls.push(replaceReviewers),
     });
     assert.equal(await step.refreshSubagentsPreview(), false);
     assert.deepEqual(step.previewFailure, { code: 'models_unavailable', canSkip: true,
         detail: 'The selected account returned no models.' });
     assert.deepEqual(notices.at(-1), { pending: false, error: 'The selected account returned no models.' });
     fail = false;
-    assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
-    assert.equal(await step.refreshSubagentsPreview({ force: true }), true);
-    assert.deepEqual(calls, [true, false]);
+    assert.equal(await step.setSkipPresets(true), true);
+    assert.deepEqual([step.previewFailure, notices.at(-1)], [null, { pending: false, error: '' }]);
     step.detach();
 });
 
-test('explicit reviewer recovery sends the visible clean roster and adopts the returned owner draft', async () => {
+test('Skip asks for an untouched list anew and never sends it back as the owner\'s; the next generation follows too', async () => {
     const dom = fakeDom(), requests = [];
-    const actor = { subagent_id: 'original', recommended_use: 'Inspect the task.',
-        route: { kind: 'api_model', target_id: 'claudexor::codex=original' }, effort: 'high' };
-    const recoveryActor = { ...actor, subagent_id: 'main-reviewer',
-        route: { kind: 'api_model', target_id: 'claudexor::codex=main' } };
-    const generated = { enabled: true, items: [actor] };
-    const recovered = { enabled: true, items: [actor, recoveryActor] };
+    const actor = (id) => ({ subagent_id: id, recommended_use: 'Inspect the task.', review_eligible: true,
+        route: { kind: 'api_model', target_id: `claudexor::codex=${id}` }, effort: 'high' });
+    const lists = ['defaults', 'factory', 'factory-of-a-new-main'].map((id) => ({ enabled: true, items: [actor(id)] }));
     const step = createAgentsStep({ doc: dom.doc,
-        previewTransport: async (payload) => {
-            requests.push(payload);
-            return { source: 'onboarding_default', available_subagents:
-                requests.length === 2 || requests.length === 4 ? recovered : generated };
-        } });
+        previewTransport: async (payload) => { requests.push(payload); return { source: 'onboarding_default', available_subagents: lists[requests.length - 1] }; } });
     assert.equal(await step.refreshSubagentsPreview(), true);
-    assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
-    assert.deepEqual(requests[1].OUROBOROS_SUBAGENTS, generated, 'clean visible actors are part of explicit recovery');
-    assert.deepEqual(step.availableSubagents, recovered);
+    assert.equal(await step.setSkipPresets(true), true);
+    assert.deepEqual(step.availableSubagents, lists[1]);
     assert.equal(await step.refreshSubagentsPreview({ force: true }), true);
-    assert.deepEqual(step.availableSubagents, recovered, 'ordinary generation cannot remove the owner recovery actor');
-    assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
-    assert.deepEqual(requests[3].OUROBOROS_SUBAGENTS, recovered, 'reprepare includes the already authored roster');
+    assert.deepEqual(step.availableSubagents, lists[2], 'the list without agent defaults still follows Main');
+    assert.deepEqual(requests.map((request) => 'OUROBOROS_SUBAGENTS' in request), [false, false, false]);
     step.detach();
 });
 
@@ -1912,20 +1991,6 @@ test('a held ask follows the tier map Start sends on the proposed routes beside 
     assert.equal(heldModelPreview(request, { model_settings: { OUROBOROS_MODEL_LIGHT: '' } }, held, mayPropose, [], send), null,
         'a Light left following Main changes no tier: the answer stands');
     assert.equal(heldModelPreview(sent(null)(held), own, held, mayPropose, [], sent(null)), null, 'no kept old tier, nothing filled');
-});
-
-// Summary says Main changed after Skip agent defaults when this binding moved since (onboarding_summary.js `recoveryMain`).
-test('Main\'s binding holds the kept old tier it runs on until a tier is picked for Main, Default too', () => {
-    const state = { mainModel: 'claudexor::codex=main', modelAccounts: {}, modelProcessingPreferences: {}, tierChoices: [],
-        retainedTier: { tier: 'fast', launch: {} } };
-    const prepared = setupMainBinding(state);
-    assert.equal(prepared, JSON.stringify(['claudexor::codex=main', '', 'fast']));
-    state.tierChoices.push('vision');
-    assert.equal(setupMainBinding(state), prepared, 'a tier picked for another role leaves Main as prepared');
-    state.tierChoices.push('main');  // Default picked for Main: the old tier no longer fills it
-    assert.equal(setupMainBinding(state), JSON.stringify(['claudexor::codex=main', '', '']));
-    assert.equal(setupMainBinding({ ...state, tierChoices: [], modelProcessingPreferences: { main: 'standard' } }),
-        JSON.stringify(['claudexor::codex=main', '', 'standard']), 'the launch map first');
 });
 
 test('the wizard roster offers the providers whose keys the owner has typed so far', async () => {

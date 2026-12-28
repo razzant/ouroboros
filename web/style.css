@@ -1155,8 +1155,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
 }
 .project-ending-details, .chat-episode-codes { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .project-answer-limitation + .project-ending-details { margin-top: var(--space-1); }
-.project-ending-details > summary { width: fit-content; min-height: var(--touch-target-min); align-content: center; cursor: pointer; }
-.project-ending-details > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.project-ending-details > summary, .msg-attachment-access > details > summary { width: fit-content; min-height: var(--touch-target-min); align-content: center; cursor: pointer; }
+.project-ending-details > summary:focus-visible, .msg-attachment-access > details > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .project-ending-details > p { margin: var(--space-1) 0 0; }
 /* Main's questions and owner actions (docs/DESIGN.md "Project question mirror"). The waiting
    pill is one of the composer's pills (Swarm / Context / Effort): their row, height and type, at
@@ -2426,6 +2426,7 @@ html[data-layout="stack"] .chat-find {
     display: flex;
     align-items: stretch;
     justify-content: center;
+    outline: none;
 }
 
 .onboarding-overlay-backdrop {
@@ -2483,6 +2484,9 @@ html[data-layout="stack"] .chat-find {
     color: var(--text-secondary);
     line-height: 1.5;
 }
+.onboarding-restart-card[data-onboarding-restart="asking"] p { margin: 0; text-align: center; }
+.onboarding-restart-card .status-mark { --mark-ink: var(--status-live-fg); margin-inline-start: 6px; }
+.onboarding-restart-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* A wide room reads in one column (DESIGN "A wide room reads in one column"): the conversation and the composer share
    one inset, the room's ordinary one or, past --room-reading-width, the one that centres the column in the room (100%
@@ -3059,14 +3063,17 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     overflow-wrap: anywhere;
 }
 
-/* A file the host could not attach to the task: wraps (names must stay readable on a phone). */
-.msg-attachment-outcome {
-    margin-top: 6px;
-    color: var(--status-warn-fg);
+/* Attachment gaps stay in view; confirmed full delivery has a quiet details door. */
+.msg-attachment-outcome, .msg-attachment-access {
+    margin-top: var(--space-1);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
+.msg-attachment-outcome, .msg-attachment-gaps { color: var(--status-warn-fg); }
+.msg-attachment-gaps > * + *, .msg-attachment-access details > div > * + * { margin-top: var(--space-1); }
+.msg-attachment-access details { margin-top: var(--space-1); color: var(--text-meta); }  /* the door's focus ring stands 4px out */
+.msg-attachment-access details[open] > div { margin-top: var(--space-1); padding-inline-start: var(--space-2); }
 
 /* Air is spacing, never paleness: a timestamp keeps its meta ink. */
 .msg-time {
@@ -4540,7 +4547,7 @@ button.chat-live-window-toggle.btn-ghost {
 }
 
 /* The subagent map (DESIGN §5 "The subagent map", task_map.js; A2 fork): beside a root's
-   words (under them on a narrow card) its team forks from the team's centre token in thin curves to at most four named
+   words (under them on a narrow card) its team forks from the team's centre token in thin curves to at most four
    rows, and the member the reader picks is read under the card in its own card. The map gives each member card a
    place: `plate` the picked one, `path` its ancestors (only their child containers stay, so the plate keeps its
    nesting), `off` the rest. Every card stays in the DOM, so counting, hydration and completion read the whole team; a
@@ -4666,17 +4673,6 @@ button.chat-live-window-toggle.btn-ghost {
         .chat-live-card[data-task-map] > .chat-live-foot:has(> .chat-live-model:not([hidden])) { row-gap: var(--space-2); }
     }
 }
-/* Beside an open map the compact Details door counts its notes (`Details 36`, task_phase_chip.js), the number its
-   accessible name already says. */
-.chat-live-notes { display: none; }
-.chat-live-card[data-task-map] > .chat-live-summary-button .chat-live-notes:not(:empty) {
-    display: inline;
-    margin-inline-start: calc(var(--space-1) * -1);
-    color: var(--text-meta);
-    font-size: var(--type-meta);   /* its door's size, never the title's */
-    line-height: var(--line-meta);
-    font-variant-numeric: tabular-nums;
-}
 
 .task-map {
     --task-map-under: var(--voice-ouroboros-card);
@@ -4758,21 +4754,49 @@ button.chat-live-window-toggle.btn-ghost {
     --tk: 28px;
 }
 .task-map-words { display: flex; flex: 1 1 auto; flex-direction: column; gap: var(--task-map-tight-gap); min-width: 0; }
-/* A member's name is its card's in two lines at most (its accessible name says it whole); under it its state, executor
-   and model, each part whole on a line while it fits. */
-.task-map-name {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    overflow: hidden;
-    overflow-wrap: anywhere;
+/* A member's name is its card's in two lines at most (its accessible name says it whole). A row keeps the end that tells
+   namesakes apart (a short id, a number) out of that cut. */
+.task-map-name,
+.task-map-tail {
     font-size: var(--type-body);
     font-weight: 500;
     line-height: var(--line-title);
     color: var(--text-primary);
     transition: var(--motion-tone);
 }
+.task-map-name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    min-width: 0;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+}
+.task-map-named { display: flex; align-items: flex-end; min-width: 0; }
+.task-map-tail { flex: none; white-space: pre; }
+/* Under a row's name, one line (task_map_rows.js): what the member said last, cut where the line ends, and its model at
+   that end. It is one line high whatever it says, words or none, so no row moves while its member talks, stands or ends.
+   The words have 12.5em of it before the model has any, or at the window's usual size a row would say two words of what
+   its member does; a model that does not fit whole beside them goes to a second line, which is never seen. */
+.task-map-line {
+    display: flex;
+    flex-flow: row wrap;
+    align-content: flex-start;
+    column-gap: var(--space-3);
+    block-size: calc(1em * var(--line-meta));
+    overflow: hidden;
+    overflow: clip;   /* a word found in that second line (the browser's own search) scrolls no box */
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.task-map-said { flex: 1 1 12.5em; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.task-map-model { flex: none; }
+.task-map-model:empty { display: none; }
+/* In the list under it its state, executor and model, each part whole on a line while it fits. */
 .task-map-meta,
 .task-map-from {
     color: var(--text-meta);
@@ -4792,8 +4816,9 @@ button.chat-live-window-toggle.btn-ghost {
 /* The rows' lines stand on whole pixels, so a row arriving above the reader moves the feed by whole pixels, which every
    engine's scroll keeps exactly (a WebKit scroll offset is whole). */
 @supports (line-height: round(1em, 1px)) {
-    .task-map-name { line-height: round(1em * var(--line-title), 1px); }
-    :is(.task-map-meta, .task-map-from) { line-height: round(1em * var(--line-meta), 1px); }
+    :is(.task-map-name, .task-map-tail) { line-height: round(1em * var(--line-title), 1px); }
+    :is(.task-map-line, .task-map-meta, .task-map-from) { line-height: round(1em * var(--line-meta), 1px); }
+    .task-map-line { block-size: round(1em * var(--line-meta), 1px); }
 }
 /* A row's buds: the first members of its own team by their marks' colours and shapes (status_mark.js paints them),
    then how many it leads. */
@@ -4811,6 +4836,7 @@ button.chat-live-window-toggle.btn-ghost {
     line-height: var(--line-meta);
     font-variant-numeric: tabular-nums;
 }
+.task-map-buds:empty { display: none; }
 .task-map-buds > span {
     display: flex;
     flex-wrap: wrap;
@@ -4844,6 +4870,18 @@ button.chat-live-window-toggle.btn-ghost {
     transition: var(--motion-tone);
 }
 .task-map-mark { width: 50%; height: 50%; fill: currentColor; }
+/* `+N`: everyone a larger team's fork does not name. Three digits make it a pill about the token's place, so the name
+   beside it keeps its column. */
+.task-map-rest { font-size: var(--type-meta); font-weight: 600; line-height: var(--line-meta); font-variant-numeric: tabular-nums; }
+.task-map-rest > :first-child {
+    display: grid;
+    place-items: center;
+    min-width: 100%;
+    height: 100%;
+    padding-inline: var(--task-map-tight-gap);
+    border-radius: 999px;
+    background: inherit;
+}
 .task-map-ring { position: absolute; inset: 0; display: none; width: 100%; height: 100%; pointer-events: none; }
 .task-map-ring circle { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-dasharray: 3.4 3.1; }
 /* Only the request names this executor's model, or nothing does yet: an unlit token, its words say which. */
@@ -4895,7 +4933,7 @@ button.chat-live-window-toggle.btn-ghost {
 :is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]) > .task-map-token > .task-map-ring {
     display: none;
 }
-:is(.task-map-row, .task-map-member)[aria-pressed="true"] .task-map-name { color: var(--tone-crimson-word); }
+:is(.task-map-row, .task-map-member)[aria-pressed="true"] :is(.task-map-name, .task-map-tail) { color: var(--tone-crimson-word); }
 :is(.task-map-row, .task-map-hub):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .task-map-member:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 
@@ -4962,9 +5000,11 @@ button.chat-live-window-toggle.btn-ghost {
 }
 .task-map-member > .ui-door-sign { color: var(--text-meta); }
 
-/* A narrow card: the centre heads its rows at their start edge, its token in line with the words above. */
+/* A narrow card: the centre heads its rows at their start edge, its token in line with the words above, and a row's line
+   is all its member's words: the model stands on the card a press opens. */
 @container livecard (max-width: 560px) {
     .task-map-hub { align-self: start; margin-inline-start: var(--task-map-hub-narrow-shift); }
+    .task-map-model { display: none; }
 }
 /* System colours drop fills: the member read and the centre stand in the highlight, a bud in the text colour, and the
    member read underlines its name. */
@@ -4976,10 +5016,10 @@ button.chat-live-window-toggle.btn-ghost {
         background: Highlight;
         color: HighlightText;
     }
-    :is(.task-map-row, .task-map-member)[aria-pressed="true"] .task-map-name { text-decoration: underline; }
+    :is(.task-map-row, .task-map-member)[aria-pressed="true"] :is(.task-map-name, .task-map-tail) { text-decoration: underline; }
 }
 @media (prefers-reduced-motion: reduce) {
-    .task-map-token, .task-map-name, .task-map-row, .task-map-member, .task-map-wires path { transition: none; }
+    .task-map-token, .task-map-name, .task-map-tail, .task-map-row, .task-map-member, .task-map-wires path { transition: none; }
 }
 
 /* The one narrow-column rule: any chat column of 620px or less (a phone, a
@@ -7272,6 +7312,9 @@ html[data-layout="stack"] .chat-toolbar-row[data-owner-tight-words]:has(> .chat-
 /* Its field is the one search capsule (ui.css .ui-search); the help under it says that a model ID can be typed. */
 .model-sheet > .chat-model-search { flex: 0 0 auto; }
 .model-sheet > .ui-field-help { flex: 0 0 auto; margin: var(--space-1) 0; padding-inline: var(--space-3); }
+/* Above the composer's field: what a model on a server means for this chat, then its media sharing. */
+.model-sheet-server { display: flex; flex: 0 0 auto; flex-direction: column; align-items: flex-start; gap: var(--space-2); padding: var(--space-2) var(--space-3) var(--space-3); }
+.model-sheet-note { margin: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .model-sheet-list { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
 /* Under a finger the list keeps at least one row of a finger's height; where the sheet is shorter than its parts (a
    phone held sideways, a help said in two lines in another language) the sheet scrolls, so a model brought into view
@@ -8277,7 +8320,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 }
 .storage-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 /* A busy action keeps its focus (aria-disabled, not disabled) but stops looking pressable. */
-:is(.storage-actions, .storage-summary-actions, .storage-free-picks, .chat-live-line) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
+:is(.storage-actions, .storage-summary-actions, .storage-free-picks, .chat-live-line, .ui-row-actions, .settings-page-lead) > .btn[aria-disabled="true"] { box-shadow: none; color: var(--text-meta); cursor: default; }
 .storage-progress {
     display: flex;
     align-items: baseline;
@@ -9643,6 +9686,31 @@ dialog .confirm-dialog.is-simple {
     font-size: var(--type-body);
     line-height: var(--line-body);
     color: var(--text-primary);
+}
+
+/* A second press in place must never answer the question an alternative opens. Both dialogs
+   are centred; keep the alternative at the start and its confirmation at the opposite end.
+   Let translated labels grow downwards within their share of the row. */
+.ui-modal-actions.is-choice {
+    --control-h: auto;
+    --control-pad-y: var(--space-2);
+    overflow-wrap: anywhere;
+}
+.ui-modal-actions.is-choice > :is([data-confirm-cancel], [data-confirm-ok]) {
+    --control-pad-x: var(--space-2);
+}
+.ui-modal-actions > [data-confirm-alternative] {
+    margin-inline-end: auto;
+    max-inline-size: calc(50% - var(--space-5));
+}
+.ui-modal-actions.is-choice > [data-confirm-cancel]:first-child + [data-confirm-ok] {
+    max-inline-size: calc(50% + var(--space-4));
+}
+@media (pointer: coarse) {
+    .ui-modal-actions.is-choice {
+        --control-pad-y: calc((var(--touch-target-min) - 1lh - 2px) / 2);
+        --control-pad-x: var(--space-2);
+    }
 }
 
 /* The facts behind a dialog's one line open from the one disclosure (ui.css details.ui-disclosure). */
@@ -12456,6 +12524,31 @@ html[data-layout="stack"] .project-panel {
     font-weight: 600;
     color: var(--text-primary);
 }
+.updates-conflicts {
+    display: grid;
+    gap: var(--space-2);
+    font-size: var(--type-body);
+    line-height: var(--line-body);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+}
+.updates-conflicts-preview { display: contents; }
+.updates-conflicts-preview:has(+ details[open]) { display: none; }
+.updates-conflicts ul {
+    list-style: none;
+    padding: 0;
+    margin: var(--space-1) 0 0;
+    color: var(--text-secondary);
+}
+.updates-conflicts li { display: flex; gap: var(--space-2); }
+.updates-conflicts li > bdi {
+    flex: none;
+    font-family: var(--font-mono);
+    color: var(--text-meta);
+}
+/* The conflict summary and the choices it informs scroll together, even on a small phone. */
+.confirm-dialog-content:has(> .updates-conflicts) { max-height: none; overflow: visible; }
+.updates-conflicts + .updates-letter-label { margin-top: var(--space-4); }
 /* The real writing time stays quiet; detailed range provenance is disclosed below. */
 .updates-letter-meta {
     font-size: var(--type-meta);

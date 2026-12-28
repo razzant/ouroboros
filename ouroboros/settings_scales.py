@@ -10,6 +10,7 @@ of it, so an unknown value can never reach a consumer.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Mapping, Optional
 
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS
@@ -271,6 +272,7 @@ _SAFETY_MODE_RANK = {"full": 2, "light": 1, "off": 0}
 # Effect vocabulary shared by the owner gateway and task-local runtime readers.
 IMMEDIATE_SETTINGS = frozenset({
     "TOTAL_BUDGET",
+    "OUROBOROS_MONTHLY_BUDGET_USD",
     "OUROBOROS_SUBAGENTS_MODE",  # live room rounds/admissions; never a task snapshot authority
     # The interface language is read live by the gateway (every /api/ui/i18n read) and by
     # the Telegram skill; a running task's runtime block keeps the tag it started with.
@@ -379,6 +381,16 @@ def parse_positive_or_unlimited(raw: Any) -> Optional[int]:
     if value < 1:
         raise ValueError(f"bound must be a positive integer, got {value}")
     return value
+
+
+def monthly_sum(value: Any) -> Optional[float]:
+    """The sum for each month a settings value names: a finite amount above zero, else ``None``, no month
+    (``unlimited``, an absent key or a damaged one)."""
+    try:
+        amount = float(str(value).strip())
+    except ValueError:
+        return None
+    return amount if math.isfinite(amount) and amount > 0 else None
 
 
 # The task round limit and the absolute task lifetime ship as "unlimited" (#1196): a fresh

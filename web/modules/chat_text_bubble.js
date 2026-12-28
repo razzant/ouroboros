@@ -8,10 +8,11 @@
 // is mounted. A host notice says its one line, Copy keeps that line, and its raw details open from Details.
 import { escapeHtmlText as escapeHtml } from './utils.js';
 import { destroyChatMarkdown, linkify, renderChatMarkdown } from './chat_markdown.js';
-import { hostRowDisplayText, hostSentenceText, hostWords, noticeWords } from './host_notice_text.js';
+import { forwardedWords, hostRowDisplayText, hostSentenceText, hostWords, noticeWords } from './host_notice_text.js';
 import { tr, tx, withPassiveLookups } from './i18n.js';
 import { rawDetails } from './ui_primitives.js';
 import { attachmentCaption, attachmentViews, resayUnconfirmedSends } from './chat_attachments.js';
+import { paintAttachmentAccess, resayAttachmentAccess } from './chat_attachment_receipts.js';
 import { renderSkillReviewDisclosure, resaySkillReviewDetail, skillReviewToggleWords, wireSkillReviewDisclosure } from './skill_review_card.js';
 import { evidenceLinkHtml, senderLabel, stampNodeTimestamp } from './chat_activity.js';
 import { adoptsRetainedCopy, captionRevisionKey, rowAddressStem, stampHistoryNode, stampVersion } from './chat_history_replay.js';
@@ -28,10 +29,22 @@ const LEGACY_HOST_SENTENCES = new Set(['task_pause_notice', 'legacy_memory_notic
 const hostBubbleText = (row, view = noticeWords(row)) => view?.line
     || (hostWords(row) && LEGACY_HOST_SENTENCES.has(row.system_type) ? hostSentenceText(row.text) : row.text);
 const localizableSender = (role, isProgress, systemType, meta) => !meta.senderLabel || (role !== 'user' && (role === 'system' || isProgress || systemType !== 'peer_letter'));
+// A Project mirror voices its recorded answer as assistant; letter parts use that voice for display only.
+const answersOwnerFiles = (text, role, isProgress, systemType) => role === 'assistant' && !isProgress
+    && (!systemType || ['project_completion_summary', 'proactive_message', 'relay_reply'].includes(systemType))
+    && Boolean(text?.trim());
 const setWords = (node, words) => { if (node && node.textContent !== words) node.textContent = words; };
 // A default author word reads the lookup every default author shares (chat_reply_quote.js): its code only when the
 // label is that role's own word, so a pin of `System` never rewrites `Thought`.
 const senderCode = (role, label) => (DEFAULT_AUTHOR[role] === label ? DEFAULT_AUTHOR_CODE[role] : '');
+// A message the owner forwarded keeps their sender line and names the words' writer after it.
+function markForwarded(bubble, from) {
+    const mark = document.createElement('span');
+    mark.className = 'sender-forwarded';
+    mark.dataset.forwardedFrom = from;
+    mark.textContent = forwardedWords(from);
+    bubble.querySelector('.sender').append(' ', mark);
+}
 
 /**
  * What a text row's `.message` shows, the one path its bubble (below) and the room's search (chat_search_words.js)
@@ -195,11 +208,13 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
             ${footer}
         `;
         stampNodeTimestamp(bubble, ts);
+        if (role === 'user' && typeof opts.reply?.forwarded_from === 'string') markForwarded(bubble, opts.reply.forwarded_from);
         if (hostRow) keepNotice(bubble, hostRow, noticePhrase, options, bubble.querySelector('.message'), richMarkdown ? rendered : null, shown);
         else if (richMarkdown && bubble.dataset.pendingRow) pendingMarkup.set(bubble, rendered);
         decorateContactSource(bubble, opts.presenceContact);
         if (attachments.length) chatMedia.mountAttachments(bubble, attachments, shown);
         if (systemType === 'peer_letter') bubble.letterCopy = (words) => syncCopy(bubble, words);
+        if (answersOwnerFiles(text, role, isProgress, systemType)) paintAttachmentAccess(bubble, opts.reply?.attachment_access);
         if (!isProgress && shown) {
             // Copy preserves a notice's line, including a rich line held in its earlier language by selection.
             syncCopy(bubble, shown);
@@ -261,10 +276,13 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         resayMessageTimes(feed);
         resayMediaChrome(feed, retainedRanges());
         resayUnconfirmedSends(feed, retainedRanges());
+        resayAttachmentAccess(feed);
         for (const bubble of feed.querySelectorAll('.chat-bubble')) {
             resayTerminalTime(bubble);
             const own = senders.get(bubble);
             if (own) writeLeadingText(bubble.querySelector('.sender'), tx(own[0], own[1], { passive: true }), retainedRanges());
+            const mark = bubble.querySelector('.sender-forwarded');
+            if (mark) setWords(mark, forwardedWords(mark.dataset.forwardedFrom, { passive: true }));
             const kept = hostText.get(bubble);
             if (!kept) continue;
             const { row, options, details } = kept;
@@ -348,6 +366,9 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
             body.classList.toggle('ui-rich-content', richMarkdown);
             keepNotice(node, hostRow, noticePhrase, options, body, richMarkdown ? rendered : null, shown);
             writeLeadingText(node.querySelector('.sender'), sender(node, role, isProgress, systemType, meta), retainedRanges());
+            if (role === 'user' && typeof opts.reply?.forwarded_from === 'string' && !node.querySelector('.sender-forwarded')) {
+                markForwarded(node, opts.reply.forwarded_from);  // a bubble shown before its row could be read
+            }
             const authored = ['user', 'assistant'].includes(role) && !isProgress && opts.textPlaceholder !== true && Boolean(shown)
                 && !unparsed;
             if (authored) body.dataset.replyBody = '';
@@ -389,13 +410,17 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
     draw.follow = retryNotes.follow;
     draw.heard = retryNotes.heard;
     draw.reconcile = function reconcile(node, text, role, { markdown = false, isProgress = false, meta = {}, legacyKey = '', opts = {}, adopt = false } = {}) {
+        const canRefreshAccess = answersOwnerFiles(text, role, isProgress, meta.systemType) && !isStaleHistoryWrite(node, opts);
         const revised = draw.revise(node, text, role, { markdown, isProgress, meta, legacyKey, opts });
         const adopted = adopt && adoptsRetainedCopy(node, opts) && replies.adopt(opts.reply, node);
         const quoted = replies.syncDerivedQuestion(node, opts.reply, { authoritative: true });
         const origin = syncSavedProjectContext(node, opts.originProjected, opts.originId);
         // A completion copy drawn before its answer's row was known (a legacy copy has no delivery id) learns it here.
         const named = openAnswerAt(node, opts.projectRowAddress);
-        return revised || adopted || quoted || origin || named;
+        // A row that says what its model received of the owner's files says it again; one that is silent leaves it.
+        const access = canRefreshAccess && Boolean(opts.reply) && 'attachment_access' in opts.reply
+            && paintAttachmentAccess(node, opts.reply.attachment_access);
+        return revised || adopted || quoted || origin || named || access;
     };
     return draw;
 }
