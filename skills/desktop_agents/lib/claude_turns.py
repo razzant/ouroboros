@@ -250,10 +250,8 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
                 # A different message cannot inherit this terminal's prompt through a superseded note.
                 # Only the still-pending input (or the new block itself) can name its prompt.
                 prompt = None
-                if pending and not pending[1][0]:
-                    pending = None
-                elif (whole and block and block["full"] and pending and pending[1] == chain
-                      and pending == _program_source(row, group[-1].get("sessionId"), notes)):
+                if (whole and block and block["full"] and pending and pending[1] == chain
+                        and pending == _program_source(row, group[-1].get("sessionId"), notes)):
                     pending = pending[0], [row["parentUuid"], None]
             group, final, calls = [], {}, {}
         if gap or (assistant and not block):
@@ -269,9 +267,9 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
                 # A call's result and a queued input can both have children. Follow the parent that was named.
                 parent, source = row.get("parentUuid"), chain[0]
                 if pending and (not source or source != parent or pending[1][0] == parent):
-                    prompt, source = pending[0], pending[1][0]
-                    if source and parent != source:
-                        prompt = None  # a missing result id cannot make this a child of the queue
+                    # A missing link is never a wildcard, including at the start of a page or after a gap.
+                    source = _id(pending[1][0])
+                    prompt = pending[0] if source and parent == source else None
                 pending = None
                 if row.get("promptId") is not None and not (source and parent == source):
                     prompt = None

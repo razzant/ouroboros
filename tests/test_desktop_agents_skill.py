@@ -3741,6 +3741,30 @@ def test_claude_history_follows_the_program_note_or_its_tip_only_while_pending(
     assert _claude_shown(cc.read(SID, last_n=20, before=before)) == ["Done: [masked].", shown]
 
 
+@pytest.mark.parametrize("parent", ["notice", "info"])
+def test_claude_a_queue_without_a_link_cannot_name_the_first_message_in_a_window(
+        skill, tmp_path, monkeypatch, parent):
+    cc, log, _ = _claude_linked_log(skill, tmp_path, monkeypatch)
+    _append_peer_rows(log, _claude_our_peer_user(), *_claude_short_answer(), {"type": "metadata", "data": "_" * 200_000})
+    start = log.stat().st_size
+    note = _claude_linked("user", "notice", "stop-record", isMeta=True, promptId="program",
+                          message={"role": "user", "content": "System update."})
+    queued = _claude_human_queue("info", promptId="queued-input")
+    del queued["uuid"]
+    _append_peer_rows(log, _claude_stop_record("final-1"), note,
+                      _claude_linked("system", "info", "notice", subtype="informational"), queued,
+                      _claude_linked_block("program-0", parent, "Reply: synthetic-", "end_turn"))
+    before = log.stat().st_size
+    _append_peer_rows(log, _claude_peer_media("image", parentUuid="program-0", promptId="program"))
+    assert _claude_shown(cc.read(SID, last_n=20)) == ["Done: [masked].", None]
+    assert cc._preview(log, SID) == "Also this."
+    monkeypatch.setattr(skill.common, "TAIL_BYTES", before - start)
+    _append_peer_rows(log, {"type": "metadata", "padding": "_" * (before - start)},
+                      _claude_linked_block("program-1", "program-0", "mask-value.", "end_turn"))
+    page = cc.read(SID, last_n=20, before=before)
+    assert page["earlier"] == start and _claude_shown(page) == [None]
+
+
 @pytest.mark.parametrize("later", [
     _claude_compact_summary(isVisibleInTranscriptOnly=False, promptId="another-prompt", parentUuid="stop-record"),
     _claude_compact_summary(isMeta=True),
@@ -3982,19 +4006,26 @@ def test_claude_a_peer_input_before_send_still_needs_its_end(skill, tmp_path, mo
         ("replied", "Done: [masked].", "separate") if ended else ("ambiguous", None, "unknown"))
 
 
-@pytest.mark.parametrize(("mode", "prompt", "shown"), [
-    ("prompt", None, None), ("prompt", "first-prompt", None), ("prompt", "new", "Done: [masked]."),
-    ("task-notification", None, "Done: [masked]."),
+@pytest.mark.parametrize(("mode", "prompt", "linked", "shown"), [
+    ("prompt", None, True, None), ("prompt", "first-prompt", True, None),
+    ("prompt", "new", True, "Done: [masked]."), ("task-notification", None, True, "Done: [masked]."),
+    ("prompt", None, False, None), ("prompt", "first-prompt", False, None),
+    ("prompt", "new", False, None), ("task-notification", None, False, None),
 ])
 def test_claude_history_does_not_reuse_an_older_prompt_after_queued_input(
-        skill, tmp_path, monkeypatch, mode, prompt, shown):
+        skill, tmp_path, monkeypatch, mode, prompt, linked, shown):
     cc, log, _ = _claude_linked_log(skill, tmp_path, monkeypatch)
+    earlier = _claude_peer_user("Earlier.", promptId="old")
     queued = _claude_peer_attachment(commandMode=mode, prompt="Another input.", origin={"kind": "human"})
-    _append_peer_rows(log, _claude_peer_user("Earlier.", promptId="old"), {**queued, "promptId": prompt},
+    if linked:
+        earlier.update(uuid="earlier", isSidechain=False)
+        queued.update(uuid="our-input", parentUuid="earlier")
+    _append_peer_rows(log, earlier, {**queued, "promptId": prompt},
                       *_claude_short_answer(), _claude_stop_record("final-1", hasOutput=True),
                       _claude_peer_media("image", parentUuid="stop-record", promptId="first-prompt"))
     assert _claude_shown(cc.read(SID, last_n=20)) == [shown]
-    assert cc._preview(log, SID) == (shown or "Another input.")
+    prior = "Another input." if mode == "prompt" else "Earlier."  # task notifications are not user inputs
+    assert cc._preview(log, SID) == (shown or prior)
 
 
 @pytest.mark.parametrize("continued", [True, False])
