@@ -71,8 +71,8 @@ def test_the_folder_of_a_killed_run_goes_a_day_later_and_a_living_ones_stays(tmp
 @pytest.mark.parametrize("options, code, stays", [((), "raise SystemExit(3)", False), (("--keep",), "pass", True)],
                          ids=["red", "kept"])
 def test_a_run_that_ended_settles_its_own_folder(tmp_path, options, code, stays):
-    old = _abandoned(tmp_path / "ob-old", gone=time.time() - custody.GRACE_SEC - 60)
-    young = _abandoned(tmp_path / "ob-young", gone=time.time() - custody.GRACE_SEC / 2)
+    old = _abandoned(tmp_path / "ob-old", gone=time.time() - 25 * 3600)
+    young = _abandoned(tmp_path / "ob-young", gone=time.time() - 23 * 3600)
     run = _safe_test(tmp_path, *options, code=code)
     _out, err = run.communicate(timeout=180)
     assert ("SAFE_TEST_RETAINED" in err) is stays, err
@@ -90,16 +90,17 @@ def test_plain_pytest_names_itself_the_owner_of_its_session_folder(tmp_path):
            if key not in {"OUROBOROS_TEST_TEMP_ROOT", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID"}}
     env.update({key: str(tmp_path) for key in ("TMPDIR", "TEMP", "TMP")})
     run = subprocess.run([sys.executable, "-m", "pytest", "-p", "tests.conftest", "--rootdir", str(tmp_path), "--confcutdir",
-                          str(tmp_path), "-o", "addopts=", "-q", "-p", "no:cacheprovider", str(tmp_path / "test_nothing.py")],
+                          str(tmp_path), "-o", "addopts=", "-q", "-p", "no:cacheprovider", "--junitxml=$HOME/report.xml",
+                          str(tmp_path / "test_nothing.py")],
                          cwd=REPO, env=env, text=True, capture_output=True, timeout=300)
     assert run.returncode == 0, run.stdout + run.stderr
     root, = _roots(tmp_path)
-    (root / "held").mkdir()
-    (root / "held" / RETENTION_MARKER).write_text("a person asked for this\n", encoding="utf-8")
+    report, = root.rglob("report.xml")  # a report asked for by name, in the folder's own disposable home
     owner = (root / custody.OWNER_MARKER).read_bytes()
-    assert _sweep(tmp_path) == []  # anything kept inside holds the whole folder, for good
+    assert _sweep(tmp_path) == [] and report.is_file()  # anything kept inside holds the whole folder, for good
     assert not (root / custody.OWNER_MARKER).exists()
-    (root / "held" / RETENTION_MARKER).unlink()
+    for marker in list(root.rglob(RETENTION_MARKER)):
+        marker.unlink()
     (root / custody.OWNER_MARKER).write_bytes(owner)
     assert _sweep(tmp_path) == [root]
 
