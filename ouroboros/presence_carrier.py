@@ -152,11 +152,14 @@ def _error_from_payload(payload: Mapping[str, Any]) -> BaseException:
     return RuntimeError(f"{payload.get('type') or 'Exception'}: {payload.get('message') or ''}")
 
 
+CAPACITY_RETRY_SEC = 5  # when a transport asks again after "no room for another turn", at the gate and at the Host's door
+
+
 def _capacity_full(busy: str) -> PresenceTurnError:
     """Version 2's typed refusal of a busy gate: the busy resource named; a conversation retries after 1 s,
-    the active-turn cap after 5 s."""
+    the active-turn cap after ``CAPACITY_RETRY_SEC``."""
     error = PresenceTurnError("presence_capacity_full", busy, disposition="retry")
-    error.retry_after = 1 if busy == "conversation" else 5
+    error.retry_after = 1 if busy == "conversation" else CAPACITY_RETRY_SEC
     return error
 
 

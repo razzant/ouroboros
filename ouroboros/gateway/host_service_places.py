@@ -235,7 +235,8 @@ def presence_wake(ctx: Any, skill_name: str, admission: Any, event: Any, event_p
                   routed: bool = False) -> tuple[Any, Any]:
     """After hearing: replay or join admitted work, else ask money, recheck attention, reserve and dispatch."""
     from ouroboros.place_intake import allowance_attention
-    from ouroboros.presence_carrier import dispatch_presence_turn
+    from ouroboros.presence_carrier import CAPACITY_RETRY_SEC, dispatch_presence_turn
+    from ouroboros.presence_runner import presence_max_active
 
     root = ctx.data_dir
     turn_id, identity, result, execution, started = _intake_facts(ctx, admission, event, continuing)
@@ -265,14 +266,17 @@ def presence_wake(ctx: Any, skill_name: str, admission: Any, event: Any, event_p
                                event=event, event_payload=event_payload, staged_files=staged_files,
                                gate_wait=continuing < 2, managed_queue=ctx.managed_queue)
 
+    # As many as the owner lets run at once, and never fewer than five: the turns themselves take the owner's number of
+    # slots in the gate, and versions 0 and 1 wait there.
     execution, _started = ctx.presence_turns.start_or_dispatch(
         turn_id, identity=identity,
-        reserve=functools.partial(ctx._enter_inflight, budget),
+        reserve=functools.partial(ctx._enter_inflight, budget, limit=max(5, presence_max_active())),
         release=functools.partial(ctx._leave_inflight, budget),
         dispatch=dispatch,
     )
     if execution is None:
-        raise PresenceIntakeRefused("too many in-flight presence requests", 429, "presence_capacity_full")
+        raise PresenceIntakeRefused("too many in-flight presence requests", 429, "presence_capacity_full",
+                                    field="capacity", retry_after=CAPACITY_RETRY_SEC)
     return None, execution
 
 
@@ -511,6 +515,7 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
         return _presence_error("the task store is importing; retry shortly", 503, "migrating", "retry")
     from ouroboros.places import PlaceError
     from ouroboros.presence_admission import PresenceAdmissionError, WakeImportPending
+    from ouroboros.presence_carrier import CAPACITY_RETRY_SEC
     from ouroboros.presence_continuation import continuation_version
     from ouroboros.presence_events import (
         PresenceEventInvalid,
@@ -606,6 +611,12 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
         return _presence_error(str(exc), 400, "presence_io_unavailable", "retry")
     except PlaceError as exc:  # a place read after capture (attention's current choices) answers as admission's does
         return _presence_exception(exc, 409)
+    except store.StoreBusy as exc:
+        if exc.reason != "contention":
+            return _presence_error(str(exc), 500, "presence_turn_unavailable", "retry")
+        # Another writer holds a store: no room this moment, and the resend finds what was saved.
+        return _presence_error(str(exc), 429, "presence_capacity_full", "retry", field="capacity",
+                               retry_after=CAPACITY_RETRY_SEC)
     except ValueError as exc:
         return _presence_error(str(exc), 400, "presence_payload_invalid", "rejected")
     except Exception as exc:

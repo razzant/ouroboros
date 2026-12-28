@@ -594,6 +594,52 @@ def test_v2_never_waits_in_the_gate_and_leaves_nothing_behind(v2, monkeypatch, c
     assert settled(h, turn_ref(h, 2))["text"] == "Second."
 
 
+NO_ROOM = {"ok": False, "code": "presence_capacity_full", "disposition": "retry", "field": "capacity", "retry_after": 5}
+
+
+@pytest.mark.parametrize("setting,door", [("1", 5), ("8", 8)])
+def test_one_connector_may_run_as_many_turns_as_the_owner_set_and_a_full_door_says_what_is_full(
+        v2, monkeypatch, setting, door):
+    """The door stopped at five whatever the owner had set. Below that it still takes five in: an older connector's
+    request waits in the gate, which alone gives the slots."""
+    monkeypatch.setenv("OUROBOROS_PRESENCE_MAX_ACTIVE", setting)
+    h = v2
+    assert all([h.host._enter_inflight("bridge:presence", door) for _ in range(door)])
+    try:
+        full = post(h, 1)
+        assert full.status_code == 429 and full.json() == {**NO_ROOM, "error": "too many in-flight presence requests"}
+        h.host._leave_inflight("bridge:presence")
+        h.script = [finish_call("Answer.")]
+        assert post(h, 1).json()["status"] == "continuing"  # the same event, once one of them has ended
+        assert settled(h, turn_ref(h, 1))["text"] == "Answer."
+    finally:
+        for _ in range(door - 1):
+            h.host._leave_inflight("bridge:presence")
+
+
+def test_a_store_held_by_another_writer_is_no_room_this_moment_and_the_same_event_starts_one_turn(v2, monkeypatch):
+    """It answered 500: a connector takes that for a failure and lets the person wait longer each time."""
+    from ouroboros.gateway import host_service_places
+    from ouroboros.store import StoreBusy
+
+    h, hearing, causes = v2, host_service_places.presence_hearing, ["contention", "uninspectable"]
+
+    def held_first(*args, **kwargs):
+        if causes:
+            raise StoreBusy("dialogue store busy: database is locked", reason=causes.pop(0))
+        return hearing(*args, **kwargs)
+
+    monkeypatch.setattr(host_service_places, "presence_hearing", held_first)
+    held_up = post(h, 1)
+    assert held_up.status_code == 429 and held_up.json() == {**NO_ROOM, "error": "dialogue store busy: database is locked"}
+    unreadable = post(h, 1)  # a store nobody can read is a failure, not a lack of room
+    assert (unreadable.status_code, unreadable.json()["code"]) == (500, "presence_turn_unavailable")
+    assert h.host.presence_turns.live() == [] and inflight(h) == 0
+    h.script = [finish_call("Answer.")]
+    assert post(h, 1).json()["status"] == "continuing"
+    assert settled(h, turn_ref(h, 1))["text"] == "Answer." and len(h.agents) == 1
+
+
 def test_distinct_conversations_run_their_own_authors_side_by_side(v2, monkeypatch):
     monkeypatch.setenv("OUROBOROS_PRESENCE_MAX_ACTIVE", "2")
     h, go = v2, threading.Event()
