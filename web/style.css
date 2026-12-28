@@ -8269,8 +8269,9 @@ button.costs-day:active { filter: var(--press); }
 .costs-key > span { display: inline-flex; align-items: center; gap: 6px; }
 .costs-key > span::before { content: ''; width: 10px; height: 10px; border-radius: 3px; background: var(--tone-crimson-soft); }
 .costs-key > [data-key="today"]::before { background: var(--tone-crimson); }
-.costs-key > [data-key="ends"]::before { background: var(--tone-amber); }
-.costs-month:not([data-ends]) .costs-key > [data-key="ends"], .costs-month[data-elsewhere] .costs-key > :not([data-key="spent"]) { display: none; }
+.costs-key > [data-key="covered"]::before { background: var(--surface-tray); }
+.costs-key > :is([data-key="ends"], [data-key="out"])::before { background: color-mix(in srgb, var(--amber) 32%, transparent); }  /* in the dark a day says its amber by its words */
+.costs-key > [hidden] { display: none; }
 .costs-last { display: none; padding: var(--space-2); }
 .costs-last-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) var(--space-2) var(--space-1); color: var(--text-meta); font-size: var(--type-section); font-weight: 500; font-variant-numeric: tabular-nums; }
 .costs-last-head > h3 { color: var(--text-primary); font-size: inherit; line-height: var(--line-title); font-weight: 600; }

@@ -63,11 +63,12 @@ export function roundedParts(values, total, unit) {
     return values.map((value, at) => (value === null ? null : whole[at] ? whole[at] * unit : value));
 }
 
-/** The running month's first lines, from the state's `accounting.month`: `{ state, figure, of, line, tone, side, ends, out }`.
- *  `ends` is the day its money runs out ('' while that is not foreseen), `out` that nothing is left now. The zone is named
- *  where the month turns at another midnight than this device's. */
+/** The running month's first lines, from the state's `accounting.month`: `{ state, figure, of, line, tone, side, ends, out,
+ *  covered }`. `ends` is the day its money runs out ('' while that is not foreseen), `out` that nothing is left now, `covered`
+ *  that the days to come before that are foreseen to have money. The zone is named where the month turns at another midnight
+ *  than this device's. */
 export function monthLead(facts) {
-    const none = { of: '', line: '', tone: '', side: '', ends: '', out: false };
+    const none = { of: '', line: '', tone: '', side: '', ends: '', out: false, covered: false };
     if (!facts) return { ...none, state: 'loading', figure: tx('Reading…') };
     const { zone, starts_at: starts, resets_at: resets, lasts_until: lasts } = facts, date = datesIn(zone);
     const [limit, spent] = [facts.limit_usd, facts.spent_usd].map(optionalFiniteNumber);
@@ -86,7 +87,7 @@ export function monthLead(facts) {
     const { amount, lessThan } = limitUsdParts(left, limit, 'left'), whole = limitUsdParts(spent, limit);
     const line = sentence(out ? passed : lasting, over, waits);
     return { state: 'available', figure: lessThan ? fmt('Less than {amount}', { amount }) : amount, of: tx('left of'), out, tone: out ? 'warn' : '',
-        line: waits ? line : line.replace(/\.$/, ''), ends: out || !short ? '' : dayIn(zone, lasts),
+        line: waits ? line : line.replace(/\.$/, ''), ends: out || !short ? '' : dayIn(zone, lasts), covered: Boolean(lasting) && !out,
         side: fmt(whole.lessThan ? 'Less than {amount} spent so far' : 'Spent {amount} so far', { amount: whole.amount }) };
 }
 
@@ -104,7 +105,7 @@ export function mindRow(snapshot, { out = false, facts = null, key = '', room = 
     if (snapshot.enabled === null) return say(tr('task.phase.unknown', 'State unknown'));
     if (out || snapshot.status === 'month_exhausted') {
         const again = datesIn(facts?.zone)(facts?.resets_at);
-        return say(facts && again ? fmt('Rests with the month until {date}', { date: { own: again } }) : tx('Rests with the month'), 'warn');
+        return say(facts && again ? fmt('Rests with the month until {date}', { date: { own: again } }).replace(DATE_SPACE, '$1$2\u00a0') : tx('Rests with the month'), 'warn');
     }
     if (daily === 0) return say(tx('Does not wake by itself'));
     if (heldWake(snapshot)) { const { word, mark } = heldWakeState(snapshot); return say(word, mark.hue === 'owner' ? 'warn' : ''); }
@@ -186,7 +187,7 @@ const PAGE = `
         <div class="costs-calendar">
             <div class="costs-week" aria-hidden="true">${WEEK.map((name) => `<span data-letter="${name[0]}">${name}</span>`).join('')}</div>
             <div class="costs-days" data-costs-days data-i18n-fmt=""></div>
-            <p class="costs-key" aria-hidden="true"><span data-key="spent">spent</span><span data-key="today">today</span><span data-key="ends">runs out</span></p>
+            <p class="costs-key" aria-hidden="true"><span data-key="spent">spent</span><span data-key="today">today</span><span data-key="covered">covered</span><span data-key="ends">runs out</span><span data-key="out">out since today</span></p>
         </div>
         <section class="ui-card costs-last" data-costs-last hidden>
             <div class="costs-last-head"><h3 data-costs-last-name data-i18n-fmt=""></h3><span data-costs-last-sum data-i18n-fmt=""></span></div>
@@ -304,7 +305,8 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
         // The days, and on a phone the last of them again with their sums.
         const days = key ? monthDays(key, { days: view?.days, today, lead: here ? lead : null }) : [];
         patchMarkupRows(parts.days, days.map(cellHtml));
-        host.toggleAttribute('data-ends', days.some(({ kind }) => kind === 'ends' || kind === 'out'));
+        const keyed = { spent: true, today: here && !lead.out, covered: here && lead.covered, ends: here && Boolean(lead.ends), out: here && lead.out };
+        host.querySelectorAll('[data-key]').forEach((node) => { node.hidden = !keyed[node.dataset.key]; });
         const last = view?.days ? days.filter(({ kind }) => kind === 'spent' || kind === 'none').slice(-LAST_DAYS).reverse() : [];
         const most = Math.max(0, ...last.map(({ value }) => value || 0));
         parts.last.hidden = !last.length;

@@ -48,7 +48,7 @@ test('Consciousness says its state, its day and what that day can take of the mo
     assert.deepEqual(say({}), ['Awake, $177 left now', '', '$123', 'At most $9,300 of the $40,000 a month']);
     assert.deepEqual(say({ spentUsd: 322.4, allowanceStatus: 'exhausted' }).slice(0, 3), ['Resting until about 10:51', 'warn', '$323']);
     assert.equal(say({ spentUsd: 322.4, allowanceStatus: 'exhausted' }, { room: '' })[0], 'Resting: its 24 hours are spent', 'no time is guessed');
-    assert.equal(say({}, { out: true })[0], 'Rests with the month until January 1');
+    assert.equal(say({}, { out: true })[0], 'Rests with the month until January\u00a01');
     assert.equal(say({ dailyUsd: 2000 })[3], 'Could take all of the $40,000 a month');
     assert.deepEqual([say({ dailyUsd: 0 })[0], say({ enabled: false })[0], say({ enabled: false })[3]], ['Does not wake by itself', 'Off', '']);
     assert.deepEqual([mindRow(null, { facts: facts(), key: '2026-12' }).text, mindRow(null).spent], ['Not checked', '—']);
@@ -260,6 +260,20 @@ test('the page says of the month for its row in the list what the row says while
     assert.deepEqual([plain(said.at(-1).text), said.at(-1).text], ['Lasts until about Dec 31', homeAnswers({ state: { spent_usd: 27800, budget_limit: 40000, accounting: { month: facts() } } }).costs.text]);
     await page.press(page.at('[data-costs-full]'));
     assert.equal(plain(said.at(-1).text), 'Lasts until about Dec 31', 'on Full breakdown too');
+});
+
+test('the key names only the colours the days shown have', async (t) => {
+    const page = await costs(t);
+    const key = () => page.calendar.querySelectorAll('[data-key]').filter((node) => !node.hidden).map((node) => node.dataset.key);
+    assert.deepEqual(key(), ['spent', 'today', 'covered', 'ends']);
+    for (const [more, shown] of [[{ lasts_until: '2026-12-31T21:00:00+00:00' }, ['spent', 'today', 'covered']], [{ lasts_until: null }, ['spent', 'today']],
+        [{ spent_usd: 40000, left_usd: 0, lasts_until: null }, ['spent', 'out']]]) {
+        page.server.month = facts(more);
+        await page.poll();
+        assert.deepEqual(key(), shown);
+    }
+    await page.press(page.calendar.querySelectorAll('[data-costs-turn]')[1]);
+    assert.deepEqual(key(), ['spent']);
 });
 
 test('the arrows stop at the first counted month and one month ahead; a past month says what was spent and never of what limit', async (t) => {
