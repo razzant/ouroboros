@@ -219,7 +219,7 @@ def _tap_across(page, selector, name):
 @pytest.mark.parametrize("strip", ["agents", "skills"])
 def test_a_tap_just_past_a_filter_toward_the_next_line_chooses_that_filter(ui, strip):
     """On a phone (320×640) Agents' fourth filter, Unavailable, takes a line of its own once the engine's status counts
-    it; on a tablet beside the owner's sidebar (1133×744, Extensions' list beside the page) Skills and Browse wrap
+    it; in a small tablet's window (800×744, the list of Settings beside the page) Skills and Browse wrap
     theirs. The first tap chooses the second line's chip, so the second tap, under All, is seen to choose All again.
     Before the chip owned the full height, the tap under All could choose the chip below it (#4599)."""
     from playwright.sync_api import expect
@@ -235,11 +235,11 @@ def test_a_tap_just_past_a_filter_toward_the_next_line_chooses_that_filter(ui, s
         expect(page.locator(AGENT_CHIPS)).to_have_count(4)
         _tap_across(page, AGENT_CHIPS, f"filter-wrap-agents-{engine}-320x640")
         return
-    page, _chips = _installed(ui, 1133, 744, touch=True, browse=True)
-    _tap_across(page, CHIPS, f"filter-wrap-installed-{engine}-1133x744")
+    page, _chips = _installed(ui, 800, 744, touch=True, browse=True)
+    _tap_across(page, CHIPS, f"filter-wrap-installed-{engine}-800x744")
     open_settings(page, "extensions/browse")
     page.locator(f'{SETTINGS} .marketplace-card[data-item="ouroboros/weather"]').wait_for()
-    _tap_across(page, BROWSE_CHIPS, f"filter-wrap-browse-{engine}-1133x744")
+    _tap_across(page, BROWSE_CHIPS, f"filter-wrap-browse-{engine}-800x744")
 
 
 # Both edges of the final chip must hit it at the same scroll position, without auto-scrolling it into view.
@@ -394,7 +394,7 @@ def test_the_last_installed_filter_stays_in_reach_above_the_keyboard(ui, visible
     # Position the result, then send a real tap only if its summary owns the point in the same visible band.
     result = details.locator("summary").evaluate("""summary => {
         const list = summary.closest('.skills-scroll');
-        const room = summary.closest('#content');
+        const room = summary.closest('#place-window');  // the window ends above the keyboard, with its air around it
         summary.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
         const {left, width, top, height} = summary.getBoundingClientRect();
         const x = left + width / 2, y = top + height / 2;
@@ -408,13 +408,13 @@ def test_the_last_installed_filter_stays_in_reach_above_the_keyboard(ui, visible
     }""")
     x, y = result["point"]
     assert result["layoutHeight"] == layout_height and result["visible"] == visible and result["scrollY"] == 0, result
-    assert result["roomHeight"] == visible, ("the room uses the short height before the tap", result)
+    assert visible * 0.8 < result["roomHeight"] < visible, ("the window uses the short height before the tap", result)
     assert result["overflow"] in {"auto", "scroll"} and result["listHeight"] >= 44 and result["listOffset"] > 0, result
     assert 0 < x < width and 0 < y < visible and result["hit"], ("the filtered result is in reach", result)
     page.touchscreen.tap(x, y)
     expect(details).to_have_js_property("open", True)
     tap_height = page.evaluate("() => window.__detailsTapRoomHeight")
-    assert tap_height == visible, ("the room still uses the short height at the Details click", tap_height, result)
+    assert tap_height == result["roomHeight"], ("the window still uses the short height at the Details click", tap_height, result)
     shot(page, f"filter-reach-installed-{ui['engine']}-{width}x{layout_height}-visible{visible}",
          {"x": 0, "y": 0, "width": width, "height": visible})
     page.close()

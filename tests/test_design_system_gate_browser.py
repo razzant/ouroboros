@@ -254,11 +254,13 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
         for name in pages:
             open_nav(page, name)
             root = f'#page-{name}'
-            # The whole window with its own ×, which stands outside the page.
-            assert page.locator('.place-close').is_visible() != (page.locator('html').get_attribute('data-telegram-back') == 'back')
-            facts[f'{name}/window'] = page.evaluate(MEASURE, '#place-window')
-            if any(facts[f'{name}/window'].values()):
-                failures[f'{name}/window'] = facts[f'{name}/window']
+            # The whole window with its own ×, which stands outside the page; Main is the room under it and has neither.
+            host_back = page.locator('html').get_attribute('data-telegram-back') == 'back'
+            assert page.locator('.place-close').is_visible() == (name != 'chat' and not host_back), (name, host_back)
+            if name != 'chat':
+                facts[f'{name}/window'] = page.evaluate(MEASURE, '#place-window')
+                if any(facts[f'{name}/window'].values()):
+                    failures[f'{name}/window'] = facts[f'{name}/window']
             if name == 'settings':
                 def measure_settings(view):
                     if view == 'extensions':
