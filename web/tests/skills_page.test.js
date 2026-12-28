@@ -606,9 +606,9 @@ test('Sources Publish one opens Skills on the retained cards, filtered even whil
         await settle(); // Let optional facts arrive before the first list; this fixture does not model template enrichment.
         finish(initial);
         await settle();
-        const answer = () => controls.page.querySelector('[data-extensions-open="extensions/skills"]').querySelector('[data-extensions-answer]').textContent;
+        const answer = () => controls.page.querySelectorAll('[data-side]').map((row) => row.querySelector('.connection-name').textContent).join(', ');
         const good = answer();
-        assert.match(good, /^2 installed/);
+        assert.match(good, /^\d on, \d switched off$/, 'the sheet under the page counts them');
         const local = list.querySelector('[data-skill="local-example"]');
         const downloaded = list.querySelector('[data-skill="downloaded-example"]');
         assert.equal(local.hidden, false);
@@ -639,7 +639,8 @@ test('Sources Publish one opens Skills on the retained cards, filtered even whil
         finishState(reply({ github_token_configured: false }));
         await settle();
         assert.match(document.getElementById('skills-status').textContent, /Showing the previous list/);
-        assert.equal(answer(), `Last known: ${good}`);
+        assert.equal(answer(), good);
+        assert.equal(controls.page.querySelector('[data-note-words]').textContent, 'The installed skills could not be read.');
         assert.equal(list.querySelector('[data-skill="local-example"]'), local);
         assert.equal(list.querySelector('[data-skill="downloaded-example"]'), downloaded);
         assert.equal(local.hidden, false);
@@ -649,7 +650,7 @@ test('Sources Publish one opens Skills on the retained cards, filtered even whil
         finish(reply({ skills: [] }));
         await retry;
         await settle();
-        assert.equal(answer(), 'None yet');
+        assert.equal(answer(), '0 on, 0 switched off');
         layers.back('escape');
         await settle();
         assert.deepEqual([state.settingsPath, document.activeElement === publish], ['extensions/sources', true]);
@@ -724,7 +725,7 @@ test('Sources arrival and Refresh use one authoritative list for both its row an
     const controls = mountSkillPages({ env, state, layers, showPage });
     try {
         env.document.getElementById('skills-installed-search').value = '';
-        const answer = () => controls.page.querySelector('[data-extensions-open="extensions/sources"]').querySelector('[data-extensions-answer]').textContent;
+        const answer = () => controls.page.querySelector('[data-extensions-open="extensions/browse"]').querySelector('.connection-fact').textContent;
         const pane = env.document.getElementById('skills-pane-sources');
         const refresh = env.document.getElementById('skills-refresh');
         const status = () => pane.querySelector('.skills-sources-id')?.textContent || '';
@@ -736,7 +737,7 @@ test('Sources arrival and Refresh use one authoritative list for both its row an
         assert.equal(answer(), '');
         assert.doesNotMatch(status(), /0 sources/);
         await settleRead(reads[0], fail);
-        assert.equal(answer(), 'Could not read');
+        assert.equal(answer(), '', 'a list that was never read is not counted');
         assert.match(status(), /couldn’t be read:/);
         assert.equal(reads.length, 1, 'a first-start check does not retry a failed arrival');
 
@@ -748,11 +749,11 @@ test('Sources arrival and Refresh use one authoritative list for both its row an
         await settle();
         assert.equal(reads.length, 3, 'an explicit Refresh supersedes the arrival read');
         await settleRead(reads[2], reply({ sources: [{ id: 'one', kind: 'git', name: 'Fresh list' }] }));
-        assert.equal(answer(), '1 connected');
+        assert.equal(answer(), '1 source');
         assert.match(status(), /1 source connected/);
         assert.match(pane.querySelector('[data-source-row="one"]').textContent, /Fresh list/);
         await settleRead(reads[1], fail);
-        assert.equal(answer(), '1 connected');
+        assert.equal(answer(), '1 source');
         assert.match(status(), /1 source connected/, 'an obsolete failure cannot repaint the view, even with catalog health pending');
         finishCatalog(catalog);
         await pending;
@@ -761,7 +762,7 @@ test('Sources arrival and Refresh use one authoritative list for both its row an
         await settle();
         assert.equal(reads.length, 4);
         await settleRead(reads[3], fail);
-        assert.equal(answer(), 'Last known: 1 connected');
+        assert.equal(answer(), '1 source');
         assert.match(status(), /couldn’t be read:/);
         assert.match(pane.querySelector('[data-source-row="one"]').textContent, /Fresh list/);
         finishCatalog(catalog);

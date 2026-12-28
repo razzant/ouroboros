@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { normalizePlacesResponse } from '../modules/consciousness_api.js';
-import { breakLines, findConnections, rowOf, rowWords, serviceNamed, serviceRows, servicesDeclared, skillCounts, statusPairs } from '../modules/connections.js';
+import { breakLines, findConnections, rowOf, rowWords, serviceNamed, serviceRows, servicesDeclared, skillCounts, stateWords, statusPairs } from '../modules/connections.js';
 import { seenOf } from '../modules/mcp_mend.js';
 
 const skill = (name, more = {}) => ({ name, title: more.title ?? name, enabled: true, permissions: [], connects: [], mcp_servers: [], ...more });
@@ -51,6 +51,8 @@ test('two skills of one service stand in its row, under the first spelling decla
     assert.deepEqual(servicesDeclared(skills[2]), ['Matrix', 'Discord']);
     assert.deepEqual(servicesDeclared({ connects: ['Slack'], destination: 'vendor:SLACK' }), ['Slack'], 'one service named twice is one');
     assert.deepEqual([serviceNamed('vendor: Slack '), serviceNamed('host'), serviceNamed('vendor:'), serviceNamed(undefined)], ['Slack', '', '', '']);
+    assert.deepEqual([serviceNamed(['vendor:Slack']), serviceNamed(`vendor:${'a'.repeat(113)}`).length, serviceNamed(`vendor:${'a'.repeat(114)}`)], ['', 113, ''],
+        'a word the host does not take joins nothing');
     assert.equal(skillCounts(skills, rows).on.n, 4, 'the count is of every installed skill, as on their page');
     assert.deepEqual(skillCounts(skills, rows).on.names, ['Weather'], 'its examples are the ones without a row');
 });
@@ -102,8 +104,9 @@ test('no part stands in two rows and no part of a service is lost, on a listing 
 });
 
 test('a connector that was removed leaves its chats a row with nothing to switch; another Ouroboros of the owner\'s is no connector', () => {
-    const rows = serviceRows({ skills: [], servers: [], places: places([], [place('p1', 'slack_bot', { provider: 'slack', state: 'paused' }), place('peer', 'ouroboros')]) });
-    assert.deepEqual([shape(rows), rows[0].path, rows[0].on, rows[0].connect], [[['talk', 'slack', '']], 'extensions/skill/slack_bot', true, null]);
+    const gone = { readiness: { text: 'Connector unavailable', tone: 'warn' } };
+    const rows = serviceRows({ skills: [], servers: [], places: places([], [place('p1', 'slack_bot', { provider: 'slack', state: 'paused', ...gone }), place('peer', 'ouroboros')]) });
+    assert.deepEqual([shape(rows), rows[0].path, rows[0].on, rows[0].connect, rowWords(rows[0]).text], [[['talk', 'slack', '']], 'extensions/skill/slack_bot', true, null, 'Connector unavailable']);
     assert.equal(rowOf(rows, 'extensions/skill/slack_bot'), rows[0]);
 });
 
@@ -165,14 +168,22 @@ test('a status of another list says nothing of these servers: no state, no step,
     assert.equal(rowWords(serviceRows({ servers, token: 'list@1', status: other })[0]).text, 'Stopped');
 });
 
-test('the MCP client off or missing is said of a service that is only servers, apart from each saved switch', () => {
+test('the MCP client off or missing is no fact of a row, whose own switch stands: it is said once for all of them (noteOf)', () => {
     const servers = [server('docs'), server('old', { enabled: false }), server('slack', { destination: 'vendor:Slack' })];
     const skills = [skill('slack_bot', { connects: ['Slack'] })], where = places([connector('slack_bot', 'Slack')], [place('p1', 'slack_bot'), place('p2', 'slack_bot')]);
     const off = { ...status(stopped('docs'), { ...listed('old'), enabled: false }, stopped('slack')), enabled: false };
     const rows = serviceRows({ skills, servers, status: off, places: where });
-    assert.deepEqual(rows.map((row) => [row.name, row.on, rowWords(row).text]), [['Slack', true, '2 chats'], ['docs', true, 'MCP servers off'], ['old', false, '']]);
+    assert.deepEqual(rows.map((row) => [row.name, row.on, rowWords(row).text]), [['Slack', true, '2 chats'], ['docs', true, ''], ['old', false, '']]);
+    assert.deepEqual(rows.map(stateWords), ['Talks in 2 chats', 'On', 'Switched off']);
+    assert.deepEqual(rows.flatMap((row) => row.parts.filter((part) => part.kind === 'server').map((part) => part.waits)), ['off', 'off', 'off']);
     assert.deepEqual(breakLines(rows, { status: off }), []);
-    assert.equal(rowWords(serviceRows({ servers, status: { ...status(), sdk_available: false } })[0]).text, 'MCP client unavailable');
+    assert.equal(serviceRows({ servers, status: { ...status(), sdk_available: false } })[0].parts[0].waits, 'missing');
+});
+
+test('while the saved settings are not read, the servers the status names stand as rows without a word of whose they are', () => {
+    const rows = serviceRows({ skills: [skill('jira', { title: 'Jira tools' })], servers: null, status: status(listed('jira_api', 41, { name: 'Jira' }), { ...listed('old', 0), enabled: false }) });
+    assert.deepEqual([shape(rows), rows.map((row) => row.on), rowWords(rows[0]).text], [[['work', 'Jira', 'server:jira_api'], ['work', 'old', 'server:old']], [true, false], '41 tools']);
+    assert.deepEqual(serviceRows({ skills: [], servers: null, status: null }), []);
 });
 
 test('servers that share an ID are one part without a switch, and so are entries without one; both lead to where they are corrected', () => {

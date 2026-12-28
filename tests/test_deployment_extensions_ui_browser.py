@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 import pytest
 
 from tests.settings_browser_helpers import open_settings, settings_page
+from tests.settings_section_helpers import extensions_door
 from tests.test_ui_smoke_playwright import _fixture_interpreter, direct_server_with_data  # noqa: F401
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -97,8 +98,8 @@ def _shot(page, evidence, name, locator=None):
 
 
 def _open_installed(page):
-    """The old address opens Extensions, a page of Settings, at every width: its Skills row opens the installed skills."""
-    row = page.locator('#page-settings [data-extensions-open="extensions/skills"]')
+    """The old address opens Extensions, a page of Settings, at every width: its count of skills opens the installed skills."""
+    row = extensions_door(page, "extensions/skills")
     row.wait_for(state="visible", timeout=60_000)
     row.click()
 

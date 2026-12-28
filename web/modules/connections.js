@@ -21,8 +21,8 @@ const count = (n, one, many) => fmt(n === 1 ? one : many, { n });
 /** Two names as the catalog compares them: case, spaces, `_` and `-` alike. */
 const sameName = (a, b) => nameMatch(a, [b]) === 0;
 
-/** The service a declared `destination` names (`vendor:Slack`), '' for `host`, `device` or none. */
-export const serviceNamed = (destination) => (String(destination || '').startsWith('vendor:') ? String(destination).slice(7).trim() : '');
+/** The service a declared `destination` names (`vendor:Slack`), '' for `host`, `device`, none, or one longer than the host takes. */
+export const serviceNamed = (destination) => (typeof destination === 'string' && destination.length <= 120 && destination.startsWith('vendor:') ? destination.slice(7).trim() : '');
 
 /** The services a skill names, each once in its first spelling: those its places connect, and its own `destination`. */
 export function servicesDeclared(skill) {
@@ -171,11 +171,29 @@ export function rowOf(rows, path) {
     return rows.find((row) => row.parts.some(named) || (kind === 'skill' && row.connector === name)) || null;
 }
 
-/** What the row's chats are called: a connector that hears direct messages talks in chats, any other works in places. */
-export const chatsLabel = (row, n = row.places.length) => {
-    const hears = [...row.connectors, ...row.places].flatMap((each) => list(each.facts)).some((fact) => (fact?.id ?? fact) === 'direct_message');
-    return hears ? count(n, '{n} chat', '{n} chats') : count(n, '{n} place', '{n} places');
-};
+// A connector that hears direct messages talks in chats; any other works in places.
+const talks = (row) => [...row.connectors, ...row.places].flatMap((each) => list(each.facts)).some((fact) => (fact?.id ?? fact) === 'direct_message');
+const chatsLabel = (row) => (talks(row) ? count(row.places.length, '{n} chat', '{n} chats') : count(row.places.length, '{n} place', '{n} places'));
+
+/** Why all the chats of a row that are not paused are quiet now, in the host's words (a spent allowance, a Panic), where it is one
+ *  cause for them all; '' where they are not, or each has its own. */
+export function quietWords(row) {
+    const causes = new Set(row.places.filter((place) => place.state !== 'paused').map((place) => place.quiet?.word || ''));
+    const [cause] = causes;
+    return causes.size === 1 && cause ? tx(cause, cause) : '';
+}
+
+/** What a service does now, for the head of its page: that it is off or partly off, where it talks, or the fact its row says.
+ *  What it waits for stands in lines of its own there. */
+export function stateWords(row) {
+    if (!row.on) return tx('Switched off');
+    if (row.parts.some((part) => !part.on)) return tx('Partly on');
+    if (row.connect) return tx('Nothing connected yet');
+    if (row.moves.length) return tx('On');
+    const { text } = rowWords(row);
+    if (!row.places.length || text !== chatsLabel(row)) return text || tx('On');
+    return [fmt(talks(row) ? 'Talks in {chats}' : 'Works in {chats}', { chats: text }), quietWords(row)].filter(Boolean).join(' · ');
+}
 
 const WAITS = { stopped: 'Stopped', ended: 'Sign-in ended', access: 'Needs more access', needs: 'Needs you', first: 'Needs sign-in' };
 
@@ -190,12 +208,11 @@ export function rowWords(row) {
     if (row.connect) return say('');
     const off = row.parts.find((part) => !part.on);
     if (off) return say(tx(off.kind === 'server' ? 'Server off' : 'Skill off'));
-    const idle = row.connectors.find((each) => each.readiness && each.readiness.tone !== 'ok' && !isOwnerBotPair(each));
+    // Chats whose connector was removed say so themselves; no part is left that could.
+    const idle = (row.parts.length ? row.connectors : row.places).find((each) => each.readiness && each.readiness.tone !== 'ok' && !isOwnerBotPair(each));
     if (idle) return say(tx(idle.readiness.text, `places.readiness.${idle.readiness.text}`));
     if (row.places.length) return say(chatsLabel(row));
     const servers = row.parts.filter((part) => part.kind === 'server');
-    const waits = servers.length === row.parts.length && servers.find((part) => ['off', 'missing'].includes(part.waits));
-    if (waits) return say(tx(waits.waits === 'off' ? 'MCP servers off' : 'MCP client unavailable'));
     const pitch = row.parts.map((part) => part.skill?.catalog_pitch).find(Boolean);
     if (pitch) return say(tx(pitch));
     if (servers.some((part) => part.answers)) return say(count(servers.reduce((sum, part) => sum + (part.tools || 0), 0), '{n} tool', '{n} tools'));

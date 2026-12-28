@@ -13,6 +13,7 @@ from ouroboros.skill_loader import compute_content_hash
 from tests._shared import producer_evidence_dir
 from tests._shell_navigation import close_place
 from tests.candidate_checkout import candidate_checkout
+from tests.settings_section_helpers import extensions_door
 from tests.system_e2e.harness import (
     ArtifactOracle, ScriptedStubModel, keyless_settings, start_server, wait_until,
 )
@@ -87,8 +88,8 @@ def test_repair_button_records_owner_intent_and_runs_the_installed_skill(tmp_pat
                 browser = pw.chromium.launch(headless=True)
                 try:
                     page = browser.new_page(viewport={"width": 1280, "height": 850})
-                    page.goto(server.base_url + "/#skills")  # Extensions, a page of Settings: its Skills row opens the cards
-                    page.locator('[data-extensions-open="extensions/skills"]').click()
+                    page.goto(server.base_url + "/#skills")  # Extensions, a page of Settings: its count of skills opens the cards
+                    extensions_door(page, "extensions/skills").click()
                     card = page.locator(f'.skills-card[data-skill="{name}"]')
                     card.get_by_role("button", name="Ask Ouroboros to fix", exact=True).wait_for()
                     page.screenshot(path=str(evidence / "repair-and-run-card.png"))

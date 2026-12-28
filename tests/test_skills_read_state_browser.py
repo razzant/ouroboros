@@ -21,6 +21,7 @@ from tests._skills_page_harness import (
     refresh,
     skills_browser as _skills_browser,
 )
+from tests.settings_section_helpers import extensions_door
 
 pytestmark = [pytest.mark.ui_browser]
 skills_browser = _skills_browser
@@ -580,7 +581,7 @@ def test_skills_tabs_and_bottom_edge_menu(skills_browser, browser_name, width):
         row = page.locator('#page-settings [data-settings-open="extensions"]')
         if row.is_visible():  # two panes: the list stands beside the page
             row.click()
-            page.locator('#page-settings [data-extensions-open="extensions/browse"]').click()
+            extensions_door(page, "extensions/browse").click()
             assert row.get_attribute("aria-current") == "page"
         else:
             open_view(page, 'browse')

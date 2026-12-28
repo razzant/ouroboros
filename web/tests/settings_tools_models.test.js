@@ -231,7 +231,7 @@ test('a server\'s page saves its one entry and keeps the switch out of the form;
     const page = await open(t, 'tools/files');
     const card = page.container.querySelector('[data-mcp-card]');
     assert.equal(card.dataset.entryId, 'files');
-    for (const hook of ['[data-editor-save]', '[data-mcp-test]', '[data-editor-remove]', '[data-editor-result]', '[data-entry-switch]']) assert.ok(inside(card, hook), hook);
+    for (const hook of ['[data-editor-save]', '[data-mcp-test]', '[data-editor-remove]', '[data-mcp-to-list]', '[data-editor-result]', '[data-entry-switch]']) assert.ok(inside(card, hook), hook);
     const command = card.querySelectorAll('[data-mcp-field]').find((node) => node.dataset.mcpField === 'command');
     command.value = 'node';
     await command.fire('input');
@@ -473,6 +473,29 @@ test('a new server is saved as one more entry with an ID, and a taken ID is refu
     assert.deepEqual(page.opened, ['tools'], 'the list shows the new head');
     assert.equal(collectMcpSettings().MCP_SERVERS.length, 3);
 });
+
+// `lists`: the list of servers stands under the form. Without it the form lies over the page of its service, or the sheet of them.
+for (const lists of [true, false]) for (const act of ['Remove', 'Save a new one', 'Discard a new one']) {
+    test(`${act} on a form ${lists ? 'the list opened goes back to the list' : 'its service opened ends at the services, which say what was done'}`, async (t) => {
+        const page = await open(t, act === 'Remove' ? 'tools/files' : 'tools/+new');
+        const went = [], told = [];
+        page.window.addEventListener('ouro:connection-told', ({ detail }) => told.push(detail.words));
+        Object.assign(page.ctx, { pageHandle: (path) => (path === 'tools' && lists ? {} : undefined), openSettings: (to, options = {}) => { went.push([to, Boolean(options.instead)]); return true; } });
+        const press = (selector) => { const target = page.container.querySelector(selector); return target.fire('click', { target }); };
+        if (act === 'Save a new one') {
+            for (const [name, value] of [['name', 'Git Hub'], ['url', 'https://example.com/mcp']]) {
+                const input = page.container.querySelectorAll('[data-mcp-field]').find((node) => node.dataset.mcpField === name);
+                input.value = value;
+                await input.fire('input');
+            }
+        }
+        await press(act === 'Save a new one' ? '[data-editor-save]' : '[data-editor-remove]');
+        await settle();
+        if (lists) return void assert.deepEqual([went, told], [[['tools', false]], []]);
+        assert.deepEqual([went, told], act === 'Remove' ? [[['extensions', false]], ['Removed Files.']]
+            : act === 'Save a new one' ? [[['extensions/server/git_hub', true]], ['Added Git Hub. It is off until you switch it on.']] : [[['extensions', false]], ['']]);
+    });
+}
 
 for (const action of ['save', 'add', 'remove']) test(`late MCP ${action} leaves the current entry and its focus alone`, async t => {
     let path = action === 'add' ? 'tools/+new' : 'tools/files';

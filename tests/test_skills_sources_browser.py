@@ -124,9 +124,9 @@ def test_skills_count_follows_the_visible_list(skills_browser, width):
         skills.answers["/api/ui/contributions"] = {}
         page.goto(URL + "?host_modules", wait_until="networkidle")
         _tab(page, "tools")
-        # Beside a page the list of Settings says it; one column says it in the rows of Extensions, once they are on screen.
+        # Beside a page the list of Settings says it; one column says it in the counts of Extensions, once they are on screen.
         answer, words = ((page.locator('[data-settings-open="extensions"] [data-settings-answer]'), "{} skills") if width == 1280
-                         else (page.locator('[data-extensions-open="extensions/skills"] [data-extensions-answer]'), "{} installed"))
+                         else (page.locator('[data-extensions-open="extensions/skills"][data-side="off"]'), "{} switched off"))
         rows = [{"name": name, "enabled": False} for name in ("notes", "calendar")]
         skills.set_skills(rows)
         reads = skills.requests.count(("GET", "/api/extensions"))
@@ -380,14 +380,14 @@ def test_browse_words_hold_when_the_source_list_answers_late_with_another_settin
         assert detail in sheet.inner_text()
         install = sheet.locator('[data-sheet-action="install"]')
         install.focus()
-        # The late list: the same source, now set to install without review, and one source fewer (the count in the row
-        # of Extensions says the list arrived). An Install pressed now would go without review; no sentence here says otherwise.
+        # The late list: the same source, now set to install without review, and one source fewer (the count beside Browse
+        # more, on Extensions, says the list arrived). An Install pressed now would go without review; no sentence here says otherwise.
         late = _sources()
         late["sources"] = [row for row in late["sources"] if row["id"] != "my-folder"]
         next(row for row in late["sources"] if row["id"] == "ouroboros-community")["trust"] = "trusted"
         skills.hold.clear()
         skills.release("/api/skill-sources", late)
-        expect(page.locator('[data-extensions-open="extensions/sources"] [data-extensions-answer]')).to_contain_text("4 connected")
+        expect(page.locator('[data-extensions-open="extensions/browse"] .connection-fact')).to_contain_text("4 sources")
         assert said in card.inner_text(), "the shown entry keeps its own conditional sentence"
         assert detail in sheet.inner_text()
         assert install.evaluate("element => element === document.activeElement"), "the open detail keeps the keyboard"

@@ -2,7 +2,7 @@
  *  listing's answer confirms and the step it leaves, what its status says of it, what it waits for from the owner
  *  (`mcpMove`) and the sign-in it offers, where a server that signs in elsewhere is mended, and how saved servers that
  *  share one ID are told apart. It keeps no state, so a room's link (chat_media.js), the summaries (settings_home.js,
- *  extensions.js), the server's page (mcp_settings.js) and the provider's return page (provider_return.js) read one
+ *  connections.js), the server's page (mcp_settings.js) and the provider's return page (provider_return.js) read one
  *  answer each. */
 import { fmt } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
@@ -275,9 +275,9 @@ const UNANSWERED = { MCP_TIMEOUT: 'no answer in time', MCP_ERROR: 'the server co
     MCP_AUTH_REQUIRED: 'the server asked for a sign-in' };
 
 /** What a server that is on waits for from the owner, or null. One fact, its cause and one act, the same on Ouroboros's card
- *  (settings_home.js), on the server's page and on its line of the list (mcp_settings.js): `said` names the server; `fact` says
- *  it where the name already stands, `brief` in one narrow line, the state first; `why` is the cause ('' where the fact is the
- *  whole of it); `button` is the act's word, `label` the same with the server's name, for a list of such buttons, and
+ *  (settings_home.js), on the pages of services (connections.js), on the server's own page and on its line of the list
+ *  (mcp_settings.js): `said` names the server; `fact` says it where the name already stands; `why` is the cause ('' where the
+ *  fact is the whole of it); `button` is the act's word, `label` the same with the server's name, for a list of such buttons, and
  *  `act` what a press does: 'reconnect' asks the server for its tool list again, 'sign_in' begins a sign-in, 'open' leads to
  *  what has to be corrected. `stopped`: it does not work now; without it, it waits for its first sign-in or for more access.
  *  Null where it works, is off, cannot run here or was signed out on purpose, and where it answers but its list came with a
@@ -286,7 +286,7 @@ export function mcpMove(row, { envelope = null, enabled = row?.enabled === true 
     if (!row || !enabled || row.enabled === false || envelope?.enabled === false || envelope?.sdk_available === false) return null;
     const name = row.name || row.id || { own: 'An MCP server' };  // a rejected entry can have neither
     const pressed = (act, button) => ({ act, button, label: fmt('{action}: {server}', { action: { own: button }, server: name }) });
-    const stopped = (why, act = 'open', button = 'Open') => ({ said: fmt('{name} stopped', { name }), brief: fmt('Stopped: {name}', { name }),
+    const stopped = (why, act = 'open', button = 'Open') => ({ said: fmt('{name} stopped', { name }),
         fact: 'Stopped', why, ...pressed(act, button), stopped: true });
     if (row.code === 'MCP_ID_AMBIGUOUS') {
         return stopped(row.configured_count > 1 ? fmt('{n} saved servers use this ID, so none of them runs', { n: row.configured_count })
@@ -308,15 +308,15 @@ export function mcpMove(row, { envelope = null, enabled = row?.enabled === true 
 
 /** What the summaries say of these servers beside how many are on, and whether one waits for the owner (`owner`). `stopped` is
  *  said first, since it is what the row is looked at for: the one server that does not work by its name, several by their
- *  number (`words`: mcpMove's `said`, or its `brief`). `rest`: how many wait for a first sign-in or for more access, and how
+ *  number. `rest`: how many wait for a first sign-in or for more access, and how
  *  many are on with something wrong in their list, which is a fact and no move of the owner's. */
-export function serverFacts(rows, words = 'said') {
+export function serverFacts(rows) {
     const all = rows.map((row) => mcpMove(row)), moves = all.filter(Boolean);
     const stopped = moves.filter((move) => move.stopped), signIn = moves.length - stopped.length;
     const failing = rows.filter((row, at) => mcpServerOn(row) && !all[at]
         && (row.last_error || row.publication_error || row.latest_attempt?.partial || row.latest_attempt?.ok === false)).length;
     return { owner: moves.length > 0,
-        stopped: stopped.length > 1 ? fmt('{n} servers stopped', { n: stopped.length }) : stopped[0]?.[words] || '',
+        stopped: stopped.length > 1 ? fmt('{n} servers stopped', { n: stopped.length }) : stopped[0]?.said || '',
         rest: [signIn ? fmt(signIn === 1 ? '{n} needs sign-in' : '{n} need sign-in', { n: signIn }) : '',
             failing ? fmt('{n} failing', { n: failing }) : ''].filter(Boolean) };
 }

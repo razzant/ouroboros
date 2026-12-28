@@ -19,7 +19,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests._shell_navigation import close_place, CROWD, NEED, open_drawer, settle
-from tests.settings_section_helpers import extensions_page, header_back
+from tests.settings_section_helpers import extensions_door, extensions_page, header_back
 from tests.test_design_system_gate_browser import seed_page, sidebar_metrics
 from tests.test_shell_interactions_browser import boot, chromium_ui, evidence, shell_ui
 
@@ -838,7 +838,7 @@ def test_extensions_keeps_its_addresses_and_is_a_page_of_settings(shell_ui, tmp_
         shown('icon', 'extensions/browse')
         row.click()
         shown('row', 'extensions')
-        page.locator('#page-settings [data-extensions-open="extensions/skills"]').click()
+        extensions_door(page, 'extensions/skills').click()
         shown('skills', 'extensions/skills')
         facts['back'] = header_back(page).get_attribute('aria-label')
         header_back(page).click()

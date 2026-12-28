@@ -5,7 +5,7 @@ it: `docs/DESIGN.md` "References and actions". Rows are sorted by text so that t
 the same thing sit together: when your diff adds a row, read its neighbours.
 
 409 controls with fixed text in 377 rows, 253 distinct texts;
-395 more controls build their text at run time and are not listed.
+401 more controls build their text at run time and are not listed.
 
 ## Fixed control text
 
@@ -396,6 +396,7 @@ An owner intent that has a door is raised by exactly one module (`ouro:open-proj
 
 | event | raised by |
 |---|---|
+| `ouro:connection-told` | modules/mcp_settings.js |
 | `ouro:costs-level` | modules/costs.js |
 | `ouro:dashboard-subtab-hidden` | modules/dashboard.js |
 | `ouro:dashboard-subtab-shown` | modules/dashboard.js ×3 |

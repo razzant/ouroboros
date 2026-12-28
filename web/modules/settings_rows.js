@@ -608,7 +608,7 @@ export const HOME_ROWS = [
     { id: 'home:accounts', group: 'Connections', name: 'Accounts and keys', to: 'accounts', glyph: 'key', aliases: ['Providers', 'Accounts', 'Secrets', 'API keys'], reads: ['settings'] },
     // Claudexor engines (settings_computers.js): where Claude Code, Codex, Cursor and subscription models run.
     { id: 'home:engines', group: 'Connections', name: 'Claudexor engines', to: 'engines', glyph: 'server', aliases: ['Engines', 'Remote engines'], reads: ['settings'] },
-    // Extensions holds skills and MCP servers (extensions.js), found by the names its pages and the Skills and Tools rows had.
+    // Extensions holds services, skills and MCP servers (extensions_sheet.js), found by the names its pages and the Skills and Tools rows had.
     { id: 'home:skills', group: 'Connections', name: 'Extensions', to: 'extensions', glyph: 'skills',
         aliases: ['Skills', 'Tools', 'MCP servers', 'Tool servers', 'Plugins'], reads: [] },
     { id: 'home:appearance', group: 'Interface', name: 'Appearance', to: 'appearance', glyph: 'moon', aliases: ['Theme', 'Language', 'Interface size'], reads: [] },

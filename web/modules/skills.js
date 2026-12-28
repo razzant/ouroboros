@@ -5,7 +5,7 @@
 // or GitHub: it reads the local listing and the serialized lifecycle queue, and every owner action keeps its own words,
 // confirmation and refusal. Browse and Sources live in their own modules. What a view opens (`go`: a skill's own form,
 // another view, Accounts, Permissions) lies over it, and Back returns to the control that was pressed.
-import { extensionsOnScreen, paintExtensions, sayExtensions } from './extensions.js';
+import { extensionsOnScreen, paintExtensions, sayExtensions } from './service_facts.js';
 import { bindMenu } from './ui_interactions.js';
 import { captureQuestionPlace, openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
@@ -568,7 +568,7 @@ export function initSkills(ctx = {}) {
         return data;
     }
 
-    // What the rows of these views say (extensions.js), from reads already made (never a read of its own).
+    // What the sheet of Extensions says of these views (extensions_sheet.js), from reads already made (never a read of its own).
     function sectionFacts() {
         const listed = snapshot?.rawSkills ? projected().filter((skill) => !skill.lifecycle_virtual) : null;
         const on = listed ? listed.filter((skill) => skill.enabled).length : null;

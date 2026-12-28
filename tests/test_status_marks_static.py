@@ -56,6 +56,10 @@ owner | web/style.css | .chat-question-nav:hover | background
 owner | web/style.css | @media (hover: hover) » .chat-budget-pill[data-attention="1"]:hover | background
 owner | web/settings.css | .accounts-bar[data-state="need"] > b | background
 owner | web/settings.css | .agent-family-accounts .harness-account-row[data-tone="warn"] | background
+owner | web/settings.css | .connection-fact[data-owner] | color
+owner | web/settings.css | .connection-line | background
+owner | web/settings.css | .connection-line .connection-glyph | color
+owner | web/settings.css | .connection-line-said | color
 owner | web/model_wait.css | .model-wait-row[data-owner="1"] | background, border-color
 owner | web/room_work.css | .rw-row .rw-pill-question | background, color
 owner | web/room_work.css | .rw-row[data-tone="wait"] .rw-state | color
@@ -97,6 +101,7 @@ warning | web/style.css | .widget-metric[data-tone="warn"] | border-left-color
 warning | web/style.css | .widget-table-status[data-tone="warn"] | color
 warning | web/settings.css | #page-settings :is(.ui-row-meta, .models-main-meta, [data-setting-meta])[data-tone="warn"] | color
 warning | web/settings.css | .agents-reviewers-said[data-tone="warn"] | color
+warning | web/settings.css | .connections-note[data-tone="warn"] > span | color
 warning | web/settings.css | .local-toggle[data-warning="1"] | color
 warning | web/settings.css | .mcp-server-status-warn | background, color
 warning | web/settings.css | .resource-message[data-tone="warn"] | background, color

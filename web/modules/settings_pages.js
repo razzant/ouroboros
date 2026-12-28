@@ -45,14 +45,16 @@ export function settingsAddress(path, row = '') {
     return MOVED.get(target) || target.replace(/^accounts\/engine(?=\/|$)/, 'engines');
 }
 
-// What the pages of Extensions with addresses of their own lie over: the page itself, then one of its entries.
-const OVER = new Map([['tools', ['extensions', 'tools']], ['skill', ['extensions', 'extensions/skills']], ['skill-sources', ['extensions/sources']]]);
+// What the pages of Extensions with addresses of their own lie over: the page itself, then one of its entries. A server's
+// settings lie over the page of its service, Add's form over the list of servers.
+const OVER = new Map([['tools', ['extensions', (id) => (id.startsWith('+') ? 'tools' : `extensions/server/${id}`)]],
+    ['skill', ['extensions', () => 'extensions/skills']], ['skill-sources', ['extensions/sources']]]);
 
 /** The page an address lies over when nothing else opened it: by its first part, any other page's own (`accounts/codex`
  *  over `accounts`); '' for a page of Settings' list. */
 export function settingsParent(path) {
-    const [head, entry] = String(path || '').split('/');
-    return OVER.has(head) ? OVER.get(head)[entry ? 1 : 0] : entry ? head : '';
+    const [head, entry] = String(path || '').split('/'), over = OVER.get(head);
+    return over ? (entry ? over[1](entry) : over[0]) : entry ? head : '';
 }
 
 /** The page of Settings' list that `path` belongs to. */

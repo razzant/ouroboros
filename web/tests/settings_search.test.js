@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import '../modules/extensions.js';
+import '../modules/extensions_sheet.js';
 import { resultsHtml, searchEntries, searchSettings } from '../modules/settings_home.js';
 import { HAND_WRITTEN, HOME_ROWS, ROWS } from '../modules/settings_rows.js';
 

@@ -18,7 +18,7 @@ from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_room_shared import shot, tap_center, telegram_page
 from tests._shell_navigation import PROJECTS, open_drawer, open_nav, open_project, rest, settle
 from tests.settings_browser_helpers import open_settings
-from tests.settings_section_helpers import open_extensions
+from tests.settings_section_helpers import extensions_door, open_extensions
 from tests.test_design_system_gate_browser import save_evidence, seed_page, sidebar_metrics
 from tests._work_projection_shared import work_fields
 from tests._shared import answer_projects
@@ -379,7 +379,7 @@ def test_a_skills_sheet_shows_telegrams_back_and_one_back_closes_the_sheet_alone
         for layout, size in (('tablet', telegram_windows.TABLET), ('phone', telegram_windows.PHONE)):
             page = telegram_room(shell_ui, size)
             page.goto(shell_ui['url'] + '/#skills')
-            row = page.locator('#page-settings [data-extensions-open="extensions/skills"]')
+            row = extensions_door(page, 'extensions/skills')
             row.wait_for(state='visible')
             fullscreen_at_rest(page)
             row.click()

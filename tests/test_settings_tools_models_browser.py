@@ -22,7 +22,7 @@ from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import (
     HOME, HOLD_ROLE_SAVE, LANGUAGES, commit_row, go_back, install_language, open_entry, open_settings, press_editor_save,
     search_settings, setting_row, settings_page, top_path, wait_language)
-from tests.settings_section_helpers import header_back, lead_name, show_card, show_page
+from tests.settings_section_helpers import extensions_door, header_back, lead_name, show_card, show_page
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -240,7 +240,7 @@ def test_on_a_phone_a_servers_switch_after_its_sign_in_ends_the_row(both_engines
     sets it."""
     page, _server = _page(both_engines_ui, 390, 844, language=LANGUAGES[direction])
     page.locator(f'{HOME} [data-settings-open="extensions"]').click()
-    page.locator('#page-settings [data-extensions-open="tools"]').click()
+    extensions_door(page, "tools").click()
     level = _settled(page, "tools")
     level.locator('[data-entry-id="journalbox"] [data-entry-sign-in]').wait_for(state="visible")
     # Playwright considers a level visible even at opacity zero, before its entrance starts moving it.
@@ -258,9 +258,9 @@ def test_on_a_phone_a_servers_switch_after_its_sign_in_ends_the_row(both_engines
 @pytest.mark.parametrize("width,height", SIZES)
 def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refused(subscription_ui, width, height):
     page, server = _page(subscription_ui, width, height)
-    # MCP servers is a page of Extensions, itself a page of Settings: the list's row opens that, and its row this.
+    # MCP servers lies over Extensions, a page of Settings: the list's row opens that, and its search finds this.
     page.locator(f'{HOME} [data-settings-open="extensions"]').click()
-    page.locator('#page-settings [data-extensions-open="tools"]').click()
+    extensions_door(page, "tools").click()
     level = _settled(page, "tools")
     journalbox = level.locator('[data-entry-id="journalbox"]')
     journalbox.wait_for(state="visible")

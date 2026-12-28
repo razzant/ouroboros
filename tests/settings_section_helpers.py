@@ -17,14 +17,24 @@ TWO_PANES = """async () => (await import('/static/modules/layout.js'))
     .sectionHoldsTwoPanes(document.getElementById('page-settings'))"""
 
 
-# Extensions is a page of Settings (extensions.js): the list's row opens it, and its rows open the pages over it, each by
-# its address (`extensions/skills`, `extensions/browse`, `extensions/sources`, `tools`).
+# Extensions is a page of Settings (extensions_sheet.js): the list's row opens it, and its rows open the pages over it, each by
+# its address (a service's own, `extensions/skills`, `extensions/browse`). No row leads to these two: its search finds them.
 EXTENSIONS_ROW = f'{SETTINGS} [data-settings-open="extensions"]'
+EXTENSIONS_SEARCH = f'{SETTINGS} [data-connections-search]'
+FOUND = {"tools": "MCP servers", "extensions/sources": "Sources"}
 
 
 def extensions_page(page, path: str = "extensions"):
     """The locator of the page `path`: Extensions itself, or one its rows open."""
     return page.locator(f'{SETTINGS} [data-settings-page="{path}"]')
+
+
+def extensions_door(page, path: str):
+    """The door to the page `path` on the sheet of Extensions that is on screen: its row, or what its search finds."""
+    field, words = page.locator(EXTENSIONS_SEARCH), FOUND.get(path, "")
+    if words or (field.count() and field.input_value()):  # a field left empty keeps the focus where it is
+        field.fill(words)
+    return page.locator(f'{SETTINGS} [data-extensions-open="{path}"]').first
 
 
 def press_nav(page, name: str) -> None:
@@ -42,8 +52,11 @@ def press_extensions(page, path: str = "") -> None:
     press_nav(page, 'settings')
     page.wait_for_function("() => document.getElementById('page-settings')?.classList.contains('active')")
     page.locator(EXTENSIONS_ROW).first.evaluate('row => row.click()')
+    if path in FOUND:
+        page.locator(EXTENSIONS_SEARCH).evaluate("""(field, words) => { field.value = words;
+            field.dispatchEvent(new Event('input', { bubbles: true })); }""", FOUND[path])
     if path:
-        page.locator(f'{SETTINGS} [data-extensions-open="{path}"]').evaluate('row => row.click()')
+        page.locator(f'{SETTINGS} [data-extensions-open="{path}"]').first.evaluate('row => row.click()')
 
 
 def open_extensions(page, path: str = "", *, timeout: float = 10_000):
@@ -71,7 +84,7 @@ def open_extensions(page, path: str = "", *, timeout: float = 10_000):
     row.click(timeout=timeout)
     extensions_page(page).wait_for(state='visible', timeout=timeout)
     if path:
-        page.locator(f'{SETTINGS} [data-extensions-open="{path}"]').click(timeout=timeout)
+        extensions_door(page, path).click(timeout=timeout)
         extensions_page(page, path).wait_for(state='visible', timeout=timeout)
     return extensions_page(page, path or "extensions")
 

@@ -3667,9 +3667,9 @@ is heads: a press opens the entry's page, Add an unsaved one. The card speaks in
 read that waits for the owner here, each with its one action; a fact it has not read is said by the row it concerns,
 never on the card.
 
-**An MCP server that does not work says so with its cause and one button**, alike on the card, first on its own page
-and on its line of the list; the rows that lead there name it before their counts (`Slack stopped`, in the narrow rail
-`Stopped: Slack`) and wear the owner's mark. The cause, in plain words, chooses the button: `Reconnect` when it did not
+**An MCP server that does not work says so with its cause and one button**, alike on the card, on top of Extensions and of its
+service's page, first on its own page and on its line of the list; Extensions' row in Settings names it before its counts
+(`Slack stopped`) and wears the owner's mark. The cause, in plain words, chooses the button: `Reconnect` when it did not
 answer or its list failed (it is asked for its tools again), `Sign in again` when its sign-in ended (`Sign in` for the
 first one), `Open` when something has to be corrected, which its own page does not repeat. `Reconnect` is answered in the
 same line: that the server is asked, why it did not help, with the button kept, or `Slack answers again` with the count
@@ -4119,7 +4119,7 @@ page controls. The chosen row names its page; the heading stays for readers, dee
 jump from another place shows its name after the named Back.
 A page is always open: initially Models in Settings; later the device's last choice, never one of Extensions after a reload.
 Dashboard lists Activity first, open until another page is chosen, and Logs second; both say under their names what they hold.
-Extensions opens Skills, MCP servers, Browse and Sources over itself; its rows carry the owner's mark for what waits on their page.
+Extensions is one sheet: a search, what stopped with the button that mends it, then services by what they are for, a row with one fact each.
 An address deep in a section lies over the pages it belongs to; Back goes one page at a time, to the control pressed.
 Narrower, the list stands under the section name, or the page under Back and its name.
 Choosing a row keeps the list's position; the page arrives on `--motion-fade`. Section pages are never tabs (§3).

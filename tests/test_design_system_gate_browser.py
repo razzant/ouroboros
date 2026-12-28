@@ -264,8 +264,8 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
             if name == 'settings':
                 def measure_settings(view):
                     if view == 'extensions':
-                        assert page.locator(root + ' [data-extensions-open]').evaluate_all('rows => rows.map(e => e.dataset.extensionsOpen)') == [
-                            'extensions/skills', 'tools', 'extensions/browse', 'extensions/sources']
+                        assert page.locator(root + ' [data-extensions-open]').evaluate_all('rows => rows.map(e => e.dataset.extensionsOpen)')[-3:] == [
+                            'extensions/skills', 'extensions/skills', 'extensions/browse'], 'whatever is connected, the skills and Browse come last'
                     if view == 'extensions/skills':
                         page.wait_for_selector('.skills-card')
                         rest(page)

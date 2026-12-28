@@ -8,6 +8,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import HOME, go_back, open_settings, settings_page, top_path
+from tests.settings_section_helpers import extensions_door
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -235,7 +236,7 @@ def test_a_wide_page_box_shows_the_home_beside_the_page_with_no_layer(subscripti
     # A jump from Skills has the same named return in the wide header, by the whole way back; Skills itself lies over
     # Extensions, which its own Back names.
     page.locator(f'{HOME} [data-settings-open="extensions"]').click()
-    page.locator('#page-settings [data-extensions-open="extensions/skills"]').click()
+    extensions_door(page, "extensions/skills").click()
     settings_page(page, "extensions/skills").wait_for(state="visible")
     page.evaluate("() => window.__ouroSettings.open('test-shell')")
     settings_page(page, "test-shell").wait_for(state="visible")

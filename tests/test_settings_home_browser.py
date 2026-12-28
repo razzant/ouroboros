@@ -11,7 +11,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import HOME, home_answer, needs, open_settings, search_settings, settings_page, top_path
-from tests.settings_section_helpers import header_back, lead_name, show_card, show_page
+from tests.settings_section_helpers import extensions_door, header_back, lead_name, show_card, show_page
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -257,8 +257,8 @@ def test_a_skill_form_opened_from_skills_leads_back_to_skills(subscription_ui):
     page = ui["new_page"](viewport={"width": 320, "height": 640}, has_touch=True)
     page.route("**/api/extensions", lambda route: route.fulfill(json=SKILLS))
     page.goto(ui["url"] + "/#skills")
-    # The old address opens Extensions in Settings; its Skills row opens the installed skills.
-    settings_page(page, "extensions").locator('[data-extensions-open="extensions/skills"]').click()
+    # The old address opens Extensions in Settings; its count of skills opens the installed skills.
+    extensions_door(page, "extensions/skills").click()
     skills = settings_page(page, "extensions/skills")
     card = page.locator('.skills-installed-card[data-skill="gate_skill_7"]')
     card.wait_for(state="visible")

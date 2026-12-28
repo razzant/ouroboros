@@ -45,7 +45,8 @@ import './subagents_settings.js';
 import './settings_models.js';
 import './settings_local_model.js';
 import './settings_extension_forms.js';
-import './extensions.js';
+import './extensions_sheet.js';
+import './service_page.js';
 
 // The first-level page last opened on this device (docs/DESIGN.md "Settings": a section lands on its first page the
 // first time, later on the last one opened on the device). A stored page no longer registered falls back to Models.

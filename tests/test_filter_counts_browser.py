@@ -30,6 +30,7 @@ from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_room_shared import VIEWPORT, shot
 from tests._skills_page_harness import fixture
 from tests.settings_browser_helpers import HOME, LANGUAGES, SETTINGS, install_language, open_settings, wait_language
+from tests.settings_section_helpers import extensions_door
 from tests.test_agents_settings_browser import LOOK, RosterServer
 from tests.test_design_system_gate_browser import rest
 from tests.test_phone_keyboard_recovery_browser import touch_drag
@@ -100,7 +101,7 @@ def _installed(ui, width, height, *, language=None, touch=False, browse=False):
         wait_language(page, language)
     page.locator(HOME).wait_for(state="visible")
     page.locator(f'{HOME} [data-settings-open="extensions"]').click()
-    page.locator(f'{SETTINGS} [data-extensions-open="extensions/skills"]').click()
+    extensions_door(page, "extensions/skills").click()
     page.locator(f'{SETTINGS} [data-settings-page="extensions/skills"]').wait_for()
     page.wait_for_function("(s) => [...document.querySelectorAll(s)].filter((c) => c.querySelector('.filter-count')?.textContent).length === 5",
                            arg=CHIPS)

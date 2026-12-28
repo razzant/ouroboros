@@ -132,7 +132,7 @@ test('a server that does not work is said in one fact, with its cause in plain w
         [{ transport: 'stdio', skill: 'slack_skill', skill_error: 'MCP_SKILL_UNAVAILABLE: disabled', ...unlisted }, 'its skill can’t run it now', 'open', 'Open'],
     ];
     for (const [row, why, act, button] of cases) {
-        assert.deepEqual(slack(row), { said: 'Slack stopped', brief: 'Stopped: Slack', fact: 'Stopped', why, act, button, label: `${button}: Slack`, stopped: true }, JSON.stringify(row));
+        assert.deepEqual(slack(row), { said: 'Slack stopped', fact: 'Stopped', why, act, button, label: `${button}: Slack`, stopped: true }, JSON.stringify(row));
         const words = Object.values(slack(row)).join(' ');
         assert.doesNotMatch(words, /tools? off|\d+ tools?\b|since|ago/, 'a failed list keeps the last tools, and times stand among the facts of its page');
         assert.doesNotMatch(words, /MCP_|TaskGroup/, 'codes and library text stay behind Details');

@@ -22,7 +22,7 @@ import pytest
 from tests import test_subscription_setup_browser as setup_browser
 from tests._room_browser_shared import _nav
 from tests.settings_browser_helpers import HOME, SETTINGS, open_settings, search_settings, settings_page, top_path
-from tests.settings_section_helpers import EXTENSIONS_ROW, header_back, lead_name
+from tests.settings_section_helpers import EXTENSIONS_ROW, extensions_door as _row, header_back, lead_name
 from tests.ui_way_out import assert_shared_close
 
 subscription_ui = setup_browser.subscription_ui
@@ -39,11 +39,6 @@ SKILLS = {"skills": [dict(name="gate_skill", description="An installed skill wit
 SERVER = dict(id="docs", name="Docs", enabled=True, transport="streamable_http", url="https://docs.example.test/mcp",
               auth_header="Authorization", auth_token="Bearer ...", auth_configured=True)
 SIZES = [(1360, 900), (390, 844)]
-
-
-def _row(page, path):
-    """The row of Extensions that opens `path` over it."""
-    return page.locator(f'{SETTINGS} [data-extensions-open="{path}"]')
 
 
 def _goes(page, method):
@@ -163,12 +158,12 @@ def test_extensions_is_a_page_of_settings_by_every_name_and_address_it_had(subsc
     assert page.evaluate(LAST_PAGE) == "computer"
 
     # From Main (a place's Connect does the same): the window over Main, whose own × is the way back; inside it the page's
-    # Back leads to its list.
+    # Back leads to the service the server is of.
     _nav(page, "chat")
     assert page.evaluate("() => window.__ouroSettings.open('tools/docs')") is not False
     server = settings_page(page, "tools/docs")
     server.locator("[data-mcp-card]").wait_for(state="visible")
-    assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
+    assert header_back(page).get_attribute("aria-label") == "Back to Docs"
     assert page.locator(f"{SETTINGS} [data-shell-back]:visible").count() == 1
 
     # An explicit request (the dictation chooser, a place's connector) opens its page over whatever Settings was left on.
@@ -322,7 +317,7 @@ def test_sources_asked_for_by_its_address_uses_one_read_for_its_row_and_its_list
     page.goto(subscription_ui["url"])
     page.wait_for_function("() => Boolean(window.__ouroSettings)")
     assert page.evaluate("() => window.__ouroSettings.open('sources')") is not False
-    expect(_row(page, "extensions/sources").locator("[data-extensions-answer]")).to_have_text("1 connected")
+    expect(_row(page, "extensions/browse").locator(".connection-fact")).to_have_text("1 source")
     expect(page.locator("#skills-pane-sources .skills-sources-id")).to_contain_text("1 source connected")
     expect(page.locator('#skills-pane-sources [data-source-row="fixture"]')).to_be_visible()
     assert len(reads) == 1
@@ -779,9 +774,9 @@ def test_the_icon_shows_a_servers_page_as_it_was_left_and_back_leads_through_its
     setup_browser.capture(page, f"extensions-window-revisit-{width}x{height}")
 
     # Back goes up one page at a time, through the pages the address lies over, whoever opened it.
-    assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
+    assert header_back(page).get_attribute("aria-label") == "Back to Docs"
     header_back(page).click()
-    settings_page(page, "tools").wait_for(state="visible")
+    settings_page(page, "extensions/server/docs").wait_for(state="visible")
     assert header_back(page).get_attribute("aria-label") == "Back to Extensions"
     header_back(page).click()
     settings_page(page, "extensions").wait_for(state="visible")
@@ -837,7 +832,7 @@ def test_a_key_lands_in_the_page_it_opens_and_an_address_starts_at_the_top(subsc
     assert page.evaluate("() => window.__ouroSettings.open('tools/docs')") is not False
     server.wait_for(state="visible")
     assert server.evaluate("el => el.scrollTop") == 0
-    assert header_back(page).get_attribute("aria-label") == "Back to MCP servers"
+    assert header_back(page).get_attribute("aria-label") == "Back to Docs"
 
     # Asked for from another page of Settings, it owes that page the way back.
     open_settings(page, "appearance")

@@ -16,7 +16,7 @@ from tests import test_subscription_setup_browser as setup_browser
 from tests._shared import answer_projects
 from tests._shell_navigation import close_place, open_nav, rest
 from tests.settings_browser_helpers import open_settings
-from tests.settings_section_helpers import extensions_page, open_extensions
+from tests.settings_section_helpers import extensions_door, extensions_page, open_extensions
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -349,7 +349,7 @@ def test_page_bars_hold_their_navigation_on_a_desk_and_keep_it_under_the_row_on_
     page = _open(engine_ui, 1087, 801)
     try:
         settings, extensions, skills = page.locator('#page-settings'), extensions_page(page), page.locator('#skills-pane-installed')
-        installed = extensions.locator('[data-extensions-open="extensions/skills"]')
+        installed = extensions.locator('[data-extensions-open="extensions/skills"]').first
         refresh = settings.locator('#skills-refresh')
 
         def show(name):  # Skills is a page of Settings over Extensions; it answers the place whose bar it stands under
@@ -367,7 +367,7 @@ def test_page_bars_hold_their_navigation_on_a_desk_and_keep_it_under_the_row_on_
             if name == 'files':
                 assert abs(bar['first'] - 20) <= 1, bar  # the folder path starts the band
             else:
-                assert extensions.locator('.section-row-title').all_text_contents() == ['Skills', 'MCP servers', 'Browse', 'Sources']
+                assert extensions.locator('.section-group-title').last.text_content() == 'Skills'
                 assert settings.locator('[data-settings-open="extensions"]').get_attribute('aria-current') == 'page'
                 assert settings.locator('.settings-live-page').get_by_role('tablist').count() == 0
                 assert skills.is_visible() and refresh.is_visible()
@@ -779,8 +779,8 @@ def test_the_skill_pages_and_their_toolbar_survive_a_narrow_content_column(engin
         lead = page.locator('#page-settings [data-shell-back]')
         for name, pane in (('extensions/sources', '#skills-pane-sources'), ('extensions/browse', '#skills-pane-browse'),
                            ('extensions/skills', '#skills-pane-installed')):
-            lead.click()  # one column: Back returns to Extensions, whose row opens the page
-            page.locator(f'#page-settings [data-extensions-open="{name}"]').click()
+            lead.click()  # one column: Back returns to Extensions, which leads to the page
+            extensions_door(page, name).click()
             page.locator(pane).wait_for(state='visible')
         page.set_viewport_size({'width': 1280, 'height': 801})
         page.wait_for_function("document.querySelector('#page-settings .settings-shell').dataset.sectionView === 'page'")
@@ -1100,7 +1100,7 @@ SECTION_START = """(place) => {
     rail.scrollTop = 0;
     const row = [...rail.querySelectorAll('.section-row')].find(shown);
     const pane = [...root.querySelectorAll('.settings-page, .dashboard-panel:not([hidden]) > .dashboard-body')].find(shown);
-    const card = pane.scrollTop < 1 ? [...pane.querySelectorAll('.ui-card')].find(shown) : null;
+    const card = pane.scrollTop < 1 ? [...pane.querySelectorAll('.ui-card, .connections-search')].find(shown) : null;  // Extensions starts with its search
     const lead = [...pane.querySelectorAll('.settings-page-lead')].find(shown);
     return {row: row.getBoundingClientRect().top, start: pane.getBoundingClientRect().top + parseFloat(getComputedStyle(pane).paddingTop),
         card: card ? card.getBoundingClientRect().top : null, lead: lead ? lead.textContent.trim() : null};
@@ -1150,9 +1150,7 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
                  for name, text in (('short', '3 skills'), ('two', TWO_LINES), ('many', MANY_LINES), ('unbroken', UNBROKEN))}
         bare = page.evaluate(ROW_WORDS, [door, '3 skills', False])
         alone = page.evaluate(ROW_WORDS, ['#page-settings [data-settings-open="extensions"]', '3 keys', True])  # a mark, no sign
-        # A row of the open page that opens a page over it holds the sign too, under the mark.
-        extensions = page.evaluate(ROW_WORDS, ['#page-settings [data-extensions-open="extensions/skills"]', TWO_LINES, True])
-        page.locator('#page-settings [data-extensions-open="tools"]').click()
+        extensions_door(page, 'tools').click()
         extensions_page(page, 'tools').wait_for(state='visible')
         page.evaluate(frames)
         starts['settings/tools'] = page.evaluate(SECTION_START, 'settings')
@@ -1167,7 +1165,7 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
             starts[f'dashboard/{tab}'] = page.evaluate(SECTION_START, 'dashboard')
         dashboard = page.evaluate(ROW_WORDS, ['#page-dashboard [data-dashboard-tab="costs"]', MANY_LINES, True])
         print(json.dumps({'starts': starts, 'words': words, 'bare': bare, 'alone': alone, 'dashboard': [first, dashboard],
-                          'extensions': extensions, 'band': band, 'engine': engine_ui['engine']}))
+                          'band': band, 'engine': engine_ui['engine']}))
         for where, start in starts.items():
             assert abs(start['start'] - start['row']) < 0.5, (where, start)
             # Every page starts with its first card; only Logs' reading list may stand scrolled to its newest entry.
@@ -1180,11 +1178,10 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
         assert words['many']['lines'] == 2 and words['many']['cut'], words
         assert words['unbroken']['lines'] <= 2 and not words['unbroken']['wide'], words
         assert words['two']['height'] > words['short']['height'] == bare['height'], words  # a row grows only with words
-        assert dashboard['lines'] == 2 and extensions['lines'] <= 2 and not extensions['cut'], (dashboard, extensions)
+        assert dashboard['lines'] == 2, dashboard
         # The end is one column: the mark over the sign, on one centre line.
-        for each in (extensions, words['short']):
-            mark, arrow = each['end']
-            assert abs(mark['cx'] - arrow['cx']) < 1 and mark['bottom'] <= arrow['top'] + 0.5, each
+        mark, arrow = words['short']['end']
+        assert abs(mark['cx'] - arrow['cx']) < 1 and mark['bottom'] <= arrow['top'] + 0.5, words['short']
         assert len(bare['end']) == 1, bare  # no mark: the sign alone
         # A mark alone (a row that stays in Settings) stands on that same axis, so the list's marks stand in one column.
         assert len(alone['end']) == 1 and abs(alone['end'][0]['cx'] - arrow['cx']) < 1, (alone, words['short'])

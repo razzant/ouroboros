@@ -1,11 +1,12 @@
-// Extensions, a page of Settings (docs/DESIGN.md §10 "A section with pages"): its rows lead to Skills, MCP servers, Browse
-// and Sources, each a level over it. A fresh address stands on the pages it lies over, drawn unseen; a page opened from a
-// page goes back to the control that was pressed. The skill pages stay mounted (settings.js `hold`), and their module hears
-// which of them is on screen; a page's late read asks whether its own path is.
+// Extensions, a page of Settings (docs/DESIGN.md §10 "A section with pages"): its rows lead to a service's page, Skills and
+// Browse, its search to MCP servers and Sources, each a level over it. A fresh address stands on the pages it lies over, drawn
+// unseen; a page opened from a page goes back to the control that was pressed. The skill pages stay mounted (settings.js
+// `hold`), and their module hears which of them is on screen; a page's late read asks whether its own path is. What the sheet
+// itself says is extensions_sheet.test.js.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { installedAnswer, mcpServersAnswer, paintExtensions, sayExtensions } from '../modules/extensions.js';
+import { sayExtensions } from '../modules/service_facts.js';
 import { applyPayload, flushMisses, setMissTransport } from '../modules/i18n.js';
 import { openMcpImportDialog } from '../modules/mcp_import_dialog.js';
 import { refreshStatus } from '../modules/mcp_settings.js';
@@ -38,29 +39,22 @@ test('Settings\' list has one row for Extensions, found by the names its pages a
     assert.equal(rowsOf('tools').some((each) => each.id === 'tools:door:skills'), false, 'Skills is the page beside it');
 });
 
-test('the rows\' answers say both kinds by their own names, and the owner\'s move', () => {
-    assert.equal(installedAnswer({ installed: null }), null);
-    assert.deepEqual(installedAnswer({ installed: 9, needs: 2 }), { text: '9 installed · 2 need you', owner: true });
-    assert.deepEqual(installedAnswer({ installed: 4, needs: 0 }), { text: '4 installed', owner: false });
+test('the row of Extensions in Settings\' list names the server that stopped first, then counts, and says what is the owner\'s move', () => {
+    const answer = (tools) => homeAnswers({ tools }).extensions;
     const servers = [{ enabled: true, tool_count: 3 }, { enabled: true, tool_count: 0, sign_in: { state: 'sign_in_required' } }, { enabled: false }];
-    assert.deepEqual(mcpServersAnswer({ enabled: true, servers }), { text: '2 of 3 on · 1 needs sign-in', owner: true });
+    assert.deepEqual(answer({ enabled: true, servers }), { text: '2 of 3 MCP servers on · 1 needs sign-in', owner: true });
     servers.push({ enabled: true, tool_count: 0 }, { enabled: true, tool_count: 0, code: 'MCP_CONFIG_ERROR' },
         { enabled: true, tool_count: 0, code: 'MCP_ID_AMBIGUOUS', configured_count: 2 });
-    const tools = { enabled: true, servers };
-    assert.deepEqual(mcpServersAnswer(tools), { text: '2 servers stopped · 3 of 7 on · 1 needs sign-in', owner: true });
-    assert.deepEqual(homeAnswers({ tools }).extensions, { text: '2 servers stopped · 3 of 7 MCP servers on · 1 needs sign-in', owner: true });
-    assert.deepEqual(mcpServersAnswer({ enabled: false, servers }), { text: 'Off', owner: false });
-    assert.deepEqual(mcpServersAnswer(null), { text: 'Not checked', owner: false });
+    assert.deepEqual(answer({ enabled: true, servers }), { text: '2 servers stopped · 3 of 7 MCP servers on · 1 needs sign-in', owner: true });
     // A failed listing and a call that got no answer are the owner's move, the one server named first: a row has two lines.
     const failed = { id: 'slack', name: 'Slack', enabled: true, tool_count: 11, last_error: 'HTTP 502', latest_attempt: { ok: false, error: 'HTTP 502' } };
     const silent = { id: 'docs', name: 'Docs', enabled: true, tool_count: 2, latest_call: { ok: false, code: 'MCP_TIMEOUT', at: '2026-12-20T10:00:00Z' } };
     const signedOut = { enabled: true, tool_count: 1, sign_in: { state: 'sign_in_required', reason: 'signed_out' } };
-    assert.deepEqual(mcpServersAnswer({ enabled: true, servers: [failed, signedOut] }), { text: 'Stopped: Slack · 2 of 2 on', owner: true });
-    assert.equal(homeAnswers({ tools: { enabled: true, servers: [failed] } }).extensions.text, 'Slack stopped · 1 of 1 MCP server on', 'the wider row of Settings');
-    assert.deepEqual(mcpServersAnswer({ enabled: true, servers: [failed, silent, signedOut] }), { text: '2 servers stopped · 3 of 3 on', owner: true });
+    assert.deepEqual(answer({ enabled: true, servers: [failed, signedOut] }), { text: 'Slack stopped · 2 of 2 MCP servers on', owner: true });
+    assert.deepEqual(answer({ enabled: true, servers: [failed, silent, signedOut] }), { text: '2 servers stopped · 3 of 3 MCP servers on', owner: true });
     // Signing out on purpose is no need, and a note on a list that did arrive is a fact no press mends.
     const noted = { enabled: true, tool_count: 3, last_error: 'MCP_SCHEMA_OPTIONAL_DROPPED: search', latest_attempt: { ok: true, error: '' } };
-    assert.deepEqual(mcpServersAnswer({ enabled: true, servers: [noted, signedOut] }), { text: '2 of 2 on · 1 failing', owner: false });
+    assert.deepEqual(answer({ enabled: true, servers: [noted, signedOut] }), { text: '2 of 2 MCP servers on · 1 failing', owner: false });
 });
 
 // The real page navigation and Settings; only the DOM, geometry, the skill pages and page data are fixtures. Browser tests
@@ -127,7 +121,7 @@ function settingsWorld(t, { wide = false, draft = false, realTools = false } = {
     const skillPage = (name) => `<section class="settings-live-page" data-settings-page="extensions/${name}" tabindex="-1" hidden><div class="skills-scroll scroll-fade-y"><button data-link="${name}">Go on</button></div></section>`;
     const { go } = settings.hold({ pagesHtml: ['skills', 'browse', 'sources'].map(skillPage).join(''), actionsHtml: '<button id="skills-refresh">Refresh</button>',
         shows: path => shows.push(path), dispose: () => shows.push('disposed') });
-    sayExtensions({ facts: () => ({ installed: 3, needs: 1, sources: 2 }), shown: () => shows.push('rows') });
+    sayExtensions({ facts: () => ({ installed: 3, needs: 1, sources: 2 }), shown: () => shows.push('rows'), showSide() {} });
     t.after(() => sayExtensions({ facts: () => ({}), shown() {} }));
     env.window.addEventListener('ouro:settings-page-shown', ({ detail }) => says.push(detail.passive ? `${detail.path} again` : detail.path));
     const { page } = settings;
@@ -167,7 +161,7 @@ test('every address opens its page over the pages it lies over: they are drawn u
         ['skills:browse', 'extensions/browse', 'Settings › Extensions › Browse', 'Back to Extensions', 'extensions/browse'],
         ['sources', 'extensions/sources', 'Settings › Extensions › Sources', 'Back to Extensions', 'extensions/sources'],
         ['skills:tools', 'tools', 'Settings › Extensions › MCP servers', 'Back to Extensions', ''],
-        ['tools/slack', 'tools/slack', 'Settings › Extensions › MCP servers › slack', 'Back to MCP servers', ''],
+        ['tools/slack', 'tools/slack', 'Settings › Extensions › slack › slack', 'Back to slack', ''],
         ['skill', 'skill', 'Settings › Extensions › Skill form', 'Back to Extensions', ''],
         ['skill/telegram', 'skill/telegram', 'Settings › Extensions › Skills › Skill form', 'Back to Skills', ''],
         ['skill-sources', 'skill-sources', 'Settings › Extensions › Sources › Skill sources', 'Back to Sources', ''],
@@ -343,7 +337,7 @@ test('the icon opens Settings where it was left, Extensions and its unsaved word
     w.bodies.get('tools/slack').querySelector('[data-draft]').value = 'kept words';
     await w.close('window');
     await w.showPage('settings', { map: true }); await settle();
-    assert.deepEqual([w.stack(), w.goes(), w.mounted.filter(path => path === 'tools/slack').length], ['Settings › Extensions › MCP servers › slack', 'Back to MCP servers', 1]);
+    assert.deepEqual([w.stack(), w.goes(), w.mounted.filter(path => path === 'tools/slack').length], ['Settings › Extensions › slack › slack', 'Back to slack', 1]);
     assert.equal(w.bodies.get('tools/slack').querySelector('[data-draft]').value, 'kept words');
     for (const path of ['extensions', 'browse', 'tools', 'skill/telegram']) await w.open(path, { map: true });
     assert.deepEqual([...w.store], [['ouroboros.settings.last-page', 'test-voice']], 'neither they nor their list are stored');
@@ -353,21 +347,16 @@ test('the icon opens Settings where it was left, Extensions and its unsaved word
     assert.deepEqual([w.state.settingsPath, w.goes(), w.layers.returnPage()], ['extensions/skills', 'Back to Extensions', null]);
 });
 
-test('the rows of Extensions say what is known, repainted in place; a failed passive MCP read clears the count and the dot, and only the newest request paints', async t => {
+test('the sheet of Extensions is repainted in place: a failed MCP read says so and offers no step, and only the newest request paints', async t => {
     const w = settingsWorld(t, { wide: true });
     const needed = { enabled: true, servers: [{ id: 'docs', enabled: true, tool_count: 0, sign_in: { state: 'sign_in_required' } }] };
     const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
+    w.env.routes.set('/api/settings', () => reply({ MCP_SERVERS: [{ id: 'docs', enabled: true, url: 'https://docs.example.test/mcp' }], _meta: {} }));
     w.env.routes.set('/api/mcp/status', () => reply(needed));
     await w.open('extensions', { map: true });
-    const said = path => w.row(path).querySelector('[data-extensions-answer]').textContent;
-    assert.deepEqual(['extensions/skills', 'extensions/browse', 'extensions/sources'].map(said), ['3 installed · 1 needs you', '', '2 connected']);
-    const kept = w.row('extensions/skills');
-    sayExtensions({ facts: () => ({ installed: 4, installedFailed: true, sources: 2, sourcesFailed: true }), shown() {} });
-    paintExtensions();
-    assert.deepEqual([w.row('extensions/skills'), said('extensions/skills'), said('extensions/sources')], [kept, 'Last known: 4 installed', 'Last known: 2 connected']);
-    const mark = w.row('tools').querySelector('.extensions-mark');
-    const view = () => [said('tools'), mark.dataset.hue, mark.hidden];
-    assert.deepEqual(view(), ['1 of 1 on · 1 needs sign-in', 'owner', false]);
+    const row = w.row('extensions/server/docs'), sheet = w.level('extensions');
+    const view = () => [row === w.row('extensions/server/docs'), Boolean(sheet.querySelector('[data-connect]')), sheet.querySelector('[data-connections-note]').hidden];
+    assert.deepEqual(view(), [true, true, true], 'its first sign-in is offered in its row');
 
     let finishOld;
     const holdOld = () => {
@@ -378,17 +367,17 @@ test('the rows of Extensions say what is known, repainted in place; a failed pas
     const oldSuccess = holdOld();
     w.env.routes.set('/api/mcp/status', () => reply({}, 503));
     await refreshStatus();
-    assert.deepEqual(view(), ['Not checked', 'ink', true]);
+    assert.deepEqual(view(), [true, false, false]);
     finishOld(reply(needed));
     await oldSuccess;
-    assert.deepEqual(view(), ['Not checked', 'ink', true]);
+    assert.deepEqual(view(), [true, false, false]);
 
     const oldFailure = holdOld();
     w.env.routes.set('/api/mcp/status', () => reply(needed));
     await refreshStatus();
     finishOld(reply({}, 503));
     await oldFailure;
-    assert.deepEqual(view(), ['1 of 1 on · 1 needs sign-in', 'owner', false]);
+    assert.deepEqual(view(), [true, true, true]);
     assert.deepEqual(w.env.calls.slice(before), Array(4).fill('/api/mcp/status'));
     assert.deepEqual(w.posts, []);
 });
@@ -410,7 +399,7 @@ test('a room\'s button opens one MCP server\'s page from Main with its first ste
     assert.equal(card?.dataset.entryId, 'notes');
     assert.equal(card.querySelectorAll('[data-mcp-sign-in-action]').find((node) => node.dataset.mcpSignInAction === 'begin')?.textContent, 'Sign in again');
     assert.equal(card.querySelector('[data-mcp-state]').textContent, 'Stopped · the sign-in expired', 'the page leads with the cause');
-    assert.deepEqual([w.goes(), w.layers.returnPage()], ['Back to MCP servers', null], 'the page it lies over; closing the window is the way back');
+    assert.deepEqual([w.stack(), w.goes(), w.layers.returnPage()], ['Settings › Extensions › Notes › Notes', 'Back to notes', null], 'its service\'s page lies under it; closing the window is the way back');
     assert.deepEqual(w.posts, []);
     assert.deepEqual(w.env.calls.filter((url) => ['/api/mcp/sign-in', '/api/mcp/refresh', '/api/mcp/test'].includes(url)), []);
     await w.close('window');
@@ -434,7 +423,7 @@ test('a room\'s button opens one MCP server\'s page from Main with its first ste
     assert.deepEqual(w.posts, []);
 });
 
-test('the list, the rows of Extensions, the servers and a server\'s page share one fresh status request; never a pre-reconnect flight', async t => {
+test('the list, the sheet of Extensions, a service\'s page and its server\'s share one fresh status request; never a pre-reconnect flight', async t => {
     const w = settingsWorld(t, { wide: true, realTools: true });
     const requests = [];
     const reply = (body) => ({ ok: true, status: 200, json: async () => body });
@@ -443,10 +432,10 @@ test('the list, the rows of Extensions, the servers and a server\'s page share o
     w.env.routes.set('/api/settings', () => reply({ MCP_ENABLED: true,
         MCP_SERVERS: [{ id: 'fixture', name: 'Fixture', enabled: true, url: 'https://example.test/mcp' }] }));
     w.env.routes.set('/api/mcp/status', (_url, init) => new Promise(resolve => requests.push({ resolve, signal: init.signal })));
-    const answer = () => w.row('tools').querySelector('[data-extensions-answer]').textContent;
+    const answer = () => w.listRow('extensions').querySelector('.section-row-answer').textContent;
 
     await w.open('tools/fixture', { map: true });
-    assert.equal(requests.length, 1, 'the list beside, MCP servers under the page, the editor and the shown signal coalesce');
+    assert.equal(requests.length, 1, 'the list beside, the sheet and the service under the page, the editor and the shown signal coalesce');
     w.socketOpen(false);
     assert.equal(requests.length, 1, 'the first open is not a reconnect');
     w.socketOpen(true);
@@ -455,10 +444,10 @@ test('the list, the rows of Extensions, the servers and a server\'s page share o
     assert.equal(requests[0].signal.aborted, true);
     requests[1].resolve(reply(status(false)));
     await settle();
-    assert.equal(answer(), '1 of 1 on');
+    assert.match(answer(), /1 of 1 MCP server on$/);
     requests[0].resolve(reply(status(true)));  // simulate an earlier transport whose reply arrives despite abort
     await settle();
-    assert.equal(answer(), '1 of 1 on');
+    assert.match(answer(), /1 of 1 MCP server on$/);
 
     await w.showPage('chat', { map: true });
     w.socketOpen(true);
@@ -473,7 +462,7 @@ test('the list, the rows of Extensions, the servers and a server\'s page share o
     requests[3].resolve(reply(status(true)));
     requests[2].resolve(reply(status(false)));
     await settle();
-    assert.equal(answer(), '1 of 1 on · 1 needs sign-in');
+    assert.match(answer(), /1 of 1 MCP server on · 1 needs sign-in$/);
     assert.ok(w.page.querySelector('[data-needs="mcp-server"]'), 'and Ouroboros\'s card says so');
     assert.deepEqual(w.posts, []);
 });
@@ -596,8 +585,8 @@ test('the MCP list clears its own Contacting line after visiting a server, inclu
     assert.equal(posts, 1);
 });
 
-test('the dialog that imports servers ends when its page is left, for another page of Settings or another place, and stays while the page is seen again', async t => {
-    for (const leave of [w => w.open('test-voice'), w => w.close('window')]) {
+for (const [place, leave] of [['another page of Settings', w => w.open('test-voice')], ['another place', w => w.close('window')]]) {
+    test(`the dialog that imports servers ends when its page is left for ${place}, and stays while the page is seen again`, async t => {
         const w = settingsWorld(t, { realTools: true });
         await w.open('tools', { map: true });
         let answer = 'open';
@@ -607,8 +596,8 @@ test('the dialog that imports servers ends when its page is left, for another pa
         assert.equal(answer, 'open');
         await leave(w); await settle();
         assert.equal(answer, null);
-    }
-});
+    });
+}
 
 for (const draft of [false, true]) for (const wide of [false, true]) {
     test(`S → Accounts → T restores the same ${draft ? 'draft' : 'clean'} S across 40rem (${wide})`, async t => {
