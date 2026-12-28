@@ -77,7 +77,8 @@ def test_skills_card_geometry_tracks_card_width_and_keeps_grant_on_card(direct_s
                         const rect = card.getBoundingClientRect();
                         const title = card.querySelector('.skills-head-title').getBoundingClientRect();
                         const row = card.querySelector('.skills-card-head-row').getBoundingClientRect();
-                        const ends = [...card.querySelectorAll('.skills-card-head-row .skills-card-menu-trigger, .skills-card-head-row .ui-switch')]
+                        // The switch as it is drawn: its label reaches 4 px past the row, for a finger.
+                        const ends = [...card.querySelectorAll('.skills-card-head-row .skills-card-menu-trigger, .skills-card-head-row .ui-switch-track')]
                             .map(control => control.getBoundingClientRect()).map(box => ({middle: box.top + box.height / 2, right: box.right}));
                         const actions = [...card.querySelectorAll('.ui-switch, .skills-card-menu-trigger, .skills-tray-actions button')]
                             .map(control => ({text:control.textContent.trim(), x:control.getBoundingClientRect().x,
