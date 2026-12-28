@@ -108,13 +108,13 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, 
     if reference.get("unresolved"):
         return {**base, **citation, **({"source_available": False} if with_source else {})}
     try:
-        resolve = chat_chain.resolve_row if citation and citation["excerpt"].get("start_utf16") is not None else _visible_history_row
+        placed = citation and citation["excerpt"].get("start_utf16") is not None
         wanted = address
         if not citation and (digest := reference.get("row_sha256")):
             if not isinstance(digest, str) or not digest.startswith(parse_address(address)["row_sha256"]):
                 raise ValueError("Reply source digest disagrees with its address")
             wanted = address.rsplit("#", 1)[0] + "#" + digest
-        row, found = resolve(drive_root, wanted) if drive_root is not None else (None, {})
+        row, found = (chat_chain.resolve_row if placed else _visible_history_row)(drive_root, wanted) if drive_root is not None else (None, {})
         progress = found.get("source") == "progress"
     except (StoreError, OSError, ValueError, TypeError):
         row, found, progress = None, {}, False
@@ -151,7 +151,7 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, 
         return fact
 
     citation = citation and {**citation, "role": reply_role(row, progress=progress)}
-    if citation and not progress and _quotable(drive_root, row) or delivery_failures(row.get("attachments")):
+    if placed or citation and not progress and _quotable(drive_root, row) or delivery_failures(row.get("attachments")):
         files = excerpt_source_attachments(row)
         text = "" if row.get("text_placeholder") else excerpt_source_text(row)
         return {**base, "text": text, **citation, **({"attachments": files} if files else {}), **read, **proof(text)}
