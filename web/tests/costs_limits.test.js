@@ -135,7 +135,7 @@ test('one writer: Costs posts nothing to /api/settings itself and reads nothing 
     // What Costs takes from the one writer's module: the rows it draws and binds, a read, and the painting of what the
     // newest accepted document says (`paintWithRow`, `settingsSnapshot`); no function of it writes. Its monthly row names an
     // entry in two of that module's registries: what goes with the sum, and which server has no such row.
-    assert.match(costsJs, /import \{ CODECS, GUARDED_WRITERS, HIDDEN_WHEN, WRITERS, bindSettingRows, inTurn, paintWithRow, readSettings, settingsRow, settingsSnapshot, shownToken \} from '\.\/settings_controls\.js'/);
+    assert.match(costsJs, /import \{ CODECS, HIDDEN_WHEN, bindSettingRows, inTurn, paintWithRow, readSettings, settingsRow, settingsSnapshot \} from '\.\/settings_controls\.js'/);
     assert.doesNotMatch(costsJs, /budgetSavePresentation|btn-save-budget|budget-save-status|Saving…/);
 });
 
@@ -533,12 +533,12 @@ test('a sum typed over one that another window has changed since is refused, and
     await settle();
     assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 45000, [ZONE]: 'Europe/Moscow', if_unchanged: { [MONTH]: 'read-1' } });
     assert.deepEqual([page.line(MONTH), field.value], ['Changed on another device. This is the current value.', '100']);
-    // What was typed after that is typed over what the row shows now; Remove goes over whatever stands.
+    // What was typed after that is typed over what the row shows now, and Remove goes over that sum too.
     page.server.answer = null;
     await page.type(MONTH, '45000');
     assert.deepEqual(page.posts.at(-1).body.if_unchanged, { [MONTH]: 'read-2' });
     await page.press(page.act);
-    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 'unlimited' });
+    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 'unlimited', if_unchanged: { [MONTH]: `${MONTH}@${page.posts.length - 1}` } });
 });
 
 test('a sum goes over the one its field shows: focused before another window\'s cut, typed after it, it is refused', async (t) => {

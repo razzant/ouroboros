@@ -5,7 +5,7 @@ import { sendingTimeZone } from './client_surface.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { escapeHtmlAttr } from './ui_primitives.js';
 import { fmt, translateString } from './i18n.js';
-import { CODECS, GUARDED_WRITERS, HIDDEN_WHEN, WRITERS, bindSettingRows, inTurn, paintWithRow, readSettings, settingsRow, settingsSnapshot, shownToken } from './settings_controls.js';
+import { CODECS, HIDDEN_WHEN, bindSettingRows, inTurn, paintWithRow, readSettings, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { rowById, rowsOf } from './settings_rows.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { statusMarkHtml } from './status_mark.js';
@@ -45,10 +45,6 @@ CODECS.monthlySum = { body(value, { keys: [key] }) {
     const zone = Number(value) > 0 ? sendingTimeZone() : '';
     return { [key]: value, ...(zone ? { OUROBOROS_BUDGET_TIMEZONE: zone } : {}) };
 } };
-// A sum goes over the one its field showed, never over another window's newer one.
-WRITERS.monthlySum = (row, value, options) => WRITERS.generic(row, value,
-    { ...options, ifUnchanged: options.ifUnchanged || (Number(value) > 0 ? shownToken(row) : '') });
-GUARDED_WRITERS.add('monthlySum');
 /** The monthly sum of the settings document the rows hold: null for none, undefined before one is read or from a server without it. */
 function savedSum() {
     const settings = settingsSnapshot();
@@ -444,7 +440,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     let unresolved = 0;  // the bound of that limit's charges that have not settled, from the same body
     let monthSaid = null;  // that word as the page says it (`monthPresentation`)
     let monthlySum;  // the sum the page's amounts were read for, null for none: another one is read about anew
-    let heard = null, doubted;  // the newest settings document compared with it, and the sum one was asked about
+    let heard = null, doubted, doubtedDay;  // the newest settings document compared with it, and the two sums one was asked about
     let unread = false;  // the read that should have brought the word brought none
     let monthWords = '';  // what the two rows last said of it
     let allTime = { state: 'loading' };  // the totals as last read: the first card itself, or what it keeps for `All time`
@@ -778,7 +774,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             if (readFor !== undefined && sum !== readFor) {
                 if (sum === null) allTime = { state: 'loading' };
                 loadLimits(); loadCosts(); loadAllowance();
-            } else if (savedDaily() !== null && mind.dailyUsd !== day && mind.dailyUsd !== savedDaily()) loadLimits();  // the day's sum moved elsewhere
+            } else if (mind.dailyUsd !== day && ![null, doubtedDay, mind.dailyUsd].includes(savedDaily())) loadLimits();  // the day's sum moved elsewhere
         }
         if (livePageShown('costs')) paintMonth();
     }
@@ -798,11 +794,13 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         heard = settings;
         if (saved === (month.limit_usd ?? null)) {
             doubted = undefined;
-            if (savedDaily() !== mind.dailyUsd) void readMonth();
+            if (savedDaily() === mind.dailyUsd) doubtedDay = undefined;
+            else if (savedDaily() !== doubtedDay) { doubtedDay = savedDaily(); takeDaily(); }
         } else if (saved !== doubted) { doubted = saved; askAnew(saved); }
     }
     const savedDaily = () => optionalFiniteNumber(settingsSnapshot()?.[ALLOWANCE_KEY]);
-    /** The day's sum of Consciousness, just saved here, stands at once over what its last 24 hours have spent, by the host's own rule. */
+    /** The day's sum of Consciousness in the settings, just saved or read, stands at once over what its last 24 hours have spent, by
+     *  the host's own rule; the state is asked for its word. */
     function takeDaily() {
         const sum = savedDaily(), { spentUsd } = mind || {};
         if (!stateSnapshots || !mind || sum === null) return;

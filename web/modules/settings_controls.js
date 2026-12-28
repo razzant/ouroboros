@@ -140,9 +140,6 @@ function rowState(row) {
     }
     return ROW_STATES.get(row.id);
 }
-/** The token of the value a typed row's field shows, or was typed over: painting a value brings its token with it, so a sum
- *  typed over one that has changed since is never sent as if it went over the newer one. */
-export const shownToken = (row) => rowState(row).over;
 const repaintRow = (id) => BOUND.get(id)?.forEach((paint) => paint());
 const isSecret = (row) => row?.control?.kind === 'secret';
 /** What a write settled: its row's typed text is no draft any more. A secret's stays one until that very text is saved. */
@@ -486,6 +483,8 @@ export const WRITERS = {
         if (proofs.length) body.undo = Object.fromEntries(proofs);
         return attempt(row, value, () => answered((answer) => saveAsApp(answer ? { ...body, [CONFIRMATION_FIELD]: answer } : body), ask));
     },
+    // Raised, lowered or lifted, a sum goes over the one its field showed at the press, never over another window's newer one.
+    shownSum: (row, value, options) => WRITERS.generic(row, value, { ...options, ifUnchanged: options.ifUnchanged || options.shown }),
     // Checker keys and their companions use the owner transaction. A change that leaves no reviewer asks first,
     // then the same settings go again with the owner's confirmation.
     async checker(row, value, { ifUnchanged = '', only = null, ask = openConfirmDialog } = {}) {
@@ -512,7 +511,7 @@ export const WRITERS = {
     },
 };
 // Only these writers' endpoints take `if_unchanged`, so only their rows offer Undo.
-export const GUARDED_WRITERS = new Set(['generic', 'checker']);
+export const GUARDED_WRITERS = new Set(['generic', 'shownSum', 'checker']);
 
 /** Rows a page leaves out: each reads the last settings document. */
 export const HIDDEN_WHEN = {
@@ -766,7 +765,11 @@ async function writeOnce(state, job) {
             return { state: 'unknown', effect: effectOf(row), withheld: '', message: failureSentence(error), code: '' };
         }
         state.reread = false;
-        if (showsWrite(lastSettingsRead, state.sent)) { settlePair(state, state.sent.pair); state.sent = null; }
+        if (showsWrite(lastSettingsRead, state.sent)) {  // what stands is this window's own
+            settlePair(state, state.sent.pair);
+            state.sent = null;
+            options.shown = lastSettingsRead._meta?.tokens?.[row.keys[0]];
+        }
         if (!pair && showsWrite(lastSettingsRead, job)) return seenAlready(row, true);
     }
     if (agreed) {
@@ -845,7 +848,10 @@ async function drain(state, first) {
         }
         if (outcome.state === 'saved' && isSecret(row) && job.value === '' && outcome.message) outcome.removed = true;
         if (saved || outcome.state === 'unchanged') settlePair(state, job.pair);
-        if (saved && typeof outcome.token === 'string') state.over = outcome.token;  // what is typed on goes over this
+        if (saved && typeof outcome.token === 'string') {  // what is typed on goes over this, and what waits
+            state.over = outcome.token;
+            if (state.waiting) state.waiting.options.shown = outcome.token;
+        }
         if (saved && state.typed === job.value) state.typed = null;  // a saved text is no draft, whatever waits behind it
         // The answer stands as the row's result unless a newer value is already on its way.
         if (!state.waiting) {
@@ -889,7 +895,8 @@ export const inTurn = async (id, send) => { while (ROW_STATES.get(id)?.busy) awa
  * stands in for the confirm dialog. `carriedBy` is the Outcome to come of another row's request that carries this value.
  * `over` is what a stored key's press goes over, as `keyStands` answered it then (falsy: nothing, it adds one), or a
  * function that answers it as the write goes out (writeOnce); `{ own }` from it is the page's reason to send nothing.
- * Left unset, the write goes over whatever stands.
+ * Left unset, the write goes over whatever stands. `shown`, taken here at the press, is the token of the value the row's field
+ * showed or was typed over: painting a value brings its token with it (`rowState().over`).
  * Explicit forms use `coalesce: false`: each press waits its turn and receives only its own result.
  */
 export async function commitSetting(row, value, { confirmed = false, ifUnchanged = '', unset = [], only = null, undo = null,
@@ -903,7 +910,7 @@ export async function commitSetting(row, value, { confirmed = false, ifUnchanged
         answer = await answer;
         if (!answer) { repaintRow(row.id); return unchanged(row); }
     }
-    const submit = () => enqueue(row, { value, carriedBy, options: { ifUnchanged, unset, only, undo, ask, over, answer } });
+    const submit = () => enqueue(row, { value, carriedBy, options: { ifUnchanged, unset, only, undo, ask, over, answer, shown: rowState(row).over } });
     return coalesce ? submit() : fifo(row.id, submit);
 }
 

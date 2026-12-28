@@ -525,6 +525,56 @@ test('settings that could not be read leave the known limits in the text, not to
     assert.deepEqual([numbers(), page.at('.costs-month-status').hidden, page.asked().length], [[['$40,000', false], ['$300', false]], true, asked]);
 });
 
+test('raising, lowering and removing go over the sum the field showed: another window\'s newer one is never undone without a word', async (t) => {
+    const page = await costsPage(t), { server } = page, elsewhere = 'Changed on another device. This is the current value.';
+    const acts = { [MONTH]: { raised: '50000', lowered: '30000', removed: '' }, [MIND]: { raised: '500', lowered: '100' } };
+    for (const level of ['month', 'breakdown']) {
+        page.handle.showLevel(level);
+        await settle();
+        const view = level === 'month' ? page.calendar : page.mount.querySelector('.costs-budget');
+        for (const key of [MONTH, MIND]) for (const [how, words] of Object.entries(acts[key])) {
+            const node = view.querySelector(`[data-setting-row="${key}"]`), field = node.querySelector('[data-setting-control]'), at = `${level}, ${key} ${how}`;
+            if (level === 'month') await page.press(page.now(key)); else field.focus();
+            const newer = (key === MONTH ? 60000 : 200) + server.posts.length;
+            server.other({ [key]: newer });  // another window, while this one's field is open
+            if (words) {
+                field.value = words;
+                await view.fire('input', { target: field });
+                page.document.activeElement = null;
+                await view.fire('change', { target: field });
+                await view.fire('focusout', { target: field });
+            } else await view.fire('click', { target: node.querySelector('[data-setting-no-limit]') });
+            await settle();
+            assert.ok(server.posts.at(-1).if_unchanged?.[key], at);
+            assert.equal(key === MONTH ? server.limit : server.daily, newer, at);
+            assert.deepEqual([plain(node.querySelector('[data-setting-result]').textContent), field.value], [elsewhere, String(newer)], at);
+            assert.equal(page.now(key).textContent, `$${newer.toLocaleString('en-US')}`, `${at}: and beside those words stands that value`);
+        }
+    }
+});
+
+test('a sum sent after a lost answer still goes over what its field showed, not over what a new read brought', async (t) => {
+    const page = await costsPage(t), { server } = page;
+    server.answer = () => { throw new TypeError('Failed to fetch'); };
+    await page.type(MONTH, '50000');
+    await page.leaveField(MONTH);
+    server.answer = null;
+    server.other({ [MONTH]: 60000 });
+    await page.type(MONTH, '45000');
+    await page.leaveField(MONTH);
+    assert.deepEqual([server.limit, page.said(MONTH)], [60000, 'Changed on another device. This is the current value.']);
+    // Its own write that landed without an answer is no other window's: the next sum goes over it.
+    server.answer = (body, save) => { save(body); throw new TypeError('Failed to fetch'); };
+    server.down.add('settings');
+    await page.type(MONTH, '70000');
+    await page.leaveField(MONTH);
+    server.answer = null;
+    server.down.clear();
+    await page.type(MONTH, '80000');
+    await page.leaveField(MONTH);
+    assert.deepEqual([server.limit, page.now(MONTH).textContent], [80000, '$80,000']);
+});
+
 test('beside the month to come no number is to be pressed: what would change is today', async (t) => {
     const page = await costsPage(t);
     await page.press(page.turns[1]);
