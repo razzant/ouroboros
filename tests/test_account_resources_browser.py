@@ -1253,6 +1253,10 @@ def more_ui(request, monkeypatch):
     page.route("**/*", lambda r: r.fallback() if urlparse(r.request.url).netloc == origin else r.abort())
     page.add_init_script("localStorage.setItem('ouroboros.theme', 'light')")
     page.add_init_script(SETTINGS_WRITES)
+    # These tests size the app so that the list of accounts is so many pixels high: the air above and below the window of
+    # Settings is taken away, and the window's box is the app's.
+    page.add_init_script("""document.addEventListener('DOMContentLoaded', () => {
+        document.head.append(Object.assign(document.createElement('style'), { textContent: ':root { --place-air: 0px !important; }' })); });""")
     ui["fixture"]["status"]["resources"][15]["resets"]["value"] = []
     budgets(ui, 0)
     return page, ui
