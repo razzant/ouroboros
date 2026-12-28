@@ -584,8 +584,8 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     if (skill.enabled && !needs && !pending && !untrusted(skill) && runnable && servers.length) {
         const blocked = servers.find((server) => server.conflict);
         const failed = servers.find((server) => server.configured && server.error);
-        tools = blocked || failed ? 'tools unavailable' : servers.every((server) => server.configured) ? ''
-            : servers.every((server) => server.bound) ? 'tools off' : 'tools not connected';
+        tools = blocked || failed ? 'Tools unavailable' : servers.every((server) => server.configured) ? ''
+            : servers.every((server) => server.bound) ? 'Tools off' : 'Tools not connected';
         if (blocked) {
             trays.push(trayHtml({ sentence: escapeHtml(fmt('Settings already has an MCP server named {server} that isn’t this skill’s, so its tools can’t be connected.', { server: blocked.id })),
                 note: 'Remove or rename that server in Extensions → MCP servers.' }));
@@ -657,7 +657,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
         // The switch shows what runs; whether it may be off is the organization's (the toggle refuses it too).
         lockReason: required ? REQUIRED_LOCK : (skill.enabled ? '' : lockReason),
         update: updates, withdrawn: Boolean(withdrawn), required: Boolean(required),
-        working: Boolean(work) && chip === work, waits: chip ? '' : needs ? 'Needs you' : tools || (updates ? 'update available' : ''),
+        working: Boolean(work) && chip === work, waits: chip ? '' : needs ? 'Needs you' : tools || (updates ? 'Update available' : ''),
         widgets: skill.enabled && skill.type === 'extension' && skill.live_loaded && hasSkillUiTab(skill, live),
         settings: hasSkillSettings(skill, live),
     };
@@ -1066,13 +1066,13 @@ export function installedSkillRowKey(skill) {
 // A purpose the app, a hub or a registry publishes translates; a skill made or kept here, and a queued job, are described in someone's words.
 const purposeMark = (skill) => ((skill.lifecycle_virtual ? skill.lifecycle_name_level : isBuiltIn(skill) || ['hub', 'registry'].includes(installFacts(skill)?.source?.kind)
     || ['clawhub', 'ouroboroshub'].includes(sourceTag(skill))) ? '' : ' data-i18n-authored');
-/** What a card says beside its name only while it is one row: where the skill came from, and what waits on the card where
- *  its chip does not say it. Work under way stands in their place, so a row keeps its height while it lasts. */
+/** The one fact a card says beside its name while it is a row: its chip where it has one, what waits on it, why its switch is
+ *  locked on, and only then where the skill came from. The open card says them all. */
 function rowWordsHtml(skill, model) {
-    if (skill.lifecycle_virtual || model.working) return '';
-    const more = model.needs ? '' : model.waits || (model.required ? 'required by your organization' : '');  // the reason of a switch locked on
-    return `<span class="skills-card-source">${sourceHtml(installedSourceLabel(skill))}${more ? ` · <span>${escapeHtml(more)}</span>` : ''}</span>`
-        + `${model.waits && model.needs ? chipHtml(model.waits, 'warn') : ''}`;
+    if (skill.lifecycle_virtual || model.chip) return '';
+    if (model.needs) return chipHtml(model.waits, 'warn');
+    const waits = model.waits || (model.required ? 'Required by your organization' : '');
+    return waits ? `<span class="skills-card-waits">${escapeHtml(waits)}</span>` : `<span class="skills-card-source">${sourceHtml(installedSourceLabel(skill))}</span>`;
 }
 
 /** One installed card. `options.githubTokenConfigured` gates Publish; `live` names loaded UI tabs. */

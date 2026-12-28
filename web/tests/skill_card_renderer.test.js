@@ -437,7 +437,7 @@ test('the head\'s first line holds the name, the chip, then ⋯ and the switch a
     assert.equal(html.split('Reads the forecast.').length, 2, 'the words are drawn once');
 });
 
-test('folded to a row, a card says beside its name where it came from and the one thing that waits: its chip, else that it needs you, else tools or an update', () => {
+test('folded to a row, a card says one fact beside its name: its chip, else that it needs you, else tools, an update or why its switch is locked, else where it came from', () => {
     const said = (extra) => {
         const html = renderInstalledSkillCard(skill({ enabled: true, ...extra }));
         return html.match(/<span class="skills-card-row">(.*?)<\/span><span class="skills-card-status">(.*?)<\/span><\/div><div class="skills-card-toggle">/s)
@@ -447,14 +447,14 @@ test('folded to a row, a card says beside its name where it came from and the on
     const update = { ...install, update_available: { version: '2.0.0', digest: 'd' } };
     assert.deepEqual(said({}), ['Made here', '']);
     assert.deepEqual(said({ source: 'ouroboroshub', install }), ['Hub Skills', '']);
-    assert.deepEqual(said({ source: 'ouroboroshub', install: update }), ['Hub Skills · update available', '']);
+    assert.deepEqual(said({ source: 'ouroboroshub', install: update }), ['Update available', '']);
     // A chip says it already, and stays the only word of it; what needs the owner without a chip of its own says that much.
-    assert.deepEqual(said({ source: 'ouroboroshub', install: update, enabled: false, review_status: 'pending', review_gate: null, executable_review: false }), ['Hub Skills', 'Not reviewed yet']);
-    assert.deepEqual(said({ source: 'ouroboroshub', install: { ...update, withdrawn: { reason: 'broken' } } }), ['Hub SkillsNeeds you', '']);
+    assert.deepEqual(said({ source: 'ouroboroshub', install: update, enabled: false, review_status: 'pending', review_gate: null, executable_review: false }), ['', 'Not reviewed yet']);
+    assert.deepEqual(said({ source: 'ouroboroshub', install: { ...update, withdrawn: { reason: 'broken' } } }), ['Needs you', '']);
     const server = (facts) => ({ mcp_servers: [{ id: 'mail', configured: true, listed: true, ...facts }] });
     assert.deepEqual([{}, { configured: false }, { configured: false, bound: true }, { error: 'refused' }].map((facts) => said(server(facts))[0]),
-        ['Made here', 'Made here · tools not connected', 'Made here · tools off', 'Made here · tools unavailable']);
-    assert.deepEqual(said({ deployment: { state: 'met' } }), ['Made here · required by your organization', ''], 'why its switch is locked on');
+        ['Made here', 'Tools not connected', 'Tools off', 'Tools unavailable']);
+    assert.deepEqual(said({ deployment: { state: 'met' } }), ['Required by your organization', ''], 'why its switch is locked on');
     // A record of the queue is never a row.
     assert.deepEqual(said({ lifecycle_virtual: true, lifecycle_status: 'running', lifecycle_kind: 'install', lifecycle_pending: true }), ['', 'Installing…']);
     // The control that folds the card stands after Details, a fold that is open now; a record of the queue has none.

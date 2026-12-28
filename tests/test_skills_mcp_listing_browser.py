@@ -83,7 +83,7 @@ def listing_page(request, skills_browser, world, manager, monkeypatch):
         page.goto(URL, wait_until="networkidle")
         page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
         card = page.locator('.skills-card[data-skill="chrome_browser"]')
-        assert "tools not connected" in card.inner_text(), "the row says what waits on the card"
+        assert "Tools not connected" in card.inner_text(), "the row says what waits on the card"
         open_rows(page)
         card.locator('.skills-details > summary').click()
         capture(page, engine, width, "mcp-connect-offered")

@@ -189,7 +189,7 @@ def open_view(page, name: str):
 
 def open_rows(page, *names: str):
     """Press the rows of these skills (of all that are listed, without a name) in place: each shows its whole card, and an open
-    card stays as it is. A skill's row is its card folded to its name, its source and its switch (skill_columns.js)."""
+    card stays as it is. A skill's row is its card folded to its name, one fact and its switch (skill_columns.js)."""
     page.locator("#skills-list .skills-installed-card").first.wait_for(state="attached")
     page.evaluate("""(names) => {
         for (const card of document.querySelectorAll('#skills-list .skills-installed-card[data-folded]')) {

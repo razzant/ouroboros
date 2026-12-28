@@ -1,6 +1,6 @@
 // The installed skills as two columns, `On N` and `Switched off N` (Settings › Extensions › Skills): side by side on a wide
 // page, one under the other on a narrow one, one at a time under the strip `On | Off` on a phone (style.css). A row is the
-// skill's whole card (skill_card_renderer.js) folded to its name, its source, its switch and the one word of its state; a
+// skill's whole card (skill_card_renderer.js) folded to its name, one fact (its state, else its source) and its switch; a
 // press opens the card where it stands. What needs the owner stands first in its column, then what has something waiting
 // on its card (an update, tools to connect), then the newest. This module keeps which card stands where, which are open and
 // what `Find a skill` shows: it draws no card, reads nothing and changes no skill.
@@ -38,7 +38,7 @@ const rankOf = (skill, model) => (skill.lifecycle_virtual ? 3 : model.needs ? 2 
 export function findsSkill(words, skill, model = {}) {
     if (!words || nameMatch(words, skillNames(skill)) < 3) return true;
     const source = installedSourceLabel(skill);
-    const facts = [model.needs && 'Needs you', model.update && 'update available', model.waits].filter(Boolean);
+    const facts = [model.needs && 'Needs you', model.update && 'Update available', model.waits].filter(Boolean);
     return [skill.name, skill.description, source, sourceWords(source), ...facts, ...facts.map((fact) => tx(fact))]
         .some((text) => String(text || '').toLowerCase().includes(words));
 }

@@ -104,6 +104,48 @@ def test_the_columns_stand_side_by_side_one_under_the_other_or_one_at_a_time_by_
             skills.close(browser)
 
 
+# What each folded row says beside its name, how high it is, how many lines its name takes, and whether a word but the source is cut.
+ROWS = """() => Object.fromEntries([...document.querySelectorAll('.skills-installed-card[data-folded]')].filter(card => card.getClientRects().length).map(card => {
+    const name = card.querySelector('.skills-card-name'), line = parseFloat(getComputedStyle(name).lineHeight);
+    const facts = [...card.querySelectorAll('.skills-card-source, .skills-card-waits, .skills-chip')].filter(node => node.getClientRects().length);
+    return [card.dataset.skill, {fact: facts.map(node => node.textContent.trim()), height: card.getBoundingClientRect().height,
+        lines: Math.round(name.getBoundingClientRect().height / line),
+        cut: [name, ...facts].filter(node => !node.matches('.skills-card-source') && node.scrollWidth > node.clientWidth + 1).length}];
+}))"""
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_row_says_one_fact_and_every_row_whose_name_fits_is_one_line_of_one_height(skills_browser, engine):
+    """A row said the source and the state, so most of those that wait took two lines and the column ran in two heights."""
+    browser = getattr(skills_browser, engine).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": 760, "height": 900})  # two columns as wide as in the window at 1440 px
+        hub = {"source": {"id": "ouroboros", "name": "Ouroboros Community", "kind": "hub"}, "release": {"version": "1.0"}}
+        says = {"weather": "Ouroboros", "reversing": "Ouroboros Community", "writing": "Update available", "browser": "Tools not connected",
+                "keys": "Needs you", "research": "Needs access", "observer": "Ouroboros"}
+        skills = open_skills(page, extensions=[
+            _skill("weather", True, title="Weather"), _skill("reversing", True, title="REA reverse engineering", install=hub),
+            _skill("writing", True, title="Better writing", install={**hub, "update_available": {"version": "2.0", "digest": "d"}}),
+            _skill("browser", True, title="Chrome (shared tab)", mcp_servers=[{"id": "chrome", "title": "Chrome", "configured": False}]),
+            _skill("keys", True, title="Provider keys", install={**hub, "withdrawn": {"reason": "broken"}}),
+            _skill("research", False, title="Deep research", grants={"all_granted": False, "missing_keys": ["KEY"]}),
+            _skill("observer", True, title="Second installation — server observations")])
+        page.goto(URL, wait_until="networkidle")
+        for width in (760, 390):
+            page.set_viewport_size({"width": width, "height": 900})
+            seen = page.evaluate(ROWS)
+            capture(page, engine, width, "rows")
+            assert {name: row["fact"] for name, row in seen.items()} == {name: [fact] for name, fact in says.items()}, seen
+            assert not any(row["cut"] for row in seen.values()) and no_overflow(page), (width, seen)
+            long = seen.pop("observer")
+            assert long["lines"] == 2 and {row["lines"] for row in seen.values()} == {1}, (width, seen, long)
+            assert max(row["height"] for row in seen.values()) - min(row["height"] for row in seen.values()) <= 0.5, (width, seen)
+    finally:
+        if skills:
+            skills.close(browser)
+
+
 @pytest.mark.parametrize("engine", ENGINES)
 def test_the_keyboard_alone_opens_switches_folds_removes_and_brings_back_a_skill(skills_browser, engine):
     from playwright.sync_api import expect

@@ -41,7 +41,7 @@ test('a skill stands under On or Switched off by its own switch; a record of the
 test('each head counts its column; what needs you stands first, then what has something waiting, then the newest; an install under way is no skill yet', (t) => {
     const { columns, names, head, list } = columnsOf(t);
     assert.equal(head('on'), '', 'no number before a listing is read');
-    columns.paint([{ name: 'coming', lifecycle_virtual: true }, on('newest'), on('newer', { update: true }), off('spare'), on('older', { waits: 'tools not connected' }), on('old', { needs: true }), off('broken', { needs: true })], { replace: true });
+    columns.paint([{ name: 'coming', lifecycle_virtual: true }, on('newest'), on('newer', { update: true }), off('spare'), on('older', { waits: 'Tools not connected' }), on('old', { needs: true }), off('broken', { needs: true })], { replace: true });
     assert.deepEqual([names('on'), names('off')], [['coming', 'old', 'newer', 'older', 'newest'], ['broken', 'spare']]);
     assert.deepEqual([head('on'), head('off'), list.hidden], ['4', '2', false]);
 });
@@ -135,7 +135,7 @@ test('Find a skill answers to a name, a purpose and what the row says: where it 
     assert.equal(findsSkill('built in', { name: 'x', source: 'native' }), true);
     assert.deepEqual([findsSkill('update', skill), findsSkill('update', skill, { update: true })], [false, true]);
     assert.deepEqual([findsSkill('needs you', skill), findsSkill('needs you', skill, { needs: true })], [false, true]);
-    assert.deepEqual([findsSkill('tools', skill), findsSkill('tools', skill, { waits: 'tools not connected' })], [false, true]);
+    assert.deepEqual([findsSkill('tools', skill), findsSkill('tools', skill, { waits: 'Tools not connected' })], [false, true]);
 });
 
 test('a search counts what it finds in each column, says so where one has nothing, and says once that nothing on the page matches', (t) => {
