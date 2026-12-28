@@ -35,6 +35,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import multiprocessing
 import os
 import pathlib
 import shutil
@@ -50,7 +51,7 @@ from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME, scratch_fact
 from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.review_copy_write import CopyWatch, copy_git, write_files, wrote_unconverted
 from ouroboros.unindexed import SUFFIX, unindexed  # a seat's copy is born as area.noindex; an existing area keeps its name
-from ouroboros.utils import atomic_write_json, in_worker_process, utc_now_iso
+from ouroboros.utils import atomic_write_json, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -112,52 +113,61 @@ def _worktree(common: Optional[pathlib.Path], *args: str) -> bool:
         return False
     try:
         return not _git(common, "--git-dir", str(common), "worktree", *args, check=False).returncode
-    except subprocess.SubprocessError:  # a removal past the timeout: the caller finishes it
+    except (OSError, subprocess.SubprocessError):  # no process to be had, or past the timeout: the caller finishes it
         return False
 
 
-def _to_trash(area: pathlib.Path, data_root: Any) -> Optional[pathlib.Path]:
-    """Take a copy out of its place by one rename into the custody trash: its entry there, or None where nothing moved (a
-    link, another volume, a file Windows holds open). The copy lies one level down, in an entry only the host named: the
-    trash remover reads the top of an entry as a drive's own, scratch records included, and a reviewer may have written
+def _set_aside(area: pathlib.Path, data_root: Any) -> Optional[pathlib.Path]:
+    """Take a copy out of its place by one rename into the custody staging: its folder there, or None where nothing moved
+    (a link, another volume, a file Windows holds open). The server sweeps that place of what has lain there for an hour
+    (``sweep_custody_leftovers``), so it meets nobody who still deletes. The copy lies one level down, in a folder only
+    the host named: the top of one is read as a drive's own, scratch records included, and a reviewer may have written
     any name in here."""
+    from ouroboros.task_custody import _STAGING_DIR
+
     if delegate_named_evidence.linked(area):
         return None
-    name = f"review-copy-{area.parent.name[:8]}-{uuid.uuid4().hex[:8]}"  # its seat's home, for a hold that names it
-    entry = pathlib.Path(data_root) / "state" / "custody_trash" / name
+    name = f"review-copy-{area.parent.name[:8]}-{uuid.uuid4().hex[:8]}"  # its seat's home, for who looks at the folder
+    aside = pathlib.Path(data_root) / _STAGING_DIR / name
     until = time.monotonic() + (_MOVE_RETRY_SEC if IS_WINDOWS else 0)  # a scanner lets a written file go in a moment
     while True:
         try:
-            entry.mkdir(parents=True, exist_ok=True)
-            area.rename(entry / f"area{SUFFIX}")
-            return entry
+            aside.mkdir(parents=True, exist_ok=True)
+            area.rename(aside / f"area{SUFFIX}")
+            return aside
         except OSError:
             if time.monotonic() >= until:
                 with contextlib.suppress(OSError):
-                    entry.rmdir()
+                    aside.rmdir()
                 return None
             time.sleep(_MOVE_PAUSE_SEC)
 
 
 def _remove_checking_area(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None, data_root: Any = None) -> None:
     """Reuse read-only-file recovery, requiring deletion proof before git worktree deregistration. With ``data_root`` the
-    copy leaves its place whole and its files go behind the caller: an answer or a next turn waits for it. A worker that
-    ends sooner leaves the rest to the trash lane; any other process (a review script, whose data root nobody sweeps)
-    ends after them."""
+    copy leaves its place whole and its files go behind the caller: an answer or a next turn waits for it. A server
+    or its worker that ends sooner leaves the rest to the server's sweep; a review script, whose data root nobody
+    sweeps, ends after them."""
     from ouroboros.subagent_worktrees import _force_rmtree
     from ouroboros.work_domain_commands import checkpoint
 
     common = _common_dir(path, git)  # read before the files, and a copy's own pointer, go
     checkpoint()
-    moved = None if data_root is None else _to_trash(path, data_root)
-    if moved is None:
+    aside = None if data_root is None else _set_aside(path, data_root)
+    if aside is None:
         _force_rmtree(path)  # best-effort; its return value is not a deletion receipt
-    if _checking_area_present(path):  # dangling links and unreadable paths are not absence
-        raise CheckingAreaUnavailable(f"checking cleanup unverified or residual at {path}")
-    _worktree(common, "remove", "--force", "--force", str(path))
-    if moved is not None:
-        threading.Thread(target=_force_rmtree, args=(moved,), name="released-review-copy",
-                         daemon=in_worker_process()).start()
+    try:
+        if _checking_area_present(path):  # dangling links and unreadable paths are not absence
+            raise CheckingAreaUnavailable(f"checking cleanup unverified or residual at {path}")
+        _worktree(common, "remove", "--force", "--force", str(path))
+    finally:
+        if aside is not None:  # a worker's role in the environment reaches the scripts it starts; its parent does not
+            behind = threading.Thread(target=_force_rmtree, args=(aside,), name="released-review-copy",
+                                      daemon=multiprocessing.parent_process() is not None)
+            try:
+                behind.start()
+            except RuntimeError:  # no room for another thread: the caller waits after all
+                _force_rmtree(aside)
 
 
 def _persist_kept_summary(data_root: Any, summary: Dict[str, Any], area: pathlib.Path, reason: str) -> Dict[str, Any]:

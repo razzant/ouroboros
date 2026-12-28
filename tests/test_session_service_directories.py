@@ -47,7 +47,6 @@ from tests._delegated_transport_shared import (  # noqa: F401 -- autouse transpo
     _select_transport_access,
 )
 from tests._shared import suite_python
-from tests._writable_review_shared import released_files_go
 
 GRANTED = {"accessControl": {"auxiliaryWritableRoots": True}}
 CACHES = (("uv", "UV_CACHE_DIR"), ("pip", "PIP_CACHE_DIR"), ("npm", "npm_config_cache"))
@@ -1243,7 +1242,6 @@ def test_a_supported_writable_seat_sends_names_and_sizes_exactly_its_directories
     assert [row["path"] for row in receipt["named_evidence"]] == [".review-evidence/check.log"]
     assert str(scratch) not in json.dumps(receipt) and not area.exists()
     assert (scratch / "pip-tmp").read_text(encoding="utf-8") == "disposable\n" and not record.exists()
-    released_files_go()
     [entry] = (data / "state" / "custody_trash").iterdir()
     assert entry.name.startswith("task-1+scratch-")
     from ouroboros.task_custody import remove_custody_trash

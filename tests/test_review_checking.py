@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import json
+import multiprocessing
 import os
 import pathlib
 import shutil
@@ -194,13 +195,13 @@ def test_a_replaced_git_pointer_is_never_read_and_the_copy_still_leaves_its_regi
     assert len(_git(author, "worktree", "list", "--porcelain").split("\nworktree ")) == 1
 
 
-def _trash(data):
-    folder = data / "state" / "custody_trash"
+def _aside(data):
+    folder = data / "state" / "custody_staging"
     return sorted(folder.iterdir()) if folder.is_dir() else []
 
 
 def _of_a_copy(path):
-    return not {"custody_trash", "review_checkouts"}.isdisjoint(pathlib.Path(path).parts)  # a capture has its own folders
+    return not {"custody_staging", "review_checkouts"}.isdisjoint(pathlib.Path(path).parts)  # a capture has its own folders
 
 
 @pytest.fixture
@@ -246,23 +247,50 @@ def test_an_answer_does_not_wait_for_the_files_of_its_released_copy(author, tmp_
     receipt = rc.terminal_seat_evidence(data, "task", "op-1", {"summary": {"state": "succeeded"}})
     assert receipt["status"] == "retained" and "cleanup_error" not in receipt and not area.exists()
     assert _git(author, "worktree", "list", "--porcelain").count("worktree ") == 1 and _author_state(author) == before
-    [entry] = _trash(data)
+    [entry] = _aside(data)
     assert (entry / "area.noindex" / "out" / "note.txt").read_bytes() == b"the reviewer's\n"
     removal_behind.set()
     released_files_go()
-    assert _trash(data) == [] and _author_state(author) == before
+    assert _aside(data) == [] and _author_state(author) == before
 
 
-@pytest.mark.parametrize("worker", ["1", ""])
-def test_only_a_worker_may_end_before_the_files_of_a_released_copy(author, tmp_path, monkeypatch, removal_behind, worker):
-    """What a worker leaves is the trash lane's; a review script's own data root has no such lane."""
+@pytest.mark.parametrize("parent", [object(), None], ids=["a pool worker", "a script it started"])
+def test_only_a_pool_worker_may_end_before_the_files_of_a_released_copy(author, tmp_path, monkeypatch, removal_behind, parent):
+    """What a worker leaves the server sweeps; a review script's own data root has no server, and a script started from a
+    worker's shell has that worker's environment."""
     data = tmp_path / "data"
     source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
     rc.prepare_seat_area(data, "task", "op-1", source)
-    monkeypatch.setenv("OUROBOROS_IN_WORKER", worker)
+    monkeypatch.setenv("OUROBOROS_IN_WORKER", "1")
+    monkeypatch.setattr(multiprocessing, "parent_process", lambda: parent)
     assert rc.terminal_seat_evidence(data, "task", "op-1", {"summary": {"state": "succeeded"}})["status"] == "retained"
     [behind] = [thread for thread in threading.enumerate() if thread.name == "released-review-copy"]
-    assert behind.daemon is bool(worker)
+    assert behind.daemon is (parent is not None)
+
+
+@pytest.mark.parametrize("fault", ["no thread", "no process"])
+def test_a_full_machine_costs_a_released_copys_answer_nothing_but_time(author, tmp_path, monkeypatch, fault):
+    data = tmp_path / "data"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source))
+    git, start = rc._git, threading.Thread.start
+
+    def full(thread):
+        if thread.name == "released-review-copy":
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    def spawn(cwd, *args, **options):
+        if "remove" in args:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        return git(cwd, *args, **options)
+    if fault == "no thread":
+        monkeypatch.setattr(threading.Thread, "start", full)
+    else:
+        monkeypatch.setattr(rc, "_git", spawn)
+    receipt = rc.terminal_seat_evidence(data, "task", "op-1", {"summary": {"state": "succeeded"}})
+    released_files_go()
+    assert receipt["status"] == "retained" and "cleanup_error" not in receipt and not area.exists() and _aside(data) == []
 
 
 @pytest.mark.parametrize("seat", ["thread", "thread without its marker", "operation"])
@@ -281,7 +309,7 @@ def test_a_new_copy_waits_for_no_removal_of_the_one_before(author, tmp_path, rem
     elif seat != "thread":
         (area.parent / "checking.json").unlink()
     assert prepare("turn-2") == area and _git(area, "write-tree") == source["tree"] and not (area / "left.txt").exists()
-    [entry] = _trash(data)
+    [entry] = _aside(data)
     assert (entry / "area.noindex" / "left.txt").is_file()
     assert _git(author, "worktree", "list", "--porcelain").count("worktree ") == 2, "the author's and the new copy"
 
@@ -295,7 +323,7 @@ def test_a_copy_that_cannot_be_moved_is_removed_in_its_place(author, tmp_path, m
     area = pathlib.Path(rc.prepare_seat_area(data, "task", "op-1", source))
 
     def refused(path, target):
-        if "custody_trash" not in pathlib.Path(target).parts or why == "a scanner on Windows" and refusals:
+        if "custody_staging" not in pathlib.Path(target).parts or why == "a scanner on Windows" and refusals:
             return rename(path, target)
         assert why != "a junction", "a junction is never moved"
         refusals.append(path)
@@ -309,7 +337,7 @@ def test_a_copy_that_cannot_be_moved_is_removed_in_its_place(author, tmp_path, m
     receipt = rc.terminal_seat_evidence(data, "task", "op-1", {"summary": {"state": "succeeded"}})
     released_files_go()
     assert receipt["status"] == "retained" and "cleanup_error" not in receipt and not area.exists()
-    assert _git(author, "worktree", "list", "--porcelain").count("worktree ") == 1 and _trash(data) == []
+    assert _git(author, "worktree", "list", "--porcelain").count("worktree ") == 1 and _aside(data) == []
     assert (removed == [area]) is (why != "a scanner on Windows")
 
 
