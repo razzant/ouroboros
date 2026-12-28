@@ -637,6 +637,18 @@ test('defaults from an unreadable document cannot confirm a lost Safety clear or
     assert.deepEqual(posts, [{ [key]: '' }], 'recovery only reads');
 });
 
+test('an outcome without an answer carries the sum that was sent, and never a secret\'s text', async (t) => {
+    const { server } = await start(t, []);
+    const timedOut = () => response({ error: 'The save did not answer in time.', saved: null }, 504);
+    server.answers.push(timedOut, timedOut);
+    const sum = await commitSetting(TOTAL, 300);
+    assert.deepEqual([sum.state, sum.sent], ['unknown', 300]);
+    const secret = await commitSetting(SECRET, 'sk-just-typed');
+    assert.equal(secret.state, 'unknown');
+    assert.equal(server.posts.at(-1)[SECRET.id], 'sk-just-typed');
+    assert.doesNotMatch(JSON.stringify(secret), /sk-just-typed/);
+});
+
 test('an unknown outcome of a list or a map is judged field by field: an entry that did not land is never called saved', async (t) => {
     const LIST = testRow('T_LIST', { kind: 'custom' });
     const MAP = testRow('T_MAP', { kind: 'custom' });

@@ -834,7 +834,7 @@ async function drain(state, first) {
         let outcome;
         try { outcome = job.local || await writeOnce(state, job); }
         catch (error) { outcome = refusal(row, failureSentence(error)); }  // e.g. a codec refused before the request
-        if (outcome.state === 'unknown') outcome.sent = job.value;
+        if (outcome.state === 'unknown' && !isSecret(row)) outcome.sent = job.value;
         const saved = landed(outcome);
         if ((saved && !outcome.observed) || (row.launchOrigin && outcome.state === 'unchanged')) {
             if (row.writeProjection) {

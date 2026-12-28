@@ -665,6 +665,15 @@ test('the number beside the balance is the limit that balance was reckoned with,
     await page.leaveField(MIND);
     assert.deepEqual([...day(), page.said(MIND)], [...before, '$500 is not confirmed yet']);
     assert.deepEqual(before, ['Awake, $177 left now', '$300', 'At most $9,300 of the $30,000 in a full month']);
+    // Sent from Full breakdown, where the field beside the words shows it, the month still names it.
+    const card = page.mount.querySelector('.costs-budget'), field = card.querySelector(`#setting-${MONTH}`);
+    page.handle.showLevel('breakdown');
+    field.value = '55000';
+    await card.fire('input', { target: field });
+    await card.fire('change', { target: field });
+    await settle();
+    assert.deepEqual([field.value, card.querySelector(`#setting-${MONTH}-result`).textContent, page.said(MONTH), page.now(MONTH).textContent],
+        ['55000', 'Not confirmed yet', '$55,000 is not confirmed yet', '$30,000']);
 });
 
 test('settings that could not be read leave the known limits in the text, not to be pressed, and Try again beside the reason', async (t) => {
