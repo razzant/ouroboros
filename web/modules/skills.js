@@ -1481,7 +1481,7 @@ export function initSkills(ctx = {}) {
     // A skill's own acts, pressed from another page of Extensions: its switch, which answers what the host answered and throws
     // what the card would say; any other act of its card by its name; its card; and Browse with some words searched.
     turn: (name, on, { say = showToast, ask = captureSkillQuestion(readView) } = {}) => (on ? turnOn(name, null, say, ask) : toggleSkillEnabled(name, false, say)),
-    act: host.runInstalledAction, showSkill: host.showInstalled,
+    act: host.runInstalledAction, showSkill: host.showInstalled, gone: removal.gone,
     browseFor(words, opener) { go('extensions/browse', { opener }); void browse.searchFor(words); },
     showSide: columns.show });
     onPageModuleFacts();

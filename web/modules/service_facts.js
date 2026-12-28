@@ -32,7 +32,7 @@ let frame = null;
 
 /** What skills.js says of its pages and lends of a skill's own acts: `facts()` with `installed`, `on`, `off`, `needs`, `working`,
  *  `sources`, `catalog` and a failure flag for each listing; `shown()`, asked when a page of connections comes on screen;
- *  `turn`, `act`, `showSkill`, `browseFor` and `showSide`. */
+ *  `turn`, `act`, `showSkill`, `browseFor` and `showSide`; `gone(name)`, whether a removed skill only waits for its notice. */
 export function sayExtensions(source) {
     lent = source || NOTHING;
     paintExtensions();
@@ -53,7 +53,8 @@ function look(skill) {
 /** Everything read so far, with the rows and the lines made of it. */
 export function known() {
     const saved = settingsSnapshot()?.MCP_SERVERS, installed = Number.isFinite(lent.facts().installed) || listed;
-    const facts = { skills: installed || installedSkills().length ? installedSkills() : undefined, servers: Array.isArray(saved) ? saved : null,
+    const skills = installedSkills().filter((skill) => !lent.gone?.(skill.name));
+    const facts = { skills: installed || installedSkills().length ? skills : undefined, servers: Array.isArray(saved) ? saved : null,
         token: token(), status: mcpStatusSeen(), signIn, places, look };
     const rows = serviceRows(facts);
     return { ...facts, rows, lines: breakLines(rows, { mends, status: facts.status, token: facts.token }), told: told.words };
