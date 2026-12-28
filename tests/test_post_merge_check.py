@@ -2024,6 +2024,203 @@ def _bound_inventory(label, ids, code, **changes):
             "exitcode": code, **({} if ids else {"collectors": []}), **changes}
 
 
+@pytest.mark.parametrize("head", [HEAD, "c" * 40])
+def test_route_rechecks_listed_readers_after_a_json_only_deferral_behind_unfiled_reds(tmp_path, monkeypatch, head):
+    """#6031: changing only the fixture leaves its readers outside the Windows selection."""
+    import zlib
+
+    from ouroboros import test_selection
+    from scripts import run_tests
+    from tests._post_merge_github import FakeGitHub, tracking_issue
+
+    base, floor = "b" * 40, "tests/test_floor.py"
+    readers = [f"tests/test_{name}.py" for name in "abc"]
+    debt = f"{readers[-1]}::test_z_owed"  # a listed test sorts first in the very same module
+    for path in (*readers, floor):
+        (tmp_path / path).parent.mkdir(exist_ok=True)
+        (tmp_path / path).touch()
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {floor: "always"})
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    full = test_selection.select_from_paths(tmp_path, ["tests/fixtures/versions.json"], base=base, each_commit=True)
+    assert full.tier == "full"
+    narrow = run_tests._defer_full(full)
+    assert narrow.files == (floor,)
+    ran, skipped = f"{floor}::test_ran", f"{floor}::test_skip"
+    _selection(tmp_path, inventory={"parallel": _bound_inventory("parallel", [ran, skipped], 0),
+                                    "serial": _bound_inventory("serial", [], 5)})
+    write_json(tmp_path / "selection.json", {**pmc._read_json(tmp_path / "selection.json"), **narrow.record(), "deferred_full": True})
+    _identified(tmp_path / "parallel", [*_whole(ran), _row(skipped, "skipped", "setup"), _row(skipped, phase="teardown")],
+                sha=head, platform="Windows", session="parallel")
+    _identified(tmp_path / "serial", [], selected=[], exit_code=5, sha=head, platform="Windows", session="serial")
+    owed = [{"head": head, "run": 60, "attempt": 2, "base": base, "ids": [debt]}]
+    write_json(tmp_path / "base.json", {"head": head, "base": base, "continuous": True,
+                                       "replay": {"awaiting_handoff": {"windows": owed}}})
+    args = ["--evidence-dir", str(tmp_path), "--head", head]
+    assert pmc.main(["classify", *args, "--base", base]) == 0
+    assert pmc._read_json(tmp_path / "classification.json")["selection_executed"]
+    fixed, other, pending = (f"{path}::test_reader" for path in readers)
+    unstarted = f"{readers[-1]}::test_second"
+    github = FakeGitHub(label=True, fail=[("PATCH", "issues/3")], issues=[
+        tracking_issue(1, {"os": "windows", "kind": "culprit", "culprit": base, "ids": [fixed, skipped]}, head=head),
+        tracking_issue(2, {"os": "windows", "kind": "pre-existing", "ids": [ran, other]}, head=head),
+        tracking_issue(3, {"os": "windows", "kind": "unattributed", "ids": [pending, unstarted]}, head=head)])
+    monkeypatch.setattr(pmc, "GitHub", lambda *_: github)
+    monkeypatch.setattr(pmc, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("GITHUB_RUN_ID", "77")
+    calls = []
+
+    def run(command, **kwargs):
+        assert pmc._read_json(tmp_path / "routing.json")["awaiting_handoff"] == owed
+        pos = command.index("--ci-evidence-dir")
+        directory = Path(command[pos + 1])
+        args = Path(command[2][1:]).read_text(encoding="ascii").splitlines() + command[3:pos]
+        listed = (directory / "listed.txt").read_text(encoding="utf-8").splitlines()
+        assert f"--ci-listed={directory / 'listed.txt'}" in args
+        assert [arg for arg in args if not arg.startswith("--")] == [listed[0].split("::")[0]]
+        calls.append((directory, listed))
+        if pending in listed:  # Windows hard exit before pytest can export even earlier passes
+            (directory / "events.jsonl").write_text(json.dumps({"event": "start", "nodeid": pending}), encoding="utf-8")
+            return 1
+        return _results(directory, [row for node in listed for row in _whole(node)], selected=listed)
+
+    monkeypatch.setattr(pmc.subprocess, "call", run)
+    assert pmc.main(["route", *args, "--run-url", "run/77", "--os", "windows"]) == 0
+    start = zlib.crc32(head.encode()) % len(readers)
+    groups = [[fixed], [other], [pending, unstarted]]
+    assert [listed for _, listed in calls] == [[debt], *groups[start:], *groups[:start]]
+    assert len({directory for directory, _ in calls}) == 4
+    record = pmc._read_json(tmp_path / "routing.json")
+    assert record["rechecked"] == {debt: "passed", fixed: "passed", other: "passed", pending: "failed", unstarted: "unknown"}
+    assert record["same_run"] == {ran: "passed", skipped: "kept"} and record["awaiting_handoff"] == []
+    assert record["narrowed"] == [{"issue": 1, "ids": [fixed]}] and record["closed"] == [2]
+
+
+def test_deferred_rechecks_share_one_start_deadline_and_never_reuse_an_export(tmp_path, monkeypatch):
+    group = "tests/a.py::test_param"
+    owed, next_id, last = group + "[1]", "tests/b.py::test_b", "tests/c.py::test_c"
+    ids = [owed, next_id, last]
+    options = dict(priority={owed}, read_source=lambda _: "", retire_xfail=True)
+    previous, calls = set(), []
+
+    def green(args, directory):
+        previous.add(directory)
+        [node] = (directory / "listed.txt").read_text(encoding="utf-8").splitlines()
+        return _results(directory, _whole(node), selected=[node])
+
+    assert pmc.recheck_ids(ids, tmp_path, run=green, **options) == dict.fromkeys(ids, "passed")
+    now = 90.0
+    monkeypatch.setattr(pmc, "monotonic", lambda: now)
+
+    def run(args, directory):
+        nonlocal now
+        assert directory not in previous
+        [node] = (directory / "listed.txt").read_text(encoding="utf-8").splitlines()
+        calls.append((node, float(args[-1].removeprefix("--session-timeout="))))
+        if node == owed:
+            now += 60.5
+            return 127  # launch failed in the same evidence root as the earlier green invocation
+        now += 164.5  # the budget ends exactly as this test finishes
+        return _results(directory, _whole(node), selected=[node])
+
+    # Collecting the whole parameter group here would try the owed ID twice.
+    assert pmc.recheck_ids([group, *ids], tmp_path, run=run, **options) == {
+        group: "unknown", owed: "unknown", next_id: "passed", last: "unknown"}
+    assert calls == [(owed, 225), (next_id, 164.5)]
+
+
+@pytest.mark.parametrize("case", ["failed retry", "carried pass", "carried pass with refused filing"])
+def test_deferred_route_uses_the_measured_window_even_with_a_failed_retry_or_carried_pass(tmp_path, monkeypatch, case):
+    from tests._post_merge_github import FakeGitHub, tracking_issue
+
+    failed = case == "failed retry"
+    refused = case == "carried pass with refused filing"
+    attempt = "1" if failed else "2"
+    floor = "tests/test_floor.py"
+    ran, skipped, current = (f"{floor}::test_{name}" for name in ("ran", "skip", "current"))
+    readers = ["tests/test_a.py::test_a", "tests/test_b.py::test_b"]
+    (tmp_path / "tests").mkdir()
+    for node in [ran, *readers]:
+        (tmp_path / node.split("::")[0]).touch()
+    _selection(tmp_path, serial="failure" if failed else "success",
+               inventory={"parallel": _bound_inventory("parallel", [ran, skipped], 0),
+                          "serial": _bound_inventory("serial", [current], int(failed))})
+    selection = pmc._read_json(tmp_path / "selection.json")
+    write_json(tmp_path / "selection.json", {**selection, "files": [floor], "file_count": 1, "deferred_full": True})
+    _identified(tmp_path / "parallel", [*_whole(ran), _row(skipped, "skipped", "setup"), _row(skipped, phase="teardown")],
+                platform="Windows", session="parallel", attempt="1")
+    _identified(tmp_path / "serial", _whole(current, _row(current, "failed" if failed else "passed")),
+                selected=[current], platform="Windows", session="serial", attempt=attempt)
+    window = {"head": HEAD, "base": selection["base"], "continuous": True}
+    if refused:
+        owed = [{"head": HEAD, "run": 60, "attempt": 1, "base": selection["base"], "ids": [ran]}]
+        window["replay"] = {"awaiting_handoff": {"windows": owed}}
+    write_json(tmp_path / "base.json", window)
+    args = ["--evidence-dir", str(tmp_path), "--head", HEAD]
+    monkeypatch.setattr(pmc.subprocess, "call", lambda *a, **kw: 1)  # retry left no export
+    assert pmc.main(["classify", *args]) == 0
+    record = pmc._read_json(tmp_path / "classification.json")
+    assert pmc._window_measured(window, record, "windows") and record["complete"] is not failed
+
+    # Refiling needs a separate unattributed issue, so a refused POST still lets the listed issue narrow.
+    github = FakeGitHub(fail=[("POST", "issues")] if refused else [], issues=[
+        tracking_issue(1, {"os": "windows", "kind": "pre-existing", "ids": [skipped, current, *readers]})])
+    pages = {"actions/runs/77/attempts/1/jobs?per_page=100&page=1": {"jobs": [], "total_count": 0},
+             "git/ref/heads/ouroboros": {"object": {"sha": HEAD}}}
+    monkeypatch.setattr(github, "get", pages.get)
+    monkeypatch.setattr(pmc, "GitHub", lambda *_: github)
+    monkeypatch.setattr(pmc, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("GITHUB_RUN_ID", "77")
+    expected = [ran, *readers] if refused else readers
+
+    def run(command, **kwargs):
+        directory = Path(command[command.index("--ci-evidence-dir") + 1])
+        [node] = (directory / "listed.txt").read_text(encoding="utf-8").splitlines()
+        assert node in expected  # separate modules even without unfiled IDs, never a reported skip or red
+        return _results(directory, _whole(node), selected=[node])
+
+    monkeypatch.setattr(pmc.subprocess, "call", run)
+    assert pmc.main(["route", *args, "--run-url", "run/77", "--os", "windows", "--attempt", attempt]) == 0
+    routed = pmc._read_json(tmp_path / "routing.json")
+    assert routed["rechecked"] == dict.fromkeys(expected, "passed")
+    if refused:
+        assert routed["handed"] == [{"ids": [ran], "pr": None, "issue": None}]
+        assert routed["awaiting_handoff"] == []
+    assert routed["same_run"][skipped] == "kept"
+    assert set(routed["narrowed"][0]["ids"]) == set(readers + ([] if failed else [current]))
+
+
+@pytest.mark.parametrize("case", ["Linux", "no deferral", "not boolean", "selected", "other head", "interrupted", "other base", "fallback"])
+def test_route_keeps_untouched_modules_without_a_confirmed_windows_omission(tmp_path, monkeypatch, case):
+    from tests._post_merge_github import FakeGitHub, tracking_issue
+
+    platform = "Linux" if case == "Linux" else "Windows"
+    module, floor = "tests/test_reader.py", "tests/test_floor.py"
+    reader, ran = f"{module}::test_reader", f"{floor}::test_ran"
+    _selection(tmp_path, inventory={"parallel": _bound_inventory("parallel", [ran], 0),
+                                    "serial": _bound_inventory("serial", [], 5)})
+    selection = pmc._read_json(tmp_path / "selection.json")
+    files = [floor, module] if case == "selected" else [floor]
+    selection.update(files=files, file_count=len(files), deferred_full=1 if case == "not boolean" else case != "no deferral")
+    if case == "fallback":
+        selection["selection_problem"] = "the other changes could not be selected"
+    write_json(tmp_path / "selection.json", selection)
+    if case != "interrupted":
+        _identified(tmp_path / "parallel", _whole(ran), session="parallel", platform=platform)
+    _identified(tmp_path / "serial", [], selected=[], exit_code=5, platform=platform, session="serial")
+    base = "c" * 40 if case == "other base" else selection["base"]
+    head = "a" * 40 if case == "other head" else HEAD
+    write_json(tmp_path / "base.json", {"head": head, "base": base, "continuous": True})
+    args = ["--evidence-dir", str(tmp_path), "--head", HEAD]
+    assert pmc.main(["classify", "--evidence-dir", str(tmp_path), "--head", head]) == 0
+    github = FakeGitHub(issues=[tracking_issue(1, {"os": platform.lower(), "kind": "unattributed", "ids": [reader]})])
+    monkeypatch.setattr(pmc, "GitHub", lambda *_: github)
+    monkeypatch.setattr(pmc, "working_source", lambda _: "")
+    monkeypatch.setattr(pmc, "recheck_ids", lambda *_, **kw: pytest.fail("no extra session"))
+    monkeypatch.setenv("GITHUB_RUN_ID", "77")
+    assert pmc.main(["route", *args, "--run-url", "run/77", "--os", platform.lower()]) == 0
+    assert pmc._read_json(tmp_path / "routing.json")["same_run"] == {reader: "kept"}
+
+
 def test_what_a_pass_saw_failing_before_it_ran_again_keeps_its_row(tmp_path):
     """A pass that broke off on another machine ran again here (`cut`): its red is never settled by this run, also where the
     repeat reports other ids, as after a module that did not collect."""
