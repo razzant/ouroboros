@@ -119,15 +119,15 @@ def _worktree(common: Optional[pathlib.Path], *args: str) -> bool:
 
 def _set_aside(area: pathlib.Path, data_root: Any) -> Optional[pathlib.Path]:
     """Take a copy out of its place by one rename into the custody staging: its folder there, or None where nothing moved
-    (a link, another volume, a file Windows holds open). The server sweeps that place of what has lain there for an hour
-    (``sweep_custody_leftovers``), so it meets nobody who still deletes. The copy lies one level down, in a folder only
-    the host named: the top of one is read as a drive's own, scratch records included, and a reviewer may have written
-    any name in here."""
-    from ouroboros.task_custody import _STAGING_DIR
+    (a link, another volume, a file Windows holds open). From there the server gives the trash lane what is an hour old
+    (``sweep_custody_leftovers``): the lane is not to meet a process that still deletes. The copy lies one level down,
+    in a folder only the host named: the top of one is read as a drive's own, scratch records included, and a reviewer
+    may have written any name in here."""
+    from ouroboros.maintenance_retirement import _STAGING_DIR, RELEASED_COPY
 
     if delegate_named_evidence.linked(area):
         return None
-    name = f"review-copy-{area.parent.name[:8]}-{uuid.uuid4().hex[:8]}"  # its seat's home, for who looks at the folder
+    name = f"{RELEASED_COPY}{area.parent.name[:8]}-{uuid.uuid4().hex[:8]}"  # its seat's home, for who looks at the folder
     aside = pathlib.Path(data_root) / _STAGING_DIR / name
     until = time.monotonic() + (_MOVE_RETRY_SEC if IS_WINDOWS else 0)  # a scanner lets a written file go in a moment
     while True:
@@ -146,7 +146,7 @@ def _set_aside(area: pathlib.Path, data_root: Any) -> Optional[pathlib.Path]:
 def _remove_checking_area(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None, data_root: Any = None) -> None:
     """Reuse read-only-file recovery, requiring deletion proof before git worktree deregistration. With ``data_root`` the
     copy leaves its place whole and its files go behind the caller: an answer or a next turn waits for it. A server
-    or its worker that ends sooner leaves the rest to the server's sweep; a review script, whose data root nobody
+    or its worker that ends sooner leaves the rest to that lane; a review script, whose data root nobody
     sweeps, ends after them."""
     from ouroboros.subagent_worktrees import _force_rmtree
     from ouroboros.work_domain_commands import checkpoint

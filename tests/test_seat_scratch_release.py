@@ -142,7 +142,8 @@ def test_a_seat_home_retired_whole_releases_its_scratch_through_the_trash_remove
 
 def test_what_a_reviewer_wrote_in_a_copy_set_aside_is_nobodys_record_and_the_sweep_takes_what_a_worker_left(tmp_path, monkeypatch):
     """The top of a staged folder is read as a drive's own, scratch records included, and a reviewer can write any name in
-    its copy: it lies one level down. What a worker that ended left of it goes after an hour, when nobody deletes it."""
+    its copy: it lies one level down. What a worker that ended left of it goes to the trash after an hour, when nobody
+    deletes it any more, and the server itself unlinks none of it."""
     from ouroboros import session_scratch, subagent_worktrees
 
     root, source = _frozen(tmp_path)
@@ -170,6 +171,9 @@ def test_what_a_reviewer_wrote_in_a_copy_set_aside_is_nobodys_record_and_the_swe
     assert len(list(staging.iterdir())) == 3, "its worker may still be deleting it"
     task_custody.sweep_custody_leftovers(root, min_age_sec=0)
     assert not list(staging.iterdir())
+    assert all((root / "state" / "custody_trash" / entry.name / "area.noindex" / "check.py").is_file() for entry in left)
+    report = task_custody.remove_custody_trash(root)
+    assert (report["removed"], report["stuck"], report["holds"]) == (2, {}, [])
 
 
 def test_a_handoff_a_crash_interrupted_is_finished_when_the_prune_reads_the_seat_without_its_copy(tmp_path, monkeypatch):
