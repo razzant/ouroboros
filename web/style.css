@@ -9713,8 +9713,8 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 }
 
 /* A card in its column has the row's inset and no surface of its own: the column is the object. Folded it is one row, its
-   name and one fact, and the whole of it is the name's press, the switch above that. The source gives way first, cut at its
-   end; only a name that still does not fit beside its fact takes a second line. The name does not move as the card opens. */
+   name and one fact, and the whole of it is the name's press, the switch above that. A source gives way to the name, cut at
+   its end; what does not fit beside the name even so stands under it. The name does not move as the card opens. */
 .skills-installed-card {
     --head-line: 24px;
     position: relative;
@@ -9729,7 +9729,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 .skills-installed-card[data-folded] > :not(.skills-card-head),
 .skills-installed-card[data-folded] .skills-card-title > :not(.skills-card-head-row),
 .skills-installed-card[data-folded] :is(.skills-card-icon, .skills-card-marks, .skills-card-menu, .ui-door-sign) { display: none; }
-.skills-installed-card[data-folded] .skills-card-words { display: flex; flex: 1 1 0; align-items: baseline; gap: var(--space-2); min-width: 0; }
+.skills-installed-card[data-folded] .skills-card-words { display: flex; flex: 1 1 0; flex-wrap: wrap; align-items: baseline; gap: 2px var(--space-2); min-width: 0; }
 .skills-installed-card[data-folded] :is(.skills-head-title, .skills-card-row, .skills-card-status) { display: contents; }
 .skills-installed-card[data-folded] .skills-chip { flex: none; margin-block: -3px; }
 :is(.skills-card-source, .skills-card-waits) { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); white-space: nowrap; }

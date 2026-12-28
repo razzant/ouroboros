@@ -120,7 +120,7 @@ def test_a_row_says_one_fact_and_every_row_whose_name_fits_is_one_line_of_one_he
     browser = getattr(skills_browser, engine).launch(headless=True)
     skills = None
     try:
-        page = browser.new_page(viewport={"width": 760, "height": 900})  # two columns as wide as in the window at 1440 px
+        page = browser.new_page(viewport={"width": 760, "height": 900})  # two columns as wide as in the window at 1440 px, then at 1100
         hub = {"source": {"id": "ouroboros", "name": "Ouroboros Community", "kind": "hub"}, "release": {"version": "1.0"}}
         says = {"weather": "Ouroboros", "reversing": "Ouroboros Community", "writing": "Update available", "browser": "Tools not connected",
                 "keys": "Needs you", "research": "Needs access", "observer": "Ouroboros"}
@@ -132,7 +132,7 @@ def test_a_row_says_one_fact_and_every_row_whose_name_fits_is_one_line_of_one_he
             _skill("research", False, title="Deep research", grants={"all_granted": False, "missing_keys": ["KEY"]}),
             _skill("observer", True, title="Second installation — server observations and alerts")])
         page.goto(URL, wait_until="networkidle")
-        for width, layout in ((760, "docked"), (390, "stack")):
+        for width, layout in ((760, "docked"), (580, "docked"), (390, "stack")):
             page.set_viewport_size({"width": width, "height": 900})
             page.evaluate("layout => { document.documentElement.dataset.layout = layout; }", layout)
             seen = page.evaluate(ROWS)
@@ -142,7 +142,9 @@ def test_a_row_says_one_fact_and_every_row_whose_name_fits_is_one_line_of_one_he
             assert not any(row["cut"] for row in seen.values()) and no_overflow(page), (width, seen)
             long = seen.pop("observer")
             assert long["lines"] >= 2 and {row["lines"] for row in seen.values()} == {1}, (width, seen, long)
-            assert max(row["height"] for row in seen.values()) - min(row["height"] for row in seen.values()) <= 0.5, (width, seen)
+            heights = sorted({round(row["height"]) for row in seen.values()})
+            # Narrow columns hold no name with its state beside it: the state stands under the name, which stays whole.
+            assert len(heights) == (2 if width == 580 else 1), (width, seen)
     finally:
         if skills:
             skills.close(browser)
