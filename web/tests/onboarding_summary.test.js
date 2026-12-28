@@ -19,6 +19,7 @@ function reviewOf(t, { read = {}, agents = {}, state = {}, refused = null, said 
     const dom = installCardDom();
     t.after(() => dom.restore());
     const body = dom.doc.createElement('div'), went = [], pressed = [];
+    Object.getPrototypeOf(body).getBoundingClientRect ??= () => ({ top: 0, bottom: 0, left: 0, right: 0 });
     dom.doc.body.append(body);
     const facts = { thinks: PLAN, quota: true, api: false, catalog: ROSTER, draft: {}, ...read,
         agents: { snapshot: null, catalogKnown: false, previewError: '', refusal: null, without: WITH_HELPERS, asking: false, ready: true, ...agents } };
@@ -175,6 +176,28 @@ test('a press that is gone leaves the focus to the words that stand there now; o
     page.facts.agents.refusal = null;
     page.step.refresh(page.body);
     assert.ok(at('.step-title'), 'nothing waits any more');
+});
+
+test('programs that are named come into sight once and stay in it while a row above grows; one who scrolled away is left there', async (t) => {
+    const page = reviewOf(t, { agents: { refusal: refusal(['cursor', 'empty']) } }), sheet = page.body, out = sheet.querySelector('[data-review-part="out"]');
+    let top = 380;
+    const pro = () => page.rows()[1][1] === 'Pro';
+    Object.assign(sheet, { clientHeight: 400, scrollHeight: 900, scrollTop: 100, getBoundingClientRect: () => ({ top: 0, bottom: 400, left: 0, right: 0 }) });
+    out.getBoundingClientRect = () => ({ top: top + (pro() ? 40 : 0), bottom: top + (pro() ? 40 : 0) + 80, left: 0, right: 0 });
+    const refresh = async () => { page.step.refresh(sheet); await settle(); return [pro(), sheet.scrollTop]; };
+    assert.deepEqual(await refresh(), [false, 160], 'at the opening');
+    assert.deepEqual(await refresh(), [false, 160], 'nothing reads otherwise, nothing moves');
+    top = 320;  // where that left them: just clear of the lower edge
+    page.state.runtimeMode = 'pro';  // the row above them reads otherwise now, a line longer
+    assert.deepEqual(await refresh(), [true, 200]);
+    top = 500;  // the person went up to the rows
+    page.state.runtimeMode = 'advanced';
+    assert.deepEqual(await refresh(), [false, 200]);
+    page.step.lead(sheet);
+    assert.equal(sheet.scrollTop, 380, 'Start leads there again');
+    page.step.html();  // Review is opened anew
+    sheet.scrollTop = 0;
+    assert.deepEqual(await refresh(), [false, 180]);
 });
 
 test('a new install is told who writes first; one in use owes no first conversation', (t) => {

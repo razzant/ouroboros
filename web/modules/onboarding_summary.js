@@ -11,6 +11,7 @@ import { familyLabels } from './onboarding_agents_step.js';
 import { planName } from './onboarding_way.js';
 import { fluentIcon } from './page_icons.js';
 import { apiConnections, routeModelFields } from './route_editor_primitives.js';
+import { revealPastFade } from './scroll_fade.js';
 import { reviewPoolRows } from './subagents_settings.js';
 import { fmt, tx } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
@@ -114,13 +115,14 @@ export function createSummaryStep({ bootstrap = {}, contract = {}, state, limits
     }
 
     const parts = (read) => ({ above: above(read), below: below(), out: wayOutHtml(read) });
-    let shown = {};
+    let shown = {}, told = false;  // `told`: the programs it names were brought into sight; six rows alone fill the sheet
     // Where the focus goes when its control is gone: the words under the rows, else the step's title.
     const standing = (root) => root.querySelector(shown.out ? '[data-review-part="out"]' : '.step-title');
 
     return {
         html() {
             shown = parts(reads());
+            told = false;
             return `<h2 class="step-title">${escapeHtml(meta.title || 'Review')}</h2>
                 ${meta.copy ? `<p class="step-copy">${escapeHtml(meta.copy)}${bootstrap.consciousnessOffer?.offered ? ' I’ll write to you first.' : ''}</p>` : ''}
                 <div class="review-rows">
@@ -146,14 +148,18 @@ export function createSummaryStep({ bootstrap = {}, contract = {}, state, limits
                 recover.allowNoReviewers?.(target.checked);
             }));
         },
-        /** What waits for an answer comes into view and has the focus. */
+        /** What waits for an answer comes into sight and has the focus. */
         lead(root) {
-            if (shown.out) standing(root)?.scrollIntoView?.({ block: 'nearest' });
+            if (shown.out) revealPastFade(root, standing(root));
             standing(root)?.focus?.({ preventScroll: true });
         },
-        /** Rewrites only what now reads otherwise, so a late read takes no press and no focus. */
+        /** Rewrites only what now reads otherwise, so a late read takes no press and no focus. The words under the rows
+         *  stay in sight while a row above them grows; programs that are named now come into it once. */
         refresh(root) {
-            const read = reads();
+            const read = reads(), out = root.querySelector('[data-review-part="out"]'), waits = Boolean(read.agents.refusal);
+            const seen = shown.out && out.getBoundingClientRect().top < root.getBoundingClientRect().bottom;
+            let reveal = waits && !told;
+            told = waits;
             if (state.allowNoReviewers && JSON.stringify(read.catalog ?? null) !== confirmedFor) recover.allowNoReviewers?.(false);
             for (const [name, markup] of Object.entries(parts(read))) {
                 const part = root.querySelector(`[data-review-part="${name}"]`);
@@ -161,8 +167,10 @@ export function createSummaryStep({ bootstrap = {}, contract = {}, state, limits
                 const at = part.ownerDocument.activeElement, held = part.contains(at);
                 const press = held && at !== part && at.getAttributeNames().find((attribute) => attribute.startsWith('data-review-'));
                 part.innerHTML = shown[name] = markup;
+                reveal ||= seen;
                 if (held) (press && part.querySelector(`[${press}="${at.getAttribute(press)}"]`) || standing(root))?.focus({ preventScroll: true });
             }
+            if (reveal) void Promise.resolve().then(() => root.contains(out) && revealPastFade(root, out));  // once the foot has taken its new height
         },
     };
 }
