@@ -46,7 +46,7 @@ def ask(setup, tmp_path, monkeypatch):
     monkeypatch.setattr(safety, "check_safety", lambda *_a, **_kw: (True, ""))
     monkeypatch.setattr(vision, "_allowed_file_roots", lambda *_a, **_kw: [folder])
 
-    def in_process(*, child_timeout, subscription, **kw):
+    def in_process(*, child_timeout, subscription, child_end_ts=None, **kw):
         assert subscription
         return client.vision_query(**json.loads(json.dumps(kw)))  # what crosses to the child is plain JSON
 
