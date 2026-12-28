@@ -483,7 +483,7 @@ def _admit_event(ctx: Any, skill_name: str, binding_id: str, event: Any, revisio
     admission = admit(binding_id=binding_id)
     if binding_id or admission.place is None:
         return admission, None
-    first, answer = recorded_elsewhere(ctx.data_dir, event, admission.place.place_id)
+    first, answer = recorded_elsewhere(ctx.data_dir, event, admission)
     if not first or answer is not None:
         return admission, answer
     try:

@@ -378,7 +378,7 @@ _BODY_DECODERS = {
     "ouroboros/place_arrivals.py::_chat_since": "one chat's inbound rows: route, sender, message facts and words only (never the thread)",
     "ouroboros/place_arrivals.py::_room_details": "stored row, scalar title/name only",
     "ouroboros/place_arrivals.py::retain_focus_source": "stored row, its address only",
-    "ouroboros/place_intake.py::recorded_elsewhere": "stored row, its place, task and event identity only",
+    "ouroboros/place_intake.py::recorded_elsewhere": "stored row, its place, connector and event identity only",
     "ouroboros/place_intake.py::take_followers": "stored row, identity, conversation key and declared facts only",
     "ouroboros/dialogue_word_index.py::_post_segment": "stored row, its typed word fields only (never the thread)",
     "ouroboros/room_archive.py::_bodies": "stored row, plain words/notices/attachment names only (never the thread)",

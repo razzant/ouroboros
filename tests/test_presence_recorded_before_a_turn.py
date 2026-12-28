@@ -1,9 +1,12 @@
 """A connector whose people wait for room has their messages recorded at once and asks for the turns later
 (``stop_after``); the turn that begins takes what its person had written by then as its first mail (``followers``)."""
+from types import SimpleNamespace
+
 import pytest
 
 from ouroboros import places
 from ouroboros.dialogue_provenance import dialogue_text
+from ouroboros.place_intake import recorded_elsewhere
 from ouroboros.presence_runner import presence_turn_task_id
 from tests._dialogue import chat_rows
 from tests.test_conversation_lane_presence import lane as lane  # noqa: F401 -- fixture
@@ -104,6 +107,11 @@ def test_messages_keep_the_place_they_were_recorded_under_when_their_chat_is_con
         places.edit_place(h.root, wide.place_id, then, author="owner", **fields)
     later = post(h, 2, "do you bake?", room="own").json()  # sent on late, after a restart of its connector
     assert (later["status"], later["outcome"]) == ("completed", "silent") and len(h.calls) == 1
+    other = post(h, 2, "something else", room="own")  # the same id under other words is no repeat of it
+    assert (other.status_code, other.json()["code"]) == (409, "presence_event_identity_conflict")
+    unlike = SimpleNamespace(place=closer, transport_skill="another-bridge")  # each connector has its own events
+    assert recorded_elsewhere(h.root, SimpleNamespace(conversation_key="chat:a:own:0", source_event_id="chat:a:2"),
+                              unlike) == ("", None)
     new = post(h, 3, "and cakes?", room="own").json()
     assert new["turn_ref"] == presence_turn_task_id(closer.place_id, "chat:a:3")
     assert settled(h, new["turn_ref"])["text"] == "In the closer place."
@@ -168,8 +176,6 @@ def test_the_file_of_a_later_message_is_named_by_the_path_that_reads_it(v2):
 
 
 def test_an_author_that_comes_back_reads_a_message_recorded_meanwhile_and_does_not_answer_for_it(v2):
-    from types import SimpleNamespace
-
     from ouroboros import presence_continuation as continuation
 
     h, author = v2, SimpleNamespace(task_metadata={})
