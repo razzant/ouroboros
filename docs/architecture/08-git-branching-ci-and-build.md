@@ -36,17 +36,22 @@ Code: `colab_bootstrap.py`, `server.py`.
 
 ### CI topology
 
-**No workflow runs on every pull request**, and none holds up a merge (DEVELOPMENT §14).
+PR tests run only on matching paths. No check holds up a merge (DEVELOPMENT §14).
 
 | Event | What runs |
 |---|---|
-| Pull request into `ouroboros` | `context-gate.yml`, `linux-command-memory.yml`, `claudexor-platform-gate.yml`, each only when its files changed |
-| Push to `ouroboros` | `post-merge.yml`; `claudexor-platform-gate.yml` and `dependency-graph.yml` when their files changed |
+| Pull request into `ouroboros` | `context-gate.yml` and `linux-command-memory.yml` (both on any base), `claudexor-platform-gate.yml` |
+| PR closed or merged | `cancel-closed-context-gate.yml` and `cancel-closed-platform-gate.yml` request cancellation by PR number on any base, even after a full revert or a change of base |
+| Push to `ouroboros` | `post-merge.yml` plus, on matching paths, `claudexor-platform-gate.yml`, `dependency-graph.yml` and, in the official repository, both jobs of `context-gate.yml` |
 | Push to `ouroboros-stable` | `claudexor-platform-gate.yml` when its files changed |
 | Push to `main` | `scorecard.yml`, `sync-legacy-mirrors.yml`; `dependency-graph.yml` when its files changed |
 | Tag `v*` | `ci.yml` with builds and release, `claudexor-platform-gate.yml`, `desktop-window.yml` |
-| By hand | `change-check.yml` for a change before its merge; `ci.yml` with `scope=tests` or `scope=release`; `ui-browser-push.yml`; `provider-canary-push.yml`; `linux-appimage-native.yml`; the others here except `scorecard.yml` |
+| By hand | `change-check.yml` for a change before its merge; `ci.yml` with `scope=tests` or `scope=release`; `ui-browser-push.yml`; `provider-canary-push.yml`; `linux-appimage-native.yml`; the others except `scorecard.yml` and both cancellations |
 | Schedule | `scorecard.yml` weekly, `downloads-badge.yml` daily |
+
+Each `closed` event GitHub delivers adds two skipped checks without a runner, even if neither gate started. Their distinct names keep earlier failures visible. Read the original check's conclusion to see whether GitHub cancelled it.
+
+For `context-gate.yml`, first attempts of matching pushes share one running and one pending slot. The next matching push replaces only the pending run. Push reruns and manual requests have a separate group per run.
 
 Facts about the project for others stand in `CODE_OF_CONDUCT.md`, `CITATION.cff`, `site/paper/index.html` and `docs/benchmarks/evidence.json`; the README decides what is claimed about benchmarks.
 
