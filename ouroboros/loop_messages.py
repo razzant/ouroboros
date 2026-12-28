@@ -720,8 +720,7 @@ def show_round(limit: Any, content: Any, msg: Dict[str, Any], emit_progress, *, 
     except (ModelWaitInterrupted, BudgetPauseRequested, BudgetExceeded, BillingAuthorityUnavailable,
             ControlAuthorityUnavailable) as met:
         if batch is not None:
-            if ended := batch(ended_by=met):  # a Pause parks after the closed batch (``post_batch``); the rest propagate
-                return ended
+            batch(ended_by=met)  # a Pause parks after the closed batch (``post_batch``); the rest propagate
         elif not (isinstance(met, ModelWaitInterrupted) and pause_control_kind(met)):
             raise
         elif ended := _handle_model_wait_control(limit, met, transport_episode=transport_wait):
@@ -731,7 +730,8 @@ def show_round(limit: Any, content: Any, msg: Dict[str, Any], emit_progress, *, 
         return
     if shown is not None:
         emit(*shown, emit_progress, limit.llm_trace)
-    return batch() if batch is not None else None
+    if batch is not None:
+        batch()
 
 
 def _emit_round_progress(content: Any, msg: Dict[str, Any], emit_progress, llm_trace: Dict[str, Any]) -> None:

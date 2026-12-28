@@ -1221,7 +1221,6 @@ def tool_handoff(source: Any, name: str):
     A directly called registry without that owner keeps the durable fallback.
     Merely entering registry preparation is never an ordinary handler handoff.
     """
-    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
     from ouroboros.tool_custody import invocation_outcome, retain_invocation, settle_invocation
     from ouroboros._usage_wait import retry_presend
 
@@ -1240,6 +1239,7 @@ def tool_handoff(source: Any, name: str):
                 handed["claimed"] = True
         if not outcome.get("memory_owned") and root_drive and task_id:
             def claim_once():
+                from ouroboros.model_wait import current_model_wait
                 owner = current_model_wait()
                 if owner is not None and owner.task_id == task_id and owner.closed:
                     raise OwnerPauseRefused("operation_already_returned")
@@ -1248,7 +1248,7 @@ def tool_handoff(source: Any, name: str):
                     retain_invocation(outcome)
             retry_presend(claim_once, check=False)
         yield outcome
-    except (OwnerPauseRefused, StoreError, ModelWaitInterrupted) as exc:  # the last: its Safety check's own model call
+    except (OwnerPauseRefused, StoreError) as exc:
         refusal = exc
         raise
     finally:

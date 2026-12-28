@@ -127,7 +127,17 @@ def _result_payload(result: Any) -> dict[str, Any]:
     return payload
 
 
+def held_store(exc: BaseException | None) -> BaseException | None:
+    """The hold of a store by another writer that this error is, or was typed from; else None."""
+    from ouroboros.store import StoreBusy
+
+    return next((item for item in (exc, getattr(exc, "__cause__", None))
+                 if isinstance(item, StoreBusy) and item.reason == "contention"), None)
+
+
 def _error_payload(exc: BaseException) -> dict[str, Any]:
+    if held_store(exc):  # a cause does not travel: the Host answers what its own door does (``_store_held``)
+        exc = capacity_full("capacity")
     if isinstance(exc, PresenceTurnError):
         return {"kind": "presence", "code": exc.code, "field": exc.field, "turn_ref": exc.turn_ref,
                 "work_ref": exc.work_ref, "disposition": exc.disposition,

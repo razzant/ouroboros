@@ -641,7 +641,7 @@ def test_a_store_held_by_another_writer_is_no_room_this_moment_and_the_same_even
     assert settled(h, turn_ref(h, 1))["text"] == "Answer." and len(h.agents) == 1
 
 
-@pytest.mark.parametrize("where", ["recording", "reading-the-turn", "answering"])
+@pytest.mark.parametrize("where", ["recording", "reading-the-turn", "answering", "in-its-carrier"])
 def test_wherever_the_store_is_held_the_door_says_no_room_and_the_event_gets_its_one_turn(v2, monkeypatch, where):
     """The two hottest reads of the door typed the held store as a refusal of the event (409), and an answer already
     earned was lost behind a 500."""
@@ -665,12 +665,28 @@ def test_wherever_the_store_is_held_the_door_says_no_room_and_the_event_gets_its
     elif where == "reading-the-turn":
         holding(task_results, "load_task_result")
         monkeypatch.setattr("ouroboros.presence_runner.load_task_result", task_results.load_task_result)
-    else:
+    elif where == "answering":
         holding(presence_continuation, "turn_response")
+    else:  # the turn's own process reads its record once more before it starts; its error travels as a frame
+        from ouroboros import presence_carrier, presence_runner
+
+        run, read = presence_carrier._runner(h.root), presence_runner.load_task_result
+
+        def held_read(*args, **kwargs):
+            if not held_once:
+                held_once.append("load_task_result")
+                raise StoreBusy("database is locked", reason="contention")
+            return read(*args, **kwargs)
+
+        def carried(**kwargs):
+            with monkeypatch.context() as inside:
+                inside.setattr(presence_runner, "load_task_result", held_read)
+                return run(**kwargs)
+        presence_carrier.set_presence_runner(h.root, carried)
     h.script = [finish_call("Answer.")]
     body = {"attention_version": 1} if where == "answering" else {}
     held_up = post(h, 1, extra=body)
-    assert held_once and held_up.status_code == 429 and held_up.json() == {**NO_ROOM, "error": "database is locked"}
+    assert held_once and held_up.status_code == 429 and {**held_up.json(), "error": ""} == {**NO_ROOM, "error": ""}
     assert post(h, 1, extra=body).status_code == 200
     assert settled(h, turn_ref(h, 1))["text"] == "Answer." and len(h.agents) == 1 and len(h.calls) == 1
 

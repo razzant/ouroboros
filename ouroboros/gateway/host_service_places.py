@@ -332,12 +332,11 @@ def _presence_error(message: str, status: int, code: str, disposition: str, **fa
 def _store_held(exc: BaseException | None) -> JSONResponse | None:
     """The answer while another writer holds a store: no room this moment, not a failure of the event. It says nothing
     about the turn; the same event sent again finds whatever was saved or started. None for any other cause."""
-    from ouroboros.presence_carrier import CAPACITY_RETRY_SEC
+    from ouroboros.presence_carrier import CAPACITY_RETRY_SEC, held_store
 
-    if not isinstance(exc, store.StoreBusy) or exc.reason != "contention":
-        return None
-    return _presence_error(str(exc), 429, "presence_capacity_full", "retry", field="capacity",
-                           retry_after=CAPACITY_RETRY_SEC, attachment_manifest=[])
+    held = held_store(exc)
+    return held and _presence_error(str(held), 429, "presence_capacity_full", "retry", field="capacity",
+                                    retry_after=CAPACITY_RETRY_SEC, attachment_manifest=[])
 
 
 async def _unofficial_owner_bot(ctx: "host.HostServiceContext", admission: Any, token_payload: Any, *,
@@ -611,7 +610,7 @@ async def _api_presence_turn(request: Request) -> JSONResponse:
     except WakeImportPending as exc:
         return _presence_error(str(exc), 429, exc.code, "retry", retry_after=exc.retry_after)
     except (PresenceAdmissionError, PresenceTurnError) as exc:
-        return _store_held(exc.__cause__) or _presence_exception(
+        return _store_held(exc) or _presence_exception(
             exc, 403 if exc.code == "presence_origin_mismatch"
             else 429 if exc.code in {"presence_capacity_full", WakeImportPending.code} else 409)
     except PresenceTurnNotStarted as exc:

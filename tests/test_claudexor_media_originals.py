@@ -525,7 +525,9 @@ def test_a_reprepared_send_checks_pause_before_its_soft_cutoff(live_wait, monkey
 
 
 @pytest.mark.parametrize("stage", ["media-catalog", "before-upload"])
-def test_busy_control_read_while_waiting_for_the_media_engine_is_unsent(live_wait, monkeypatch, stage):
+@pytest.mark.parametrize("cause", ["contention", "uninspectable"])
+def test_busy_control_read_while_waiting_for_the_media_engine_is_unsent(live_wait, monkeypatch, stage, cause):
+    """Another writer's hold passes with the engine's own start: the call goes out once. Any other cause refuses it."""
     from ouroboros import owner_pause
     from ouroboros.llm_attempt import _PhysicalSendNotStarted
     from ouroboros.model_wait import ModelWaitInterrupted
@@ -536,7 +538,7 @@ def test_busy_control_read_while_waiting_for_the_media_engine_is_unsent(live_wai
     opens, hits = [], []
     fail_at = 1 if stage == "media-catalog" else 2
     read_fence = owner_pause.read_fence
-    busy = StoreBusy("synthetic control read during engine startup", reason="contention")
+    busy = StoreBusy("synthetic control read during engine startup", reason=cause)
 
     def open_gateway(**_kw):
         opens.append(len(opens) + 1)
@@ -554,6 +556,11 @@ def test_busy_control_read_while_waiting_for_the_media_engine_is_unsent(live_wai
     monkeypatch.setattr(transport, "ensure_owned_gateway", open_gateway)
     monkeypatch.setattr(owner_pause, "read_fence", fence)
     part = vision_media.pin_required_original(vision_media.media_part(_wav(), "audio/wav", "audio", "tone.wav"), MODEL)
+    if cause == "contention":
+        client.vision_query("When does the tone start?", [], MODEL, media=[part])
+        assert hits == [fail_at] and len(gateway.uploads) == len(gateway.creates) == 1
+        assert [row["state"] for row in ledger_rows(root)][-1:] == ["settled"]
+        return
     with pytest.raises(ModelWaitInterrupted) as ended:
         client.vision_query("When does the tone start?", [], MODEL, media=[part])
     assert ended.value.control_reason == "owner_launch_authority_unavailable"
