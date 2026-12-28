@@ -4207,6 +4207,9 @@ UNDER_BARS = """(bars) => {
         covered: controls.filter((el) => { const r = el.getBoundingClientRect();
             return Boolean(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('.toast')); })
             .map((el) => el.getAttribute('aria-label') || el.textContent.trim() || el.id) }; }"""
+# The × of an open place's window, which stands beside the place's bar: whether a press at its centre reaches it.
+CROSS_FREE = """() => { const node = document.querySelector('.place-close'), r = node.getBoundingClientRect();
+    return node.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); }"""
 # Where the page's column stands while no bar is measured (style.css .toast-stack; no host inset here).
 UNMEASURED = 76
 DESK, HAND = (1440, 900), (390, 844)
@@ -4259,6 +4262,8 @@ def test_one_standing_notice_follows_the_bar_in_front_and_covers_none_of_its_con
         rest(page)
         page.evaluate(FRAMES)
         facts[place] = page.evaluate(UNDER_BARS, list(bars))
+        if page.locator('html').get_attribute('data-place-open'):
+            facts[place]['cross'] = page.evaluate(CROSS_FREE)
         setup_browser.capture(page, f'{name}-{place}')
 
     def bar(place):
@@ -4312,8 +4317,10 @@ def test_one_standing_notice_follows_the_bar_in_front_and_covers_none_of_its_con
         page.close()
     for place, seen in facts.items():
         assert seen['end'] is not None, ('the case: every place draws its bar', place, facts)
-        # On the desktop the bars of Dashboard and Widgets hold the place's name alone.
-        assert seen['controls'] or (place in ('dashboard', 'widgets') and not phone), ('the case: a bar with its controls', place, facts)
+        # The bars of Dashboard and Widgets hold the place's name alone; the window's × is beside every place's bar.
+        assert seen['controls'] or place in ('dashboard', 'widgets'), ('the case: a bar with its controls', place, facts)
+        assert ('cross' in seen) == (place in ('dashboard', 'widgets', 'settings', 'skills', 'files', 'file')), (place, facts)
+        assert seen.get('cross', True), ('NOTICE_LEAVES_THE_WINDOW_ITS_CROSS', place, facts)
         assert seen['toast']['top'] == pytest.approx(seen['end'] + seen['step'], abs=1.5), ('NOTICE_UNDER_THE_BAR', place, facts)
         assert not seen['covered'], ('NOTICE_LEAVES_THE_BAR_ITS_PRESSES', place, facts)
     assert facts['main']['toast']['top'] < UNMEASURED - 5, ('nearer than the one old height', facts)
