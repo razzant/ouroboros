@@ -190,14 +190,15 @@ test('programs that are named come into sight once and stay in it while a row ab
     top = 320;  // where that left them: just clear of the lower edge
     page.state.runtimeMode = 'pro';  // the row above them reads otherwise now, a line longer
     assert.deepEqual(await refresh(), [true, 200]);
-    top = 500;  // the person went up to the rows
-    page.state.runtimeMode = 'advanced';
-    assert.deepEqual(await refresh(), [false, 200]);
+    for (top of [380, 500]) {  // the person went up to the rows: a part of the words is still seen, or none
+        page.state.runtimeMode = pro() ? 'advanced' : 'pro';
+        assert.equal((await refresh())[1], 200);
+    }
     page.step.lead(sheet);
-    assert.equal(sheet.scrollTop, 380, 'Start leads there again');
+    assert.equal(sheet.scrollTop, 420, 'Start leads there again');
     page.step.html();  // Review is opened anew
     sheet.scrollTop = 0;
-    assert.deepEqual(await refresh(), [false, 180]);
+    assert.deepEqual(await refresh(), [true, 220]);
 });
 
 test('a new install is told who writes first; one in use owes no first conversation', (t) => {

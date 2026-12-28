@@ -153,11 +153,11 @@ export function createSummaryStep({ bootstrap = {}, contract = {}, state, limits
             if (shown.out) revealPastFade(root, standing(root));
             standing(root)?.focus?.({ preventScroll: true });
         },
-        /** Rewrites only what now reads otherwise, so a late read takes no press and no focus. The words under the rows
-         *  stay in sight while a row above them grows; programs that are named now come into it once. */
+        /** Rewrites only what now reads otherwise, so a late read takes no press and no focus. Words under the rows that
+         *  stood in sight stay there while a row above them grows; programs that are named now come into it once. */
         refresh(root) {
             const read = reads(), out = root.querySelector('[data-review-part="out"]'), waits = Boolean(read.agents.refusal);
-            const seen = shown.out && out.getBoundingClientRect().top < root.getBoundingClientRect().bottom;
+            const seen = shown.out && out.getBoundingClientRect().bottom <= root.getBoundingClientRect().bottom;
             let reveal = waits && !told;
             told = waits;
             if (state.allowNoReviewers && JSON.stringify(read.catalog ?? null) !== confirmedFor) recover.allowNoReviewers?.(false);
