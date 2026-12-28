@@ -905,14 +905,15 @@ def test_a_confirmed_start_names_a_room_only_where_it_is_bound(swarm_host, monke
 @pytest.mark.parametrize("caller,folder,joins", [
     ("a folder", "shed", ""), ("a folder", "garden", ""), ("a folder", "", ""), ("an id named through the API", "shed", ""),
     ("the folder of a Project", "", "garden-club"), ("a folder whose id a Project took since", "shed", "its id"),
-    ("a helper of a root moved since", "shed", "orchard"),
+    ("a helper of a root moved since", "shed", "orchard"), ("a helper of a helper moved since", "shed", "elsewhere"),
 ])
 def test_a_start_that_names_no_project_joins_only_a_project_its_caller_belongs_to(
         swarm_host, tmp_path, caller, folder, joins):
     """An id that no Project has, taken from a folder or named through the API, only scopes the caller's memory. Passed
-    on, it would register a Project nobody asked for, with the folder of the new work. The default is the Project that a
-    binding of the caller or of its root names, else the one that has the caller's id, though its card is in Main. A
-    retry label, which any client may write into a task's metadata, names no room."""
+    on, it would register a Project nobody asked for, with the folder of the new work. The default is the Project that
+    the nearest binding names (the caller's, its parent's, its root's), else the one that has the caller's id, though its
+    card is in Main. A retry label, which any client may write into a task's metadata, names no room. A task of the API
+    runs in no chat; what it starts is read in Main."""
     from ouroboros import projects_registry as registry
     from ouroboros.tools.control import _start_task
     from supervisor.events import _handle_promote_chat_to_task
@@ -933,14 +934,17 @@ def test_a_start_that_names_no_project_joins_only_a_project_its_caller_belongs_t
     before = {row["id"] for row in registry.list_projects(host.root)}
     helper = caller.startswith("a helper")
     ctx = types.SimpleNamespace(
-        pending_events=[], event_queue=None, current_chat_id=1, drive_root=host.root, task_id="caller", project_id=scope,
+        pending_events=[], event_queue=None, current_chat_id=0 if "API" in caller else 1, drive_root=host.root,
+        task_id="caller", project_id=scope,
         workspace_root=folders["garden"], task_metadata={
-            "original_task_id": "elder", "timeout_retry_from": "elder", "parent_task_id": "middle" if helper else "",
+            "original_task_id": "elder", "timeout_retry_from": "elder", "parent_task_id": "" if not helper else
+            "elder" if "of a helper" in caller else "middle",
             "root_task_id": "root" if helper else "caller"})
     where = {"workspace_root": str(folders[folder])} if folder else {}
     own = registry.project_scope_admission(host.root, **where)["project_id"]
     reply = _start_task(ctx, "Paint the shed", title="Painting", **where)
     [event] = ctx.pending_events
+    assert event["chat_id"] == 1
     room = scope if joins == "its id" else joins
     assert (f" for project '{room}'; " if room else " for the main chat; ") in reply
     assert ("no folder was named" in reply) is (not folder and not room)

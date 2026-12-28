@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import presence_root_carrier, presence_root_relation
 from ouroboros.promotion_intent import refusal_words
 from ouroboros.tools.control_events import RETURN_PROMISE, _promotion_pool_disabled_from_snapshot, send_act
@@ -293,15 +294,15 @@ def _source_note(ctx: ToolContext, evt: Dict[str, Any], selected: str) -> str:
 def _inherited_project_scope(ctx: ToolContext) -> str:
     """The Project separate new work starts in when its start names none; ``""`` when the caller has none to give.
 
-    The caller's own binding names it, else its root's (a move binds the root alone), else the id the caller runs with,
-    where a Project has that id. An id that none has, taken from a folder or named through the task API, only scopes
-    memory: passed on, it would register a Project nobody asked for, with the folder of the new work. A bound Project
-    that the registry lost raises; one being deleted is left to admission."""
+    The nearest binding names it (the caller's own, its parent's or its root's), else the id the caller runs with, where
+    a Project has that id. An id that none has, taken from a folder or named through the task API, only scopes memory:
+    passed on, it would register a Project nobody asked for, with the folder of the new work. A bound Project that the
+    registry lost raises; one being deleted is left to admission."""
     from ouroboros.project_admission import lineage_project, project_admission_view
 
     root, metadata = canonical_data_root(ctx), getattr(ctx, "task_metadata", None)
-    tree_root = metadata.get("root_task_id") if isinstance(metadata, dict) else ""
-    bound = lineage_project(root, [getattr(ctx, "task_id", ""), tree_root])
+    metadata = metadata if isinstance(metadata, dict) else {}
+    bound = lineage_project(root, [getattr(ctx, "task_id", ""), metadata.get("parent_task_id"), metadata.get("root_task_id")])
     pid = bound or str(getattr(ctx, "project_id", "") or "")
     return pid if pid and project_admission_view(root, pid, allow_unregistered=not bound)["project"] else ""
 
@@ -664,6 +665,8 @@ def _start_task(
         current_chat_id = int(getattr(ctx, "current_chat_id", None) or 0)
     except (TypeError, ValueError):
         current_chat_id = 0
+    if current_chat_id == HIDDEN_CHAT_ID and getattr(ctx, "project_id", "") and not room_id:
+        current_chat_id = WEB_UI_CHAT_ID  # a hidden task with only a folder's id: Main reads its start, no messenger does
     requested_root = str(workspace_root or "").strip()
     workspace_sentinel = str(workspace or "").strip().lower()
     repo_root_note = ""

@@ -773,6 +773,7 @@ def test_a_room_switch_that_names_no_project_reaches_only_a_project_the_caller_h
     from ouroboros.projects_registry import create_project, list_projects
     from ouroboros.store import StoreBusy
     from ouroboros.tools.control_runtime import _switch_model
+    from ouroboros.tools.tool_result import _published_tool_result
 
     ctx, _events = configured_model_start
     monkeypatch.setattr("ouroboros.gateway.ui_preferences.record_model_recent", lambda *a: None)
@@ -787,7 +788,9 @@ def test_a_room_switch_that_names_no_project_reaches_only_a_project_the_caller_h
     text = _switch_model(ctx, model="vendor/fast-one", scope="room", owner_words="use the other one")
     said = {"the id of its folder": "This work has no room.", "a Project": '"project_id": "orchard"',
             "a store that is busy": "room could not be read (StoreBusy: "}[caller]
-    assert said in text and ("Nothing was saved." in text) is (caller == "a store that is busy")
+    assert said in text
+    result = _published_tool_result(ctx, None)
+    assert caller == "a Project" or (result.status, result.meta["operation_outcome"]) == ("error", "completed_no_effect")
     assert read_model_choice(ctx.drive_root, "orchard")["model"] == ("vendor/fast-one" if caller == "a Project" else before)
     assert [row["id"] for row in list_projects(ctx.drive_root)] == ["orchard"]
 
