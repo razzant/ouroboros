@@ -487,19 +487,30 @@ def test_silence_deadline_fails_a_live_server_whose_task_reads_never_answer(tmp_
 @pytest.mark.parametrize(("limit", "delay", "end"), [(100, 1.0, "done"), (2, 1.7, "error")])
 def test_delayed_start_sets_the_budget_at_dispatch(tmp_path, monkeypatch, limit, delay, end):
     seen = {}
+    # Adding 100 s crosses 2048 and rounds the deadline up. After exactly 1 s of
+    # preparation, taskbridge sees 99.00000000000023 s left.
+    now = 2000.0000000000007
+
+    def prepare(_n):
+        nonlocal now
+        now += delay
 
     def budget(settings, left):
         seen.update(grace=settings[GRACE_KEY], left=left, budget=task_budget(settings, left))
         return seen["budget"]
 
+    monkeypatch.setattr(adapter.taskbridge, "time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(adapter, "task_budget", budget)
-    server, log = scripted(results=[done()], prepare=lambda _n: time.sleep(delay))
+    server, log = scripted(results=[done()], prepare=prepare)
     frames = run_trial(tmp_path, monkeypatch, server, limit=limit)
-    assert frames[-1]["type"] == end and seen["left"] <= limit - delay
+    assert frames[-1]["type"] == end
+    assert seen["left"] == pytest.approx(limit - delay, abs=1e-12, rel=0)
     if end == "done":
+        assert (seen["grace"], seen["budget"]) == (25, 49)  # 99 s less 24.75 s reserve and 25 s grace
         assert 0 < seen["budget"] < task_budget({GRACE_KEY: seen["grace"]}, limit)
         assert log == [("prepare", 1), ("submit", 1, seen["budget"]), ("stop", 1)]
     else:
+        assert seen["budget"] == 0
         assert "too little of the evaluator's time" in frames[-1]["message"]
         assert log == [("prepare", 1), ("stop", 1)]
 
