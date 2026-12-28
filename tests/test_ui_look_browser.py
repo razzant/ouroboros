@@ -129,10 +129,11 @@ def test_the_stand_walks_each_view_a_phone_hides_and_opens_a_room_by_its_id(dire
     assert dashboard == list(zip(_source_list("dashboard.js", "const DASHBOARD_TABS", "label"),
                                  [f"dashboard-panel-{value}" for value in
                                   _source_list("dashboard.js", "const DASHBOARD_TABS", "value")])), dashboard
-    # One page of Settings, asked for alone, and the pages it lists.
-    settings = [(screen["tab"], screen["shows"]) for screen in by_place["settings"]]
-    assert settings == [("Extensions", "extensions"), *zip(_source_list("extensions.js", "const ROWS", "title"),
-                                                           _source_list("extensions.js", "const ROWS", "path"))], settings
+    # One page of Settings, asked for alone, and the first page of each kind it lists: a service's own where it has any.
+    settings = [screen["shows"] for screen in by_place["settings"]]
+    assert by_place["settings"][0]["tab"] == "Extensions" and settings[0] == "extensions", settings
+    assert settings[-2:] == ["extensions/skills", "extensions/browse"], settings
+    assert len({path.rsplit("/", 1)[0] if path.count("/") > 1 else path for path in settings}) == len(settings), settings
     assert [(screen["tab"], screen["shows"], screen["why"]) for screen in by_place["room"]] == [
         ("Look room", room["id"], "asked for")]
 
@@ -249,6 +250,7 @@ html = '''<nav><button data-nav-page="settings">Settings</button></nav><main cla
 <div class="section-shell"><nav class="section-rail"><button class="section-row" data-settings-open="extensions" aria-current="page"><span class="section-row-title">Extensions</span></button></nav>
 <div class="section-pane">
 <section data-settings-page="extensions"><button class="section-row" data-extensions-open="extensions/skills" data-section-out><span class="section-row-title">Skills</span></button>
+<button class="section-row" data-extensions-open="extensions/skills">The same page again</button>
 <button class="section-row" data-extensions-open="tools" data-section-out><span class="section-row-title">MCP servers</span></button>
 <button class="section-row" data-extensions-open="lost" data-section-out><span class="section-row-title">Lost</span></button></section>
 <section data-settings-page="extensions/skills" hidden>The skills</section><section data-settings-page="tools" hidden>The servers</section>

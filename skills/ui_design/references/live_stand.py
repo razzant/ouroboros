@@ -154,8 +154,8 @@ _JS = r"""
   const tabs = () => { const page = shownPage();
     document.querySelectorAll('[data-look-tab]').forEach((n) => n.removeAttribute('data-look-tab'));   // a page left before
     return marked(page.querySelectorAll('[role="tab"], .section-rail .section-row:not([data-section-out])'), 0); };
-  // The pages the view on screen lists itself (Settings' Extensions): each opens over that view.
-  const inner = () => marked(shownPage().querySelectorAll('.section-pane [data-extensions-open]'), document.querySelectorAll('[data-look-tab]').length);
+  const inner = (kinds = new Set()) => marked([...shownPage().querySelectorAll('.section-pane [data-extensions-open]')].filter((t) => vis(t)
+    && kinds.size < kinds.add(opens(t).split('/').slice(0, 2).join('/')).size), document.querySelectorAll('[data-look-tab]').length);
   // The list a place stands on before any of its pages is chosen (a phone's Settings or Dashboard list).
   const landing = () => [...shownPage().querySelectorAll('.section-shell')].some((s) => {
     const rail = s.querySelector(':scope > .section-rail'), pane = s.querySelector(':scope > .section-pane');
@@ -365,7 +365,7 @@ class Stand:
         """The views of the page shown: [{i, name, target}], each marked on that page so a press finds it again."""
         return (page or self.page).evaluate("() => window.__look.tabs()")
 
-    def inner(self, page=None):   # the pages the view shown lists itself, marked beside the views
+    def inner(self, page=None):   # the pages the view shown lists itself (Settings' Extensions), the first of each kind
         return (page or self.page).evaluate("() => window.__look.inner()")
 
     def landing(self):
