@@ -36,20 +36,20 @@
   "version": "0.1.21"
  },
  "telegram": {
-  "content_hash": "4948f6bf6bac8d5544d7bc8a391f99ad4959a58ba118502fd8fa6a86ee0997bc",
-  "version": "1.6.27"
+  "content_hash": "3e5d6a136172127d537b6e01ab2b8c25d36d63420e846b939b68653019ef1268",
+  "version": "1.6.28"
  },
  "templates": {
   "content_hash": "b5504b55b528b85dce8fccb8b3c7a5f77d94cea21f36c05cb842422fea0d8d4a",
   "version": "1.1.0"
  },
  "ui_design": {
-  "content_hash": "95917dce44b37cd2b0f3675a10507ef364b7f70714794b6676239446f5696a61",
-  "version": "2.0.13"
+  "content_hash": "a1fbe616abfda81a0800195dbf1a3eef01ffff0fc7fad4f367b1d87c3038386b",
+  "version": "2.0.14"
  },
  "ui_look": {
-  "content_hash": "fa2e02b0eb083ac67222f606c43bf85293aa164525fd7e5f4b3e6ee6f7b5ed52",
-  "version": "0.1.2"
+  "content_hash": "6b417f7aa9ca95b98b7482cb428c7191cce175048bbaf5ac3a77e4346489d885",
+  "version": "0.1.3"
  },
  "unix_computer_use": {
   "content_hash": "8c9ed69b4a4854fa5bcecc05720a7f12c18245e1d633eeb45b6b121cbe6dd2d2",

@@ -77,7 +77,7 @@ export function listingOutcome(listing) {
     return outcome('unconfirmed', 'The tool list was not confirmed.');
 }
 
-const AWAY = ' on this server’s page in Extensions › MCP servers';
+const AWAY = ' on this server’s page in Settings › Extensions';
 const askedAgain = (button) => (button ? `Press ${button} above.` : 'The sign-in line above says what it needs.');
 
 /** What a finished sign-in confirms, on the server's page (`button`: the sign-in step that page offers now, '' when none)
@@ -92,7 +92,7 @@ export function signInOutcome(listing, { button = '', away = false } = {}) {
         : outcome.kind === 'stale' ? step('The sign-in is not confirmed for its current settings: check them here, and sign in again if it asks.',
             `check its current settings${AWAY}, and sign in again there if it asks`)
             : outcome.again ? step('Press Refresh to list its tools again.', `press Refresh${AWAY} to list its tools again`)
-                : outcome.kind === 'listed' || !away ? '' : 'Check the current connection in Extensions › MCP servers.';
+                : outcome.kind === 'listed' || !away ? '' : 'Check the current connection in Settings › Extensions.';
     return { ...outcome, tone: outcome.kind === 'listed' ? 'ok' : 'warn', signedIn: more || !['auth', 'stale'].includes(outcome.kind), next };
 }
 

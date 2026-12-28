@@ -139,10 +139,12 @@ def test_a_draft_stylesheet_touches_where_its_changed_rules_stand(tmp_path, edit
 
 def test_the_plan_reads_the_real_interface_and_no_diff_means_every_place(tmp_path):
     web = REPO / "web"
-    skills = stand.place_plan(web, None, ["web/modules/skills.js"])
-    assert skills["pages"] == ["skills"] and not skills["all"]
-    costs = stand.place_plan(web, None, ["web/modules/costs.js"])  # a Dashboard panel app.js mounts, found on screen
-    assert not costs["pages"] and not costs["all"] and "costs-budget" in costs["classes"]
+    files = stand.place_plan(web, None, ["web/modules/files.js"])
+    assert files["pages"] == ["files"] and not files["all"]
+    # A Dashboard panel and the skill pages of Settings: app.js mounts them, and they are found on screen.
+    for module, drawn in (("costs.js", "costs-budget"), ("skills.js", "skills-filter-strip")):
+        plan = stand.place_plan(web, None, [f"web/modules/{module}"])
+        assert not plan["pages"] and not plan["all"] and drawn in plan["classes"], plan
     assert stand.place_plan(web, None, ["web/ui.css"])["all"]
     assert stand.place_plan(web)["all"] and stand.place_plan(web, web)["all"]
 
@@ -668,10 +670,11 @@ class _FakePage:
 
 class _FakeStand:
     """What look() drives of the Stand, on a page of places alpha and beta (beta with two views) and one room; a test
-    may make a place land on its list, the served page lack a place, the page not open one or the draft hide a class."""
+    may make a place land on its list, a view list pages of its own, the served page lack a place, the page not open one
+    or the draft hide a class."""
     made: list = []
     report: Path = Path()
-    shell_fails, lists, served_lacks, unopened, draft_hides = False, (), (), (), False
+    shell_fails, lists, listed, served_lacks, unopened, draft_hides = False, (), {}, (), (), False
 
     def __init__(self, **kw):
         _FakeStand.made.append(kw)
@@ -707,10 +710,14 @@ class _FakeStand:
         views = [{"i": 0, "name": "One", "target": "panel-0"}, {"i": 1, "name": "Two", "target": "panel-1"}] if self.place == "beta" else []
         return views[:1] if page is not None and page is self.twin else views
 
+    def inner(self, page=None):
+        return [{"i": 10 + i, "name": name, "target": f"panel-{10 + i}"} for i, name in enumerate(self.listed.get(self.view, ()))]
+
     def landing(self):
         return self.place in self.lists
 
     def tab(self, index, twin_index=None):
+        self.view = index
         return "", (None if self.twin is None else "" if twin_index is not None else "the served interface has no such view")
 
     def rooms(self):
@@ -878,7 +885,7 @@ def test_a_pair_matches_findings_by_the_identity_of_what_they_are_about():
         return {"uneven_rows": [], "long_texts": [],
                 "layout": {"facts": {"counts": {"target-small": len(findings)}}, "findings": findings}}
 
-    skills, mcp = 'button[data-extensions-open="installed"]', 'button[data-extensions-open="tools"]'
+    skills, mcp = 'button[data-extensions-open="extensions/skills"]', 'button[data-extensions-open="tools"]'
     swapped = found((row, mcp))   # the draft grew Skills and shrank MCP servers, its sibling
     assert stand._mark_new(swapped, found((row, skills))) == {"new": {"target-small": 1}}
     assert swapped["layout"]["findings"][0]["new"] is True
@@ -891,6 +898,19 @@ def test_a_place_that_lands_on_its_list_is_looked_at_before_its_pages(tmp_path, 
     monkeypatch.setattr(_FakeStand, "lists", ("beta",))
     report = _look(tmp_path, monkeypatch, places=["beta"])
     assert [(s["screen"], s["tab"]) for s in report["screens"]] == [("beta", None), ("beta-one", "One"), ("beta-two", "Two")]
+
+
+def test_the_pages_a_page_lists_are_looked_at_after_it_and_one_page_can_be_asked_for_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(_FakeStand, "listed", {1: ("Deep", "Deeper")})
+    screens = lambda report: [(s["screen"], s["shows"], "absent" in (s.get("served") or {})) for s in report["screens"]]   # noqa: E731
+    # The served page has no second view, so it has no pages of that view either.
+    two = [("beta-two", "panel-1", True), ("beta-two-deep", "panel-10", True), ("beta-two-deeper", "panel-11", True)]
+    assert screens(_look(tmp_path, monkeypatch, places=["beta"], frames="first")) == [("beta-one", "panel-0", False), *two]
+    alone = _look(tmp_path, monkeypatch, places=["beta/panel-1", "beta/panel-7"], frames="first")
+    assert screens(alone) == two, "neither the place's own screen nor its other pages"
+    assert "beta lists no page 'panel-7'" in alone["notes"]
+    assert [line for line in alone["not_looked"] if "was asked for" in line] == [
+        "the place 'beta/panel-7' was asked for, yet no screen of it was measured"]
 
 
 def test_views_that_do_not_show_leave_the_search_unfinished_and_a_named_place_unmeasured(tmp_path, monkeypatch):

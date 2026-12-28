@@ -16,9 +16,9 @@ Playwright, no browser, no page given) the two checks of the drawn screen say ``
    row. A centre more than one device pixel off is reported with the control, its box and the delta; the reported
    centre stays beside each band's line. A band with one control and no line to stand on compares nothing; a page that
    does not open makes the walk incomplete (``not_run`` unless something already stands off); a page no sidebar row
-   opens (Extensions, behind a Settings door) is named as not walked, and an open Project panel or a page's inner
-   levels are not opened. The window-chrome browser tests keep their own guarantee for Main and Find a project; this
-   walks every page the sidebar offers, at each viewport given.
+   opens is named as not walked, and an open Project panel or a page's inner levels are not opened. The window-chrome
+   browser tests keep their own guarantee for Main and Find a project; this walks every page the sidebar offers, at
+   each viewport given.
 2. ``scale``: box shadows, corner radii, font weights, spacing, and the blur and shadows of filters in the first-party
    sheets come from the scale: a token (or a calc of tokens), zero, a percentage or a length relative to the window, a
    keyword, and the weights 400, 500 and 600. A value written through ``var()`` is taken as the scale: the custom
@@ -236,7 +236,7 @@ UNWALKED_JS = "(walked) => [...document.querySelectorAll('#content > .page[id^=\
 
 def measure_pages(page: Any, viewport: str) -> list[dict]:
     """Every page the sidebar offers, opened by its row in an already drawn UI, as BAND_JS and COVER_JS read it; a page
-    no row opens (a place behind another's door) is listed as not walked."""
+    no row opens is listed as not walked."""
     measured = []
     places = page.evaluate(PLACES_JS)
     for place in places:
