@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from uuid import uuid4
 import zipfile
@@ -423,6 +424,31 @@ def _capture_file_results(root, base_ref, artifact_dir, file_baseline, output_pa
     if promoted:
         excluded[:] = [row for row in excluded if row["path"] not in promoted]
     return outputs, retained, changes
+
+
+_EARLIER_WORKS = 500  # how far back one save looks, at some 70 µs a work; in a busy week the equal file lay 110 back at most
+
+
+def share_earlier_saves(root, task, rows):
+    """Every work of a Project saves what its folder holds beyond the commit, so a later one often writes the very patch
+    or ZIP of an earlier one. That file becomes a clone of the earlier (``artifact_storage.share_identical``): the disk
+    holds the bytes once, and each result stays whole and independent. A missed saving never fails the save."""
+    from ouroboros.artifact_storage import FLOOR_BYTES, share_identical
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.task_store import newest_ids
+
+    files = [row for row in rows if row["kind"] in {"workspace_patch", "workspace_file_outputs"} and row["size"] >= FLOOR_BYTES]
+    if not files or not task.get("project_id") or sys.platform == "win32":  # no clones there
+        return
+    try:
+        results = task_artifact_dir_path(root, str(task["id"])).parent
+        works = newest_ids(root, _EARLIER_WORKS, where="project_id=?", params=(str(task["project_id"]),))
+        for row in files:
+            path = Path(row["path"])
+            earlier = (results / work / row["name"] for work in works)
+            share_identical(path, row, (found for found in earlier if found != path), results)
+    except Exception:
+        log.warning("Saved files of %s were not compared with earlier works", task.get("id"), exc_info=True)
 
 
 def file_output_changes(manifest, cap_dir, *, locations=None):
