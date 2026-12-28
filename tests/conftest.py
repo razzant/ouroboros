@@ -91,6 +91,10 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
         # pytest's capture already cached the inherited directory before this ran.
         tempfile.tempdir = os.environ["TMPDIR"]
     sys.pycache_prefix = os.environ["PYTHONPYCACHEPREFIX"]
+    if not _SAFE_TEMP_ROOT:  # no launcher releases a bare run's root: a later run may, once this process is long gone
+        from ouroboros.test_scratch_custody import record_owner
+
+        record_owner(_PYTEST_ROOT)
 
 import pytest
 pytest.register_assert_rewrite("tests.ui_media_delivery_smoke", "tests._unix_computer_use")

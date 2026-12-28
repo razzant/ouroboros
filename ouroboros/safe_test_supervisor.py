@@ -21,6 +21,7 @@ from ouroboros.test_environment import (
     TestDiskSpaceError, _linked, isolated_environment, kept_facts, release_except_retained, require_test_disk_space,
     retain_tree, retained_folders,
 )
+from ouroboros import test_scratch_custody
 from ouroboros.test_evidence import (
     EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, describe_gaps, evidence_directory,
     retain_uncaptured_source, source_evidence, write_record, remove_scratch_tree, report_diagnostic,
@@ -51,6 +52,7 @@ def release_scratch(root: Path) -> dict:
     # The launcher's empty defaults carry no unique content. Remove empty
     # directories bottom-up only; an arbitrary HOME/file is not test scratch.
     defaults = isolated_environment(root, Path(__file__).resolve().parents[1], source={}, create=False)
+    test_scratch_custody.settle(root)  # nothing of this run is left to find; an entry would hold the folder
     skeleton = {Path(value) for value in defaults.values()
                 if os.path.isabs(value) and Path(value).is_relative_to(root)}
     for path in sorted(skeleton | {root}, key=lambda path: len(path.parts), reverse=True):
@@ -175,8 +177,11 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         if signum is not None:
             previous[signum] = signal.signal(signum, request_stop)
     try:
+        test_scratch_custody.record_owner(root)
         if keep:  # before the command: a test's folder goes at its end unless its root is held
             retain_tree(root, "debug retention")
+        shared = test_scratch_custody.temp_parents()  # beside a nested run's folder lies its owner's scratch only
+        test_scratch_custody.sweep(shared if root.parent in shared else [root.parent], stop=lambda: bool(requested))
         evidence, fallback = _evidence_directory(repo, root, evidence_parent, owner_data_root)
         if fallback:
             report_diagnostic(f"SAFE_TEST_EVIDENCE_FALLBACK {fallback}: {evidence}")
@@ -295,8 +300,10 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
                 why = evidence_error = f"evidence/cleanup incomplete: {exc}"
         if not rooted:
             why = f"{why}; {_ROOT_UNCONFIRMED}" if why else _ROOT_UNCONFIRMED
-        elif why:
-            retain_tree(root, why)  # a marker beneath the root already holds its own folder, and only that
+        else:
+            if why:
+                retain_tree(root, why)  # a marker beneath the root already holds its own folder, and only that
+            test_scratch_custody.settle(root)
         kept = cleanup.pop("kept", None)
         if kept is None:  # the root's own hold: nothing was walked, and only its reason matters
             kept = [{"path": str(root), "reasons": [why.split("\n")[0]]}]
