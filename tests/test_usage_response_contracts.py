@@ -425,6 +425,29 @@ def test_api_cost_extraction_rejects_untrustworthy_provider_amounts():
     assert cost == 2.0 and final is True
 
 
+@pytest.mark.parametrize("usage,expected", [
+    pytest.param({"prompt_tokens": 12, "completion_tokens": 4, "cost_usd": 0.0042}, 0.0042, id="only-cost-usd"),
+    pytest.param({"cost": True, "cost_usd": "0.5"}, 0.5, id="after-a-rejected-cost"),
+    pytest.param({"cost": 0.01, "cost_usd": 0.02}, 0.01, id="cost-keeps-precedence"),
+    pytest.param({"cost_usd": 0}, 0.0, id="reported-zero"),
+])
+def test_a_gateway_usage_cost_usd_is_priced_in_both_lanes(usage, expected):
+    """Some OpenAI-compatible gateways (MartLLM, #6483) put the billed amount in ``usage.cost_usd``.
+    It is the last usage candidate, so ``cost``, ``total_cost`` and ``total_cost_usd`` still win."""
+    _normalized, cost, final = ua.usage_from_response({"usage": copy.deepcopy(usage)})
+    assert (cost, final) == (expected, True)
+    loop = _loop_usage(usage)
+    assert (loop["cost"], loop["cost_final"]) == (expected, True)
+
+
+def test_a_streamed_cost_usd_survives_a_later_counters_only_frame():
+    from ouroboros._usage_response import merge_usage_reports
+
+    priced = merge_usage_reports({"prompt_tokens": 12}, {"completion_tokens": 4, "cost_usd": 0.0042})
+    merged = merge_usage_reports(priced, {"completion_tokens": 5})
+    assert merged["cost_usd"] == 0.0042 and merged["completion_tokens"] == 5
+
+
 @pytest.mark.parametrize("usage,expected", [(BYOK_TINY, 0.001196), (BYOK_BIG, 3.647972)])
 def test_a_byok_reply_is_priced_by_what_it_consumed_in_both_lanes(usage, expected):
     """The incident shape: ``cost=0`` (no OpenRouter credit spent), ``is_byok`` and the

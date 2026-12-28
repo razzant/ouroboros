@@ -140,7 +140,7 @@ def reported_price(usage: Dict[str, Any], *fallbacks: Any) -> Tuple[Optional[flo
     it consumed, its total and the envelope's fallbacks. ``invalid`` = amounts were
     reported but none is trustworthy. The ledger and loop lanes share it so they cannot fork."""
     consumed = consumed_cost_value(usage)
-    candidates = (consumed, usage.get("total_cost"), usage.get("total_cost_usd"), *fallbacks)
+    candidates = (consumed, usage.get("total_cost"), usage.get("total_cost_usd"), usage.get("cost_usd"), *fallbacks)
     cost = next((number for value in candidates if (number := provider_cost_value(value)) is not None), None)
     byok = usage.get("is_byok") is True and cost is not None and provider_cost_value(consumed) is not None
     return cost, cost is None and any(value is not None for value in candidates), BYOK_COST_BASIS if byok else ""
@@ -180,7 +180,8 @@ def _refusal_price(usage: Any, *fallbacks: Any, byok_known: bool = False, meta: 
         parts, unlabelled_min = ((gateway, upstream_cost), 0.0) if labelled else ((None, upstream_cost), gateway or 0.0)
         charge = _byok_subtotal(parts) if None not in parts else None
     prices = [provider_cost_value(raw) for raw in (
-        charge, usage.get("total_cost"), usage.get("total_cost_usd"), *fallbacks) if raw is not None]
+        charge, usage.get("total_cost"), usage.get("total_cost_usd"), usage.get("cost_usd"), *fallbacks)
+        if raw is not None]
     malformed |= None in prices
     totals = {amount for amount in prices if amount is not None}
     total = next(iter(totals)) if len(totals) == 1 else None
@@ -221,7 +222,8 @@ def update_snapshot(target: dict, update: dict) -> None:
             target[key] = copy.deepcopy(value)
 
 
-_PRICE_AMOUNTS = ("cost", "total_cost", "total_cost_usd")
+# ``cost_usd``: the billed amount some OpenAI-compatible gateways report in ``usage`` (MartLLM, #6483).
+_PRICE_AMOUNTS = ("cost", "total_cost", "total_cost_usd", "cost_usd")
 _PRICE_REPORT = (*_PRICE_AMOUNTS, "is_byok", "cost_details", "cost_basis")
 
 
@@ -1224,7 +1226,7 @@ def _reconcile_failure_price(reports, terminal_count, *, routing=(), provider=""
             continue
         if index < terminal_count and price.total == 0:
             confirmed_zero |= bool(price.basis) or any(provider_cost_value(v) == 0 for v in (
-                total, sdk_total, raw.get("total_cost"), raw.get("total_cost_usd")))
+                total, sdk_total, raw.get("total_cost"), raw.get("total_cost_usd"), raw.get("cost_usd")))
         if chosen is None or (strict_wallet and not basis and index < terminal_count and price.basis and price.total == chosen[0]):
             chosen, basis = (price.total, index), price.basis
         elif price.total != chosen[0] and not (index >= terminal_count and price.total < chosen[0]):
