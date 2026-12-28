@@ -830,8 +830,8 @@ def test_the_desktop_title_band_over_a_page_moves_the_window(shell_ui, tmp_path,
     try:
         boot(page, shell_ui)
         page.evaluate("window.__ouroWindowChrome({doc: performance.timeOrigin, top: 52, start: 78})")
-        if page_name == 'skills':  # a page of Settings with commands of its own at the head's end
-            open_extensions(page, 'extensions/skills')
+        if page_name == 'skills':  # a skill page of Settings with a command of its own at the head's end
+            open_extensions(page, 'extensions/browse')
         else:
             open_nav(page, page_name)
         settle(page)

@@ -656,6 +656,7 @@
         ["tap", "[data-nav-page=\"settings\"]"],
         ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
         ["tap", "[data-extensions-open=\"extensions/skills\"]"],
+        ["tap", ".skills-card[data-skill=\"slack_bridge\"] .skills-card-name"],
         ["tap", ".skills-card[data-skill=\"slack_bridge\"] [data-skill-action=\"grant\"]"]
       ]
     },
@@ -684,6 +685,7 @@
         ["tap", "[data-nav-page=\"settings\"]"],
         ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
         ["tap", "[data-extensions-open=\"extensions/skills\"]"],
+        ["tap", ".skills-card[data-skill=\"telegram\"] .skills-card-name"],
         ["tap", ".skills-card[data-skill=\"telegram\"] [data-skill-menu-trigger]"]
       ]
     },

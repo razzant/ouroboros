@@ -1,25 +1,24 @@
-// The Skills page controller: lifecycle merge, the Installed filter strip,
-// «Update all», publish destinations and the repair prompt.
+// The Skills page controller: lifecycle merge, what the page asks of its two columns (skill_columns.test.js), «Update N»,
+// publish destinations and the repair prompt.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { createMySkillsDestination } from '../modules/skill_dialogs.js';
-import { grantItemLabel, opensDetail, publicationDisclosure, versionText } from '../modules/skill_presentation.js';
+import { grantItemLabel, opensDetail, plural, publicationDisclosure, versionText } from '../modules/skill_presentation.js';
 import { browseCardState } from '../modules/skill_browse.js';
 import { installedSkillModel, installedSkillRowKey, patchInstalledSkillEnrichment, renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
 import { pageModuleCases } from '../modules/host_modules.js';
 import { ResizeObserverStub } from './helpers/resize_observer.js';
 import { settle, Stub, world } from './helpers/settings_dom.js';
-import { countedFilterFaults } from './helpers/shared_parts.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
 import { overlayPage } from './helpers/overlay_page.js';
 import { mountSkillPages } from './helpers/skill_pages.js';
 import { fmt, pendingMisses, tx } from '../modules/i18n.js';
 
 import {
-    buildHealPrompt, carryAnsweredFailures, destinationFromChoice, inFlightCount, installedFilterCounts, lifecycleEventsFromQueue,
-    listedReadyOn, matchesInstalledFilter, mergeLifecycleEvents, publishDestinations, readAnsweredFailures, tickFailures,
+    buildHealPrompt, carryAnsweredFailures, destinationFromChoice, inFlightCount, lifecycleEventsFromQueue,
+    listedReadyOn, mergeLifecycleEvents, publishDestinations, readAnsweredFailures, tickFailures,
     updateAllCandidates, skillsViewsTemplate, visibleJobIds, writeAnsweredFailures,
     SKILLS_ACTIONS,
 } from '../modules/skills.js';
@@ -28,13 +27,20 @@ const LISTING = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/extensions
 const SOURCES = JSON.parse(readFileSync(new URL('./fixtures/skills_v4/skill_sources.json', import.meta.url), 'utf8')).sources;
 const rows = () => structuredClone(LISTING.skills);
 const byName = (name) => rows().find((skill) => skill.name === name);
+const needsYou = (skills, facts = {}) => skills.filter((skill) => installedSkillModel(skill, facts).needs).map((skill) => skill.name);
+/** Press a skill's row open, as its first press does; an open card keeps what its name does. */
+async function openRow(press, card) {
+    if (card.hasAttribute('data-folded')) await press(card.querySelector('.skills-card-name'));
+    assert.equal(card.hasAttribute('data-folded'), false, 'the row is its open card now');
+    return card;
+}
 
-test('each skill page is a page of Settings with its own address: its search and chips stay above its own scroller, the actions belong to the band', () => {
+test('each skill page is a page of Settings with its own address: its search and the choice of a column stay above its own scroller, the actions belong to the band', () => {
     const drawn = new Stub('div');
     drawn.innerHTML = skillsViewsTemplate();
     const pages = drawn.children.map((page) => [page.dataset.settingsPage, page.getAttribute('aria-label'), page.hidden, page.querySelectorAll('.scroll-fade-y').length]);
     assert.deepEqual(pages, [['extensions/skills', 'Skills', true, 1], ['extensions/browse', 'Browse', true, 1], ['extensions/sources', 'Sources', true, 1]]);
-    for (const [at, pane, ...chromes] of [[0, 'skills-pane-installed', 'skills-installed-search', 'skills-installed-filters'], [1, 'skills-pane-browse', 'skills-browse-chrome'], [2, 'skills-pane-sources']]) {
+    for (const [at, pane, ...chromes] of [[0, 'skills-pane-installed', 'skills-installed-search', 'skills-sides'], [1, 'skills-pane-browse', 'skills-browse-chrome'], [2, 'skills-pane-sources']]) {
         const page = drawn.children[at], scroll = page.querySelector('.skills-scroll');
         assert.ok(scroll.contains(page.querySelector(`#${pane}`)), pane);
         for (const id of chromes) {
@@ -43,7 +49,7 @@ test('each skill page is a page of Settings with its own address: its search and
             assert.equal(scroll.contains(chrome), false, `${id} stays above the scroller`);
         }
     }
-    // Update all and Refresh are the band's end (settings.js draws them there from SKILLS_ACTIONS);
+    // Update and Refresh are the band's end (settings.js draws them there from SKILLS_ACTIONS);
     // the pages keep no action of their own, and no tab strip of the retired page survives.
     assert.match(SKILLS_ACTIONS, /id="skills-update-all"/);
     assert.match(SKILLS_ACTIONS, /id="skills-refresh"/);
@@ -52,13 +58,13 @@ test('each skill page is a page of Settings with its own address: its search and
     }
 });
 
-test('Skills starts with the page-module card, outside the list its filter and search hide; its row still counts skills', () => {
+test('Skills starts with the page-module card, outside the columns its search hides; its row still counts skills', () => {
     const page = new Stub('div');
     page.innerHTML = skillsViewsTemplate();
     const card = page.querySelector('#skills-page-modules');
     assert.ok(card, 'the card has its place');
     assert.equal(page.querySelector('#skills-pane-installed').children[0], card, 'first on Skills');
-    assert.equal(page.querySelector('#skills-list').contains(card), false, 'not a card the Installed filter or search reaches');
+    assert.equal(page.querySelector('#skills-list').contains(card), false, 'not a card the search reaches');
     assert.match(card.className, /\bui-card\b/);
     assert.equal(card.hasAttribute('hidden'), true, 'no case: no card');
     // Two modules of one skill: two cases on the card, one skill that needs you on the section's Skills row.
@@ -66,31 +72,32 @@ test('Skills starts with the page-module card, outside the list its filter and s
     const facts = { held: [], faults: ['stt', 'tts'].map((id) => ({ key: `${skill.name}:${id}`, revision: 'r1', skill: skill.name,
         reason: 'boom', current: true })) };
     assert.equal(pageModuleCases(facts).length, 2);
-    assert.equal(installedFilterCounts([skill], facts).needs, 1);
+    assert.deepEqual(needsYou([skill], { pageModules: facts }), [skill.name]);
 });
 
-test('the chip rails start at the column edge, and on a phone run to the page\'s edges as Logs\' rail does', () => {
+test('Browse\'s chip rail starts at the column edge, and on a phone runs to the page\'s edges as Logs\' rail does', () => {
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
-    assert.doesNotMatch(css, /\.skills-(filter|category)-strip \{[^}]*margin(-left)?: [^;}]*calc\(-1 \* var\(--space-2\)\)/,
-        'no chip rail starts 8px left of the column');
-    assert.match(css, /\.skills-filter-strip \{ flex-basis: 100%; \}/);
-    assert.match(css, /html\[data-layout="stack"\] \.skills-filter-strip \{ flex-basis: calc\(100% \+ 2 \* var\(--page-header-padding-x\)\); \}/);
-    assert.match(css, /html\[data-layout="stack"\] :is\(\.skills-filter-strip, \.skills-category-strip\) \{[^}]*margin-inline: calc\(-1 \* var\(--page-header-padding-x\)\);\s*padding-inline: var\(--page-header-padding-x\);\s*scroll-padding-inline: var\(--page-header-padding-x\);/);
+    assert.doesNotMatch(css, /\.skills-category-strip \{[^}]*margin(-left)?: [^;}]*calc\(-1 \* var\(--space-2\)\)/,
+        'the chip rail does not start 8px left of the column');
+    assert.match(css, /html\[data-layout="stack"\] \.skills-category-strip \{[^}]*margin-inline: calc\(-1 \* var\(--page-header-padding-x\)\);\s*padding-inline: var\(--page-header-padding-x\);\s*scroll-padding-inline: var\(--page-header-padding-x\);/);
 });
 
-test('Update counts trusted candidates briefly in the band and keeps the full scope in its accessible name', () => {
+test('Update counts trusted candidates briefly in the band, one alone too, and keeps the full scope in its accessible name; Refresh is Browse\'s and Sources\'', () => {
     const source = readFileSync(new URL('../modules/skills.js', import.meta.url), 'utf8');
-    const button = { setAttribute(key, value) { this[key] = value; } };
-    const context = vm.createContext({ snapshot: { rawSkills: true }, projected: () => [], paintFilters() {},
+    const button = { setAttribute(key, value) { this[key] = value; } }, refreshBtn = {};
+    const context = vm.createContext({ snapshot: { rawSkills: true }, projected: () => [], plural,
         updateAllCandidates: () => Array.from({ length: context.count }), cache: {}, activeTab: 'installed',
-        updateAllBtn: button, document: { getElementById: () => null }, lifecycleEventsFromQueue: () => [], inFlightCount: () => 0,
-        paintExtensions() {} });
+        updateAllBtn: button, refreshBtn, paintExtensions() {} });
     vm.runInContext(source.match(/    function paintChrome\(\) \{[\s\S]+?\n    \}/)[0], context);
-    for (const count of [4, 0]) {
+    for (const [count, name] of [[4, 'Update 4 trusted skills'], [1, 'Update 1 trusted skill'], [0, null]]) {
         context.count = count; context.paintChrome();
         assert.equal(button.textContent, `Update ${count}`);
-        assert.equal(button['aria-label'], `Update ${count} trusted skills`);
-        assert.equal(button.hidden, count < 2);
+        if (name) assert.equal(button['aria-label'], name);
+        assert.deepEqual([button.hidden, refreshBtn.hidden], [count === 0, true], 'Skills itself is read as it is shown and after every change');
+    }
+    for (context.activeTab of ['browse', 'sources']) {
+        context.count = 4; context.paintChrome();
+        assert.deepEqual([button.hidden, refreshBtn.hidden], [true, false], context.activeTab);
     }
 });
 
@@ -569,23 +576,12 @@ test('failure marks follow the accepted queue read: carried over, stamped once, 
     assert.equal(tickFailures([failedJob('active')], undefined, next).size, 1);
 });
 
-test('the filter strip counts facts of the loaded list', () => {
-    const counts = installedFilterCounts(rows());
-    assert.deepEqual(counts, { all: 9, needs: 4, updates: 3, off: 5, made: 2 });
-    assert.equal(matchesInstalledFilter(byName('zoom_meeting'), 'needs'), true);
-    assert.equal(matchesInstalledFilter(byName('telegram'), 'needs'), false);
-    assert.equal(matchesInstalledFilter(byName('weather'), 'updates'), true);
-    assert.equal(matchesInstalledFilter(byName('old_tool'), 'updates'), true, 'withdrawn counts as an update to act on');
-    assert.equal(matchesInstalledFilter(byName('minecraft-widget'), 'made'), true);
-    assert.equal(matchesInstalledFilter({ name: 'v', lifecycle_virtual: true, enabled: false }, 'off'), false);
-});
-
-test('Sources Publish one opens Skills on the retained cards, filtered even while the refresh is pending and if it fails; Back is Sources, on the control pressed', async (t) => {
+test('Sources Publish one opens Skills on the retained cards, with what was made here found even while the refresh is pending and if it fails; Back is Sources, on the control pressed', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
     const initial = reply({ skills: [
         { name: 'local-example', source: 'external' },
-        { name: 'downloaded-example', source: 'external', install: { source: { id: 'catalog-example' } } },
+        { name: 'downloaded-example', source: 'external', install: { source: { id: 'catalog-example', name: 'Example catalog' } } },
     ] });
     let finish;
     env.routes.set('/api/extensions', () => new Promise((resolve) => { finish = resolve; }));
@@ -598,10 +594,6 @@ test('Sources Publish one opens Skills on the retained cards, filtered even whil
         const { document } = env;
         document.getElementById('skills-installed-search').value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);
-        // Supply this one direct-child selector to the Node DOM fixture.
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await settle(); // Let optional facts arrive before the first list; this fixture does not model template enrichment.
         finish(initial);
@@ -623,14 +615,8 @@ test('Sources Publish one opens Skills on the retained cards, filtered even whil
         await pane.fire('click', { target: publish });
         assert.equal(typeof finish, 'function', 'the fresh listing has started but has not answered');
         assert.equal(state.settingsPath, 'extensions/skills');
-        assert.equal(document.getElementById('skills-installed-filters').querySelector('[data-installed-filter="made"]')
-            .getAttribute('aria-pressed'), 'true');
-        assert.equal(document.getElementById('skills-installed-filters').querySelector('[data-installed-filter="made"]')
-            .querySelector('.filter-chip-label').textContent, 'Made here', 'a filter\'s words are its label, its count beside them');
-        const filters = document.getElementById('skills-installed-filters');
-        assert.deepEqual(countedFilterFaults(filters), [], 'each filter writes its words and its count in the shared parts');
-        assert.match(filters.querySelector('[data-installed-filter="made"]').querySelector('.filter-count')?.textContent || '', /^\d+$/,
-            'and Made here says its count');
+        assert.equal(document.getElementById('skills-installed-search').value, 'Made here', 'the field says what is looked for, and clears it');
+        assert.equal(list.querySelector('[data-skills-column="off"]').querySelector('.skills-column-count').textContent, '1', 'and the head its number');
         assert.equal(local.hidden, false);
         assert.equal(downloaded.hidden, true, 'the retained cards already match Made here');
 
@@ -639,17 +625,20 @@ test('Sources Publish one opens Skills on the retained cards, filtered even whil
         finishState(reply({ github_token_configured: false }));
         await settle();
         assert.match(document.getElementById('skills-status').textContent, /Showing the previous list/);
+        const again = document.getElementById('skills-retry');
+        assert.equal(again.hidden, false, 'a list that could not be read offers to read it again, beside the line that says so');
         assert.equal(answer(), `Last known: ${good}`);
         assert.equal(list.querySelector('[data-skill="local-example"]'), local);
         assert.equal(list.querySelector('[data-skill="downloaded-example"]'), downloaded);
         assert.equal(local.hidden, false);
         assert.equal(downloaded.hidden, true);
-        const retry = document.getElementById('skills-refresh').fire('click');
+        again.focus();
+        await again.fire('click');
         finishState(reply({ github_token_configured: false }));
         finish(reply({ skills: [] }));
-        await retry;
         await settle();
         assert.equal(answer(), 'None yet');
+        assert.deepEqual([again.hidden, document.activeElement?.dataset?.settingsPage], [true, 'extensions/skills'], 'the way to read again goes with what it was for, and the keyboard stays on the page');
         layers.back('escape');
         await settle();
         assert.deepEqual([state.settingsPath, document.activeElement === publish], ['extensions/sources', true]);
@@ -658,7 +647,7 @@ test('Sources Publish one opens Skills on the retained cards, filtered even whil
     }
 });
 
-test('Find an installed skill finds a card by every name it is shown by: its own, its connector\'s, its source entry\'s, its widget\'s and its id', async (t) => {
+test('Find a skill finds a card by every name it is shown by: its own, its connector\'s, its source entry\'s, its widget\'s and its id', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body) => ({ ok: true, status: 200, json: async () => body });
     // The listing names a skill as its manifest does (title or place label); `catalog_title` is its own source's
@@ -681,9 +670,6 @@ test('Find an installed skill finds a card by every name it is shown by: its own
         const search = document.getElementById('skills-installed-search');
         search.value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await settle();
         const names = ['claudexor_quotas', 'mail_bridge', 'relay_post', 'weather'];
@@ -992,7 +978,8 @@ test('an installed skill\'s sheet is named as its card, before and after Browse 
     env.routes.set('/api/skill-catalog/item/hub/provider_keys', () => new Promise(() => {}));
     const controls = mountSkillPages({ env, state, layers, showPage });
     const sheetTitle = async () => {
-        await press(document.getElementById('skills-list').querySelector('[data-skill="provider_keys"]').querySelector('.skills-card-name'));
+        const card = await openRow(press, document.getElementById('skills-list').querySelector('[data-skill="provider_keys"]'));
+        await press(card.querySelector('.skills-card-name'));
         const sheet = document.body.querySelectorAll('.skills-detail-sheet').at(-1);
         const title = sheet.querySelector('.document-reader-title');
         const name = title.querySelector('[data-i18n-authored]');
@@ -1004,9 +991,6 @@ test('an installed skill\'s sheet is named as its card, before and after Browse 
     try {
         document.getElementById('skills-installed-search').value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);  // the one direct-child selector this DOM double lacks
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await settle();
         assert.deepEqual(await sheetTitle(), ['Provider keys', false], 'named as the card; the Official mark stays chrome');
@@ -1039,14 +1023,11 @@ test('Installed keeps its own version, Official state and access when the catalo
     try {
         document.getElementById('skills-installed-search').value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await controls.open('browse');
         await settle();
         const open = async () => {
-            await press(list.querySelector('[data-skill="weather"]').querySelector('.skills-card-name'));
+            await press((await openRow(press, list.querySelector('[data-skill="weather"]'))).querySelector('.skills-card-name'));
             return document.body.querySelector('.skills-detail-sheet');
         };
         let sheet = await open();
@@ -1088,16 +1069,13 @@ test('an installed skill\'s sheet reads and borrows the entry its catalog_id con
     try {
         document.getElementById('skills-installed-search').value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await settle();
         await controls.open('browse');  // the cached catalog every sheet could borrow from, other entries included
         await settle();
         const opened = async (name) => {
             const before = env.calls.length;
-            await press(list.querySelector(`[data-skill="${name}"]`).querySelector('.skills-card-name'));
+            await press((await openRow(press, list.querySelector(`[data-skill="${name}"]`))).querySelector('.skills-card-name'));
             const sheet = document.body.querySelectorAll('.skills-detail-sheet').at(-1);
             const authors = [...sheet.textContent.matchAll(/example\/[a-z]+-[a-z_]+/g)].map(([found]) => found);
             await press(sheet.querySelector('[data-sheet-close]'));
@@ -1206,7 +1184,7 @@ test('a verdict that changes under an open menu changes Publish, its reason and 
     assert.equal(note.textContent, 'Publishing needs a GitHub token.');
 });
 
-test('Find an installed skill uses its listing aliases and qualified identifiers, never an unbound live tab', async (t) => {
+test('Find a skill uses its listing aliases and qualified identifiers, never an unbound live tab', async (t) => {
     const { env, state, layers, showPage } = world(t);
     const reply = (body) => ({ ok: true, status: 200, json: async () => body });
     // Only the listing binds widget names to the exact folder. A raw tab names a skill, not a folder.
@@ -1230,15 +1208,12 @@ test('Find an installed skill uses its listing aliases and qualified identifiers
         const search = document.getElementById('skills-installed-search');
         search.value = '';
         const list = document.getElementById('skills-list');
-        const query = list.querySelectorAll.bind(list);
-        list.querySelectorAll = (selector) => selector === ':scope > .skills-card'
-            ? list.children.filter((node) => node.matches('.skills-card')) : query(selector);
         await controls.open('installed');
         await settle();
         const shown = async (words) => {
             search.value = words;
             await search.fire('input');
-            return list.querySelectorAll(':scope > .skills-card').filter((card) => !card.hidden)
+            return list.querySelectorAll('.skills-installed-card').filter((card) => !card.hidden)
                 .map((card) => card.dataset.skillRow || card.dataset.skill).sort();
         };
         const rows = ['acme__notes', 'calendar', 'collision:first', 'collision:second', 'provider_keys', 'weather'];
@@ -1443,7 +1418,7 @@ test('Grant, Delete and a blocked Publish still ask once the browser tab is back
         await settle();  // the optional facts first: this DOM draws the list once and patches no card
         answer(listing);
         await settle();
-        void document.getElementById('skills-refresh').fire('click');  // the page's own listing stays on its way: only a press's read is answered
+        void document.getElementById('skills-retry').fire('click');  // the page's own listing stays on its way: only a press's read is answered
         await settle();
         for (const [name, title, body] of [['grant', 'Grant access to alpha', listing], ['delete', 'Delete alpha?', listing],
             ['submit_hub', 'Can’t publish: alpha', refusal]]) {
@@ -1547,7 +1522,6 @@ test('a queue-only install names no origin, and only a queued or running one ope
     for (const virtual of [pending, failed]) {
         assert.equal(installedSkillModel(virtual).sourceName, '', 'the queue source is the caller, not the package origin');
         assert.doesNotMatch(renderInstalledSkillCard(virtual), /Made here|Built in/);
-        assert.equal(matchesInstalledFilter(virtual, 'made'), false);
     }
     assert.match(renderInstalledSkillCard(failed), /<span class="skills-card-name" tabindex="-1">/);
     assert.match(renderInstalledSkillCard(failed), /Find in Browse/);
@@ -1561,24 +1535,21 @@ test('a queue-only install names no origin, and only a queued or running one ope
 test('Needs you counts an enabled, permitted skill whose declared secret is not set, and nothing else for that secret', () => {
     const secret = (state) => ({ secret_config: { fields: [{ id: 'botToken', key: 'TELEGRAM_BOT_TOKEN', state }] } });
     const withTelegram = (overrides) => rows().map((skill) => (skill.name === 'telegram' ? { ...skill, ...overrides } : skill));
-    const base = installedFilterCounts(rows());
-    const missing = withTelegram(secret('missing'));
-    assert.deepEqual(installedFilterCounts(missing), { ...base, needs: base.needs + 1 });
-    assert.equal(matchesInstalledFilter(missing.find((skill) => skill.name === 'telegram'), 'needs'), true);
-    for (const state of ['unknown', 'configured']) assert.deepEqual(installedFilterCounts(withTelegram(secret(state))), base, state);
-    assert.deepEqual(installedFilterCounts(withTelegram({ ...secret('missing'), enabled: false })), { ...base, off: base.off + 1 },
-        'an off skill is under Off; its secret asks nothing');
+    const base = needsYou(rows());
+    assert.ok(base.length === 4 && !base.includes('telegram'), base.join());
+    const asked = (overrides) => needsYou(withTelegram(overrides)).filter((name) => !base.includes(name));
+    assert.deepEqual(asked(secret('missing')), ['telegram']);
+    for (const state of ['unknown', 'configured']) assert.deepEqual(asked(secret(state)), [], state);
+    assert.deepEqual(asked({ ...secret('missing'), enabled: false }), [], 'an off skill\'s secret asks nothing');
     const ungranted = { ...secret('missing'), grants: { all_granted: false, missing_keys: ['TELEGRAM_BOT_TOKEN'] } };
-    assert.deepEqual(installedFilterCounts(withTelegram(ungranted)), { ...base, needs: base.needs + 1 }, 'Needs access, counted once');
+    assert.deepEqual(asked(ungranted), ['telegram'], 'Needs access, counted once');
 });
 
-test('page-module faults participate in Installed filters and Browse state', () => {
+test('page-module faults put a skill among those that need you, on Skills and in Browse', () => {
     const telegram = byName('telegram');
     const pageModules = { faults: [{ skill: telegram.name, current: true, reason: 'fixture failed' }], held: [] };
     assert.equal(installedSkillModel(telegram, { pageModules }).needs, true);
-    assert.equal(matchesInstalledFilter(telegram, 'needs', installedSkillModel(telegram, { pageModules })), true);
-    const counts = installedFilterCounts(rows(), pageModules);
-    assert.equal(counts.needs, 5, 'a page-local fault must be reflected in Needs you');
+    assert.equal(needsYou(rows(), { pageModules }).length, 5, 'a page-local fault must be reflected in Needs you');
     const browse = browseCardState(
         { id: 'telegram-row', name: telegram.name, source_id: telegram.install?.source?.id, source_name: 'built-in', installed: true },
         { installed: telegram, listed: true, pageModules },
@@ -1597,7 +1568,7 @@ test('a held page module after Panic explains reload instead of offering a dead 
     assert.doesNotMatch(html, /start_host_module/);
 });
 
-test('«Update all» covers only unmodified updates installed through trust from a row still trusted', () => {
+test('«Update N» covers only unmodified updates installed through trust from a row still trusted', () => {
     const list = rows();
     assert.deepEqual(updateAllCandidates(list, SOURCES).map((skill) => skill.name), ['weather']);
     const second = structuredClone(byName('weather'));
@@ -1716,26 +1687,24 @@ test('what a press of a skill’s action answers names the skill, its source and
     let answer = { ok: true };
     const context = vm.createContext({ fmt, tx, versionText, grantItemLabel, window: {}, document: { body: null }, showToast: (text) => said.push(tx(text)),
         openConfirmDialog: async (question) => { said.push(question.title, question.composed ? '' : question.body, ...(question.details?.rows || []).filter((row) => !row.authored).map((row) => row.value)); return true; },
-        currentSkill: async () => skill, installedByName: () => new Map([['quill', skill]]), postWithFeedback: async () => answer, emitSkillLifecycle() {}, readInstalled() {},
-        skillSourcesApi: { uninstallSkill: async () => answer, updateSkill: async () => answer }, apiClient: { deleteSkill: async () => answer, skillGrants: async () => answer },
+        currentSkill: async () => skill, postWithFeedback: async () => answer, emitSkillLifecycle() {}, readInstalled() {}, removal: { send() {} },
+        skillSourcesApi: { updateSkill: async () => answer }, apiClient: { deleteSkill: async () => answer, skillGrants: async () => answer },
         requestMissingKeyGrants: null, offeredUpdate: () => null });
-    for (const name of ['stillWorking', 'toggleSkillEnabled', 'updateSkill', 'uninstall', 'deleteLocal', 'requestMissingKeyGrants']) {
+    for (const name of ['stillWorking', 'toggleSkillEnabled', 'updateSkill', 'deleteLocal', 'requestMissingKeyGrants']) {
         vm.runInContext(source.match(new RegExp(`    (?:async )?function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
     }
     await context.toggleSkillEnabled('quill', true);
     await context.updateSkill('quill');
-    await context.uninstall('quill', context.openConfirmDialog);
     await context.requestMissingKeyGrants('quill', ['QUILL_TOKEN', 'inject_chat'], 'h', context.openConfirmDialog);
     answer = { ok: false, error: 'quill is busy' };
     await context.deleteLocal('quill', '', context.openConfirmDialog);
     answer = { pending: true, message: 'Turning quill off' };
     await context.toggleSkillEnabled('quill', false);
-    assert.ok(said.includes('quill uninstalled; it is still in Settings'), 'a source may be called Settings');
     assert.ok(said.includes('quill: delete failed — quill is busy') && said.includes('quill: updating to v2.0.0') && said.includes('Grant access to quill'));
     page.draw(said.map((line) => `<p>${line}</p>`).join(''));
     const asked = pendingMisses();
     assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
-    for (const key of ['{name} is on', '{name}: updating to {version}', 'Uninstall {name}?', '{name} uninstalled; it is still in {source}', 'Let {name} use these keys and permissions?',
+    for (const key of ['{name} is on', '{name}: updating to {version}', 'Let {name} use these keys and permissions?',
         'write into your chat', '{name}: delete failed — {error}', '{name}: {state} It finishes in the background; you can leave this page.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });
 
@@ -1752,7 +1721,7 @@ test('the detail sheet keeps a source, an author, a hash, a folder and key names
         await controls.open('installed');
         await settle();
         const page = overlayPage(t, { doc: document });
-        await press(document.getElementById('skills-list').querySelector('.skills-card-name'));
+        await press((await openRow(press, document.getElementById('skills-list').querySelector('.skills-installed-card'))).querySelector('.skills-card-name'));
         const sheet = page.read(document.body.querySelectorAll('.skills-detail-sheet').at(-1));
         assert.equal(sheet.querySelector('.document-reader-title').querySelector('[data-i18n-authored]').textContent, 'Settings', 'a skill may be called Settings');
         assert.match(sheet.querySelector('.skills-sheet-status').textContent, /^Reading Settings from Quill source…/);

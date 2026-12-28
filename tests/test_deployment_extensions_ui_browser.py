@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from tests._skills_page_harness import open_rows
 from tests.settings_browser_helpers import open_settings, settings_page
 from tests.test_ui_smoke_playwright import _fixture_interpreter, direct_server_with_data  # noqa: F401
 
@@ -110,6 +111,7 @@ def _skills(page, url, theme, width):
     _open_installed(page)
     page.locator(f'.skills-card[data-skill="{NOTES}"]').wait_for(state="visible", timeout=60_000)
     page.wait_for_function("() => !(document.querySelector('#skills-status')?.textContent || '').includes('Loading')")
+    open_rows(page)
 
 
 _HELD = "() => [...document.querySelectorAll('.chat-bubble.system .message')].filter((n) => n.textContent.includes('Not started')).length"
@@ -405,6 +407,7 @@ def _tracker_card(page, url):
     card = page.locator('.skills-card[data-skill="error_tracker"]')
     card.wait_for(state="visible", timeout=60_000)
     page.wait_for_function("() => !(document.querySelector('#skills-status')?.textContent || '').includes('Loading')")
+    open_rows(page)
     return card
 
 

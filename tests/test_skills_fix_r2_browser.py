@@ -5,7 +5,7 @@ import pytest
 
 from tests._skills_page_harness import (
     open_view,
-    URL, capture, fixture, no_overflow, open_skills, refresh, skills_browser as skills_browser,
+    URL, capture, fixture, no_overflow, open_rows, open_skills, refresh, skills_browser as skills_browser,
 )
 from tests._shared import press_native_clear
 
@@ -44,6 +44,7 @@ def _open(browser, engine, width, theme):
     page.goto(URL, wait_until="networkidle", timeout=120_000)
     page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
     page.locator('.skills-card[data-skill="rejected_newer"]').wait_for()
+    open_rows(page)
     return page, skills, errors
 
 

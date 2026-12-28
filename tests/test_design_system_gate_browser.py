@@ -16,6 +16,7 @@ import pytest
 from tests import test_subscription_setup_browser as setup_browser
 from tests._shared import answer_projects
 from tests._shell_navigation import PROJECTS, close_place, open_nav, rest, settle
+from tests._skills_page_harness import open_rows
 from tests.settings_browser_helpers import HOME, walk_settings
 
 subscription_ui = setup_browser.subscription_ui
@@ -273,6 +274,12 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
                     facts[key] = page.evaluate(MEASURE, root)
                     if any(facts[key].values()):
                         failures[key] = facts[key]
+                    if view == 'extensions/skills':  # a row opens into its whole card, with every control that holds
+                        open_rows(page)
+                        rest(page)
+                        facts[f'{key}/card'] = page.evaluate(MEASURE, root)
+                        if any(facts[f'{key}/card'].values()):
+                            failures[f'{key}/card'] = facts[f'{key}/card']
                     if view != 'home':
                         label = page.locator(root + ' [data-settings-lead-name]').text_content().strip()
                         if label and not page.locator(root + ' > .app-page-header').get_by_role('heading', name=label, exact=True).count():
@@ -534,6 +541,9 @@ def test_content_regions_fit_with_touch_controls_and_local_table_scroll(gate_ui)
     def measure_settings(view):
         if view == 'extensions/skills':
             page.wait_for_selector('.skills-card')
+            settle(page)
+            results['settings/' + view + '/rows'] = page.evaluate(MEASURE, scopes['settings'])
+            open_rows(page)
             settle(page)
         results['settings/' + view] = page.evaluate(MEASURE, scopes['settings'])
     try:

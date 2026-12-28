@@ -348,18 +348,18 @@ def test_page_bars_hold_their_navigation_on_a_desk_and_keep_it_under_the_row_on_
     engine = engine_ui['engine']
     page = _open(engine_ui, 1087, 801)
     try:
-        settings, extensions, skills = page.locator('#page-settings'), extensions_page(page), page.locator('#skills-pane-installed')
-        installed = extensions.locator('[data-extensions-open="extensions/skills"]')
+        settings, extensions, browse = page.locator('#page-settings'), extensions_page(page), page.locator('#skills-pane-browse')
+        door = extensions.locator('[data-extensions-open="extensions/browse"]')
         refresh = settings.locator('#skills-refresh')
 
-        def show(name):  # Skills is a page of Settings over Extensions; it answers the place whose bar it stands under
-            if name == 'skills':
-                open_extensions(page, 'extensions/skills')
+        def show(name):  # Browse is a page of Settings over Extensions; it answers the place whose bar it stands under
+            if name == 'browse':
+                open_extensions(page, 'extensions/browse')
                 return 'settings'
             open_nav(page, name)
             return name
 
-        for name in ('skills', 'files'):
+        for name in ('browse', 'files'):
             bar = page.evaluate(BAR, show(name))
             assert bar['lead'] and 'data-lead' in bar['attrs'] and not bar['under'], (name, bar)
             assert bar['height'] == 58 and bar['centres'] and max(bar['centres']) - min(bar['centres']) <= 1, (name, bar)
@@ -370,7 +370,7 @@ def test_page_bars_hold_their_navigation_on_a_desk_and_keep_it_under_the_row_on_
                 assert extensions.locator('.section-row-title').all_text_contents() == ['Skills', 'MCP servers', 'Browse', 'Sources']
                 assert settings.locator('[data-settings-open="extensions"]').get_attribute('aria-current') == 'page'
                 assert settings.locator('.settings-live-page').get_by_role('tablist').count() == 0
-                assert skills.is_visible() and refresh.is_visible()
+                assert browse.is_visible() and refresh.is_visible()
                 end = refresh.evaluate("el => document.querySelector('.place-close').getBoundingClientRect().left - el.getBoundingClientRect().right")
                 assert 6 <= end <= 10, end  # the page action ends the row, beside the window's own ×
             # The strip lends its shadows room below the bar but never takes a press meant for the page.
@@ -385,7 +385,7 @@ def test_page_bars_hold_their_navigation_on_a_desk_and_keep_it_under_the_row_on_
         # name (owner 27.11.2026), and the page's first card sits one inset (not two) under it.
         for top in (66, 52, 33):
             _band(page, top)
-            for name in ('skills', 'files'):
+            for name in ('browse', 'files'):
                 native = page.evaluate(BAR, show(name))
                 assert native['height'] == 58 and all(abs(c - 29) <= 1 for c in native['centres']), (top, name, native)
         _band(page)
@@ -435,25 +435,25 @@ def test_page_bars_hold_their_navigation_on_a_desk_and_keep_it_under_the_row_on_
         assert page.locator('#page-costs').is_visible()
         assert page.locator('#page-dashboard [role=tablist]').is_visible()
 
-        # Extensions by its old address, a page of Settings; on a phone Skills lies over it, under one row that holds its
+        # Extensions by its old address, a page of Settings; on a phone Browse lies over it, under one row that holds its
         # Back, its name and its action.
         page.evaluate("location.hash = 'skills'")
         page.reload()  # the address is read when the page loads
-        installed.wait_for()
-        installed.click()
-        skills.wait_for()
+        door.wait_for()
+        door.click()
+        browse.wait_for()
         page.set_viewport_size({'width': 390, 'height': 844})
         back = settings.get_by_role('button', name='Back to Extensions', exact=True)
         back.click()
-        installed.wait_for()
+        door.wait_for()
         header = settings.locator('.app-page-header')
         band = header.bounding_box()
         assert extensions.bounding_box()['y'] >= band['y'] + band['height'] - 1
-        assert skills.is_hidden()
-        installed.click()
-        skills.wait_for()
+        assert browse.is_hidden()
+        door.click()
+        browse.wait_for()
         assert extensions.is_hidden()
-        assert header.get_by_role('heading', name='Skills', exact=True).is_visible()
+        assert header.get_by_role('heading', name='Browse', exact=True).is_visible()
         assert back.is_visible() and refresh.is_visible()
         assert page.evaluate(BAR, 'settings')['height'] <= 67
     finally:
@@ -751,8 +751,9 @@ def test_files_navigation_and_actions_survive_resizing(engine_ui, theme):
 
 @pytest.mark.parametrize('theme', ['light', 'dark'])
 def test_the_skill_pages_and_their_toolbar_survive_a_narrow_content_column(engine_ui, theme):
-    """The skill pages of Settings: their actions end the head and stay inside the window at its narrowest; they are opened
-    by the rows of Extensions, never tabs, and stay the same elements through every width."""
+    """The skill pages of Settings: their actions end the head and stay inside the window at its narrowest (Update over Skills,
+    Refresh over Browse and Sources); they are opened by the rows of Extensions, never tabs, and stay the same elements through
+    every width."""
     page = _open(engine_ui, 720, 801)
     try:
         page.unroute('**/api/extensions')
@@ -770,11 +771,14 @@ def test_the_skill_pages_and_their_toolbar_survive_a_narrow_content_column(engin
         page.evaluate("views => { window.__skillPages = [...document.querySelectorAll(views)]; }", views)
         assert page.evaluate("document.getElementById('place-window').clientWidth") == 568, 'the narrowest docked window: one column'
         assert page.locator('#page-settings .app-page-title').evaluate("el => getComputedStyle(el).clipPath === 'inset(50%)'")
-        for selector in ('#skills-update-all', '#skills-refresh'):
+
+        def ends_the_head(selector):
             button = page.locator(selector)
             button.scroll_into_view_if_needed()
             assert button.evaluate("el => { const r=el.getBoundingClientRect(), c=document.getElementById('place-window').getBoundingClientRect(); return r.left >= c.left && r.right <= c.right; }")
             button.click(trial=True)
+
+        ends_the_head('#skills-update-all')
         setup_browser.capture(page, f'extensions-narrow-{engine_ui["engine"]}-{theme}')
         lead = page.locator('#page-settings [data-shell-back]')
         for name, pane in (('extensions/sources', '#skills-pane-sources'), ('extensions/browse', '#skills-pane-browse'),
@@ -782,6 +786,7 @@ def test_the_skill_pages_and_their_toolbar_survive_a_narrow_content_column(engin
             lead.click()  # one column: Back returns to Extensions, whose row opens the page
             page.locator(f'#page-settings [data-extensions-open="{name}"]').click()
             page.locator(pane).wait_for(state='visible')
+            ends_the_head('#skills-update-all' if name == 'extensions/skills' else '#skills-refresh')
         page.set_viewport_size({'width': 1280, 'height': 801})
         page.wait_for_function("document.querySelector('#page-settings .settings-shell').dataset.sectionView === 'page'")
         assert page.locator('#page-settings [data-settings-open="extensions"]').get_attribute('aria-current') == 'page'
@@ -806,10 +811,7 @@ def test_the_skill_pages_and_their_toolbar_survive_a_narrow_content_column(engin
                         .querySelector('[data-settings-lead-name]').getBoundingClientRect().width})""")
                 assert named['wide'] == jump and (not jump or named['words'] == 'Dashboard › Costs') and named['name'] > 1, (column, jump, named)
                 assert page.locator('#page-settings [data-shell-back]:visible').count() == 1
-                for selector in ('#skills-update-all', '#skills-refresh'):
-                    button = page.locator(selector)
-                    assert button.evaluate("el => { const r=el.getBoundingClientRect(), c=document.getElementById('place-window').getBoundingClientRect(); return r.left >= c.left && r.right <= c.right; }")
-                    button.click(trial=True)
+                ends_the_head('#skills-update-all')
         lead.click()
         page.locator('#page-dashboard.active').wait_for(state='visible')
         assert page.evaluate("views => [...document.querySelectorAll(views)].every((el, i) => el === window.__skillPages[i])", views)
@@ -978,7 +980,7 @@ def test_a_place_opened_from_a_project_gives_it_back_and_a_named_return_yields_t
                                ['#page-dashboard > .app-page-header', '[data-dashboard-lead-name], .app-page-title', '#btn-refresh-costs']),
                 'circles': place("() => window.dispatchEvent(new CustomEvent('ouro:open-circles'))", "() => document.querySelector('#page-circles.active')",
                                  ['#page-circles > .app-page-header', '.app-page-title', '.app-page-toolbar button']),
-                'skills': place("() => window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {skill: 'fixture'}}))",
+                'browse': place("() => void window.__ouroSettings.open('browse')",
                                 "() => document.querySelector('#page-settings.active #skills-refresh')?.getClientRects().length",
                                 ['#page-settings > .app-page-header', '[data-settings-lead-name], .app-page-title', '#skills-refresh'])}
             from_long_project(f"() => window.dispatchEvent(new CustomEvent('ouro:open-project', {{detail: {{project: {json.dumps(BETA)}}}}}))",

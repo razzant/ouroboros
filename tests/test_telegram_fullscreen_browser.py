@@ -911,8 +911,8 @@ PRESSES = """() => [...document.querySelectorAll('#page-settings [data-extension
 def test_a_telegram_sections_tabs_stay_pressable_beside_every_action_that_left_the_row(shell_ui, root):
     """Grok r2: at 320 px Skills' Update (prepended into its toolbar) and Refresh stood over the third tab, so Sources
     could not be pressed. Extensions, a page of Settings, has no tabs: its rows stand alone on a phone, and Skills opens the
-    page whose head ends with Update and Refresh, below Telegram's row. A press at the centre of each row, then of each
-    action, reaches that control inside the screen, at either root size."""
+    page whose head ends with Update, Browse the one whose head ends with Refresh, below Telegram's row. A press at the centre
+    of each row, then of each action, reaches that control inside the screen, at either root size."""
     sdk = telegram_sdk(fullscreen='grant', insets={'top': 13}, content={'top': 46})
     page = telegram_page(seed_page, shell_ui, 320, 700, sdk)
     page.route('**/api/extensions', lambda route: route.fulfill(json={'skills': [
@@ -928,11 +928,15 @@ def test_a_telegram_sections_tabs_stay_pressable_beside_every_action_that_left_t
     rest(page)
     rows = page.evaluate(PRESSES)
     shot(page, f'telegram-extensions-list-320-{root}-{shell_ui["engine"]}')
-    skills_row.click()  # the page that holds Update and Refresh
+    skills_row.click()  # the page that holds Update
     page.locator('#skills-update-all').wait_for()
     rest(page)
     actions = page.evaluate(PRESSES)
     shot(page, f'telegram-skills-header-320-{root}-{shell_ui["engine"]}')
+    page.evaluate("() => void window.__ouroSettings.open('browse')")  # and the one that holds Refresh
+    page.locator('#skills-refresh').wait_for()
+    rest(page)
+    actions += page.evaluate(PRESSES)
     facts(f'telegram-extensions-presses-320-{root}-{shell_ui["engine"]}',
           {'list': rows, 'page': actions})
     assert [p['name'] for p in rows] == ['Skills', 'MCP servers', 'Browse', 'Sources'], rows

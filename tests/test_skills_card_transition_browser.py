@@ -1,14 +1,14 @@
 """Health and lifecycle transitions through the real Skills controller.
 
 HTTP replies are controlled facts, not a live installation. Automatic recovery needs no
-Refresh or page reload, and same-kind updates retain the owner's working controls.
+press or page reload, and same-kind updates retain the owner's working controls.
 """
 from __future__ import annotations
 
 import pytest
 
 from tests._skills_page_harness import (
-    URL, capture, no_overflow, open_skills, refresh, skills_browser as _skills_browser,
+    URL, capture, needs_you, no_overflow, open_rows, open_skills, refresh, skills_browser as _skills_browser,
 )
 
 pytestmark = pytest.mark.ui_browser
@@ -87,6 +87,7 @@ def test_open_skills_card_recovers_on_companion_health_hint(skills_browser):
         })
         skills = open_skills(page, extensions=[broken])
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         card = page.locator('.skills-card[data-skill="calendar"]')
         chip = card.locator('.skills-card-status')
         expect(chip).to_have_text("Background process stopped")
@@ -191,6 +192,7 @@ def test_companion_hint_retries_a_failed_listing_without_resetting_the_card(skil
         sibling = {**_installed("weather"), "enabled": True, "live_reason": "load_error", "load_error": "Weather cannot start"}
         skills = open_skills(page, extensions=[broken, sibling])
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         card = page.locator('.skills-card[data-skill="calendar"]')
         chip = card.locator('.skills-card-status')
         status = page.locator('#skills-status')
@@ -231,6 +233,7 @@ def test_companion_hint_retries_a_failed_listing_without_resetting_the_card(skil
         expect(reports.locator('.skills-card-status [data-tone="neutral"]')).to_have_text("Background status unavailable")
         expect(reports.locator('.skills-toggle')).to_be_checked()
         expect(reports.locator('[data-skill-action="repair"]')).to_have_count(0)
+        open_rows(page, "reports")
         reports.locator('.skills-details > summary').click()
         expect(reports.locator('[data-skill-detail-facts]')).to_contain_text('Loaded · Background status unavailable')
         expect(page.locator('.skills-card[data-skill="weather"]')).to_contain_text("Weather cannot start")
@@ -259,6 +262,7 @@ def test_repair_keeps_focus_when_a_companion_warning_leaves(skills_browser):
         other = {**_installed("other"), "load_error": "Other failed to import"}
         skills = open_skills(page, extensions=[failed, other])
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         card = page.locator('.skills-card[data-skill="alpha"]')
         repair = card.locator('[data-skill-trays] [data-skill-action="repair"]')
         other_repair = page.locator('.skills-card[data-skill="other"] [data-skill-trays] [data-skill-action="repair"]')
@@ -319,6 +323,7 @@ def test_held_module_repaint_does_not_focus_another_start_button(skills_browser)
             for key in ('first', 'second')
         ]}
         page.goto(URL + '?host_modules=1&hold=all', wait_until='networkidle')
+        open_rows(page)
         first = page.locator('[data-skill-trays] [data-host-module-key="calendar:first"]')
         second = page.locator('[data-skill-trays] [data-host-module-key="calendar:second"]')
         expect(first).to_be_visible()
@@ -347,6 +352,7 @@ def test_companion_hint_burst_paints_in_flight_read_then_one_trailing_read(skill
         ready, broken = _calendar_health()
         skills = open_skills(page, extensions=[broken])
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         card = page.locator('.skills-card[data-skill="calendar"]')
         chip = card.locator('.skills-card-status')
         expect(chip).to_have_text("Background process stopped")
@@ -434,7 +440,7 @@ def test_reconnect_recovers_from_a_stalled_listing_body(skills_browser):
         browser.close()
 
 
-def test_refresh_and_destroy_cancel_a_stalled_listing_body(skills_browser):
+def test_a_new_read_and_destroy_cancel_a_stalled_listing_body(skills_browser):
     from playwright.sync_api import expect
 
     browser = skills_browser.chromium.launch(headless=True)
@@ -450,7 +456,7 @@ def test_refresh_and_destroy_cancel_a_stalled_listing_body(skills_browser):
         _hold_listing_body(page)
 
         skills.set_skills([ready])
-        page.locator('#skills-refresh').press('Enter')
+        refresh(page)
         expect(chip).to_have_text("")
         assert page.evaluate("listingReads.length === 2 && listingReads[0].signal.aborted")
         page.evaluate("skill => listingReads[0].releaseBody({skills: [skill], live: {}})", broken)
@@ -496,6 +502,7 @@ def test_collision_cards_keep_only_their_own_retained_process_across_reads(skill
             else:
                 expect(held_card).not_to_contain_text("Waiting for daemon to exit.")
         assert page.evaluate("weatherCard === document.querySelector('.skills-card[data-skill=weather]')")
+        open_rows(page)
         for card, row, menu in ((held_card, first, False), (held_card, first, True), (sibling, second, True)):
             if menu:
                 card.locator('[data-skill-menu-trigger]').click()
@@ -526,6 +533,7 @@ def test_virtual_install_becomes_operable_without_reload(skills_browser, browser
         skills.answers["/api/extensions"] = lambda _request: {"skills": listing, "live": {}}
         skills.answers["/api/skills/lifecycle-queue"] = lambda _request: queue
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         card = page.locator('.skills-card[data-skill="calendar"]')
         card.wait_for()
         assert card.locator('.skills-toggle').count() == 0
@@ -561,6 +569,7 @@ def test_virtual_install_becomes_operable_without_reload(skills_browser, browser
         page.wait_for_function("!document.querySelector('.skills-card[data-skill=calendar] .skills-toggle').disabled")
         assert page.evaluate("realCalendar === document.querySelector('.skills-card[data-skill=calendar]')")
         assert field.input_value() == "27"
+        open_rows(page, "calendar")
         card.locator('.skills-details > summary').click()
         assert card.locator('.skills-details').get_attribute('open') is not None
         card.locator('[data-skill-menu-trigger]').click()
@@ -601,12 +610,13 @@ def test_placeholder_focus_follows_only_a_visible_replacement(skills_browser, br
         card = page.locator('.skills-card[data-skill="calendar"]')
         card.wait_for()
         if filtered:
-            page.locator('[data-installed-filter="off"]').click()
+            # Found by the words of the job alone; the skill it becomes does not match them.
+            page.locator('#skills-installed-search').fill('installing')
         card.locator('.skills-card-name').focus()
         scroller = page.locator('.skills-scroll:visible')
         before = scroller.evaluate('(node) => node.scrollTop')
         page.evaluate("window.oldCalendar = document.querySelector('.skills-card[data-skill=calendar]')")
-        _automatic_read(page, skills, lambda: listing.append({**_installed("calendar"), "enabled": filtered}))
+        _automatic_read(page, skills, lambda: listing.append(_installed("calendar")))
         page.wait_for_function("document.querySelector('.skills-card[data-skill=calendar]') !== oldCalendar")
         assert card.locator('.skills-toggle').count() == 1
         assert card.is_hidden() == filtered
@@ -634,6 +644,7 @@ def test_real_to_virtual_closes_only_its_own_portalled_menu(skills_browser, brow
         skills.answers['/api/extensions'] = lambda _request: {"skills": listing, "live": {}}
         skills.answers['/api/skills/lifecycle-queue'] = lambda _request: queue
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         card = page.locator('.skills-card[data-skill="calendar"]')
         card.locator('.skills-toggle').wait_for()
         page.locator(f'.skills-card[data-skill="{menu_owner}"] [data-skill-menu-trigger]').click()
@@ -646,14 +657,14 @@ def test_real_to_virtual_closes_only_its_own_portalled_menu(skills_browser, brow
             window.oldCalendar = document.querySelector('.skills-card[data-skill=calendar]');
             window.keptMenu = document.querySelector('body > .skills-card-menu-dialog');
             window.keptMenuFocus = document.activeElement;
-            window.cardOrder = [...document.querySelector('#skills-list').children].map(n => n.dataset.skill);
+            window.cardOrder = [...document.querySelectorAll('#skills-list .skills-installed-card')].map(n => n.dataset.skill);
         }""")
         _automatic_read(page, skills, lambda: listing.pop(0))
         page.wait_for_function("document.querySelector('.skills-card[data-skill=calendar]') !== oldCalendar")
         assert card.locator('.skills-toggle').count() == 0
         assert card.locator('[data-skill-menu-trigger]').count() == 0
         assert card.locator('.skills-details').count() == 0
-        assert page.evaluate("JSON.stringify(cardOrder) === JSON.stringify([...document.querySelector('#skills-list').children].map(n => n.dataset.skill))")
+        assert page.evaluate("JSON.stringify(cardOrder) === JSON.stringify([...document.querySelectorAll('#skills-list .skills-installed-card')].map(n => n.dataset.skill))")
         if menu_owner == 'calendar':
             assert popover.count() == 0
             assert page.evaluate("!keptMenu.isConnected && document.activeElement === document.querySelector('.skills-card[data-skill=calendar] .skills-card-name')")
@@ -673,7 +684,6 @@ def test_real_to_virtual_closes_only_its_own_portalled_menu(skills_browser, brow
 
 QUEUE = "/api/skills/lifecycle-queue"
 LISTING = ("GET", "/api/extensions")
-NEEDS = '[data-installed-filter="needs"] .filter-count'
 
 
 def _failed(target, kind="enable", error="Port 8080 is busy", **extra):
@@ -687,7 +697,7 @@ def _pause(page):
 
 
 def test_failed_enable_leaves_a_ready_on_card_only_after_a_fresh_listing(skills_browser):
-    """The owner's flow: a failed Enable, then Refresh. No socket event is involved."""
+    """The owner's flow: a failed Enable, then the list read again. No socket event is involved."""
     from playwright.sync_api import expect
 
     browser = skills_browser.chromium.launch(headless=True)
@@ -704,9 +714,9 @@ def test_failed_enable_leaves_a_ready_on_card_only_after_a_fresh_listing(skills_
         page.goto(URL, wait_until="networkidle")
         card = page.locator('.skills-card[data-skill="calendar"]')
         chip = card.locator('.skills-card-status')
-        needs = page.locator(NEEDS)
+        needs = needs_you(page)
         expect(chip).to_have_text("Couldn’t start")
-        expect(needs).to_have_text("3")
+        expect(needs).to_have_count(3)
         capture(page, "chromium", 390, "failed-enable-before")
 
         # An unreadable listing is no evidence of recovery: the earlier facts and warnings are kept.
@@ -715,7 +725,7 @@ def test_failed_enable_leaves_a_ready_on_card_only_after_a_fresh_listing(skills_
         refresh(page)
         expect(page.locator('#skills-status')).to_contain_text("Showing the previous list")
         expect(chip).to_have_text("Couldn’t start")
-        expect(needs).to_have_text("3")
+        expect(needs).to_have_count(3)
 
         # A fresh listing that lists it still unhealthy keeps the failure; one that lists it ready ends only Enable's.
         skills.answers[LISTING[1]] = {"skills": [broken, weather, off], "live": {}}
@@ -726,7 +736,7 @@ def test_failed_enable_leaves_a_ready_on_card_only_after_a_fresh_listing(skills_
         expect(chip).to_have_text("")
         expect(card.locator('.skills-load-error')).to_have_count(0)
         expect(card.locator('.skills-toggle')).to_be_checked()
-        expect(needs).to_have_text("2")
+        expect(needs).to_have_count(2)
         expect(page.locator('.skills-card[data-skill="weather"] .skills-card-status')).to_have_text("Update failed")
         expect(page.locator('.skills-card[data-skill="notes"] .skills-card-status')).to_have_text("Enable failed")
         expect(page.locator('.skills-card[data-skill="notes"] .skills-load-error')).to_have_text("Notes could not start")
@@ -773,7 +783,7 @@ def test_failure_over_an_older_listing_is_answered_by_one_timer_read(skills_brow
         skills.hold.clear()
         expect(chip).to_have_text("Enable failed")
         expect(card.locator('.skills-load-error')).to_have_text("Port 8080 is busy")
-        expect(page.locator(NEEDS)).to_have_text("1")
+        expect(needs_you(page)).to_have_count(1)
         assert skills.requests.count(LISTING) == before + 1
         capture(page, "chromium", 390, "failure-over-older-listing")
 
@@ -902,7 +912,7 @@ def test_failed_enable_stays_without_affirmative_extension_readiness_or_job_iden
         expect(chips["calendar"]).to_have_text("")
         for name in ("script_tool", "quiet", "odd", "anon"):
             expect(chips[name]).to_have_text("Enable failed")
-        expect(page.locator(NEEDS)).to_have_text("4")
+        expect(needs_you(page)).to_have_count(4)
         before = skills.requests.count(LISTING)
         assert before == 2, "the first read and the control's single confirming read"
         page.clock.run_for(60_000)
@@ -910,10 +920,9 @@ def test_failed_enable_stays_without_affirmative_extension_readiness_or_job_iden
 
         # Further fresh listings change none of it.
         for _ in range(2):
-            page.locator("#skills-refresh").click()
+            refresh(page)
             skills.wait_for_count(LISTING, before + 1)
             before += 1
-            expect(page.locator("#skills-refresh")).to_be_enabled()
         for name in ("script_tool", "quiet", "odd", "anon"):
             expect(chips[name]).to_have_text("Enable failed")
         expect(chips["calendar"]).to_have_text("")
@@ -948,7 +957,7 @@ def test_failed_enable_and_retained_exit_clear_on_timers_with_no_socket_hint(ski
         chip = card.locator('.skills-card-status')
         expect(chip).to_have_text("Enable failed")
         expect(card).to_contain_text("Waiting for daemon to exit.")
-        expect(page.locator(NEEDS)).to_have_text("1")
+        expect(needs_you(page)).to_have_count(1)
         _pause(page)
         capture(page, "chromium", 390, "retained-exit-failed-enable")
 
@@ -969,7 +978,7 @@ def test_failed_enable_and_retained_exit_clear_on_timers_with_no_socket_hint(ski
         expect(card).not_to_contain_text("Waiting for daemon to exit.")
         expect(chip).to_have_text("")
         expect(card.locator('.skills-load-error')).to_have_count(0)
-        expect(page.locator('[data-installed-filter="needs"]')).to_have_count(0)
+        expect(needs_you(page)).to_have_count(0)
         settled = skills.requests.count(LISTING)
         page.clock.run_for(60_000)
         assert skills.requests.count(LISTING) == settled, "a settled page schedules nothing"
@@ -1109,6 +1118,7 @@ def test_a_resolved_failed_enable_is_not_moved_onto_a_row_by_a_second_directory_
         # Each colliding folder opens by its exact identity and states no access: its placeholder manifest declares nothing.
         skills.set_skills([first, second])
         refresh(page)
+        open_rows(page)
         sheet = page.locator(".skills-detail-sheet")
         for row in (first, second):
             card = page.locator(f'.skills-card[data-skill-row="collision:{row["collision_row_id"]}"]')
@@ -1238,6 +1248,7 @@ def test_a_name_only_attempt_read_beside_two_directories_stays_off_the_one_left_
 
         # B's own Details open B's folder, not the attempt's.
         expect(folder.locator('.skills-card-name')).to_have_css('cursor', 'pointer')
+        open_rows(page)
         folder.locator(".skills-card-name").click()
         sheet = page.locator(".skills-detail-sheet")
         sheet.locator(".skills-sheet-details > summary").click()
@@ -1253,13 +1264,13 @@ def test_a_name_only_attempt_read_beside_two_directories_stays_off_the_one_left_
         # B turns ready and On. The next ordinary repaint (a socket hint, so nothing takes the focus) patches the same cards in
         # place and keeps the focus on B's name; no listed row can answer the attempt, so it stays.
         folder.locator(".skills-card-name").focus()
-        page.evaluate("""() => { window.cardsBefore = [...document.querySelectorAll('#skills-list > .skills-card[data-skill="calendar"]')]; }""")
+        page.evaluate("""() => { window.cardsBefore = [...document.querySelectorAll('#skills-list .skills-card[data-skill="calendar"]')]; }""")
         skills.set_skills([survivor_on])
         _automatic_read(page, skills, lambda: page.evaluate("skillSocketEvent('extension_lifecycle')"))
         expect(folder.locator(".skills-toggle")).to_be_checked()
         attempt_stands_beside_the_one_left(on=True)
         assert page.evaluate("""() => {
-            const now = [...document.querySelectorAll('#skills-list > .skills-card[data-skill="calendar"]')];
+            const now = [...document.querySelectorAll('#skills-list .skills-card[data-skill="calendar"]')];
             const kept = cardsBefore.find((card) => !card.hasAttribute('data-lifecycle-virtual'));
             return now.length === cardsBefore.length && now.every((card, at) => card === cardsBefore[at])
                 && document.activeElement === kept.querySelector('.skills-card-name');
@@ -1570,6 +1581,7 @@ def test_a_pending_install_opens_a_sourced_sheet_by_keyboard_and_invents_nothing
         skills = open_skills(page, extensions=[_installed("weather"), unread])
         skills.answers[QUEUE] = _queue()  # a pending install of a name no row lists yet
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         sheet = page.locator(".skills-detail-sheet")
         title = page.locator('.skills-card[data-skill="calendar"][data-lifecycle-virtual] button.skills-card-name')
         expect(title).to_have_count(1)

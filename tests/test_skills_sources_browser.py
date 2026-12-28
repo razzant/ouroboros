@@ -18,7 +18,9 @@ from tests._skills_page_harness import (
     capture,
     fixture,
     no_overflow,
+    open_rows,
     open_skills,
+    refresh,
     skills_browser as _skills_browser,
 )
 
@@ -80,7 +82,7 @@ def _card(page, item_id):
 
 
 @pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
-def test_addressed_installed_card_opens_through_search_and_filter(skills_browser, browser_name):
+def test_addressed_installed_card_opens_through_a_search_and_a_search_is_kept(skills_browser, browser_name):
     from playwright.sync_api import expect
 
     browser = getattr(skills_browser, browser_name).launch(headless=True)
@@ -89,20 +91,18 @@ def test_addressed_installed_card_opens_through_search_and_filter(skills_browser
     listing[0]["secret_config"] = {"fields": [{"id": "example", "key": "EXAMPLE", "state": "missing"}]}
     skills = _open(page, listing=listing)
     try:
-        off = page.locator('[data-installed-filter="off"]')
         search = page.locator("#skills-installed-search")
-        off.click()
         search.fill("other words")
         _tab(page, "browse")
         _card(page, "builtin/telegram").locator('[data-browse-action="installed"]').click()
-        expect(page.locator('.skills-card[data-skill="telegram"]')).to_be_in_viewport()
+        addressed = page.locator('.skills-card[data-skill="telegram"]')
+        expect(addressed).to_be_in_viewport()
+        expect(addressed.locator(".skills-tray"), "the card asked for is open: what waits for the owner is in view").to_be_in_viewport()
 
-        off.click()
-        search.fill("still filtering")
+        search.fill("still searching")
         _tab(page, "browse")
         _tab(page, "installed")
-        expect(off).to_have_attribute("aria-pressed", "true")
-        expect(search).to_have_value("still filtering")
+        expect(search).to_have_value("still searching")
         _tab(page, "browse")
         skills.hold.add("/api/extensions")
         page.evaluate("""() => window.dispatchEvent(new CustomEvent('ouro:open-skills', { detail: { skill: 'notes' } }))""")
@@ -1073,6 +1073,7 @@ def test_the_installed_sheet_takes_access_from_its_own_manifest_never_the_catalo
         _tab(page, "installed")
         sheet = page.locator(".skills-detail-sheet")
         card = page.locator('.skills-card[data-skill="weather"]')
+        open_rows(page)
         can_use = card.locator(".skills-detail-row", has_text="Can use").locator(".skills-detail-value")
 
         def open_installed(*, accepts_catalog=True):
@@ -1099,8 +1100,7 @@ def test_the_installed_sheet_takes_access_from_its_own_manifest_never_the_catalo
         mixed = {**installed, "permissions": ["net", "page_module", 'odd"<i>x</i>', "page_module"],
                  "grants": {**installed["grants"], "requested_keys": ["LOCAL_FORECAST_KEY"]}}
         skills.set_skills([mixed])
-        page.locator("#skills-refresh").click()
-        page.wait_for_function("!document.querySelector('#skills-refresh').disabled")
+        refresh(page)
         shown = 'Internet · page_module · odd"<i>x</i>'
         assert can_use.inner_text() == shown and card.locator(".skills-detail-value i").count() == 0
         text = open_installed()
@@ -1122,8 +1122,7 @@ def test_the_installed_sheet_takes_access_from_its_own_manifest_never_the_catalo
         unread = {**installed, "manifest_file": "", "type": "instruction",
                   "load_error": "manifest parse error: bad", "grants": {}}  # its placeholder permissions declare nothing
         skills.set_skills([unread])
-        page.locator("#skills-refresh").click()
-        page.wait_for_function("!document.querySelector('#skills-refresh').disabled")
+        refresh(page)
         assert "Can use" not in card.inner_text() and "page_module" not in card.inner_text()
         text = open_installed(accepts_catalog=False)
         assert detail["about"] not in text
@@ -1367,6 +1366,7 @@ def test_update_asks_what_to_keep_and_skip_review_names_the_author(skills_browse
     try:
         page = browser.new_page(viewport={"width": width, "height": 900})
         skills = _open(page)
+        open_rows(page)
         anime = _row("anime_studio")
         update = page.locator('.skills-card[data-skill="anime_studio"] [data-skill-action="update"]')
         update.scroll_into_view_if_needed()
@@ -1536,6 +1536,7 @@ def test_publish_destination_reaches_the_preflight_and_the_task(skills_browser, 
             "publication_ready": True, "task_start_allowed": True}
         skills.answers["/api/tasks"] = {"ok": True, "task_id": "t-publish"}
         card = page.locator('.skills-card[data-skill="anime_studio"]')
+        open_rows(page)
         card.scroll_into_view_if_needed()
         card.locator("[data-skill-menu-trigger]").click()
         page.locator("body > .skills-card-menu-dialog:not([data-leaving]) .skills-submit-hub").click()
