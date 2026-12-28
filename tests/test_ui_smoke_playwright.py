@@ -940,10 +940,10 @@ def test_ui_smoke_phase3_declarative_widgets_and_settings(direct_server_with_dat
                 page.set_viewport_size({"width": 1440, "height": 1000})
                 page.wait_for_timeout(100)
 
-                # The skill's form stands on its own page in Extensions, titled by its one section.
+                # The skill's form stands on its own page of Settings, titled by its one section.
                 page.wait_for_function("() => Boolean(window.__ouroSettings)")
                 assert page.evaluate("() => window.__ouroSettings.open('skill/phase3_widget_smoke')") is not False
-                page.locator('#page-skills [data-extensions-lead-name]').filter(has_text="Phase 3 settings").wait_for(
+                page.locator('#page-settings [data-settings-lead-name]').filter(has_text="Phase 3 settings").wait_for(
                     state="visible", timeout=30_000)
                 section = page.locator('.settings-extension-section')
                 section.wait_for(state="visible", timeout=30_000)
@@ -2966,7 +2966,7 @@ def test_ui_smoke_v639_skip_review_button(direct_server_with_data):
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 900})
                 page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-                open_extensions(page, timeout=30_000)
+                open_extensions(page, "extensions/skills", timeout=30_000)
                 page.wait_for_selector('.skills-card[data-skill="owntool"]', timeout=30_000)
                 listing = {row["name"]: row for row in page.request.get(f"{url}/api/extensions").json()["skills"]}
                 own = page.locator('.skills-card[data-skill="owntool"]').first

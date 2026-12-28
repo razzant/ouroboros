@@ -1,7 +1,7 @@
 """A counted filter in real engines (owner decision of 27.11.2026, #4374 item 4): its count is a small mark beside its
 words that draws no box of its own, so it takes no inset. Each chip's words come first and its number after them, and
 the chosen chip's words and number stand at equal insets from its two ends, in either writing direction; the five
-filters of Extensions › Skills stand on one row in the owner's
+filters of Settings › Extensions › Skills stand on one row in the owner's
 window (1230×838, the sidebar at the width the owner keeps) with two-digit counts. While the count kept a padding the
 chosen chip's ink sat 13 px from its start and 17 px from its end, and the fifth filter went to a second row (review of
 02.12.2026). A count not known is an empty mark that takes no room: Settings › Agents with its roster unread says All
@@ -29,7 +29,7 @@ import pytest
 from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_room_shared import VIEWPORT, shot
 from tests._skills_page_harness import fixture
-from tests.settings_browser_helpers import EXTENSIONS, HOME, LANGUAGES, install_language, open_settings, wait_language
+from tests.settings_browser_helpers import HOME, LANGUAGES, SETTINGS, install_language, open_settings, wait_language
 from tests.test_agents_settings_browser import LOOK, RosterServer
 from tests.test_design_system_gate_browser import rest
 from tests.test_phone_keyboard_recovery_browser import touch_drag
@@ -38,10 +38,10 @@ from tests.test_skills_sources_browser import _catalog, _sources
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
 
-CHIPS = f"{EXTENSIONS} #skills-installed-filters .filter-chip"
+CHIPS = f"{SETTINGS} #skills-installed-filters .filter-chip"
 INSTALLED_STRIP = "#skills-installed-filters"
 INSTALLED_CHROME = '.skills-search-chrome[data-chrome-pane="installed"]'
-BROWSE_CHIPS = f"{EXTENSIONS} [data-browse-categories] .filter-chip"
+BROWSE_CHIPS = f"{SETTINGS} [data-browse-categories] .filter-chip"
 AGENT_CHIPS = '#page-settings [data-settings-page="agents"] [data-agents-filter]'
 SIDEBAR = 426
 # Each chip's row, its words and number, the insets of its ink (the words' and the number's own text, not their boxes)
@@ -84,7 +84,7 @@ def route_configured_browse(page):
 
 
 def _installed(ui, width, height, *, language=None, touch=False, browse=False):
-    """Extensions › Skills through Settings' door, its five filters counted; answers the page and their measures. With
+    """Settings › Extensions › Skills, its five filters counted; answers the page and their measures. With
     `language` the install is in that language throughout (settings_browser_helpers.install_language); with `touch` a
     finger is the pointer; with `browse` Browse reads the fixture catalog and its sources."""
     page = ui["new_page"](viewport={"width": width, "height": height}, **({"has_touch": True} if touch else {}))
@@ -99,8 +99,9 @@ def _installed(ui, width, height, *, language=None, touch=False, browse=False):
     if language:
         wait_language(page, language)
     page.locator(HOME).wait_for(state="visible")
-    page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
-    page.locator(f'{EXTENSIONS} [data-extensions-open="installed"][aria-current="page"]').wait_for()
+    page.locator(f'{HOME} [data-settings-open="extensions"]').click()
+    page.locator(f'{SETTINGS} [data-extensions-open="extensions/skills"]').click()
+    page.locator(f'{SETTINGS} [data-settings-page="extensions/skills"]').wait_for()
     page.wait_for_function("(s) => [...document.querySelectorAll(s)].filter((c) => c.querySelector('.filter-count')?.textContent).length === 5",
                            arg=CHIPS)
     # The preferences read is independent of the listing. Wait for the saved column width to be applied;
@@ -111,7 +112,7 @@ def _installed(ui, width, height, *, language=None, touch=False, browse=False):
     rest(page)
     page.wait_for_function("""selector => {
         const chip = document.querySelector(`${selector}.active`);
-        const view = chip?.closest('.extensions-views');
+        const view = chip?.closest('[data-settings-page]');
         if (!view || view.hasAttribute('data-settings-arrive') || getComputedStyle(chip).visibility !== 'visible') {
             return false;
         }
@@ -236,8 +237,8 @@ def test_a_tap_just_past_a_filter_toward_the_next_line_chooses_that_filter(ui, s
         return
     page, _chips = _installed(ui, 1133, 744, touch=True, browse=True)
     _tap_across(page, CHIPS, f"filter-wrap-installed-{engine}-1133x744")
-    page.locator(f'{EXTENSIONS} [data-extensions-open="browse"]').click()
-    page.locator(f'{EXTENSIONS} .marketplace-card[data-item="ouroboros/weather"]').wait_for()
+    open_settings(page, "extensions/browse")
+    page.locator(f'{SETTINGS} .marketplace-card[data-item="ouroboros/weather"]').wait_for()
     _tap_across(page, BROWSE_CHIPS, f"filter-wrap-browse-{engine}-1133x744")
 
 

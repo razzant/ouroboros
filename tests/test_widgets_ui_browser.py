@@ -1233,7 +1233,7 @@ def test_ui_smoke_beautiful_context_reads_the_selected_attempt(
                 extensions = context.new_page()
                 extensions.set_default_timeout(15_000)
                 extensions.goto(f"{url}/#skills", wait_until="domcontentloaded", timeout=30_000)
-                extensions.locator('#page-skills [data-extensions-open="browse"]').click()
+                extensions.locator('#page-settings [data-extensions-open="extensions/browse"]').click()
                 hub = extensions.get_by_role("dialog", name="How should skills from the Ouroboros hub install?")
                 hub.get_by_role("button", name="Later").click()
                 expect(hub).to_have_count(0)
@@ -1668,7 +1668,8 @@ def test_ui_smoke_beautiful_context_reads_the_selected_attempt(
 
                 # Turned off with the switch on its Installed card, the card leaves the board that stays open ...
                 phase[0] = "disable"
-                extensions.locator('#page-skills [data-extensions-open="installed"]').click()
+                extensions.locator('#page-settings > .app-page-header [data-shell-back]').click()  # Browse lies over Extensions
+                extensions.locator('#page-settings [data-extensions-open="extensions/skills"]').click()
                 switch = extensions.locator(f'.skills-installed-card[data-skill="{skill}"] input.skills-toggle')
                 press = extensions.locator(f'.skills-installed-card[data-skill="{skill}"] label.ui-switch')
                 expect(switch).to_be_checked()

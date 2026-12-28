@@ -14,6 +14,7 @@ from tests._notice_churn import CHURN_WATCH
 from tests._phone_room_shared import VIEWPORT, history
 from tests._shell_navigation import CROWD, NEED, open_drawer, open_nav, open_project
 from tests.settings_browser_helpers import open_settings
+from tests.settings_section_helpers import open_extensions
 from tests.test_design_system_gate_browser import PROJECTS, rest, save_evidence, seed_page, settle
 from tests.test_update_toast_delivery_browser import RECORD, WRITE_RECORD
 from tests.ui_clipboard_sink import INSTALL, recorded
@@ -4281,13 +4282,16 @@ def test_one_standing_notice_follows_the_bar_in_front_and_covers_none_of_its_con
         main_bar.evaluate("(bar) => { bar.style.paddingTop = '40px'; }")
         stands('taller', bar('chat'))
         main_bar.evaluate("(bar) => { bar.style.paddingTop = ''; }")
-        # A wide window keeps Skills' search over its list. On a phone Settings' search heads its own list right under the
-        # bar, and Files' filter lies beside its folder's path.
-        under = {'skills': ['#page-skills .skills-search-chrome .ui-search'], 'settings': ['#page-settings .settings-search'],
+        # A wide window keeps the search of Settings' Skills page over its list. On a phone Settings' search heads its own
+        # list right under the bar, and Files' filter lies beside its folder's path.
+        under = {'skills': ['#page-settings .skills-search-chrome .ui-search'], 'settings': ['#page-settings .settings-search'],
                  'files': ['.files-band .ui-search'] if phone else []}
-        for place in ('dashboard', 'widgets', 'skills', 'settings', 'files'):
-            open_nav(page, place)
-            stands(place, bar(place), *under.get(place, []))
+        for place in ('dashboard', 'widgets', 'settings', 'skills', 'files'):
+            if place == 'skills':
+                open_extensions(page, 'extensions/skills')
+            else:
+                open_nav(page, place)
+            stands(place, bar('settings' if place == 'skills' else place), *under.get(place, []))
         _open_notes(page)
         # On a phone this notice ends above Save and Download: it stands under the bar, over the folder's path.
         actions = '#page-files .files-preview-actions'
@@ -4327,16 +4331,16 @@ def test_the_answer_to_a_skills_switch_leaves_the_first_card_its_controls(toast_
         'sha': '', 'supervisor_ready': True, 'active_chat_activities': [], 'projects': [], 'project_chat_ids': [],
         'github_token_configured': False}))
     page.route('**/api/skills/lifecycle-queue*', lambda route: route.fulfill(json={'events': []}))
-    name, facts, card = f'toast-over-skills-{toast_ui["engine"]}', {}, '#page-skills .skills-installed-card'
+    name, facts, card = f'toast-over-skills-{toast_ui["engine"]}', {}, '#page-settings .skills-installed-card'
     try:
-        open_nav(page, 'skills')
+        open_extensions(page, 'extensions/skills')
         with page.expect_response('**/api/skills/lifecycle-queue*'):
-            page.locator('#page-skills > .app-page-header button:visible', has_text='Refresh').first.click()
+            page.locator('#page-settings > .app-page-header button:visible', has_text='Refresh').first.click()
         page.locator(card).first.wait_for()
         _notice(page, 'gate_skill is off')
         rest(page)
         page.evaluate(FRAMES)
-        facts['search'] = page.evaluate(UNDER_BARS, ['#page-skills .skills-search-chrome .ui-search'])
+        facts['search'] = page.evaluate(UNDER_BARS, ['#page-settings .skills-search-chrome .ui-search'])
         facts['card'] = page.evaluate(UNDER_BARS, [card])
         facts['warning'] = (page.locator('#skills-status').text_content() or '').strip()
         setup_browser.capture(page, name)

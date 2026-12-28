@@ -575,17 +575,18 @@ def test_skills_tabs_and_bottom_edge_menu(skills_browser, browser_name, width):
             for index in range(6)
         ], sources=CONFIRMED_SOURCES)
         page.goto(URL, wait_until="networkidle")
-        # The views are pages of Extensions, never tabs: one is chosen from the list (its row is the current page
-        # beside the list), and a press of another row shows that view in the same column.
-        row = page.locator('#page-skills [data-extensions-open="browse"]')
+        # The views are pages of Settings, never tabs: each stands over Extensions, whose row is the current one beside the
+        # list. That row leads from a view back to Extensions, and a row there shows another view in the same column.
+        row = page.locator('#page-settings [data-settings-open="extensions"]')
         if row.is_visible():  # two panes: the list stands beside the page
             row.click()
+            page.locator('#page-settings [data-extensions-open="extensions/browse"]').click()
             assert row.get_attribute("aria-current") == "page"
         else:
             open_view(page, 'browse')
         assert page.locator('#skills-pane-browse').is_visible()
         assert page.locator('#skills-pane-installed').is_hidden()
-        assert page.locator('#page-skills [role="tab"]').count() == 0
+        assert page.locator('#page-settings .settings-live-page [role="tab"]').count() == 0
         open_view(page, 'installed')
         page.wait_for_function("() => !document.querySelector('#skills-refresh').disabled")
 

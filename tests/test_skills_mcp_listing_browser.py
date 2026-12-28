@@ -152,7 +152,7 @@ def test_pending_listing_stops_when_not_visible(listing_page, leave):
     page, skills = view.page, view.skills
     posts = list(skills.posts)
     if leave == "page":
-        # This document mounts only Extensions. A widget card gives it a real control that leaves
+        # This document mounts only Settings. A widget card gives it a real control that leaves
         # the section through showPage while the original skill's Connect is still listing.
         listing = skills.answers["/api/extensions"]
 
@@ -170,7 +170,7 @@ def test_pending_listing_stops_when_not_visible(listing_page, leave):
         assert "configured · listing its tools" in view.card.inner_text()
         button.click()
         assert page.evaluate("window.shownPage") == "widgets"
-        assert page.locator("#page-skills").is_hidden()
+        assert page.locator("#page-settings").is_hidden()
     elif leave == "document":
         page.evaluate("""() => {
             Object.defineProperty(document, 'hidden', {configurable:true, value:true});

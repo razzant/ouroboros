@@ -239,12 +239,12 @@ def test_on_a_phone_a_servers_switch_after_its_sign_in_ends_the_row(both_engines
     line's start (#4373 item 10: one control at the row's end), in either reading direction, as an install's language
     sets it."""
     page, _server = _page(both_engines_ui, 390, 844, language=LANGUAGES[direction])
-    page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
-    page.locator('#page-skills [data-extensions-open="tools"]').click()
+    page.locator(f'{HOME} [data-settings-open="extensions"]').click()
+    page.locator('#page-settings [data-extensions-open="tools"]').click()
     level = _settled(page, "tools")
     level.locator('[data-entry-id="journalbox"] [data-entry-sign-in]').wait_for(state="visible")
     # Playwright considers a level visible even at opacity zero, before its entrance starts moving it.
-    level = page.locator('#page-skills [data-settings-page="tools"]:not([data-settings-arrive])')
+    level = page.locator('#page-settings [data-settings-page="tools"]:not([data-settings-arrive])')
     level.wait_for(state="visible")
     ends = level.evaluate(ENDS)
     end, start = (0, 1) if ends["rtl"] else (1, 0)  # a side's x: left is [0], right is [1]
@@ -258,9 +258,9 @@ def test_on_a_phone_a_servers_switch_after_its_sign_in_ends_the_row(both_engines
 @pytest.mark.parametrize("width,height", SIZES)
 def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refused(subscription_ui, width, height):
     page, server = _page(subscription_ui, width, height)
-    # MCP servers is a page of Extensions: Settings' one door leads there, and the list's row opens it.
-    page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
-    page.locator('#page-skills [data-extensions-open="tools"]').click()
+    # MCP servers is a page of Extensions, itself a page of Settings: the list's row opens that, and its row this.
+    page.locator(f'{HOME} [data-settings-open="extensions"]').click()
+    page.locator('#page-settings [data-extensions-open="tools"]').click()
     level = _settled(page, "tools")
     journalbox = level.locator('[data-entry-id="journalbox"]')
     journalbox.wait_for(state="visible")
@@ -286,7 +286,7 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
     # Another device changed the list meanwhile: the write is refused, said, and the list shows what the server holds.
     server.stale_next = True
     level.locator('[data-entry-id="github"] .ui-switch').click()
-    page.wait_for_function("() => /Changed on another device/.test(document.querySelector('#page-skills [data-entry-result]')?.textContent || '')")
+    page.wait_for_function("() => /Changed on another device/.test(document.querySelector('#page-settings [data-entry-result]')?.textContent || '')")
     assert len(server.writes()) == 2, "one attempt, never a silent retry"
     assert level.locator('[data-entry-id="github"] [data-entry-switch]').is_checked(), "its own switch is back at the stored value"
     assert not level.locator('[data-entry-id="journalbox"] [data-entry-switch]').is_checked(), "the other device's change is shown"
@@ -294,7 +294,7 @@ def test_tools_from_the_home_a_switch_writes_one_entry_and_a_stale_list_is_refus
     # The client's switch is a plain row that acts at once; the fold holds the two waits.
     assert commit_row_quiet(page, "MCP_ENABLED") == ""
     assert server.writes()[-1] == {"MCP_ENABLED": False}
-    page.wait_for_function("() => /All MCP servers are off/.test(document.querySelector('#page-skills [data-mcp-global]')?.textContent || '')")
+    page.wait_for_function("() => /All MCP servers are off/.test(document.querySelector('#page-settings [data-mcp-global]')?.textContent || '')")
     level.locator("details[data-settings-fold] > summary").click()
     assert commit_row(page, "MCP_TOOL_TIMEOUT_SEC", 90).startswith("Saved · was 60")
     page.close()
@@ -349,7 +349,7 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     name.fill("GitHub (work)")
     # A status read lands while the form holds typed text: the text stays, and so does the caret.
     page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'tools/github' } }))")
-    page.wait_for_function("() => document.querySelector('#page-skills [data-mcp-field=name]').value === 'GitHub (work)'")
+    page.wait_for_function("() => document.querySelector('#page-settings [data-mcp-field=name]').value === 'GitHub (work)'")
     assert editor.locator("[data-editor-discard]").is_visible()
     assert press_editor_save(page) == "Saved"
     [written] = server.writes()
@@ -361,10 +361,10 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     editor = settings_page(page, "tools/github")
     editor.locator('[data-mcp-field="transport"]').select_option("stdio")
     editor.locator("[data-editor-save]").click()
-    page.wait_for_function("() => /not used by Local process/.test(document.querySelector('#page-skills [data-editor-result]')?.textContent || '')")
+    page.wait_for_function("() => /not used by Local process/.test(document.querySelector('#page-settings [data-editor-result]')?.textContent || '')")
     assert len(server.writes()) == 1
     editor.locator("[data-editor-discard]").click()
-    page.wait_for_function("() => document.querySelector('#page-skills [data-mcp-field=transport]').value === 'streamable_http'")
+    page.wait_for_function("() => document.querySelector('#page-settings [data-mcp-field=transport]').value === 'streamable_http'")
     # Remove asks first; declining keeps the server, accepting removes it and returns to the list.
     editor.locator("[data-editor-remove]").click()
     dialog = page.locator(".confirm-dialog-backdrop")
@@ -376,7 +376,7 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     editor.locator("[data-editor-remove]").click()
     dialog.wait_for(state="visible")
     dialog.get_by_role("button", name="Remove").click()
-    page.wait_for_function("() => /Removed GitHub/.test(document.querySelector('#page-skills [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
+    page.wait_for_function("() => /Removed GitHub/.test(document.querySelector('#page-settings [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
     assert top_path(page) == "tools"
     assert [entry["id"] for entry in server.writes()[-1]["MCP_SERVERS"]] == ["journalbox", "browser"]
     # Add opens an unsaved server; its Save appends it, off, and the list says so.
@@ -385,7 +385,7 @@ def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_fi
     new.locator('[data-mcp-field="name"]').fill("Docs")
     new.locator('[data-mcp-field="url"]').fill("https://docs.example.com/mcp")
     new.locator("[data-editor-save]").click()
-    page.wait_for_function("() => /Added Docs/.test(document.querySelector('#page-skills [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
+    page.wait_for_function("() => /Added Docs/.test(document.querySelector('#page-settings [data-settings-page=tools] [data-entry-result]')?.textContent || '')")
     assert [(entry["id"], entry["enabled"]) for entry in server.writes()[-1]["MCP_SERVERS"]] == [("journalbox", True), ("browser", False), ("docs", False)]
     page.close()
 
@@ -679,7 +679,7 @@ def test_models_from_search_a_role_saves_through_its_writer_and_the_context_door
     # of the home's reads is the catalogue.
     show_card(page)
     page.evaluate(_RECORD_CATALOGUE_READERS)
-    show_page(page, "skills")
+    show_page(page, "widgets")
     subscription_ui["reads"].clear()
     show_page(page, "settings")
     for _ in range(200):  # its storage read, one of the answers it reads each time, has reached the server

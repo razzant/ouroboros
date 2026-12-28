@@ -18,8 +18,9 @@ from tests._subscription_browser_shared import (
     capture_window_themes,
     subscription_ui as subscription_ui,
 )
+from tests._shell_navigation import close_place
 from tests.settings_browser_helpers import open_settings, settings_page
-from tests.settings_section_helpers import header_back, show_card, show_page
+from tests.settings_section_helpers import show_card, show_page
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
 
 pytestmark = pytest.mark.ui_browser
@@ -236,7 +237,7 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
 
     main = page.locator("#page-chat")
     begin = '[data-mcp-sign-in-action="begin"]'
-    page_title = "#page-skills.active [data-extensions-lead-name]"
+    page_title = "#page-settings.active [data-settings-lead-name]"
     editor = settings_page(page, "tools/notes")
     retry = editor.locator("[data-mcp-status-retry]")
     to_list = editor.locator("[data-mcp-to-list]")
@@ -257,10 +258,8 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
         ):
             press(door(server_id))
 
-    def back():
-        control = header_back(page)
-        expect(control).to_have_attribute("aria-label", "Back to Main")
-        press(control)
+    def back():  # a place opened from a room lies in the window over it: closing that is the way back
+        close_place(page)
         expect(main).to_be_visible()
 
     expect(main.locator(".chat-links-title")).to_have_text([row["title"] for row in messages])
@@ -407,7 +406,7 @@ def test_main_opens_current_mcp_connection_without_starting_transport(recovery_u
     # Check the landing before any further press can scroll for us, even if we left midway through a previous visit.
     expect(issue).to_be_in_viewport(ratio=1)
     expect(retry).to_be_in_viewport(ratio=1)
-    expect(page.locator(f"#page-skills.active {begin}:visible")).to_have_count(0)
+    expect(page.locator(f"#page-settings.active {begin}:visible")).to_have_count(0)
     capture(page, f"mcp-recovery-{engine}-status-unavailable")
 
     # It was removed after the message and while status could not be read. The new list includes
@@ -519,7 +518,7 @@ def test_a_real_server_that_stopped_and_came_back_is_mended_from_the_card_and_it
             expect(note).to_have_text("1 tool")
             expect(button).to_have_count(0)
             capture(page, "mcp-real-server-again")
-            show_page(page, "skills")
+            show_page(page, "widgets")
             show_page(page, "settings")
             expect(row).to_have_count(0)
 

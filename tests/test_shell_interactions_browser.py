@@ -18,6 +18,7 @@ from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_room_shared import shot, tap_center, telegram_page
 from tests._shell_navigation import PROJECTS, open_drawer, open_nav, open_project, rest, settle
 from tests.settings_browser_helpers import open_settings
+from tests.settings_section_helpers import open_extensions
 from tests.test_design_system_gate_browser import save_evidence, seed_page, sidebar_metrics
 from tests._work_projection_shared import work_fields
 from tests._shared import answer_projects
@@ -368,20 +369,20 @@ def test_the_saved_archive_shows_telegrams_back_over_main(shell_ui, tmp_path):
 
 
 def test_a_skills_sheet_shows_telegrams_back_and_one_back_closes_the_sheet_alone(shell_ui, tmp_path):
-    """Extensions opened by its address, in the window of a place, which is a layer itself. On a phone the skills are a level
-    over the section's list besides: Back takes the sheet, the next one the level, the last one the window, and only then
-    does Telegram's Close return."""
+    """Extensions opened by its old address, a page of Settings in the window of a place, which is a layer itself; Skills is
+    a level over it, and in one column Extensions is one over the list besides. Back takes the sheet, each next one a level,
+    the last one the window, and only then does Telegram's Close return."""
     engine = shell_ui['engine']
-    title = '#page-skills .skills-card[data-skill="gate_skill"] .skills-card-name'
+    title = '#page-settings .skills-card[data-skill="gate_skill"] .skills-card-name'
     seen, under, left = {}, {}, {}
     try:
         for layout, size in (('tablet', telegram_windows.TABLET), ('phone', telegram_windows.PHONE)):
             page = telegram_room(shell_ui, size)
             page.goto(shell_ui['url'] + '/#skills')
-            page.locator('#page-skills [data-extensions-rail]').wait_for(state='visible')
+            row = page.locator('#page-settings [data-extensions-open="extensions/skills"]')
+            row.wait_for(state='visible')
             fullscreen_at_rest(page)
-            if layout == 'phone':
-                page.locator('#page-skills [data-extensions-open="installed"]').click()
+            row.click()
             door = page.locator(title)
             door.wait_for(state='visible')
             rest(page)
@@ -397,7 +398,7 @@ def test_a_skills_sheet_shows_telegrams_back_and_one_back_closes_the_sheet_alone
             page.close()
     finally:
         evidence(tmp_path, f'telegram-skill-{engine}', {'under': under, 'seen': seen, 'left': left})
-    assert under['tablet'] == ['place'] and under['phone'][0] == 'place' and len(under['phone']) == 2, under
+    assert [(layers[0], len(layers)) for layers in (under['tablet'], under['phone'])] == [('place', 2), ('place', 3)], under
     for layout in ('tablet', 'phone'):
         telegram_windows.check(seen[layout], under[layout])
         assert left[layout]['telegram'] == 'close' and left[layout]['layers'] == [] and left[layout]['place'] == '', left
@@ -829,7 +830,10 @@ def test_the_desktop_title_band_over_a_page_moves_the_window(shell_ui, tmp_path,
     try:
         boot(page, shell_ui)
         page.evaluate("window.__ouroWindowChrome({doc: performance.timeOrigin, top: 52, start: 78})")
-        open_nav(page, page_name)
+        if page_name == 'skills':  # a page of Settings with commands of its own at the head's end
+            open_extensions(page, 'extensions/skills')
+        else:
+            open_nav(page, page_name)
         settle(page)
         if page_name == 'dashboard':  # it opens on Activity; Logs' filters and Clear are the head's fullest case
             page.locator('[data-dashboard-tab="logs"]').click()
@@ -846,7 +850,8 @@ def test_the_desktop_title_band_over_a_page_moves_the_window(shell_ui, tmp_path,
         page.mouse.dblclick(**band['empty'])
         assert page.evaluate('window.__chromeMessages.map(m => m.type)') == ['drag', 'double-click']
         page.wait_for_timeout(300)
-        assert page.evaluate('document.documentElement.dataset.placeOpen') == page_name, 'the band drags the app and closes nothing'
+        assert page.evaluate('document.documentElement.dataset.placeOpen') == ('settings' if page_name == 'skills' else page_name), \
+            'the band drags the app and closes nothing'
         # Controls keep their normal behaviour and never send a native-window request.
         page.evaluate('window.__chromeMessages.length = 0')
         if page_name == 'files':

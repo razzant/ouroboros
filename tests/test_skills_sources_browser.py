@@ -114,7 +114,7 @@ def test_addressed_installed_card_opens_through_search_and_filter(skills_browser
 
 
 @pytest.mark.parametrize("width", [390, 1280])
-def test_skills_count_follows_the_visible_extensions_list(skills_browser, width):
+def test_skills_count_follows_the_visible_list(skills_browser, width):
     from playwright.sync_api import expect
 
     browser = skills_browser.chromium.launch(headless=True)
@@ -124,7 +124,9 @@ def test_skills_count_follows_the_visible_extensions_list(skills_browser, width)
         skills.answers["/api/ui/contributions"] = {}
         page.goto(URL + "?host_modules", wait_until="networkidle")
         _tab(page, "tools")
-        answer = page.locator('[data-extensions-open="installed"] [data-extensions-answer]')
+        # Beside a page the list of Settings says it; one column says it in the rows of Extensions, once they are on screen.
+        answer, words = ((page.locator('[data-settings-open="extensions"] [data-settings-answer]'), "{} skills") if width == 1280
+                         else (page.locator('[data-extensions-open="extensions/skills"] [data-extensions-answer]'), "{} installed"))
         rows = [{"name": name, "enabled": False} for name in ("notes", "calendar")]
         skills.set_skills(rows)
         reads = skills.requests.count(("GET", "/api/extensions"))
@@ -133,13 +135,13 @@ def test_skills_count_follows_the_visible_extensions_list(skills_browser, width)
             expect(answer).to_be_hidden()
             page.wait_for_timeout(450)  # beyond the coalesced lifecycle notification
             assert skills.requests.count(("GET", "/api/extensions")) == reads
-            page.evaluate("() => window.skillsView.open("")")
-        expect(answer).to_contain_text("2 installed")
+            open_view(page, "extensions")
+        expect(answer).to_contain_text(words.format(2))
         assert skills.requests.count(("GET", "/api/extensions")) == reads + 1
         page.evaluate(TAB_HIDDEN, True)
         skills.set_skills([*rows, {"name": "index", "enabled": False}])
         page.evaluate(TAB_HIDDEN, False)
-        expect(answer).to_contain_text("3 installed")
+        expect(answer).to_contain_text(words.format(3))
     finally:
         skills.close(browser)
 
@@ -378,14 +380,14 @@ def test_browse_words_hold_when_the_source_list_answers_late_with_another_settin
         assert detail in sheet.inner_text()
         install = sheet.locator('[data-sheet-action="install"]')
         install.focus()
-        # The late list: the same source, now set to install without review, and one source fewer (the rail's count
-        # says the list arrived). An Install pressed now would go without review; no sentence here says otherwise.
+        # The late list: the same source, now set to install without review, and one source fewer (the count in the row
+        # of Extensions says the list arrived). An Install pressed now would go without review; no sentence here says otherwise.
         late = _sources()
         late["sources"] = [row for row in late["sources"] if row["id"] != "my-folder"]
         next(row for row in late["sources"] if row["id"] == "ouroboros-community")["trust"] = "trusted"
         skills.hold.clear()
         skills.release("/api/skill-sources", late)
-        expect(page.locator('[data-extensions-open="sources"] [data-extensions-answer]')).to_contain_text("4 connected")
+        expect(page.locator('[data-extensions-open="extensions/sources"] [data-extensions-answer]')).to_contain_text("4 connected")
         assert said in card.inner_text(), "the shown entry keeps its own conditional sentence"
         assert detail in sheet.inner_text()
         assert install.evaluate("element => element === document.activeElement"), "the open detail keeps the keyboard"
@@ -669,7 +671,7 @@ def test_clawhub_chosen_alone_shows_its_popular_page_and_pages_on(skills_browser
         # Show more appends the next page by its cursor, keeps the place and hands the keyboard on; a repeat is one card.
         assert more.inner_text() == "Show more"
         more.focus()
-        scroller = "document.querySelector('.skills-scroll')"
+        scroller = "document.querySelector('.skills-scroll:has(#skills-pane-browse)')"
         page.evaluate(f"{scroller}.scrollTop = {scroller}.scrollHeight")
         before = page.evaluate(f"{scroller}.scrollTop")
         more.press("Enter")
@@ -750,7 +752,7 @@ def test_show_more_keeps_the_reader_in_place_in_an_overflowing_shell(skills_brow
         _LongClawHub(skills)
         _choose_clawhub(page)
         _card(page, "clawhub/skill-23").wait_for()
-        scroller = "document.querySelector('.skills-scroll')"
+        scroller = "document.querySelector('.skills-scroll:has(#skills-pane-browse)')"
         page.wait_for_function(f"{scroller}.scrollHeight > {scroller}.clientHeight + 400")
         more = page.locator('[data-browse-action="browse_more"]')
         more.focus()
@@ -1006,7 +1008,7 @@ def test_the_detail_sheet_reads_the_entry_and_returns_focus(skills_browser, brow
 
         # A press that leaves focus on the page's own region, as WebKit on macOS does with a pressed button: the
         # browser's own close hands focus back to that region, and the sheet still returns it to the pressed name.
-        page.locator("[data-extensions-views]").focus()
+        page.locator('[data-settings-page="extensions/browse"]').focus()
         name.evaluate("element => element.click()")
         sheet.locator(".skills-sheet-about").wait_for()
         assert page.evaluate("() => document.activeElement.closest('.skills-detail-sheet') !== null")

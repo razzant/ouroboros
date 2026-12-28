@@ -145,8 +145,8 @@ def test_skills_is_real_owner_surface_for_page_module_fault_and_hold(skills_brow
             page.evaluate("async () => (await import('/static/modules/contributions.js')).getContributions().refresh()")
             page.wait_for_function("document.querySelector('#skills-page-modules').hidden")
             home.locator('[data-needs="page-module"]').wait_for(state="detached", timeout=5_000)
-            assert "needs you" not in home.locator('[data-settings-open="page:skills"] [data-settings-answer]').inner_text()
-            assert home.locator('[data-settings-open="page:skills"] .settings-door-mark').get_attribute("data-hue") != "owner"
+            assert "needs you" not in home.locator('[data-settings-open="extensions"] [data-settings-answer]').inner_text()
+            assert home.locator('[data-settings-open="extensions"] .settings-door-mark').get_attribute("data-hue") != "owner"
             page.evaluate("() => { window.homeUnderTest.dispose(); document.getElementById('home-under-test').remove(); }")
         else:
             # Extensions opens Browse and Skills as pages of its list (#3921), at every width.
@@ -230,9 +230,9 @@ def test_facts_reach_skills_and_the_settings_home_already_on_screen(skills_brows
         entry = home.locator('[data-needs="page-module"][data-need-id="demo:host@r1"]')
         entry.wait_for()
         assert "Demo module (Demo) stopped working" in entry.inner_text()
-        answer = home.locator('[data-settings-open="page:skills"] [data-settings-answer]')
+        answer = home.locator('[data-settings-open="extensions"] [data-settings-answer]')
         assert answer.inner_text().strip().endswith("1 needs you")
-        assert home.locator('[data-settings-open="page:skills"] .settings-door-mark').get_attribute("data-hue") == "owner"
+        assert home.locator('[data-settings-open="extensions"] .settings-door-mark').get_attribute("data-hue") == "owner"
         assert home.locator('[data-being-count]').inner_text().strip() == "One thing needs you"
 
         # Settings' Open, by keyboard, lands on the affected skill's own card on Skills: the focus is on that card.

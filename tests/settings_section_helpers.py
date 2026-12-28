@@ -7,7 +7,7 @@ beside a page that is always open, and the card is the pane the list's Ouroboros
 the way the owner does in each layout."""
 from __future__ import annotations
 
-from tests._shell_navigation import close_place
+from tests._shell_navigation import close_place, rest
 
 SETTINGS = "#page-settings"
 HEADER_BACK = f"{SETTINGS} > .app-page-header [data-shell-back]"
@@ -17,22 +17,19 @@ TWO_PANES = """async () => (await import('/static/modules/layout.js'))
     .sectionHoldsTwoPanes(document.getElementById('page-settings'))"""
 
 
-# Extensions (extensions.js) opens its pages with the same levels: its header holds the same name and one Back.
-EXTENSIONS_BACK = "#page-skills > .app-page-header [data-shell-back]"
-EXTENSIONS_NAME = "#page-skills [data-extensions-lead-name]"
-# Extensions has no place in the sidebar's rail (owner 24.11, «как задумано»): Settings › Connections holds its door.
-EXTENSIONS_DOOR = f'{SETTINGS} [data-settings-open="page:skills"]'
+# Extensions is a page of Settings (extensions.js): the list's row opens it, and its rows open the pages over it, each by
+# its address (`extensions/skills`, `extensions/browse`, `extensions/sources`, `tools`).
+EXTENSIONS_ROW = f'{SETTINGS} [data-settings-open="extensions"]'
+
+
+def extensions_page(page, path: str = "extensions"):
+    """The locator of the page `path`: Extensions itself, or one its rows open."""
+    return page.locator(f'{SETTINGS} [data-settings-page="{path}"]')
 
 
 def press_nav(page, name: str) -> None:
     """Press the sidebar row of `name` in place, as a script click (a phone's closed drawer needs no opening). An open place
-    lies over the sidebar and is closed first; that alone is the way back to Main it was opened over. Extensions has no row
-    (owner 24.11): Settings' row, then its door in Settings' list, pressed the same way."""
-    if name == 'skills':
-        press_nav(page, 'settings')
-        page.wait_for_function("() => document.getElementById('page-settings')?.classList.contains('active')")
-        page.locator(EXTENSIONS_DOOR).first.evaluate('row => row.click()')
-        return
+    lies over the sidebar and is closed first; that alone is the way back to Main it was opened over."""
     covered = page.locator('html').get_attribute('data-place-open')
     close_place(page)
     if name == 'chat' and covered and not page.locator('body.project-panel-open').count():
@@ -40,35 +37,53 @@ def press_nav(page, name: str) -> None:
     page.locator(f'#primary-sidebar [data-nav-page="{name}"]').first.evaluate('row => row.click()')
 
 
-def open_extensions(page, *, timeout: float = 10_000):
-    """Open Extensions as the owner does: Settings from the rail (in the drawer where the shell is one column), the
-    list back in view where one column shows a page, then Settings' door to Extensions. Returns its page."""
+def press_extensions(page, path: str = "") -> None:
+    """Settings' icon, the Extensions row of its list, then its row `path`, each pressed in place as ``press_nav`` does."""
+    press_nav(page, 'settings')
+    page.wait_for_function("() => document.getElementById('page-settings')?.classList.contains('active')")
+    page.locator(EXTENSIONS_ROW).first.evaluate('row => row.click()')
+    if path:
+        page.locator(f'{SETTINGS} [data-extensions-open="{path}"]').evaluate('row => row.click()')
+
+
+def open_extensions(page, path: str = "", *, timeout: float = 10_000):
+    """Open Extensions as the owner does: Settings from the rail (in the drawer where the shell is one column), the list
+    back in view where one column shows a page, its Extensions row; then the row `path` of that page. Returns the page
+    opened."""
+    close_place(page)
     toggle = page.locator('[data-mobile-nav-toggle]:visible').first
     if toggle.count() and toggle.get_attribute('aria-expanded') != 'true':
         toggle.click()
     page.locator('#primary-sidebar [data-nav-page="settings"]').click(timeout=timeout)
     page.locator(SETTINGS).wait_for(state='visible', timeout=timeout)
-    door = page.locator(EXTENSIONS_DOOR).first
+    row = page.locator(EXTENSIONS_ROW).first
     for _ in range(4):
-        if door.is_visible():
+        if row.is_visible():
             break
         back = page.locator(f'{HEADER_BACK}:visible').first
-        if not back.count():
+        if page.locator('html').get_attribute('data-telegram-back') == 'back':
+            page.evaluate('Telegram.WebApp.BackButton.callback()')
+            rest(page)
+        elif back.count():
+            back.click()
+        else:
             break
-        back.click()
-    door.click(timeout=timeout)
-    page.locator('#page-skills').wait_for(state='visible', timeout=timeout)
-    return page.locator('#page-skills')
+    row.click(timeout=timeout)
+    extensions_page(page).wait_for(state='visible', timeout=timeout)
+    if path:
+        page.locator(f'{SETTINGS} [data-extensions-open="{path}"]').click(timeout=timeout)
+        extensions_page(page, path).wait_for(state='visible', timeout=timeout)
+    return extensions_page(page, path or "extensions")
 
 
 def header_back(page):
-    """The shown section's Back: Settings', or Extensions' where a page of Extensions is shown."""
-    return page.locator(f"{SETTINGS}.active > .app-page-header [data-shell-back], #page-skills.active > .app-page-header [data-shell-back]")
+    """The section's Back."""
+    return page.locator(HEADER_BACK)
 
 
 def lead_name(page) -> str:
-    """The open page's name in the shown section's header ('' over the list or Ouroboros's pane)."""
-    return page.locator(f"{SETTINGS}.active [data-settings-lead-name], #page-skills.active [data-extensions-lead-name]").inner_text().strip()
+    """The open page's name in the section's header ('' over the list or Ouroboros's pane)."""
+    return page.locator(LEAD_NAME).inner_text().strip()
 
 
 def two_panes(page) -> bool:

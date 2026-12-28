@@ -117,20 +117,12 @@ def test_a_repaint_keeps_every_scrolled_box_where_the_owner_left_it(gate_ui, tmp
         for name in nav_pages(page):
             open_nav(page, name)
             if name == 'settings':
-                walk_settings(page, lambda view: check(page, f'settings/{view}', facts, failures),
-                              skill='gate_skill', settle=lambda: rest(page))
-                continue
-            if name == 'skills':
-                # Extensions' pages are its list's rows (one column: opened from the list, which Back returns to).
-                for row in page.locator('#page-skills [data-extensions-open]').all():
-                    if not row.is_visible():
-                        page.locator('#page-skills [data-shell-back]').click()
-                        rest(page)
-                    row.click()
-                    if row.get_attribute('data-extensions-open') == 'installed':
+                def look(view):
+                    if view == 'extensions/skills':
                         page.wait_for_selector('.skills-card')
-                    rest(page)
-                    check(page, f"skills/{row.get_attribute('data-extensions-open')}", facts, failures)
+                        rest(page)
+                    check(page, f'settings/{view}', facts, failures)
+                assert 'extensions/browse' in walk_settings(page, look, skill='gate_skill', settle=lambda: rest(page))
                 continue
             if name == 'widgets':
                 page.wait_for_selector('.widgets-card')
