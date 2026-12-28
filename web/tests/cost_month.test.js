@@ -196,7 +196,9 @@ test('a sum that is none is refused where it was typed: `40k` and `+500` stand i
 test('Remove the monthly limit gives today\'s page back at once, at the limit\'s row where Undo stands; a new sum opens the month', async (t) => {
     const page = await costs(t);
     await page.press(page.now(MONTH));
+    page.now(MONTH).focus = () => { page.document.activeElement = page.document.body; };  // an engine that lets the focus go here
     await page.press(page.at('[data-setting-no-limit]'));
+    delete page.now(MONTH).focus;
     assert.deepEqual(page.server.posts, [{ [MONTH]: 'unlimited' }]);
     assert.deepEqual([page.handle.hasLevels(), page.full.hidden, page.calendar.hidden], [false, false, true]);
     const field = page.mount.querySelector(`#setting-${MONTH}`), button = page.mount.querySelector('[data-costs-set-month]');

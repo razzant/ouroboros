@@ -198,7 +198,7 @@ const readView = async (query, signal) => (await apiFetch(`/api/cost-breakdown?$
 
 /**
  * Draws the page into `host` (one level of costs.js). `onFull(opener)` opens Full breakdown. Answers `{ paint, show, leave,
- * paintLimits, focusLimit, destroy }`: `paint(word)` takes the state's month (`facts`) and Consciousness (`snapshot`, `room`)
+ * paintLimits, focusLimit, lifted, destroy }`: `paint(word)` takes the state's month (`facts`) and Consciousness (`snapshot`, `room`)
  * and says the page again; `show({ again })` reads the days that are not known yet, or anew; `leave()` ends what is out,
  * closes the sheet and the fields and comes back to the running month.
  */
@@ -411,6 +411,7 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
     function leave() {
         limits.leave();
         refused.clear();
+        lifting = false;
         [monthNode, mindNode].forEach((node) => turnField(node, false));
         out?.control.abort();
         out = null;
@@ -418,6 +419,7 @@ export function mountCostMonth(host, { onFull = () => {}, read = readView } = {}
         chosen = '';
     }
     paint();
-    return { paint, show, leave, paintLimits: limits.paint, focusLimit: () => pieces(monthNode).now.focus({ preventScroll: true }),
+    // `lifted`: Remove was the last thing done here; an engine may have let the focus go with its field by then.
+    return { paint, show, leave, lifted: () => lifting, paintLimits: limits.paint, focusLimit: () => pieces(monthNode).now.focus({ preventScroll: true }),
         destroy() { leave(); limits.dispose(); } };
 }

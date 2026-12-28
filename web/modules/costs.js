@@ -731,12 +731,13 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     }
     const setMonth = page.querySelector('[data-costs-set-month]');
     setMonth.addEventListener('click', () => toMonthRow({ reveal: true }));
+    const nowhere = () => !document.activeElement || document.activeElement === document.body;
     /** The monthly limit's own row in the limits card, where its first sum is typed and a removed one is brought back. */
     function toMonthRow({ reveal = false } = {}) {
         const field = budgetCard.querySelector(`#setting-${MONTH_KEY}`);
         if (reveal || field.getClientRects().length) field.closest('[data-setting-row]').scrollIntoView?.({ block: 'center' });
         // The row is held while its own save is out: the keyboard comes when it can stand there, unless it has gone elsewhere.
-        const stand = () => { const at = document.activeElement; if (!at || at === document.body) field.focus({ preventScroll: true }); };
+        const stand = () => { if (nowhere() || monthView.contains(document.activeElement)) field.focus({ preventScroll: true }); };
         field.focus({ preventScroll: true });
         void inTurn(MONTH_KEY, stand);
     }
@@ -746,7 +747,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const full = fullShown(), said = `${hasLevels()}:${level}`;
         page.dataset.costsLevel = level;
         if (fullView.hidden === full || monthView.hidden !== full) {
-            const at = document.activeElement, lost = Boolean(at) && (full ? monthView : fullView).contains(at);
+            const lost = (full ? monthView : fullView).contains(document.activeElement) || (full && calendar.lifted() && nowhere());
             fullView.hidden = !full;
             monthView.hidden = full;
             if (full) calendar.leave(); else leaveFull();
