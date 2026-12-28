@@ -57,7 +57,7 @@ def test_the_folder_of_a_killed_run_goes_a_day_later_and_a_living_ones_stays(tmp
         kill_survivors([int(started.read_text(encoding="utf-8"))])
     finally:
         if run.poll() is None:
-            run.kill()
+            run.terminate()  # its whole tree: killed alone it would leave stage two at work
             run.communicate()
     assert custody.sweep([tmp_path]) == custody.sweep([tmp_path]) == [] and root.is_dir()  # today somebody may look into it
     assert custody.sweep([tmp_path], grace_sec=0) == [root] and not root.exists()
