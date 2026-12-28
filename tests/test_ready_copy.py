@@ -6,6 +6,7 @@ but one a plain copy takes the place of ``clonefile(2)``, so they run wherever G
 """
 from __future__ import annotations
 
+import importlib
 import itertools
 import json
 import os
@@ -328,9 +329,26 @@ def test_where_a_ready_copy_may_not_serve_nothing_is_written_and_git_writes_ever
     git(stand.repo, "commit", "-qm", "no submodule")
     refused("a sparse checkout", stand.control())
     git(stand.repo, "sparse-checkout", "disable")
+    blob = git(stand.repo, "hash-object", "-w", "top.txt")
+    git(stand.repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},pkg/SAME.txt")
+    git(stand.repo, "commit", "-qm", "two names for one file")
+    refused("names that differ by letter case alone", stand.control())
     git(stand.repo, "rm", "-rq", "--cached", "pkg", "Docs")
     git(stand.repo, "commit", "-qm", "no folder")
     refused("no folder", stand.control())
+
+
+def test_a_work_tree_the_repository_names_is_never_ours_to_write_or_clean(stand):
+    """``extensions.worktreeConfig`` set by hand beside a ``core.worktree``, which every submodule's repository has, leads
+    each linked checkout's Git to that folder: a person's own, or the repository's Git folder itself."""
+    control, theirs, path = stand.control(), stand.folder / "theirs", stand.new()
+    (theirs / "notes").mkdir(parents=True)
+    (theirs / "notes" / "mine.txt").write_bytes(b"not in Git\n")
+    with (stand.repo / ".git" / "config").open("ab") as config:
+        config.write(f"[core]\n\tworktree = {theirs.as_posix()}\n[extensions]\n\tworktreeConfig = true\n".encode())
+    assert git(path, "rev-parse", "--show-toplevel") == theirs.as_posix(), "this is where Git goes by itself"
+    assert ready_copy.start_from_ready(path) is True and held(path) == control
+    assert [entry.name for entry in theirs.rglob("*")] == ["notes", "mine.txt"]
 
 
 # ---- a write or a clone that did not end well --------------------------------------------------------------------
@@ -469,7 +487,7 @@ def test_a_stop_ends_the_git_that_writes_the_ready_copy(stand, slow_git):  # noq
     with pytest.raises(CommandStopped) as ended:
         rc.prepare_seat_area(stand.data, "task", "op-1", source, watch=CopyWatch(control=lambda: stop[0] if stop else ""))
     thread.join(WAIT)
-    assert ended.value.tree_ended is True and "--work-tree=" in " ".join(ended.value.cmd) and time.monotonic() - began < 20
+    assert ended.value.tree_ended is True and ready_copy.READY in " ".join(ended.value.cmd) and time.monotonic() - began < 20
     assert "tree" not in stand.ready()
 
 
@@ -506,6 +524,15 @@ def test_the_remover_passes_by_a_running_clone_and_goes_on_with_what_a_broken_of
     shutil.copytree(home, left)  # whole, so it still says whose copy it was, and one of that repository stands
     os.utime(home / "lock", (1.0, 1.0))  # due, but somebody clones from it now
     assert ready_copy.retire_ready_copies(stand.data, stop=lambda: True) == (0, {}) and left.is_dir()
+    os.utime(home / "lock")
+    for half in ("aaaaaaaaaaaa", "bbbbbbbbbbbb"):  # two writes that did not end, in one ready copy
+        (home / half / "files").mkdir(parents=True)
+    asked = itertools.count()
+    assert ready_copy.retire_ready_copies(stand.data, stop=lambda: next(asked) >= 2)[0] == 1
+    assert len([half for half in ("aaaaaaaaaaaa", "bbbbbbbbbbbb") if (home / half).exists()]) == 1, "asked before each"
+    assert ready_copy.retire_ready_copies(stand.data)[0] == 2 and not left.exists()
+    shutil.copytree(home, left)
+    os.utime(home / "lock", (1.0, 1.0))
     with ready_copy._locked(home, shared=True):
         assert ready_copy.retire_ready_copies(stand.data) == (1, {str(home): "busy"}) and list(stand.homes.iterdir()) == [home]
     monkeypatch.setattr(ready_copy, "force_rmtree", lambda _path: None)  # a folder the system does not let go
@@ -534,6 +561,15 @@ def test_who_waited_while_the_remover_took_the_ready_copy_away_waits_for_a_new_o
 
 
 # ---- its callers -------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("script", ["run_plan_review", "run_external_review"])
+def test_a_review_script_started_from_a_workers_shell_is_not_the_server_it_descends_from(monkeypatch, script):
+    monkeypatch.setenv(BASIS_ENV, "home")
+    monkeypatch.setattr(sys, "argv", [script, "--no-such-option"])
+    with pytest.raises(SystemExit):
+        importlib.import_module(f"scripts.{script}").main()
+    assert BASIS_ENV not in os.environ
+
 
 def test_every_copy_of_a_helper_and_of_the_body_starts_from_the_ready_one(stand, monkeypatch):
     options, control, starts = {"worktree_root": stand.copies, "data_dir": stand.data}, stand.control(), []

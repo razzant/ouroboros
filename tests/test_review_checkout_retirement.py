@@ -790,6 +790,7 @@ def test_a_stop_between_two_clones_settles_the_shared_copys_marker_and_the_same_
     _git(subject.repo, "config", "core.fileMode", "true")
     _git(subject.repo, "add", "-A")
     _git(subject.repo, "commit", "-qm", "a folder")
+    monkeypatch.setenv("OUROBOROS_WORK_ROOT_BASIS", "home")  # as a server pins it for its workers
     monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "copies"))
     monkeypatch.setattr(ready_copy, "IS_MACOS", True)
     entry, stopping = subject.data / "state" / "review_checkouts" / subject.name, [True]

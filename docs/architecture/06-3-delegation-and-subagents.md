@@ -109,7 +109,7 @@ Whoever writes in a shared folder, with `in_place`, or directly in a folder with
 
 **If an apply breaks off or fails halfway,** the host takes back only a failed one in a Git project, only while the target is exactly as the apply left it, and never a patch merged with edits of mine. In other folders what was written stays. Where it cannot tell what landed (`INTEGRATE_DELEGATED_APPLY_AMBIGUOUS`, `INTEGRATE_APPLY_UNKNOWN`), it does not repeat the apply; I compare the files with the saved patch and settle it by hand.
 
-**On macOS a new copy starts as a clone** of the ready copy, one finished copy that the host keeps of each repository, because Git took minutes to write the files one by one; Git then checks the content of every cloned file, removes what is not its own and writes what differs, or everything in a repository with submodules, a sparse or partial clone or files that a filter program such as Git LFS writes.
+**On macOS a new copy starts as a clone** of the ready copy, one finished copy that the host keeps of each repository, because Git took minutes to write the files one by one; Git then checks the content of every cloned file, removes what is not its own and writes what differs, or everything in a repository with submodules, a sparse or partial clone, names that differ by letter case alone or files that a filter program such as Git LFS writes. File times are the ready copy's, and access rights that a folder passes on reach only the top entries.
 
 **Copies are temporary.** The host removes one when nothing holds it any more, such as running work or a result not yet saved. It first saves the work that exists only there, but files that Git ignores are deleted with the copy and only listed (§6.14, PERSISTENCE §7).
 

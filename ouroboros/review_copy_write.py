@@ -4,7 +4,8 @@
 machine is doing, and a fixed limit ended healthy writes and left the reviewer without the code (#5070). The writer
 polls its ``CopyWatch`` instead: the write ends early when its work was stopped or the time given to it is over, and
 then the whole Git process tree ends before the caller goes on. What a caller does with an unfinished copy is its own
-contract (``tools/review_checkout``, ``review_checking``); nothing here removes files.
+contract (``tools/review_checkout``, ``review_checking``); nothing here removes files but those of a clone that did not
+end well (``ready_copy``).
 """
 
 from __future__ import annotations

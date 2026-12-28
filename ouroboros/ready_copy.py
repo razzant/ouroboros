@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import time
+import unicodedata
 import uuid
 from functools import partial
 from pathlib import Path
@@ -45,7 +46,7 @@ _clone = partial(_clonefile, flags=1)  # CLONE_NOFOLLOW, <sys/clonefile.h>: a li
 # Our additional commands run none of the repository's hooks, and the ready copy's index stays one plain file.
 _PLAIN = [word for setting in ("hooksPath=", "fsmonitor=false", "splitIndex=false", "untrackedCache=false")
           for word in ("-c", f"core.{setting}")]
-_SHAPING = ("autocrlf", "eol", "safecrlf", "symlinks", "ignorecase", "precomposeunicode")  # what changes the written files
+_SHAPING = ("autocrlf", "eol", "symlinks", "ignorecase", "precomposeunicode")  # what changes the written files
 # Set at all, these leave the writing to Git: a file it lacks is fetched, and whoever waits for our lock would wait for
 # the remote too; or the attributes come from a tree of their own.
 _BARS = r"extensions\.partialclone|remote\..*\.promisor|attr\.tree"
@@ -75,8 +76,11 @@ def start_from_ready(checkout: Any, git: Optional[Callable[..., subprocess.Compl
         copies = checkout.parent if checkout.parent.name == COPIES else checkout.parent / COPIES
         git, env = (lambda args, *, env, **_: _git_env(checkout, *args, env=env, check=False)), _host_env()
 
+    # Named, and not left to the repository: its ``core.worktree`` can lead a linked checkout's Git to another folder.
+    here = [*_PLAIN, f"--work-tree={checkout}"]
+
     def ask(*args: str, ok: Sequence[int] = (0,), within: Dict[str, str] = env) -> bytes:
-        ended = git([*_PLAIN, *args], env=within, timeout=None, stop=stop)
+        ended = git([*here, *args], env=within, timeout=None, stop=stop)
         if ended.returncode not in ok:
             raise OSError(f"git {args[0]} exited {ended.returncode}: {(ended.stderr or b'').decode('utf-8', 'replace').strip()}")
         return ended.stdout or b""
@@ -118,8 +122,8 @@ def _ready_home(checkout: Path, ask: Callable[..., bytes], tree: str, copies: Pa
     """The ready copy ``checkout`` can start from: its folder, the tree's own id, the repository's common Git folder and
     the checkout's index file. None where Git has to write the files itself: no folder to gain by, a submodule's folder
     (it stays empty, which nothing here would check), a sparse checkout or a partial clone, modes Git is told not to
-    trust, a file that a configured filter program writes (it can put the folder's own path into it), or a volume that
-    makes no clones.
+    trust, two names that a volume can take for one (which file stands there is up to the order of writing), a file that
+    a configured filter program writes (it can put the folder's own path into it), or a volume that makes no clones.
 
     All that shapes the written files names the folder: Git rewrites only files whose content changed in the
     repository, so one folder for two line-ending rules would keep the old form of all the others, unseen."""
@@ -129,7 +133,8 @@ def _ready_home(checkout: Path, ask: Callable[..., bytes], tree: str, copies: Pa
     except OSError:  # a Git before 2.42 does not say which attribute files it reads
         return None
     rows = [row.partition(b"\t") for row in ask("ls-tree", "-r", "-z", tree).split(b"\0") if row]
-    if not any(b"/" in path for _, _, path in rows) or any(entry.startswith(b"160000 ") for entry, _, _ in rows):
+    if (not any(b"/" in path for _, _, path in rows) or any(entry.startswith(b"160000 ") for entry, _, _ in rows)
+            or len({unicodedata.normalize("NFC", os.fsdecode(path)).casefold() for _, _, path in rows}) < len(rows)):
         return None
     settings = dict(row.partition(b"\n")[::2] for row in ask(
         "config", "-z", "--get-regexp", _SETTINGS, ok=(0, 1)).split(b"\0") if row)
@@ -175,20 +180,23 @@ def _clone_into(checkout: Path, home: Path, tree: str, stop: Stop) -> bool:
 def _bring(home: Path, tree: str, common: str, write: Callable[[Path], None], stop: Stop) -> None:
     """Have ``write`` bring the ready copy to ``tree``, with nobody reading. A folder whose last write did not finish is
     never gone on with (its Git can have outlived us, and its index is locked): a new one is begun."""
-    with _locked(home, shared=False, stop=stop):
-        now = _record(home)
-        if now.get("tree") == tree:
-            return
-        folder = home / (now["folder"] if now.get("tree") else uuid.uuid4().hex[:12])
-        (folder / "files").mkdir(parents=True, exist_ok=True)
-        begun = {"folder": folder.name, "common": common}
-        atomic_write_json(home / _CURRENT, begun)
-        try:
+    given_up = None
+    try:
+        with _locked(home, shared=False, stop=stop):
+            now = _record(home)
+            if now.get("tree") == tree:
+                return
+            folder = home / (now["folder"] if now.get("tree") else uuid.uuid4().hex[:12])
+            (folder / "files").mkdir(parents=True, exist_ok=True)
+            begun = {"folder": folder.name, "common": common}
+            atomic_write_json(home / _CURRENT, begun)
+            given_up = folder
             write(folder)
-        except OSError:  # Git ended and said no: nobody goes on with this folder, and a full disk needs its room now
-            force_rmtree(folder)
-            raise
-        atomic_write_json(home / _CURRENT, {**begun, "tree": tree})
+            atomic_write_json(home / _CURRENT, {**begun, "tree": tree})
+    except OSError:  # Git ended and said no: nobody goes on with this folder, and a full disk needs its room now
+        if given_up is not None:
+            force_rmtree(given_up)
+        raise
 
 
 def _record(home: Path) -> Dict[str, Any]:
@@ -285,6 +293,8 @@ def retire_ready_copies(data_root: Any, *, stop: Stop = None) -> Tuple[int, Dict
         except OSError as exc:
             kept[str(home)], doomed = "busy" if isinstance(exc, BlockingIOError) else "removal_failed", []
         for folder in doomed:
+            if stop is not None and stop():
+                break
             force_rmtree(folder)
             if folder.exists():
                 kept[str(folder)] = "removal_failed"
