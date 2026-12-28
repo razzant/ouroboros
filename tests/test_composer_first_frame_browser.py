@@ -239,11 +239,12 @@ def _status_problems(phase, status, step):
 
 
 def _settings_narrow_main(page, phase, facts, *, known, width=340, layout="stack", leave=None, ready=None, step=None):
-    """Narrow the window under Settings, where Main goes on living, and close Settings by its ×. Sample both bars before
-    paint, from the narrowing on.
+    """Narrow the window under Settings, where Main goes on living, and close Settings by its ×. What fits there unseen is
+    nobody's; both bars are judged from the closing on, the first frame a person sees of Main included.
 
-    By default Settings is pressed. ``leave`` opens it another way, ``ready`` runs once Main is covered and narrow, ``step`` also judges the status badge that
-    names that long start step, and ``known=None`` leaves what the room has read unjudged."""
+    By default Settings is pressed. ``leave`` opens it another way, ``ready`` runs once Main is covered and narrow,
+    ``step`` also judges the status badge that names that long start step, and ``known=None`` leaves what the room has
+    read unjudged."""
     from playwright.sync_api import expect
 
     main = page.locator("#page-chat")
@@ -255,16 +256,17 @@ def _settings_narrow_main(page, phase, facts, *, known, width=340, layout="stack
     else:
         open_nav(page, "settings")
     expect(page.locator("#page-chat[data-covered]")).to_have_count(1)
-    _phase(page, phase)
-    page.evaluate("__watchHeader()")
     page.set_viewport_size({"width": width, "height": 900})
     expect(page.locator("html")).to_have_attribute("data-layout", layout)
     expect(page.locator("#page-chat[data-covered]")).to_have_count(1)
     if ready:
         ready()
+    _phase(page, phase)
+    page.evaluate("""() => { __watchHeader(); document.querySelector('#page-chat').addEventListener('ouro:room-covered',
+        () => requestAnimationFrame(() => __composerPaint.sampleAll()), { once: true }); }""")
     close_place(page)
     expect(page.locator("#page-chat[data-covered]")).to_have_count(0)
-    problems, rows = _problems(page, "page-chat", observed=True, record=facts)
+    problems, rows = _problems(page, "page-chat", record=facts)
     header = facts[phase]["header"] = page.evaluate("__readHeader()")
     heights = header["heights"]
     if not (header["moved"] and header["panic"] and heights and heights[0] == heights[-1]):
@@ -273,13 +275,13 @@ def _settings_narrow_main(page, phase, facts, *, known, width=340, layout="stack
         problems += _status_problems(phase, header["status"], step)
     if rows:
         first = rows[0]
-        if first["source"] != "ro" or (known is not None and first["known"] != known) or first["width"] > 341:
+        if len(rows) < 2 or (known is not None and first["known"] != known) or first["width"] > 341:
             problems.append({"phase": phase, "problem": f"wrong first row (expected narrow, known={known})", "first": first})
     return problems
 
 
 def _docked_capsule_return(page, facts, tmp_path, engine):
-    """A capsule left open under Settings is found open, and the row that holds it fits in its first delivery at the new width."""
+    """A capsule left open under Settings is found open, and the row that holds it fits in the first frame seen at the new width."""
     from playwright.sync_api import expect
 
     phase = "settings-narrow-main-docked-capsule"
@@ -308,7 +310,7 @@ def _docked_capsule_return(page, facts, tmp_path, engine):
 
 def _docked_status_return(page, facts, tmp_path, engine):
     """A start that goes on keeps its long status (`Starting…` and its step) unchanged while Main is hidden and narrowed to
-    a docked 320 px. On return the badge's text stands inside its own box in the bar's first delivery: the step is given up
+    a docked 320 px. On return the badge's text stands inside its own box at once: the step is given up
     for the word, the word for the mark, or all of it fits. The state is the real body with the host's start stated."""
     from playwright.sync_api import expect
 
