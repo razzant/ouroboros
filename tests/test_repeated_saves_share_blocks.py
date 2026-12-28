@@ -122,6 +122,16 @@ def test_only_equal_bytes_of_the_same_project_are_shared(room):
         assert archive.read("shot.png") == PICTURE
 
 
+def test_one_file_of_the_same_size_is_read_and_no_more(room):
+    room.work("first")
+    (room.repo / "note.txt").write_bytes(TEXT[::-1])
+    room.work("second")
+    room.cloned.clear()
+    (room.repo / "note.txt").write_bytes(TEXT)
+    room.work("third")  # the first has these bytes too, behind the second: a large folder is not read work by work
+    assert [name for name, file in room.cloned if file == "workspace.patch"] == ["second"]
+
+
 def test_a_saving_that_cannot_be_made_leaves_the_save_alone(room, monkeypatch):
     first = room.work("first")
     read = artifact_storage.stream_artifact_file
