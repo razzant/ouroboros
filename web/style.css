@@ -2477,9 +2477,11 @@ html[data-layout="stack"] .chat-find {
 .chat-saved-preview > .chat-load-older-note { align-self: center; }
 /* The transcript's typing bubble: the shared mark (status_mark.js) on a line of its own height, its moving dots in the
    live chip's ink, its still ones grey. */
-.typing-bubble { color: var(--text-meta); }
-.typing-bubble > .typing-mark { height: 20px; }
-.typing-bubble > .typing-mark[data-shape="moving"] { --mark-ink: var(--status-live-fg); }
+:is(.typing-bubble, .typing-picture) { color: var(--text-meta); }
+:is(.typing-bubble, .typing-picture) > .typing-mark { height: 20px; }
+:is(.typing-bubble, .typing-picture) > .typing-mark[data-shape="moving"] { --mark-ink: var(--status-live-fg); }
+/* The bubble's picture in the first corner of the answer that grows out of it, on the answer's own fill (chat_status.js). */
+.typing-picture { position: absolute; inset-block-start: -1px; inset-inline-start: -1px; padding: 12px 18px 10px; border: 1px solid transparent; border-radius: inherit; background: inherit; pointer-events: none; }
 
 
 .onboarding-overlay {

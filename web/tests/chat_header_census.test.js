@@ -843,6 +843,193 @@ const askedFor = (kind) => ({ turn: [{ kind, task_id: 'mine', quiz_id: 'q-mine' 
 const receipt = (action, status, target) => ({ ...ASKED, chat_annotation: { action, status, target } });
 const atRest = (activity) => ({ activity, live: false });
 
+// ---- the first answer to his words grows out of the dots (chat_status.js); what is seen is tests/test_answer_grows_browser.py's
+
+/** An engine that animates and says which rows a task has put into a feed, as a browser does: until that task's
+ * microtasks. The feed is 600 px of a longer one, at its end; a new row is `row(at)`. */
+function living(t, chatId = 1) {
+    const prior = globalThis.MutationObserver, { insertBefore, animate, cloneNode } = ElementStub.prototype, observers = new Set(), played = [];
+    globalThis.MutationObserver = class {
+        constructor() { this.records = []; observers.add(this); }
+        observe(target) { this.target = target; }
+        disconnect() { observers.delete(this); }
+        takeRecords() { return this.records.splice(0); }
+    };
+    Object.assign(ElementStub.prototype, {
+        insertBefore(node, before) {
+            const from = node.parentNode;
+            for (const watch of observers) {
+                if (watch.target === from) watch.records.push({ addedNodes: [], removedNodes: [node] });
+                if (watch.target === this) watch.records.push({ addedNodes: [node], removedNodes: [] });
+                queueMicrotask(() => { watch.records = []; });
+            }
+            return insertBefore.call(this, node, before);
+        },
+        animate(frames, timing) {
+            const track = { row: this, frames, ...timing };
+            track.finished = new Promise((end) => { track.end = end; });
+            played.push(track);
+            return track;
+        },
+        cloneNode() { return Object.assign(new ElementStub(this.tagName, this.ownerDocument), { picture: true }); },
+    });
+    t.after(() => { globalThis.MutationObserver = prior; Object.assign(ElementStub.prototype, { insertBefore, animate, cloneNode }); });
+    const fx = makeInstance({ chatId, asPanel: chatId !== 1 }), { document, window } = globalThis;
+    t.after(() => { fx.instance.destroy(); restoreDom(fx.prior); });
+    const css = { '--motion-open': '340ms', '--motion-close': '280ms', '--motion-fade': '180ms', '--ease-sheet': 'sheet' };
+    const feed = document.byId.get('chat-messages'), box = (top, height, width = 600, left = 20) => ({ top, height, left, width, bottom: top + height, right: left + width });
+    document.defaultView = Object.assign(window, { matchMedia: () => ({ matches: feed.still === true }),
+        getComputedStyle: () => ({ direction: 'ltr', borderTopLeftRadius: '18px', getPropertyValue: (name) => css[name] || '' }) });
+    const at = (node, ...rect) => { node.getBoundingClientRect = () => box(...rect); };
+    at(feed, 0, 600);
+    feed.clientHeight = 600;
+    const typing = typingBubble();
+    Object.assign(typing, { offsetWidth: 56, offsetHeight: 47, clientLeft: 1, clientTop: 1 });
+    Object.assign(typing.firstElementChild, { offsetLeft: 18, offsetTop: 12 });
+    const rows = () => feed.children.filter((node) => node !== typing);
+    return { ...fx, feed, at, played, rows,
+        /** The rows that opened out of the dots since the last question. */
+        grew: async () => { await fx.settle(); return played.splice(0).filter(({ frames }) => frames[0].clipPath).map(({ row }) => row); },
+        say(task, extra) { fx.handlers.get('chat')({ ...words(task), content: `Words of ${task}`, chat_id: chatId, ts: '2126-12-16T08:20:00Z', ...extra }); return rows().at(-1); },
+        works: (...mine) => fx.census(mine.map((row) => ({ ...row, chat_id: chatId })), true, Infinity, room('working')),
+        async send(id) {
+            fx.state.messageId = id;
+            document.byId.get('chat-input').value = `Message ${id}`;
+            document.byId.get('chat-send').listeners.get('click')[0]();
+            await fx.settle();
+        } };
+}
+const TAKEN = (task, message) => ({ activity_id: task, kind: 'direct_chat', phase: 'working', client_message_id: message });
+
+for (const chatId of [1, 7]) {
+    test(`the first answer to his words grows out of the dots, once; another work's never does (chat ${chatId})`, async (t) => {
+        const fx = living(t, chatId);
+        fx.say('other', { is_progress: true, content: 'The first step' });  // its card speaks for it
+        await fx.send('cm-a');
+        fx.works(TAKEN('a', 'cm-a'), OTHER);
+        await fx.send('cm-b');
+        fx.works(TAKEN('a', 'cm-a'), TAKEN('b', 'cm-b'), OTHER);
+        assert.equal(dots(), 'moving');
+        fx.say('other', { system_type: 'proactive_message' });
+        assert.deepEqual(await fx.grew(), [], 'another work finished first');
+        fx.say('a');
+        assert.deepEqual(await fx.grew(), [], 'the dots stand for his last words, not for the ones before');
+        const answer = fx.say('b', { task_phase: 'finalizing', row_address: 'row:b' });
+        assert.deepEqual([await fx.grew(), dots()], [[answer], ''], 'words sent before the work says Done are the answer');
+        fx.say('b', { task_phase: 'finalizing', row_address: 'row:b' });
+        assert.deepEqual(await fx.grew(), [], 'delivered again it is the same row');
+        fx.say('b', { content: 'One more thing' });
+        assert.deepEqual(await fx.grew(), [], 'the second answer has no dots to grow out of');
+    });
+}
+
+test('the card of the work that took his words grows out of the dots', async (t) => {
+    const fx = living(t);
+    await fx.send('cm-a');
+    fx.works(TAKEN('a', 'cm-a'));
+    fx.say('a', { is_progress: true, content: 'Reading the log' });
+    assert.deepEqual(await fx.grew(), [fx.card('a')]);
+    fx.say('a', { content: 'Done: nothing breaks' });
+    assert.deepEqual(await fx.grew(), [], 'its answer comes under the card, as ever');
+});
+
+test('what no frame of the present brought stands at once: history, frames kept for a return, a relation learned later', async (t) => {
+    const fx = living(t);
+    const asked = async (id) => { await fx.send(id); fx.works(TAKEN(id, id)); assert.equal(dots(), 'moving'); };
+    await asked('cm-a');
+    fx.close();
+    fx.state.history = [{ ...ASKED, client_message_id: 'cm-a', row_address: 'row:a' }, words('cm-a', { history_id: 'chat:a', row_address: 'row:a2', ts: '2126-12-16T08:19:30Z' })];
+    fx.open();
+    await fx.instance.refreshHistory({ revision: 2 });
+    fx.works(TAKEN('cm-a', 'cm-a'));
+    assert.deepEqual([await fx.grew(), dots()], [[], ''], 'an answer a reconnect found in history');
+    await asked('cm-b');
+    globalThis.document.hidden = true;
+    fx.say('cm-b');
+    assert.deepEqual(await fx.grew(), [], 'nobody sees it come');
+    globalThis.document.hidden = false;
+    await fx.send('cm-c');
+    fx.say('cm-c');
+    await fx.settle();
+    fx.works(TAKEN('cm-c', 'cm-c'));
+    assert.deepEqual([await fx.grew(), dots()], [[], ''], 'a row that stood before its work was known to be his');
+    await fx.send('cm-d');
+    const early = fx.say('cm-d');
+    await fx.settle();
+    fx.feed.insertBefore(early, typingBubble());
+    fx.works(TAKEN('cm-d', 'cm-d'));
+    assert.deepEqual(await fx.grew(), [], 'nor has a row come that only moved');
+    fx.feed.still = true;
+    await asked('cm-e');
+    fx.played.length = 0;
+    fx.say('cm-e');
+    await fx.settle();
+    assert.deepEqual(fx.played, [], 'with less motion nothing plays');
+    fx.feed.still = false;
+    fx.census([], true, Infinity, room('idle'));
+    fx.handlers.get('chat')({ ...ASKED, type: 'chat', chat_id: 1, content: 'Written on the phone', client_message_id: 'cm-f', row_address: 'row:f', ts: '2126-12-16T08:21:00Z' });
+    assert.equal(dots(), '', 'nobody is known to have the words');
+    fx.say('f', { is_progress: true, content: 'Reading the log', ts: '2126-12-16T08:22:00Z' });
+    fx.works(TAKEN('f', 'cm-f'));
+    assert.deepEqual([await fx.grew(), fx.card('f').isConnected], [[], true], 'where no dots stood');
+});
+
+test('the row lies in its place whole; its box opens from the dots, and what stood above rides up with it', async (t) => {
+    const fx = living(t), { feed, at } = fx;
+    await fx.send('cm-a');
+    fx.works(TAKEN('a', 'cm-a'));
+    const mine = fx.rows().at(-1), above = new ElementStub('div', globalThis.document), gone = new ElementStub('div', globalThis.document);
+    for (const node of [gone, above]) { node.className = 'chat-bubble assistant'; feed.insertBefore(node, mine); }
+    await fx.settle();
+    const answer = fx.say('a');
+    // The feed has followed it to its end: 220 px of answer stand where 47 px of dots stood.
+    at(gone, -400, 200); at(above, -190, 150); at(mine, 250, 80, 200, 420); at(answer, 344, 220, 500);
+    Object.assign(feed, { scrollTop: 1000, scrollHeight: 1600 });
+    await fx.settle();
+    const { played } = fx, opens = played.find(({ row, frames }) => row === answer && frames[0].clipPath);
+    assert.deepEqual([opens.frames[0].clipPath, opens.duration, opens.easing], ['inset(173px 444px 0px 0px round 18px)', 280, 'sheet'], 'the dots, where they stood');
+    assert.equal(played.some(({ row, frames }) => row === answer && frames[0].transform), false, 'the row itself never leaves its place, nor lengthens the feed');
+    const rides = played.filter(({ frames }) => frames[0].transform === 'translateY(173px)').map(({ row }) => row);
+    assert.deepEqual([above, mine, gone].map((node) => rides.includes(node)), [true, true, false], 'what was in sight, no more');
+    assert.ok(answer.children.filter((node) => !node.picture).every((node) => rides.includes(node)), 'its words stand in their places in it');
+    const picture = answer.children.find((node) => node.picture);
+    assert.deepEqual(played.filter(({ row, frames }) => row === picture && 'opacity' in frames[0]).map(({ duration }) => duration), [180], 'the dots melt over them');
+    assert.equal(answer.style.overflow, 'hidden');
+    played.forEach((track) => track.end());
+    await fx.settle();
+    assert.deepEqual([answer.children.includes(picture), answer.style.overflow || ''], [false, ''], 'nothing of it is left');
+
+    // A reader who has turned back: nothing above moves, and the box opens where the dots stand.
+    fx.played.length = 0;
+    await fx.send('cm-b');
+    fx.works(TAKEN('b', 'cm-b'));
+    const next = fx.say('b');
+    at(next, 500, 220, 500);
+    Object.assign(feed, { scrollTop: 700, scrollHeight: 1600 });
+    await fx.settle();
+    assert.equal(fx.played.find(({ row, frames }) => row === next && frames[0].clipPath).frames[0].clipPath, 'inset(0px 444px 173px 0px round 18px)');
+    assert.deepEqual(fx.played.filter(({ frames }) => frames[0].transform), []);
+    fx.played.length = 0;
+    // Another work goes on, so do the dots, under the answer: it comes out from where they stood, and they never leave it.
+    await fx.send('cm-b2');
+    fx.works(TAKEN('b2', 'cm-b2'), OTHER);
+    const amid = fx.say('b2');
+    at(amid, 283, 220, 500); at(typingBubble(), 517, 47, 56);
+    Object.assign(feed, { scrollTop: 1000, scrollHeight: 1600 });
+    await fx.settle();
+    assert.equal(dots(), 'moving');
+    assert.equal(fx.played.find(({ row, frames }) => row === amid && frames[0].clipPath).frames[0].clipPath, 'inset(234px 444px -61px 0px round 18px)');
+    await fx.grew();
+    fx.say('b2', { content: 'And one more thing' });
+    assert.deepEqual(await fx.grew(), [], 'these dots are no longer his');
+    fx.played.length = 0;
+    await fx.send('cm-c');
+    fx.works(TAKEN('c', 'cm-c'));
+    at(fx.say('c'), 900, 220, 500);
+    Object.assign(feed, { scrollTop: 300, scrollHeight: 1600 });
+    assert.deepEqual(await fx.grew(), [], 'out of sight nothing plays');
+});
+
 for (const [chatId, asPanel] of [[1, false], [7, true]]) {
     for (const [name, shape, mine, last = ASKED, under = []] of [
         ['its turn works', 'moving', {}],

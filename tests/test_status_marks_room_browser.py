@@ -229,3 +229,76 @@ def test_typing_bubble_moves_only_while_the_room_works_and_reduced_motion_stops_
     rw.settle_frames(page)
     assert mark(page, BAR["main"])["motion"] == ["status-mark-bounce"] * 3
     assert transport.posts == [] and transport.decision_posts() == []
+
+
+# Every row that opens out of the dots, its motion held as it begins; and what stands where in the feed.
+HOLD = """() => { const own = Element.prototype.animate; window.__opened = []; window.__held = [];
+    Element.prototype.animate = function (frames, timing) { const track = own.call(this, frames, timing);
+        if (!this.closest('#chat-messages')) return track;
+        if (frames?.[0]?.clipPath) window.__opened.push(this);
+        track.pause(); window.__held.push(track); return track; }; }"""
+SEEN = """() => { const feed = document.getElementById('chat-messages'), box = (node) => { const b = node.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom].map(Math.round); };
+    const typing = document.getElementById('typing-indicator'), rows = [...feed.children].filter((row) => row !== typing && row.getClientRects().length);
+    return {top: Math.round(feed.scrollTop), range: feed.scrollHeight, dots: typing.getClientRects().length ? box(typing) : null, asked: box(rows.filter((row) => row.classList.contains('user')).at(-1))}; }"""
+ALONG = """() => { const row = window.__opened.at(-1), feed = row.parentElement, words = row.querySelector('.message'), seen = (""" + SEEN + """);
+    const at = (share) => { window.__held.forEach((track) => { track.currentTime = Math.min(share * 280, track.effect.getTiming().duration - 0.01); });
+        const [top, right = top, bottom = top, left = right] = getComputedStyle(row).clipPath.split('round')[0].match(/-?[\\d.]+px/g).map(parseFloat);
+        const b = row.getBoundingClientRect(), w = words.getBoundingClientRect();
+        return {...seen(), open: [b.left + left, b.top + top, b.right - right, b.bottom - bottom].map(Math.round), words: [Math.round(w.width), Math.round(w.height), Math.round(w.top - b.top - top)]}; };
+    return {start: at(0), middle: at(0.3), end: at(1), box: (({left, top, right, bottom}) => [left, top, right, bottom].map(Math.round))(row.getBoundingClientRect())}; }"""
+
+
+def test_the_first_answer_grows_out_of_the_dots_and_no_other_row_does(room_ui):
+    """His words' first answer opens from the dots' own box, its words whole in it from the first frame, while his message
+    rides up with it. Another work's answer that comes first, the same row delivered again, and an answer a reconnect finds
+    in history stand at once, as ever."""
+    history = {1: [*rw.reading(6), rw.owner("And the appendix?", "cm-last", 1)]}
+    working = [rw.activity("t-other", kind="direct_chat", client_message_id="cm-other"), rw.activity("t-asked", kind="direct_chat", client_message_id="cm-last")]
+    transport = Transport(room_ui["page"], history=history, activities=working)
+    page = rw.open_app(room_ui, transport, theme="light", viewport={"width": 1280, "height": 800})
+    typing = page.locator("#typing-indicator")
+    typing.wait_for(state="visible", timeout=10_000)
+    page.evaluate(HOLD)
+
+    def answer(task, text, minute=5, **extra):
+        transport.send({"type": "chat", "chat_id": 1, "task_id": task, "markdown": True, "row_address": f"row:1@{minute}#{task}", **rw.assistant(text, minute), **extra})
+        page.get_by_text(text.split(".")[0]).last.wait_for()
+        rw.settle_frames(page)
+        return page.evaluate("window.__opened.length")
+
+    opened = {"another work first": answer("t-other", "The other one is ready.", 4)}
+    transport.drop("t-other")
+    transport.refresh()
+    assert typing.is_visible(), "the dots go on under his words"
+    before = page.evaluate(SEEN)
+    long = "The appendix holds. " + "It names every table and each of them is read. " * 12
+    opened["his own"] = answer("t-asked", long)
+    along = page.evaluate(ALONG)
+    page.evaluate("() => { window.__held.splice(0).forEach((track) => track.play()); }")
+    page.wait_for_function("() => !document.querySelector('.typing-picture') && ![...document.querySelectorAll('#chat-messages > *')].some((row) => row.style.overflow || row.getAnimations().length)")
+    after = page.evaluate(SEEN)
+    answer("t-asked", long)
+    opened["delivered again"] = page.evaluate("window.__opened.length")
+    # He asks again, the connection goes, and the answer is found in history.
+    transport.activities = [rw.activity("t-next", kind="direct_chat", client_message_id="cm-next")]
+    transport.send({"type": "chat", "chat_id": 1, "row_address": "row:1@6#next", **rw.owner("Is that all?", "cm-next", 6)})
+    transport.refresh()
+    typing.wait_for(state="visible")
+    transport.history = {1: [*history[1], {**rw.assistant(long, 5), "task_id": "t-asked"}, rw.owner("Is that all?", "cm-next", 6),
+                             {**rw.assistant("That is all there is.", 7), "task_id": "t-next"}]}
+    transport.await_reconnect(transport.disconnect())
+    page.get_by_text("That is all there is").last.wait_for()
+    transport.refresh()
+    opened["found by a reconnect"] = page.evaluate("window.__opened.length")
+    seen = {"opened": opened, "before": before, "along": along, "after": after}
+    rw.evidence("status-marks-answer-grows", seen)
+    assert opened == {"another work first": 0, "his own": 1, "delivered again": 1, "found by a reconnect": 1}, seen
+    start, middle, end = along["start"], along["middle"], along["end"]
+    near = lambda one, other, by=1: all(abs(a - b) <= by for a, b in zip(one, other))  # noqa: E731
+    assert near(start["open"], before["dots"]) and near(start["asked"], before["asked"]), ("the first frame is the last one before it", seen)
+    assert start["dots"] is None and start["open"] != middle["open"] != along["box"], seen
+    assert near(middle["asked"][1::2], [y + middle["open"][1] - start["open"][1] for y in start["asked"][1::2]], 3), ("his message rides with its edge", seen)
+    assert near(end["asked"], after["asked"]) and end["words"][:2] == start["words"][:2] == middle["words"][:2], ("its words never wrap anew", seen)
+    # At its end the box is open past the row's own edge, by what the shadow takes there.
+    assert abs(end["words"][2] - middle["words"][2] - 32) <= 3 and abs(start["words"][2] - middle["words"][2]) <= 3, ("they stand in their places in it", seen)
+    assert len({(frame["top"], frame["range"]) for frame in (start, middle, end, after)}) == 1, ("the feed stands still under it", seen)
