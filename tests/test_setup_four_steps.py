@@ -255,6 +255,31 @@ def test_a_list_the_install_keeps_is_no_question_whatever_its_programs_answer(on
         assert saved[SUBAGENTS_SETTING] == before[SUBAGENTS_SETTING]
 
 
+@pytest.mark.parametrize("omission", [{}, {"skipSubscriptionPresets": True}, {"skipSubscriptionPresetsFor": ["codex"]}],
+                         ids=["with-helpers", "without-any", "without-its-helper"])
+@pytest.mark.parametrize("used", [False, True], ids=["newcomer", "in-use"])
+def test_a_plan_nobody_is_signed_in_to_any_more_is_never_saved_as_main(onboarding, used, omission):
+    """No way on mends that, so none is worth a press: the refusal is about Main, whatever setup goes on without. The
+    read has to say so: an account that is there, or an engine that does not answer, refuses nothing."""
+    before = _keep(onboarding, {**USED, ONBOARDING_COMPLETED_KEY: "2026-12-01T00:00:00+00:00"}) if used else {}
+    body = {**PAGE, **NO_LOCAL, **dict(zip(ROLES, NEWCOMERS["plan"][2])), "subscriptionsConnected": True, "skipSubscriptionPresets": False, **omission}
+    gone = {**LIVE_SNAPSHOT, "profiles": _routed("claude"), "model_catalog": []}
+    signed_off = _routed("codex", "claude")
+    signed_off["profiles"][0]["status"]["verification"] = "failed"
+    for payload in (gone, {**LIVE_SNAPSHOT, "profiles": signed_off, "model_catalog": CATALOG}):
+        onboarding.calls["snapshot_payload"] = payload
+        for url in (PREVIEW, START):
+            refusal = onboarding.client.post(url, json=body)
+            assert (refusal.status_code, refusal.json()["code"], refusal.json()["saved"]) == (503, "main_without_access", False), refusal.text
+    assert (onboarding.saved() or {}) == before
+    onboarding.calls["snapshot_payload"] = RuntimeError("down") if omission.get("skipSubscriptionPresets") else {
+        **LIVE_SNAPSHOT, "profiles": _routed("codex", "claude"), "model_catalog": CATALOG}
+    shown = onboarding.client.post(PREVIEW, json=body)
+    assert shown.status_code == 200, shown.text
+    _start(onboarding, {**body, SUBAGENTS_SETTING: shown.json()["available_subagents"], "generatedSubagents": True})
+    assert onboarding.saved()[MAIN] == PLAN
+
+
 @pytest.mark.parametrize("main,pinned", [
     ("claudexor::codex=gpt-5.6-terra", True), ("claudexor::claude=claude-opus-5-5", False), ("openai/gpt-5.6-luna", False)])
 def test_a_main_moved_without_its_maps_leaves_the_account_and_the_size_of_the_old_one(onboarding, main, pinned):

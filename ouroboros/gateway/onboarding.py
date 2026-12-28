@@ -313,19 +313,12 @@ def subscription_routable_harnesses(
     return routable, refused
 
 
-def verified_harness_discoveries(
-    snapshot: Dict[str, Any],
-    *,
-    required_models_for: Optional[set[str]] = None,
-    left_out: Collection[str] = (),
-    targets: Optional[Mapping[str, set[str]]] = None,
-) -> Tuple[Tuple[HarnessDiscovery, ...], Optional[PresetFailure]]:
-    """Only a current roster can name a program. With a named failure the other
-    discoveries are usable solely to check what the owner could keep."""
+def _unread(snapshot: Dict[str, Any], *, catalog: bool = True) -> Optional[PresetFailure]:
+    """Why the snapshot is no current read of the accounts (and, with ``catalog``, of the programs)."""
     daemon = snapshot.get("daemon") if isinstance(snapshot, dict) else None
     state = str((daemon or {}).get("state") or "")
     if state != "running":
-        return (), PresetFailure(
+        return PresetFailure(
             "daemon_unavailable",
             f"The agent engine is {state or 'not running'}"
             + (f" ({(daemon or {}).get('last_error')})" if (daemon or {}).get("last_error") else ""),
@@ -335,16 +328,30 @@ def verified_harness_discoveries(
     if (reads.get("accounts") != "ok"
             and (facets.get("accounts") or {}).get("error") == ACCOUNT_MODEL_UNSUPPORTED):
         engine = str((daemon or {}).get("engine_version") or "")
-        return (), PresetFailure(
+        return PresetFailure(
             ACCOUNT_MODEL_UNSUPPORTED,
             f"{f'Claudexor {engine}' if engine else 'This Claudexor'} keeps accounts in an older format "
             "that this version of Ouroboros no longer reads; agent defaults need a newer Claudexor.",
         )
-    for facet, what in (("accounts", "accounts"), ("catalog", "programs")):
+    for facet, what in (("accounts", "accounts"), *((("catalog", "programs"),) if catalog else ())):
         evidence = facets.get(facet) or {}
         if reads.get(facet) != "ok" or evidence.get("stale") or evidence.get("error"):
-            return (), PresetFailure("daemon_unavailable", f"The agent engine is running, but its {what} were not read "
-                                     "just now. Try again in a moment.")
+            return PresetFailure("daemon_unavailable", f"The agent engine is running, but its {what} were not read "
+                                 "just now. Try again in a moment.")
+    return None
+
+
+def verified_harness_discoveries(
+    snapshot: Dict[str, Any],
+    *,
+    required_models_for: Optional[set[str]] = None,
+    left_out: Collection[str] = (),
+    targets: Optional[Mapping[str, set[str]]] = None,
+) -> Tuple[Tuple[HarnessDiscovery, ...], Optional[PresetFailure]]:
+    """Only a current roster can name a program. With a named failure the other
+    discoveries are usable solely to check what the owner could keep."""
+    if (failure := _unread(snapshot)) is not None:
+        return (), failure
     routable, refused = subscription_routable_harnesses(snapshot)
     rows = _discovery_rows(snapshot.get("harnesses"))
     roster = snapshot.get("profiles") if isinstance(snapshot.get("profiles"), dict) else {}
@@ -490,6 +497,29 @@ async def _engine_snapshot() -> Tuple[Dict[str, Any], Optional[PresetFailure]]:
     return snapshot, None
 
 
+async def main_signed_out(settings: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[PresetFailure]]:
+    """``(read, refusal)`` of a Main that thinks on a plan of this computer's engine: refused where a current read shows
+    nobody signed in to it any more, whatever helpers setup goes on without. An engine that does not answer says nothing
+    about the account. A key, a local model or another computer's engine is not asked about."""
+    from ouroboros.provider_models import parse_model_route
+
+    route = parse_model_route(settings.get("OUROBOROS_MODEL"), use_local=settings.get("USE_LOCAL_MAIN") is True)
+    if route.kind != "claudexor" or route.connection or not route.valid:
+        return None, None
+    snapshot, failure = await _engine_snapshot()
+    if failure is not None or _unread(snapshot, catalog=False) is not None:
+        return None, None
+    source = route.model.partition("=")[0].strip()
+    harness = next((str(row.get("credentialHarness") or "") for row in snapshot.get("model_sources") or ()
+                    if row.get("id") == source), "") or source
+    for wrapper in (snapshot.get("profiles") or {}).get("profiles") or ():
+        profile, status = wrapper.get("profile") or {}, wrapper.get("status") or {}
+        if (profile.get("harness_id") == harness and profile.get("enabled") and status.get("verification") == "passed"
+                and status.get("availability") in (None, "", "available")):
+            return snapshot, None
+    return None, PresetFailure("main_without_access", f"Main thinks with {harness}, and nobody is signed in to it any more.")
+
+
 async def resolve_install_preset(
     settings: Optional[Dict[str, Any]] = None,
     *,
@@ -502,8 +532,10 @@ async def resolve_install_preset(
     recover_edits: bool = False,
     generated_targets: Optional[Mapping[str, set[str]]] = None,
     kept: bool = False,
+    seen: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[SubscriptionInstallPreset], Optional[PresetFailure]]:
-    """Zero daemon reads for API/local-only, one shared snapshot otherwise. ``add_reviewers=False``
+    """Zero daemon reads for API/local-only, one shared snapshot otherwise (``seen``: the one that vouched for
+    Main, ``main_signed_out``). ``add_reviewers=False``
     (``keeps_posted``) picks no reviewer seat; the account and model-list checks stay. ``kept``
     (``install_catalog_kept``): the install's own list stands whatever its programs answer, so they are
     not asked. The engine then only proposes models, and none when it does not answer."""
@@ -513,12 +545,14 @@ async def resolve_install_preset(
     failures: List[OnboardingProgramFailure] = []
     kept = kept and owner_draft is not None
     if subscriptions_connected or generated_targets:
-        snapshot, failure = await _engine_snapshot()
+        snapshot, failure = (seen, None) if seen is not None else await _engine_snapshot()
         if failure is None and not kept:
             required_models = set(REVIEWER_PRESET_HARNESSES) if owner_draft is not None else None
             discoveries, failure = verified_harness_discoveries(
                 snapshot, required_models_for=required_models, left_out=left_out, targets=generated_targets)
         if failure and not kept:
+            if failure.code == "no_verified_account" and not has_startup_ready_provider(settings or {}):
+                failure = replace(failure, code="main_without_access")  # the plan that would think is signed out too
             if not failure.programs:
                 return None, failure
             failures.extend(failure.programs)
@@ -1148,6 +1182,9 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
     from ouroboros.gateway.settings import ALLOW_EMPTY_REVIEW_POOL
     as_posted = keeps_posted(owner_draft, allow_empty=body.get(ALLOW_EMPTY_REVIEW_POOL) is True, kept=kept)
     recover_edits = owner_draft is not None and not kept and _setup_pending(saved_settings)
+    seen, failure = await main_signed_out(current)
+    if failure is not None:
+        return failure.as_response(preview=True, recovering=bool(skip_presets or left_out))
     preset, failure = await resolve_install_preset(
         current,
         subscriptions_connected=subscriptions_connected and not skip_presets,
@@ -1155,7 +1192,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
         select_model_settings=lambda found: _offered_models(found, current, (
             fill if fill is not None else _start_leaves_open(body, authored) | found.keys()) - authored),
         project_actor_settings=project_tiers,
-        add_reviewers=not as_posted, left_out=left_out, recover_edits=recover_edits, kept=kept,
+        add_reviewers=not as_posted, left_out=left_out, recover_edits=recover_edits, kept=kept, seen=seen,
     )
     if failure is not None:
         return failure.as_response(preview=True, recovering=bool(skip_presets or left_out))
@@ -1329,6 +1366,11 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     project_tiers = partial(read_retained_tiers, document=stored, chosen=tiers_chosen)
     eligible = preset_eligible(old_settings)
     kept = install_catalog_kept(stored)
+    seen: Optional[Dict[str, Any]] = None
+    if eligible or current.get("OUROBOROS_MODEL") != old_settings.get("OUROBOROS_MODEL"):  # a Main this Start chooses
+        seen, failure = await main_signed_out(current)
+        if failure is not None:
+            return failure.as_response()
     apply_defaults = eligible and not skip_presets
     if apply_defaults and left_out and kept and owner_draft is None:
         owner_draft, error = _configured_owner_draft(body, saved=saved_settings)
@@ -1355,7 +1397,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             current, subscriptions_connected=apply_defaults and subscriptions_connected, owner_draft=draft,
             select_model_settings=lambda found: _offered_models(found, current, open_roles),
             project_actor_settings=project_tiers, add_reviewers=replay or (apply_defaults and not as_posted),
-            left_out=left_out, recover_edits=not kept, kept=kept,
+            left_out=left_out, recover_edits=not kept, kept=kept, seen=seen,
             generated_targets=None if kept or skip_presets else targets)
         if failure is not None:
             return failure.as_response()

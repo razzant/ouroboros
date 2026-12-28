@@ -398,7 +398,7 @@ def test_explicit_preset_recovery_previews_main_reviews_then_saves_visible_draft
     }
     preview = onboarding.client.post("/api/onboarding/subagents/preview", json=draft)
     assert preview.status_code == 200, preview.text
-    assert onboarding.calls["snapshot"] == 0
+    assert onboarding.calls["snapshot"] == 1, "asked once, about Main's own account: no answer is no word against it"
     assert not onboarding.settings_path.exists()
     visible = preview.json()["available_subagents"]
     reviewers = [row for row in visible["items"] if row.get("review_eligible")]
@@ -418,7 +418,7 @@ def test_explicit_preset_recovery_previews_main_reviews_then_saves_visible_draft
         draft["OUROBOROS_MODEL_PROCESSING_PREFERENCES"] = {"main": "standard"}
         completed = onboarding.client.post("/api/onboarding/complete", json={**draft, "OUROBOROS_SUBAGENTS": visible})
     assert completed.status_code == 200, completed.text
-    assert onboarding.calls["snapshot"] == 0
+    assert onboarding.calls["snapshot"] == (3 if main_tier == "ultrafast" else 2), "and once by each Start"
     saved = onboarding.saved()
     assert json.loads(saved["OUROBOROS_MODEL_PROCESSING_PREFERENCES"])["main"] == "standard"
     assert json.loads(saved["OUROBOROS_SUBAGENTS"])["items"] == visible["items"]
