@@ -626,8 +626,8 @@ def test_late_busy_batch_cannot_replace_the_sleep_grant_read_for_repair(assignin
         assert dispatch_choice.choose(queue, 100) == [sleeper]
 
 
-@pytest.mark.parametrize("prefix", [46, 47])
-def test_unreadable_actor_does_not_reserve_a_child_place_across_batches(assigning, monkeypatch, prefix):
+@pytest.mark.parametrize("prefix,opening", [(46, None), (47, None), (46, "ready"), (47, "contended")])
+def test_unreadable_actor_does_not_reserve_a_child_place_across_batches(assigning, monkeypatch, prefix, opening):
     from ouroboros import cancel_intents, config, store, store_hot_facts
     from supervisor import worker_assignment
 
@@ -640,9 +640,22 @@ def test_unreadable_actor_does_not_reserve_a_child_place_across_batches(assignin
     selection = {"selected_by": "owner"}
     blocked = task("blocked", budget_drive_root=str(busy), _resume_selection=selection, **fields)
     free = task("free", **fields)
-    workers.PENDING.extend([*(task(f"held-{i}") for i in range(prefix)), blocked, free])
-    monkeypatch.setattr(dispatch_choice, "_own_refusal",
-                        lambda q, row, held: "schedule_control" if row["id"].startswith("held-") else "")
+    ahead = [task(f"held-{i}") for i in range(prefix)]
+    expected = [free]
+    if opening == "ready":  # A real opening cuts the window before the two siblings.
+        ahead[30] = task("other")
+        expected.insert(0, ahead[30])
+    elif opening == "contended":  # The apparent opening loses its folder at the decision.
+        folder = dict(workspace_root=str(assigning.root), workspace_mode="external")
+        ahead[31:33] = [task("earlier", **folder), task("later", **folder)]
+    workers.PENDING.extend([*ahead, blocked, free])
+
+    def refusal(q, row, held):
+        if row["id"].startswith("held-"):
+            return "schedule_control"
+        return "deferred" if row["id"] == "earlier" else ""
+
+    monkeypatch.setattr(dispatch_choice, "_own_refusal", refusal)
     read = store_hot_facts.read_ahead
 
     def mixed(requests):
@@ -653,10 +666,10 @@ def test_unreadable_actor_does_not_reserve_a_child_place_across_batches(assignin
     monkeypatch.setattr(store_hot_facts, "read_ahead", mixed)
     decide = Mock(wraps=dispatch_choice._decide)
     monkeypatch.setattr(dispatch_choice, "_decide", decide)
-    choice = dispatch_choice.choose(queue, 100)
-    decisions = [args[3]["refused"].get(id(blocked)) for args, _ in decide.call_args_list if blocked in args[1]]
+    choice = dispatch_choice.choose(queue, 100, limit=len(expected))
+    assert choice == expected
+    decisions = [args[3]["refused"].get(id(blocked)) for args, _ in decide.call_args_list if blocked in args[2]]
     assert decisions == ["unreadable"]
-    assert choice == [free]
     assert blocked["_resume_selection"] is selection
 
 

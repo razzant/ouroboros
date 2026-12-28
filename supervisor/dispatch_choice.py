@@ -790,7 +790,9 @@ def _screen_window(queue, collected, limit, unseen, schedules, failed, min_batch
             id(row) not in screened["selections"] or screened["actors"].get(id(row)) is not None)
             for row in batch)
         if opening and end >= min_batches * size:
-            unseen.update(map(id, rows[end:]))
+            # C2 already screened the tail's selections. An unreadable actor rules its row out
+            # for this walk; recollection could see only its busy launch store and reserve a place.
+            unseen.update(id(row) for row in rows[end:] if screened["refused"].get(id(row)) != "unreadable")
             rows = rows[:end]
             min_batches *= 2
             break
