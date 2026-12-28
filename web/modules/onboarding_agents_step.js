@@ -118,8 +118,8 @@ export const CHOOSE_ABOVE = 'Choose above how to continue.';
  *  agents stopped reviewing in the owner's edited list for it. */
 export function leftOutWords(left, labels, { skipPresets = false, unmarked = [], missingAccess = false } = {}) {
     return saidMetaParts([skipPresets ? 'Agent defaults are skipped.' : fmt('Setup adds no agents for {names}.', { names: labels(left) }),
-        unmarked.length > 0 && fmt('In your edited list, the Reviewer mark was removed from agents of {names}.', { names: labels(unmarked) }),
-        missingAccess && 'Reviewers without a configured key or local model are now helpers only.',
+        unmarked.length > 0 && fmt('In your edited list, the Reviewer mark was removed from enabled agents of {names}.', { names: labels(unmarked) }),
+        missingAccess && 'The Reviewer mark was removed from enabled agents without configured model access.',
         'You stay signed in and can add agents later in Settings › Agents.'], ' ');
 }
 
