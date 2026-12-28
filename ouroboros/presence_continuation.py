@@ -578,9 +578,9 @@ def _row_fact(binding: ReviewWaitBinding, row: Mapping[str, Any]) -> str:
                 f"by {sender}{own} (event {row.get('client_message_id')}; not a new arrival): {text}")
     if row.get("direction") == "in":
         sender = row.get("sender_label") or row.get("sender_session_id") or "an unnamed participant"
-        if wordless_reaction(row):
-            return f"- reaction from {sender} (event {row.get('client_message_id')}, taken by {turn}): {dialogue_text(row)}"
         taken = AHEAD if row.get("recorded_before_turn") else f"taken by {turn}"  # it names a turn that may never begin
+        if wordless_reaction(row):
+            return f"- reaction from {sender} (event {row.get('client_message_id')}, {taken}): {dialogue_text(row)}"
         return f"- message from {sender} (event {row.get('client_message_id')}, {taken}): {text}"
     if row.get("direction") == "out":
         return f"- reply recorded by {turn} (authored; delivery unconfirmed): {text}"

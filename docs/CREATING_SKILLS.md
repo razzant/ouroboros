@@ -1974,8 +1974,8 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   send exactly to that anchor's envelope and hold, never fall back to another message, when they differ. Covered
   inputs are the turn's own event and arrivals delivered to the model before the answered send
   that selected the answer. After a review park they include the incoming messages its reentry
-  facts carry whole, never those named only by address. "Last" is the greatest
-  `message.source_order`, or delivery order when one lacks it.
+  facts carry whole, never those named only by address or recorded ahead of a turn of their own.
+  "Last" is the greatest `message.source_order`, or delivery order when one lacks it.
   - Arrivals drained after that send, such as at the author's final closure, never move the
     anchor. Nor does a typed reaction (`event.message.reaction`), whenever it arrives.
   - A send refused before dispatch, or answered by nothing, covers nothing.
