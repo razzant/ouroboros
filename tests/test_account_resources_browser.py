@@ -1818,6 +1818,7 @@ def test_more_press_survives_sign_in_reorder_to_first(more_ui):
     from playwright.sync_api import expect
 
     page, ui = more_ui
+    page.set_viewport_size({"width": 1100, "height": 900})  # the first row's natural place lies well above the press
     level = show_more_page(page, ui)
     selector = row(16) + " [data-resources]"
     more = page.locator(selector)
