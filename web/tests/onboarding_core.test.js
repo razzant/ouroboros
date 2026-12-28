@@ -205,8 +205,11 @@ const DECLARED = ['attempt_id', 'client_surface', 'skipSubscriptionPresets', 'su
 const changed = (body) => Object.keys(body).filter((key) => !DECLARED.includes(key)).sort();
 
 test('a second run that changes nothing sends nothing but the facts of completion', async (t) => {
-    const shown = await page(t, () => openSetup({ fresh: false, state: USED, agents: { generatedPreviewReady: false, previewError: 'the engine is down' } }));
-    assert.equal(shown.env.thinking().state, 'ready');
+    // Nothing about the helpers was asked here, so no refusal about them holds this Start.
+    const refusal = { programs: [{ harness: 'cursor', reason: 'empty' }], canExclude: true, canSkip: true, detail: '' };
+    const shown = await page(t, () => openSetup({ fresh: false, state: USED, bootstrap: { consciousnessOffer: { ...BOOTSTRAP.consciousnessOffer, offered: false } },
+        agents: { generatedPreviewReady: false, previewError: 'the engine is down', previewFailure: { code: 'main_without_access' }, refusal } }));
+    assert.deepEqual([shown.env.thinking().state, shown.env.facts().agents.refusal], ['ready', null]);
     await shown.press('skip-btn');
     await shown.press('next-btn');
     assert.deepEqual(changed(shown.posted[0]), []);

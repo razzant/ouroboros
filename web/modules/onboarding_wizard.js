@@ -176,10 +176,10 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const error = summarizeReadErrors(read?.errors);
         lists[source] = { rows: rows.length || !error ? rows : null, error };
     }
+    const harnessOf = (source) => (sourceRead.model_sources || []).find((entry) => entry.id === source)?.credentialHarness || source;
     // Of that list, what an account that is signed in here and switched on offers: another account's models are not his.
     function offered(source) {
-        const { credentialHarness = source } = (sourceRead.model_sources || []).find((entry) => entry.id === source) || {};
-        const accounts = accountRows(agents()?.snapshot).filter((row) => row.harness === credentialHarness);
+        const harness = harnessOf(source), accounts = accountRows(agents()?.snapshot).filter((row) => row.harness === harness);
         const on = new Set(accounts.filter((row) => row.enabled && row.status?.verification === 'passed' && kindServesModels(row.credential_kind)).map((row) => row.profile_id));
         return (lists[source]?.rows || []).filter(({ credential_profile_id: at }) => !at || !accounts.length || on.has(at));
     }
@@ -283,9 +283,10 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         { token: state.role_tiers_if_unchanged, base: tierBase, retained: state.retainedTier, chosen: state.tierChoices }), opened, starts, { fresh: FRESH });
     const proposals = () => (proposing() ? { propose_models: SLOTS.filter((slot) => ours(slot.stateKey)).map((slot) => slot.settingKey) } : {});
     function previewDraft() {
-        const draft = draftSettings(), slots = SLOTS.filter(mayPropose), { subscriptionsConnected, skipSubscriptionPresets } = agents()?.declaration() || {};
-        // Asked for anew only where the request will read the plans: a key's or a local model's sees the held Main.
-        if (subscriptionsConnected && !skipSubscriptionPresets && state.way?.kind === 'subscription') {
+        const draft = draftSettings(), slots = SLOTS.filter(mayPropose), { skip, leftOut } = agents()?.without || WITH_HELPERS;
+        // Asked for anew only where the request will read Main's own plan: a key's or a local model's sees the held Main,
+        // and so does a plan left out as a helper, which proposes nothing.
+        if (state.way?.kind === 'subscription' && agents()?.declaration().subscriptionsConnected && !skip && !leftOut.includes(harnessOf(state.way.source))) {
             slots.filter(asked).forEach((slot) => { draft[slot.settingKey] = ''; });
         }
         return sentTiers({ ...draft, ...(proposing() ? { propose_models: slots.map((slot) => slot.settingKey) } : {}) });
@@ -350,7 +351,8 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         facts: () => ({ api: hasApi(), subscription: modelSources.length > 0, quota: quotaOnly(), local: hasLocalModel(), profile: profile(),
             sources: sourceRead.model_sources || [], draft: draftSettings(), catalog: roster(),
             agents: { snapshot: agents()?.snapshot, catalogKnown: Boolean(agents()?.catalogKnown), previewError: agents()?.previewError || '',
-                refusal: refusal(), without: agents()?.without || WITH_HELPERS, asking: Boolean(agents()?.previewPending), ready: Boolean(agents()?.generatedPreviewReady) },
+                refusal: refusal(), without: agents()?.without || WITH_HELPERS, asking: Boolean(agents()?.previewPending), ready: Boolean(agents()?.generatedPreviewReady),
+                saved: Boolean(agents()?.generatedPreviewReady) && !state.listProposed },
             thinks: thinking() }),
         recover: {
             goWithout,
@@ -664,12 +666,6 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     }
 
     let owed = false;  // Start was pressed while the helpers were still being asked for: it goes on once they answered
-    function previewHold() {
-        const step = agents();
-        // The list itself is the server's to judge: its refusal names the way out Review then offers.
-        if (!step || !proposing() || step.generatedPreviewReady) return '';
-        return step.previewSaid || 'I could not get my helpers ready for what you chose. Try again.';
-    }
 
     /** `answered`: the helpers were asked for by this very press. */
     async function saveWizard({ answered = false } = {}) {
@@ -679,15 +675,14 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         if (signin.waits?.(() => saveWizard())) return sync();
         if ((FIRST || proposing()) && agents()?.previewPending) { owed = true; return sync(); }
         if (refusal()) return chooseAbove();
-        if (agents()?.previewFailure?.code === NO_MAIN) return sayNoMain();
-        const hold = previewHold();
         // Helpers that did not come are asked for anew by the press itself; a second failure is said, not asked again.
-        if (hold && !answered) {
+        if (proposing() && !agents()?.generatedPreviewReady) {
+            if (agents()?.previewFailure?.code === NO_MAIN) return sayNoMain();
+            if (answered) return say(agents()?.previewSaid || 'I could not get my helpers ready for what you chose. Try again.');
             owed = true;
             say('');
-            return void agents().refreshSubagentsPreview({ force: true });
+            return void agents()?.refreshSubagentsPreview({ force: true });
         }
-        if (hold) return say(hold);
         // This save supersedes an earlier unknown one, so a late answer to that never confirms this one,
         // and it retires a check still reading that one.
         const earlier = { attempt: state.saveAttempt, draft: state.saveAttemptDraft, edited: state.saveAttemptEdited };

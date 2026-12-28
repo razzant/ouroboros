@@ -307,6 +307,14 @@ test('the plan that thinks may be left out as a helper: nothing is asked of the 
     await startAgrees(page, at, { subscriptionsConnected: false, skipSubscriptionPresets: false, skipSubscriptionPresetsFor: ['codex'] }, ['review-1']);
 });
 
+test('the plan that thinks left out beside another program is held by name: nobody is asked to propose from it', async (t) => {
+    const at = engine({ signed: ['codex', 'claude'], trouble: { codex: 'incompatible' } }), page = await atReview(t, at);
+    await page.click('[data-review-without]');
+    assert.deepEqual([at.asked().at(-1).OUROBOROS_MODEL, declared(at.asked().at(-1)).subscriptionsConnected], [PLAN, true]);
+    await startAgrees(page, at, { ...EVERYBODY, skipSubscriptionPresetsFor: ['codex'] }, ['claude']);
+    assert.equal(page.posted[0].OUROBOROS_MODEL, PLAN);
+});
+
 test('a key signed in to a program asks for no helper of a subscription: without the other one nothing is asked of the engine', async (t) => {
     const at = engine({ signed: [account('claude', { profile: { credential_kind: 'api_key' } }), 'cursor'] }), page = await open(t, at, { bodies: { summary: createSummaryStep },
         state: { openrouterKey: '***set***', mainModel: BOOTSTRAP.modelDefaults.openrouter.main } });
@@ -359,6 +367,7 @@ for (const [source, sent] of [['onboarding_default', ['codex', 'claude']], ['con
         await page.click('[data-sign-in="codex"]');
         await page.press('skip-btn');
         await page.click('[data-review-without]');
+        assert.equal(words(page.one('[data-review-left]').querySelector('span')), sent ? WITHOUT_CURSOR[0] : 'My saved helpers stay as they are.');
         await page.press('next-btn');
         const [body] = page.posted;
         assert.deepEqual([body.OUROBOROS_SUBAGENTS?.items.map((row) => row.subagent_id), body.skipSubscriptionPresetsFor], [sent, ['cursor']]);

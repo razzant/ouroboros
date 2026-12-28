@@ -77,9 +77,11 @@ export function createSummaryStep({ bootstrap = {}, contract = {}, state, limits
     // The plan that thinks goes on thinking: only its helper is left out.
     const leftNames = (ids, read) => programs(ids, read).map((name, index) => (isMain(ids[index], read) ? fmt('{name} as a helper', { name }) : name)).join(', ');
 
-    // What Start goes on without. Who checks the work is named only from the answer Start would save.
+    // What Start goes on without. Who checks the work is named only from the answer Start would save; a `saved` list is
+    // not this Start's to change.
     function withoutWords(read) {
-        const { without: { skip, leftOut }, asking, ready } = read.agents;
+        const { without: { skip, leftOut }, asking, ready, saved } = read.agents;
+        if (saved) return tx('My saved helpers stay as they are.');
         if (!skip) return leftOut.length === 1 ? fmt('I start without {names}. It stays signed in; you can add it later in Settings › Agents.', { names: leftNames(leftOut, read) })
             : fmt('I start without {names}. They stay signed in; you can add them later in Settings › Agents.', { names: leftNames(leftOut, read) });
         if (!ready) return `${tx('I start without helpers.')}${asking ? '' : ` ${tx('I could not choose who checks my work yet.')}`}`;

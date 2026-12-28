@@ -400,7 +400,7 @@ function familyRowHtml({ harness, label, status, connected, press, waits = '', b
         + `${picked ? '' : '<option value="" disabled selected>Account…</option>'}`
         + `${choices.map((choice) => `<option value="${escapeHtml(choice.id)}"${choice.disabled ? ' disabled' : ''}${choice.id === picked ? ' selected' : ''}${choice.away ? '' : ' data-i18n-authored'}>${escapeHtml(accountWords(choice))}</option>`).join('')}</select>` : '';
     const end = waits ? `<button type="button" class="btn btn-ghost" data-agent-cancel${busy ? ' disabled' : ''}>Cancel</button>`
-        : connected ? (trouble ? `<span class="signin-ready" data-tone="warn">${trouble}</span>` : readyHtml('Signed in'))
+        : connected ? (trouble ? `<span class="signin-ready" data-tone="muted">${trouble}</span>` : readyHtml('Signed in'))
             : !unsupported && !press.withheld ? `${accounts}<button type="button" class="btn btn-default"${accounts && !picked && !newAccount ? ' disabled' : ''} data-agent-connect="${escapeHtml(harness)}"${newAccount ? ' data-agent-new' : ''}${profile ? ` data-agent-profile="${escapeHtml(profile)}"` : ''}>${escapeHtml(action)}</button>` : '';
     return `<div class="sheet-row agent-family-row" data-agent-family="${escapeHtml(harness)}"${accounts ? ' data-choice' : ''}>
         <span class="signin-words"><b class="agent-family-name" data-i18n-skip>${escapeHtml(label)}</b>
