@@ -846,14 +846,33 @@ def test_safetys_second_check_finds_its_row_in_the_task_or_the_document_and_an_u
     monkeypatch.setattr(safety, "runtime_catalog_settings", runtime_catalog_settings)  # the real reader, not the stub
     save_catalog(catalog_rows(_TEXTS["cyrillic"]))
     snapshot = subagent_runtime.apply_task_start_settings()
-    supervisor.replies.extend([{"status": "DANGEROUS", "reason": "first"}, {"status": "SAFE", "reason": "overturned"}])
     with config.task_settings_scope(snapshot):
+        # The task kept its roster, but each check still needs a current mask.
+        config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+        ok, message = safety.check_safety("write_remote", {"n": 1}, ctx=supervisor.ctx)
+        assert not ok and "SAFETY_UNAVAILABLE" in message and "configured mask is unavailable" in message
+        assert not supervisor.calls and not any(e["type"] == "safety_verdict" for e in supervisor.events)
+
+        # Repair the document with a different roster. Only the snapshot has row-00.
+        config.SETTINGS_PATH.write_text(json.dumps(document("new")), encoding="utf-8")
+        supervisor.later()
+        supervisor.replies.extend([{"status": "DANGEROUS", "reason": "first"}, {"status": "SAFE", "reason": "overturned"}])
         assert safety.check_safety("write_remote", {"n": 1}, ctx=supervisor.ctx)[0]
+    assert len(supervisor.calls) == 2
     assert supervisor.calls[1]["model_role"] == "safety_recheck"
     assert supervisor.calls[1]["light_model"] == "openai::row-0"
     verdict = next(event for event in supervisor.events if event["type"] == "safety_verdict")
     assert verdict["verdicts"][1]["row_id"] == "row-00"  # the marked row, read with no environment copy
-    config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+
+    # Without a snapshot, the roster read can fail while the first checker answers.
+    model_call = safety._safety_model_call
+
+    def corrupt_after_first(**kwargs):
+        reply = model_call(**kwargs)
+        config.SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+        return reply
+
+    monkeypatch.setattr(safety, "_safety_model_call", corrupt_after_first)
     supervisor.replies.append({"status": "DANGEROUS", "reason": "first flag"})
     ok, message = safety.check_safety("write_remote", {"n": 2}, ctx=supervisor.ctx)
     assert not ok and "first: DANGEROUS — first flag" in message and len(supervisor.calls) == 3
