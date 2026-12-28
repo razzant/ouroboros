@@ -385,6 +385,29 @@ def test_busy_schedule_table_does_not_rebuild_lanes_per_deferred_root(assigning,
     assert pending.visits < 10 * prefix.bit_length() * (len(waiting) + 1) and sum(builds) < 8 * prefix
 
 
+def test_child_limit_does_not_scan_unrelated_deferred_roots(assigning, monkeypatch):
+    from ouroboros import config
+    from supervisor import pool_admission, queue_schedules
+
+    count = 255
+    monkeypatch.setattr(config, "get_max_active_subagents_per_root", lambda: 1)
+    monkeypatch.setattr(queue_schedules, "schedule_table_transaction",
+                        Mock(side_effect=queue_schedules.ScheduleLockTimeout("held", reason="contention")))
+    workers.PENDING.extend(task(f"root-{i}", metadata={"schedule_id": f"s-{i}"}) for i in range(count))
+    children = [task(f"child-{i}", delegation_role="subagent", root_task_id="owner", parent_task_id="owner", depth=1)
+                for i in range(count)]
+    workers.PENDING.extend(children)
+    visits, acting = [], pool_admission.acting_children
+
+    def counted(root, running):
+        visits.append(len(running))
+        return acting(root, running)
+
+    monkeypatch.setattr(pool_admission, "acting_children", counted)
+    assert dispatch_choice.choose(queue, 100, limit=count) == children[:1]
+    assert sum(visits) <= 2 * count, "the child limit only needs the helpers of the same root"
+
+
 @pytest.mark.parametrize("lock", ["table", "origin"])
 def test_schedule_contention_keeps_both_places_without_claiming_a_worker(assigning, monkeypatch, lock):
     from concurrent.futures import ThreadPoolExecutor
@@ -490,7 +513,12 @@ def test_store_refusals_spend_no_slot_and_lookahead_is_not_demand(assigning, mon
     assert len(checked) <= held + dispatch_choice._LOOKAHEAD, "serve the first opening before reading the tail"
 
 
-def test_a_busy_store_is_tried_once_and_only_its_rows_wait(assigning, monkeypatch):
+@pytest.mark.parametrize("reason,selected", [
+    pytest.param("contention", False, id="contention"),
+    pytest.param("uninspectable", False, id="uninspectable"),
+    pytest.param("contention", True, id="unread-selection"),
+])
+def test_a_busy_store_is_tried_once_and_only_its_rows_wait(assigning, monkeypatch, reason, selected):
     from ouroboros import store, store_hot_facts
     from supervisor import worker_assignment
 
@@ -500,7 +528,15 @@ def test_a_busy_store_is_tried_once_and_only_its_rows_wait(assigning, monkeypatc
     assigning.original.busy_task_id = None
     busy = assigning.root / "another"
     rows = [task(f"busy-{i}", budget_drive_root=str(busy)) for i in range(256)]
-    workers.PENDING.extend([*rows, task("free")])
+    # The first batch reaches only busy-0. A writer in a later batch must still keep its turn.
+    monkeypatch.setenv("OUROBOROS_MAX_WORKERS", "1")
+    folder = dict(workspace_root=str(assigning.root), workspace_mode="external")
+    rows[1].update(folder)
+    if selected:
+        monkeypatch.setattr(dispatch_choice, "_ADMITTED", {})
+        rows[1]["_resume_selection"] = {"selected_by": "owner"}
+    writer, free = task("writer", **folder), task("free")
+    workers.PENDING.extend([*rows, writer, free])
     reads = []
     real = store_hot_facts.read_ahead
 
@@ -509,13 +545,19 @@ def test_a_busy_store_is_tried_once_and_only_its_rows_wait(assigning, monkeypatc
         if names := {name for root, name in requests if root == busy}:
             reads.append(names)
         return {**real([(r, tid) for r, tid in requests if r != busy]),
-                **{(str(r), tid): store.StoreBusy("busy") for r, tid in requests if r == busy}}
+                **{(str(r), tid): store.StoreBusy("busy", reason=reason) for r, tid in requests if r == busy}}
 
     with monkeypatch.context() as locked:
         locked.setattr(store_hot_facts, "read_ahead", read)
         workers.assign_tasks()
-    assert reads == [{"busy-0"}] and assigning.original.busy_task_id == "free"
-    assert workers.PENDING == rows
+    assert reads == [{"busy-0"}]
+    if selected:
+        assert rows[1].get("_resume_selection") == {"selected_by": "owner"} and not dispatch_choice._ADMITTED
+    if reason == "contention":
+        assert assigning.original.busy_task_id == "free" and workers.PENDING == [*rows, writer]
+        assert dispatch_choice.choose(queue, 100, limit=2) == rows[:2], "the first writer has priority on recovery"
+    else:
+        assert assigning.original.busy_task_id == "writer" and workers.PENDING == [*rows, free]
     assert dispatch_choice.choose(queue, 100) == [rows[0]], "the store is tried again on the next pass"
 
 
@@ -569,11 +611,13 @@ def test_late_busy_batch_cannot_replace_the_sleep_grant_read_for_repair(assignin
         return read(requests)
 
     revoke = Mock()
+    monkeypatch.setattr(dispatch_choice, "_ADMITTED", {})
     monkeypatch.setattr(budget_resume, "revoke_exact_budget_resume", revoke)
     monkeypatch.setattr(store_hot_facts, "read_ahead", late_busy)
     assert dispatch_choice.choose(queue, 100) == []
     assert batches == [{"sleeper"}, {"sleeper"}]
     assert revoke.call_count == int(stale)
+    assert ("sleeper" in dispatch_choice._ADMITTED) == (not stale)
     if not stale:
         assert dispatch_choice.choose(queue, 100) == [sleeper]
 
