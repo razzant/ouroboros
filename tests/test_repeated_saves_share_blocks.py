@@ -1,8 +1,8 @@
 """A work that saves the very patch or ZIP of an earlier work of its Project shares the disk with it
 (``artifact_storage.share_identical``), and every result stays whole and its own.
 
-Real clones where this disk makes them (macOS); elsewhere a stand-in that copies, so that the choice of the file, the
-check of its bytes and the exchange run on every system.
+Real clones where this disk makes them (macOS); on Linux a stand-in that copies, so that the choice of the file, the check
+of its bytes and the exchange run there too. Windows makes none and is not asked.
 """
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ from ouroboros.headless import finalize_task_artifacts, task_artifacts_dir
 from ouroboros.task_results import load_task_result, write_task_result
 from tests._workspace_git import git_repository
 
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="NTFS makes no clones")
+
 PICTURE = b"".join(sha256(bytes([number % 256, number // 256])).digest() for number in range(4096))  # no ZIP makes it small
 TEXT = "".join(f"line {number}\n" for number in range(20_000)).encode()
 
@@ -27,7 +29,7 @@ TEXT = "".join(f"line {number}\n" for number in range(20_000)).encode()
 def room(tmp_path, monkeypatch):
     """A Project's folder with a new text and a new picture; ``cloned`` holds every pair a clone was made of."""
     class Room:
-        root, repo, cloned = tmp_path / "data", git_repository(tmp_path / "repo"), []
+        root, repo, cloned, inodes = tmp_path / "data", git_repository(tmp_path / "repo"), [], set()
 
         def work(self, name: str, **fields) -> dict:
             fields = {"project_id": "room", "workspace_root": str(self.repo), "workspace_mode": "external", **fields}
@@ -42,6 +44,9 @@ def room(tmp_path, monkeypatch):
                 assert artifact_storage.stream_artifact_file(Path(row["path"])) == {key: row[key] for key in ("size", "sha256")}
             return self.files[name]
 
+        def leftovers(self) -> list:
+            return list((self.root / "task_results" / "artifacts").rglob(".*.tmp.*"))
+
     held = Room()
     held.files = {}
     held.root.mkdir()
@@ -50,9 +55,11 @@ def room(tmp_path, monkeypatch):
     real = artifact_storage.clone_file if sys.platform == "darwin" else lambda source, to: bool(shutil.copyfile(source, to))
 
     def clone(source, destination):
-        done = real(source, destination)
-        held.cloned.append((source.parent.name, source.name)) if done else None
-        return done
+        assert destination.parent == held.root / "task_results" / "artifacts"  # unread yet: outside every result
+        assert real(source, destination)
+        held.cloned.append((source.parent.name, source.name))
+        held.inodes.add(destination.lstat().st_ino)
+        return True
 
     monkeypatch.setattr(artifact_storage, "clone_file", clone)
     return held
@@ -64,6 +71,7 @@ def test_a_repeated_save_takes_the_disk_once_and_each_result_stays_whole(room):
     second = room.work("second")
     helper = room.work("helper", parent_task_id="second", root_task_id="second", delegation_role="subagent")
     assert {name for name, _file in room.cloned} == {"first", "second"} and len(room.cloned) == 4
+    assert room.inodes == {path.lstat().st_ino for files in (second, helper) for path in files.values()}  # each took its place
     for kind in ("workspace_patch", "workspace_file_outputs"):
         assert len({files[kind].read_bytes() for files in (first, second, helper)}) == 1
         if sys.platform == "darwin":
@@ -78,7 +86,7 @@ def test_a_repeated_save_takes_the_disk_once_and_each_result_stays_whole(room):
     second["workspace_file_outputs"].write_bytes(b"spoiled")
     with zipfile.ZipFile(third["workspace_file_outputs"]) as archive:
         assert archive.read("shot.png") == PICTURE
-    assert list(task_artifacts_dir(room.root, "third").glob(".*.tmp.*")) == []
+    assert room.leftovers() == []
 
 
 def test_only_equal_bytes_of_the_same_project_are_shared(room):
@@ -86,22 +94,31 @@ def test_only_equal_bytes_of_the_same_project_are_shared(room):
         path.write_bytes(path.read_bytes()[:-1] + b"?")
     room.work("elsewhere", project_id="other")
     second = room.work("second")
-    assert {name for name, _file in room.cloned} == {"first"}  # tried by size, refused by its bytes
+    assert {name for name, _file in room.cloned} == {"first"} and len(room.cloned) == 2  # tried by size, refused by its bytes
+    assert not room.inodes & {path.lstat().st_ino for path in second.values()} and room.leftovers() == []
     assert second["workspace_patch"].read_bytes() != room.files["first"]["workspace_patch"].read_bytes()
     with zipfile.ZipFile(second["workspace_file_outputs"]) as archive:
         assert archive.read("shot.png") == PICTURE
 
 
 def test_a_saving_that_cannot_be_made_leaves_the_save_alone(room, monkeypatch):
-    room.work("first")
-    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_: False)  # a disk without clones
-    room.work("second")
+    first = room.work("first")
+    read = artifact_storage.stream_artifact_file
 
-    def broken(source, destination):
-        Path(destination).write_bytes(b"half")
-        raise OSError("disk")
+    def broken(source, *args, **kwargs):
+        if ".tmp." in Path(source).name and Path(source).parent.name == "artifacts":
+            raise OSError("disk")
+        return read(source, *args, **kwargs)
 
-    monkeypatch.setattr(artifact_storage, "clone_file", broken)
-    room.work("third")
-    monkeypatch.setattr("ouroboros.task_store.newest_ids", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("busy")))
-    room.work("fourth")
+    with monkeypatch.context() as patch:
+        patch.setattr(artifact_storage, "stream_artifact_file", broken)  # the clone cannot be read
+        second = room.work("second")
+    assert len(room.cloned) == 2 and room.leftovers() == []
+    with monkeypatch.context() as patch:
+        patch.setattr(artifact_storage, "clone_file", lambda *_: False)  # a disk without clones
+        third = room.work("third")
+    with monkeypatch.context() as patch:
+        patch.setattr("ouroboros.task_store.newest_ids", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("busy")))
+        fourth = room.work("fourth")
+    assert len(room.cloned) == 2
+    assert len({files["workspace_patch"].read_bytes() for files in (first, second, third, fourth)}) == 1

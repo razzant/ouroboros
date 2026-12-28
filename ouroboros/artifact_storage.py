@@ -88,32 +88,38 @@ def clone_or_copy2(source: Any, destination: Any) -> Any:
     return shutil.copy2(source, destination)
 
 
-def share_identical(path: pathlib.Path, identity: Dict[str, Any], candidates: Iterable[pathlib.Path]) -> bool:
+def share_identical(path: pathlib.Path, identity: Dict[str, Any], candidates: Iterable[pathlib.Path],
+                    staging: pathlib.Path) -> bool:
     """Put a clone of an equal file in the place of PATH, whose measured ``size`` and ``sha256`` are IDENTITY: two results
-    with the same bytes then take the disk once, and each keeps a whole file of its own, to change or remove alone. A
-    candidate counts by its size, and its clone takes PATH's name only after its own bytes were read against IDENTITY.
-    PATH stays as it was written under ``FLOOR_BYTES``, on a volume that makes no clones and on any refusal."""
+    with the same bytes then take the disk once, and each keeps a whole file of its own, to change or remove alone. The
+    first candidate of that size is the one compared. Its clone waits in STAGING, a swept folder of the same volume where
+    nobody looks for results, until its own bytes were read against IDENTITY. PATH stays as it was written under
+    ``FLOOR_BYTES``, on a volume that makes no clones and on any refusal."""
     if identity["size"] < FLOOR_BYTES:
         return False
     for candidate in candidates:
-        temporary, owned = temporary_sibling(path), None
         try:
             found = candidate.lstat()
-            if not stat.S_ISREG(found.st_mode) or found.st_size != identity["size"]:
-                continue
-            if not clone_file(candidate, temporary):
-                return False
-            owned = temporary.lstat()
-            if stream_artifact_file(temporary)["sha256"] != identity["sha256"]:
-                continue
-            shutil.copymode(path, temporary)
-            temporary.replace(path)
-            return True
         except OSError:
-            continue  # gone, unreadable or changed meanwhile: PATH has the bytes already
-        finally:
-            unlink_owned_temp(temporary, owned, failed=True)
-    return False
+            continue
+        if stat.S_ISREG(found.st_mode) and found.st_size == identity["size"]:
+            break
+    else:
+        return False
+    temporary, owned = temporary_sibling(staging / path.name), None
+    try:
+        if not clone_file(candidate, temporary):
+            return False
+        owned = temporary.lstat()
+        if stream_artifact_file(temporary)["sha256"] != identity["sha256"]:
+            return False
+        shutil.copymode(path, temporary)
+        temporary.replace(path)
+        return True
+    except OSError:
+        return False  # gone or unreadable meanwhile: PATH has the bytes already
+    finally:
+        unlink_owned_temp(temporary, owned, failed=True)
 
 
 def _clonefile(source: pathlib.Path, destination: pathlib.Path, flags: int = 0) -> bool:
