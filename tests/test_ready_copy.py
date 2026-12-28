@@ -242,7 +242,8 @@ def test_a_changed_line_ending_rule_never_leaves_the_old_bytes(stand, monkeypatc
     assert ends() == b"same\r\n"
     stand.commit({}, "pkg/.gitattributes")
     own.write_bytes(b"*.txt text\n")
-    for eol, ending in (("lf", b"same\n"), ("crlf", b"same\r\n")):  # unset, each system has its own
+    ends()  # an ending nobody names: each system has its own, and the control above says which
+    for eol, ending in (("lf", b"same\n"), ("crlf", b"same\r\n")):
         config.write_bytes(f"[core]\n\teol = {eol}\n".encode())
         assert ends() == ending
 
