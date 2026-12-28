@@ -20,10 +20,12 @@ from tests import _dialogue as dialogue_test
 from tests import _room_browser_shared as room_browser
 
 import base64
+import io
 import json
 import os
 import re
 import struct
+import wave
 import zlib
 from pathlib import Path
 
@@ -72,9 +74,13 @@ def _png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
 
 def _wav(seconds: float = 0.4, rate: int = 8000) -> bytes:
     frames = int(seconds * rate)
-    data = b"".join(struct.pack("<h", int(8000 * ((i // 20) % 2 * 2 - 1))) for i in range(frames))
-    return (b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
-            + b"data" + struct.pack("<I", len(data)) + data)
+    data = bytes(2 * frames)  # Signed PCM16 silence, including when the player is unmuted.
+    wav = (b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
+           + b"data" + struct.pack("<I", len(data)) + data)
+    with wave.open(io.BytesIO(wav)) as audio:
+        assert audio.getsampwidth() == 2 and audio.getnframes() == frames
+        assert audio.readframes(frames) == bytes(2 * frames), "Only silent fixtures may reach the player"
+    return wav
 
 
 def _files() -> list[dict]:

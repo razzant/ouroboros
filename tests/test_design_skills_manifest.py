@@ -13,7 +13,7 @@ from ouroboros.contracts.skill_manifest import parse_skill_manifest_text
 REPO = Path(__file__).resolve().parents[1]
 PAYLOADS = {
     "ui_design": ("SKILL.md", "references/craft.md", "references/browser.md", "references/measure.js",
-                  "references/freeze.js", "references/brief.md", "references/live_stand.py",
+                  "references/browser_quiet.js", "references/freeze.js", "references/brief.md", "references/live_stand.py",
                   "references/place_plan.py", "assets/compare.html"),
     "consilium": ("SKILL.md",),
 }
@@ -38,6 +38,9 @@ def test_design_manifest_and_visible_metadata(tmp_path, monkeypatch, name):
     monkeypatch.setenv("OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS", "true")
     monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", tmp_path / "settings.json")
     assert install_builtin_skill(name, drive_root=tmp_path, seed_dir=REPO / "skills")["ok"]
+    if name == "ui_design":
+        installed = tmp_path / "skills" / "native" / name / "references/browser_quiet.js"
+        assert installed.read_bytes() == (REPO / "ouroboros/tools/browser_quiet.js").read_bytes()
     save_enabled(tmp_path, name, True, actor="owner_ui")
     ctx = SimpleNamespace(repo_dir=REPO, drive_root=tmp_path)
     for projection in (_build_installed_skills_section(ctx), session_skill_index(ctx)):

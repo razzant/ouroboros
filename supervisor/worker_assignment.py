@@ -558,8 +558,6 @@ def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = 
             if outcome is None and deferred is not None:  # unresolved: retried here, still demand
                 deferred.add(str(candidate.get("id") or ""))
             return bool(outcome)
-    except OwnerPauseRefused:
-        return False
     except Exception as exc:
         from supervisor.schedule_occurrence import contention
 
@@ -567,7 +565,7 @@ def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = 
             if deferred is not None:
                 deferred.add(str(candidate.get("id") or ""))
             log.info("Worker start of %s deferred: a schedule, control or store lock is busy", candidate.get("id"))
-        else:
+        elif not isinstance(exc, OwnerPauseRefused):
             log.exception("Scheduled worker start refused; authority or persistence unavailable")
         return False
     if generation.launches_closed():
@@ -960,8 +958,8 @@ def _price_queue_at_limit(remaining: float) -> bool:
     return True
 
 
-def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), refused=(), holders=None,
-                          unresolved_invalid_id_set=(), own_claim: str = "", stat: bool = True) -> bool:
+def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), holders=None,
+                          unresolved_invalid_id_set=(), own_claim: str = "", stat: bool = True, ancestry=None) -> bool:
     """The chooser's memory gates over one queued row, cheapest first, then the few stat reads a row they admitted
     pays (``stat``; the store gates are ``dispatch_choice``'s, read outside Q); also the launch's revalidation under Q
     (``own_claim``: the revalidating launch's own token, the one claim that does not exclude the row). Side-effect free
@@ -969,6 +967,7 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     from ouroboros.project_lease import candidate_is_leasable, lane_holders
     from ouroboros.project_placement import placement_blocked, refresh_pending_placement
     from ouroboros.config import get_max_active_subagents_per_root
+    from ouroboros.server_restart import agent_restart_root_hold
     from supervisor.conversation_lane import resumes_on_lane
     from supervisor.evolution_lifecycle import evolution_block_reason
     from supervisor.pool_admission import acting_children
@@ -978,12 +977,13 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     task_id = str(candidate.get("id") or "")
     root_task_id = str(candidate.get("root_task_id") or "").strip()
     claim = candidate.get(_LAUNCH_CLAIM) or {}
-    if (task_id in refused or task_id in selected or task_id in _pool().STOP_OWED
+    if (task_id in selected or task_id in _pool().STOP_OWED
             or placement_blocked(queue.DRIVE_ROOT, candidate)
             or candidate.get("_owner_hold")
             or candidate.get("_project_admission_restore_hold") or candidate.get(ADMISSION_RECEIPT_HOLD)
             or isinstance(expiry := candidate.get("_terminalization_retry"), dict) and expiry.get("unsubmitted_launch")
-            or claim and claim.get("token") != own_claim):
+            or claim and claim.get("token") != own_claim
+            or not own_claim and agent_restart_root_hold(candidate) and _unsent(candidate) is None):
         return True
     if _pool()._invalid_depth_deferred(candidate, unresolved_invalid_id_set):
         return True
@@ -1004,7 +1004,8 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
             # One member explicitly selected against THIS fence is admitted; the latch stays up for the rest (Q9).
             and not budget_fence_selected(candidate, queue.BUDGET_ROOT_FENCES.get(root_task_id))):
         return True
-    if root_cancellation_fenced(candidate, root_task_id or task_id) or _direct_actor_still_registered(task_id):
+    if (root_cancellation_fenced(candidate, root_task_id or task_id, ancestry)
+            or _direct_actor_still_registered(task_id)):
         # A cancelled ancestor, or the direct actor that parked this id has not released its registry entry yet:
         # no second live actor for one id.
         return True
@@ -1041,32 +1042,20 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
     placement, the launch's store gates, C2 and its repair), the launch and its revalidation, without what binds the
     project pool alone: its fence, the owner's cap and the folder lane. A dispatchable turn left without an idle
     carrier is the lane's to start one for. False: the chooser blocked. The caller holds no lock."""
-    from supervisor.conversation_lane import note_returns_waiting, owner_turn, ready_idle_carrier, resumes_on_lane
+    from supervisor.conversation_lane import note_returns_waiting, owner_turn, ready_idle_carrier
     from supervisor.dispatch_choice import choose
 
-    waiting, refused, deferred = set(), set(), set()
-    while True:
-        with _queue_lock:
-            if not any(resumes_on_lane(task) for task in _pool().PENDING):
-                break  # none queued: queued work keeps its one pass
-        chosen = choose(queue, remaining, unresolved_invalid_id_set, excluded=waiting | refused, lane=LANE_CONVERSATION)
-        if chosen is None:
-            return False
-        if not chosen:
-            break
-        [task] = chosen
-        with ExitStack() as off_q, queue.bindings_before_q(), _queue_lock:
-            if not any(row is task for row in _pool().PENDING):
-                continue  # settled since the choice: the next look decides
-            carrier = ready_idle_carrier(for_owner=owner_turn(task))
-            if carrier is None:
-                waiting.add(str(task.get("id") or ""))
-                continue
-            outcome = _claim_worker_launch(queue, task, carrier, deferred=deferred, off_q=off_q)
-            if outcome is False:
-                refused.add(str(task.get("id") or ""))
-            elif outcome is True:  # the inline path put it; bind it here under the same Q hold
-                _bind_running(queue, task, carrier)
+    waiting = set()
+
+    def offer(task, off_q):
+        carrier = ready_idle_carrier(for_owner=owner_turn(task))
+        if carrier is None:
+            waiting.add(str(task.get("id") or ""))
+        elif _claim_worker_launch(queue, task, carrier, off_q=off_q) is True:
+            _bind_running(queue, task, carrier)
+
+    if choose(queue, remaining, unresolved_invalid_id_set, offer_turn=offer) is None:
+        return False
     with _queue_lock:
         note_returns_waiting(len(waiting))
     return True

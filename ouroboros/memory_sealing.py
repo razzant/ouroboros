@@ -57,7 +57,7 @@ class LocalSealFacts:
             # Only open recipients need a repeat lookup. A sealed owner row may still be the earlier copy for
             # someone else. Use the facts in hand: without the Place account snapshot, keep a possible recipient.
             words = {digest for _, meta, _ in opened if (digest := meta.get("text_sha256"))
-                     and not owner_speech(meta, row_author(meta))}
+                     and not owner_speech(meta, row_author(meta), forwards=True)}
             repeats = ((rank, pos, source) for digest, rank, pos, source in self.repeats if digest in words) if words else ()
             for rank, pos, source in chain(repeats, (row for row in self.later if row[1] > first)):
                 if rank not in selected:

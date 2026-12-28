@@ -686,6 +686,30 @@ test('discovery-only automatic chrome change falls back to full paint without st
     editor.destroy();
 });
 
+test('an owner preview that brings the list shown leaves its rows as drawn; another list draws them anew', async (t) => {
+    const { createAvailableSubagentsEditor } = await import('../modules/subagents_settings.js');
+    const env = setup(t), createElement = env.document.createElement, host = new NodeStub();
+    env.document.createElement = (tag) => { const node = createElement(tag); return tag === 'template' ? Object.assign(node, { content: node }) : node; };
+    host.id = 'setup-agents';
+    env.mount.appendChild(host);
+    const editor = createAvailableSubagentsEditor({ hostId: 'setup-agents', baseline: 'generated' });
+    editor.mount({ bindStatus: false });
+    const shown = (...items) => editor.applyOwnerPreview({ available_subagents: { enabled: true, items }, diagnostics: [] }).applied;
+    const row = () => host.querySelector('[data-subagent-row]'), said = () => host.querySelector('[data-subagents-diagnostics]');
+    const mine = api('mine', 'vendor/model-a', { review_eligible: true });
+    assert.ok(shown(mine));
+    const drawn = row();
+    editor.setPreviewFailure(new Error('Down.'));
+    assert.match(said().textContent, /Down\./);
+    assert.ok(drawn && shown(mine));
+    assert.equal(row(), drawn, 'an open choice or a caret in it stays');
+    assert.deepEqual([said().hidden, editor.dirty], [true, true], 'what the failure before it said goes');
+    assert.ok(shown(mine, api('other', 'vendor/model-b')));
+    assert.notEqual(row(), drawn);
+    assert.deepEqual(editor.setting.items.map((item) => item.subagent_id), ['mine', 'other']);
+    editor.destroy();
+});
+
 test('an agent\'s page names its source from a descriptor that arrives late, and the form keeps what the owner typed', async (t) => {
     const items = [api('late-descriptor', 'claudexor::agy-models=claude-x')];
     const meta = { setup_contract: { scopedModelCatalogs: true }, connections: [] };

@@ -149,7 +149,7 @@ settings_integrity.py, settings_launch_inputs.py, deployment_policy.py — fixed
 gateway/settings.py, owner_settings.py, owner_authorship.py — `/api/settings` and the one write of `settings.json` (§7.1)
 secret_masking.py, ouroboros/gateway/secret_rows.py, settings_secrets.py — secrets stay masked, shown only on request (§4, §7.1)
 model_slots.py, review_model_routes.py, server_runtime.py — models of roles and reviewers, ready providers (§2, §6.2, §7)
-composer_cognition.py, route_choice.py, ouroboros/gateway/owner_effort.py — model and effort of a room or a work (§6.2, §7.1)
+composer_cognition.py, room_choices.py, route_choice.py, gateway/owner_effort.py — room and work choices (§6.2, §7.1)
 routing_policy.py, ouroboros/gateway/model_routing.py — rules by which a plugin chooses a work's model (§6.2)
 safety_config.py, ouroboros/gateway/safety_settings.py — how much Safety checks, by which model and rules (§6.1)
 remote_placement.py, remote_recipients.py, ouroboros/gateway/engine_connections.py — engines on other computers, consent (§4, §6.3)

@@ -406,12 +406,11 @@ def presence_disposition(exc: Exception) -> str:
     disposition = "blocked"
     if code in {"places_unreadable", "chat_log_unwritable", "presence_result_missing", "presence_bindings_unreadable",
                 "presence_resources_unavailable", "presence_attempt_outcome_unknown",
-                "presence_result_unreadable", "presence_event_identity_unproven",
-                "presence_start_unwritable", "cost_accounting_unavailable"}:
+                "presence_result_unreadable", "presence_start_unwritable", "cost_accounting_unavailable"}:
         disposition = "retry"
     elif code in {"presence_attachment_admission_rejected", "presence_binding_wrong_transport",
                   "presence_conversation_key_required", "presence_admission_conversation_mismatch",
-                  "presence_event_identity_conflict", "presence_origin_mismatch"}:
+                  "presence_event_identity_conflict", "presence_event_identity_unproven", "presence_origin_mismatch"}:
         disposition = "rejected"
     if getattr(exc, "disposition", "") in {"retained", "retry"}:
         disposition = exc.disposition  # the runner holds the durable attempt authority

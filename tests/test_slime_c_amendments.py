@@ -393,7 +393,6 @@ class TestSealedFinalPackage:
             return {"content": '{"promote": false, "objective": ""}'}, {"cost": 0}
 
         monkeypatch.setattr(obs, "chat_observed", fake_chat_observed)
-        monkeypatch.setattr(post_task_evolution, "_active_campaign_objective", lambda: "")
 
         sealed = build_sealed_final_package(
             {"artifacts": [{"name": "report.pdf", "path": str(art / "report.pdf"),

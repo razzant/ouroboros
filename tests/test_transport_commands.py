@@ -216,6 +216,25 @@ def test_an_answer_or_a_cards_label_is_no_command_and_a_typed_panic_still_stops(
     assert ctx.state["owner_external_id"] is None and ctx.sent == []
 
 
+@pytest.mark.parametrize("forwarded", [True, False], ids=["forwarded", "typed"])
+def test_a_command_the_owner_forwarded_is_words_to_the_main_loop_and_only_panic_still_stops(monkeypatch, forwarded):
+    """Their own bound account delivers it and another author wrote it (#6637): it reaches the conversation."""
+    import server
+    from supervisor import message_bus
+
+    routed, restarted, stopped = [], [], []
+    ctx = Ctx({"owner_id": 7, "owner_chat_id": 42, "owner_external_id": 7, "owner_external_chat_id": 42})
+    monkeypatch.setattr(message_bus, "log_chat", lambda *_a, **_k: None)
+    monkeypatch.setattr(server, "_execute_panic_stop", lambda *_a: stopped.append(True))
+    monkeypatch.setattr(server, "_perform_owner_restart", lambda *_a: (not restarted.append(True), ""))
+    monkeypatch.setattr(server, "_route_owner_message", lambda _bridge, _ctx, message: routed.append(message["text"]))
+    message = {"forward_origin": {"type": "hidden_user", "sender_user_name": "Vera"}}
+    for text in ("/restart", "/panic"):
+        server._process_bridge_updates(Bridge([{"chat": {"id": 42}, "from": {"id": 7}, "text": text, "source": "skill:telegram",
+                                                "transport": {"kind": "telegram", **({"message": message} if forwarded else {})}}]), 0, ctx)
+    assert (routed, restarted, len(ctx.sent)) == ((["/restart"], [], 0) if forwarded else ([], [True], 1)) and stopped == [True]
+
+
 def _real_bridge(*texts, chat_id=1, user_id=1, source="web"):
     """The real queue-backed bridge with a batch already waiting."""
     from supervisor.message_bus import LocalChatBridge

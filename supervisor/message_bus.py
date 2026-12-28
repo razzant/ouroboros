@@ -355,8 +355,8 @@ class LocalChatBridge:
         if keeps_binding(msg):  # the host delivered the owner's Telegram act here: its binding stays
             return
         if isinstance(transport, dict) and transport and chat_id != 1:  # never the host's marks (chat_references)
-            self._chat_transports[chat_id] = {key: value for key, value in transport.items()
-                                              if key not in ("exact_reply", "host_address", "telegram_root")}
+            self._chat_transports[chat_id] = {key: value for key, value in transport.items()  # nor this message's own facts
+                                              if key not in ("exact_reply", "host_address", "telegram_root", "message")}
         else:
             self._chat_transports.pop(chat_id, None)
 

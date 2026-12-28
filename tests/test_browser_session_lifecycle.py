@@ -130,7 +130,7 @@ def test_a_command_sees_a_copy_of_its_callers_context_and_the_session_start_sees
         assert owner.close() is True
 
 
-def test_the_bridge_refuses_its_own_loop_and_a_dead_loop_at_once():
+def test_the_bridge_refuses_its_own_loop_and_a_dead_loop_at_once(caplog):
     owner = browser_session.BrowserOwner()
 
     async def wait_on_itself():
@@ -168,6 +168,62 @@ def test_the_bridge_refuses_its_own_loop_and_a_dead_loop_at_once():
     caller.start()
     caller.join(10)
     assert isinstance(heard["run"], browser_session.BrowserSessionClosed) and heard["close"] is False, heard
+    warnings = _session_warnings(caplog)
+    assert len(warnings) == 1 and "already ended" in warnings[0], warnings
+
+
+def _session_warnings(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.name == browser_session.log.name and r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("pending, busy", [(0, False), (1, False), (0, True), (2, True)])
+def test_first_close_warns_once_for_all_unfinished_work(monkeypatch, caplog, pending, busy):
+    owner = browser_session.BrowserOwner()
+    owner.run(asyncio.sleep(0))
+    release = threading.Event()
+    tasks = []
+
+    async def resist_cancellation(ended):
+        try:
+            await _never()
+        except asyncio.CancelledError:
+            await ended.wait()
+
+    async def closing():
+        # These callbacks run after shutdown has returned its result, before the loop stops.
+        shutdown = asyncio.current_task()
+        if pending:
+            ended = asyncio.Event()
+            for _ in range(pending):
+                tasks.append(asyncio.create_task(resist_cancellation(ended)))
+            await asyncio.sleep(0)  # start the tasks before cancellation
+            shutdown.add_done_callback(lambda _: ended.set())
+        if busy:
+            shutdown.add_done_callback(lambda _: release.wait(30))
+        return True
+
+    if pending:
+        monkeypatch.setattr(browser_session, "_CANCEL_WAIT_SEC", 0.05)
+    if busy:
+        monkeypatch.setattr(browser_session, "_CLOSE_STEP_SEC", 0.05)
+    try:
+        for _ in range(2):
+            assert owner.close(closing) is (not pending and not busy)
+    finally:
+        release.set()
+        owner._thread.join(10)
+        assert not owner._thread.is_alive()
+        owner._loop.close()  # not closed by the owner if the thread outlived the join
+    assert all(task.done() for task in tasks)
+    warnings = _session_warnings(caplog)
+    assert len(warnings) == int(pending > 0 or busy), warnings
+    if warnings:
+        _, marker, count = warnings[0].partition("pending after cancellation: ")
+        assert bool(marker) == bool(pending)
+        if pending:
+            assert int(count.split(";")[0]) == pending
+        assert ("loop thread did not stop" in warnings[0]) is busy
 
 
 def test_closing_settles_a_hung_command_and_a_concurrent_close_reports_the_first():
@@ -253,7 +309,7 @@ async def _never():
     ("slow", None, False),  # without a driver every handle present must close
     ("already gone", None, True),
 ])
-def test_a_close_is_confirmed_by_its_driver_stop(monkeypatch, context_close, driver_stop, confirmed):
+def test_a_close_is_confirmed_by_its_driver_stop(monkeypatch, caplog, context_close, driver_stop, confirmed):
     monkeypatch.setattr(browser_session, "_CLOSE_STEP_SEC", 0.2)
     generation = BrowserState()
     browser_session.owner_of(generation).run(asyncio.sleep(0))
@@ -277,6 +333,9 @@ def test_a_close_is_confirmed_by_its_driver_stop(monkeypatch, context_close, dri
     assert calls == ["context"] + (["driver"] if driver_stop else [])  # each later step runs whatever came before
     assert getattr(generation, "_cleanup_done", False) is confirmed  # unconfirmed: it stays counted
     assert not loop_thread.is_alive() and generation._browser_context is None and generation.pw_instance is None
+    if not confirmed:
+        warnings = _session_warnings(caplog)
+        assert len(warnings) == 1 and "did not close" in warnings[0], warnings
 
 
 def test_concurrent_closes_elect_one_that_closes_what_the_generation_holds(monkeypatch):

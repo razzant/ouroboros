@@ -246,6 +246,24 @@ def test_a_message_no_longer_than_its_address_never_stands_as_one():
     assert forms.owner_opening(long).startswith(forms.owner_pointer(long) + " [answer to my question «Which way?»] own answer: \"the long one, ")
 
 
+@pytest.mark.parametrize("origin, lead", [
+    ({"forward_origin": {"type": "hidden_user", "sender_user_name": "Vera"}}, '"Vera", forwarded by my human; '),
+    ({"forward_origin": {"type": "hidden_user"}}, "an unnamed author, forwarded by my human; "), ({}, "")], ids=["forward", "unnamed", "typed"])
+def test_the_shortest_form_of_a_forward_keeps_whose_words_follow(origin, lead):
+    """(#6637) That form drops the message's head; a typed message is known by its address alone."""
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.dialogue_provenance import row_author
+    from ouroboros.memory_inventory import row_meta
+
+    row = {"chat_id": 1, "direction": "in", "ts": "2026-10-27T12:01:00+00:00", "text": "Yes, publish it. " * 30, "user_id": 42,
+           "source": "skill:telegram", "sender_label": "Telegram (owner)", "client_message_id": "tg:9:42:1",
+           "transport": {"kind": "telegram", "conversation_id": "42", **({"message": origin} if origin else {})}}
+    address = row_address(row)
+    word = mv._spoken((address, row_meta(row), 1), row_author(row), {address["row_sha256"]: row})
+    pointer = f"[{lead}{format_address(address)}] ({word['chars']} chars)"
+    assert forms.owner_pointer(word) == pointer and forms.owner_opening(word).startswith(f"{pointer} Yes, publish it.")
+
+
 def test_a_shorter_form_says_the_route_a_rooms_messages_came_by():
     """Every message named its own route; now the room's line says it once, for the only room of a conversation too."""
     group = syn.conversation(1, words=1, owner=True)

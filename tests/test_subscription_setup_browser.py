@@ -8,6 +8,10 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from tests._onboarding_shared import (
+    LIVE_SNAPSHOT, _pool, _profile, _routed,
+    onboarding as onboarding,  # explicit re-export of the real atomic settings fixture
+)
 from tests._subscription_browser_shared import (
     PREVIEW_META as PREVIEW_META,
     PREVIEW_SCOPE as PREVIEW_SCOPE,
@@ -21,10 +25,7 @@ from tests._subscription_browser_shared import (
     subscription_ui as subscription_ui,
 )
 from tests._wizard_walk import past_quick_steps, rail_shows_its_steps, step_order, walk
-from tests.test_onboarding_complete_endpoint import (
-    LIVE_SNAPSHOT, _choose_tiers_elsewhere, _pool, _profile, _setup_state,
-    onboarding as onboarding,  # explicit re-export of the real atomic settings fixture
-)
+from tests.test_onboarding_complete_endpoint import _choose_tiers_elsewhere, _setup_state
 from tests.ui_chat_viewport_smoke import wait_drawer_closed
 
 pytestmark = [pytest.mark.ui_browser]
@@ -72,6 +73,19 @@ def held_route(page, routes, request, method="POST"):
         if remaining <= 0:
             raise AssertionError(f"no route holds {request.method} {request.url}")
         page.wait_for_timeout(min(25, remaining * 1000))
+
+
+def codex_engine(ui):
+    """The engine a real Start reads beside the fixture's Preview: one verified Codex account that also lists the models
+    the fixture's status gives Codex. Start checks a generated list's session models against this inventory."""
+    codex = LIVE_SNAPSHOT['harnesses'][1]
+    (shown,) = [row for row in ui['fixture']['status']['harnesses'] if row['id'] == 'codex']
+    return {
+        **LIVE_SNAPSHOT, 'harnesses': [{**codex, 'models': [*codex['models'], *shown['models']]}],
+        'profiles': {'profiles': [_profile('codex', 'personal')], 'harnessAccounts': [],
+                     'accountPools': [_pool('codex', {'kind': 'profile', 'profileId': 'personal'})]},
+        'model_catalog': ui['fixture']['catalog']['items'],
+    }
 
 
 def _refresh_changed_inventory(page):
@@ -129,12 +143,7 @@ def test_cursor_login_and_catalog_are_not_execution_readiness(subscription_ui):
 def test_codex_quick_setup_computes_skipped_steps_and_finishes_once(subscription_ui, onboarding):
     ui = subscription_ui
     ui['backend']['client'] = onboarding.client
-    onboarding.calls['snapshot_payload'] = {
-        **LIVE_SNAPSHOT, 'harnesses': [LIVE_SNAPSHOT['harnesses'][1]],
-        'profiles': {'profiles': [_profile('codex', 'personal')], 'harnessAccounts': [],
-                     'accountPools': [_pool('codex', {'kind': 'profile', 'profileId': 'personal'})]},
-        'model_catalog': ui['fixture']['catalog']['items'],
-    }
+    onboarding.calls['snapshot_payload'] = codex_engine(ui)
     ui['fixture']['status']['profiles']['profiles'] = ui['fixture']['status']['profiles']['profiles'][:1]
     page = ui["page"]
     page.goto(ui["url"] + "/onboarding")
@@ -156,6 +165,7 @@ def test_codex_quick_setup_computes_skipped_steps_and_finishes_once(subscription
     assert len(writes) == 1
     assert "OPENROUTER_API_KEY" not in writes[0]
     assert writes[0]["OUROBOROS_MODEL"] == 'claudexor::codex=gpt-test'
+    assert writes[0]["generatedSubagents"] is True, "Start has the engine check the untouched list's models again"
     # The reviewers are the catalog rows marked Reviewer; no lane is sent or kept.
     assert [row.get("review_eligible") for row in writes[0]["OUROBOROS_SUBAGENTS"]["items"]] == [True]
     assert not any(path == '/api/settings' for path, _ in ui["posts"])
@@ -192,7 +202,16 @@ def test_summary_local_artifact_and_late_review_pool_preserve_the_draft(subscrip
     preview_path = "**/api/onboarding/subagents/preview"
     held = []
     page.route(preview_path, lambda route: held.append(route))
-    with page.expect_request(preview_path) as asked:
+    # A read sent on an earlier step may still be out, past this hold, and Continue would join it. A limit typed here
+    # makes another draft: every read of it is held, whoever asks first.
+    spending = page.locator('[data-collapse="api-budget"]')
+    if not spending.evaluate("node => node.open"):
+        spending.locator(":scope > summary").click()
+    limit = spending.locator("#total-budget")
+    expect(limit).not_to_have_value("137.25")
+    with page.expect_request(lambda request: request.url.endswith("/subagents/preview")
+                             and (request.post_data_json or {}).get("TOTAL_BUDGET") == 137.25) as asked:
+        limit.fill("137.25")
         page.click("#next-btn")
     page.wait_for_selector(".summary-card")
     summary = page.locator(".summary-card")
@@ -693,7 +712,8 @@ def test_failed_preview_allows_manual_main_and_visible_reviewer_recovery_before_
     }
     page.goto(ui['url'] + '/onboarding')
     page.wait_for_selector('#next-btn:not([disabled])')
-    page.wait_for_function("() => document.querySelector('#onboarding-access-note').textContent.includes('listed no models')")
+    page.wait_for_function("() => document.querySelector('#onboarding-programs-note').textContent.startsWith('Codex listed no models.')")
+    assert page.locator('#onboarding-programs-skip').is_hidden(), 'nothing is left to set up without the only program'
     assert not any(path == '/api/onboarding/complete' for path, _ in ui['posts'])
     page.set_viewport_size({'width': 390, 'height': 844})
     assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
@@ -711,9 +731,10 @@ def test_failed_preview_allows_manual_main_and_visible_reviewer_recovery_before_
     page.wait_for_selector('#skip-presets-btn:not([hidden])')
     assert page.locator('#skip-presets-btn').text_content().strip() == 'Skip agent defaults'
     page.click('#skip-presets-btn')
-    page.wait_for_function("() => document.querySelector('[data-recovery-note]')?.textContent.includes('Skipping kept the assigned reviewers if there was a saved list')")
+    page.wait_for_function("() => document.querySelector('[data-recovery-note]')?.textContent.includes('Start saves them as shown')")
     assert not any(path == '/api/onboarding/complete' for path, _ in ui['posts']), 'Recovery is a preview, not a write'
     assert not onboarding.settings_path.exists()
+    assert 'Agent defaults are skipped.' in page.locator('#onboarding-left-out-note').inner_text()
     reviewers = page.locator('.summary-kv').filter(has=page.get_by_text('Reviewers', exact=True))
     assert 'claudexor::codex=owner-main · Computer: This computer · Account: personal' in reviewers.inner_text()
     capture(page, 'manual-main-reviewer-recovery')
@@ -721,10 +742,11 @@ def test_failed_preview_allows_manual_main_and_visible_reviewer_recovery_before_
         walk(page, 'summary', 'models')
         page.locator('[data-model-role="main"] [data-model-role-model]').fill('new-main')
         walk(page, 'models', 'summary')
-        page.wait_for_selector('#skip-presets-btn:not([hidden])')
-        assert page.locator('#next-btn').is_enabled()
-        assert 'Main changed; reviewers keep the assignments shown above' in page.locator('[data-recovery-note]').inner_text()
-        assert 'owner-main' in reviewers.inner_text() and 'new-main' not in reviewers.inner_text()
+        # Nobody edited the list, so its reviewer follows the Main it was prepared for.
+        page.wait_for_function("() => [...document.querySelectorAll('.summary-kv')].some((row) => row.textContent.includes('codex=new-main · Computer'))")
+        page.wait_for_selector('#next-btn:not([disabled])')
+        assert 'owner-main' not in reviewers.inner_text()
+        assert page.locator('#skip-presets-btn').is_hidden() and page.locator('#onboarding-left-out-undo').is_visible()
     elif edit_after_recovery:
         # The reviewers are rows of the Models step's catalog: edit one there.
         walk(page, 'summary', 'models')
@@ -747,11 +769,66 @@ def test_failed_preview_allows_manual_main_and_visible_reviewer_recovery_before_
     assert marked == [row for row in bodies[0]['OUROBOROS_SUBAGENTS']['items'] if row.get('review_eligible') is True]
     assert 'OUROBOROS_REVIEWER_SLOTS' not in saved
     assert onboarding.calls['supervisor'] == 1
-    assert marked, 'Skip agent defaults kept the reviewers: none were dropped'
+    assert marked, 'Skip agent defaults leaves a reviewer'
     for index, row in enumerate(marked):
-        expected = 'owner-deep' if edit_after_recovery is True and index == 0 else 'owner-main'
+        expected = {'main': 'new-main', True: 'owner-deep' if index == 0 else 'owner-main'}.get(edit_after_recovery, 'owner-main')
         assert row['route'] == {'kind': 'api_model', 'target_id': f'claudexor::codex={expected}',
                                 'credential_profile_id': 'personal'}
+
+
+@pytest.mark.parametrize('ends', ['without-it', 'with-it-after-all'])
+def test_setup_goes_on_without_a_program_that_lists_no_models_only_when_told_to(subscription_ui, onboarding, ends):
+    """Codex answers and Cursor lists nothing. Setup names Cursor and waits; going on without it stays in view until
+    Start, can be taken back, and Start saves the list Summary shows."""
+    ui, page = subscription_ui, subscription_ui['page']
+    ui['backend'].update(preview_client=onboarding.client, client=onboarding.client)
+    ui['fixture']['status']['profiles']['profiles'].append({
+        'profile': {'profile_id': 'desk', 'harness_id': 'cursor', 'enabled': True},
+        'status': {'verification': 'passed', 'availability': 'available'}})
+
+    def engine(cursor_models):
+        onboarding.calls['snapshot_payload'] = {
+            **LIVE_SNAPSHOT, 'profiles': _routed('codex', 'cursor'),
+            'harnesses': [LIVE_SNAPSHOT['harnesses'][1], {
+                'id': 'cursor', 'status': 'ok', 'enabled': True, 'models': [{'id': model} for model in cursor_models]}],
+            'model_catalog': ui['fixture']['catalog']['items'], 'model_sources': ui['fixture']['catalog']['model_sources']}
+
+    def shown(part, words):
+        page.wait_for_function("([part, words]) => document.querySelector(`#onboarding-${part}-note`).textContent.startsWith(words)",
+                               arg=[part, words])
+
+    engine([])
+    page.goto(ui['url'] + '/onboarding')
+    shown('programs', 'Cursor listed no models.')
+    assert page.locator('#onboarding-programs-row .btn').all_inner_texts() == ['Try again', 'Continue without Cursor']
+    page.click('#quick-start-btn')
+    page.wait_for_function("() => document.querySelector('.wizard-error').textContent === 'Choose above how to continue.'")
+    page.click('#onboarding-programs-skip')
+    shown('left-out', 'Setup adds no agents for Cursor.')
+    page.wait_for_function("() => document.activeElement.id === 'onboarding-left-out-note'")
+    walk(page, 'accounts', 'summary')
+    shown('left-out', 'Setup adds no agents for Cursor.')
+    page.wait_for_selector('#onboarding-left-out-undo:not([disabled])')
+    reviewers = page.locator('.summary-kv').filter(has=page.get_by_text('Reviewers', exact=True))
+    page.wait_for_selector('[data-summary-assignments][open]')  # what the choice changed is in view
+    assert 'codex=' in reviewers.inner_text() and 'cursor=' not in reviewers.inner_text()
+    capture(page, f'left-out-program-{ends}')
+    if ends == 'with-it-after-all':
+        page.click('#onboarding-left-out-undo')
+        shown('programs', 'Cursor listed no models.')
+        engine(['grok-4.7-high', 'grok-4.7-medium'])
+        page.click('#onboarding-programs-retry')
+        page.wait_for_function("() => document.querySelector('#onboarding-programs-row').hidden")
+        assert 'codex=' in reviewers.inner_text() and 'cursor=' in reviewers.inner_text()
+    assert not onboarding.settings_path.exists(), 'only Start saves'
+    page.click('#next-btn')
+    page.wait_for_url(ui['url'] + '/')
+    (sent,) = [body for path, body in ui['posts'] if path == '/api/onboarding/complete']
+    assert sent.get('skipSubscriptionPresetsFor') == (['cursor'] if ends == 'without-it' else None)
+    saved = json.loads(onboarding.saved()['OUROBOROS_SUBAGENTS'])
+    assert [row['subagent_id'] for row in saved['items']] == [row['subagent_id'] for row in sent['OUROBOROS_SUBAGENTS']['items']]
+    assert {row['route']['target_id'].partition('=')[0] for row in saved['items'] if row['route']['kind'] == 'agent_session'} == (
+        {'codex'} if ends == 'without-it' else {'codex', 'cursor'})
 
 
 def test_failed_main_reviewer_recovery_does_not_latch_finish(subscription_ui):
@@ -778,7 +855,7 @@ def test_failed_main_reviewer_recovery_does_not_latch_finish(subscription_ui):
     assert not any(path == '/api/onboarding/complete' for path, _ in ui['posts'])
     ui['backend'].pop('recovery_error')
     page.click('#skip-presets-btn')
-    page.wait_for_function("() => document.querySelector('[data-recovery-note]')?.textContent.includes('Skipping kept the assigned reviewers if there was a saved list')")
+    page.wait_for_function("() => document.querySelector('[data-recovery-note]')?.textContent.includes('Start saves them as shown')")
     page.click('#next-btn')
     page.wait_for_url(ui['url'] + '/')
     bodies = [body for path, body in ui['posts'] if path == '/api/onboarding/complete']
@@ -1397,12 +1474,7 @@ def test_a_repeat_setup_keeps_the_local_only_fallback_until_its_route_is_typed(s
     assert (form['fallbackModel'], form['localFallbackOnly'], form['localRoutingMode']) == (label, True, 'fallback')
     ui['bootstrap']['initialState'] = form
     ui['backend']['client'] = onboarding.client
-    onboarding.calls['snapshot_payload'] = {
-        **LIVE_SNAPSHOT, 'harnesses': [LIVE_SNAPSHOT['harnesses'][1]],
-        'profiles': {'profiles': [_profile('codex', 'personal')], 'harnessAccounts': [],
-                     'accountPools': [_pool('codex', {'kind': 'profile', 'profileId': 'personal'})]},
-        'model_catalog': ui['fixture']['catalog']['items'],
-    }
+    onboarding.calls['snapshot_payload'] = codex_engine(ui)
     ui['fixture']['status']['profiles']['profiles'] = ui['fixture']['status']['profiles']['profiles'][:1]
     page.goto(ui['url'] + '/onboarding')
     page.click('#next-btn')

@@ -144,7 +144,8 @@ class BrowserOwner:
         """Close once, from any thread but the loop's own: run the first caller's ``closing`` there
         (it says whether the handles closed), end what is still pending, stop and join the loop.
         True only when all of it is confirmed; a concurrent second call runs nothing of its own and
-        reports the first one's outcome."""
+        reports the first one's outcome. Only the first logs unfinished loop work; individual
+        handle failures are logged where they happen."""
         self._refuse_own_thread()
         with self._lock:
             first, self._closing = not self._closing, True
@@ -154,13 +155,22 @@ class BrowserOwner:
         confirmed = loop is None  # an empty generation never started a thread
         try:
             if loop is not None:
+                causes = []
                 if thread.is_alive():
                     shutdown = contextvars.Context().run(asyncio.run_coroutine_threadsafe,
                                                          self._shutdown(closing), loop)
-                    confirmed = bool(shutdown.result(timeout=_CLOSE_WAIT_SEC))
+                    confirmed, pending = shutdown.result(timeout=_CLOSE_WAIT_SEC)
+                    if pending:
+                        causes.append(f"tasks still pending after cancellation: {pending}")
                     loop.call_soon_threadsafe(loop.stop)
+                else:
+                    causes.append("loop thread had already ended")
                 thread.join(_CLOSE_STEP_SEC)
-                confirmed = confirmed and not thread.is_alive()
+                if thread.is_alive():
+                    causes.append(f"loop thread did not stop within {_CLOSE_STEP_SEC} s")
+                if causes:
+                    confirmed = False
+                    log.warning("Browser session close is unconfirmed: %s", "; ".join(causes))
         except Exception:
             log.warning("Browser session close is unconfirmed", exc_info=True)
             confirmed = False
@@ -175,7 +185,8 @@ class BrowserOwner:
             self._closed.set()
         return confirmed
 
-    async def _shutdown(self, closing: Optional[Callable[[], Awaitable[bool]]]) -> bool:
+    async def _shutdown(self, closing: Optional[Callable[[], Awaitable[bool]]]) -> tuple[bool, int]:
+        """Whether the handles closed, and how many other tasks outlived cancellation."""
         confirmed = True
         if closing is not None:
             try:
@@ -187,10 +198,10 @@ class BrowserOwner:
         tasks = [task for task in asyncio.all_tasks() if task is not current]
         for task in tasks:  # hung commands and requests still waiting for their decision
             task.cancel()
-        if tasks:
-            _done, pending = await asyncio.wait(tasks, timeout=_CANCEL_WAIT_SEC)
-            confirmed = confirmed and not pending
-        return confirmed
+        if not tasks:
+            return confirmed, 0
+        _done, pending = await asyncio.wait(tasks, timeout=_CANCEL_WAIT_SEC)
+        return confirmed, len(pending)
 
     def _settle_pending(self) -> None:
         """Cancel what still waits (its caller hears the session closed); an outcome the loop already

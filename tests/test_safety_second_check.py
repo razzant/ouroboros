@@ -126,12 +126,13 @@ OFFLINE = "RuntimeError: the community hall's printer is offline"
 
 
 @pytest.mark.parametrize("second,error", [
-    ("raised_413", "its route's provider refused the second check's request as too large (HTTP 413 alone); nothing "
-                   "was truncated"),
+    ("raised_413", "its route's provider refused the second check's request as too large (HTTP 413 alone); the "
+                   "fitted request kept the call's arguments whole"),
     ("body_error", "its route's provider refused the second check's request as too large (its answer states a size "
-                   "refusal, not quoted here, provider body code 400); nothing was truncated"),
+                   "refusal, not quoted here, provider body code 400); the fitted request kept the call's arguments "
+                   "whole"),
     ("body_413", "its route's provider refused the second check's request as too large (provider body code 413 "
-                 "alone); nothing was truncated"),
+                 "alone); the fitted request kept the call's arguments whole"),
     ("raised_other", OFFLINE), ("unparseable", "it returned no verdict")])
 def test_a_second_checks_own_failure_is_named_as_its_own_and_the_first_verdict_stands(supervisor, monkeypatch, second,
                                                                                       error):

@@ -32,7 +32,9 @@ from tests._tool_result_delivery_shared import measured_fit
 
 PINNED = chromium_runtime.CHROMIUM_VERSION
 CHROMIUM_SUPPLY = ("(Playwright; pinned Chrome for Testing headless shell, Chromium sandbox requested at launch "
-                   "(no per-process isolation check)); ")
+                   "(no per-process isolation check)); audio output disabled at launch and speech blocked by page script; ")
+WEBKIT_CONDITIONS = ("Browser conditions: webkit 26.0 (Playwright); page script forces mute and blocks "
+                     "Web Audio output and speech; no device-level mute; ")
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
 
 
@@ -107,8 +109,14 @@ def _fake_playwright(ctx, launches, page_factory):
     def engine(name, version):
         async def launch(**_kw):
             launches.append(name)
-            context = types.SimpleNamespace(new_page=coro(lambda: page_factory(ctx)), route=coro(lambda *_a: None),
-                                            close=coro(lambda: None))
+            scripts = []
+
+            async def new_page():
+                assert scripts == [browser_mod.quiet_browser_script(name)]
+                return page_factory(ctx)
+
+            context = types.SimpleNamespace(add_init_script=coro(scripts.append), new_page=new_page,
+                                            route=coro(lambda *_a: None), close=coro(lambda: None))
             return types.SimpleNamespace(new_context=coro(lambda **_kw: context), is_connected=lambda: True,
                                          close=coro(lambda: None), version=version)
         return types.SimpleNamespace(launch=launch)
@@ -165,7 +173,7 @@ def test_setup_disables_only_the_iframe_evasion_and_records_generation_facts(fak
     assert (again, same) == (page, generation) and len(FakeStealth.applied) == 1 and launches == ["chromium"]
     _page, recreated = browser_mod._ensure_browser(ctx, engine="webkit")
     assert recreated is not generation and launches == ["chromium", "webkit"]
-    assert recreated.browser_conditions.startswith("Browser conditions: webkit 26.0 (Playwright); ")
+    assert recreated.browser_conditions.startswith(WEBKIT_CONDITIONS)
     assert generation.browser_conditions.startswith(f"Browser conditions: chromium {PINNED}")
 
 
@@ -190,6 +198,18 @@ def test_an_incomplete_setup_records_no_facts(fake_browser):
     with pytest.raises(RuntimeError, match="new_page failed"):
         browser_mod._ensure_browser(ctx)
     assert not getattr(ctx.browser_state, "browser_conditions", "")
+
+
+@pytest.mark.parametrize("content", [None, "  "])
+def test_no_page_opens_without_the_quiet_script(tmp_path, fake_browser, monkeypatch, content):
+    ctx = _ctx()
+    fake_browser(ctx, page_factory=lambda _: pytest.fail("page opened without the script"))
+    monkeypatch.setattr(browser_mod, "__file__", str(tmp_path / "browser.py"))
+    if content is not None:
+        (tmp_path / "browser_quiet.js").write_text(content, encoding="utf-8")
+    with pytest.raises((FileNotFoundError, RuntimeError), match="browser_quiet.js"):
+        browser_mod._ensure_browser(ctx, engine="webkit")
+    assert ctx.browser_state.browser is None
 
 
 def test_a_retired_call_reports_its_own_generation_never_the_replacement(monkeypatch):
@@ -454,8 +474,8 @@ def test_engine_switch_then_infrastructure_retry_keeps_its_own_expectation(stick
         row, _ = _browse_through_the_loop(sticky.registry, tmp_path, 30, executor=executor, engine="webkit")
         result = row["tool_result"]
         assert (result.status, result.producer_text) == ("ok", "Fake page body"), result.text
-        assert result.host_annotations == ("Browser conditions: webkit 26.0 (Playwright); "
-                                           "playwright-stealth evasions applied except iframe.contentWindow.",)
+        assert result.host_annotations == (
+            WEBKIT_CONDITIONS + "playwright-stealth evasions applied except iframe.contentWindow.",)
         assert launches == ["chromium", "webkit", "webkit"]
         assert all(g._cleanup_done for g in generations[:2])
         assert ctx.browser_state is generations[2]

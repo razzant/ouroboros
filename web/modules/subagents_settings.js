@@ -1292,13 +1292,16 @@ export function createAvailableSubagentsEditor({
         }
     }
 
+    // An answer that brings the very list shown keeps its rows as drawn.
+    const sameRows = (setting) => Boolean(setting) && state.loaded && sameSaved(setting, state.setting)
+        && setting.items.every((row, index) => row.route.engine === state.setting.items[index].route.engine);
+
     function applyGeneratedPreview(response) {
         const parsed = parseAvailableSubagentsSetting(response?.available_subagents);
         state.source = String(response?.source || state.source || 'onboarding_default');
         state.diagnostics = response?.diagnostics || [];
         const canApply = generatedPreviewCanReplace({ dirty: state.dirty || state.choice?.open, parsedSetting: parsed.setting });
-        const sameAssignment = parsed.setting && state.loaded && sameSaved(parsed.setting, state.setting)
-            && parsed.setting.items.every((row, index) => row.route.engine === state.setting.items[index].route.engine);
+        const sameAssignment = sameRows(parsed.setting);
         if (canApply) {
             adoptPreviewComparison(response);
             Object.assign(state, { loaded: true, parseError: '', saveAttempted: false, allowEmptyReviewPool: sameAssignment && state.allowEmptyReviewPool });
@@ -1414,11 +1417,11 @@ export function createAvailableSubagentsEditor({
         applyOwnerPreview(response) {
             const parsed = parseAvailableSubagentsSetting(response?.available_subagents);
             if (!parsed.setting) return { applied: false, error: parsed.error };
-            const confirmed = state.allowEmptyReviewPool && sameSaved(parsed.setting, state.setting);  // the tick holds for the list it was given for
+            const same = sameRows(parsed.setting), confirmed = state.allowEmptyReviewPool && sameSaved(parsed.setting, state.setting);  // the tick holds for the list it was given for
             adoptPreviewComparison(response);
-            load(parsed.setting, { source: 'configured_by_owner', diagnostics: response?.diagnostics || [] });
-            state.allowEmptyReviewPool = confirmed;
-            markDirty({ structural: true }); paint();
+            if (!same) load(parsed.setting, { source: 'configured_by_owner' });
+            Object.assign(state, { allowEmptyReviewPool: confirmed, diagnostics: response?.diagnostics || [] });
+            markDirty({ structural: true }); paint({ discoveryOnly: same });
             return { applied: true, error: '' };
         },
         /** Settings: the document just read. A never-saved roster shows the candidate the server proposes. */

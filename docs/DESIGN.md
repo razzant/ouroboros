@@ -290,7 +290,8 @@ address whose older choice has not carried over yet. A browser that refuses cook
 keeps the choice for its address only and says so; refusing storage as well, it lasts
 until the window reloads. The installation scope is the theme's alone: a touch screen's
 Interface size and the notification choices (§9) stay with each address. Switching repaints
-mounted charts and diagrams without rebuilding views or losing drafts. A chart the host
+mounted charts and diagrams without rebuilding views or losing drafts, and so does a skill's
+stylesheet that comes or goes ("Skills in the page"). A chart the host
 draws (widgets, living cards) gives its series four default colours in one order,
 deeper in Light (#474); Markdown charts and iframe interiors keep their author's
 colours. Keeping the choice through a desktop quit needs an app (launcher) from
@@ -1287,7 +1288,8 @@ questions stay model-authored even when typed. A press of a host-drawn control (
 button) is the owner's act and the command it composes is host text: no owner row is written,
 and the command's one System receipt (`command_reply`) or the work it starts carries the press;
 words the owner typed into the control (an Evolution objective) stay theirs, exactly as typed
-(`ui_control`).
+(`ui_control`). A forward is the owner's act too: its bubble keeps their sender line, which then names
+the words' writer (`Telegram (name) · forwarded from …`, or only `forwarded`); Copy takes the words alone.
 
 A host fact has a subject, and the subject names its carrier: a task's fact is a
 row of its card, a fact about the owner's message is the typed annotation on that
@@ -2495,7 +2497,9 @@ least) only while a room shows it on a visible page; a source that fails says
 capsule, lists what folds; with no room even for it (a phone's row, which Ouroboros's picture
 leads), each chip is listed in "+" under its skill's name. A skill's trusted page module works
 only through its small context (its provider, a notice, words into the draft,
-its own stylesheet) and never draws into the composer or the feed. A module that fails is off for
+its own stylesheet) and never draws into the composer or the feed. Before first paint a reload requests
+the previous page's active sheets. Shipped colours may show first after recovery, in a new window, while skills
+load, if storage is full, the browser cannot wait or a sheet takes over a second. A module that fails is off for
 this page and the rest of the page keeps working. One ordinary notice names it
 once and leaves by itself; the module stands as a case: a row on the card that
 starts Extensions › Skills and an entry on Ouroboros's card in Settings, each
@@ -2519,7 +2523,7 @@ Code that stops the page later than a second after its start is not held; Close,
 Stop or the skill's switch stops it. The way out of a page that froze is the
 surface's own: quit or close it and open it again. Opened with `?hold=all`, a page holds every such item for that
 load (`Held back: this page was opened with everything held.`), each released by
-its own control. Ouroboros reads the fact in one System row in the chat that
+its own control, and shows no skill's stylesheet: the way back from a look that makes the page unusable. Ouroboros reads the fact in one System row in the chat that
 owns the item.
 
 ### Sign-ins on a skill's card
@@ -3532,17 +3536,16 @@ Review & start computes the skipped model and reviewer steps before showing
 Summary. An untouched role may take a proposal there; a role the owner keeps, a
 cleared one included, is never proposed over, and a kept Main without access
 holds up neither Accounts nor Review & start: Models and Start say what it still
-needs. After a failed automatic setup, an explicit recovery action prepares
-the reviewers. Its name says what it does (Skip agent defaults), never a result
-setup cannot know before the press; its note afterwards says what it did: it
-kept the reviewers of a saved agent list and otherwise chose the selected Main
-model for them, disclosed as one model for every review, not diversity. Summary
-shows the result before a separate Start saves it. For a session or a
-subscription model, a reviewer's row also names the computer it runs on and
-its subscription account (the pin, else Auto); a model paid by key or the
-local one names neither. Later manual edits stay authoritative. Completion
-without the automatic preset
-leaves later configuration to Settings. Summary leads with the first hour's choices, one row each in the rail's
+needs. If a program lists no usable models, one row under Subscriptions and
+wherever the team appears names each cause with its programs, Try again first,
+then Continue without them by name when possible, technical reasons under
+Details. A refused Start shows the same choice. A second row names omissions
+through Summary and lets the owner undo them. Skip agent defaults on Summary
+covers every program. Both choices keep sign-ins, say whose Reviewer marks
+were removed from an edited list and reveal the resulting assignments before
+a separate Start. Later edits stand. A session or subscription reviewer's row
+names the computer and account (pin or Auto). Key and local rows name neither.
+Summary leads with the first hour's choices, one row each in the rail's
 order: connections, Main by source and model (a pinned account too), Access, Consciousness where offered, Skills with
 Change, the limits; where a first state is to come its copy says Start also begins the first conversation. One
 «Models, agents and reviewers» disclosure names exactly the assignments the one atomic Finish saves, each role

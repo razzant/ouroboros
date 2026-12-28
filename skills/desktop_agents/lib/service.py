@@ -90,7 +90,8 @@ class Service(Notices, Authority):
                  notify: Optional[Callable[[Optional[str], str, str, str], tuple[int, dict]]] = None,
                  stop_state: Optional[Callable] = None, panic: Optional[Callable[[], bool]] = None,
                  late_result: Optional[Callable[[dict], tuple[int, dict]]] = None,
-                 origin: Optional[Callable[..., str]] = None, room: Optional[Callable[[str], dict]] = None,
+                 origin: Optional[Callable[..., str | tuple[str, datetime | None]]] = None,
+                 room: Optional[Callable[[str], dict]] = None,
                  panic_quiet: Optional[Callable[[], bool]] = None, log: Optional[Callable] = None,
                  admitted: Optional[Callable[[], bool]] = None, installation: str = "") -> None:
         self.state_dir = pathlib.Path(state_dir)
@@ -531,6 +532,26 @@ class Service(Notices, Authority):
         """Why a call may not act now, as its result says it."""
         return "the task was stopped" if not self._running() else "this skill was turned off or removed"
 
+    def _panic_stamp(self) -> tuple | None:
+        """Identify the entry and, for a link, the regular file the host reads. None cannot prove continuity."""
+        from ouroboros.installation_stop import _identity, _regular, panic_input_path
+
+        if not self.installation:  # no file behind an injected reader; the plugin's own reader vetoes a missing root
+            return ()
+        path = panic_input_path(self.installation)
+        try:
+            entry = path.lstat()
+            if not (entry.st_dev and entry.st_ino):
+                return None
+            if _regular(entry):
+                return (_identity(entry),)
+            target = path.stat()
+            if not (_regular(target) and target.st_dev and target.st_ino):
+                return None
+            return _identity(entry), _identity(target)
+        except (OSError, ValueError):
+            return None
+
     def _host_ok(self) -> bool:
         """The installation's Panic (any thread); an unreadable answer is Panic."""
         if not self.panic:
@@ -564,26 +585,34 @@ class Service(Notices, Authority):
         return row, refusal, reason
 
     def _source_state(self, record: dict) -> str:
+        return self._source_check(record)[0]
+
+    def _source_check(self, record: dict) -> tuple[str, datetime | None]:
         """A reference includes its room. Otherwise compare the recorded address inside the host's
         verified read. A task bucket is valid only while the work has no local room. A closed
         Project is never such a bucket. Busy or unreadable controls keep the letter for later."""
         if not self.origin:
-            return ""
+            return "", None
+
+        def read(**kwargs):
+            result = self.origin(record, **kwargs)
+            return (result, None) if isinstance(result, str) else result
+
         try:
             where = record.get("return_to") or {}
             if record.get("call_ref") or not where or not self.room:
-                return self.origin(record)
+                return read()
             if not record.get("origin_task_id"):
-                return self.origin(record) if "local" in where else "held"
+                return read() if "local" in where else ("held", None)
 
             def matches(place):
                 if "local" in where:
                     return not (_where(place) or place.get("unavailable"))
                 return _where(place) == where
 
-            return self.origin(record, room_matches=matches)
+            return read(room_matches=matches)
         except Exception:
-            return "held"
+            return "held", None
 
     def _watermark(self, program: str, target: dict) -> dict:
         if program == "codex":

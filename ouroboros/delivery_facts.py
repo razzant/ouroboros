@@ -526,7 +526,9 @@ def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[li
         objective = _flat_text(contract.get("objective")) if isinstance(contract, dict) else ""
         expected = _flat_text(contract.get("expected_output")) if isinstance(contract, dict) else ""
         init_row = next((row for row in rows if row.get("source") == "initial_text"), None)
-        has_own_owner_open = any(row.get("source") == "initial_user" and not row.get("carried") for row in rows)
+        # Below stand the words of the message that opened this work, or the whole of what it forwarded.
+        has_own_owner_open = any(row.get("source") == "initial_user" and not row.get("carried") or row.get("source") == "owner_forward"
+                                 and _flat_text(row.get("content")) == objective for row in rows)
         init_txt = _flat_text(init_row.get("content")) if init_row else ""
         place_txt = "\n\n".join(t for row in rows if row.get("source") == "place_confirmed" and (t := _flat_text(row.get("content"))))
         if place_txt:

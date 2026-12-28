@@ -360,12 +360,11 @@ def _route_inspection_tool_entries() -> List[ToolEntry]:
         ToolEntry("inspect_route", {
             "name": "inspect_route",
             "description": (
-                "Inspect a model route (acting route by default, or named route, role, or subagent_id): "
-                "serving controls/floors, connection & refusal episodes, dated OpenRouter catalog (price, cache discount, "
-                "quantization, uptime, latency, throughput, context/output limits), bounded empirical usage.sqlite history (per-upstream cost, "
-                "effective $/M, cache %, cache-base provenance, p50/p90 latency/TTFT, accepted/failed/unresolved, "
-                "failure causes), cold/warm counterfactual cost, and passive Claudexor quota/computer facts. "
-                "No OpenRouter HTTP on non-OpenRouter lanes."
+                "Inspect a route (default: acting): controls/floors, connection & refusals, dated OpenRouter catalog "
+                "(prices, cache discount, quantization, uptime, latency, throughput, limits), bounded usage.sqlite history "
+                "by upstream (cost, $/M, cache % & base source, p50/p90 latency/TTFT, accepted/failed/unresolved, "
+                "failures, unresolved_causes, post_response_accounting_failed_calls), cold/warm cost estimates, passive "
+                "Claudexor quotas/computers. OpenRouter HTTP only for OpenRouter."
             ),
             "parameters": {"type": "object", "properties": {
                 "route": {"type": "string", "description": "Exact model route (e.g. openrouter::z-ai/glm-5.3); omit for acting route."},
@@ -405,9 +404,9 @@ def _switch_model_entry() -> ToolEntry:
             "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
                       "description": "With owner_words: this work's primary, its room's model, the default of new Main work and rooms, or Main's role. In Cyber Pro the settings writer makes your own room/Main changes."},
             "project_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
-                           "description": "Scope room: id, list or '*' (all active); omit for this work's room."},
+                           "description": "Room: id, list of open ids or '*' (all open). Omit for this room."},
             "match_model": {"type": "string",
-                            "description": "Batch room filter (project_id='*' or list): a pinned model or route/connection prefix (openrouter@name, claudexor::codex, local); Main-following rooms stay."},
+                            "description": "Batch filter ('*' or list): model or route prefix (openrouter@name, claudexor::codex, local). Skips Follow Main and Rules."},
             "effort": {"type": "string", "enum": list(EFFORT_SCALE),
                        "description": "Next-round effort inside human's range. Main keeps its level outside Cyber Pro (delegate deeper thinking via schedule_subagent(effort=…)); child/evolution/wake moves in range; a pinned/model-named focus keeps its own."},
             "primary": {"type": "string", "enum": ["return", "wait", "set"],

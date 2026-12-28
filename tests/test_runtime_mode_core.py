@@ -536,6 +536,7 @@ def test_light_mode_does_not_block_skill_exec_at_registry_layer(tmp_path, monkey
 @pytest.mark.parametrize("path", [
     "ouroboros/safety.py",
     "ouroboros/safety_evidence.py",  # a leaf carved out of a protected module keeps its label
+    "ouroboros/safety_wake.py",
     "ouroboros/contracts/plugin_api.py",
     ".github/workflows/ci.yml",
 ])

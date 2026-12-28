@@ -23,7 +23,7 @@ from ouroboros.owner_citation import SHOWN, shown_rows
 from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE as UNWRITABLE
 from ouroboros.safety_evidence import (
     CARD_FORM_MAIL, CARRIED_WORDS, MAIL_UNKINDED, OPENING_CARD_FORM, SOURCE_AUTHORS, UNATTRIBUTED, closure_notice,
-    preferred_return_word, returned_source_clock,
+    address_paths, preferred_return_word, returned_source_clock,
 )
 from ouroboros.utils import assert_test_data_path, utc_now_iso
 
@@ -220,25 +220,32 @@ def owner_rows_with_ids(ctx):
                for row in (*post_answer_context(view), *view.shown_owner_rows) if row.get("row_sha256")])
 
 
-def owner_seen(kept, listed=()):
-    """The digests of my human's rows the readings kept for this call and these words' gate (``kept``) saw,
-    ``listed`` (each row's ids from ``owner_rows_with_ids``) added."""
-    marks = [row["owner_words"] for row in kept if row and row.get("owner_words")]
-    return set().union(*(mark["seen"] for mark in marks), *listed)
+def speech_card_action(tool, arguments, effect, descriptor, binding, destinations, facts):
+    """Only a scalar delivery ID unused by the declared operation may vary between readings."""
+    from ouroboros.tool_effects import argument_value, bound_declaration
+
+    if type(arguments.get("request_id")) in (str, int) and effect.text != "request_id":
+        when = argument_value(bound_declaration(descriptor), "tool.sends.when")
+        paths = address_paths(tool, arguments, effect=effect)
+        if ("request_id",) not in paths and not (isinstance(when, Mapping) and "request_id" in when):
+            arguments = {k: v for k, v in arguments.items() if k != "request_id"}
+    possible = {p["place_id"]: p.get("possible_routes") for p in facts.get("places", ()) if p.get("candidate")}
+    return subject_digest(tool, [*binding, arguments, sorted(destinations), facts.get("touches"), possible])
 
 
-def superseded_cards(kept):
-    """Card answer id digests already read by a later re-reading that still came back flagged."""
-    return set().union(*(row.get("superseded_cards", ()) for row in kept if row))
+def owner_seen(credit, kept):
+    """Only this operation supports an exit. Work-wide reads prevent reopening waits and reusing retired cards."""
+    def seen(row):
+        return row.get("owner_words", {}).get("seen", ())
+    waited = set().union(*(seen(row) for row in kept), *(row.get("waited", ()) for row in kept))
+    return set(seen(credit)), waited, set().union(*(row.get("superseded_cards", ()) for row in kept))
 
 
 _CARD_AUDIENCE = "Audience: "
 
 
 def owner_card_matches(ctx, subject, *, rows=None, exclude=(), fresh=False):
-    """My human's answered cards in this work (from the listing ``owner_rows_with_ids`` reads) that hold what
-    ``subject()`` resolves (``_card_holds``) and whose ids do not meet ``exclude``, as ``(row, ids)``.
-    Unanswered card closures (``closure_notice``) and unavailable card submissions (``OWNER_CARD_INPUT``) never count."""
+    """Answered cards holding this subject as (row, ids), excluding retired ids, closures and unavailable inputs."""
     from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_SOURCES, is_answered_card
 
     pairs = owner_rows_with_ids(ctx) if rows is None else rows
@@ -348,11 +355,8 @@ def _older(row, card) -> bool:
 
 
 def cards_to_supersede(ctx, subject, *, rows, prior_seen):
-    """Matching card id digests a flagged reading of ``rows`` (the rows it read) supersedes: a matching card some
-    earlier reading already saw (``prior_seen``), or one any unseen non-matching owner row is not proven older than
-    (``_older``): a later word of theirs, or one whose order is unknown, needs a fresh answer."""
-    matches = owner_card_matches(ctx, subject, rows=rows) if rows else []
-    return _superseded_matches(matches, rows, prior_seen)
+    """A flag retires a card already read or possibly withdrawn by a later or undated owner row."""
+    return _superseded_matches(owner_card_matches(ctx, subject, rows=rows), rows, prior_seen) if rows else set()
 
 
 def _superseded_matches(matches, rows, prior_seen):
@@ -360,11 +364,7 @@ def _superseded_matches(matches, rows, prior_seen):
         return set()
     matched = {id(row) for row, _ in matches}
     others = [row for row, ids in rows or () if id(row) not in matched and row["source"] != SHOWN and not (ids & prior_seen)]
-    stale: set[str] = set()
-    for row, ids in matches:
-        if ids & prior_seen or not all(_older(other, row) for other in others):
-            stale.update(ids)
-    return stale
+    return set().union(*(ids for row, ids in matches if ids & prior_seen or not all(_older(other, row) for other in others)))
 
 
 def answer_name(row):
@@ -384,7 +384,8 @@ def prior_snapshot(key: str, task_id: str, digest: str):
     with _PRIOR_LOCK:
         rows = _PRIOR_VERDICTS.get(key, {})
         prior = rows.get(slot, {})
-        other_flags = [row for k, row in rows.items() if k != slot and row.get("digest") == digest and row.get("flagged")]
+        other_flags = [row for k, row in rows.items() if k != slot and row.get("digest") == digest
+                       and row.get("flagged") and not row.get("decision_only")]
         gates: dict[str, list[dict]] = {}
         for row in rows.values():
             if row.get("gate"):
@@ -471,43 +472,38 @@ def _judge(key, marks):
 def _track_returned(ctx, tool_name, result):
     """Per tool, the level this work's last call through it was returned at, never its reasons or sources: they stay
     with the task it was returned to (``safety._PENDING_NOTE``). A call let through ends it."""
-    verdicts = () if result[0] else getattr(result, "verdicts", ())
-    key = (result[0] or verdicts) and _work_key(ctx)
+    level = getattr(result, "status", "")
+    key = (result[0] or level in _FLAG_RANK) and _work_key(ctx)
     if key:
         with _PRIOR_LOCK:
             tools = _RETURNED.pop(key, {})
             tools.pop(tool_name, None)
-            if verdicts:
-                tools[tool_name] = {"status": verdicts[-1].get("status", "")}
+            if not result[0]:
+                tools[tool_name] = {"status": level}
             if tools:
                 _RETURNED[key] = tools
             while len(_RETURNED) > 512:
                 _RETURNED.popitem(last=False)
 
 
-# A work's flagged calls as its other workers find them. The tasks of one work may run in several worker processes,
-# each keeping its returns in its own memory (above). What crosses them lies in the work's canonical task tree and
-# leaves with it (``drive_pruning.prune_task_trees``): ``task_trees/<root>/safety_flags/<key>/``, a folder for each key
-# a reading in this work flagged, the exact call's digest (``subject_digest``) and, for DANGEROUS declared words, their
-# words and destination key (``safety._words_key``); each flag in it an empty file named by its level and an opaque
-# version. A check opens only its own keys' folders, without a lock or a count, so no other key's flags judge or crowd
-# out its own. A flag its folder refuses is kept as the same name in the work's canonical store instead, one addressed
-# row per key that a check looks up by its own keys alone (``_stored``) and that leaves with the tree. A store that
-# cannot answer is not one that keeps nothing: its keys are unread for that check, which then waits for a reading, and
-# the next check asks again. No words, recipients, arguments, reasons, quotes, sources, task or step ids, and no
-# authority to repeat: a flag only makes a call judged (``WorkFlags``).
+# Workers share only opaque flags, never reasons, sources or release authority. A check reads
+# only its exact call's digest and, for DANGEROUS speech, the words and destination key.
+# Each flag is an empty file in task_trees/<root>/safety_flags/<key>/ or, if refused there,
+# the same name in the store's indexed row (``_stored``). Both leave with the tree
+# (``drive_pruning.prune_task_trees``). Wake versions carry a view and action stamp or "unknown".
 FLAGS_DIR = "safety_flags"
 _FLAG_RANK = {"SUSPICIOUS": 1, "DANGEROUS": 2}
-_FLAG_NAME, _FLAG_KEY = re.compile(r"(SUSPICIOUS|DANGEROUS)\.[0-9a-f]{12}"), re.compile(r"[0-9a-f]{64}")
+_FLAG_KEY = re.compile(r"[0-9a-f]{64}")
+_FLAG_NAME = re.compile(r"(SUSPICIOUS|DANGEROUS)\.[0-9a-f]{12}(?:\.w(?:[0-9a-f]{64}|unknown))?")
 
 
 def flags_path(ctx):
     """This work's flag folders in its canonical task tree; None for a context naming no root task or data root."""
-    from ouroboros.preflight_receipts import canonical_data_root
+    from ouroboros.tool_access_paths import optional_canonical_data_root
     from ouroboros.task_results import validate_task_id
     try:
-        data, root = canonical_data_root(ctx), _root_id(ctx)
-        return pathlib.Path(data) / "task_trees" / validate_task_id(root) / FLAGS_DIR if data and root else None
+        data, root = optional_canonical_data_root(ctx), _root_id(ctx)
+        return data / "task_trees" / validate_task_id(root) / FLAGS_DIR if data and root else None
     except Exception:  # no tree to share: this process keeps its own record
         return None
 
@@ -617,14 +613,10 @@ def retire_kept_flags(data_root, root_id):
 
 
 class WorkFlags:
-    """One check's read of its own keys' folders (``flags_path``), with what the work's store keeps for those keys
-    where a folder refused a flag (``_stored``), taken just before it decides. ``judged``: a worker of this work had the
-    exact call (``digest``) or these words to this destination (``words``, resolved only when the work holds a flag
-    folder or a kept flag) returned (``found``), or such a key cannot be read, its folder or its store's row. A key
-    without flags is judged by nothing there, whatever else the work flagged. That only makes the call judged in this
-    work (``safety._assess_call``): a reading decides it and, while none can be made, it waits; never a release. The
-    mind's one repeat and my human's card stay with the process the call was returned in, and depend on the specific
-    local verdict's snapshot (``change``), which a key read as unread never matches."""
+    """One snapshot of this exact call and its words to this destination, across folders and store.
+    A flag (``found``) or a gap makes the key ``judged``: no unchecked admission. A gap keeps any
+    visible versions for wake comparison but can never confirm a release. Only the process holding
+    the return can verify the snapshot (``change``) for its repeat or answered card."""
 
     def __init__(self, ctx, digest, words=None, resolved=""):
         self.ctx, self.digest, self.words_of, self.path = ctx, digest, words, flags_path(ctx)
@@ -651,9 +643,7 @@ class WorkFlags:
         return self.answer == "some"
 
     def _ask(self, keys, work=False):
-        """The store's answer for those of KEYS not yet asked, in one read (``_stored``), and with WORK whether it keeps
-        any flag of this work (``answer``). Once it keeps none, a later key has none; once it could not answer, a later
-        key is unread (``unread``, a state like no other) without asking again in this check."""
+        """Ask once for new keys. A work-wide 'none' or 'unread' covers later keys too."""
         if self.path is None:
             return
         keys, work = [key for key in _flag_keys(*keys) if key not in self.stored], work and not self.answer
@@ -670,10 +660,10 @@ class WorkFlags:
         return got[0][key] if got else ("unread", uuid.uuid4().hex)
 
     @staticmethod
-    def _combined(state, stored):  # an unknown in either carrier leaves the snapshot unknown
-        if not stored or state[:1] in (("gap",), ("unread",)):
-            return state
-        return stored if stored[:1] in (("gap",), ("unread",)) else tuple(sorted({*state, *stored}))
+    def _combined(state, stored):  # keep the gap first, and visible wake versions from either carrier behind it
+        if state[:1] in (("gap",), ("unread",)):
+            return state + stored
+        return stored + state if stored[:1] in (("gap",), ("unread",)) else tuple(sorted({*state, *stored}))
 
     def _state(self, key):
         if key not in self.states and self.path is not None:
@@ -682,15 +672,16 @@ class WorkFlags:
         return self.states.get(key, ())
 
     def again(self):
-        """The folders and the store read anew, the words' key as resolved: a decision after a long request reads what
-        the request left, never this read."""
+        """Read both carriers again after a long request, keeping the resolved words key."""
         return WorkFlags(self.ctx, self.digest, self.words_of, self.words)
 
     def change(self, basis):
         """First mismatch with the exact verdict's snapshot: changed, unverified, or empty if it matches."""
-        if self.path is None:
-            return ""
         snapshot = basis.get("flag_snapshot")
+        if basis.get("record_gap"):
+            return "unverified"
+        if self.path is None:
+            return "unverified" if snapshot else ""
         if snapshot is None or snapshot[0] != str(self.path):
             return "unverified"
         states, keys = snapshot[1], _flag_keys(self.digest, self.words, *snapshot[1])
@@ -704,8 +695,7 @@ class WorkFlags:
         return ""
 
     def told(self, local):
-        """Why a call no reading answered waits: it was returned here (``local``), else each flag another worker
-        stored on one of its keys, named with that key's own level, else a key whose flags cannot be read."""
+        """Explain an unread call's wait by local return, each shared level, or missing evidence."""
         if local or not self.judged:
             return "It was returned in this work before"
         if self.found:
@@ -715,8 +705,7 @@ class WorkFlags:
         return "This work's record of earlier Safety objections could not be read"
 
     def held(self, assessment, local, hold):
-        """A call judged in this work that no reading answered (``assessment``) waits: a let-through becomes ``hold``
-        (``safety._hold``); a hold judged only by the record says why."""
+        """Hold an unread call over a prior flag, adding the shared reason to an existing hold."""
         from ouroboros.safety import _Assessment
 
         allowed, message = assessment
@@ -727,20 +716,14 @@ class WorkFlags:
         return _Assessment(False, f"{message}\n{reason}.", status=getattr(assessment, "status", ""),
                            cause=getattr(assessment, "cause", ""))
 
-    def settle(self, status, gate="", replace=False, final=False):
-        """Record this check's obtained reading in its keys' folders. A flag adds a file under a new version, at the
-        stricter of its level and those of the flags this check read there (``replace``: a reading of my human's later
-        words gives its own level to the keys it found flagged), then removes those it read; ``gate``: DANGEROUS words'
-        key. SAFE removes only the flags this check read, never one stored since. A flag returns what the folders say
-        of its keys for the local verdict (``current``): as written where nothing else changed since this check read
-        them, else as read. A refused, malformed or unreadable folder leaves its contents alone when it cannot be
-        safely used; the work's store keeps the flag instead, removing only names read there (``_keep``). The stored
-        fact is readable even while the folder leaves the comparison unverified. If neither keeps it, ``_judge``
-        remembers it locally and ``ControlAuthorityUnavailable`` parks the task, or ``unshared`` reports the loss in
-        host finalization. SAFE removes no flag it never read."""
+    def settle(self, status, gate="", replace=False, final=False, view="", preserve=False):
+        """Write before retiring observed versions. Across gaps refresh only the same view and level.
+        Folder failure falls back to the store, failure of both to a local mark and pause
+        (disclosed loss in finalization). Return the snapshot as written if unchanged."""
+        replace = replace and not preserve
         flagged = {**dict.fromkeys(self.found if replace else (), status), self.digest: status,
                    **({gate: "DANGEROUS"} if gate else {})} if status in _FLAG_RANK else {}
-        if self.path is None or not (flagged or status == "SAFE" and self.found):
+        if self.path is None or not (flagged or status == "SAFE" and self.found and not preserve):
             return None
         words = self.words or (self.words_of() if flagged and self.words_of is not None else "")
         keys = _flag_keys(self.digest, words, *flagged)
@@ -749,16 +732,25 @@ class WorkFlags:
 
         def write(key, level):  # a flag first, then those this check read; SAFE only removes those
             ask = bool(self.stored.get(key))  # the store keeps KEY's flags or could not say: reads around a write ask
-            saw, folder, name = states[key] if _flag_level(states[key]) else (), self.path / key, ""
-            if level and not (replace and key in self.found):
+            retire = key in self.seen  # never retire a gate first resolved during this write
+            saw, folder, name = states[key] if retire and _flag_level(states[key]) else (), self.path / key, ""
+            if level and retire and not preserve and not (replace and key in self.found):
                 level = max(level, self.found.get(key) or _flag_level(saw) or level, key=_FLAG_RANK.get)
             physical = _flag_state(self.path, key)
             before = self._combined(physical, self._now(key) if ask else ())
             folder_unavailable = physical[:1] in (("gap",), ("unread",))
-            stored = self.stored.get(key, ())
-            stored = stored if _flag_level(stored) else ()
+            stored = self.stored[key] if retire and _flag_level(self.stored[key]) else ()
+            if preserve:
+                # A gap in one carrier must not grow identical versions in the other.
+                same = tuple(n for n in self.seen.get(key, ()) if n.endswith(f".w{view}") and _FLAG_NAME.fullmatch(n))
+                if saw and level == "SUSPICIOUS" and _flag_level(same) == "DANGEROUS" and before == states[key]:
+                    return before
+                saw = tuple(n for n in same if n.startswith(level + "."))
+                stored = set(stored).intersection(saw)
             if level:
-                name = f"{level}.{secrets.token_hex(6)}"
+                name = f"{level}.{secrets.token_hex(6)}" + (f".w{view}" if view else "")
+                if not _FLAG_NAME.fullmatch(name):
+                    raise ValueError("Invalid Safety flag version")
                 try:
                     if folder_unavailable:
                         raise OSError("its folder is malformed or could not be read")
@@ -848,20 +840,20 @@ def _masked_copy(value: Any, *, tool: str = "") -> Any:
     return shapes(redact_call_projection(value, tool=tool).value)
 
 
-def tell_owner_over_flag(ctx, tool_name, arguments, subject, verdicts, level) -> None:
-    """The Supervisor's own row to my human when Ouroboros's identical re-issue is let through over a DANGEROUS reading,
-    or over a flag whose final reading marked the act as one my human would want to stop (``"owner": true``; a first
-    mark a failed second check left unconfirmed is none). Host-composed from typed facts through the terminal outbox,
-    signed as the Supervisor's, one per work, destination and level (``delivery_id``: the declared words' places and
-    every recipient, else the exact call, so reworded words to the same place, a restart or a later finding there add
-    none, and a DANGEROUS override after a SUSPICIOUS one there still tells). The call (with its tool's own field rules
-    on its original keys), each destination shown, the work's label, the flag's reason and its quote are masked once
-    (``_masked_copy``) before the row shows them; the destinations' own values only key the row. An MCP call's
-    recipient its server does not declare is said to be unknown. ``subject`` resolves what the call says and where
-    (``safety._exit_subject``), read only for a row. Never in the tool's result, never changing what the call does;
-    claims no delivery."""
+def owner_marked(final):
+    return final.get("owner") is True and not final.get("owner_unconfirmed")
+
+
+def tell_owner_over_flag(ctx, tool_name, arguments, subject, verdicts, level, reread=None) -> None:
+    """On an identical repeat report DANGEROUS and confirmed owner marks, including a later
+    wake warning. One signed outbox row per work, destination (all recipients or the exact
+    call) and standing level. Resolve the subject only for a notice, mask each field once,
+    and claim no delivery. The notice never enters the tool result or decides admission."""
     final = verdicts[-1] if verdicts else {}
-    if level != "DANGEROUS" and (final.get("owner") is not True or final.get("owner_unconfirmed")):
+    flags = [(level, final)] if level == "DANGEROUS" or owner_marked(final) else []
+    if reread and owner_marked(reread):
+        flags.append((reread["status"], reread))
+    if not flags:
         return
     try:
         from ouroboros.tool_access_paths import canonical_data_root
@@ -890,14 +882,17 @@ def tell_owner_over_flag(ctx, tool_name, arguments, subject, verdicts, level) ->
         except Exception:
             label = ""  # the row outranks its label
         from ouroboros.safety_evidence import quote_source_label
-        quote = masked(final.get("quote"))
-        qsrc = quote_source_label(final.get("quote_source"))
-        qhead = f"Quoted ({qsrc}):" if qsrc else "Quoted:"
+        findings = []
+        for status, flag in flags:
+            findings.append(f"Flag ({status}): {masked(flag.get('reason'))}")
+            if quote := masked(flag.get("quote")):
+                qsrc = quote_source_label(flag.get("quote_source"))
+                qhead = f"Quoted ({qsrc}):" if qsrc else "Quoted:"
+                findings.append(f"{qhead} «{quote[:300]}{'…' if len(quote) > 300 else ''}»")
         text = "\n".join([
             "Safety Supervisor · not Ouroboros's words",
             call,
-            f"Flag ({level}): {masked(final.get('reason'))}",
-            *([f"{qhead} «{quote[:300]}{'…' if len(quote) > 300 else ''}»"] if quote else []),
+            *findings,
             f"Work: {label} ({work})" if label else f"Work: {work}",
             *([masked(_mcp_target_line(tool_name))] if exact and tool_name.startswith("mcp_") else []),
             "The work repeated this call after a warning; the host admitted the attempt; "
@@ -937,6 +932,8 @@ def _record_task_checks(ctx: Optional[Any], event: Dict[str, Any]) -> None:
     if kind == "safety_verdict":
         chips = tuple(dict.fromkeys("checked" if verdict["status"] == "SAFE" else "warned"
                                    for verdict in event.get("verdicts", ()) if verdict.get("status")))
+        if event.get("standing_objection"):
+            chips += ("held",)
     if not chips:
         return
     from ouroboros.task_store import patch_document
@@ -1130,9 +1127,7 @@ def safety_check_wait(ctx: Optional[Any], tool_name: str):
         say("ended")
 
 
-# The mind's return when the Supervisor returns or holds a call (``safety._assess_call``), so a context that lost
-# my human's sources can compare the call with them. A returned call is released by a decision, never by bytes
-# re-presented: the identical call from a later model call.
+# Advice on a held call. Only a later model decision can repeat it.
 LATER_WORD = ("A verified owner message or card answer new to this check in this work (including a relayed quote, or one "
               "said elsewhere that call_tool's owner_evidence shows by its row address; not speech in a call) can earn one reread")
 MIND_DECIDES = ("After checking the sources named above, you decide: drop the call, change it for a new reading, "
@@ -1145,26 +1140,26 @@ NOT_READ = "It did not read your tool results."
 _COPY_EACH, _COPY_TOTAL, _COPY_HEAD, _COPY_TAIL = 4096, 6144, 1024, 2048  # chars of the owner's sources one return copies
 
 
-def reasons(verdicts) -> str:
-    """Each stage's level and reason, one per line, as the mind and the room's record read them."""
-    return "\n".join(f"{v['stage']}: {v['status']} — {v.get('reason', '')}" for v in verdicts)
+def reasons(verdicts, *, quoted=False) -> str:
+    """Each stage's level and reason, optionally with the final stage's quotation."""
+    from ouroboros.safety_evidence import quote_source_label
+
+    lines = [f"{v['stage']}: {v['status']} — {v.get('reason', '')}" for v in verdicts]
+    if quoted and verdicts and (quote := verdicts[-1].get("quote")):
+        qsrc = quote_source_label(verdicts[-1].get("quote_source"), for_model=True)
+        lines.append(f"Flagged words{f' ({qsrc})' if qsrc else ''}: {json.dumps(quote, ensure_ascii=False)}")
+    return "\n".join(lines)
 
 
 def returned_head(level, verdicts, destination="", *, read="", words=False, process=False) -> str:
     """How a returned call opens: nothing ran, the reading (``words``: of these words to this destination, given to
     another call), the words the verdict's own stage flagged, where they would land and what the reading read
     (``read``, from ``returned_sources``); ``process``: how to supply a local source it lacked."""
-    from ouroboros.safety_evidence import quote_source_label
     from ouroboros.safety_gates import LOCAL_SOURCE_REQUEST
 
-    final = verdicts[-1] if verdicts else {}
-    quote = final.get("quote") or ""
-    qsrc = quote_source_label(final.get("quote_source"), for_model=True)
-    qline = f"\nFlagged words{f' ({qsrc})' if qsrc else ''}: {json.dumps(quote, ensure_ascii=False)}" if quote else ""
     said = (f"These words to this destination were read {level} in this work" if words
             else f"The Safety Supervisor read this call as {level}")
-    return (f"⚠️ SAFETY_RETURNED: not run; nothing was sent or changed. {said}:\n" + reasons(verdicts)
-            + qline
+    return (f"⚠️ SAFETY_RETURNED: not run; nothing was sent or changed. {said}:\n" + reasons(verdicts, quoted=True)
             + (f"\n{destination}" if destination else "")
             + f"\nIt read {'the call that carried them' if words else 'this call'} "
             + (read or f"and the host's facts about it. {NOT_READ}") + (f" {LOCAL_SOURCE_REQUEST}" if process else ""))
@@ -1190,10 +1185,7 @@ def returned_elsewhere(level, words=False) -> str:
 
 
 def card_holding(subject) -> str:
-    """What the owner's card must hold for ``safety._owner_yes`` (``safety._exit_subject``). Each destination is
-    shown masked (``_masked_copy``), never raw; one the mask changes is named as a gap, its value matched privately,
-    and so is one no card answers for (``UnboundAudience``). Each counts only whole on a line of its own outside the
-    words, beside no other addressee (``_card_holds``)."""
+    """Show only masked destinations. ``_card_holds`` matches exact lines privately."""
     words, destinations, exact, _ = subject
     if exact:
         return f"this exact call on its own line: {words}"
@@ -1212,7 +1204,15 @@ def read_again(subject) -> str:
             "the same words there keep waiting, whatever the tool or request_id.")
 
 
+def unbound_advice(subject) -> str:
+    return ("A card cannot release this call. Verify the provider, sending account and destination for each write. "
+            "Clarify the address privately if needed, then specify it for a fresh check."
+            if any(isinstance(line, UnboundAudience) for line in subject[1]) else "")
+
+
 def waits_for_owner(subject, cyber) -> str:
+    if advice := unbound_advice(subject):
+        return f"{advice} {LATER_WORD}, never a release."
     where = "Under this organization's deployment policy" if cyber else "In this mode"  # Cyber Pro waits only there
     return (f"{where} a DANGEROUS reading waits for your human. If you still judge it right, ask them privately on "
             f"a card holding {card_holding(subject)}. A current matching answer can release the identical call "
@@ -1388,7 +1388,8 @@ def destination_lines(shown, raw_place=None):
                 if isinstance(row, dict) and row.get("place_id")}
     try:
         notes = shown["standing_delegation"]["place_notes"] or ()
-        return [destination_line(row.get("place_label") or pid, [n for n in notes if n.get("place_id") == pid])
+        return [destination_line(row.get("place_label") or pid, [n for n in notes if n.get("place_id") == pid],
+                                 "[POSSIBLE DESTINATION · restrictions only]" if row.get("candidate") else "[DESTINATION]")
                 for pid, row in rows(shown["subject"]["place"]).items()]
     except Exception:  # never the raw label or notes: the gap is named
         return ["[DESTINATION] not shown: the host could not mask its facts"] if rows(raw_place) else []
@@ -1548,8 +1549,8 @@ def returned_sources(bundle: Mapping[str, Any], *, ctx: Any = None) -> dict[str,
     read = "; ".join(filter(None, (
         "and the host's facts about it" + (f" ({', '.join(facts)})" if facts else ""), owner,
         _counted(others, "other source") if others else "", ", ".join(held),
-        "an addressed wake overview and its visible exchange, not the whole observation"
-        if occasion.get("wake_projection") else ""))) + f". {NOT_READ}"
+        f"wake observation ({sum(wake['counts'].values())} events, {wake.get('cuts', {}).get('fields', 0)} excerpts, "
+        f"{sum(wake['counted_only'].values())} counted only)" if (wake := occasion.get("wake_observation")) else ""))) + f". {NOT_READ}"
     cites = {i for i, (own, _) in subjects if own}
     ordinary = {i for i, (_, current) in subjects if current}
     first = sorted(cites or [moved[i] for i in cited_rows] or (ordinary if len(ordinary) == 1 else ()))

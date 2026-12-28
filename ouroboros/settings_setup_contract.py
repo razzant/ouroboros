@@ -388,14 +388,11 @@ _LOCAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "qwen36-35b-a3b": {"label": "Qwen3.6-35B-A3B Q4_K_M (22 GB file)", "source": "unsloth/Qwen3.6-35B-A3B-GGUF", "filename": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", "contextLength": 80000, "chatFormat": ""},
 }
 
-# Agent SUBSCRIPTION intent (install-time presets, D-3/D-4). These two
-# are NOT settings keys — they are wizard→server declarations about the
-# onboarding run itself, so they are declared here (one setup vocabulary for
-# every host) instead of being invented separately by each caller. The server
-# never trusts the first one as authority for anything but "look at the daemon";
-# what a connected subscription actually IS gets re-read from Claudexor.
+# Setup declarations only. Claudexor supplies the live account and model facts.
 SUBSCRIPTIONS_CONNECTED_FIELD = "subscriptionsConnected"
 SKIP_SUBSCRIPTION_PRESETS_FIELD = "skipSubscriptionPresets"
+LEFT_OUT_FIELD = "skipSubscriptionPresetsFor"
+GENERATED_SUBAGENTS_FIELD = "generatedSubagents"
 
 # The durable "onboarding finished here" fact, written by every completion —
 # including one that connected no subscription and one that skipped the preset.
@@ -422,8 +419,13 @@ ONBOARDING_SURFACE_KEY = "OUROBOROS_ONBOARDING_SURFACE"
 _ATTEMPT_ID = re.compile(r"[A-Za-z0-9_-]{16,128}")
 
 _SUBSCRIPTION_FIELDS = _rows(("id", "payloadKey", "label", "note"), (
-    ("subscriptions-connected", SUBSCRIPTIONS_CONNECTED_FIELD, "Agent subscription connected", "Set by the wizard when at least one agent account was signed in during onboarding. The server re-reads the live account state before applying anything."),
+    ("subscriptions-connected", SUBSCRIPTIONS_CONNECTED_FIELD, "Agent subscription connected",
+     "Set when at least one connected program remains after individual omissions. Setup verifies the included subscriptions unless all agent defaults are skipped."),
     ("skip-subscription-presets", SKIP_SUBSCRIPTION_PRESETS_FIELD, "Finish without agent defaults", "Completes onboarding without moving reviewers and subagents onto the connected subscriptions. Everything stays editable in Settings afterwards."),
+    ("skip-subscription-presets-for", LEFT_OUT_FIELD, "Programs left out",
+     "List the program IDs to omit from suggestions in Preview and Start. Their accounts stay signed in."),
+    ("generated-subagents", GENERATED_SUBAGENTS_FIELD, "Generated agents",
+     "Set only on Start with an untouched generated list. Setup checks that the included subscription models are still available."),
 ))
 
 _MODEL_SUGGESTIONS = list(dict.fromkeys(("google/gemini-4-hydrogen", "google/gemini-3.8-flash", "x-ai/grok-4.6", "openai/gpt-6.1-sol", "openai/gpt-6-luna", "openai/gpt-6.1-terra", "anthropic/claude-opus-5.5", "openai/gpt-5.6-terra", "openai/gpt-5.6-sol", "openai/gpt-5.6-luna", "openai::gpt-6.1-terra", "openai::gpt-6.1-sol", "openai::gpt-6-luna", "openai::gpt-5.6-terra", "openai::gpt-5.6-sol", "openai::gpt-5.6-luna", "anthropic/claude-sonnet-5", "anthropic/claude-opus-5", "anthropic::claude-sonnet-5-5", "anthropic::claude-sonnet-5", "anthropic::claude-opus-5-5", "anthropic::claude-opus-5", "anthropic::claude-opus-4-6", "deepseek/deepseek-v4-pro", "deepseek::deepseek-v4-pro", "deepseek::deepseek-flash", "deepseek::deepseek-v4-flash", "zai::glm-5.3", "zai::glm-5.3-flash", "openai-compatible::meta-llama/compatible", "cloudru::zai-org/GLM-5.3", "minimax::MiniMax-M3", "minimax::MiniMax-M3.1-Flash")))
@@ -830,13 +832,8 @@ def draft_access(data: dict, current_settings: dict, *, posted_out: list | None 
             # "successful" setup. Honest rejection over silent stringification.
             return [], {}, typed, f"{field['label']} must be a text value."
         value = _string(raw_value)
-        # An untouched credential field posts back the marker it was prefilled
-        # with. It means "keep the stored secret" and NEVER "store this string":
-        # resolving it to the stored value here — before the has-remote gate
-        # and the prepared merge — is what keeps the marker out
-        # of settings.json on every host, since every save path (the atomic
-        # completion endpoint, the desktop bridge) shares this validator. With
-        # nothing stored the marker resolves to empty, so it cannot become a key.
+        # An untouched field echoes a marker for "keep the stored secret". Resolve
+        # it before checking access so it cannot become a key if that secret is gone.
         if setting_key in secret_keys and looks_masked_settings_secret(
                 setting_key, raw_value, current=current_settings.get(setting_key)):
             value = str(current_settings.get(setting_key) or "")
@@ -868,6 +865,8 @@ def validate_setup_choices(data: dict, current_settings: dict, *, posted_out: li
     and the wizard asks before Continue (``web/modules/onboarding_key_check.js``)."""
     subscriptions_connected, skip_presets = parse_subscription_intent(data)
     pending_subscription = subscriptions_connected and not skip_presets
+    if not isinstance(data.get(GENERATED_SUBAGENTS_FIELD, False), bool):
+        return {}, f"{GENERATED_SUBAGENTS_FIELD} must be true or false."
     if not isinstance(data.get(CONSCIOUSNESS_CHOICE_FIELD, False), bool):
         return {}, "consciousness must be true or false."
     selected_subscription = provider_for_model(_string(data.get("OUROBOROS_MODEL")), use_local=False) == "claudexor"

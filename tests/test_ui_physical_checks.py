@@ -10,8 +10,12 @@ overlap is a fact with its reach."""
 from __future__ import annotations
 
 import builtins
+import importlib.util
 import json
 import pathlib
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -246,6 +250,58 @@ def test_what_was_not_measured_is_said_and_never_reads_clean():
         assert nothing["status"] == "not_run", nothing
     assert checks.judge_band([shut, dict(shut, page="files")])["observations"] == [
         {"page": "settings", "viewport": "v", "missing": shut["missing"]}, {"page": "files", "viewport": "v", "missing": shut["missing"]}]
+
+
+def _script(path: str):
+    spec = importlib.util.spec_from_file_location(f"quiet_{pathlib.Path(path).stem}", checks.REPO / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("tool,engine", [("draw", "webkit"), ("draw", "chromium"), ("probe", "chromium"),
+                                         ("wakes", "webkit"), ("wakes", "chromium"), ("guide", "chromium")])
+def test_live_checks_install_the_quiet_script_before_opening_widgets(monkeypatch, tool, engine):
+    from devtools.e2e_live.ui_probe import UIProbe
+    from ouroboros.tools.browser import CHROMIUM_AUDIO_ARGS, quiet_browser_script
+
+    quiet = quiet_browser_script(engine)
+    # Importing browser.py can set PLAYWRIGHT_BROWSERS_PATH, so none of these tools may do it.
+    monkeypatch.setitem(sys.modules, "ouroboros.tools.browser", None)
+    sdk = MagicMock()
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", sdk)
+    driver = sdk.sync_playwright.return_value
+    pw = driver.start.return_value = driver.__enter__.return_value
+    launch = getattr(pw, engine).launch
+    contexts = [launch.return_value.new_context.return_value]
+    if tool == "draw":
+        monkeypatch.setattr(checks, "measure_pages", lambda *_: [])
+        assert checks.draw("http://example.test", engine, [(640, 480)]) == ([], "")
+    elif tool == "probe":
+        UIProbe("http://example.test").open().close()
+    elif tool == "wakes":
+        pw.chromium = pw.webkit = getattr(pw, engine)  # the script starts with Chromium and stops at its first page
+        pw.chromium.name = engine
+        contexts[0].new_page.side_effect = RuntimeError("page opened")
+        wakes = _script("scripts/probe_consciousness_browser.py")
+        monkeypatch.setattr(wakes, "ThreadingHTTPServer", MagicMock())  # no port is opened
+        with pytest.raises(RuntimeError, match="page opened"):
+            wakes.probe(None)
+    else:
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        monkeypatch.setitem(sys.modules, "recipes", SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "store", SimpleNamespace(SITE=checks.REPO / "site"))
+        guide = _script("site/scripts/screens/take.py")
+        monkeypatch.setattr(guide, "Server", MagicMock())  # no port is opened
+        monkeypatch.setattr(guide, "take", lambda _server, context, *_: (context.new_page(), []))
+        contexts = launch.return_value.new_context.side_effect = [MagicMock() for _ in guide.DEVICES]
+        guide.work([("part", {}, device, "en") for device in guide.DEVICES], [], None)
+    args = launch.call_args.kwargs.get("args") or []
+    assert args[:2] == (list(CHROMIUM_AUDIO_ARGS) if engine == "chromium" else [])
+    for ctx in contexts:
+        ctx.add_init_script.assert_called_once_with(quiet)
+        methods = [call[0] for call in ctx.method_calls]
+        assert methods.index("add_init_script") < methods.index("new_page")
 
 
 def test_nothing_to_draw_is_not_run_with_its_reason(monkeypatch):

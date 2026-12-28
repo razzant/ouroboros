@@ -68,6 +68,8 @@ test('speakers are frozen as the canonical bubble names them; words and names st
         row('chat:3', 'An autonomous thought', { initiator: 'consciousness' }),
         row('chat:4', 'A reviewed skill', { role: 'system', system_type: 'skill_review' }),
         row('chat:5', '<b>not markup</b>'),
+        row('chat:6', 'Publish it', { role: 'user', source: 'telegram', sender_label: 'Telegram (owner)', forwarded_from: 'Vera' }),
+        row('chat:7', 'Publish it', { role: 'user', source: 'telegram', sender_label: 'Telegram (owner)', forwarded_from: '' }),
     ]);
     assert.doesNotMatch(f.raw(), /another-window-private|sender_session_id|initiator|source/);
     preview.destroy();
@@ -75,7 +77,8 @@ test('speakers are frozen as the canonical bubble names them; words and names st
     fresh.show();
     const bubbles = f.painted().children.slice(1);
     assert.deepEqual(bubbles.map(node => node.children[0].textContent),
-        ['<img src=x onerror=alert(1)> Mira', 'You', 'Ouroboros · Consciousness', 'Skill Review', 'Ouroboros']);
+        ['<img src=x onerror=alert(1)> Mira', 'You', 'Ouroboros · Consciousness', 'Skill Review', 'Ouroboros',
+            'Telegram (owner) · forwarded from Vera', 'Telegram (owner) · forwarded']);
     assert.equal(bubbles[0].children[1].textContent, 'First line\nSecond line');
     assert.equal(bubbles[4].children[1].textContent, '<b>not markup</b>');
     assert.equal(f.mount.querySelectorAll('img').length + f.mount.querySelectorAll('b').length, 0);
