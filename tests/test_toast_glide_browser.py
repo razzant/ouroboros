@@ -4508,7 +4508,7 @@ def test_a_notice_goes_round_only_what_it_would_cover_itself(toast_ui, tmp_path)
         facts['corner'] = page.evaluate(UNDER_BARS, ['#page-files > .app-page-header'])
         facts['whole'] = page.evaluate(FILTER)
         setup_browser.capture(page, name)
-        page.set_viewport_size({'width': 950, 'height': int(facts['whole']['toast']['bottom']) + 10})
+        page.set_viewport_size({'width': 950, 'height': int(facts['whole']['toast']['bottom']) - 10})  # the air over it shrinks too
         rest(page)
         page.evaluate(FRAMES)
         facts['cut'] = page.evaluate(FILTER)
