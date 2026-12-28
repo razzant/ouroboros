@@ -11,7 +11,8 @@ remain the same disclosed gap as exit zero.
 """
 from __future__ import annotations
 
-from contextvars import copy_context
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 import logging
 import os
 import threading
@@ -79,6 +80,17 @@ def submit_tool_future(ctx: Any, operation_id: str, tool: str, submit: Any, func
 
 
 _OWNER_PROOF: dict = {}
+_VISION_SENDER = ContextVar("vision_sender", default=None)
+
+
+@contextmanager
+def vision_sender():
+    """The tracked Vision child's synchronous send, including any in-call repair."""
+    token = _VISION_SENDER.set(os.getpid())
+    try:
+        yield
+    finally:
+        _VISION_SENDER.reset(token)
 
 
 def owner_proof() -> dict:
@@ -99,7 +111,7 @@ def owner_proof() -> dict:
 
         _OWNER_PROOF = proof = {"pid": os.getpid(), "kernel_birth": process_kernel_birth(os.getpid()) or "",
                                 "session": current_custody_session_id()}
-    return dict(proof)
+    return {**proof, "vision_child": True} if _VISION_SENDER.get() == proof["pid"] else dict(proof)
 
 
 def written_by_this_image(proof: Any) -> bool:

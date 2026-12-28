@@ -331,6 +331,7 @@ test('a loaded card\'s Close is the neutral capsule described by its card title,
         const titleEl = document.createElement('span');
         titleEl.textContent = titleText;
         const actions = document.createElement('div');
+        actions.className = 'chat-live-actions';
         let stopBtn = null;
         if (withStop) {
             stopBtn = document.createElement('button');

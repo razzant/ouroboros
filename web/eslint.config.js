@@ -34,8 +34,8 @@ export default [
         rules: { 'no-undef': 'error' },
     },
     {
-        // The classic script every first-party page runs before CSS: a script, never a module.
-        files: ['theme.js'],
+        // The classic scripts that run before the first paint: theme.js on every first-party page, early_looks.js on the index.
+        files: ['theme.js', 'early_looks.js'],
         languageOptions: {
             ecmaVersion: 2022,
             sourceType: 'script',

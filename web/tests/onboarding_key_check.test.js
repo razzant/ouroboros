@@ -26,8 +26,9 @@ function form(t, { saved = {}, answer = () => ({ ok: true }), elsewhere } = {}) 
     const root = dom.doc.createElement('div');
     dom.doc.body.append(root);
     const draft = { ...Object.fromEntries(FIELDS.map(({ settingKey }) => [settingKey, ''])), ...saved };
-    const sent = [], pressed = [];
+    const sent = [], pressed = [], settled = [];
     const checks = createKeyChecks({ root, providerFields: FIELDS, saved, draft: () => ({ ...draft }), changed: () => checks.paint(), elsewhere,
+        settled: () => settled.push({ ...draft }),
         ...(answer && { test: async (body) => { sent.push(body); return answer(body); } }) });
     const draw = () => { root.innerHTML = FIELDS.map((field) => providerFieldHtml(field, { value: draft[field.settingKey] })).join(''); checks.paint(); };
     const input = (id) => root.querySelector(`[id="${id}"]`);
@@ -53,7 +54,7 @@ function form(t, { saved = {}, answer = () => ({ ok: true }), elsewhere } = {}) 
         said: (id) => (line(id).hidden ? 'hidden' : [line(id).querySelector('.ui-status').textContent,
             line(id).querySelector('.ui-status').dataset.tone, !line(id).querySelector('[data-key-check-again]').hidden]),
         press: () => { const mine = () => pressed.push(checks.refusal() || 'went on'); return checks.holds(mine); },
-        pressed,
+        pressed, settled,
     };
 }
 
@@ -75,16 +76,41 @@ test('only the provider\'s own word that the key is wrong holds Continue; every 
     ];
     for (const [answer, words, tone, offered] of cases) {
         const page = form(t, { answer: () => answer });
+        assert.equal(page.checks.carries(), null, 'no key at all');
         page.paste('openrouter-key', KEY);
         assert.deepEqual(page.said('openrouter-key'), ['Checking…', 'muted', false], 'said at once, before the answer');
+        assert.equal(page.checks.carries(), false, 'nor does setup count on it yet');
         await settle();
         assert.deepEqual(page.said('openrouter-key'), [words, tone, offered]);
         assert.equal(page.input('openrouter-key').getAttribute('aria-describedby'), 'openrouter-key-check openrouter-key-help', 'the field itself says it');
         const wrong = tone === 'danger';
-        assert.equal(page.checks.refusal(), wrong ? words : '', words);
+        assert.deepEqual([page.checks.refusal(), page.checks.carries()], [wrong ? words : '', !wrong], words);
         assert.equal(page.input('openrouter-key').getAttribute('aria-invalid'), wrong ? 'true' : null);
         assert.equal(page.press(), false, 'an answered key makes no press wait');
     }
+});
+
+test('an edit is finished once its field is left and every typed key is answered about, and not while a press waits for that', async (t) => {
+    const answers = [];
+    const page = form(t, { answer: () => new Promise((done) => answers.push(done)) });
+    page.type('openrouter-key', KEY);
+    assert.equal(page.settled.length, 0, 'not letter by letter');
+    page.leave('openrouter-key');
+    page.paste('zai-key', 'fixture-zai-key');
+    answers[0]({ ok: true });
+    await settle();
+    assert.equal(page.settled.length, 0, 'the other key is still being asked about');
+    answers[1](no('Rate limited'));
+    await settle();
+    assert.deepEqual(page.settled.map((draft) => [draft.OPENROUTER_API_KEY, draft.ZAI_API_KEY]), [[KEY, 'fixture-zai-key']]);
+    page.clear('zai-key');
+    page.leave('zai-key');
+    assert.deepEqual([page.settled.length, page.settled.at(-1).ZAI_API_KEY], [2, ''], 'an emptied field has nothing to ask about');
+    page.type('anthropic-key', 'fixture-anthropic-key');
+    page.press();
+    answers[2]({ ok: true });
+    await settle();
+    assert.deepEqual([page.pressed, page.settled.length], [['went on'], 2], 'the press goes on with that draft itself');
 });
 
 test('a key refused where the provider has regions is told about the region too, and asked about again in the one chosen', async (t) => {

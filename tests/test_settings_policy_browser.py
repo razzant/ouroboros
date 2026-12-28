@@ -373,7 +373,6 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
     wizard.locator('[data-provider-card="compatible"] [data-provider-toggle]').click()
     wizard.locator("#s-openai-compatible-base-url").fill(mock_url)
     wizard.locator("#next-btn").click()
-    wizard.locator('[data-model-role="main"] [data-model-role-model]').fill("openai-compatible::mock-model")
     previews, completes, failures = [], [], []
 
     def observed(request):
@@ -399,6 +398,7 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
     page.on("request", observed)
     page.on("requestfailed", failed)
     try:
+        wizard.locator('[data-model-role="main"] [data-model-role-model]').fill("openai-compatible::mock-model")
         steps_left = wizard.locator(".wizard-step").count() - 2
         assert steps_left >= 1
         skills = wizard.locator('[data-starter-skills="step"]')
@@ -418,25 +418,32 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
                 assert skills.locator('[data-starter-item]:checked').count() == 0
             wizard.locator("#next-btn").click()
         assert offered == 1, "the successor must actually show the Skills step once"
-        before_summary = tuple(previews)
-        # The last Continue starts a refresh for the actual current draft before painting Summary.
-        with page.expect_request_finished(
-            lambda r: r in previews and r not in before_summary, timeout=20_000
-        ) as preview:
-            wizard.locator("#next-btn").click()
-        preview_response = preview.value.response()
-        assert preview_response is not None and preview_response.ok, wizard_diagnostic()
-        assert preview.value == previews[-1], "A newer Setup preview was still pending"
-        assert preview_response.body()
+        # The last Continue asks for the current draft, or joins a read of it still out from an earlier step.
+        wizard.locator("#next-btn").click()
         wizard.locator(".summary-card").first.wait_for(timeout=10_000)
         assert "None will install" in wizard.locator('[data-starter-skills="row"]').inner_text()
         assert not completes, wizard_diagnostic()
         with page.expect_response(
             lambda r: r.request.method == "POST" and _path(r) == "/api/onboarding/complete", timeout=30_000
         ) as configured:
-            wizard.locator("#next-btn").click()
+            # Start sends nothing until the page has taken in the answer for its draft: it says so beside the button, and
+            # that line goes with the answer. The press and what it said are read in one step, so none falls between.
+            refused = wizard.locator("#next-btn:not([disabled])").evaluate("""node => {
+                const page = node.ownerDocument;
+                node.click();
+                return !page.querySelector('.wizard-error').hasAttribute('data-empty');
+            }""")
+            if refused:
+                wizard.locator(".wizard-error[data-empty]").wait_for(state="attached", timeout=20_000)
+                wizard.locator("#next-btn").click()
         assert configured.value.ok, f"Start HTTP {configured.value.status}; {wizard_diagnostic()}"
         assert len(completes) == 1, wizard_diagnostic()
+        # So the last Preview sent is the one Start went by, Continue's own or the one it joined, for the draft Start saved.
+        assert previews, wizard_diagnostic()
+        preview_response = previews[-1].response()
+        assert preview_response is not None and preview_response.ok, wizard_diagnostic()
+        assert (previews[-1].post_data_json["OUROBOROS_MODEL"] == completes[0].post_data_json["OUROBOROS_MODEL"]
+                == "openai-compatible::mock-model"), "the last Preview was not of the draft Start saved"
         assert completes[0].post_data_json.get("consciousness") is True, "Setup's Start did not send the switch on"
         assert completes[0].post_data_json["starter_skills"] == [], "Clear all is an explicit choice, not omission"
     except PlaywrightTimeout:

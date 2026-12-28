@@ -19,8 +19,10 @@ from ouroboros.consciousness_authority import consciousness_origin_metadata
 from ouroboros.host_notice import fields, fixed_source, phrase
 from ouroboros.launch_roots import packaged_body
 from ouroboros.cost_projection import honest_cost_pair_amount
+from ouroboros.evolution_checkpoints import cycle_facts, fold_cycle_row, own_objective
 from ouroboros.evolution_fingerprint import canonical_objective_fingerprint
 from ouroboros.outcomes import normalize_outcome_axes
+from ouroboros.post_task_evolution import SMALLEST_MEANS
 from ouroboros.utils import JsonDamaged, atomic_write_json, read_json_dict, read_json_strict, utc_now_iso
 from supervisor.evolution_cleanup import _cleanup_worktree_after_cycle, cleanup_fields, publish_cleanup
 
@@ -447,7 +449,7 @@ def start_evolution_campaign(objective: str = "", *, source: str = "owner", orig
                 "cycles_done": 0,
                 "absorbed_cycles_done": 0,
                 "objective_repeat_counts": {},  # BUG3: fp -> non-absorbing-cycle count
-                "dropped_objective_fps": [],  # BUG3 Layer B: attempted-and-dropped objective fps
+                "dropped_objective_fps": [],  # beside the counts: fps whose latest counted cycle was not absorbed
                 "budget_spent_usd": 0.0,
                 "last_task_id": "",
                 "progress_notes": "",
@@ -455,7 +457,10 @@ def start_evolution_campaign(objective: str = "", *, source: str = "owner", orig
                 "completion_reason": "",
             }
         else:
-            if objective:
+            if objective and objective != campaign.get("objective"):
+                if isinstance(tx := campaign.get("active_transaction"), dict):  # keeps the objective it started with
+                    tx["objective"] = own_objective(
+                        tx.get("objective_fp"), tx.get("objective"), campaign.get("objective"))
                 campaign["objective"] = objective
             if not str(campaign.get("source") or "").strip() and source:
                 campaign["source"] = str(source)
@@ -970,8 +975,7 @@ def _bump_objective_repeat_count(campaign: Dict[str, Any], tx: Dict[str, Any]) -
         return
     counts = campaign.setdefault("objective_repeat_counts", {})
     counts[fp] = int(counts.get(fp, 0) or 0) + 1
-    # Layer B: mark the objective attempted-and-dropped so the chooser stops re-proposing it;
-    # a campaign-local signal: the authored backlog is untouched, its author alone revises it.
+    # A record beside the count, and no reader decides by it: what the chooser weighs is the ledger's past attempts.
     dropped = campaign.setdefault("dropped_objective_fps", [])
     if fp not in dropped:
         dropped.append(fp)
@@ -982,8 +986,7 @@ def _clear_objective_repeat_count(campaign: Dict[str, Any], tx: Dict[str, Any]) 
 
     Called at every site that sets ``cycle_outcome == "absorbed"`` (task-done here, plus the
     two durable boot/restart-verify absorb sites in agent_startup_checks). Keyed on the same
-    SSOT fingerprint as the bump so success on the looping objective resets exactly its bucket
-    and un-drops it (it landed, so it is no longer do-not-re-propose).
+    SSOT fingerprint as the bump so success on the looping objective resets exactly its bucket.
     """
     fp = str((tx or {}).get("objective_fp") or "")
     if not fp:
@@ -1320,39 +1323,36 @@ def build_evolution_task_text(cycle: int) -> str:
             steer,
         ])
     progress = str(campaign.get("progress_notes") or "").strip()
-    if progress:
-        parts.extend(["", "## Progress So Far", progress])
     history = list(campaign.get("history") or [])[-3:]
+    # The last cycle's own note would repeat its row below, and without who judged the goal.
+    if progress and not (history and progress.startswith(f"Last cycle {history[-1].get('task_id')}:")):
+        parts.extend(["", "## Progress So Far", progress])
     if history:
         parts.extend(["", "## Recent Campaign Cycles"])
+        # Only ``transaction_history`` has what a later start decided; a record can hold an earlier objective's cycles.
+        decided = {tx["transaction_id"]: tx for tx in campaign.get("transaction_history") or []
+                   if isinstance(tx, dict) and tx.get("transaction_id")}
+        objective_fp = canonical_objective_fingerprint(str(campaign.get("objective") or ""))
         for row in history:
-            axes = normalize_outcome_axes(row)
-            execution_status = str((axes.get("execution") or {}).get("status") or "unknown")
-            objective_status = str((axes.get("objective") or {}).get("status") or "not_evaluated")
+            cycle_row, tx = {}, row.get("transaction") if isinstance(row.get("transaction"), dict) else {}
+            fold_cycle_row(cycle_row, row)
+            fold_cycle_row(cycle_row, {**decided.get(tx.get("transaction_id"), {}), "kind": "cycle_outcome"})
+            other = " (another objective)" if cycle_row.get("objective_fp", objective_fp) != objective_fp else ""
             # ABI-3 read tolerance: a stored legacy row's spelling resolves
             # deprecated-wins; new rows carry the honest name only.
-            _, row_amount = honest_cost_pair_amount(
-                row, "accounted_upper_bound_usd", "cost_usd",
-            )
-            row_cost = (
-                f"${row_amount:.4f}"
-                if row.get("cost_accounting_status") != "unavailable"
-                and row_amount is not None else "unavailable"
-            )
-            parts.append(
-                f"- {row.get('task_id')}: execution={execution_status}, objective={objective_status}; "
-                f"rounds={row.get('rounds', 0)}; cost={row_cost}"
-            )
+            _, row_amount = honest_cost_pair_amount(row, "accounted_upper_bound_usd", "cost_usd")
+            unpriced = row_amount is None or row.get("cost_accounting_status") == "unavailable"
+            parts.append(f"- {row.get('task_id')}{other}: {cycle_facts(cycle_row)}; rounds={row.get('rounds', 0)}; "
+                         f"cost={'unavailable' if unpriced else f'${row_amount:.4f}'}")
     # Recent solve-capability is optional CONTEXT, never a directive: a cycle is not
     # obligated to repeat past patterns. The complete authored backlog reaches an
     # evolution task once, through its context (context.py), never as a ranked digest.
     try:
         from ouroboros.evolution_checkpoints import build_solve_capability_digest
-        from ouroboros.utils import truncate_review_artifact
         from supervisor import queue
 
         _digest_root = pathlib.Path(queue.DRIVE_ROOT)
-        _capability_digest = truncate_review_artifact(build_solve_capability_digest(_digest_root), 2000)
+        _capability_digest = build_solve_capability_digest(_digest_root, max_chars=2000)
         if _capability_digest:
             parts.extend([
                 "",
@@ -1364,15 +1364,14 @@ def build_evolution_task_text(cycle: int) -> str:
     parts.extend([
         "",
         "## Execution Contract",
-        "- Work as a normal Ouroboros self-improvement task.",
-        "- Use standard tests and the normal commit review by the review panel (`commit_reviewed`) before committing code.",
-        "- Land at most ONE reviewed self-modification commit in this cycle. Fold reviewer fixes into that commit before committing; do not churn follow-up commits.",
-        "- After a reviewed commit lands, call request_restart once and stop. Restart verification is the absorption boundary for the cycle.",
-        "- An honest no-op is a legitimate outcome when the objective is unsafe, already solved, too broad, or needs owner input; do not commit just to make a cycle non-empty.",
-        "- If the best next step is memory/identity/backlog rather than code, update those durable artifacts with provenance, but do not treat that as an absorbed self-evolution cycle.",
-        "- A true absorbed self-evolution cycle requires one reviewed self-modification commit followed by successful restart verification before the next campaign cycle.",
+        "- Work as a normal Ouroboros self-improvement task. What counts is what works better and can be checked: a commit is one way there, not the goal.",
+        f"- {SMALLEST_MEANS}",
+        "- Before you build, compare with the official version. `official_update` in the Runtime context is the last saved check: its `letter` describes the whole update on offer only where `letter.description_current` is true, and an earlier part of it only where `letter.target_in_offer` is true. `vcs_read` can show the official commit only once it has been fetched. What is unknown or missing there proves nothing either way. What the official version already has is not written again; taking an update is the owner's step.",
+        "- For core code use standard tests and the normal commit review by the review panel (`commit_reviewed`) before committing. Land at most ONE reviewed commit in this cycle, with reviewer fixes folded in before it, then call request_restart once and stop. It counts as absorbed only when a later start runs it.",
+        "- A cycle without a commit is recorded as no_op, or as abandoned when a rescue copy of its edits was made. Neither word says that it failed or that it met its goal. Ending without a commit is honest when a smaller means did the work, or when the objective is unsafe, already solved, too broad or needs the owner; do not commit just to avoid it. The host as a rule moves edits left uncommitted in the checkout to a stash.",
+        "- If the best next step is memory, identity or the backlog, update them with provenance.",
         "- Do NOT hardcode review findings to block or pass: a reviewer's answer informs my decision and never forbids it (BIBLE P3); forcing per-finding blocks is forbidden self-modification, not a hardening. If going on over a critical finding feels wrong, say so to the owner.",
-        "- If the objective is complete or needs owner input, say so clearly in the final result.",
+        "- Say in the final result what was done, how it was checked, and what stays open or needs the owner.",
     ])
     return "\n".join(parts)
 
@@ -1392,8 +1391,9 @@ def notify_owner_cycle_outcome(campaign: Dict[str, Any], tx: Dict[str, Any]) -> 
     owner_chat_id = int(load_state().get("owner_chat_id") or 0)
     if not owner_chat_id:
         return
-    # The campaign's objective is its own detail, never the phrase's words (it is authored, never translated).
-    objective = f"objective: {str(campaign.get('objective') or '').strip() or 'autonomous self-improvement'}"
+    # The cycle's own objective is its own detail, never the phrase's words (it is authored, never translated).
+    own = own_objective(tx.get("objective_fp"), tx.get("objective"), campaign.get("objective")).strip()
+    objective = f"objective: {own or ('not recorded' if tx.get('objective_fp') else 'autonomous self-improvement')}"
     if outcome == "absorbed":
         from ouroboros.review_overrides import landed_outcome
         from supervisor import queue

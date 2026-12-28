@@ -523,8 +523,11 @@ def _pinned_chromium(*, allow_install: bool) -> str:
                                  install, " engine='webkit' is available where it is installed.")
 
 
+CHROMIUM_AUDIO_ARGS = ("--disable-audio-output", "--mute-audio")
+
 # The pinned build's launch arguments, one list for every caller that starts it (the ui_look skill's stand too).
 CHROMIUM_LAUNCH_ARGS = (
+    *CHROMIUM_AUDIO_ARGS,
     "--disable-dev-shm-usage",
     "--disable-blink-features=AutomationControlled",
     "--window-size=1920,1080",
@@ -536,6 +539,14 @@ CHROMIUM_LAUNCH_ARGS = (
     "--enable-unsafe-swiftshader",
     "--ignore-gpu-blocklist",
 )
+
+
+def quiet_browser_script(engine: str) -> str:
+    """Run before page scripts in every document, including frames and new tabs."""
+    script = pathlib.Path(__file__).with_name("browser_quiet.js").read_text(encoding="utf-8").strip()
+    if not script:
+        raise RuntimeError("Empty browser_quiet.js")
+    return f"{script}({json.dumps(engine)})"
 
 
 async def _launch_browser_with_fallback(pw_instance: Any, *, engine: str = "chromium",
@@ -688,6 +699,7 @@ async def _open_session(ctx: ToolContext, bs: Any, owner: Any, engine: str, requ
     context_options = device_options or _default_context_options(engine)
     bs_context = await bs.browser.new_context(**context_options)
     setattr(bs, "_browser_context", bs_context)
+    await bs_context.add_init_script(quiet_browser_script(engine))
     setattr(bs, "_browser_engine", engine)
     setattr(bs, "_browser_device", resolved_device or requested_device)
     bs.page = await bs_context.new_page()
@@ -711,7 +723,9 @@ async def _open_session(ctx: ToolContext, bs: Any, owner: Any, engine: str, requ
     # generation reports its own, a retired one never borrows a newer one's.
     version = str(getattr(bs.browser, "version", "") or "unknown version")
     supply = "Playwright" if sandbox is None else f"Playwright; {chromium_runtime.conditions(sandbox)}"
-    setattr(bs, "browser_conditions", f"Browser conditions: {engine} {version} ({supply}); " + (
+    audio = ("page script forces mute and blocks Web Audio output and speech; no device-level mute"
+             if engine == "webkit" else "audio output disabled at launch and speech blocked by page script")
+    setattr(bs, "browser_conditions", f"Browser conditions: {engine} {version} ({supply}); {audio}; " + (
         "playwright-stealth evasions applied except iframe.contentWindow." if _HAS_STEALTH
         else "playwright-stealth is not installed, so no stealth evasions were applied."))
 

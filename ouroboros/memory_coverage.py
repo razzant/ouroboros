@@ -362,13 +362,14 @@ def restrict(covers: Dict[str, Any], kept: List[Tuple[Dict[str, Any], Dict[str, 
 
 
 def whose(row: Mapping[str, Any], pos: Optional[int], lineage: Mapping[str, Any]) -> str:
-    """``his``: my human's message (``owner_speech``), and any person's in a messenger while the list of their accounts
-    cannot be read; ``other``: a person's there, not confirmed as my human's; else ''."""
+    """``his``: my human's message (``owner_speech``, a forward to Main too), and any person's in a messenger while the
+    list of their accounts cannot be read; ``other``: a person's there, not confirmed as my human's; else ''."""
     from ouroboros.dialogue_provenance import owner_speech, recorded_person, row_class, row_provenance
 
     author = row_class(row, pos=pos, **lineage)["author"]
     person = recorded_person(author) and row_provenance(row) == "place"
-    return "his" if owner_speech(row, author) or person and "owner_accounts" not in lineage else "other" if person else ""
+    return ("his" if owner_speech(row, author, forwards=True) or person and "owner_accounts" not in lineage
+            else "other" if person else "")
 
 
 def open_words(root: Any, placed: Iterable[_Placed], lineage: Mapping[str, Any], *, every: bool = False) -> List[_Placed]:

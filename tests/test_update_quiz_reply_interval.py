@@ -140,6 +140,26 @@ def test_named_owner_inject_in_publication_room_needs_no_command_binding(tmp_pat
     ]
 
 
+@pytest.mark.parametrize("forwarded", [True, False], ids=["forwarded", "typed"])
+def test_a_forward_limits_nothing_while_the_answer_waits_and_a_reply_through_it_keeps_its_link(tmp_path, ingress, forwarded):
+    """(#6637) Another writer's "send nothing" is no limit of the owner's, in the answer's own room or as a Reply to its
+    question elsewhere. The owner's own Reply to that forward still reaches the answer: only the chain links it from there."""
+    room = create_project(tmp_path, "reports")["chat_id"]
+    task, (question, _), _ = _waiting(tmp_path, ingress, room)
+    message = {"message": {"forward_origin": {"type": "hidden_user", "sender_user_name": "Quiet Writer"}}} if forwarded else {}
+
+    def said(chat, name, text, reply="", **transport):
+        return message_bus.accept_local_message(ingress, tmp_path, text, chat_id=chat, user_id=28, client_message_id=name,
+            source="skill:reviewed-connector", transport={"kind": "messenger", **transport},
+            task_metadata={"reply_to": reply} if reply else {})[0]
+
+    said(room, "ambient", "Send nothing at all.", **message)
+    linked = said(1, "linked", "Never publish it.", question, **message)
+    said(1, "own", "This one applies here too.", _address(linked))
+    assert [row["text"] for row in post_answer_context(tmp_path, task)] == [
+        *([] if forwarded else ["Send nothing at all.", "Never publish it."]), "This one applies here too."]
+
+
 def test_moved_waiting_work_card_anchors_only_its_exact_reply_chain(tmp_path, ingress):
     from ouroboros.task_results import write_task_result
 

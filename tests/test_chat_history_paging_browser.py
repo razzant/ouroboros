@@ -298,7 +298,7 @@ def test_delivered_attempt_survives_older_pages_and_reload(direct_server_with_da
             [hidden] = [r for r in earlier["messages"] if r.get("task_id") == child]
             assert hidden["summary_kind"] == "terminal_result_projection" and not hidden["text"]
             expect(child_phase).to_have_text("Done")
-            # A helper is read under its root's map once picked there (a settled team waits behind its capsule).
+            # A helper is read on its root's map once picked there (a settled team waits behind its capsule).
             pick_on_map(page, child, within=MAIN)
             if child_card.get_attribute("data-expanded") != "1":
                 child_card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
@@ -1355,7 +1355,7 @@ def test_history_details_selection_replay_and_project_reopen(direct_server_with_
                     _to_beginning(page, feed)
                     child = page.locator(f'{feed} .chat-live-card[data-task-id="linked-child"]')
                     assert child.get_attribute("data-finished") == "1"
-                    # A finished helper is read under its root's map once picked there: a settled team under a finished,
+                    # A finished helper is read on its root's map once picked there: a settled team under a finished,
                     # collapsed root waits behind its Team door (DESIGN §5, the subagent map).
                     pick_on_map(page, "linked-child", within=feed)
                     child.wait_for(state="visible")

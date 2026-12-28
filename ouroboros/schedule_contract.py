@@ -374,11 +374,15 @@ def prior_source_text(row, address, current=None, *, condition=False):
     if not (text.strip() or files or reply or limits):  # a message of files alone still names them
         return ""
     press, place = row.get("source") == "owner_press", row.get("source") == "place_owner"
+    forward = row.get("source") == "owner_forward"
     said = ("recorded owner choice (the option label is not their words)" if press else
+            "message the owner forwarded, whose first line says whose words follow" if forward else
             "owner words from their confirmed account in a place" if place else
             f"schedule text supplied by {row.get('supplier') or 'an unrecorded supplier'}, not owner words"
             if row.get("source") == "schedule_text" else "owner message")
-    if condition:
+    if forward:
+        note = "It is kept for context: it sets no request, condition or consent of the owner's."
+    elif condition:
         note = ("The separate instruction still governs where applicable in its original scope, unless superseded. "
                 "It is not a new assignment or new permission for the current text.")
     else:

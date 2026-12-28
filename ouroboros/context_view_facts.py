@@ -316,7 +316,7 @@ def _resident_text(snapshot, level):
         short = set(gone.get("F5l", ())).difference(gone.get("F5w", ()))  # one that stands whole beside the talk is resident whole
         chars = sum(mv.json_chars("\n".join(mv.account_run(entry, mv.story_record_form(entry, (), short), told))) for entry in accounts)
         sizes.append(f"my selected accounts {floor.tokens_of(chars):,} ({len(accounts)})" if accounts else "my selected accounts none")
-    room = snapshot.room if spec.room_page or spec.room_lanes or spec.origin_words else None
+    room = snapshot.room if spec.draws_room else None
     if room:
         steps = tuple((step, gone.get(step, ())) for step in mv._ROOM_STEPS)
         chars = snapshot.piece(("room", steps), lambda: mv._room_text(room, gone), lambda: mv.room_block_chars(snapshot, gone))

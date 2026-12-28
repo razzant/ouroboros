@@ -42,7 +42,7 @@ Code: `server_boot.py`, `gateway/update_progress.py`, `supervisor/update_merge.p
 
 ### Onboarding wizard and completion
 
-Setup is the page `/onboarding` (CLIENT_CONTRACT §2 and §4). My human can sign in to a subscription there. The **preview** proposes models, helpers and reviewers for the draft and saves nothing.
+Setup (`/onboarding`, CLIENT_CONTRACT §§2, 4) offers subscription sign-in. **Preview** proposes models, helpers and reviewers without saving.
 
 **A key typed in Setup** is tried with its provider before Continue. Only a key that the provider calls invalid stops my human; after any other answer, or none, they go on. A key that this installation sends to an address of its own is not tried, because Setup does not show that address.
 
@@ -54,9 +54,11 @@ Code: `gateway/onboarding.py`, `gateway/onboarding_host.py`, `gateway/secret_row
 
 ### Install-time agent presets
 
-From the subscriptions my human has connected, a **preset** proposes models and helpers, reviewers among them. Finish applies it only on a first installation without settings or a ready provider, so it never replaces helpers that somebody has chosen. An account counts when it is a subscription, switched on and verified, whatever its quota, because a spent window comes back.
+Finish applies a **preset** only without prior settings or access. Each enabled program with an enabled, verified subscription offers one unpinned helper, even with quota spent. Its first preference listed by such an account or in a flat list wins. Agent-only accounts cannot supply Main.
 
-Each connected coding agent gives one helper, not tied to an account, with the first model on a preferred list that the live catalog offers. If it has none, Finish saves nothing, and Setup stays open until my human tries again or presses Skip agent defaults and then Finish; the reviewers then run on Main, if it can take them. If my human has confirmed an empty list of reviewers, Finish adds none, and Main reviews alone. A connection that only runs agents never gives me a Main.
+After reading accounts, Preview and Finish name empty, unreadable or incompatible lists. My human can retry, omit named programs if the rest preview successfully, or skip agent defaults. Sign-ins, chosen models, edited helpers and saved or operator lists stay.
+
+Finish saves the list shown, even empty, and checks generated lists after omissions. At setup Full Skip saves Main's OpenRouter panel or one Main reviewer without needing a posted list, engine read or marker. With no reviewers Main reviews alone.
 
 Code: `subscription_install_presets.py`, `gateway/onboarding.py`.
 

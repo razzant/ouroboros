@@ -100,8 +100,8 @@ test('Cursor auth and agent catalog access do not certify either execution surfa
     assert.match(html, /Signed in/);
     assert.doesNotMatch(html, />Connected<|Verified live|rotating/);
     assert.equal(familyStatusText(snapshot, 'cursor').text, 'Signed in');
-    for (const skipPresets of [false, true]) {
-        assert.match(agentsOutcomeText(['cursor'], { snapshot, skipPresets }),
+    for (const suggested of [['cursor'], []]) {
+        assert.match(agentsOutcomeText(['cursor'], { snapshot, suggested }),
             /Sign-in does not verify main-chat support or agent execution/);
     }
     for (const mode of ['full', 'compact']) {

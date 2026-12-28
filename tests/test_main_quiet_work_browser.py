@@ -229,6 +229,7 @@ def test_a_silent_wake_has_no_card_after_a_reload_and_its_diary_door_stands_it_a
         _shot(page, room_ui["engine"], f"02-door-{task_id}")
         if task_id == "wake":  # put back whole: its team opens as in any card, and what it left focused holds nothing
             pick_on_map(page, "wake-h1", FEED)
+            card.locator(".task-map-hub").click()   # the wake's own words again
             card.locator(":scope > .chat-live-summary-button [data-live-disclosure]").click()
             _shot(page, room_ui["engine"], "02-door-wake-open")
         now = _left_unseen(page, task_id, 1600)

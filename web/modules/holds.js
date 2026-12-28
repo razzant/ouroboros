@@ -13,6 +13,7 @@
 import { isTelegramHost } from './host_telegram.js';
 
 export const HOLDS_KEY = 'ouroboros.holds';
+export const LOOKS_KEY = 'ouroboros.looks';  // one pagehide to the next early_looks.js
 export const START_SETTLE_MS = 1000;
 /** The one line a held item shows beside its own Open / Start, by the ledger's reason. */
 export const HELD_LINES = Object.freeze({
@@ -24,8 +25,12 @@ const PROBE_KEY = 'ouroboros.holds.probe';
 const MAX_ENTRIES = 64;
 const RETIRED_KEYS = ['ouroboros.hostModules.boot'];  // the page-module boot marker this ledger replaced
 
-/** localStorage, or sessionStorage where local storage refuses a write; null when neither takes one. */
+/** localStorage, or sessionStorage where local storage refuses a write; null when neither takes one. The index picked it
+ *  before its first paint (web/early_looks.js): one page keeps one store, whatever room storage has gained or lost since. */
 function pickStore(win) {
+    if (win?.ouroHoldsStore !== undefined) return win.ouroHoldsStore;
+    // If the early script failed to load, still free its disposable record before probing.
+    try { win?.sessionStorage?.removeItem(LOOKS_KEY); } catch { /* blocked */ }
     for (const name of ['localStorage', 'sessionStorage']) {
         try {
             const store = win?.[name];
@@ -64,7 +69,8 @@ export function createHolds({ win = globalThis.window, now = () => Date.now() } 
     const read = () => {
         try {
             const parsed = JSON.parse(store?.getItem(HOLDS_KEY) || 'null');
-            return parsed && typeof parsed.entries === 'object' && parsed.entries ? parsed.entries : {};
+            const entries = parsed?.entries;
+            return entries && typeof entries === 'object' && !Array.isArray(entries) ? entries : {};
         } catch { return {}; }
     };
     const write = (entries) => {

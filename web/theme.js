@@ -194,6 +194,10 @@
         } catch { /* the frame keeps its tint; the page is unaffected */ }
     };
 
+    const announce = () => {
+        window.dispatchEvent(new CustomEvent('ouro:theme-changed', { detail: { theme: resolved, choice } }));
+    };
+
     // Re-resolve, repaint, and tell mounted views only when the PAINTED theme
     // moved. Switching Dark -> System on a dark OS changes the choice without
     // changing a single colour, and must not churn charts or diagrams.
@@ -204,7 +208,7 @@
         paint();
         if (changed) {
             syncNativeFrame();
-            window.dispatchEvent(new CustomEvent('ouro:theme-changed', { detail: { theme: resolved, choice } }));
+            announce();
         }
         return changed;
     };
@@ -334,6 +338,8 @@
         get theme() { return resolved; },
         set: choose,
         mount: syncControls,
+        /* The colours moved under the same theme (a skill's stylesheet came or went): mounted views repaint. */
+        repainted: announce,
         /* The host's System source: install (settles at once), returns its release. */
         setSystemSource(source) {
             systemSource = typeof source === 'function' ? source : null;

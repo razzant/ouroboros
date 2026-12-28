@@ -131,6 +131,27 @@ test('a resay keeps a place attribution and the download target; the control fol
     } finally { restoreDom(env.prior); applyPayload(prior); }
 });
 
+test('a forward is said again in the interface language on its own node, with the writer Telegram named as given', () => {
+    const prior = currentPayload(), env = installDom();
+    try {
+        applyPayload(ENGLISH);
+        const feed = document.createElement('div'), draw = bubbles(feed);
+        const [named, unnamed] = ['Vera {name}', ''].map((forwarded_from) => {
+            const { bubble } = draw('Yes, publish it', 'user', { meta: {}, opts: { reply: { forwarded_from } } });
+            feed.appendChild(bubble);
+            return bubble.querySelector('.sender-forwarded');
+        });
+        assert.deepEqual([named.textContent, unnamed.textContent], ['· forwarded from Vera {name}', '· forwarded']);
+        applyPayload({ language: 'eo', english: false, entries: { 'forwarded from {name}': { text: 'plusendita de {name}' },
+            'code:chat.forwarded': { text: 'plusendita' } } });
+        const reported = pendingMisses().length;
+        draw.resayNotices();
+        assert.deepEqual(feed.querySelectorAll('.sender-forwarded').map((node) => node.textContent), ['· plusendita de Vera {name}', '· plusendita']);
+        assert.equal(feed.querySelector('.sender-forwarded'), named);
+        assert.equal(pendingMisses().length, reported);
+    } finally { restoreDom(env.prior); applyPayload(prior); }
+});
+
 test('a backwards selection of a notice literal stays on the same Text after the dictionary changes', () => {
     const prior = currentPayload(), env = installDom();
     try {

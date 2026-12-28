@@ -30,7 +30,7 @@ from ouroboros.server_control import (PanicIngress, drain_display_projections, e
                                       SUPERVISOR_JOIN_SEC, dialogue_exit_facts, finish_supervisor_progress,
                                       restart_current_process as _restart_current_process_impl)  # noqa: F401 — restart lifecycle binding
 from ouroboros.card_store import is_card_press
-from ouroboros.owner_commands import DIALOGUE, read_command
+from ouroboros.owner_commands import DIALOGUE, message_command, read_command
 from ouroboros.owned_shutdown import (begin_owned_stop, finish_unconfirmed_stops, start_inherited_import,
                                        stop_begun, stop_owned_work)
 from ouroboros.server_auth import (
@@ -329,10 +329,10 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             client_message_id = f"host-{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}"
 
         # Words that arrived as something else than a typed message are no command: an agent's note (its accepted row's
-        # recorded author), a card's label its author wrote, a late answer to a question. Panic typed as one here stops;
+        # recorded author), a card's label its author wrote, a forward, a late answer to a question. Panic typed as one here stops;
         # a skill's answer names no phone, so it could only register one that is not there.
         is_external_transport = source != "web"
-        command = DIALOGUE if declared or is_card_press(client_message_id) else read_command(text)
+        command = DIALOGUE if declared or is_card_press(client_message_id) else message_command(text, msg.get("transport"))
         panic = command.name == "/panic"
         if (msg.get("accepted_source_row") or {}).get("late_answer") and (is_external_transport or not panic):
             command, panic = DIALOGUE, False

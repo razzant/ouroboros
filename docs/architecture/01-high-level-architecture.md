@@ -12,7 +12,7 @@ In the desktop app `launcher.py` is the outer program: it shows the window, star
 
 **One server for one data folder,** because two would write to the same data. Every server holds `state/server.lock` for life. Holding it counts, not the file, which must not be deleted. A second server refuses: "another Ouroboros server serves this data directory". If the launcher cannot confirm the end of the server named in `state/server_process.json`, it starts none: look at that process before you delete the record.
 
-**Processes I start** are recorded in `state/process_ledger.jsonl`, except ordinary commands, which have records of their own. After a crash the next server ends those in the ledger whose owner is gone, but only where it can prove which process it is (§9 "Process custody").
+**Processes I start** enter `state/process_ledger.jsonl`, ordinary commands their own records. After a crash the next server ends orphaned ledger entries only by proven identity. Signal observations reuse the measured tree (§9).
 
 **Starting at sign-in** is my human's choice (§3.2) and is kept only in the system's own entry. Such a start lifts neither a Panic nor a saved Pause. The system is not told to restart me, because the launcher does that, and a second owner of restarts would undo a Quit. While work runs, the server asks the computer not to fall asleep; a closed lid still does it (§5.1 "Keeping the computer awake").
 

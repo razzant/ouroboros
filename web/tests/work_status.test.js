@@ -19,8 +19,8 @@ import { markView } from '../modules/status_mark.js';
 import { clockTime } from '../modules/utils.js';
 import { summarizeRoom } from '../modules/project_activity.js';
 import {
-    OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, behindWords, cardControlGuard, cardControls, cardMenuActions, cardWorkView, clock,
-    emptyWorkState, indexDeadlineExpired, memberDeadlineExpired, memberPaused, memberState, ownStopPress, promoteChildCard, reasonText, reconcileWorkState, resumeAttemptClause,
+    OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, behindWords, cardControlGuard, cardControls, cardMenuActions, cardWorkView, changedOffers, clock,
+    emptyWorkState, indexDeadlineExpired, memberDeadlineExpired, memberOffer, memberPaused, memberState, ownStopPress, promoteChildCard, reasonText, reconcileWorkState, resumeAttemptClause,
     resayCardWorkView, resumeAttemptWords,
     resumeTargets, returnsOn, roomAmber, roomStatusView, workControls, workLine, workMenuActions, workQuestion, workRowView,
 } from '../modules/work_status.js';
@@ -1438,5 +1438,26 @@ test('A Project hold\'s other labels read the shared code as Telegram does and a
     } finally {
         setMissTransport(() => Promise.resolve(null));
         applyPayload(prior);
+    }
+});
+
+test('a helper\'s offer changes with what it may do, never with a body that only moves its tokens, and not at all without a read', () => {
+    const controls = (id = 'k') => [{ action: 'wrap_up', target: id }, { action: 'stop', target: id, scope: 'cascade' }];
+    const stateWith = (extra) => reconcileWorkState(emptyWorkState(), { supervisor_ready: true, ...projection(1, [builtWork({ activity_id: 'r', chat_id: 1 },
+        { members: { ids: ['r', 'k'], states: { k: { activity: 'working', confirmed: true, live: true, turn: [], because: [], tails: [], mark: 'moving', ...extra } } } })],
+    room('working')) }, 1);
+    const record = { groupId: 'k', isSubagent: true, root: {} }, records = new Map([['k', record]]);
+    const offered = stateWith({ controls: controls(), usage: { total_tokens: 1 } });
+    assert.deepEqual(workMenuActions(workControls(memberOffer(offered, record).work)), [ACTION_FINALIZE, ACTION_STOP_NOW]);
+    assert.deepEqual(changedOffers(records, offered, stateWith({ controls: controls(), usage: { total_tokens: 2 } })), []);
+    assert.deepEqual(changedOffers(records, offered, stateWith({ controls: controls().slice(1) })), [record]);
+    assert.deepEqual(changedOffers(records, stateWith({}), offered), [record]);
+    const gone = reconcileWorkState(offered, null, 1);
+    assert.deepEqual([changedOffers(records, offered, gone), memberOffer(gone, record).work], [[record], undefined], 'a failed read offers nothing');
+    for (const [why, extra, card] of [['an older server', {}, record], ['another task\'s control', { controls: controls('other') }, record],
+        ['a door helpers do not have', { controls: [{ action: 'pause', target: 'k' }, { action: 'hurry', target: 'k' }] }, record],
+        ['a member nobody confirms', { controls: controls(), confirmed: false }, record],
+        ['an ended card', { controls: controls() }, { ...record, finished: true }], ['a task\'s own card', { controls: controls() }, { ...record, isSubagent: false }]]) {
+        assert.equal(memberOffer(stateWith(extra), card).work, undefined, why);
     }
 });

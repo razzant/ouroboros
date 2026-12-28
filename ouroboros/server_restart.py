@@ -65,35 +65,37 @@ def agent_restart_snapshot() -> dict:
             ("request_id", "task_id", "task_attempt", "status", "reason", "refusal") if key in _AGENT_RESTART}
 
 
-def agent_restart_holds(task: dict) -> bool:
-    """Only work anchored in this generation's already-started tree may start.
-
-    A parent id alone grants nothing. Each link must name the same root and an
-    admitted parent; Pause, custody, money and continuation checks still apply.
-    Caller-supplied retry/resume flags cannot manufacture an exemption.
-    """
+def agent_restart_root_hold(task: dict) -> bool | None:
+    """Memory only. A helper or continuation needs the full check outside the queue lock."""
     if not agent_restart_pending():
         return False
+    from ouroboros.owner_wait import governing_continuation
+
+    if task.get("delegation_role") == "subagent" or governing_continuation(task):
+        return None
+    tid = str(task.get("id") or "")
+    return (_AGENT_RESTART.get("started") or {}).get(tid) != str(task.get("root_task_id") or tid)
+
+
+def agent_restart_holds(task: dict) -> bool:
+    """Only a proven continuation or a chain of admitted parents in the same started tree may run.
+    Caller-supplied retry/resume flags grant no exemption."""
+    if (held := agent_restart_root_hold(task)) is not None:
+        return held
     from ouroboros.store import acquisition_budget
     from ouroboros.task_results import load_task_result
-    from supervisor import queue
-    from supervisor.task_admission import (
-        _exact_resume_granted,
-        _owner_wait_current,
-        _working_resume_granted,
-        governing_continuation,
-    )
+    from supervisor import queue, task_admission
 
     allowed = _AGENT_RESTART.get("started") or {}
-    governing = governing_continuation(task)
-    if governing:
+    if governing := task_admission.governing_continuation(task):
         try:
             with acquisition_budget(0):
                 root_path = task.get("budget_drive_root") or queue.DRIVE_ROOT
                 stored = load_task_result(root_path, task.get("id"), strict=True) or {}
-                continuing = (_owner_wait_current(task, stored) if governing == "owner_wait"
-                              else _exact_resume_granted(task, root_path, existing=stored) if governing == "exact_pause"
-                              else _working_resume_granted(task, root_path, existing=stored))
+                continuing = (task_admission._owner_wait_current(task, stored) if governing == "owner_wait"
+                              else task_admission._exact_resume_granted(task, root_path, existing=stored)
+                              if governing == "exact_pause" else task_admission._working_resume_granted(
+                                  task, root_path, existing=stored))
             if continuing:
                 return False  # the existing launch owners still validate control, source, custody and money
         except Exception:
@@ -102,8 +104,7 @@ def agent_restart_holds(task: dict) -> bool:
     rows = {str(row.get("id") or ""): row for row in queue.PENDING}
     rows.update({tid: meta.get("task") or {} for tid, meta in queue.RUNNING.items()})
     seen = set()
-    while task and str(task.get("id") or "") not in seen:
-        tid = str(task.get("id") or "")
+    while task and (tid := str(task.get("id") or "")) not in seen:
         if allowed.get(tid) == root:
             return False
         seen.add(tid)
@@ -340,9 +341,10 @@ def _stop_owned_work(ctx: Any) -> list:
     from ouroboros.cancel_intents import request_cancel
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_custody import reconcile_orphaned_runs
-    from ouroboros.owned_shutdown import begin_owned_stop
+    from ouroboros.owned_shutdown import begin_owned_stop, stop_owned_work
     from supervisor.restart_retention import census_without_saved_pauses, presence_turn
     from supervisor.update_quiz_turn import requires_quiz_reader
+    from supervisor.worker_health import observe_stopping_calls
     from supervisor.workers import direct_chat_turns
 
     _OWNER_STOP_BEGAN.set()  # owner Rollback/Apply Update also restart as the owner, but never get here
@@ -367,17 +369,18 @@ def _stop_owned_work(ctx: Any) -> list:
         except Exception:
             log.warning("Owner restart: cancel intent for %s was not recorded", task_id, exc_info=True)
     try:
-        confirmed = ctx.kill_workers(
-            force=True, terminal_status="cancelled",
-            result_reason="Owner restart stopped this task before process restart.",
-            reconcile_delegate_custody=False, stop_source="owner_restart",
-            retain_saved_work=True, preserve_running_task_ids=owner_waits,
-            **{"preserve_pending": True, **_managed_update_pending_kwargs()},
-        )
+        with observe_stopping_calls(DATA_DIR, ctx.RUNNING) as interrupted:
+            confirmed = ctx.kill_workers(
+                force=True, terminal_status="cancelled", result_reason="Owner restart stopped this task before process restart.",
+                reconcile_delegate_custody=False, stop_source="owner_restart",
+                retain_saved_work=True, preserve_running_task_ids=owner_waits,
+                **{"preserve_pending": True, **_managed_update_pending_kwargs()},
+            )
     except Exception:
         log.critical("Owner restart: worker shutdown raised; the restart proceeds and the next "
                      "generation reconciles the remainder", exc_info=True)
     else:
+        interrupted("app_restart")
         if confirmed is False:
             log.critical("Owner restart: worker shutdown is unconfirmed; the restart proceeds and "
                          "the next generation reconciles the remainder")
@@ -391,8 +394,6 @@ def _stop_owned_work(ctx: Any) -> list:
     except Exception:
         log.warning("Owner restart: delegated-run cancellation did not complete; custody retained",
                     exc_info=True)
-    from ouroboros.owned_shutdown import stop_owned_work
-
     stop_owned_work(DATA_DIR)  # unconfirmed records stay stamped for the next start; never a veto
     return stopped
 
@@ -956,6 +957,7 @@ def _perform_supervisor_restart(server,
 
 def _finish_supervisor_restart(server, ctx):
     from supervisor.update_quiz_turn import planned_update_quiz_return
+    from supervisor.worker_health import observe_stopping_calls, record_update_restart
     apply_return, quiz_reader = planned_update_quiz_return()
     cleanup_status, cleanup_reason = server._begin_task_teardown(restart_requested=True)
     server._planned_delegate_restart_transaction_id = ""
@@ -979,14 +981,13 @@ def _finish_supervisor_restart(server, ctx):
     except Exception:
         planned_handoffs = set()  # a reservation does not stand without its published door
         server.log.debug("Planned self-restart delegate handoff preparation failed", exc_info=True)
-    restart_kill_kwargs = {"preserve_pending": True, **server._managed_update_pending_kwargs()}
-    ctx.kill_workers(
-        force=True, terminal_status=cleanup_status, result_reason=cleanup_reason, stop_source="server_shutdown",
-        preserve_running_task_ids=planned_handoffs, retain_saved_work=True, **restart_kill_kwargs,
-    )
-    from supervisor.restart_retention import name_late_returns  # a helper started after the returns were named
-
-    name_late_returns(ctx.DRIVE_ROOT, named)  # returns with them (#3192)
+    with observe_stopping_calls(ctx.DRIVE_ROOT, getattr(ctx, "RUNNING", None)) as interrupted:
+        ctx.kill_workers(
+            force=True, terminal_status=cleanup_status, result_reason=cleanup_reason, stop_source="server_shutdown",
+            preserve_running_task_ids=planned_handoffs, retain_saved_work=True,
+            **{"preserve_pending": True, **server._managed_update_pending_kwargs()})
+    from supervisor.restart_retention import name_late_returns
+    name_late_returns(ctx.DRIVE_ROOT, named)  # a helper started after naming returns with them (#3192)
     try:  # a field update: a stale snapshot never erases a control written meanwhile (#1307)
         ctx.update_state(lambda live: live.__setitem__("session_id", server.uuid.uuid4().hex))
     except Exception:
@@ -995,3 +996,5 @@ def _finish_supervisor_restart(server, ctx):
 
     if publish_queue_snapshot(reason="pre_restart_exit") is False:
         raise OSError("The final rollback-readable queue snapshot could not be saved")
+    interrupted("app_restart")
+    record_update_restart(planned_return=apply_return)

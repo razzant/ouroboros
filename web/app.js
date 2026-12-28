@@ -746,7 +746,7 @@ contributions.attach({ ws }); modelCatalog.attach({ ws });  // and another windo
 const visibleDraft = placeWindow.closingDraft(draftPort(() => projectInstances.get(navState.activeProjectId) || mainChat));
 bridgeContributedActions({ store: contributions, draft: visibleDraft });
 registerMessageShare();
-startVoice({ hosts: startHostModules({ store: contributions, draft: visibleDraft }) });
+startVoice({ hosts: startHostModules({ store: contributions, draft: visibleDraft, ws }) });
 startConversations({ hosts: startHostModules(), openSettings, roomOptions: projectRoomOptions({ rows: () => lastProjectRows, nav: navState, state, title: projectPanelTitle, freshProjectRow, openProjectPanel, showPage, putAway: (pid) => rooms.putAway(pid) }) });
 // The starts the previous page did not outlive are named in the chat that owns each item (holds.js, POST /api/ui/holds).
 reportFoundHolds(getHolds(), (payload) => apiClient.reportUiHolds(payload));

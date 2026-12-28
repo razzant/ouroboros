@@ -993,13 +993,17 @@ def test_a_windows_child_whose_number_passes_on_before_it_could_be_held_is_not_e
 def test_a_windows_child_that_refused_its_end_is_still_owed_after_its_root_exited(monkeypatch, force):
     windows = _Windows(monkeypatch, {880060: (1, 10.0), 880061: (880060, 11.0)})
     windows.refused = {880061: 5}
-    assert platform_process_target.windows_end_tree(880060, _born(10), force=force) is False
+    with platform_process_target.capture_tree_signals({880060}) as signals:
+        assert platform_process_target.windows_end_tree(880060, _born(10), force=force) is False
+    assert signals[880060] == ({880060: _born(10)} if force else {})
     assert windows.ended == ([880060] if force else []), "asked at once, or kept while its branch is in doubt"
     windows.table.pop(880060, None)
     assert platform_process_target.windows_tree_owed(880060)
     assert platform_process_target.windows_end_owed() == [880060] and 880061 in windows.table
     windows.refused = {}
-    assert platform_process_target.windows_end_owed() == [] and windows.table == {} and not windows.handles
+    with platform_process_target.capture_tree_signals({880060}) as retry:
+        assert platform_process_target.windows_end_owed() == [] and windows.table == {} and not windows.handles
+    assert retry[880060] == {880061: _born(11)}
     assert not platform_process_target.windows_tree_owed(880060)
 
 

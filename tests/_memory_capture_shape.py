@@ -57,9 +57,9 @@ def terminal_links(root: pathlib.Path, pages: int = 40) -> Any:
     return store
 
 
-def legacy_authorship(root: pathlib.Path, tasks: int = 240) -> Dict[str, Any]:
-    """Outgoing rows of ``tasks`` root tasks in their own rooms, written before the lineage epoch (the
-    old memory covered the first row), so only each task's result says the row is Ouroboros's own."""
+def legacy_authorship(root: pathlib.Path, tasks: int = 240, *, room: int | None = None) -> Dict[str, Any]:
+    """Outgoing rows of ``tasks`` root tasks in their own rooms, or all in ``room``, written before the lineage epoch
+    (the old memory covered the first row), so only each task's result says the row is Ouroboros's own."""
     from ouroboros import memory_view as mv
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.utils import jsonl_generation_signature
@@ -71,8 +71,8 @@ def legacy_authorship(root: pathlib.Path, tasks: int = 240) -> Dict[str, Any]:
     for i in range(tasks):
         task_id = f"oldtask{i:04d}"
         seed_result(root, task_id, {"status": "completed", "chat_id": MAIN, "root_task_id": task_id, "is_root_task": True})
-        rows.append({"chat_id": 1000 + i, "direction": "out", "text": f"old answer {i}", "task_id": task_id,
-                     "ts": "2026-09-02T00:00:00+00:00"})
+        rows.append({"chat_id": 1000 + i if room is None else room, "direction": "out", "text": f"old answer {i}",
+                     "task_id": task_id, "ts": "2026-09-02T00:00:00+00:00"})
     seed(root, live={"chat": rows})
     memory = root / "memory"
     memory.mkdir()

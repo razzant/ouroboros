@@ -144,7 +144,7 @@ def _owner_words(message: dict) -> tuple[str, str]:
     return (text if caption else text.strip()), caption
 
 
-def _forwarded_words(text: str, caption: str, mode: str) -> tuple[str | None, str | None]:
+def _host_words(text: str, caption: str, mode: str) -> tuple[str | None, str | None]:
     return _translate_command(text, mode), _translate_command(caption, mode) if caption else caption
 
 
@@ -882,8 +882,9 @@ async def _handle_owner_message(
 
     _owner_message_seen(api, client.bot_id, chat_id, int(message.get("message_id") or 0))
     text, caption = _owner_words(message)
+    forwarded = bool(message.get("forward_origin"))  # another author's words: after Panic, no command here or at the host
     # Handle /menu command locally — always allowed
-    cleaned_text = text.lower().strip()
+    cleaned_text = "" if forwarded else text.lower().strip()
     if _is_exact_bot_command(cleaned_text, "/menu"):
         header, keyboard = _build_menu_keyboard(command_mode, lang)
         if keyboard:
@@ -903,7 +904,7 @@ async def _handle_owner_message(
     if _is_exact_bot_command(cleaned_text, "/help"):
         await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["help_text"])
         return
-    if telegram_pairing.start_payload(text) is not None:  # Start is the bridge's own in every mode, never a command
+    if not forwarded and telegram_pairing.start_payload(text) is not None:  # Start is the bridge's own in every mode, never a command
         await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["connected"])
         return
 
@@ -917,6 +918,8 @@ async def _handle_owner_message(
         await telegram_quiz.answer_from_reply(api, client, quiz_ref, "", chat_id=chat_id,
                                               request_key=update_key(update), lang=lang, post=_host_post)
         return
+    if forwarded:
+        quiz_ref = None  # it answers no question: it goes on as a message that replies to the card, which stays open
 
     if cleaned_text.startswith("/language ") or cleaned_text.startswith("/language@"):
         requested = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
@@ -929,7 +932,7 @@ async def _handle_owner_message(
 
     # Translate commands to safe natural-language text.
     # _translate_command returns None when the command is rejected.
-    safe_text, safe_caption = _forwarded_words(text, caption, command_mode)
+    safe_text, safe_caption = (text, caption) if forwarded else _host_words(text, caption, command_mode)
     if safe_text is None or safe_caption is None:
         if command_mode == _COMMAND_MODE_STRICT:
             await client.send_message(
@@ -943,7 +946,7 @@ async def _handle_owner_message(
             )
         return
 
-    command = read_command(safe_text).name
+    command = "" if forwarded else read_command(safe_text).name
     if quiz_ref is not None and quiz_ref.get("ambiguous") and not command:
         # An old card's number names no question for sure: an answer or a turn meant for it stays
         # here, before any download; a command keeps its dispatch, as below.
@@ -989,19 +992,21 @@ async def _handle_owner_message(
     sender_label = f"Telegram ({sender_name})"
     # A photo rides inline; other files are parked for the host's shared attachment path (#668); media that
     # did not arrive is a pathless fact beside the caption on the same accepted row (lib/telegram_inbound.py).
+    excerpt, facts = telegram_inbound.told_with(message, target["address"])
     media_fields, parked = await telegram_inbound.receive_media(api, client, media) if media else ({}, None)
     with telegram_inbound.handed_over(parked):
         if has_reply and media:
             client.check_binding()  # the download may have yielded to a token change after target resolution
         await _inject(api, {
-            **_owner_ingress_fields(api, client.bot_id, chat_id, message, update_id, target),
+            **_owner_ingress_fields(api, client.bot_id, chat_id, message, update_id, target), **excerpt,
             "text": safe_text,
             "chat_id": chat_id,
             "user_id": int(sender.get("id") or chat_id or 1),
             "source": "telegram",
             "sender_label": sender_label,
             "transport": {"kind": "telegram", "conversation_id": str(chat_id), "sender_label": sender_label,
-                          **_reply_ingress_transport(target, client.bot_id, int(message.get("message_id") or 0))},
+                          **_reply_ingress_transport(target, client.bot_id, int(message.get("message_id") or 0)),
+                          **({"message": facts} if facts else {})},
             "image_base64": "", "image_mime": "", "image_caption": safe_caption,
             **media_fields,
         })

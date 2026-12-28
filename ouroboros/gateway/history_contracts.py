@@ -343,8 +343,8 @@ class ChatHistoryMessage(
     origin_id: str
     source_row_address: str  # the physical original of a retained copy, even outside this store
     origin_projected: bool  # a Project's start message rebuilt from its binding's own copy
-    # retained card input, not bubble text.
-    opening_input_kind: Literal["owner_press", "owner_card_input", "owner_quiz_answer", "owner_mailbox"]
+    # retained card input or forward, not bubble text.
+    opening_input_kind: Literal["owner_press", "owner_card_input", "owner_forward", "owner_quiz_answer", "owner_mailbox"]
     chat_id: int  # on that copy: the room its original was written in (its receipt's room)
     msg_type: Literal["document", "photo", "video", "links", "quiz", "card"]
     filename: str

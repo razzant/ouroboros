@@ -21,8 +21,8 @@ from uuid import uuid4
 
 from ouroboros import dialogue_recall, dialogue_store
 from ouroboros.answer_facts import (
-    ANSWER_ACCEPTED_AT, OWNER_PRESS, host_written_card, is_card_input_row, living_card_input, option_answer,
-    press_record, pressed_option_record, submitted_fields_line,
+    ANSWER_ACCEPTED_AT, OWNER_FORWARD, OWNER_PRESS, host_written_card, is_card_input_row, living_card_input, option_answer,
+    press_record, pressed_option_record, row_source, submitted_fields_line,
 )
 from ouroboros.chat_chain import resolve_row, room_keys, row_address, source_row_id
 from ouroboros.chat_references import (
@@ -32,7 +32,7 @@ from ouroboros.chat_references import (
 from ouroboros.chat_uploads import answer_evidence
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
 from ouroboros.dialogue_provenance import presence_metadata_binding, row_provenance
-from ouroboros.owner_relay import KIND_RELAY, owner_row_source, owner_text, quotable_owner_row
+from ouroboros.owner_relay import KIND_RELAY, input_text, owner_row_source, owner_text, quotable_owner_row
 from ouroboros.owner_source import recognized_speech, speech_label
 from ouroboros.project_dialogue import owner_message_entry, owner_message_ref_is_valid
 from ouroboros.quiz_input_facts import (
@@ -73,6 +73,11 @@ def _chat(row) -> int | None:
     if type(value) is int:
         return value
     return int(value) if isinstance(value, str) and value.isdecimal() else None
+
+
+def _their_words(root: Path, row: dict) -> bool:
+    """The owner's row of their own words; what they forwarded is signed by its row's author label."""
+    return quotable_owner_row(row, root) and row_source(row, "") != OWNER_FORWARD
 
 
 def _shareable(row: dict, room: int = 0) -> bool:
@@ -135,7 +140,7 @@ def _opening_words(row: dict, living: dict) -> str:
         return _entered_words(living)
     if _is_decision(row):
         return _text(_recorded_answer(row)[0].get("comment"))
-    return owner_text(row)
+    return input_text(row)
 
 
 def _dialogue_text(row: dict, root: Path) -> str:
@@ -371,7 +376,7 @@ class _WorkSources:
                 "truncated": len(text) > _OPENING_CHARS}
 
     def _row(self, row: dict, text: str, seq: int | None = None, *, chars: int = _INLINE_CHARS, author: str = "") -> dict:
-        author = speech_label(row) or ("Owner" if quotable_owner_row(row, self.root) else author or _author(self.root, row, seq))
+        author = speech_label(row) or ("Owner" if _their_words(self.root, row) else author or _author(self.root, row, seq))
         ts = _text(row.get("ts"))
         # This is a property of the admitted row; it exposes nothing about the target.
         has_reply = bool(_text(_mapping(row.get("reply_to")).get("address")))
@@ -664,7 +669,7 @@ class _WorkSources:
             # A press or answer the starting run held (start_task carries them by value) binds to its recorded act.
             answer = is_card_input_row(item)
             exact = bool(re.fullmatch(r"[0-9a-f]{64}", _text(item.get("row_sha256"))) and _text(item.get("ts")))
-            if not (answer or exact and (item.get("source") == "direct_incoming"
+            if not (answer or exact and (item.get("source") in ("direct_incoming", OWNER_FORWARD)
                     or trusted_mail_kind(item.get("mail_kind"), source=item.get("source")) == KIND_OWNER_TEXT)):
                 continue
             try:
@@ -892,7 +897,9 @@ class _WorkSources:
                  for entry in children.get(key, ()) if entry["ref"]]
         refs += [entry["summary_ref"] for entry in children["memory"] if "summary_ref" in entry]
         children, gaps = deepcopy(children), deepcopy(self.request["gaps"])
-        self._add("work", lambda: self._source("work", text, author=(speech_label(origin.row) or "Owner") if origin else "", ts=ts,
+        author = (speech_label(origin.row) or ("Owner" if _their_words(self.root, origin.row) else
+                                               _author(self.root, origin.row, origin.seq))) if origin else ""
+        self._add("work", lambda: self._source("work", text, author=author, ts=ts,
                                                refs=dict.fromkeys(refs), sources=children, gaps=gaps))
 
 

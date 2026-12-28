@@ -151,6 +151,17 @@ test('a saved tea form without recorded authorship shows submitted data separate
     }
 }));
 
+test('a relay of a message the owner forwarded names its writer after them, never their own words alone', () => withDom(() => {
+    const words = 'Yes, publish all of it';
+    for (const [forwarded_from, author] of [[undefined, 'You'], ['Vera', 'You · forwarded from Vera'], ['', 'You · forwarded']]) {
+        const panel = createRelayQuote({ text: words, source: { label: 'Main', ts: 't' },
+            ...(forwarded_from === undefined ? {} : { input_source: 'owner_forward', forwarded_from }) }, { formatTime: fixedTime });
+        assert.equal(panel.querySelector('.chat-quote-author').textContent, author);
+        assert.equal(panel.getAttribute('aria-label'), `Quoted message, ${author}, Main, 00:37`);
+        assert.equal(panel.querySelector('.chat-quote-text').textContent, words, 'the exact words either way');
+    }
+}));
+
 test('a relayed tea selection has a panel without claiming any words were entered', () => withDom(() => {
     const panel = createRelayQuote({ text: 'Order tea', input_source: 'owner_press', form: true,
         card_id: 'card_tea', submitted_values: { tea: 'green' }, entered_fields: [],

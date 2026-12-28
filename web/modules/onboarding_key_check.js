@@ -7,7 +7,7 @@
 import { apiClient, withinRequestLifetime } from './api_client.js';
 import { providerTestStatusText } from './connection_server_check.js';
 import { fmt } from './i18n.js';
-import { apiConnections } from './route_editor_primitives.js';
+import { configuredApiProviders } from './route_editor_primitives.js';
 import { isKeyMask } from './settings_controls.js';
 import { PROVIDER_CARDS } from './settings_provider_cards.js';
 import { errorWords, setResult } from './ui_primitives.js';
@@ -62,9 +62,10 @@ export function providerFieldHtml({ id, label, placeholder, note, inputType }, {
  * again; `providerFields` is the setup contract's list; `saved` is what the install held when setup opened and `draft()`
  * what the form holds now, both by settings key; `elsewhere`: the kinds whose key this install sends to an address of its
  * own (`initialState.ownAddressKinds`), which the page does not show: an explicit Test alone sends such a key there;
- * `changed()` runs when a question goes out and when its answer is in.
+ * `changed()` runs when a question goes out and when its answer is in; `settled()` when an edit of the form is finished
+ * and every typed key is answered about, unless a press waits for that: it goes on by itself.
  */
-export function createKeyChecks({ root, providerFields, saved, draft, elsewhere = [], changed = () => {},
+export function createKeyChecks({ root, providerFields, saved, draft, elsewhere = [], changed = () => {}, settled = () => {},
     test = (body) => withinRequestLifetime((signal) => apiClient.providerTest(body, { signal })) }) {
     const rows = PROVIDER_CARDS.filter(({ kind }) => kind !== 'openai-compatible').map((card) => ({
         kind: card.kind, provider: card.title,
@@ -83,7 +84,7 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
         const at = row.fields.findIndex(({ secret, settingKey }) => secret && text(settings[settingKey])), key = row.fields[at];
         const typed = text(settings[key?.settingKey]);
         if (!key || typed === text(saved[key.settingKey]) || isKeyMask(key.settingKey, typed) || elsewhere.includes(row.kind)
-            || !apiConnections(settings).some(({ id, enabled, configured }) => id === row.kind && enabled && configured)) return null;
+            || !configuredApiProviders(settings).some(({ id }) => id === row.kind)) return null;
         const overrides = Object.fromEntries(row.fields.filter(({ secret, credential }, index) => index <= at || !(secret || credential))
             .map(({ settingKey }) => [settingKey, text(settings[settingKey])]));
         return { key, overrides, asked: JSON.stringify(overrides) };
@@ -106,16 +107,25 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
             if (answers.get(row.kind) !== mine) return;  // about a key replaced or cleared since
             answers.set(row.kind, { ...mine, ...said });
             changed();
+            settle();
         });
         changed();
         return mine.done;
     }
 
+    // What was said of connection `id`: the state of the answer about a key typed here, '' while there is none; every
+    // other (saved, or a server or a named key with a Test of its own) counts as entered.
+    const standing = (id) => {
+        const row = rows.find(({ kind }) => kind === id), now = row && question(row);
+        return now ? answerTo(row, now)?.state || '' : 'works';
+    };
+    const unanswered = () => rows.filter((row) => { const now = question(row); return now && (answerTo(row, now)?.state ?? 'asking') === 'asking'; });
+    const settle = () => { if (!waiting && !unanswered().length) settled(); };
     const rowOf = (match) => rows.find(({ fields }) => fields.some(match));
     const finished = (row) => { if (row) void ask(row); };
     const typedInto = ({ target }) => rowOf(({ id }) => id === target?.id);
     root.addEventListener('input', (event) => { if (/^insertFrom(Paste|Drop)$/.test(event.inputType)) finished(typedInto(event)); });
-    root.addEventListener('change', (event) => finished(typedInto(event)));
+    root.addEventListener('change', (event) => { finished(typedInto(event)); settle(); });
     root.addEventListener('click', ({ target }) => {
         const line = target?.closest?.('[data-key-check-again]')?.closest('[data-key-check]');
         const strip = target?.closest?.('[data-flat-key-choice]'), cleared = target?.closest?.('[data-clear]')?.dataset.clear;
@@ -134,7 +144,7 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
          *  `press` runs when the answers are in, unless an edit or another press took its place meanwhile. Refused, the
          *  person goes on from that key: the pressed button is held and let the focus go. */
         holds(press) {
-            const open = rows.filter((row) => { const now = question(row); return now && (answerTo(row, now)?.state ?? 'asking') === 'asking'; });
+            const open = unanswered();
             waiting = open.length ? press : null;
             if (waiting) void Promise.all(open.map((row) => ask(row))).then(() => {
                 if (waiting !== press) return;
@@ -148,11 +158,13 @@ export function createKeyChecks({ root, providerFields, saved, draft, elsewhere 
         get waiting() { return Boolean(waiting); },
         /** The form was edited or drawn again: a press that waits was about another draft. */
         release() { waiting = null; },
-        /** Whether "Configured" may stand for a ready API connection: a key typed here only once its provider answered
-         *  it, and every other (saved, or a server or a named key with a Test of its own) as entered. */
-        stands(id) {
-            const row = rows.find(({ kind }) => kind === id), now = row && question(row);
-            return !now || answerTo(row, now)?.state === 'works';
+        /** Whether "Configured" may stand for a ready API connection: a key typed here only once its provider answered it. */
+        stands: (id) => standing(id) === 'works',
+        /** Whether setup can run on one of the form's ready API connections, null without any: on a key typed here once its
+         *  provider was asked and did not refuse it, as Continue goes on with it. */
+        carries() {
+            const ready = configuredApiProviders(draft());
+            return ready.length ? ready.some(({ id }) => ['works', 'unknown'].includes(standing(id))) : null;
         },
         /** What Summary says of the key in `stateKey` in place of "configured"; '' for one that works or was saved. */
         said(stateKey) {

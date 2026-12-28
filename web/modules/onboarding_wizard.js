@@ -4,14 +4,14 @@ import { fmt, tx } from './i18n.js';
 import { startSurface } from './client_surface.js';
 import { localModelDiagnostic, localModelStatusWords } from './local_model_status.js';
 import {
-    ENGINE_WAIT_REASON, accessRowState, agentsStepHtml, mainSourceReason,
+    CHOOSE_ABOVE, ENGINE_WAIT_REASON, accessRowState, agentsStepHtml, mainSourceReason,
     EARLIER_SAVE_KEPT_TEXT,
     EARLIER_SAVE_OTHER_VALUES_TEXT,
     completionAttemptId,
     completionFailureNotice,
     createAgentsStep,
     followKeptFallback, heldModelPreview, keptLocalFallback, onboardingSettingsDraft,
-    postCompletion, setupMainBinding,
+    postCompletion, programRowsHtml, subscriptionDeclaration,
     ownChanges, readCompletionAttempt,
 } from './onboarding_agents_step.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
@@ -94,17 +94,13 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         localTestTone: 'muted',
         localTestRuntime: '',  // the runtime state a result belongs to ('missing' for the 412's pip line), '' if none
         localRuntimeReady: false,
-        // Agents step: what the step OBSERVED (never a guess), the owner's
-        // explicit "finish without agent defaults" choice, and the typed reason
-        // a completion attempt refused to write the preset.
+        // Agents step: what the step OBSERVED (never a guess) and the owner's explicit
+        // choices to finish without agent defaults, whole or for the programs left out.
         agentsConnected: [],
         modelsConnected: [],  // of them, the families whose account a model can use
         availableSubagents: null,
-        skipSubscriptionPresets: false,
+        skipSubscriptionPresets: false, leftOut: [],
         preparingRecovery: false,
-        recoveryPrepared: false,
-        recoveryMain: '',
-        presetFailure: null,
         assignmentsMoved: false,  // Start was refused: saved agents or engines changed after setup read them
         // The id of the last save whose outcome is unknown (503 `settings_save_timeout`, a lost or
         // unreadable answer): "Check status" reads back exactly that attempt instead of a blind retry
@@ -162,15 +158,16 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         keyLabels: Object.fromEntries(PROVIDER_FIELDS.map((field) => [field.settingKey, field.label])),
         draftHasKey: (key) => starterDraftHasKey(key, state, PROVIDER_FIELDS, bootstrap.secretPlaceholder) });
     const waitingForPreview = 'Available subagents are still updating. Try Start again when the list is ready.';
+    const unsavedChoice = `Nothing was saved. ${CHOOSE_ABOVE}`;
+    const declaration = () => agentsStep?.declaration() || subscriptionDeclaration();
     const QUICK = STEP_ORDER.filter((id) => ['consciousness', 'skills', 'summary'].includes(id));  // Review & start's own steps, in order
     const consciousness = createConsciousnessStep(bootstrap.consciousnessOffer); // its position rides the one completion request
     const summary = createSummaryStep({ contract: SETUP_CONTRACT, state, consciousness, localSlot, accessLabel: runtimeModeLabel,
         keyWords: (key) => keyChoices.words(key), keySaid: (key) => keyChecks.said(key),
         reads: () => ({ api: hasApiAccess(), subscription: hasModelSubscription(), quota: quotaOnly(), local: hasLocalModel(), profile: activeProviderProfile(),
             connected: modelSources, sources: sourceRead.model_sources || [], draft: draftSettings(), catalog: catalogDraft(),
-            agents: { snapshot: agentsStep?.snapshot, catalogKnown: Boolean(agentsStep?.catalogKnown), seats: agentsStep?.seats,
-                loaded: subagentsRead(), previewError: agentsStep?.previewError || '' },
-            mainBinding: mainBinding(), tiers: keptTier() }) });
+            agents: { snapshot: agentsStep?.snapshot, accountsKnown: agentsStep?.accountsKnown, catalogKnown: Boolean(agentsStep?.catalogKnown), seats: agentsStep?.seats,
+                loaded: subagentsRead(), previewError: agentsStep?.previewError || '' }, tiers: keptTier() }) });
     const supportsScopes = () => SETUP_CONTRACT.scopedModelCatalogs === true;
     const discovery = createOnboardingCatalog({ draftSettings, providerFields: PROVIDER_FIELDS, supportsScopes,
         onSources(data) {
@@ -211,12 +208,12 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
     // What each provider said of a key typed here, under its field; only a refused key holds Continue.
     const keyChecks = createKeyChecks({ root, providerFields: PROVIDER_FIELDS, saved: savedSettings, draft: draftSettings,
-        elsewhere: INITIAL_STATE.ownAddressKinds, changed: () => { if (!disposed) syncCurrentStepActionState(); } });
+        elsewhere: INITIAL_STATE.ownAddressKinds, changed: () => { if (!disposed) syncCurrentStepActionState(); }, settled: () => agentsStep?.accessMoved() });
     function previewDraft() {
         const draft = draftSettings(), main = MODEL_SLOTS.find((slot) => slot.slot === 'main');
         const slots = MODEL_SLOTS.filter(mayProposeModel);
         // Ask again only when the declaration will request live presets. An API/local-only read must see the held Main.
-        if (state.agentsConnected.length > 0 && !state.skipSubscriptionPresets && main && (!draft[main.settingKey] || asked(main)))
+        if (declaration().subscriptionsConnected && !state.skipSubscriptionPresets && main && (!draft[main.settingKey] || asked(main)))
             slots.filter(asked).forEach((slot) => { draft[slot.settingKey] = ''; });
         return sentTiers({ ...draft, propose_models: [...slots.map((slot) => slot.settingKey), ...keptLocalFallback(state)] });
     }
@@ -244,9 +241,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return configuredApiProviders(draftSettings(), PROVIDER_PROFILES).length > 0;
     }
 
-    function hasModelSubscription() {
-        return modelSources.some((source) => state.modelsConnected.includes(source.credentialHarness));
-    }
+    const hasModelSubscription = () => modelSources.length > 0;
+    const includedSource = (source) => source.credentialHarness && !state.leftOut.includes(source.credentialHarness);
 
     // Models are reached through subscriptions and Kimi Code membership keys alone: no key that bills by use, so
     // Consciousness spends quota (a Kimi key is told apart by its profile, never by its name).
@@ -290,7 +286,6 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     // Reviewers arrive in the previewed catalog (rows marked Reviewer), which the Available subagents editor itself adopts.
     function applySetupPreview(response) {
-        if (!state.skipSubscriptionPresets) state.presetFailure = null;
         if (response.model_settings) {
             proposeModels((slot) => response.model_settings[slot.settingKey], previewed);
             followSubscriptionDefaults();  // a late proposal of a subscription Main moves our Light and Fallback too
@@ -299,6 +294,19 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         state.spendGaps = response.known_spend_gaps;  // what this draft's limits cannot count, said on the limits step
         state.partlyCounted = response.partly_counted_spend;
         refreshSummary();
+    }
+
+    // Keep deliberate choices. Only the source descriptor can place an automatic subscription model
+    // outside an omission. Skip all keeps the selected Main and lets its other automatic roles follow it.
+    function withdrawLeftOut() {
+        if (!state.leftOut.length && !state.skipSubscriptionPresets) return;
+        const allowed = (sourceRead.model_sources || []).filter(includedSource).map(({ id }) => `subscription:${id}`);
+        const withdrew = proposeModels(({ slot, stateKey }) => {
+            const { source } = parseModelSource(state[stateKey]);
+            if (!source.startsWith('subscription:')) return;
+            if (state.skipSubscriptionPresets ? slot !== 'main' : !allowed.includes(source)) return '';
+        });
+        if (withdrew && (hasApiAccess() || hasLocalModel())) applyModelDefaults();
     }
 
     function mainConnectionChoice() {  // a Main still on a key that does not serve, among several named ones, asks which (#2969)
@@ -314,6 +322,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     function adoptSources() {
         modelSources = (sourceRead.model_sources || []).filter(source => state.modelsConnected.includes(source.credentialHarness));
         clearFreshSubscriptionDefaults();
+        withdrawLeftOut();
         const filtered = { ...sourceRead, model_sources: modelSources, sourceDescriptors: sourceRead.model_sources };
         modelRoles.adoptSources(filtered);
         agentsStep?.adoptSources(filtered);
@@ -388,7 +397,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         followKeptFallback(state, localSlot('fallback'), (patch) => modelRoles.adoptProposal(patch, { mainConnectionChoice: mainConnectionChoice() }));
         const next = document.getElementById('next-btn');
         if (next) next.disabled = nextButtonShouldBeDisabled();
-        paintGaps();
+        paintGaps(); agentsStep?.paintPrograms();
         const quick = document.getElementById('quick-start-btn');
         if (quick) quick.hidden = !hasModelSubscription();
         const error = root.querySelector('.wizard-error');
@@ -399,10 +408,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             error.toggleAttribute('data-empty', !text);
             error.toggleAttribute('data-waits', keyChecks.waiting || text === ENGINE_WAIT_REASON);
         }
-        const facts = { connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
+        const access = accessRowState({ connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
             read: catalogReadState(sourceRead), checking: discovery.pending, readErrors: summarizeReadErrors(sourceRead.errors),
-            previewError: agentsStep?.previewError, continueBlocked: Boolean(next?.disabled) };
-        const access = accessRowState({ ...facts, configured: hasApiAccess() || hasLocalModel(), proven: Boolean(provenApi()) || hasLocalModel() });
+            previewError: agentsStep?.previewError, named: Boolean(agentsStep?.failedPrograms.length), continueBlocked: Boolean(next?.disabled),
+            omitted: state.skipSubscriptionPresets || state.leftOut.length > 0, configured: hasApiAccess() || hasLocalModel(), proven: Boolean(provenApi()) || hasLocalModel() });
         const note = document.getElementById('onboarding-access-note');
         if (note) Object.assign(note, { textContent: access.note, hidden: !access.note });
         const retry = document.getElementById('onboarding-access-retry');
@@ -417,7 +426,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (accessRow) accessRow.hidden = Boolean(note?.hidden && retry?.hidden);
         const recover = document.getElementById('skip-presets-btn');
         if (recover) {
-            recover.hidden = !shouldOfferPresetSkip();
+            recover.hidden = !state.preparingRecovery && !shouldOfferPresetSkip();
             recover.disabled = state.saving || state.preparingRecovery;
             recover.textContent = state.preparingRecovery ? 'Preparing reviewer assignments…' : 'Skip agent defaults';
         }
@@ -430,8 +439,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     function markStepEdited({ refreshPreview = false } = {}) {
         state.error = '';
         keyChecks.release();
-        // After the preview refused this draft, a model edit asks again while Main awaits its first proposal: Continue
-        // cannot ask then. A provider's failure waits for Retry model discovery or a status change, never for each edit.
+        // After the preview refused this draft, a model edit asks again while Main awaits its first proposal: Continue cannot
+        // ask then. A provider's failure waits for its Retry, a status change or a finished access edit, never for each edit.
         const askAgain = refreshPreview && agentsStep?.previewFailure?.code === 'invalid_onboarding_settings'
             && ours('mainModel') && !trim(state.mainModel);
         // The preview owns generated rows only. Invalidate any response that
@@ -490,7 +499,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     const keyDefaults = (main) => connectionDefaults(MODEL_DEFAULTS, activeProviderProfile(), draftSettings(), PROVIDER_PROFILES, main, keyChoices.profileOf);
     function applyModelDefaults() {
         if (localSlot('main') && ours('visionModel')) state.visionModel = proposedModels.visionModel = '';  // Vision follows a local Main
-        if (followSubscriptionDefaults() || hasModelSubscription()) return;
+        if (followSubscriptionDefaults() || modelSources.some(includedSource)) return;
         const { defaults } = keyDefaults(ours('mainModel') ? '' : state.mainModel);
         proposeModels(({ slot }) => (['main', 'light', 'vision', 'fallback'].includes(slot) ? defaults[slot] || '' : undefined));
     }
@@ -563,9 +572,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         state.error = saysWhy() ? '' : error;
         if (error || (state.currentStep === 'accounts' && keyChecks.holds(nextStep))) return syncCurrentStepActionState();
         if (state.currentStep === 'accounts' || state.currentStep === 'models') applyModelDefaults();
-        // Preview is enrichment, never a navigation or model-discovery gate. Refresh (also Retry) in the background
-        // after a valid draft; it replaces generated rows only and keeps owner-edited models, reviewers and subagents.
-        // Finish checks the receipt only if generated rows still own the editor.
+        // Walking through the steps can overlap a read. Only Start needs its answer.
         if (agentsStep) void agentsStep.refreshSubagentsPreview({ force: true });
         const index = STEP_ORDER.indexOf(state.currentStep);
         if (index >= 0 && index < STEP_ORDER.length - 1) {
@@ -731,8 +738,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     function completionPayload() {
         return {
             // Observations are not authority: the endpoint re-proves eligibility.
-            subscriptionsConnected: state.agentsConnected.length > 0,
-            skipSubscriptionPresets: state.skipSubscriptionPresets,
+            ...declaration(),
             ...sentTiers(draftSettings()),  // the roles still our proposal stay unsaved where they follow the access
             propose_models: [...MODEL_SLOTS.filter((slot) => ours(slot.stateKey)).map((slot) => slot.settingKey), ...keptLocalFallback(state)],
             // Completion validates this visible draft and never replaces it.
@@ -745,10 +751,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     function shouldOfferPresetSkip() {
         // Explicit recovery from failed assignments; healthy presets keep their normal path.
-        return (!state.recoveryPrepared || state.recoveryMain !== mainBinding()) && (state.skipSubscriptionPresets || Boolean(state.presetFailure)
-            || (state.agentsConnected.length > 0 && Boolean(agentsStep?.previewError)));
+        return !state.skipSubscriptionPresets && Boolean(agentsStep?.startRefused || agentsStep?.failedPrograms.length
+            || (declaration().subscriptionsConnected && agentsStep?.previewError));
     }
-    function mainBinding() { return setupMainBinding(state); }
 
         const providerKeyField = (field) => providerFieldHtml(field, { value: state[field.stateKey], choices: keyChoices.html(field.settingKey),
             fixed: checkerFieldsNote(checkerReads(bootstrap.deployment, field.settingKey) ? [field.label] : []) });
@@ -834,7 +839,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                     adoptSources();
                     syncCurrentStepActionState();
                 },
-                previewPayload: previewDraft, heldPreview,
+                previewPayload: previewDraft, heldPreview, onRetry: retryAccess,
+                setup: () => ({ byHand: !validateProvidersStep(), busy: state.saving || state.preparingRecovery, saving: state.saving,
+                    access: (hasLocalModel() && trim(state.localRoutingMode) !== 'cloud') || keyChecks.carries() }),
+                onIncluded: ({ skipPresets, leftOut }) => { Object.assign(state, { skipSubscriptionPresets: skipPresets, leftOut }); withdrawLeftOut(); },
                 setupContract: SETUP_CONTRACT,
                 supportsScopes, readApiCatalog: discovery.readApi, apiCatalogAllowed: discovery.allowed,
                 onSubagentsChange: (setting) => { state.availableSubagents = setting; },
@@ -849,7 +857,6 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 },
             });
         }
-        agentsStep.setSkipPresets(state.skipSubscriptionPresets);
         agentsStep.mount();
         syncCurrentStepActionState();
     }
@@ -857,7 +864,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     function renderAccountsStep() {
         return `
             ${stepHeader({ title: 'Accounts', copy: null })}
-            ${agentsStepHtml()}
+            ${agentsStepHtml()}${programRowsHtml()}
             <div id="onboarding-access-row" class="wizard-access-row" hidden>
                 <div id="onboarding-access-note" class="wizard-inline-note" role="status" hidden></div>
                 <button id="onboarding-access-retry" class="btn btn-default" type="button" hidden>Retry model discovery</button>
@@ -875,10 +882,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         applyModelDefaults();
         const originStep = state.currentStep;
         const ready = await agentsStep.refreshSubagentsPreview({ force: true });
-        if (state.currentStep !== originStep) return;
+        if (disposed || state.currentStep !== originStep) return;
         if (!ready) {
             state.error = agentsStep.previewSaid || 'Setup suggestions could not be prepared. Try again or choose your models manually.';
-            syncCurrentStepActionState(); return;
+            syncCurrentStepActionState(); return agentsStep.revealRefusal();
         }
         state.quickStarted = true;
         navigateStep(QUICK[0]);  // Consciousness, then Skills, where offered: their Continue goes on to Summary
@@ -939,7 +946,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     function renderModelsStep() {
         const sources = compatibleSources();
         return `
-                ${stepHeader(STEP_META.models)}
+                ${stepHeader(STEP_META.models)}${programRowsHtml()}
                 ${sources.length ? renderCompatibleModelLoader(sources) : ''}
                 ${modelRolesHost('onboarding-model-roles')}
                 <details class="wizard-collapse" data-collapse="subagents" ${state.subagentsOpen ? 'open' : ''}><summary>Available subagents</summary>
@@ -949,9 +956,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     function reviewersNote() {  // a list not read yet is no zero; a read one, emptied too, is saved as shown
-        const count = reviewPoolRows(catalogDraft()).length;
+        const count = subagentsRead() && reviewPoolRows(catalogDraft()).length;
         if (count) return `Reviewers: ${count} — the rows marked Reviewer under Models → Available subagents. ${reviewerTickCaption(state.runtimeMode)}`;
-        if (agentsStep?.previewError) return 'Automatic reviewers are unavailable.' + (shouldOfferPresetSkip() ? ' Press Skip agent defaults on the summary.' : '');  // the list may be empty or still unread: no row is asked for
+        if (agentsStep?.previewError) return 'Automatic reviewers are unavailable.' + (shouldOfferPresetSkip() && !agentsStep.failedPrograms.length ? ' Press Skip agent defaults on the summary.' : '');  // the list may be empty or still unread: no row is asked for
         return subagentsRead() ? 'The main model reviews alone. To get a second opinion, enable an agent and mark it Reviewer under Models → Available subagents.'
             : 'Reviewers will be prepared from your connected access.';
     }
@@ -961,7 +968,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const runtimeModeCopy = 'How far Ouroboros reaches into its own code and this computer.';
         const accessBound = deploymentNote(bootstrap.deployment, 'access');  // a constraint, kept on compact screens too
         return `
-                ${stepHeader(STEP_META.review_mode)}
+                ${stepHeader(STEP_META.review_mode)}${programRowsHtml()}
                 <div class="wizard-inline-note" data-reviewers-note>${escapeHtml(reviewersNote())}</div>
             <div class="panel-card runtime-mode-card">
                 <h3>Access level</h3>
@@ -1013,6 +1020,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
 
     function refreshSummary() {
         if (state.error === waitingForPreview && !agentsStep?.previewPending) state.error = agentsStep?.previewSaid || '';
+        if ([CHOOSE_ABOVE, unsavedChoice].includes(state.error) && !agentsStep?.failedPrograms.length) state.error = '';
         summary.refresh(root);
         syncCurrentStepActionState();
     }
@@ -1065,10 +1073,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         resetSecretReveals(root);
         const meta = STEP_META[state.currentStep];
         const index = STEP_ORDER.indexOf(state.currentStep);
-        // An UNKNOWN save (503 settings_save_timeout: the write may still be
-        // running in the server) makes "Check status" the primary action and
-        // the re-submit an explicit, secondary "Retry save" — never the default
-        // button beside it, which re-POSTed a second write over the first.
+        // After an unknown save the primary action checks that attempt. Only Retry save posts again.
         const saveUnknown = state.currentStep === 'summary' && Boolean(state.saveAttempt);
         const nextLabel = state.currentStep === 'summary'
             ? (state.saving ? 'Saving...' : (saveUnknown ? 'Retry save' : 'Start Ouroboros'))
@@ -1453,22 +1458,20 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         announceCompletion(result);
     }
 
-    async function prepareMainReviewers() {
+    async function skipAgentDefaults() {
         if (state.saving || state.preparingRecovery) return;
         const error = validateModelsStep();
         if (error) { navigateStep('models'); state.error = error; return syncCurrentStepActionState(); }
-        Object.assign(state, { skipSubscriptionPresets: true, preparingRecovery: true, error: '' });
+        Object.assign(state, { preparingRecovery: true, error: '' });
         syncCurrentStepActionState();
-        const ready = await agentsStep?.setSkipPresets(true, { replaceReviewers: true });
+        const ready = await agentsStep?.setSkipPresets(true);
         if (disposed) return;
-        Object.assign(state, { preparingRecovery: false, recoveryPrepared: Boolean(ready) });
-        state.error = ready ? '' : agentsStep?.previewSaid || 'Reviewer assignments could not be prepared. Retry before saving.';
-        if (ready) state.recoveryMain = mainBinding();
-        else { // a failed recovery must not latch the wizard (no reload in the desktop window): keep Finish and the Skip agent defaults retry
-            state.skipSubscriptionPresets = false;
+        state.preparingRecovery = false;
+        if (!ready) { // a failed recovery must not latch the wizard (no reload in the desktop window): keep Finish and the Skip agent defaults retry
+            state.error = agentsStep?.previewSaid || 'Reviewer assignments could not be prepared. Retry before saving.';
             void agentsStep?.setSkipPresets(false);
         }
-        render(); // Show the recovered assignments; only the next explicit Start saves.
+        refreshSummary(); // Show the list without agent defaults; only the next explicit Start saves.
     }
 
     async function saveWizard() {
@@ -1478,13 +1481,12 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const budgetError = validateBudgetStep();
         agentsStep?.noteSaveAttempt?.();
         const needsPreview = agentsStep && !agentsStep.generatedPreviewReady;
-        state.error = (state.skipSubscriptionPresets && !state.recoveryPrepared ? 'Press Skip agent defaults to prepare the reviewer assignments before saving.' : '')
-            || providersError || modelsError || budgetError
-            || (needsPreview && agentsStep.previewPending ? waitingForPreview : agentsStep?.validateSubagents?.()?.[0]) || (needsPreview
+        state.error = providersError || modelsError || budgetError
+            || (needsPreview && (agentsStep.previewPending ? waitingForPreview : agentsStep.failedPrograms.length && CHOOSE_ABOVE)) || agentsStep?.validateSubagents?.()?.[0] || (needsPreview
                 ? fmt(`Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? ': {error}' : '.'}`, { error: agentsStep.previewError }) : '');
-        if (state.error) return syncCurrentStepActionState();
+        if (state.error) { syncCurrentStepActionState(); return agentsStep?.revealRefusal(); }
         state.saving = true;
-        state.error = '';
+        agentsStep?.retirePreview();
         // This save supersedes an earlier unknown one, so a late answer to that never confirms this one,
         // and it retires a check still reading that one.
         const earlier = { attempt: state.saveAttempt, draft: state.saveAttemptDraft };
@@ -1495,7 +1497,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const sent = completionPayload();
         starts.push(sent);
         const draft = JSON.stringify(sent);
-        const payload = { ...sent, ...agentsStep?.assignmentGuard, attempt_id: attempt, client_surface: startSurface(state.languageChoice) };  // not in `sent`: a re-read is no owner edit
+        const payload = { ...sent, ...agentsStep?.assignmentGuard, ...agentsStep?.generatedRoster, attempt_id: attempt, client_surface: startSurface(state.languageChoice) };  // not in `sent`: a re-read is no owner edit
         try {
             await saveWizardPayload(payload);
             starterSkills.destroy();
@@ -1508,7 +1510,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     async function reloadSavedAgents() {  // the one press that drops the agent draft; Start then waits for the fresh read
         const ready = await agentsStep?.reloadSavedAgents();
         if (disposed) return;
-        Object.assign(state, { assignmentsMoved: !ready, recoveryPrepared: false, recoveryMain: '',
+        Object.assign(state, { assignmentsMoved: !ready,
             error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : agentsStep?.previewSaid || '' });
         render();
     }
@@ -1520,14 +1522,22 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const notice = completionFailureNotice(error);
         if (notice.saved) await applyStagedLanguage();   // the settings landed (a later step failed): the staged language goes with them
         state.saving = false;
-        state.presetFailure = notice.canSkip ? { code: notice.code } : null;
+        const named = agentsStep?.noteStartRefusal(error), text = named ? unsavedChoice : notice.text;
         if (notice.code === 'settings_changed_elsewhere') state.assignmentsMoved = true;
         const kept = notice.saveUnknown ? sent : (notice.saved === false && earlier.attempt ? earlier : {});
         state.saveAttempt = kept.attempt || '';
         state.saveAttemptDraft = kept.draft || '';
         if (notice.code === 'starter_source_changed') void starterSkills.reconfirm(error?.items);
-        state.error = kept === earlier ? fmt('{error} — {kept}', { error: notice.text, kept: { own: EARLIER_SAVE_KEPT_TEXT } }) : notice.authored ? { raw: notice.text } : notice.text;
+        state.error = kept === earlier ? fmt('{error} — {kept}', { error: text, kept: { own: EARLIER_SAVE_KEPT_TEXT } }) : notice.authored && !named ? { raw: text } : text;
         render();
+        if (named) agentsStep.revealRefusal();
+    }
+
+    // The one press that reads accounts, model sources, models and the preview again; it saves nothing.
+    async function retryAccess() {
+        await Promise.allSettled([agentsStep?.refreshStatus(), discovery.sources({ force: true }), discovery.full(),
+            agentsStep?.refreshSubagentsPreview({ force: true })]);
+        if (!disposed) syncCurrentStepActionState();
     }
 
     function bindEvents() {
@@ -1554,21 +1564,18 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             if (state.currentStep === 'summary') saveWizard();
             else nextStep();
         });
-        document.getElementById('skip-presets-btn')?.addEventListener('click', prepareMainReviewers);
+        document.getElementById('skip-presets-btn')?.addEventListener('click', skipAgentDefaults);
         document.getElementById('check-save-btn')?.addEventListener('click', checkSaveStatus);
         document.getElementById('reload-agents-btn')?.addEventListener('click', reloadSavedAgents);
         document.getElementById('quick-start-btn')?.addEventListener('click', reviewAndStart);
-        document.getElementById('onboarding-access-retry')?.addEventListener('click', async () => {
-            await Promise.allSettled([agentsStep?.refreshStatus(), discovery.sources({ force: true }), discovery.full(),
-                agentsStep?.refreshSubagentsPreview({ force: true })]);
-            if (!disposed) syncCurrentStepActionState();
-        });
+        document.getElementById('onboarding-access-retry')?.addEventListener('click', retryAccess);
         if (state.currentStep === 'accounts') { bindProvidersStep(); bindAgentsStep(); }
         if (state.currentStep === 'models') bindModelsStep();
         if (state.currentStep === 'review_mode') bindReviewModeStep();
         if (state.currentStep === 'consciousness') consciousness.bind(root);
         if (state.currentStep === 'budget') bindBudgetStep();
         if (state.currentStep === 'summary') summary.bind(root);
+        agentsStep?.bindPrograms();
         syncCurrentStepActionState();
     }
 

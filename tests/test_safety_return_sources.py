@@ -878,6 +878,59 @@ def test_owner_message_before_fresh_card_does_not_supersede_fresh_card(superviso
         assert not any(event["type"].startswith("safety_sent_") for event in h.events)
 
 
+@pytest.mark.parametrize("change", ["request_only", "draft", "write_route", "tool", "generation", "sibling", "waited"])
+def test_a_fresh_speech_card_credits_only_its_own_action_across_request_ids(supervisor, monkeypatch, change):
+    """The card matches the new send in every case. Only an unchanged action has read the earlier instruction."""
+    from ouroboros import place_guard, tool_effects
+    from tests._safety_fixtures import group_line
+
+    h = supervisor
+    board, line = landing("Board", "telegram", "bot", "-100")
+    folder = "Drafts"
+    effect = tool_effects.ToolEffect("message", declared=True)
+    monkeypatch.setattr(tool_effects, "effect_of", lambda *a, **kw: effect)
+    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {
+        "places": [board(kw.get("routes"))], "touches": [{"effect": "write", "conversation": folder}]})
+    args = {"text": "The exhibit opens at noon.", "draft": "one", "request_id": "r1"}
+    tool = {"skill": "connector", "extension_generation": "v1"}
+    earlier = {"source": "direct_incoming", "msg_id": "early", "content": "Check the draft first.",
+               "ts": "2026-01-01T10:01:00+00:00"}
+    other = {**earlier, "msg_id": "other", "content": "Check the date too."}
+    if change == "waited":  # A sibling read this row. The current task's subsequent reading did not.
+        sibling = SimpleNamespace(**{**vars(h.ctx), "task_id": "helper", "task_metadata": {"root_task_id": "work"},
+                                     "_owner_directives": [other]})
+        h.replies.append({"status": "DANGEROUS", "reason": "Check the date."})
+        assert not h.module.check_safety("send", args, ctx=sibling, ext_tool=tool)[0]
+    h.ctx._owner_directives = [earlier]
+    h.replies.extend([{"status": "DANGEROUS", "reason": "Check publication."}, RuntimeError("offline")])
+    assert not h.module.check_safety("send", args, ctx=h.ctx, ext_tool=tool)[0]
+    assert earlier["content"] in h.calls[-1]["user_prompt"] and other["content"] not in h.calls[-1]["user_prompt"]
+
+    if change == "write_route":
+        folder = "Archive"
+    question = "\n".join(["Send this?", line, group_line("write", folder), args["text"]])
+    h.ctx._owner_directives.append(_accepted_action_card(h, monkeypatch, "send", question, 3))
+    if change == "waited":
+        h.ctx._owner_directives.append(other)
+    if change == "sibling":
+        h.ctx.task_id, h.ctx.task_metadata["root_task_id"] = "helper", "work"
+    if change == "generation":
+        tool = {**tool, "extension_generation": "v2"}
+    retry = {**args, "request_id": "r2", "draft": "two" if change == "draft" else "one"}
+    h.later()
+    name = "post" if change == "tool" else "send"
+    assert h.module._owner_yes(h.ctx, lambda: h.module._exit_subject(h.ctx, name, retry, effect, tool)) == "send"
+    ok, note = h.module.check_safety(name, retry, ctx=h.ctx, ext_tool=tool)
+    if change == "request_only":
+        assert ok and "(send)" in note and len(h.calls) == 1
+        assert h.events[-1]["released_by"] == "owner_card"
+        assert h.events[-1]["subject_digest"] == h.module._subject_digest("send", retry)
+    else:
+        assert not ok and len(h.calls) == 2 + (change == "waited") and "could not be made" in note
+        assert earlier["content"] in h.calls[-1]["user_prompt"]
+        assert not any(event.get("released_by") for event in h.events)
+
+
 def test_enriched_row_sha256_card_releases_without_spurious_reread(supervisor):
     """When safety_sources enriches an answered card row with row_sha256 from _held_owner_messages, card
     matching uses the exact same enriched ids as safety_owner_ids so no spurious reread is triggered."""

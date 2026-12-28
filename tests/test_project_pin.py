@@ -183,6 +183,9 @@ def test_pin_contract_is_optional_and_update_is_partial(pin_client):
     answered = [s for s in schemas["ProjectUpdateResponse"]["properties"]["project"]["anyOf"] if s["type"] == "object"]
     for entry in (listed, *answered):
         assert entry["properties"]["pinned"] == {"type": "boolean"} and "pinned" not in entry.get("required", [])
+        assert entry["properties"]["choice_generation"] == {"type": "integer"}
+        assert entry["properties"]["processing_choice_cleared"] == {"type": "boolean"}
+        assert entry["properties"]["processing_choice_copied"] == {"type": "boolean"}
     assert len(answered) == 1
     update = schemas["ProjectUpdateRequest"]
     assert update["properties"] == {"name": {"type": "string"}, "pinned": {"type": "boolean"}, "closed": {"type": "boolean"}}
@@ -206,7 +209,9 @@ def test_an_answered_row_carries_only_published_fields(pin_client):
     title = "Планы для сада и яблоневого участка " * 3
     pid = named_project_view(root, title)["project_id"]
     registry.create_project(root, pid, chosen_from=title)
+    assert client.post("/api/owner/chat-processing", json={"project_id": pid, "processing": ""}).is_success
     row = client.post(f"/api/projects/{pid}/update", json={"pinned": True}).json()["project"]
+    assert row["choice_generation"] == 1 and row["processing_choice_cleared"] is True
     assert row["name"] == title[:79].rstrip() + "…" and row["name_is_fallback"] is True and row["name_key"]
     assert set(row) - set(typing.get_type_hints(ProjectEntry)) == set()
     [listed] = client.get(f"/api/projects?id={pid}").json()["projects"]

@@ -756,6 +756,12 @@ def test_relay_quotes_the_owners_words_and_files_above_the_note_verbatim(bridge)
                             "Your message in Alpha:\nAttached: config.json\n\nApply this constraint.")
     assert not data.get("parse_mode"), "his words are sent verbatim, never re-read as markup"
     bridge.calls.clear()
+    passed = [{**first, "input_source": "owner_forward", "forwarded_from": name} for name in ("Vera", "")]  # another's words
+    asyncio.run(bridge.plugin._make_outbound(bridge.api)({**event, "relay": {"relay_id": "r3", **passed[0], "quotes": passed}}))
+    [(_method, data)] = bridge.calls
+    assert data["text"] == ("The message from Vera you forwarded in Main:\nPlease deploy *now*\n\n"
+                            "The message you forwarded in Main:\nPlease deploy *now*\n\nApply this constraint.")
+    bridge.calls.clear()
     asyncio.run(bridge.plugin._make_outbound(bridge.api)({**event, "relay": {"relay_id": "r2", "text": "", "quotes": []}}))
     assert not bridge.calls, "a note between works without his words stays in its room, off the phone"
 
@@ -956,23 +962,23 @@ def owner_bot(tmp_path, monkeypatch, request):
 
     async def inject(_api, payload):  # /chat/inject's named acceptance; the chat is bound as the supervisor's update does
         bus.activate_update_transport({"chat_id": payload["chat_id"], "transport": payload["transport"]})
+        metadata = {key: payload[key] for key in ("reply_to", "reply_excerpt") if payload.get(key)}
         row, _ = message_bus.accept_local_message(
             receiver, data, payload["text"], chat_id=payload["chat_id"], user_id=payload["user_id"],
             source="skill:telegram", sender_label=payload["sender_label"], transport=payload["transport"],
-            client_message_id=payload["client_message_id"],
-            **({"task_metadata": {"reply_to": payload["reply_to"]}} if payload.get("reply_to") else {}))
+            client_message_id=payload["client_message_id"], **({"task_metadata": metadata} if metadata else {}))
         accepted.append(row)
 
     monkeypatch.setattr(plugin, "_inject", inject)
 
-    def says(mid, text, *, reply=0):
-        """One owner message in chat 42, a Reply to bot message ``reply`` when given; its accepted row or None."""
+    def says(mid, text, *, reply=0, mode="full_access", **fields):
+        """One owner message in chat 42, a Reply to bot message ``reply`` when given, with more of Telegram's ``fields``;
+        its accepted row or None."""
         message = {"message_id": mid, "date": 2_000_000_000, "chat": {"id": 42, "type": "private"},
                    "from": {"id": 42, "first_name": "Owner"}, "text": text,
-                   **({"reply_to_message": {"message_id": reply, "from": {"id": 123, "is_bot": True}}} if reply else {})}
+                   **({"reply_to_message": {"message_id": reply, "from": {"id": 123, "is_bot": True}}} if reply else {}), **fields}
         before = len(accepted)
-        asyncio.run(plugin._handle_owner_message(api, plugin._telegram_client(api), {"message": message}, mid,
-                                                 "full_access", "en"))
+        asyncio.run(plugin._handle_owner_message(api, plugin._telegram_client(api), {"message": message}, mid, mode, "en"))
         return accepted[-1] if len(accepted) > before else None
 
     project = pr.create_project(data, "export-room", name="Export room")
@@ -1497,6 +1503,76 @@ def test_a_reply_to_ordinary_words_stays_this_chats_turn_with_its_usual_quote(ow
     send_with_budget(42, "On Windows too.", task_id="next-turn")
     method, form, _mid = chain.calls[-1]
     assert method == "sendMessage" and "reply_to_message_id" not in form  # his latest message: answered unquoted
+
+
+# --- what his message says besides its words: a forward's origin, a passage, another chat's message, links (#6637) -----
+
+_VERA = {"type": "user", "date": 1_790_000_000, "sender_user": {"id": 7700, "is_bot": False, "first_name": "Vera"}}
+one_mirror = pytest.mark.parametrize("owner_bot", ["all"], indirect=True)
+
+
+@one_mirror
+def test_a_forward_reaches_the_host_word_for_word_with_its_origin_and_runs_no_command(owner_bot):
+    chain, mid = owner_bot, 60
+    before = len(chain.calls)
+    for mode in ("full_access", "safe_commands", "strict"):
+        for text in ("/menu", "/help", "/language Quenya", "/start 7f3a", "/status", "/restart", "Yes, publish it"):
+            row = chain.says(mid := mid + 1, text, mode=mode, forward_origin=_VERA)
+            assert (row["text"], row["transport"]["message"]) == (text, {"forward_origin": _VERA}), mode
+    assert len(chain.calls) == before, "the bridge answered none of them itself"
+    assert "message" not in chain.bus.chat_transport(42), "one message's facts never join the chat's reply route"
+    for text in ("/menu", "/help", "/start 7f3a"):  # typed, they are the bridge's own
+        assert chain.says(mid := mid + 1, text) is None and len(chain.calls) == (before := before + 1)
+    typed = chain.says(mid := mid + 1, "/status", mode="safe_commands")
+    assert typed["text"] == "/status" and "message" not in typed["transport"]
+    assert chain.says(mid := mid + 1, "/status", mode="strict") is None and len(chain.calls) == before + 1
+    assert chain.says(mid + 1, "/panic", mode="strict", forward_origin=_VERA)["text"] == "/panic", "whoever wrote it, it stops"
+
+
+@one_mirror
+def test_a_passage_he_selected_of_a_held_message_is_his_replys_excerpt_and_costs_no_message(owner_bot):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_references import reply_target
+    from supervisor.message_bus import send_with_budget
+
+    chain = owner_bot
+    send_with_budget(42, "Here is the plan. Print it **twice**.", task_id="main-turn")
+    plan = chain.calls[-1][2]
+    paragraphs = [["Print ", {"type": "italic", "text": "it"}], {"type": "bold", "text": ["tw", "ice"]}]
+    for mid, quote, passage in ((61, {"text": "the plan", "position": 8, "is_manual": True}, "the plan"),
+                                (62, {"text": "", "is_manual": True, "rich_texts": paragraphs}, "Print it\ntwice"),
+                                (63, {"text": "the plan", "position": 8}, None)):  # Telegram added this one itself
+        row = chain.says(mid, "Why?", reply=plan, quote=quote)
+        assert row["reply_to"].get("excerpt") == (passage and {"text": passage, "start_utf16": None})
+        assert row["reply_to"]["snippet"].startswith("Here is the plan") and "message" not in row["transport"]
+    send_with_budget(42, "Restarted after the update.", role="system", system_type="restart_notice")
+    row = chain.says(64, "Which update?", reply=chain.calls[-1][2], quote={"text": "the update", "is_manual": True})
+    assert (row["text"], row["reply_to"]["role"], row["reply_to"]["excerpt"]["text"]) == ("Which update?", "system", "the update")
+    step, target = _mirror_pending(chain, chain.project["chat_id"], stream="progress", text="Checking the harbor logs now.")
+    dialogue_store.append(chain.data, "progress", step, idempotent=True)
+    plain, picked = (chain.says(mid, "Why?", reply=target, **more)["reply_to"] for mid, more in (
+        (65, {}), (66, {"quote": {"text": "harbor logs", "is_manual": True}})))
+    assert picked == {**plain, "excerpt": {"text": "harbor logs", "start_utf16": None}}, "the same Reply, with the passage beside it"
+    assert reply_target(chain.data, picked, with_source=True)["text"] == step["text"]
+
+
+@one_mirror
+def test_another_chats_message_and_links_behind_words_travel_in_telegrams_own_fields(owner_bot):
+    from ouroboros.presence_message_facts import door_message_facts
+
+    chain = owner_bot
+    garden = {"id": -1007, "type": "supergroup", "title": "Garden club"}
+    row = chain.says(61, "What do you think?", quote={"text": "Publish it?", "position": 0}, external_reply={
+        "origin": _VERA, "chat": garden, "message_id": 5, "link_preview_options": {"is_disabled": True}})
+    assert row["transport"]["message"] == {"external_reply": {"origin": _VERA, "chat": garden, "message_id": 5},
+                                           "quote": {"text": "Publish it?"}} and not row.get("reply_to")
+    link = {"type": "text_link", "offset": 10, "length": 4, "url": "https://example.org/plan"}
+    early = {**link, "offset": 0, "url": "https://example.org/leaf"}  # begins in the blanks the stored text no longer has
+    linked = chain.says(62, "  \U0001f33f see  plan  ", entities=[{"type": "bold", "offset": 5, "length": 3}, link, early])
+    facts = door_message_facts(linked)
+    assert linked["text"] == "\U0001f33f see  plan" and 'Link behind "plan": "https://example.org/plan"' in facts
+    assert 'Link behind "\U0001f33f": "https://example.org/leaf"' in facts
+    assert "message" not in chain.says(63, "plan", entities=[{"type": "bold", "offset": 0, "length": 4}])["transport"]
 
 
 def _mirror_pending(chain, room, *, stream="chat", task="project-root", physical_chat=42, kind="", shown=(), child=False,

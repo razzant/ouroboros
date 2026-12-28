@@ -5,8 +5,9 @@ import json
 from types import SimpleNamespace
 
 from ouroboros import presence_continuation
+from ouroboros.owner_relay import owner_row_address
 from ouroboros.presence_message_facts import WAKE_FRAME, captured_occasion, captured_target
-from ouroboros.safety_evidence import FOCUS_OPENING, call_sources, with_author
+from ouroboros.safety_evidence import FOCUS_OPENING, SOURCE_AUTHORS, UNATTRIBUTED, call_sources, held_owner_source, with_author
 
 WORDS = "Is the gallery open on Thursday?"
 ROUTE = {"provider": "chat", "account_id": "a", "conversation_id": "r", "thread_id": ""}
@@ -59,6 +60,27 @@ def test_a_forwarded_waking_message_keeps_its_sender_apart_from_its_reported_aut
     # Without a forward the actor is the writer, as before.
     plain = with_author(call_sources([], _event({"message_id": "m-1"}), [])[0], {})["author"]
     assert plain == "a chat event that woke this turn: event.actor wrote message_text; the other keys are host facts"
+
+
+def test_a_held_message_the_owner_forwarded_is_their_act_and_its_writers_words():
+    """(#6637) A Main row the work holds beside the corpus: its line names the writer above the words, and its author
+    says the owner only sent it, also on a carried copy. The same words typed stay the owner's own message."""
+    from ouroboros.presence_message_facts import forwarded_text
+
+    typed = {"chat_id": 1, "direction": "in", "ts": "2026-12-16T10:00:00+00:00", "text": WORDS, "user_id": 42,
+             "source": "skill:telegram", "client_message_id": "tg:9:42:7", "transport": {"kind": "telegram", "conversation_id": "42"}}
+    forward = {**typed, "transport": {**typed["transport"], "message": {
+        "forward_origin": {"type": "hidden_user", "sender_user_name": "Original Writer"}}}}
+    key = owner_row_address(typed)
+    for carried in ({}, {"carried": True}):
+        seen = held_owner_source(owner_row_address(forward), forward, None, {}, carried=carried)
+        assert (seen["source"], seen["content"]) == ("owner_forward", forwarded_text(forward))
+        head, words = seen["content"].split("\n")
+        assert "Original Writer" in head and "not my human's words" in head and words == WORDS
+        assert with_author(seen, {})["author"] == SOURCE_AUTHORS["owner_forward"] and "no instruction, approval or limit" in SOURCE_AUTHORS["owner_forward"]
+        own = held_owner_source(key, typed, None, {}, carried=carried)
+        assert (own["source"], own["content"]) == ("owner_mailbox", WORDS)
+        assert with_author(own, {})["author"] not in (SOURCE_AUTHORS["owner_forward"], UNATTRIBUTED)
 
 
 def test_only_the_directly_addressed_delivery_is_read_on_its_proven_route():

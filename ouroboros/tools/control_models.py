@@ -483,13 +483,13 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
             elif match_model:
                 pid_clean = str(project_id or "").strip()
                 if not pid_clean:
-                    return refused("With match_model, pass project_id='*' (all active rooms) or a list of room ids.")
+                    return refused("With match_model, pass project_id='*' (all open rooms) or a list of open room ids.")
                 project_id = [pid_clean]
                 batch_rooms = True
             else:
                 project_id = (str(project_id or "").strip() if isinstance(project_id, str) else "") or _inherited_project_scope(ctx)
                 if not project_id:
-                    return refused("This work has no room. Name project_id, pass project_id='*' for all active rooms, "
+                    return refused("This work has no room. Name project_id, pass project_id='*' for all open rooms, "
                                    "use scope='new' for new work in Main and new rooms, or scope='main' for Main itself.")
     except ValueError as exc:
         return refused(str(exc))

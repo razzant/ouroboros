@@ -14,6 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -579,7 +580,40 @@ def test_the_draft_answers_for_its_whole_interface_and_the_pinned_build_gets_its
     pinned._pw = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kw: launched.append(kw)))
     pinned._launch()
     assert launched == [{"headless": True, "executable_path": "/pinned/chrome-headless-shell", "chromium_sandbox": True,
-                         "args": ["--use-gl=angle"]}]
+                         "args": ["--use-gl=angle", "--disable-audio-output", "--mute-audio"]}]
+
+
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+def test_standalone_stand_protects_the_draft_and_its_twin_before_opening_either_page(tmp_path, monkeypatch, engine):
+    from ouroboros.tools.browser import quiet_browser_script
+
+    sdk, browser, contexts = Mock(), Mock(), [Mock(), Mock()]
+    sdk.start.return_value = sdk
+    launch = getattr(sdk, engine).launch
+    launch.return_value = browser
+    browser.new_context.side_effect = contexts
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=lambda: sdk))
+    with stand.Stand(engine=engine, fallback=False, web_root=tmp_path, twin=True, out=tmp_path,
+                     url="http://example.test", keep_intercepted=False) as capture:
+        assert capture.pages == [ctx.new_page.return_value for ctx in contexts]
+        for ctx in contexts:
+            ctx.add_init_script.assert_called_once_with(quiet_browser_script(engine))
+            methods = [call[0] for call in ctx.method_calls]
+            assert methods.index("add_init_script") < methods.index("new_page")
+    assert launch.call_args.kwargs.get("args") == (["--disable-audio-output", "--mute-audio"] if engine == "chromium" else None)
+
+
+@pytest.mark.parametrize("content", [None, "  "])
+def test_stand_refuses_a_missing_or_empty_quiet_script(tmp_path, monkeypatch, content):
+    monkeypatch.setattr(stand, "REFERENCES", tmp_path)
+    if content is not None:
+        (tmp_path / "browser_quiet.js").write_text(content, encoding="utf-8")
+    capture = stand.Stand(out=tmp_path, url="http://example.test")
+    capture._browser = Mock()
+    with pytest.raises((FileNotFoundError, RuntimeError), match="browser_quiet.js"):
+        capture._context(draft=True)
+    capture._browser.new_context.return_value.new_page.assert_not_called()
 
 
 DRIVEN_SDK = '''
@@ -593,7 +627,8 @@ class Engine:
         root = PACKAGE / "driver/package/.local-browsers" if named == "0" else pathlib.Path(named or PACKAGE.parents[1] / "default")
         self.name, self.executable_path = name, str(root / build)
 
-    def launch(self, executable_path=None):
+    def launch(self, executable_path=None, args=None):
+        assert args == (["--disable-audio-output", "--mute-audio"] if self.name == "chromium" else None)
         started = pathlib.Path(executable_path or self.executable_path)
         if not started.is_file():
             raise RuntimeError(f"Executable doesn't exist at {started}")
@@ -769,6 +804,7 @@ def test_with_a_draft_and_frames_every_screen_is_a_pair_and_rooms_are_asked_for(
     assert _FakeStand.last.seen[-1] >= 2, "each screen writes its counters as it ends, not only the combo"
     answer = json.loads(plugin.summary(report, tmp_path / "report.json", {"exit": 0, "ended": ""}, []))
     assert [frame["version"] for frame in answer["frames"]] == ["served", "draft", "served", "draft", "draft", "served", "draft"]
+    assert any("WebKit" in note and "mute" in note for note in answer["notes"])
     assert answer["summary"][0]["new"] == {"target-small": 1, "text-tiny": 1} and answer["frames"][1]["caption_error"]
 
 

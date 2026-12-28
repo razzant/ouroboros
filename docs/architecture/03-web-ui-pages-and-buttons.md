@@ -28,7 +28,7 @@ Works, questions and cards (§3.1)
   chat_decision.js, question_presentation.js, main_waiting.js — questions and what waits
   secret_hitl.js, panic_recovery.js, task_phase_chip.js — a secret's form; works held by a Panic; the phase
   work_portal.js, task_episodes.js, project_handoff.js, project_answer.js — a Project's work in Main
-  task_map*.js, child_lineage.js, helper_words.js — the map of a tree, its teams and what each helper said last
+  task_map*.js, child_lineage.js, helper_words.js, tool_steps.js, helper_facts.js — the map of a tree, its teams, what each helper said and did last, its time, tokens and price
   chat_cards.js, card_components.js, card_frames.js — living cards and their apps
   project_reference.js, task_reference.js — links to a Project or a task
   project_activity.js, work_status.js, status_mark.js, room_work.js — marks and lists of works
@@ -91,11 +91,13 @@ Code: `pages.js`, `projects_nav.js`, `panel_widths.js`, `layout.js`, `web/style.
 
 ### Theme, frames and alerts
 
-My human chooses Light, Dark or System, and only that choice decides the palette. As a rule a cookie named after the installation keeps the choice, so it survives a change of port. A skill's frame gets neither my design tokens nor this choice unasked, only a light or dark colour scheme.
+My human chooses Light, Dark or System, and only that choice decides the base theme. As a rule a cookie named after the installation keeps the choice, so it survives a change of port. A skill's frame gets neither my design tokens nor this choice unasked, only a light or dark colour scheme.
+
+Adding or removing a module's stylesheet repaints charts, diagrams and app cards. The page saves URLs only on exit to leave room for edits. The next load waits up to a second before paint, skipping held modules (`?hold=all` skips all).
 
 One subscription for the whole page raises the alerts. It hears only live messages, so neither history nor a reconnect raises one. The desktop app offers each alert to the system first; if the system certainly did not take it, the page shows it. An accepted alert does not prove that it was shown, because macOS can accept one that it hides.
 
-Code: `web/theme.js`, `theme_palette.js`, `notifications.js`, `web/app.js`.
+Code: `web/theme.js`, `web/early_looks.js`, `theme_palette.js`, `host_modules.js`, `notifications.js`, `web/app.js`.
 
 ### Files
 

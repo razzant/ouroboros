@@ -353,17 +353,24 @@ def draw(url: str, engine: str = "chromium", viewports: Iterable[tuple[int, int]
         return [], f"Playwright is not installed here ({exc})"
     measured: list[dict] = []
     try:
+        # This standalone script can open live widgets. Read the core's guard without importing the app.
+        quiet = (REPO / "ouroboros/tools/browser_quiet.js").read_text(encoding="utf-8").strip()
+        if not quiet:
+            raise RuntimeError("Empty browser_quiet.js")
         with sync_playwright() as pw:
-            browser = getattr(pw, engine).launch(headless=True)
+            args = ["--disable-audio-output", "--mute-audio"] if engine == "chromium" else None
+            browser = getattr(pw, engine).launch(headless=True, args=args)
             try:
                 for width, height in viewports:
-                    page = browser.new_page(viewport={"width": width, "height": height})
+                    context = browser.new_context(viewport={"width": width, "height": height})
+                    context.add_init_script(f"{quiet}({json.dumps(engine)})")
+                    page = context.new_page()
                     if window_chrome:
                         page.add_init_script(chrome_script(window_chrome))
                     page.goto(url, wait_until="domcontentloaded", timeout=60_000)
                     page.wait_for_selector("[data-nav-page]", timeout=60_000)
                     measured += measure_pages(page, f"{width}x{height} {engine}")
-                    page.close()
+                    context.close()
             finally:
                 browser.close()
     except Exception as exc:  # no browser, no server, a closed target: the screen was not drawn, so nothing is known

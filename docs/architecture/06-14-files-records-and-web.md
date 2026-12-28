@@ -104,7 +104,7 @@ Code: `search_routes.py`, `search_sources.py` (a skill as the source), `tools/co
 
 **If a provider refuses the pictures,** my round is usually tried once more on the same route, with notes, or in Auto captions, in place of the pictures new to that route. A refusal about money, access, policy or length, an unknown outcome, the last answer of a forced ending and a call of an image tool are not repeated.
 
-**The image tools** `vlm_query` and `analyze_screenshot` refuse when they have no pixels or no model, because an answer without the picture would be invented. First comes the model my human chose on the work's card during a wait (§6.8), then the one the call names, which has no substitute, then the Vision setting. If that is blank or its model cannot be used, the host asks my current model, Main, Light or a Fallback, unless the work is restricted to this computer.
+**For pictures,** `vlm_query` and `analyze_screenshot` need pixels and a model: without them the answer would be invented. My human's wait choice (§6.8) comes first, then the named model alone, then Vision. If Vision cannot serve, the host tries my active model, Main, Light or a Fallback unless work must stay here. Task time bounds dispatch; the route's timeout (§6.12) and Stop apply. Only automatic captions use the caption clock.
 
 Code: `tools/vision.py`, `vision_routing.py`, `image_preparation.py` and `vision_image_limits.py` (the fitted copy), `tools/vision_process.py`, `context.py`, `llm_messages.py`.
 

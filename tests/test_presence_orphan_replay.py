@@ -4,8 +4,8 @@ Whether a lost attempt's model/tool work and sends took effect is unproven — a
 logs or ledger rows are no proof of no effect — so a retry of an event whose persisted row is
 RUNNING, INTERRUPTED or the reconciler's placeholder of a begun turn fails closed before any agent exists
 (``presence_attempt_outcome_unknown``; the Host answers 409 ``retained``) until a canonical terminal
-replays. An event with no running row of its own (an attempt that died before its running write,
-a turn thread that never started, another event) still runs, and a real terminal still replays.
+replays. A turn with no start or terminal can still run. A terminal that cannot identify its
+event stays intact and the Host rejects the resend.
 """
 
 from __future__ import annotations
@@ -621,17 +621,25 @@ def test_the_stops_own_event_writes_no_failure_over_the_mark_a_resend_removed(tm
         assert post().json()["text"] == "Real answer" and len(calls) == 1
 
 
-@pytest.mark.parametrize("fields", [
-    {"reason_code": "budget_exhausted"},  # a terminal of its own
-    {"reason_code": "interrupted_retry_lost", "status_reconciled_from": STATUS_INTERRUPTED,
-     "execution_owner": {"kind": "presence"}},  # an executor took it: its RUNNING write landed
+@pytest.mark.parametrize("status,fields", [
+    (STATUS_FAILED, {"reason_code": "budget_exhausted"}),  # a terminal of its own
+    (STATUS_FAILED, {"reason_code": "interrupted_retry_lost", "status_reconciled_from": STATUS_INTERRUPTED,
+                     "execution_owner": {"kind": "presence"}}),  # an executor took it: its RUNNING write landed
+    pytest.param(STATUS_FAILED, {"reason_code": "worker_crash_retry_exhausted",
+                                "status_reconciled_from": STATUS_RUNNING}, id="crashes-before-running-write"),
+    pytest.param(STATUS_COMPLETED, {}, id="legacy-reply-without-identity"),
 ])
-def test_a_row_without_its_event_that_may_have_run_is_never_started_again(tmp_path, lone_host_world, fields):
+def test_a_row_without_its_event_that_may_have_run_is_never_started_again(tmp_path, lone_host_world, status, fields):
     calls: list = []
     _ctx, post, task_id = _host_post(tmp_path, [_answering_agent(calls, "Regenerated answer", tmp_path)])
-    write_task_result(tmp_path, task_id, STATUS_FAILED, result="somebody's words", **fields)
+    write_task_result(tmp_path, task_id, status, result="somebody's words", **fields)
+    before = result_signature(tmp_path, task_id)
     refused = post()
-    assert (refused.status_code, refused.json()["code"]) == (409, "presence_event_identity_unproven") and calls == []
+    body = refused.json()
+    assert (refused.status_code, body["code"], body["disposition"], body["turn_ref"]) == (
+        409, "presence_event_identity_unproven", "rejected", task_id)
+    assert body["ok"] is False and "outcome" not in body and not body.get("text")
+    assert calls == [] and result_signature(tmp_path, task_id) == before
 
 
 def _lost_v1_attempt(tmp_path, task_id, *, chat_id):
