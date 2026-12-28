@@ -1035,6 +1035,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/review_evidence_sections.py" = "D06"
 "ouroboros/review_checking.py" = "D06"
 "ouroboros/review_checking_prune.py" = "D06"
+"ouroboros/review_checking_skill.py" = "D06"
 "ouroboros/review_execution.py" = "D06"
 "ouroboros/review_session_reads.py" = "D06"
 "ouroboros/review_execution_projection.py" = "D06"
