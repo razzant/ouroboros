@@ -430,7 +430,7 @@ def share_earlier_saves(root, task, rows):
     or ZIP of an earlier one. That file becomes a clone of the earlier (``artifact_storage.share_identical``): the disk
     holds the bytes once, and each result stays whole and independent. A missed saving never fails the save."""
     from ouroboros.artifact_storage import share_identical
-    from ouroboros.headless import task_artifacts_dir
+    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.task_store import newest_ids
 
     files = [row for row in rows if row["kind"] in {"workspace_patch", "workspace_file_outputs"}]
@@ -441,7 +441,7 @@ def share_earlier_saves(root, task, rows):
         for row in files:
             path = Path(row["path"])
             share_identical(path, row, (earlier for work in works if (
-                earlier := task_artifacts_dir(root, work, create=False) / row["name"]) != path))
+                earlier := task_artifact_dir_path(root, work) / row["name"]) != path))
     except Exception:
         log.warning("Saved files of %s were not compared with earlier works", task.get("id"), exc_info=True)
 
