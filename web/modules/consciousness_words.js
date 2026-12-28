@@ -84,13 +84,6 @@ export const noKindChecked = (place) => !place?.wakes?.length;
 export const ACTIVE_UNCHECKED_NOTE = 'Lives here: listens, speaks and acts.';
 export const safetyLevelOf = (value) => SAFETY_LEVELS.find((level) => level.value === value) || null;
 
-/** «a», «a and b», «a, b and c». */
-export function listWords(words) {
-    const list = words.filter(Boolean);
-    if (list.length < 2) return list.join('');
-    return fmt('{head} and {last}', { head: list.slice(0, -1).join(', '), last: list[list.length - 1] });
-}
-
 export const capitalized = (text) => {
     const value = String(text || '');
     return value ? value[0].toUpperCase() + value.slice(1) : value;

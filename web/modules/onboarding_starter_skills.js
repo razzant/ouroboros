@@ -1,32 +1,34 @@
-// The first-run wizard's Skills step, between Consciousness and Review limits (owner 2026-11-21: «показать что есть
-// много крутых скилов анимированным списком, но юзер может поснимать галочки»; it replaces the Summary row his 4A of
-// 2026-10-17 chose). The server offers it only where completion honors the ticks (`stepOrder`: this data root's
-// starter list never ran). One categorized list, built-ins first, one row per skill (his 21.11 «слишком крупные
-// карточки»: rows, not boxes): its box, its human title and, muted on one line with it, what it gives and, in a few
-// words, what it lacks («· Gemini key»; the full sentence is the row's accessible text); the maintainer's recommended
-// ones are ticked; voice also needs a confirmed matching key. A group says its name only, and categories of one skill
-// close the list together as «More». One small sentence explains where hub skills come from, with choices behind it. Inside a
-// group what works at once leads and what needs a key comes last. The rows arrive in one short sequence on entering
-// the step, both columns at one pace, never on a repaint (DESIGN §7). A skill that declares a connection card (`connection`) stands first, as that card
-// (onboarding_connection_card.js). Nothing installs here: the one atomic Finish carries the ticked ids with the source
-// view each was shown from (`source_view`), the trust choices and a card's values, and the host installs them in the
-// background after start. A tick whose source changes under it (a later read, or Finish's 409 `starter_source_changed`)
-// is unticked and its row says so until the person ticks it again; nothing else of the draft moves. Summary shows one row back
-// to the step. A list that cannot be read leaves the host's defaults in place and says so. Where the step is not
-// offered (a returning install), Summary's row says skills change in Extensions › Skills and keeps the hub's trust
-// sentence with its choices, which Finish still applies.
+// The Skills step of first-run setup (owner 2026-11-21: «показать что есть много крутых скилов анимированным списком, но
+// юзер может поснимать галочки»). The server offers it only where completion honors the ticks (`stepOrder`: this data
+// root's starter list never ran). Every skill stands in sight at once, in columns of names, each with its box: built-ins
+// first, the hub's categories after them, categories of one skill together as «More», and last those that need a key or
+// an account. What a skill does and what it lacks is said in the line under the list, for the row under the pointer or
+// the keyboard; a phone, which has neither, says it under each name. The row's accessible text always holds all of it.
+// The maintainer's recommended ones are ticked; voice also needs a confirmed matching key. The rows arrive in one short
+// sequence when the step is entered, never on a repaint (DESIGN §7). A skill that declares a connection card stands
+// first, as that card (onboarding_connection_card.js); while it is open the list waits folded in one row.
+//
+// Nothing installs here: the one atomic Finish carries the ticked ids with the source view each was shown from
+// (`source_view`) and a card's values, and the host installs them after the start. How a hub's skills install is said
+// under the list as Extensions › Sources has it, and changed only there, so Finish confirms no source nobody chose
+// here. A tick whose source changes under it (a later read, or Finish's 409 `starter_source_changed`) is unticked and
+// its row says so until the person ticks it again; nothing else of the draft moves. Review shows the step's rows. A
+// list that cannot be read leaves the host's defaults in place and says so.
 import { skillSourcesApi } from './api_client.js';
 import { isKeyMask } from './settings_controls.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { saidMetaParts } from './harness_presentation.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { createConnectionCard, normalizeConnection } from './onboarding_connection_card.js';
+import { reviewRowHtml } from './onboarding_summary.js';
+import { statusMarkHtml } from './status_mark.js';
 
 const BUILT_IN_TITLE = 'Built in';
-const MORE = { category: 'more', label: 'More' };  // where categories of a single skill close the list together
-const ARRIVE_LAST = 12;  // a column's twelfth place and later arrive together: the whole entrance stays within 700 ms
+const MORE = { category: 'more', label: 'More' };  // categories of a single skill stand together
+const LACKING = { category: 'lacking', label: 'Need a key or an account' };
+const ARRIVE_LAST = 12;  // a column's twelfth place and later arrive together
 const RECHECK_TEXT = 'The source for this skill changed. Tick it again to install it.';
-const FOCUS_KEYS = ['starterItem', 'starterAll', 'starterTrustToggle', 'starterTrust', 'connectionToggle', 'connectionToken',
+const FOCUS_KEYS = ['starterItem', 'starterAll', 'connectionToggle', 'connectionToken',
     'connectionCheck', 'connectionOption'];
 
 /** Built-in skills lead as their own group; the rest keep the host's category order. */
@@ -70,26 +72,35 @@ export function starterDraftHasKey(settingKey, state, providerFields, secretPlac
     return Boolean(value) && !(settingKey === 'OPENAI_API_KEY' && state.legacyCompatibleBaseUrl?.trim());
 }
 
-// How a hub row's skills are named in the sentence under the list and behind it (Extensions › Sources lists the rows
-// themselves): in the sentence the Official row also says where they come from.
-const SOURCE_WORDS = { official: [(row) => `Official skills from the ${row.name} hub`, () => 'Official skills'],
-    community: [() => 'skills from the community', () => 'Community skills'] };
-const sourceWords = (row, inLine) => SOURCE_WORDS[row.part]?.[inLine ? 0 : 1](row) || `${inLine ? 'skills from ' : ''}${row.name}`;
-const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+// How the catalog's skills install, as Extensions › Sources has it for each hub now. The Official part and the community's
+// are named by what they are, a hub the owner added by its own name.
+const PART_WORDS = { official: 'official ones', community: 'the community’s' };
+export function installWords(rows = []) {
+    const added = {};
+    const named = (trusted) => rows.filter((row) => (row.trust === 'trusted') === trusted).map((row) => {
+        if (PART_WORDS[row.part]) return PART_WORDS[row.part];
+        const slot = `hub${Object.keys(added).length + 1}`;
+        added[slot] = row.name;  // a value of the sentence, never asked of the translator
+        return `those from {${slot}}`;
+    }).join(', ').replace(/, ([^,]*)$/, ' and $1');
+    const [atOnce, reviewed] = [named(true), named(false)];
+    const line = atOnce && reviewed ? `${atOnce} install at once, ${reviewed} after a review`
+        : atOnce ? `${atOnce} install at once` : reviewed ? `${reviewed} install after a review` : '';
+    return line && fmt(`${line.charAt(0).toUpperCase()}${line.slice(1)}.`, added);
+}
 
 const quote = (value) => String(value).replace(/["\\]/g, '\\$&');
 // Where a row sits in the page's layout, whatever an entrance's transform does to it at this moment.
 const layoutTop = (node) => { let top = 0; for (let at = node; at; at = at.offsetParent) top += at.offsetTop; return top; };
 const dataAttr = (key) => `data-${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
 
-/** The step and its Summary row. `offered`: the bootstrap's `stepOrder` has the step (else only Summary's row shows,
- * with where skills change and the hub's trust choices, and only those ride Finish); `open` returns to the step from
- * Summary. `read()` defaults to GET
- * /api/onboarding/starter-skills; `draftHasKey` answers presence (undefined keeps the server's fact). `card` passes
- * the connection card its check, randomness and encoder (tests). */
-export function createStarterSkillsStep({ offered = true, open = () => {}, keyLabels = {}, draftHasKey = () => undefined,
+/** The step and its rows on Review. `offered`: the bootstrap's `stepOrder` has the step (else Review only says where
+ * skills change); `open` returns to the step from Review; `edited` and `sync` are the wizard's, for an act of the person
+ * and for a late read. `read()` defaults to GET /api/onboarding/starter-skills; `draftHasKey` answers presence (undefined
+ * keeps the server's fact). `card` passes the connection card its check, randomness and encoder (tests). */
+export function createStarterSkillsStep({ offered = true, open = () => {}, edited = () => {}, sync = () => {}, keyLabels = {}, draftHasKey = () => undefined,
     read = () => skillSourcesApi.starterSkills(), setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, card = {} } = {}) {
-    const state = { status: 'loading', groups: [], ticked: new Set(), trust: {}, rows: [], sources: [], more: 0, trustOpen: false, error: '', ticksChanged: false, untickNew: false };
+    const state = { status: 'loading', groups: [], ticked: new Set(), rows: [], sources: [], more: 0, error: '', ticksChanged: false, untickNew: false };
     const editedTicks = new Set();
     const recheck = new Set();  // ticks whose source changed after the page showed them: asked again, never re-ticked
     let host = null;
@@ -99,6 +110,7 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
     let destroyed = false;
     let timer = null;
     let deadline = null;
+    let told = '';  // the row the line under the list speaks of now
     let connection = null;  // the first item's declared connection card, made once and kept until Finish
     const items = () => state.groups.flatMap((group) => group.items);
     const tickedItems = () => items().filter((item) => state.ticked.has(item.id));
@@ -161,12 +173,11 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
             state.rows = Array.isArray(data?.hub_rows) ? data.hub_rows.filter((row) => row?.id) : [];
             state.sources = Array.isArray(data?.sources) ? data.sources : [];
             state.more = Number.isInteger(data?.catalog_more) && data.catalog_more > 0 ? data.catalog_more : 0;
-            for (const row of state.rows) state.trust[row.id] ??= row.trust === 'trusted' ? 'trusted' : 'review';
             state.status = items().length || state.rows.length ? 'ready' : 'empty';
             state.error = '';
             const declared = !connection && items().find((item) => normalizeConnection(item.connection));
             if (declared) {
-                connection = createConnectionCard(declared, normalizeConnection(declared.connection), { ...card, repaint: () => paint(), edited: () => { touched = true; },
+                connection = createConnectionCard(declared, normalizeConnection(declared.connection), { ...card, repaint: () => paint(), edited: () => { touched = true; edited(); },
                     ticked: () => state.ticked.has(declared.id), tick: () => chooseTick(declared.id, true) });
             }
         } catch (error) {
@@ -176,6 +187,7 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
         }
         if (destroyed) return;
         paint();
+        sync();
         if (deadline !== null && reading() && now() + 3000 <= deadline) timer = setTimer(refresh, 3000);
     }
     const loading = Promise.resolve().then(refresh);
@@ -187,119 +199,110 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
     }
     const unreadText = () => fmt('The list couldn’t be read ({error}). Ouroboros installs the recommended skills after it starts. Manage them in Extensions › Skills.', { error: state.error });
     // Counts are composed words (`fmt`): the span keeps its mark, so the overlay never keys a number of its own.
-    const COUNT = '{n} of {total} ticked';
+    const COUNT = '{n} of {total} on';
     const countText = () => fmt(COUNT, { n: tickedItems().length, total: items().length });
+    const waiting = (words) => `${statusMarkHtml('', { shape: 'moving' })}<span>${escapeHtml(words)}</span>`;
 
+    // Review's rows: how many skills are on and, where a card was offered, where its connection stands.
     function rowHtml() {
-        if (!offered) {  // no ticks Finish would ignore: where skills change, and the trust choices Finish still applies
-            return `<div class="summary-kv skills-starter-row"><strong>Skills</strong><span class="skills-starter-summary">
-                <span class="skills-starter-value">Add or remove them in Extensions › Skills</span></span></div>${state.status === 'ready' ? trustHtml() : ''}`;
-        }
-        const count = tickedItems().length;
-        const fixed = { loading: 'Reading the list…', error: 'The recommended set', empty: 'None offered' }[state.status]
-            || (count ? '' : 'None will install');
-        const value = fixed ? escapeHtml(fixed) : `<span data-i18n-fmt="{n} will install">${escapeHtml(fmt('{n} will install', { n: count }))}</span>`;
-        const sub = state.status === 'error' ? unreadText() : pendingText();
+        const skills = { icon: 'hat-graduation', title: 'Skills' };
+        if (!offered) return reviewRowHtml({ ...skills, value: tx('As they are now'), note: tx('Add or remove them in Extensions › Skills.') });
+        const value = { loading: 'Reading the list…', error: 'The recommended set', empty: 'None offered' }[state.status];
         const card = connection?.summary();
-        return `<div class="summary-kv skills-starter-row"><strong>Skills</strong><span class="skills-starter-summary">
-            <span class="skills-starter-value">${value} · <button type="button" class="skills-starter-change" data-starter-change>Change</button></span>
-            ${sub ? `<span class="skills-starter-sub" role="status">${escapeHtml(sub)}</span>` : ''}</span></div>${card ? `
-            <div class="summary-kv skills-starter-row"><strong>${escapeHtml(card[0])}</strong><span class="skills-starter-summary">
-            <span class="skills-starter-value"><span${card[2] ? ' data-i18n-authored' : ''}>${escapeHtml(card[1])}</span> · <button type="button" class="skills-starter-change" data-starter-change>Change</button></span></span></div>` : ''}`;
+        return reviewRowHtml({ ...skills, value: value ? tx(value) : countText(), note: state.status === 'error' ? unreadText() : pendingText(), change: 'data-starter-change' })
+            + (card ? reviewRowHtml({ icon: 'chat', ...card, change: 'data-starter-change="card"' }) : '');
     }
 
-    // Inside a group: recommended skills that work at once, then the rest that do, then those that need something first.
-    const rank = (item) => (needsText(item, keyLabels) ? 2 : 0) + (item.recommended ? 0 : 1);
+    // Inside a group the recommended ones lead.
     const label = (item) => String(item.title || item.name || '');
-    const shown = (group) => group.items.filter((item) => item !== connection?.item && item.id !== connection?.item.id)
-        .sort((a, b) => rank(a) - rank(b) || label(a).localeCompare(label(b), 'en'));
+    const inOrder = (rows) => [...rows].sort((a, b) => Boolean(b.recommended) - Boolean(a.recommended) || label(a).localeCompare(label(b), 'en'));
+    const lacks = (item) => Boolean(needsText(item, keyLabels));
 
-    // One row: the box, the title and, muted on one line with it (wrapping whole under it where the line is short), what
-    // it gives and, quieter, what it lacks in a few words: the catalog's `mark`, else «needs setup»; the whole sentence
-    // stays the row's accessible text.
+    // What a skill is, in one place for its row and for the line under the list: the title, what it gives and what it
+    // lacks. The catalog's own words translate (the interface layer); a name, a skill author's text and a line composed
+    // from setting names stay as they are.
+    function wordsHtml(item) {
+        const title = String(item.title || '').trim(), pitch = String(item.pitch || '').trim(), needs = needsText(item, keyLabels);
+        const authored = (own) => (own ? '' : ' data-i18n-authored');
+        return `<strong${authored(title)}>${escapeHtml(title || item.name)}</strong>
+                <span class="skills-starter-pitch"${authored(pitch)}>${escapeHtml(pitch || item.description || '')}</span>${needs ? `
+                <span class="skills-starter-needs"${authored(typeof item.needs === 'string')}>${escapeHtml(needs)}</span>` : ''}`;
+    }
+
     function skillHtml(item, order) {
         const on = state.ticked.has(item.id);
-        const title = String(item.title || '').trim();
-        const pitch = String(item.pitch || '').trim();
-        const needs = needsText(item, keyLabels);
-        const mark = needs ? String(item.mark || '').trim() : '';
-        // The catalog's own words translate (the interface layer); a name, a skill author's text and a line composed
-        // from setting names stay as they are.
-        const authored = (own) => (own ? '' : ' data-i18n-authored');
-        const again = recheck.has(item.id) && !on;
         return `<label class="skills-starter-skill" data-starter-skill="${escapeHtml(item.id)}" style="--arrive: ${order}">
             <input type="checkbox" class="ui-checkbox" data-starter-item="${escapeHtml(item.id)}"${on ? ' checked' : ''}>
-            <span class="skills-starter-words"><strong${authored(title)}>${escapeHtml(title || item.name)}</strong>
-                <span class="skills-starter-pitch"${authored(pitch)}>${escapeHtml(pitch || item.description || '')}</span>${needs ? `
-                <span class="skills-starter-needs" aria-hidden="true">· ${escapeHtml(mark || 'needs setup')}</span><span class="skills-starter-sr"${authored(typeof item.needs === 'string')}>${escapeHtml(needs)}</span>` : ''}${again ? `
+            <span class="skills-starter-words">${wordsHtml(item)}${recheck.has(item.id) && !on ? `
                 <span class="skills-starter-recheck" data-starter-recheck>${escapeHtml(RECHECK_TEXT)}</span>` : ''}</span>
         </label>`;
     }
 
-    // The list's groups: each category with its rows; categories of one skill close it together as «More».
+    // The list's groups: built-ins, the hub's categories, categories of one skill as «More», and those that lack something.
     function listed() {
-        const groups = state.groups.map((group) => [group, shown(group)]).filter(([, rows]) => rows.length);
-        const single = groups.filter(([, rows]) => rows.length === 1).flatMap(([, rows]) => rows);
-        if (!single.length) return groups;
-        return [...groups.filter(([, rows]) => rows.length > 1),
-            [MORE, single.sort((a, b) => rank(a) - rank(b) || label(a).localeCompare(label(b), 'en'))]];
+        const all = state.groups.map((group) => [group, group.items.filter((item) => item.id !== connection?.item.id)]);
+        const ready = all.map(([group, rows]) => [group, rows.filter((item) => !lacks(item))]).filter(([, rows]) => rows.length);
+        const alone = ready.filter(([group, rows]) => rows.length === 1 && group.category !== 'builtin');
+        return [...ready.filter((entry) => !alone.includes(entry)), [MORE, alone.flatMap(([, rows]) => rows)],
+            [LACKING, all.flatMap(([, rows]) => rows.filter(lacks))]].filter(([, rows]) => rows.length).map(([group, rows]) => [group, inOrder(rows)]);
     }
 
-    // Where the hub's skills come from and how they install, in plain words and said once, under the list: e.g.
-    // «Official skills from the Ouroboros hub install without a review; skills from the community are reviewed first»;
-    // the two choices per row (Settings' words) wait behind it.
-    function trustHtml() {
-        if (!state.rows.length) return '';
-        const added = {};  // the hubs the owner added: their names are values of the sentence, never asked of the translator
-        const inLine = (row) => {
-            if (SOURCE_WORDS[row.part]) return sourceWords(row, true);
-            const slot = `hub${Object.keys(added).length + 1}`;
-            added[slot] = row.name;
-            return sourceWords({ ...row, name: `{${slot}}` }, true);
-        };
-        const say = (trusted, verb) => {
-            const names = state.rows.filter((row) => (state.trust[row.id] === 'trusted') === trusted).map(inLine);
-            return names.length ? `${names.join(' and ')} ${verb}` : '';
-        };
-        const line = fmt(capital([say(true, 'install without a review'), say(false, 'are reviewed first')].filter(Boolean).join('; ')) + '.', added);
-        const rows = state.rows.map((row) => `<span class="skills-starter-trust-row"><strong${SOURCE_WORDS[row.part] ? '' : ' data-i18n-authored'}>${escapeHtml(sourceWords(row, false))}</strong>
-            ${[['trusted', 'Install without review'], ['review', 'Review each skill']].map(([value, choice]) => `<button type="button" class="selection-pill${state.trust[row.id] === value ? ' active' : ''}" aria-pressed="${state.trust[row.id] === value ? 'true' : 'false'}" data-starter-trust="${escapeHtml(row.id)}" data-trust="${value}">${choice}</button>`).join('')}</span>`).join('');
-        return `<div class="skills-starter-trust"><p class="skills-starter-sub">${escapeHtml(line)} <button type="button" class="skills-starter-change ui-hit-area" data-starter-trust-toggle aria-expanded="${state.trustOpen}">${state.trustOpen ? 'Hide' : 'Change'}</button></p>
-            ${state.trustOpen ? `${rows}<span class="skills-starter-sub">Suggested choices apply until you choose.</span>` : ''}</div>`;
+    function moreText() {
+        const more = state.more ? fmt(state.more === 1 ? '{n} more skill in Extensions.' : '{n} more in Extensions.', { n: state.more }) : '';
+        return [more, installWords(state.rows)].filter(Boolean).join(' ');
     }
+    // The line under the list speaks of the row under the pointer or the keyboard, else of the rest of the catalog.
+    const tellHtml = () => { const item = told && items().find(({ id }) => id === told); return item ? wordsHtml(item) : ''; };
 
     function stepHtml(arrive) {
         if (state.status !== 'ready') {
-            const words = { loading: 'Reading the list…', error: unreadText(), empty: 'No skills are offered here. You can add skills any time in Extensions › Browse.' }[state.status];
-            return `<p class="skills-starter-sub" role="status">${escapeHtml(words)}</p>`;
+            const words = { error: unreadText(), empty: tx('No skills are offered here. You can add skills any time in Extensions › Browse.') }[state.status];
+            return `<p class="skills-starter-sub${words ? '' : ' sheet-dots'}" role="status" data-i18n-fmt="skills">${words ? escapeHtml(words) : waiting(tx('Reading the list…'))}</p>`;
         }
         let order = 0;
         const next = () => Math.min(order++, ARRIVE_LAST);
-        const pending = pendingText();
-        // A declared connection card leads; a group is its name over its rows. Under the list, one muted line counts
-        // the catalog's other skills (owner 21.11, 4A), none while it is unread; what is still being read stands
-        // there too, where the hub's skills will join the list: its going moves no row.
-        const groups = listed();
-        const more = state.more === 1 ? '{n} more skill in the catalog, after start.' : '{n} more skills in the catalog, after start.';
-        return `<div class="skills-starter-list"${arrive ? ' data-arrive' : ''}>
-            ${connection ? connection.html(next()) : ''}
-            ${items().length ? `<div class="skills-starter-bar"><span class="skills-starter-count" role="status" data-i18n-fmt="${COUNT}">${escapeHtml(countText())}</span><span class="skills-starter-bulk"><button type="button" data-starter-all="1">Tick all</button><span aria-hidden="true">·</span><button type="button" data-starter-all="0">Untick all</button></span></div>` : ''}
-            <div class="skills-starter-groups">${groups.map(([group, rows]) => `<section class="skills-starter-group"><h3 style="--arrive: ${Math.min(order, ARRIVE_LAST)}">${escapeHtml(group.label)}</h3>
-                ${rows.map((item) => skillHtml(item, next())).join('')}</section>`).join('')}</div>
-            ${state.more ? `<p class="skills-starter-sub" data-starter-more data-i18n-fmt="${more}">${escapeHtml(fmt(more, { n: state.more }))}</p>` : ''}
-            ${pending ? `<p class="skills-starter-sub" role="status">${escapeHtml(pending)}</p>` : ''}
-            ${trustHtml()}
+        const card = connection ? connection.html(next()) : '', count = `<span class="skills-starter-count" role="status" data-i18n-fmt="${COUNT}">${escapeHtml(countText())}</span>`;
+        if (connection?.opened()) {
+            return `<div class="skills-starter-list">${card}<div class="sheet-row skills-starter-fold"><span class="skills-starter-name"><b>Skills</b>${count}</span>
+                <button type="button" class="btn btn-default btn-sm" data-starter-show>Show</button></div></div>`;
+        }
+        // What is still being read stands under the list, where the hub's skills will join it: its going moves no row.
+        const pending = pendingText(), more = moreText(), telling = tellHtml();
+        return `<div class="skills-starter-list"${arrive ? ' data-arrive' : ''}>${card}
+            ${items().length ? `<div class="skills-starter-bar"><h3>Skills ${count}</h3><span class="skills-starter-bulk"><button type="button" data-starter-all="1">Tick all</button><span aria-hidden="true">·</span><button type="button" data-starter-all="0">Untick all</button></span></div>` : ''}
+            <div class="skills-starter-groups">${listed().map(([group, [first, ...rest]]) => `<section class="skills-starter-group">
+                <div><h3 style="--arrive: ${Math.min(order, ARRIVE_LAST)}">${escapeHtml(group.label)}</h3>${skillHtml(first, next())}</div>
+                ${rest.map((item) => skillHtml(item, next())).join('')}</section>`).join('')}</div>
+            <div class="skills-starter-line"${telling ? ' data-telling' : ''}><div>${pending ? `<p class="skills-starter-sub${reading() ? ' sheet-dots' : ''}" role="status" data-i18n-fmt="skills">${reading() ? waiting(pending) : escapeHtml(pending)}</p>` : ''}
+                ${more ? `<p class="skills-starter-sub" data-starter-more data-i18n-fmt="skills">${escapeHtml(more)}</p>` : ''}</div>
+                <p class="skills-starter-tell" data-starter-tell aria-hidden="true">${telling}</p></div>
         </div>`;
     }
+
+    // Says what `id` does in the line under the list, in place. A row that shows its words by itself (a phone) needs none.
+    function tell(id) {
+        const line = view === 'step' && host.querySelector?.('.skills-starter-line');
+        if (!line || id === told) return;
+        const pitch = id && host.querySelector(`[data-starter-skill="${quote(id)}"]`)?.querySelector('.skills-starter-pitch');
+        told = pitch && pitch.getBoundingClientRect().width <= 1 ? id : '';
+        const html = tellHtml();
+        line.toggleAttribute('data-telling', Boolean(html));
+        if (html) line.querySelector('[data-starter-tell]').innerHTML = html;
+    }
+    const rowAt = (node) => { const id = node?.closest?.('[data-starter-skill]')?.dataset?.starterSkill; return id && id !== connection?.item.id ? id : ''; };
+    const onPoint = ({ target }) => tell(rowAt(target) || rowAt(host.ownerDocument?.activeElement));
+    const onLeave = () => tell(rowAt(host.ownerDocument?.activeElement));
+    const onFocus = ({ target }) => tell(rowAt(target));
 
     // The reading place a repaint keeps (DESIGN principle 6): the focused control and the first row in view.
     function readingPlace() {
         if (typeof host.querySelectorAll !== 'function') return null;
         const active = host.ownerDocument?.activeElement;
         const key = active && host.contains(active) ? FOCUS_KEYS.find((name) => active.dataset?.[name] !== undefined) : '';
-        const focus = key ? `[${dataAttr(key)}="${quote(active.dataset[key])}"]${key === 'starterTrust' ? `[data-trust="${quote(active.dataset.trust)}"]` : ''}` : '';
+        const focus = key ? `[${dataAttr(key)}="${quote(active.dataset[key])}"]` : '';
         const caret = focus && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
-        const row = [...host.querySelectorAll('[data-starter-skill]')].find((node) => node.getBoundingClientRect().bottom > 0);
+        const scroller = host.closest?.('.sheet-body'), top = scroller?.getBoundingClientRect().top || 0;
+        const row = [...host.querySelectorAll('[data-starter-skill]')].find((node) => node.getBoundingClientRect().bottom > top);
         const anchor = row && { id: row.dataset.starterSkill, top: layoutTop(row) };
         return () => {
             const field = focus ? host.querySelector(focus) : null;
@@ -307,8 +310,7 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
             if (caret && field?.setSelectionRange) field.setSelectionRange(...caret);  // typing goes on where it was
             const again = anchor && host.querySelector(`[data-starter-skill="${quote(anchor.id)}"]`);
             const moved = again ? layoutTop(again) - anchor.top : 0;
-            const view = moved && host.ownerDocument?.defaultView;
-            if (view) view.scrollTo({ top: view.scrollY + moved });  // never `scrollBy`: chat_reading_position.js
+            if (moved && scroller) scroller.scrollTop += moved;
         };
     }
 
@@ -327,13 +329,22 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
         try { host.innerHTML = arrive ? stepHtml(true) : html; } finally { painting = false; }
         painted = html;
         touched = false;
+        sayCopy();
         connection?.painted();  // a QR the page now shows is one the person could scan: only then may its code ride
         arrived ||= arrive;
         if (arrive) paceColumns();
         restore?.();
     }
 
-    // Both columns build at one pace: a group's head and rows take their place within their own column (the card and
+    // The step's lead speaks of the phone only where a card to connect one is offered.
+    let lead = '';
+    const leadText = () => (connection ? lead : 'Untick what you don’t need.');
+    function sayCopy() {
+        const copy = view === 'step' && host.parentNode?.querySelector?.('[data-starter-lead]');
+        if (copy && copy.dataset.starterLead !== leadText()) copy.textContent = copy.dataset.starterLead = leadText();
+    }
+
+    // Every column builds at one pace: a group's head and rows take their place within their own column (the card and
     // anything above the columns come first), set before the first frame so the entrance starts with them.
     function paceColumns() {
         if (typeof host.querySelectorAll !== 'function') return;
@@ -347,19 +358,26 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
     }
 
     function onClick(event) {
-        if (event.target.closest('[data-starter-change]')) { open(); return; }
-        if (connection?.click(event.target)) return;
-        if (event.target.closest('[data-starter-trust-toggle]')) { state.trustOpen = !state.trustOpen; paint(); return; }
+        const change = event.target.closest('[data-starter-change]');
+        if (change) {
+            if (change.dataset?.starterChange === 'card') connection?.look();
+            open();
+            return;
+        }
+        if (connection?.click(event.target)) { edited(); return; }
+        if (event.target.closest('[data-starter-show]')) {
+            connection.close();
+            host.querySelector?.('[data-connection-toggle]')?.focus({ preventScroll: true });
+            return;
+        }
         const bulk = event.target.closest('[data-starter-all]');
         if (bulk) {
             const checked = bulk.dataset.starterAll === '1';
             state.untickNew = !checked;
             for (const item of items()) chooseTick(item.id, checked);
             paint();
-            return;
+            edited();
         }
-        const trust = event.target.closest('[data-starter-trust]');
-        if (trust) { state.trust[trust.dataset.starterTrust] = trust.dataset.trust; paint(); }
     }
 
     function onChange(event) {
@@ -367,26 +385,32 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
         const box = event.target.closest('[data-starter-item]');
         if (!box) return;
         chooseTick(box.dataset.starterItem, box.checked);
+        if (box.dataset.starterItem === connection?.item.id) paint();  // what the card promises stands or falls with its box
         if (box.checked) box.closest('[data-starter-skill]')?.querySelector('[data-starter-recheck]')?.remove();
         const count = host.querySelector('.skills-starter-count');
         if (count) count.textContent = countText();
+        tell(rowAt(box));  // a finger points at nothing: the press itself asks what this is
+        edited();
     }
     const onInput = (event) => connection?.input(event);
     const onKeydown = (event) => connection?.keydown(event);
-    const listen = (node, on) => [['click', onClick], ['change', onChange], ['input', onInput], ['keydown', onKeydown]]
+    const listen = (node, on) => [['click', onClick], ['change', onChange], ['input', onInput], ['keydown', onKeydown],
+        ['mouseover', onPoint], ['mouseleave', onLeave], ['focusin', onFocus]]
         .forEach(([type, fn]) => node?.[on ? 'addEventListener' : 'removeEventListener'](type, fn));
 
     return {
         loading,
         offered: () => offered,
-        /** The step's header (the contract's title and copy) over the node its list paints into. */
-        html: ({ title = 'Skills', copy = '' } = {}) => `
-            <div class="step-header"><div>
-                <h2 class="step-title">${escapeHtml(title)}</h2>
-                ${copy ? `<p class="step-copy">${escapeHtml(copy)}</p>` : ''}
-            </div></div>
-            <div class="skills-starter-step" data-starter-skills="step"></div>`,
-        /** Mount into the node a wizard render gives (`data-starter-skills`: "step" or Summary's "row"); the ticks
+        /** The step's title and lead (the contract's) over the node its list paints into. */
+        html({ title = 'Skills', copy = '' } = {}) {
+            lead = copy;
+            return `<h2 class="step-title">${escapeHtml(title)}</h2>
+            <p class="step-copy" data-starter-lead="${escapeHtml(leadText())}">${escapeHtml(leadText())}</p>
+            <div class="skills-starter-step" data-starter-skills="step"></div>`;
+        },
+        /** The words under the step's name in the rail. */
+        rail: () => (state.status === 'ready' && items().length ? countText() : ''),
+        /** Mount into the node a wizard render gives (`data-starter-skills`: "step" or Review's "row"); the ticks
          * survive re-renders, and the rows arrive once each time the step is entered. */
         mount(node) {
             if (host === node) return;
@@ -395,7 +419,7 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
             const next = !host ? '' : host.dataset?.starterSkills === 'step' ? 'step' : 'row';
             if (next === 'step' && view !== 'step') arrived = false;
             view = next;
-            painted = '';
+            painted = told = '';
             if (!host) return;
             if (deadline === null) {
                 deadline = now() + 180_000;
@@ -405,11 +429,10 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
             listen(host, true);
             paint();
         },
-        /** What the one atomic Finish carries; nothing when the list could not be read, and only the trust choices when
-         * the step is not offered. A connection card's values ride as `connections`, apart from the settings (DESIGN §7). */
+        /** What the one atomic Finish carries; nothing when the list could not be read or the step is not offered. A
+         * connection card's values ride as `connections`, apart from the settings (DESIGN §7). */
         payload() {
-            if (state.status !== 'ready') return {};
-            if (!offered) return { skill_source_trust: { ...state.trust } };
+            if (state.status !== 'ready' || !offered) return {};
             const connections = connection?.payload();
             const ticked = tickedItems();
             // The view each tick was shown from; a list without them (an older host) sends none and the host says so.
@@ -417,7 +440,6 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
                 ? { starter_sources: Object.fromEntries(ticked.map((item) => [item.id, item.source_view])) } : {};
             return {
                 ...(useDefaults() ? {} : { starter_skills: ticked.map((item) => item.id), ...views }),
-                skill_source_trust: { ...state.trust },
                 ...(connections ? { connections } : {}),
             };
         },
@@ -426,7 +448,8 @@ export function createStarterSkillsStep({ offered = true, open = () => {}, keyLa
         async reconfirm(ids) {
             if (!offered) return;
             for (const id of Array.isArray(ids) ? ids : []) if (typeof id === 'string') askAgain(id);
-            open();  // Return to the list in the same draft, just like Summary’s Change action.
+            connection?.close();  // the list has to stand open: its rows ask
+            open();  // back to the list in the same draft, as Review's Change does
             paint();
             await refresh({ force: true });
         },

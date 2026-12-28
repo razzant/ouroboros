@@ -410,6 +410,12 @@ export function fmt(key, params = {}, template = key, { passive = false } = {}) 
     return said;
 }
 
+/** «a», «a and b», «a, b and c». */
+export function listWords(words) {
+    const list = words.filter(Boolean);
+    return list.length < 2 ? list.join('') : fmt('{head} and {last}', { head: list.slice(0, -1).join(', '), last: list.at(-1) });
+}
+
 /** Exact, passive host sentence lookup. A miss can lock the whole notice to English. */
 export function sentence(english, { code, scope, n } = {}) {
     if (state.plain) return english;

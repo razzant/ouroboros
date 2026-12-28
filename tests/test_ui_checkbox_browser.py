@@ -59,7 +59,7 @@ def touch_page(ui, engine):
     page = ui["new_page"](**options)
     page.goto(ui["url"] + "/")
     page.wait_for_selector("#chat-input", state="attached")
-    page.add_style_tag(content=(setup_browser.WEB / "onboarding.css").read_text(encoding="utf-8"))
+    page.add_style_tag(content=(setup_browser.WEB / "onboarding_steps.css").read_text(encoding="utf-8"))
     return page
 
 

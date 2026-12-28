@@ -1430,7 +1430,7 @@ def test_a_model_choice_with_a_malformed_binding_saves_nothing(room, body):
 
 @pytest.mark.parametrize("reset", ["", "standard"], ids=["default", "standard"])
 def test_main_ultrafast_round_trips_until_the_owner_resets_it_for_rollback(room, reset):
-    from ouroboros.settings_setup_contract import build_initial_setup_state
+    from ouroboros.setup_bootstrap import build_initial_setup_state
 
     _root, client = room
     before = config.SETTINGS_PATH.read_bytes()

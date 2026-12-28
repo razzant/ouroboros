@@ -95,9 +95,8 @@ too). The connection card's starter list is `skill_starter.starter_groups` for t
 `api_connection_identity`, answered by that skill's own function (`1:` accepted as `demo_bot`, anything else refused),
 never a service. The scene hands the recorded answer to the card's own check (`createStarterSkillsStep`'s `card`
 seam, through `checkIdentity`), so the page posts nothing, and fixes the pairing code (its `random`), so the QR reads
-the same in every frame. The provider card reads the bootstrap the host serves (`api_onboarding_bootstrap`) for a
-settings document with a dummy key, cut to the parts the providers panel reads; the bootstrap holds the key only as
-its "set" placeholder.
+the same in every frame. The sign-in scenes run the setup page itself over the bootstrap an empty install is served
+(`web/tests/fixtures/onboarding_bootstrap.json`, held to the host by `tests/test_onboarding_wizard.py`).
 
 ## What it covers
 
@@ -118,10 +117,8 @@ room around it. Neighbouring browser tests cover the full composition.
 | Sign-in (`harness_login_cards.js`) | waiting, failed | entry point: `createLoginCardController.start`, its start answered with the recorded job through the controller's own transport (nothing posted); the waiting card then polls the stand for it, the failed card not | `test_account_resources_browser.py`, `test_harness_maintenance_browser.py` |
 | Settings › Agents (`subagents_settings.js`) | empty pool, disabled reviewer | page: the registered `agents` page, mounted as `section_levels.js` mounts it | `test_review_pool_access_browser.py`, `test_agents_settings_browser.py` |
 | Setup: connection card (`onboarding_connection_card.js` in `onboarding_starter_skills.js`) | qr, refused | entry point: `createStarterSkillsStep`, its card's Connect pressed and a token entered | `test_onboarding_starter_skills_browser.py`, `test_onboarding_connections.py` |
-| Setup: provider card (`settings_provider_cards.js` `providerSettingsCard`, bound by `settings_connections.js`) | closed, saved | entry point: the wizard's providers panel; its wiring after `createConnectionsEditor` is the wizard's own and not exported, so the stand repeats those calls | `test_onboarding_connections_browser.py`, `test_onboarding_interactions_browser.py` |
+| Setup: sign-in forms (`onboarding_wizard.js`, `onboarding_signin.js`) | key, server | page: `startSetup`, its own presses to the form | `test_onboarding_signin_browser.py`, `test_onboarding_connections_browser.py` |
 
-`providerSettingsCard` is reached only from the setup wizard (`onboarding_wizard.js` renderProvidersStep, the custom
-OpenAI-compatible card); Settings › Accounts and keys no longer draws a `.settings-provider-card`, its key pages compose
-`connectionFieldsHtml`/`connectionRowHtml` instead. Live account status and model catalogues are not recorded:
+Live account status and model catalogues are not recorded:
 Settings › Agents says it could not read agent availability, and Main's capsules show no model, as the app does
 without them.

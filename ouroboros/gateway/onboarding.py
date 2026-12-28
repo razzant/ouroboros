@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, List, Mapping
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from ouroboros.client_surface import normalize_client_surface
 from ouroboros.configured_subagents import (
     SOURCE_CONFIGURED,
     SOURCE_ONBOARDING_DEFAULT,
@@ -65,8 +66,10 @@ from ouroboros.gateway.owner_settings import (
     settings_document_digest,
     SettingsDocumentBusy,
     settings_document_mutation,
+    month_refusal,
     settings_in_place_of,
     settings_write_refusal,
+    settle_month,
     unsaved_error,
 )
 from ouroboros.gateway._helpers import request_drive_root
@@ -86,8 +89,8 @@ from ouroboros.skill_starter import (
     reset_selection_for_completion,
 )
 from ouroboros.settings_setup_contract import (
-    CONNECTIONS_READ_FIELD, GENERATED_SUBAGENTS_FIELD, LEFT_OUT_FIELD, ONBOARDING_COMPLETED_KEY, TIERS_READ_FIELD,
-    completion_facts, local_routing_flags,
+    BUDGET_TIMEZONE_KEY, CONNECTIONS_READ_FIELD, GENERATED_SUBAGENTS_FIELD, LEFT_OUT_FIELD, MONTHLY_BUDGET_KEY,
+    ONBOARDING_COMPLETED_KEY, SURFACE_FIELD, TIERS_READ_FIELD, completion_facts, draft_local_model, draft_routing_mode,
     parse_completion_attempt, parse_subscription_intent, setup_tier_read_token, validate_setup_choices,
 )
 from ouroboros.subscription_install_presets import (
@@ -107,9 +110,8 @@ log = logging.getLogger(__name__)
 # Shared with older pages. An account may have been removed since the page read
 # it, and retry alone cannot fix a missing model. Only the detail names a cause.
 PRESET_UNVERIFIED_MESSAGE = (
-    "Agent defaults could not be applied, and nothing was saved. "
-    "The detail below says why. You can finish without agent defaults, "
-    "or fix the cause — where it names one — and try again."
+    "I could not set up my helpers, and nothing was saved. The detail below says why. "
+    "You can go on without helpers, or fix the cause — where it names one — and try again."
 )
 
 
@@ -311,19 +313,12 @@ def subscription_routable_harnesses(
     return routable, refused
 
 
-def verified_harness_discoveries(
-    snapshot: Dict[str, Any],
-    *,
-    required_models_for: Optional[set[str]] = None,
-    left_out: Collection[str] = (),
-    targets: Optional[Mapping[str, set[str]]] = None,
-) -> Tuple[Tuple[HarnessDiscovery, ...], Optional[PresetFailure]]:
-    """Only a current roster can name a program. With a named failure the other
-    discoveries are usable solely to check what the owner could keep."""
+def _unread(snapshot: Dict[str, Any], *, catalog: bool = True) -> Optional[PresetFailure]:
+    """Why the snapshot is no current read of the accounts (and, with ``catalog``, of the programs)."""
     daemon = snapshot.get("daemon") if isinstance(snapshot, dict) else None
     state = str((daemon or {}).get("state") or "")
     if state != "running":
-        return (), PresetFailure(
+        return PresetFailure(
             "daemon_unavailable",
             f"The agent engine is {state or 'not running'}"
             + (f" ({(daemon or {}).get('last_error')})" if (daemon or {}).get("last_error") else ""),
@@ -333,16 +328,30 @@ def verified_harness_discoveries(
     if (reads.get("accounts") != "ok"
             and (facets.get("accounts") or {}).get("error") == ACCOUNT_MODEL_UNSUPPORTED):
         engine = str((daemon or {}).get("engine_version") or "")
-        return (), PresetFailure(
+        return PresetFailure(
             ACCOUNT_MODEL_UNSUPPORTED,
             f"{f'Claudexor {engine}' if engine else 'This Claudexor'} keeps accounts in an older format "
             "that this version of Ouroboros no longer reads; agent defaults need a newer Claudexor.",
         )
-    for facet, what in (("accounts", "accounts"), ("catalog", "programs")):
+    for facet, what in (("accounts", "accounts"), *((("catalog", "programs"),) if catalog else ())):
         evidence = facets.get(facet) or {}
         if reads.get(facet) != "ok" or evidence.get("stale") or evidence.get("error"):
-            return (), PresetFailure("daemon_unavailable", f"The agent engine is running, but its {what} were not read "
-                                     "just now. Try again in a moment.")
+            return PresetFailure("daemon_unavailable", f"The agent engine is running, but its {what} were not read "
+                                 "just now. Try again in a moment.")
+    return None
+
+
+def verified_harness_discoveries(
+    snapshot: Dict[str, Any],
+    *,
+    required_models_for: Optional[set[str]] = None,
+    left_out: Collection[str] = (),
+    targets: Optional[Mapping[str, set[str]]] = None,
+) -> Tuple[Tuple[HarnessDiscovery, ...], Optional[PresetFailure]]:
+    """Only a current roster can name a program. With a named failure the other
+    discoveries are usable solely to check what the owner could keep."""
+    if (failure := _unread(snapshot)) is not None:
+        return (), failure
     routable, refused = subscription_routable_harnesses(snapshot)
     rows = _discovery_rows(snapshot.get("harnesses"))
     roster = snapshot.get("profiles") if isinstance(snapshot.get("profiles"), dict) else {}
@@ -467,6 +476,50 @@ def _snapshot_read_future() -> "concurrent.futures.Future[Dict[str, Any]]":
         return future
 
 
+async def _engine_snapshot() -> Tuple[Dict[str, Any], Optional[PresetFailure]]:
+    """The one shared read a preset stands on, or why there is none."""
+    from ouroboros.config import get_onboarding_snapshot_timeout_sec
+    from ouroboros.gateway.claudexor_accounts import account_read_revision
+
+    timeout_sec = get_onboarding_snapshot_timeout_sec()
+    try:
+        snapshot = await asyncio.wait_for(asyncio.wrap_future(_snapshot_read_future()), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        # A wedged daemon read (#464) stays on its worker. The wizard can still offer Skip.
+        log.warning("Claudexor snapshot for onboarding presets did not answer within %ss", timeout_sec)
+        return {}, PresetFailure("daemon_timeout", f"the Claudexor status read did not answer within {timeout_sec}s")
+    except Exception as exc:  # a dead/broken engine is a failure, not a crash
+        log.warning("Claudexor snapshot for onboarding presets failed", exc_info=True)
+        return {}, PresetFailure("daemon_unavailable", f"{type(exc).__name__}: {exc}")
+    # The shared read can outlive both the status call and a subsequent account edit.
+    if "account_revision" in snapshot and snapshot["account_revision"] != account_read_revision():
+        return {}, PresetFailure("daemon_unavailable", "Accounts changed during setup. Try again.")
+    return snapshot, None
+
+
+async def main_signed_out(settings: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[PresetFailure]]:
+    """``(read, refusal)`` of a Main that thinks on a plan of this computer's engine: refused where a current read shows
+    nobody signed in to it any more, whatever helpers setup goes on without. An engine that does not answer says nothing
+    about the account. A key, a local model or another computer's engine is not asked about."""
+    from ouroboros.provider_models import parse_model_route
+
+    route = parse_model_route(settings.get("OUROBOROS_MODEL"), use_local=settings.get("USE_LOCAL_MAIN") is True)
+    if route.kind != "claudexor" or route.connection or not route.valid:
+        return None, None
+    snapshot, failure = await _engine_snapshot()
+    if failure is not None or _unread(snapshot, catalog=False) is not None:
+        return None, None
+    source = route.model.partition("=")[0].strip()
+    harness = next((str(row.get("credentialHarness") or "") for row in snapshot.get("model_sources") or ()
+                    if row.get("id") == source), "") or source
+    for wrapper in (snapshot.get("profiles") or {}).get("profiles") or ():
+        profile, status = wrapper.get("profile") or {}, wrapper.get("status") or {}
+        if (profile.get("harness_id") == harness and profile.get("enabled") and status.get("verification") == "passed"
+                and status.get("availability") in (None, "", "available")):
+            return snapshot, None
+    return None, PresetFailure("main_without_access", f"Main thinks with {harness}, and nobody is signed in to it any more.")
+
+
 async def resolve_install_preset(
     settings: Optional[Dict[str, Any]] = None,
     *,
@@ -478,36 +531,28 @@ async def resolve_install_preset(
     left_out: Collection[str] = (),
     recover_edits: bool = False,
     generated_targets: Optional[Mapping[str, set[str]]] = None,
+    kept: bool = False,
+    seen: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[SubscriptionInstallPreset], Optional[PresetFailure]]:
-    """Zero daemon reads for API/local-only, one shared snapshot otherwise. ``add_reviewers=False``
-    (``keeps_posted``) picks no reviewer seat; the account and model-list checks stay."""
+    """Zero daemon reads for API/local-only, one shared snapshot otherwise (``seen``: the one that vouched for
+    Main, ``main_signed_out``). ``add_reviewers=False``
+    (``keeps_posted``) picks no reviewer seat; the account and model-list checks stay. ``kept``
+    (``install_catalog_kept``): the install's own list stands whatever its programs answer, so they are
+    not asked. The engine then only proposes models, and none when it does not answer."""
     snapshot: Dict[str, Any] = {}
     discoveries: Sequence[HarnessDiscovery] = ()
     discovery_counts = {}
     failures: List[OnboardingProgramFailure] = []
+    kept = kept and owner_draft is not None
     if subscriptions_connected or generated_targets:
-        from ouroboros.config import get_onboarding_snapshot_timeout_sec
-        from ouroboros.gateway.claudexor_accounts import account_read_revision
-
-        timeout_sec = get_onboarding_snapshot_timeout_sec()
-        try:
-            snapshot = await asyncio.wait_for(
-                asyncio.wrap_future(_snapshot_read_future()), timeout=timeout_sec,
-            )
-        except asyncio.TimeoutError:
-            # A wedged daemon read (#464) stays on its worker. The wizard can still offer Skip.
-            log.warning("Claudexor snapshot for onboarding presets did not answer within %ss", timeout_sec)
-            return None, PresetFailure("daemon_timeout", f"the Claudexor status read did not answer within {timeout_sec}s")
-        except Exception as exc:  # a dead/broken engine is a failure, not a crash
-            log.warning("Claudexor snapshot for onboarding presets failed", exc_info=True)
-            return None, PresetFailure("daemon_unavailable", f"{type(exc).__name__}: {exc}")
-        # The shared read can outlive both the status call and a subsequent account edit.
-        if "account_revision" in snapshot and snapshot["account_revision"] != account_read_revision():
-            return None, PresetFailure("daemon_unavailable", "Accounts changed during setup. Try again.")
-        required_models = set(REVIEWER_PRESET_HARNESSES) if owner_draft is not None else None
-        discoveries, failure = verified_harness_discoveries(
-            snapshot, required_models_for=required_models, left_out=left_out, targets=generated_targets)
-        if failure:
+        snapshot, failure = (seen, None) if seen is not None else await _engine_snapshot()
+        if failure is None and not kept:
+            required_models = set(REVIEWER_PRESET_HARNESSES) if owner_draft is not None else None
+            discoveries, failure = verified_harness_discoveries(
+                snapshot, required_models_for=required_models, left_out=left_out, targets=generated_targets)
+        if failure and not kept:
+            if failure.code == "no_verified_account" and not has_startup_ready_provider(settings or {}):
+                failure = replace(failure, code="main_without_access")  # the plan that would think is signed out too
             if not failure.programs:
                 return None, failure
             failures.extend(failure.programs)
@@ -808,12 +853,34 @@ def _held_roles(body: Mapping[str, Any], settings: Mapping[str, Any],
 
     operator = operator_variables(skill_environ(), set(_role_keys()) - stored.keys() - {_SAFETY_KEY})
     held = {**operator, **{key: stored[key] for key in _role_keys() if key in stored and (stored[key] or key != _MAIN_KEY)}}
-    lanes = local_routing_flags(str(body.get("LOCAL_ROUTING_MODE") or "").strip(),
-                                bool(str(body.get("LOCAL_MODEL_SOURCE") or "").strip()), settings)
-    for role, local in zip(("main", "light", "consciousness", "fallback"), lanes):
+    for role, local in zip(("main", "light", "consciousness", "fallback"), draft_local_model(body, settings)[1]):
         if not local and box_checked(settings.get(f"USE_LOCAL_{role.upper()}")):
             held.pop(MODEL_ROLE_SETTINGS[role], None)
     return held, held.keys() & operator.keys()
+
+
+def _adds_nothing(key: str, value: Any, body: Mapping[str, Any], read: Mapping[str, Any]) -> bool:
+    """A field the body does not name whose value is the one in force already: saving it would only turn an inherited
+    default, a launch variable or a saved zero into a choice nobody made."""
+    from ouroboros.route_choice import box_checked
+
+    held = read.get(key)
+    return key not in body and (box_checked(value) == box_checked(held) if isinstance(value, bool)
+                                else str(value or "") == str(held or ""))
+
+
+def _left_by_main(body: Mapping[str, Any], main: Any, read: Mapping[str, Any]) -> Dict[str, Any]:
+    """The role maps without what a Main sent without them leaves behind: the size of context chosen for the model it
+    was, and its account unless the subscription is the same (the rule of ``owner_effort._write_main_route``)."""
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, normalize_model_role_options
+
+    held, left = read.get(_MAIN_KEY), {}
+    if _MAIN_KEY in body and str(main) != str(held):
+        for key in (MODEL_CONTEXT_WINDOWS_KEY, *(() if _same_subscription(main, held) else (MODEL_ACCOUNTS_KEY,))):
+            options = normalize_model_role_options(key, read.get(key))[0]
+            if key not in body and options.pop("main", None):
+                left[key] = normalize_model_role_options(key, options)[1]
+    return left
 
 
 def _local_fallback_kept(prepared: Dict[str, Any], body: Mapping[str, Any], read: Mapping[str, Any],
@@ -837,7 +904,9 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     """(old_settings, prepared_settings, authored model roles, the setup's disk choices, error) from the one
     strict ``_setup_read``. A role the body leaves out, or leaves empty for a pending subscription to propose, keeps
     what the install authors (``_held_roles``); an unauthored Light or Fallbacks left out takes
-    ``subscription_slot_defaults``; the local-only Fallback choice is kept as Settings keeps it (``_local_fallback_kept``)."""
+    ``subscription_slot_defaults``; the local-only Fallback choice is kept as Settings keeps it (``_local_fallback_kept``).
+    A new install saves the whole draft. Over a saved document only what the body names and what follows from it is
+    saved (``_adds_nothing``), so a second setup without an edit changes nothing."""
     # Like bootstrap and the starter list, ``read`` is the current document with operator env, not our old mirrors.
     # It wrote nothing; only completion persists the compatibility upgrades first (``migrate=True``).
     old_settings = dict(read)
@@ -871,7 +940,11 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     left = _start_leaves_open(body, set())
     kept = {key: held[key] for key in _SETUP_ROLE_KEYS if key in left and key in held and (pending or key not in body)}
     # Main, and a choice about to be saved from the operator's environment, pass the same route checks as a posted one.
-    posted = {**body, **{key: value for key, value in kept.items() if key in operator or key == _MAIN_KEY}}
+    # A role left out of a new install's draft is empty, and so is one whose model only this computer ran and no longer does.
+    empty = {key: "" for key in _SETUP_ROLE_KEYS if not stored or key in stored and key not in held or (
+        untouched and key == _FALLBACKS_KEY)}
+    posted = {**empty, **body, "LOCAL_ROUTING_MODE": draft_routing_mode(body),
+              **{key: value for key, value in kept.items() if key in operator or key == _MAIN_KEY}}
     posted_rows = []
     fields, error = ({}, error) if error else validate_setup_choices(posted, old_settings, posted_out=posted_rows)
     if error:
@@ -880,6 +953,7 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     prepared = {**old_settings, **fields}
     defaults = {key: value for key, value in subscription_slot_defaults(prepared).items()
                 if key not in body and key not in held}
+    defaults.update(_left_by_main(body, prepared.get(_MAIN_KEY), old_settings))
     fields.update(defaults)
     prepared.update(defaults)
     disk = {}
@@ -894,7 +968,8 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     kept_fallback = _local_fallback_kept(normalized, body, old_settings, stored)
     if LOCAL_FALLBACK_ONLY_KEY in stored and LOCAL_FALLBACK_ONLY_KEY not in kept_fallback:
         kept_fallback[LOCAL_FALLBACK_ONLY_KEY] = None
-    fields = {key: normalized[key] for key in fields if key != _SAFETY_KEY or normalized[key] or key in stored}
+    fields = {key: normalized[key] for key in fields if (key != _SAFETY_KEY or normalized[key] or key in stored)
+              and not (stored and _adds_nothing(key, normalized[key], body, old_settings))}
     try:  # the wizard's starter and hub-trust choices join the same one write
         skills = onboarding_skill_choices(body, normalized)
     except ValueError as exc:
@@ -1107,6 +1182,9 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
     from ouroboros.gateway.settings import ALLOW_EMPTY_REVIEW_POOL
     as_posted = keeps_posted(owner_draft, allow_empty=body.get(ALLOW_EMPTY_REVIEW_POOL) is True, kept=kept)
     recover_edits = owner_draft is not None and not kept and _setup_pending(saved_settings)
+    seen, failure = await main_signed_out(current)
+    if failure is not None:
+        return failure.as_response(preview=True, recovering=bool(skip_presets or left_out))
     preset, failure = await resolve_install_preset(
         current,
         subscriptions_connected=subscriptions_connected and not skip_presets,
@@ -1114,7 +1192,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
         select_model_settings=lambda found: _offered_models(found, current, (
             fill if fill is not None else _start_leaves_open(body, authored) | found.keys()) - authored),
         project_actor_settings=project_tiers,
-        add_reviewers=not as_posted, left_out=left_out, recover_edits=recover_edits,
+        add_reviewers=not as_posted, left_out=left_out, recover_edits=recover_edits, kept=kept, seen=seen,
     )
     if failure is not None:
         return failure.as_response(preview=True, recovering=bool(skip_presets or left_out))
@@ -1288,6 +1366,11 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     project_tiers = partial(read_retained_tiers, document=stored, chosen=tiers_chosen)
     eligible = preset_eligible(old_settings)
     kept = install_catalog_kept(stored)
+    seen: Optional[Dict[str, Any]] = None
+    if eligible or current.get("OUROBOROS_MODEL") != old_settings.get("OUROBOROS_MODEL"):  # a Main this Start chooses
+        seen, failure = await main_signed_out(current)
+        if failure is not None:
+            return failure.as_response()
     apply_defaults = eligible and not skip_presets
     if apply_defaults and left_out and kept and owner_draft is None:
         owner_draft, error = _configured_owner_draft(body, saved=saved_settings)
@@ -1314,7 +1397,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             current, subscriptions_connected=apply_defaults and subscriptions_connected, owner_draft=draft,
             select_model_settings=lambda found: _offered_models(found, current, open_roles),
             project_actor_settings=project_tiers, add_reviewers=replay or (apply_defaults and not as_posted),
-            left_out=left_out, recover_edits=not kept,
+            left_out=left_out, recover_edits=not kept, kept=kept, seen=seen,
             generated_targets=None if kept or skip_presets else targets)
         if failure is not None:
             return failure.as_response()
@@ -1327,7 +1410,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     project_tiers(current)  # the catalog, judgements and projection below read the same tiers
 
     if not has_startup_ready_provider(current):
-        return unsaved_error("The connected accounts do not provide a Main model. Connect Codex, an API provider, or a local model.",
+        return unsaved_error("The connected accounts do not provide a Main model. Connect ChatGPT, an API provider, or a local model.",
                              400, code="model_source_unavailable")
     if preset is not None:
         try:
@@ -1345,7 +1428,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     pool_error = review_pool_save_judgement(current.get(SUBAGENTS_SETTING), old_settings, allow_empty=allow_empty_pool)
     if pool_error:
         return unsaved_error(pool_error, 400, code="empty_review_pool")
-    if current.get(SUBAGENTS_SETTING):
+    if disk.get(SUBAGENTS_SETTING):  # the older review lanes give way to a roster this save brings, as in Settings
         current.pop(REVIEW_LANES_KEY, None)
         disk[REVIEW_LANES_KEY] = None
 
@@ -1402,8 +1485,8 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY
 
         excluded.add(MODEL_PROCESSING_PREFERENCES_KEY)  # an echoed tier map keeps the old source
-    choices = DecidedSettings({key: value for key, value in disk.items() if value is not None and key not in excluded},
-                              {key for key, value in disk.items() if value is None})
+    written = {key: value for key, value in disk.items() if value is not None and key not in excluded}
+    dropped = {key for key, value in disk.items() if value is None}
 
     def _complete_locked(request: Request, _body: Any) -> JSONResponse:
         # ONE synchronous body — the persist, its exception mapping and the
@@ -1416,9 +1499,17 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         # "Saving..." for as long as the hot-reload took. ``SettingsDocumentBusy``
         # is left to the seam, which answers the same 503 ``settings_busy``
         # this endpoint used to map itself (issue #464's second half).
+        if MONTHLY_BUDGET_KEY in written:
+            # The money part's own two steps, as a Settings save takes them: the count of the month comes before the
+            # settings lock. The zone is the page's, which Start names of itself (``client_surface``).
+            month = {MONTHLY_BUDGET_KEY: written[MONTHLY_BUDGET_KEY],
+                     BUDGET_TIMEZONE_KEY: (normalize_client_surface(body.get(SURFACE_FIELD)) or {}).get("timezone")}
+            if (refusal := month_refusal(request, month)) is not None:
+                return refusal
+            settle_month(dict(stored), month, written, (), dropped)
         try:
             installed = _persist(
-                request, old_settings, choices,
+                request, old_settings, DecidedSettings(written, dropped),
                 apply_defaults or (eligible and recover), boundary, read_fingerprint, condition, consent=consent,
                 explicit_choice=ids is not None,  # the owner's own ticks: never dropped for a claimed offer
             )

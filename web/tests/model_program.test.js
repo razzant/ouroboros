@@ -414,16 +414,11 @@ test('a wizard row whose Install press met a refused read keeps its line, sends 
     programs.dispose();
 });
 
-test('the wizard with Claudexor stopped says once that Connect installs, and its one press starts the daemon to list programs', async () => {
+test('setup with Claudexor stopped says once that Connect installs and starts nothing; the programs are read once it runs', async () => {
     const {bindFamilyPrograms} = await import('../modules/model_program.js');
     const flush = async () => { for (let n = 0; n < 60; n++) await Promise.resolve(); };
     const calls = [];
-    let woke = {ok: false, error: 'claudexor_unavailable: The engine could not start.'};
-    const store = {snapshot: null, async wake() {
-        calls.push('wake');
-        if (woke.ok) store.snapshot = {daemon: {state: 'running', runtime: {state: 'ready'}}};
-        return woke;
-    }};
+    const store = {snapshot: null, async wake() { calls.push('wake'); return {ok: true}; }};
     const absent = (harness) => familyEntry(harness, {selection: {path: null, version: null}, updateAvailable: 'cannot_tell'});
     const api = {async harnessMaintenanceInventory(query) { calls.push(query); return {harnesses: [absent('wiz-cold'), absent('wiz-alone')]}; }};
     const programs = bindFamilyPrograms({harnesses: ['wiz-cold'], store, api, onSettled: () => {}});
@@ -432,39 +427,19 @@ test('the wizard with Claudexor stopped says once that Connect installs, and its
     store.snapshot = {daemon: {state: 'not_provisioned', runtime: {state: 'not_installed'}}};
     programs.observe(); await flush();
     const others = programs.others();
-    assert.match(others, /^<div class="agent-other-programs" data-programs-unknown><span>If a program is missing, Connect tries to install it first\.<\/span>/);
-    assert.match(others, /data-program-action="find">Show programs to install \(prepares and starts the agent daemon\)<\/button>/);
+    assert.match(others, /^<div class="agent-other-programs" data-programs-unknown><span>If a program is missing, Connect tries to install it first\.<\/span><\/div>/, 'a newcomer is told of no daemon');
     assert.equal(programs.missing('wiz-cold'), null, 'unread, no program is said absent: the row keeps Connect');
     assert.deepEqual(calls, [], 'drawing and observing start nothing');
 
-    let press;
-    programs.bind({querySelectorAll: () => [{dataset: {programAction: 'find'}, addEventListener: (_type, fn) => { press = fn; }}]});
-    press();
-    assert.match(programs.others(), /data-program-action="find" disabled>Starting the agent daemon…</);
-    await flush();
-    assert.deepEqual(calls, ['wake']);
-    assert.match(programs.others(), /Could not start the agent daemon: claudexor_unavailable: The engine could not start\./);
-    assert.match(programs.others(), /data-program-action="find">Show programs to install/, 'a refused start leaves the press');
-    woke = {ok: false, recovering: true, error: 'daemon_recovery_only: still recovering'};
-    press(); await flush();
-    assert.doesNotMatch(programs.others(), /Could not start|daemon_recovery_only/, 'a recovering engine has started');
-    calls.length = 1;
     // The recovering engine answers, and refuses these reads: it is asked nothing, and no press starts it again.
     store.snapshot = {daemon: {state: 'running', servingMode: 'recovery_only', runtime: {state: 'ready'}}};
     programs.observe(); await flush();
     assert.match(programs.others(), /^<div class="agent-other-programs" data-programs-unknown><span>Programs to install are read here once Claudexor is ready\.<\/span><\/div>/);
     assert.match(programs.others({ waitSaid: true }), /^<div class="agent-other-programs"><span>More programs:/, 'a surface that has said the wait keeps the owner\'s own rows alone');
-    assert.doesNotMatch(programs.others(), /data-program-action="find"/);
-    assert.deepEqual(calls, ['wake']);
+    assert.deepEqual(calls, []);
     store.snapshot = {daemon: {state: 'running', servingMode: 'normal', runtime: {state: 'ready'}}};
     programs.observe(); await flush();
-    assert.deepEqual(calls.slice(1), [{harness: '', fresh: true, checkLatest: false}], 'its end reads the programs');
-    calls.length = 1;
-    store.snapshot = {daemon: {state: 'stale', runtime: {state: 'ready'}}};
-
-    woke = {ok: true, error: ''};
-    press(); await flush();
-    assert.deepEqual(calls.slice(1), ['wake', {harness: '', fresh: true, checkLatest: false}], 'one start, then the programs as it reads them');
+    assert.deepEqual(calls, [{harness: '', fresh: true, checkLatest: false}], 'its end reads the programs');
     assert.deepEqual(programs.missing('wiz-cold'), {installable: true, failed: false, byHand: false}, 'the family row now says Install & connect');
     assert.doesNotMatch(programs.others(), /data-programs-unknown/);
     assert.match(programs.others(), /<span>More programs:<\/span>[\s\S]*data-program="wiz-alone"[\s\S]*data-program-action="install">Install</);
@@ -828,7 +803,7 @@ test('a refused inventory on a running engine offers Check again: one fresh inve
     programs.dispose();
 });
 
-test('a failed status read retires the old running: no program rows, and the press is the labelled start', async () => {
+test('a failed status read retires the old running: no program rows', async () => {
     const {bindFamilyPrograms} = await import('../modules/model_program.js');
     const flush = async () => { for (let n = 0; n < 80; n++) await Promise.resolve(); };
     const calls = [];
@@ -845,16 +820,6 @@ test('a failed status read retires the old running: no program rows, and the pre
     const others = programs.others();
     assert.doesNotMatch(others, /data-program="wiz-stale"/, 'no program row from the old running read');
     assert.doesNotMatch(others, /data-program-action="install"/, 'and no new install from it');
-    assert.match(others, /data-program-action="find">Show programs to install \(prepares and starts the agent daemon\)/,
-        'the retained running row behind the failed read signs no mere read: the press says the start it will make');
-    let press;
-    programs.bind({querySelectorAll: () => [{dataset: {programAction: 'find'},
-        addEventListener: (_t, fn) => { press = fn; }}]});
-    press(); await flush();
-    assert.equal(calls[0], 'wake', 'one start, as the press promised');
-    assert.deepEqual(calls.slice(1, 2), [{harness: '', fresh: true, checkLatest: false}], 'and one fresh inventory behind it');
-    assert.equal(calls.filter((call) => call?.harness === '').length, 1, 'no second whole read');
-    assert.equal(programs.line('wiz-stale') !== '', true, 'the engine that answered again speaks its row');
     programs.dispose();
 });
 
@@ -904,7 +869,6 @@ test('a stopped engine keeps the owner\'s unresolved press and its receipt, and 
     assert.match(others, /data-program="wiz-stray"[\s\S]*Retry same request/, 'a stopped engine hides nothing of the owner\'s own');
     assert.match(others, /acceptance unconfirmed: Bad gateway/, 'and keeps the reason of the uncertain receipt');
     assert.doesNotMatch(others, /data-program-action="install"/, 'no new install is offered');
-    assert.match(others, /data-program-action="find">Show programs to install/, 'the deliberate start stays');
     assert.equal(programs.line('wiz-fam'), '', 'a family with nothing of the owner\'s own stays quiet');
     programs.dispose();
 });

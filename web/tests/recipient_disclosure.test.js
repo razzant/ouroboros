@@ -227,9 +227,9 @@ test('the first-run Start keeps the server\'s preview on its failure, and its gl
     assert.equal(failure.recipients, PREVIEW);
     assert.equal(recipientsOf(Object.assign(new Error(failure.message), failure)), PREVIEW, 'as the wizard throws it');
     assert.equal(readCompletionAnswer({ status: 400, ok: false, parsed: true, data: { error: 'x' } }).failure.recipients, undefined);
-    // The wizard's one completion seam (an IIFE): the same payload again with the answer, through the shared dialog.
+    // The wizard's one completion seam: the same payload again with the answer, through the shared dialog.
     const wizard = readFileSync(new URL('../modules/onboarding_wizard.js', import.meta.url), 'utf8');
-    assert.match(wizard, /return withRecipients\(async \(confirmation\) => \{\s*const answer = await postCompletion\(ONBOARDING_COMPLETE_ENDPOINT,\s*confirmation \? \{ \.\.\.payload, \[CONFIRMATION_FIELD\]: confirmation \} : payload\);/);
+    assert.match(wizard, /withRecipients\(async \(confirmation\) => \{\s*const answer = await postCompletion\('\/api\/onboarding\/complete', confirmation \? \{ \.\.\.payload, \[CONFIRMATION_FIELD\]: confirmation \} : payload\);/);
 });
 
 test('an engine\'s page reviews what routes there with no consent and confirms it with nothing else in the save', async () => {

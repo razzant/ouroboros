@@ -682,7 +682,7 @@ def _materialize_git(area: pathlib.Path, source: Mapping[str, Any], watch: Optio
         return copy_git([*_GIT, *args], cwd=area, env=env, timeout=timeout, stop=stop)
 
     env, watch = isolated_git_env(), watch or CopyWatch()
-    written = write_files(git, str(source["tree"]), watch, env=env)
+    written = write_files(git, str(source["tree"]), watch, env=env, checkout=area)
     if written.returncode:
         raise CheckingAreaUnavailable(f"git read-tree failed in {area}: {_err(written) or written.returncode}")
     applied = _out(_git(area, "write-tree"))

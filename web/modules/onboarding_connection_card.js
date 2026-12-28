@@ -1,9 +1,10 @@
 // A skill's declared connection card, the first row of the setup's Skills step (owner 21.11, 3A: the QR right in the
 // wizard). The declaration is the skill's own (its manifest's `connection_card`, carried on its starter item as
 // `connection`: CLIENT_CONTRACT §12); nothing here knows which service a card is for. Closed, it is one row like the
-// others, its box the skill's starter tick, with Connect. Open: the skill's own steps, its token field and, once the
+// others, its box the skill's starter tick, with Connect; once its account is paired, Show. Open: the skill's own steps, its token field and, once the
 // host's identity check names the account, a QR of the skill's link with a one-time code made here, the account's
-// @name, the same link for this device and the skill's options. Nothing is saved here: the token rides the one
+// @name, the same link for this device and the skill's options. On a phone, which cannot scan its own screen, the link
+// alone stands there as a button (onboarding_steps.css): seeing it counts as seeing the code. Nothing is saved here: the token rides the one
 // completion into Settings, and the code and the options ride with it only once the step painted the QR and the link
 // that carry the code for exactly this token (the host posts them to the skill once it runs): a code nobody saw would
 // leave the skill waiting for a scan nobody can make, so a check that answers once the card is hidden or the step is
@@ -16,7 +17,9 @@
 // translation (owner 2026-11-21, v3.1 §5); words composed with a name go through `fmt`, and an account's @name, a
 // link and the token stay as they are.
 import { apiFetch } from './api_client.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
+import { AWAY_ICON, fluentIcon } from './page_icons.js';
+import { statusMarkHtml } from './status_mark.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { qrEncoder, qrSvg } from './qr_svg.js';
 
@@ -95,8 +98,10 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
     const saved = () => Boolean(token()) && !['refused', 'spaced', 'long'].includes(settled()?.status);
     // The step painted the QR and the link of this card's code for exactly this token: the only code it may arm.
     const drawn = () => settled()?.status === 'ok' && card.drawn === token();
+    // Connects once Start installs its skill: the bot was shown and the box is still ticked.
+    const joins = () => ticked() && drawn();
     // Where the install grants nothing on its own, the skill starts only once allowed: that, never «connects».
-    const later = declaration.allow ? 'starts after you allow it in Extensions' : 'connects when you finish setup';
+    const later = declaration.allow ? 'starts after you allow it in Extensions' : 'connects when I start';
 
     async function run() {
         const value = token();
@@ -114,15 +119,15 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
     // Each status in its own words: [the words, their composed-seam mark], fixed ones as plain text the overlay reads.
     function statusWords(state) {
         const words = {
-            checking: 'Checking…',
+            checking: 'Checking the token',
             spaced: 'A token has no spaces or line breaks inside, so this one is not saved.',
             long: 'A token is at most 512 characters, so this one is not saved.',
         }[state?.status];
         if (words) return [words, ''];
         return {
-            refused: () => composed('{service} did not accept this token; it is not saved.', { service }),
-            unreachable: () => composed('Could not reach {service} from here, so there is no QR code. The token is still saved when you finish.', { service }),
-            unavailable: () => composed('The token could not be checked ({reason}), so there is no QR code. The token is still saved when you finish.', { reason: state?.reason || 'no answer' }),
+            refused: () => composed('{service} did not accept this token. Copy it again.', { service }),
+            unreachable: () => composed('Could not reach {service} from here, so there is no QR code. The token is still saved when I start.', { service }),
+            unavailable: () => composed('The token could not be checked ({reason}), so there is no QR code. The token is still saved when I start.', { reason: state?.reason || 'no answer' }),
         }[state?.status]?.() || ['', ''];
     }
 
@@ -136,14 +141,16 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
         const qr = qrSvg(target, { label: `QR code for @${account}` });
         const [allowed, allowMark] = composed(`{service} ${later}.`, { service });
         const [open, openMark] = composed('Open @{account}', { account });
+        const go = `href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer" data-connection-link`;
         return `<div class="skills-connection-pair">
             ${qr ? `<div class="skills-connection-qr" data-i18n-authored>${qr}</div>` : ''}
             <div class="skills-connection-facts">
                 <strong data-connection-account data-i18n-authored>@${escapeHtml(account)}</strong>
+                <a class="btn btn-default sheet-big skills-connection-go" ${go}>${AWAY_ICON}<span${openMark}>${escapeHtml(open)}</span></a>
                 ${declaration.hint ? `<span data-connection-qr-hint>${escapeHtml(declaration.hint)}</span>` : ''}
-                ${declaration.allow ? `<span data-connection-allow${allowMark}>${escapeHtml(allowed)}</span>`
-                    : declaration.note ? `<span>${escapeHtml(declaration.note)}</span>` : '<span>It connects when you finish setup.</span>'}
-                <span><span data-connection-this-device>On this device?</span> <a href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer" data-connection-link${openMark}>${escapeHtml(open)}</a></span>
+                ${!ticked() ? `<span>${escapeHtml(tx('Tick the box above to connect it.'))}</span>` : declaration.allow ? `<span data-connection-allow${allowMark}>${escapeHtml(allowed)}</span>`
+                    : declaration.note ? `<span>${escapeHtml(declaration.note)}</span>` : '<span>It connects when I start.</span>'}
+                <span data-connection-this-device>On this device? <a ${go}${openMark}>${escapeHtml(open)}</a></span>
                 ${optionsHtml()}
             </div>
         </div>`;
@@ -152,22 +159,36 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
     // The token field: under the skill's last step (which says what to paste), its name then read out only; alone, named.
     function fieldHtml(field, underStep) {
         return `<label for="${field}"${underStep ? ' class="skills-starter-sr"' : ''}>${escapeHtml(fieldWords(declaration.token))}</label>
-            <span class="skills-connection-field"><input id="${field}" class="ui-control" type="password" autocomplete="off" spellcheck="false" data-connection-token value="${escapeHtml(card.token)}">
-            <button type="button" class="btn btn-default btn-sm" data-connection-check>Check</button></span>`;
+            <span class="skills-connection-field"><input id="${field}" class="ui-control" type="password" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(fieldWords(declaration.token))}"${['refused', 'spaced', 'long'].includes(settled()?.status) ? ' aria-invalid="true"' : ''} data-connection-token value="${escapeHtml(card.token)}">
+            <button type="button" class="btn btn-default" data-connection-check>Check</button></span>`;
     }
 
     // Closed, a set token says where it stands in the place of the pitch: [the words, their composed-seam mark].
     function standing() {
         const state = settled();
-        if (!token()) return null;
+        if (!token() || !ticked()) return null;
         if (state?.status === 'ok') return drawn() ? composed(`@{account} · ${later}`, { account: state.username }) : [UNSHOWN, ''];
         if (state?.status === 'refused') return composed('{service} did not accept the token', { service });
         if (state?.status === 'spaced' || state?.status === 'long') return ['Not a token · not saved', ''];
-        return [state?.status === 'checking' ? 'Checking the token…' : 'Token not checked · saved when you finish', ''];
+        return [state?.status === 'checking' ? 'Checking the token…' : 'Token not checked · saved when I start', ''];
+    }
+
+    function turn(open) {
+        if (card.open === open) return;
+        card.open = open;
+        if (open) {
+            card.code ||= pairingCode(random);  // once per card, kept until Finish
+            void encoder().then(repaint, () => {});
+        }
+        repaint();
     }
 
     return {
         item,
+        opened: () => card.open,
+        /** From Review: the card as it stands. An unticked one stays closed, its box and Connect in sight. */
+        look() { if (ticked()) turn(true); },
+        close: () => turn(false),
         html(order = 0) {
             const state = settled();
             const id = escapeHtml(item.id);
@@ -183,14 +204,16 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
                         <span class="skills-starter-words"><strong${authored(bareTitle)}>${escapeHtml(title)}</strong>
                             <span class="skills-starter-pitch"${shown ? shown[1] : authored(authorPitch)}>${escapeHtml(shown ? shown[0] : pitch)}</span></span>
                     </label>
-                    <button type="button" class="btn btn-default btn-sm" data-connection-toggle aria-expanded="${card.open}">${card.open ? 'Hide' : token() ? 'Change' : 'Connect'}</button>
+                    ${!card.open && joins() ? `<span class="skills-connection-ok">${fluentIcon('checkmark', 12, 'regular')}</span>` : ''}
+                    <button type="button" class="btn btn-default btn-sm" data-connection-toggle aria-expanded="${card.open}">${card.open ? 'Hide' : joins() ? 'Show' : ticked() && token() ? 'Change' : 'Connect'}</button>
                 </div>
                 ${card.open ? `<div class="skills-connection-body">
-                    <ol class="skills-connection-steps">
+                    ${state?.status === 'ok' ? `<div class="skills-connection-token">${fieldHtml(field, true)}</div>` : `<ol class="skills-connection-steps">
                         ${declaration.steps.map((step, index) => `<li${index === declaration.steps.length - 1 ? ' class="skills-connection-token"' : ''}><span>${escapeHtml(step.text)}</span>${step.link ? ` <a class="btn btn-default btn-sm" href="${escapeHtml(step.link)}" target="_blank" rel="noopener noreferrer">${escapeHtml(step.action || 'Open')}</a>` : ''}${index === declaration.steps.length - 1 ? fieldHtml(field, true) : ''}</li>`).join('')}
                         ${declaration.steps.length ? '' : `<li class="skills-connection-token">${fieldHtml(field, false)}</li>`}
-                    </ol>
-                    ${said ? `<p class="skills-starter-sub" role="status" data-connection-status="${state.status}"${saidMark}>${escapeHtml(said)}</p>` : ''}
+                    </ol>`}
+                    ${said ? `<p class="skills-connection-said${state.status === 'checking' ? ' sheet-dots' : ''}" role="status" data-connection-status="${state.status}">${state.status === 'checking'
+                        ? statusMarkHtml('', { shape: 'moving' }) : ''}<span${saidMark}>${escapeHtml(said)}</span></p>` : ''}
                     ${state?.status === 'ok' ? pairHtml(state.username) : ''}
                 </div>` : ''}
             </div>`;
@@ -201,13 +224,8 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
         /** Handles the card's own controls; false for anything else. */
         click(target) {
             if (target.closest('[data-connection-toggle]')) {
-                card.open = !card.open;
-                if (card.open) {
-                    card.code ||= pairingCode(random);  // once per card, kept until Finish
-                    if (!ticked()) tick();
-                    void encoder().then(repaint, () => {});
-                }
-                repaint();
+                if (!card.open && !ticked()) tick();  // the press reads Connect
+                turn(!card.open);
                 return true;
             }
             if (target.closest('[data-connection-check]')) { void run(); return true; }
@@ -249,10 +267,17 @@ export function createConnectionCard(item, declaration, { check = checkIdentity,
             return { [declaration.skill]: { fields: { [declaration.token]: token() }, ...(drawn() ? { code: card.code,
                 options: Object.fromEntries(declaration.options.map((option) => [option.key, card.options[option.key] ? option.on : option.off])) } : {}) } };
         },
-        /** Summary's row while a token will be saved: [title, where it stands, whether that is an account's @name]; the
-         * account only once its QR was painted. */
-        summary: () => (ticked() && saved() ? [title, ...(drawn() ? [`@${settled().username}`, true]
-            : [settled()?.status === 'ok' ? UNSHOWN : 'Token not checked', false])] : null),
+        /** Review's row: whether this will connect, and what still stands between; an account is named only once its QR
+         * or link was painted. */
+        summary() {
+            const row = (value, note = '', authored = false) => ({ title: service, value, note, authored });
+            if (!ticked() || !saved()) {
+                const refused = ticked() && token() && settled()?.status;
+                return row(tx('Not connected'), !refused ? '' : refused === 'refused' ? fmt('{service} did not accept the token', { service }) : tx('Not a token · not saved'));
+            }
+            if (drawn()) return row(`@${settled().username}`, tx(later), true);
+            return settled()?.status === 'ok' ? row(tx('Token checked'), tx('Its QR code was not shown yet')) : row(tx('Token not checked'), tx('Saved when I start'));
+        },
         snapshot: () => ({ ...card, options: { ...card.options } }),
     };
 }

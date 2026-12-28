@@ -1038,6 +1038,8 @@ STALE_ROW_EXEMPTIONS = frozenset({
     # rotates it through ``rotate_jsonl_log_if_needed``, which takes the name as a
     # parameter the scan does not resolve.
     "logs/task_reflections.jsonl",
+    # Outside the data root, which is all the scan follows: ``ready_copy._ready_home`` builds it under the copies' root.
+    "subagent_worktrees/copies.noindex/.ready/*",
     # Live writers the scan cannot root: ``knowledge_versions.claim_record_path`` and ``_held_version_path`` build
     # ``shelf.parent / "knowledge_note_records" | "knowledge_held_versions"`` from the shelf they are handed. Every
     # writing call site hands them the global shelf: ``prepare_claim_write`` takes a record path only for

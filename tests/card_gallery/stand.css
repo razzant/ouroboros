@@ -97,6 +97,8 @@ html.ouro-ui, .gallery-body {
     overflow: visible;
     padding: 0;
 }
+/* The setup sheet takes the size of its room, a window in the product. */
+.gallery-stage > #root { height: 640px; }
 .gallery-stage .gallery-room {
     position: relative;
     min-height: 520px;

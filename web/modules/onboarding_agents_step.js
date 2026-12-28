@@ -3,18 +3,18 @@
 // draft compilation is read-only and completion is one atomic transaction.
 
 import { apiClient } from './api_client.js';
-import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, engineUnanswered, familyLabel, nextUpAccount } from './claudexor_status_store.js';
-import { LOGIN_CARD_FULL, SIGN_IN_SCOPE_NOTE, createLoginCardController } from './harness_login_cards.js';
+import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, familyLabel, nextUpAccount } from './claudexor_status_store.js';
+import { LOGIN_CARD_FULL, createLoginCardController, loginCardHtml } from './harness_login_cards.js';
+import { jobStateSummary } from './harness_login_facts.js';
+import { waitHtml } from './harness_login_steps.js';
 import { BOOTSTRAP_HARNESSES, familyStatus } from './harness_accounts.js';
-import { harnessIdentityMarkup, saidMetaParts } from './harness_presentation.js';
+import { saidMetaParts } from './harness_presentation.js';
 import { fmt, tx } from './i18n.js';
 import { bindFamilyPrograms } from './model_program.js';
-import {
-    ALLOW_EMPTY_REVIEW_POOL,
-    createAvailableSubagentsEditor,
-} from './subagents_settings.js';
+import { controlIcon } from './page_icons.js';
+import { createAvailableSubagentsEditor } from './subagents_settings.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
-import { MODEL_PROCESSING_PREFERENCES_KEY, ROUTE_KIND_AGENT_SESSION, kindServesModels, splitSessionTarget } from './route_editor_primitives.js';
+import { MODEL_PROCESSING_PREFERENCES_KEY, kindServesModels } from './route_editor_primitives.js';
 import { offeredAccess } from './setup_restart.js';
 import { tierMapKey } from './model_role_values.js';
 import { PROVIDER_CARDS } from './settings_provider_cards.js';
@@ -29,7 +29,7 @@ const REVIEW_CAPABLE_AGENT_HARNESSES = new Set(['claude', 'codex', 'cursor']);
 const LOGIN_RELEASE_RETRIES = 2;
 const LOGIN_RELEASE_RETRY_MS = 600;
 
-// A preview the engine did not answer (the store's `engineUnanswered`) judged no model draft:
+// A preview the engine did not answer (the store's own word) judged no model draft:
 // it stands for a draft edited while it was out, and only a status change or Retry asks again.
 
 // ---------------------------------------------------------------------------
@@ -67,13 +67,8 @@ export function familyLabels(harnesses, snapshot, { catalogKnown = false } = {})
     );
 }
 
-function joinLabels(labels) {
-    if (labels.length <= 1) return labels[0] || '';
-    return `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`;
-}
-
 /**
- * The declaration the wizard posts with the completion payload.
+ * The declaration the preview and Start both send (`declaration` below, their one maker).
  *
  * `subscriptionsConnected` is a REQUEST ("go look at the daemon"), never an authority: the endpoint
  * re-reads live account state. A program may be named by that read before the page's own poll sees it.
@@ -87,124 +82,14 @@ export function subscriptionDeclaration({ connected = [], skipPresets = false, l
     };
 }
 
-/** The programs a typed refusal names (`OnboardingPresetFailureResponse`) and whether the others make a set without
- *  them. A refusal about the engine or its accounts names none. */
+// Why a signed-in program gives no helper (`OnboardingProgramFailure`), as its row says it; Review has the sentences.
+const PROGRAM_TROUBLE = { empty: 'No models listed', unreadable: 'Models not read', incompatible: 'No model that fits' };
+
+/** The programs a typed refusal names (`OnboardingPresetFailureResponse`), in the order their causes are said, and
+ *  whether the others make a set without them. A refusal about the engine or its accounts names none. */
 const namedPrograms = (body) => (Array.isArray(body?.programs) && body.programs.length && body.programs.every(
-    (row) => typeof row?.harness === 'string' && Object.hasOwn(PROGRAM_FAILURES, row.reason))
-    ? { programs: body.programs, canExclude: body.can_exclude === true } : {});
-
-const PROGRAM_FAILURES = {
-    empty: '{names} listed no models.',
-    unreadable: 'Could not read the models of {names}.',
-    // The preview found no model there for the defaults; at Start a model of the shown agents is no longer listed.
-    incompatible: 'A model the agents need is missing from {names}.',
-};
-
-/** What a refusal that names programs means for setup: each cause once with its programs, then what waits for it.
- *  `labels(harnesses)` says their names; `alone`: nothing is left to set up without them, so the way on is by hand. */
-export function programFailureWords(programs, labels, { alone = false } = {}) {
-    const causes = Object.entries(PROGRAM_FAILURES)
-        .map(([reason, words]) => [words, programs.filter((row) => row.reason === reason).map((row) => row.harness)])
-        .filter(([, harnesses]) => harnesses.length);
-    return saidMetaParts([...causes.map(([words, harnesses]) => fmt(words, { names: labels(harnesses) })),
-        'Agents and reviewers are not set up yet.',
-        alone && 'Try again, or choose models yourself and skip agent defaults under Review.'], ' ');
-}
-
-/** A refusal that names programs stands in its own row with the ways on: beside the buttons goes only where to look. */
-export const CHOOSE_ABOVE = 'Choose above how to continue.';
-
-/** What setup goes on without: the programs `left` out, or agent defaults whole (`skipPresets`). `unmarked`: those whose
- *  agents stopped reviewing in the owner's edited list for it. */
-export function leftOutWords(left, labels, { skipPresets = false, unmarked = [], missingAccess = false } = {}) {
-    return saidMetaParts([skipPresets ? 'Agent defaults are skipped.' : fmt('Setup adds no agents for {names}.', { names: labels(left) }),
-        unmarked.length > 0 && fmt('In your edited list, the Reviewer mark was removed from enabled agents of {names}.', { names: labels(unmarked) }),
-        missingAccess && 'The Reviewer mark was removed from enabled agents without configured model access.',
-        'You stay signed in and can add agents later in Settings › Agents.'], ' ');
-}
-
-/** Say only what changed in the returned list. A saved or operator list may have kept every mark. */
-function removedMarks(before, after) {
-    const still = new Set(after.items.filter((row) => row.review_eligible).map((row) => row.subagent_id));
-    const removed = before.items.filter((row) => row.review_eligible && !still.has(row.subagent_id));
-    const sessions = removed.filter((row) => row.route.kind === ROUTE_KIND_AGENT_SESSION);
-    return { unmarked: [...new Set(sessions.map((row) => splitSessionTarget(row.route.target_id).harness))],
-        missingAccess: sessions.length < removed.length };
-}
-
-/** Two rows: the programs setup can make no agents for, with the ways on, and what it goes on without, with the way
- *  back. Every step that shows agents or reviewers carries them (`paintPrograms` fills them). */
-export function programRowsHtml() {
-    return `
-        <div id="onboarding-programs-row" class="wizard-access-row" hidden>
-            <div id="onboarding-programs-note" class="wizard-inline-note" data-tone="warn" role="status" tabindex="-1"></div>
-            <button id="onboarding-programs-retry" class="btn btn-default" type="button">Try again</button>
-            <button id="onboarding-programs-skip" class="btn btn-default" type="button" hidden></button>
-            <details class="ui-disclosure"><summary>Details</summary><pre id="onboarding-programs-raw" data-i18n-server class="ui-result-details"></pre></details>
-        </div>
-        <div id="onboarding-left-out-row" class="wizard-access-row" hidden>
-            <div id="onboarding-left-out-note" class="wizard-inline-note" role="status" tabindex="-1"></div>
-            <button id="onboarding-left-out-undo" class="btn btn-default" type="button"></button>
-        </div>
-    `;
-}
-
-/**
- * True when the engine's declared model sources (the catalog's `model_sources`) are known and none of
- * the connected accounts can serve one: these accounts run agents, and no model discovery can change that.
- * `models`: the connected families whose account a model can use (`connectedHarnesses`), all of them unless told.
- * An empty list is unknown, never "none".
- */
-export function agentsOnlyAccess(connected = [], sources = [], models = connected) {
-    const serving = new Set((sources || []).map((source) => String(source?.credentialHarness || '')));
-    return connected.length > 0 && serving.size > 0 && !models.some((harness) => serving.has(harness));
-}
-
-const READ_WORDS = { not_read: 'is not available yet', partial: 'is incomplete', stale: 'is out of date' };
-
-/**
- * What the Accounts step's access row and its API section badge say for the current reads: facts in, words out.
- * `continueBlocked` is the Continue button's own state, so the note never offers a step the button refuses; `proven`:
- * the `configured` access answered or was saved, which alone the badge calls so.
- */
-export function accessRowState({ connected = [], models = connected, sources = [], read = 'ok', checking = false, readErrors = '',
-    previewError = '', named = false, omitted = false, configured = false, proven = configured, continueBlocked = false } = {}) {
-    const agentsOnly = agentsOnlyAccess(connected, sources, models);
-    const list = `The model list ${READ_WORDS[read] || 'could not be read'}. ${readErrors && '{errors}'} Your choices are kept.`;
-    const note = [checking ? 'Checking model sources…' : '',
-        !checking && read !== 'ok' && connected.length ? (readErrors ? fmt(list, { errors: readErrors }) : list) : '',
-        previewError && !named ? fmt(`Automatic assignments could not be prepared: {error} ${continueBlocked ? 'Retry.'
-            : 'Retry, or Continue to choose models yourself.'}`, { error: previewError }) : ''];
-    return {
-        note: saidMetaParts(note, ' '),
-        // A healthy read that names the connected accounts agents only leaves discovery nothing to retry; one refused for
-        // `named` programs is tried again from their own row, and agents `omitted` from setup return from theirs.
-        retryHidden: named ? read === 'ok' : (!connected.length || (read === 'ok' && (omitted || (!configured && agentsOnly)))) && !previewError,
-        // Accounts the engine names agents only leave this section the way forward, not "Optional"; while the list is
-        // unread it stays one of the ways the reason beside Continue names, as with nothing connected.
-        badge: proven ? 'Configured' : agentsOnly ? '' : 'Optional',
-    };
-}
-
-/** Why Accounts cannot continue while the engine still recovers: a wait, no fault of the draft. */
-export const ENGINE_WAIT_REASON = 'Wait until Claudexor is ready, enter an API key, or choose a local model before continuing.';
-
-/** Why Accounts cannot continue while nothing connected can serve a model role, with the way forward. */
-export function mainSourceReason(connected = [], sources = [], { models = connected, snapshot, catalogKnown = false, recovering = false } = {}) {
-    if (recovering) return ENGINE_WAIT_REASON;
-    if (!connected.length) return 'Connect Codex, enter an API key, or choose a local model before continuing.';
-    if (!agentsOnlyAccess(connected, sources, models)) {
-        return 'Could not confirm that a connected account can run Ouroboros’s own model. '
-            + 'Retry model discovery, add an API key, or choose a local model.';
-    }
-    const serving = sources.map((source) => String(source.label || source.id)).join(' or ');
-    // A connected family the engine does serve models for has no account of the kind a model needs.
-    const barred = familyLabels(connected.filter((harness) => sources.some((source) => source?.credentialHarness === harness)),
-        snapshot, { catalogKnown }).join(' or ');
-    return `${joinLabels(familyLabels(connected, snapshot, { catalogKnown }))} can run agents; `
-        + `Ouroboros itself still needs a model. ${barred ? `No ${barred} account here is signed in through Claudexor, which a model needs. ` : ''}`
-        + `Connect ${serving}, add an API key, or choose a local model.`;
-}
+    (row) => typeof row?.harness === 'string' && Object.hasOwn(PROGRAM_TROUBLE, row.reason))
+    ? { programs: Object.keys(PROGRAM_TROUBLE).flatMap((reason) => body.programs.filter((row) => row.reason === reason)), canExclude: body.can_exclude === true } : {});
 
 /** Open provider/local/model draft shared by preview and final completion. */
 export function onboardingSettingsDraft({
@@ -256,11 +141,6 @@ export function ownChanges(draft, opened, starts) {
     return Object.fromEntries(Object.entries(draft).filter(([key]) => !left.includes(key)));
 }
 
-/** Settings' local-only Fallback (`initialState.localFallbackOnly`) reads as Main's local label, which is no saved chain:
- *  a draft names it untouched in `propose_models` until an edit types, picks, adds or removes a Fallback route (the roles
- *  editor's `route`). From then on its text is the owner's, that very label included; it is never told by the text. */
-export const keptLocalFallback = (state) => (state.localFallbackOnly === true ? ['OUROBOROS_MODEL_FALLBACKS'] : []);
-
 /** Accept an answer for the draft plus the proposals the wizard will actually take. If some differ, or the role tier
  *  map Start sends on those final routes (`tiersOf`: a kept old tier fills a role a proposal leaves serving itself)
  *  differs from the one asked with, ask once for the held draft, keeping the existing preview generation check and
@@ -272,16 +152,6 @@ export function heldModelPreview(request, answer, held, mayPropose, kept, tiersO
     return Object.entries(final).some(([key, value]) => value !== (key in proposed ? proposed[key] : request[key]))
         || tierMapKey(next[MODEL_PROCESSING_PREFERENCES_KEY]) !== tierMapKey(request[MODEL_PROCESSING_PREFERENCES_KEY])
         ? { ...next, propose_models: kept } : null;
-}
-
-/** While it is kept, the Fallback shown is what the server reads from the choice (server_runtime.local_fallback_only):
- *  Main's local label while the Fallback lane runs local (`localOn`), the saved blank once it does not, never a key's
- *  default. `adopt(patch)` puts a changed one into the shown roles editor. */
-export function followKeptFallback(state, localOn, adopt) {
-    if (state.localFallbackOnly !== true) return;
-    const main = String(state.mainModel || '').trim();
-    const value = main && localOn ? (main.endsWith(' (local)') ? main : `${main} (local)`) : '';
-    if (value !== state.fallbackModel) adopt({ OUROBOROS_MODEL_FALLBACKS: (state.fallbackModel = value) });
 }
 
 export const UNCONFIRMED_COMPLETION_TEXT =
@@ -426,14 +296,13 @@ export async function readCompletionAttempt(attemptId, fetchImpl = fetch) {
 }
 
 export function completionFailureNotice(error) {
-    // What the wizard SHOWS when completion did not succeed, and whether the finish-without-agent-defaults escape is
-    // genuinely on offer. A typed refusal (engine unreachable, no seat satisfying a live model id, an install that
-    // stopped being first-run) carries its own sentence in `detail`, and collapsing it into one generic "failed to
-    // save" would leave the owner with a wizard that will not finish and no way to know why.
+    // What the wizard SHOWS when completion did not succeed. A typed refusal (engine unreachable, no seat satisfying a
+    // live model id, an install that stopped being first-run) carries its own sentence in `detail`, and collapsing it
+    // into one generic "failed to save" would leave the owner with a wizard that will not finish and no way to know why.
     //
-    // `saved` is read HONESTLY: a refusal persisted nothing and a post-commit failure did persist, so the escape hatch
-    // is offered only when nothing is on disk. `saved === null` is the third state (503 `settings_save_timeout`, or an
-    // answer that never arrived or was not the endpoint's): the wizard offers "Check status" there rather than a retry — a second write over an unknown first is what it forbids.
+    // `saved` is read HONESTLY: a refusal persisted nothing and a post-commit failure did persist. `saved === null` is
+    // the third state (503 `settings_save_timeout`, or an answer that never arrived or was not the endpoint's): the wizard
+    // offers "Check status" there rather than a retry — a second write over an unknown first is what it forbids.
     const message = String(error?.message || error || tx('Failed to save onboarding settings.'));
     const detail = String(error?.detail || '').trim();
     const saved = error?.saved === null ? null : Boolean(error?.saved);
@@ -449,56 +318,9 @@ export function completionFailureNotice(error) {
         code: String(error?.code || ''),
         saved,
         saveUnknown: saved === null,
-        canSkip: Boolean(error?.canSkip) && saved === false,
         text: saidMetaParts(parts, ' — '),
         authored: parts.filter((part) => typeof part === 'string' || part.raw).length < 2,  // the server's sentence alone
     };
-}
-
-export function agentsOutcomeText(connected = [], {
-    accountsKnown = true,
-    accountsUnsupported = false,
-    recovering = false,
-    catalogKnown = false,
-    suggested = connected,
-    snapshot,
-    models = connected,
-} = {}) {
-    // What the owner is told BEFORE finishing: the preview proposes the rows before Start, and Start saves the
-    // list as shown, an emptied one included (`keeps_posted`), so no addition is promised for later. A program not
-    // `suggested` has no rows there to check; the row beneath the card says why (`programRowsHtml`).
-    if (accountsUnsupported) {
-        return 'Subscriptions can’t be connected until a newer Claudexor runs. Your draft is kept; '
-            + 'configure API access to continue.';
-    }
-    // The note above says that the engine recovers, the reason beside Continue what to do meanwhile.
-    if (!accountsKnown && recovering) return 'Your draft is kept.';
-    // Any other gap has its one sentence in that note; with nothing connected the rows and that reason say what to do.
-    if (!accountsKnown || !connected.length) return '';
-    const labels = joinLabels(familyLabels(connected, snapshot, { catalogKnown }));
-    const reviewerHarnesses = suggested.filter(
-        (harness) => REVIEW_CAPABLE_AGENT_HARNESSES.has(harness),
-    );
-    const taskOnlyHarnesses = suggested.filter(
-        (harness) => !REVIEW_CAPABLE_AGENT_HARNESSES.has(harness),
-    );
-    const clauses = [`Signed in to ${labels}.${suggested.length
-        ? ' Check the suggestions under Models → Available subagents. Start saves the list you leave there.' : ''}`];
-    if (reviewerHarnesses.length) {
-        const reviewerLabels = familyLabels(reviewerHarnesses, snapshot, { catalogKnown });
-        clauses.push(`${joinLabels(reviewerLabels)} can `
-            + 'also move commit, plan, skill and result review.');
-    }
-    if (taskOnlyHarnesses.length) {
-        const taskOnlyLabels = familyLabels(taskOnlyHarnesses, snapshot, { catalogKnown });
-        clauses.push(`${joinLabels(taskOnlyLabels)} `
-            + `${taskOnlyHarnesses.length === 1 ? 'is task-only and does' : 'are task-only and do'} `
-            + 'not change reviewer routes.');
-    }
-    // What Main still needs is said once, beside Continue, and only while it is true (`mainSourceReason`).
-    if (models.includes('codex')) clauses.push('Codex can also supply your model roles without an API key.');
-    clauses.push(SIGN_IN_SCOPE_NOTE);
-    return clauses.join(' ');
 }
 
 export function familyStatusText(snapshot, harness, { accountsKnown = true, accountsUnsupported = false } = {}) {
@@ -531,36 +353,61 @@ export function subagentPreviewStatusSignature(view, snapshot, subscriptions) {
 // View.
 // ---------------------------------------------------------------------------
 
-export function familyRowHtml(family, { status, connected = false, connectable = true, program = '', missing = null, profile = '', choices = null, picked = '', newAccount = false, models = false }) {
-    // Equivalent rows (docs/DESIGN.md §6): only status text and action differ; a missing program is said and its press installs it first.
-    // `choices` is the explicit pick of an existing saved account (§7): no profile is guessed onto the one press, a switched-off account,
-    // or one Google refuses where it runs (`away`, said beside its name, #793), is listed as a disabled option — never used or
-    // re-enabled — and an empty choice cannot act; `newAccount` is the row's one press that starts a NEW unnamed sign-in instead.
-    // A fresh row starts on the placeholder, never on the first option.
-    const absent = Boolean(missing) && !connected;
-    const said = absent ? { tone: 'muted', text: 'Not installed where Claudexor runs' } : status;
-    const action = connected || newAccount ? 'Add another' : absent ? (missing.installable ? 'Install & connect' : '') : 'Connect';
-    const pick = choices?.some((choice) => choice.id === picked && !choice.disabled) ? picked : '';
-    const accountSelect = choices?.length ? `<select class="ui-control agent-account-choice" data-agent-account aria-label="Account">`
-        + `${pick ? '' : '<option value="" disabled selected>Account…</option>'}`
-        + `${choices.map((choice) => `<option value="${escapeHtml(choice.id)}"${choice.disabled ? ' disabled' : ''}${choice.id === pick ? ' selected' : ''}${choice.away ? '' : ' data-i18n-authored'}>${escapeHtml(choice.away ? fmt('{account} · unavailable in this location', { account: choice.id }) : choice.id)}</option>`).join('')}</select>` : '';
-    return `
-        <div class="agent-family-row" data-agent-family="${escapeHtml(family.harness)}">
-            <span class="agent-family-identity">
-                <span class="agent-family-heading">
-                ${harnessIdentityMarkup(family.harness, { label: family.label, className: 'agent-family-name' })}
-                <span class="agent-family-purpose">${family.harness === 'codex' ? 'Models + agents · Recommended' : models ? 'Models + agents' : 'Agents'}</span>
-                </span>
-                <span class="agent-family-status" data-tone="${escapeHtml(said.tone)}">${escapeHtml(said.text)}</span>
-                ${program}
-            </span>
-            ${connectable && action ? `${accountSelect}<button type="button" class="btn btn-default"${accountSelect && !pick && !newAccount ? ' disabled' : ''} data-agent-connect="${escapeHtml(family.harness)}"${newAccount ? ' data-agent-new' : ''}${!connected && profile ? ` data-agent-profile="${escapeHtml(profile)}"` : ''}>
-                ${escapeHtml(action)}
-            </button>` : ''}
-        </div>
-    `;
+/** What stands at the end of a row that is ready: the tick and its word. */
+export const readyHtml = (words) => `<span class="signin-ready"><i>${controlIcon('check', 13)}</i><span>${words}</span></span>`;
+
+/**
+ * How a press signs a family in, from the roster as it was last read: `profile` names the one saved account a single press
+ * may use, `choices` the accounts the person has to pick between (`picked`: the pick that stands), `newAccount` that none of
+ * them can be used, so the press starts a new one; `installs`: it installs the missing program first; `withheld`: no press.
+ *
+ * The one press may carry a named profile only from a CURRENT roster read, and only for a single account the owner has not
+ * switched off and Google does not refuse where it runs (#793): a remembered row is no one's choice, and a disabled account
+ * is never silently signed back in (docs/DESIGN.md §7). The shortcut is natural only on a fresh row: a pick this roster no
+ * longer offers must not turn the sole survivor into the press's silent profile. The press is withheld for an absent program
+ * the engine cannot install, and while it is missing beside saved accounts with no single usable one: a Connect there would
+ * start an unnamed second account.
+ */
+export function familyPress(snapshot, harness, { accountsKnown = true, missing = null, remembered = '', connected = false } = {}) {
+    const own = accountRows(snapshot).filter((row) => row.harness === harness);
+    const sole = own.length === 1 ? String(own[0].profile_id || '') : '';
+    const profile = accountsKnown && own.length === 1 && own[0].enabled !== false && !own[0].location_refusal
+        && (!remembered || remembered === sole) ? sole : '';
+    const installs = Boolean(missing) && !connected && accountsKnown && own.length <= 1 && (own.length === 0 || Boolean(profile));
+    // Every saved account is named, the switched-off and refused ones among them as disabled options.
+    const choices = accountsKnown && !connected && !profile && own.length && !missing
+        ? own.map((candidate) => ({ id: String(candidate.profile_id || ''), away: Boolean(candidate.location_refusal),
+            disabled: candidate.enabled === false || Boolean(candidate.location_refusal) })).filter((choice) => choice.id) : null;
+    return { own, profile, installs, choices,
+        picked: choices?.some((choice) => choice.id === remembered && !choice.disabled) ? remembered : '',
+        newAccount: Boolean(choices) && !choices.some((choice) => !choice.disabled),
+        withheld: Boolean(missing) && (!missing.installable || (!connected && !installs && own.length > 0)) };
 }
 
+const accountWords = (choice) => (choice.away ? fmt('{account} · unavailable in this location', { account: choice.id }) : choice.id);
+
+/** One helper: its name in words, what it does and what is wrong, and at the end its state or its one press. */
+function familyRowHtml({ harness, label, status, connected, press, waits = '', busy = false, unsupported = false, program = '', here = true, trouble = '' }) {
+    const { choices, picked, newAccount, installs, profile, own } = press;
+    const action = newAccount ? 'Add another' : installs ? 'Install & connect' : 'Connect';
+    const work = REVIEW_CAPABLE_AGENT_HARNESSES.has(harness) ? 'Does tasks and checks the work' : 'Does tasks';
+    // The row says a state only where there is something to know: an account that needs attention, a program not here yet.
+    const fact = !connected && installs ? (here ? 'Not on this computer yet' : 'Not on this server yet')
+        : unsupported || (own.length && (!connected || status.tone !== 'ok')) ? status.text : '';
+    const accounts = choices?.length ? `<select class="ui-control agent-account-choice" data-agent-account aria-label="Account">`
+        + `${picked ? '' : '<option value="" disabled selected>Account…</option>'}`
+        + `${choices.map((choice) => `<option value="${escapeHtml(choice.id)}"${choice.disabled ? ' disabled' : ''}${choice.id === picked ? ' selected' : ''}${choice.away ? '' : ' data-i18n-authored'}>${escapeHtml(accountWords(choice))}</option>`).join('')}</select>` : '';
+    const end = waits ? `<button type="button" class="btn btn-ghost" data-agent-cancel${busy ? ' disabled' : ''}>Cancel</button>`
+        : connected ? (trouble ? `<span class="signin-ready" data-tone="muted">${trouble}</span>` : readyHtml('Signed in'))
+            : !unsupported && !press.withheld ? `${accounts}<button type="button" class="btn btn-default"${accounts && !picked && !newAccount ? ' disabled' : ''} data-agent-connect="${escapeHtml(harness)}"${newAccount ? ' data-agent-new' : ''}${profile ? ` data-agent-profile="${escapeHtml(profile)}"` : ''}>${escapeHtml(action)}</button>` : '';
+    return `<div class="sheet-row agent-family-row" data-agent-family="${escapeHtml(harness)}"${accounts ? ' data-choice' : ''}>
+        <span class="signin-words"><b class="agent-family-name" data-i18n-skip>${escapeHtml(label)}</b>
+        ${waits ? waitHtml(waits) : `<small class="agent-family-status" data-tone="${escapeHtml(fact ? status.tone : 'muted')}" data-i18n-fmt>${escapeHtml(saidMetaParts([work, fact]))}</small>`}${program}</span>${end}</div>`;
+}
+
+/** The helpers' rows. `omit`: the family that thinks, which stands above them; `nameOf(harness, label)`: its name in setup;
+ *  `waiting`: the sign-in under way, `{ harness, words, busy }`; `here`: the page and the host are one computer;
+ *  `trouble(harness)`: why a signed-in one is no helper now, in place of the tick. */
 export function familyListHtml(snapshot, {
     accountsKnown = true,
     accountsUnsupported = false,
@@ -569,69 +416,26 @@ export function familyListHtml(snapshot, {
     programMissing = () => null,
     others = '',  // the engine's other programs it lacks, each installed by its own press (model_program.js `others`)
     chosen = {},  // the account each family's row is standing on (§7), so a rebuild re-renders the same pick
-    modelFamilies = [],  // families whose accounts the engine declares a model source for (the catalog's sources)
+    omit = '', nameOf = (_harness, label) => label, waiting = null, here = true, trouble = () => '',
 } = {}) {
-    const connected = new Set(accountsKnown ? connectedHarnesses(snapshot) : []);
-    return AGENT_FAMILIES.map((family) => {
-        const own = accountRows(snapshot).filter((row) => row.harness === family.harness), missing = programMissing(family.harness);
-        const connectedFamily = connected.has(family.harness);
-        // The one press may carry a named profile only from a CURRENT roster read, and only for a
-        // single account the owner has not switched off and Google does not refuse where it runs (#793):
-        // a remembered row is no one's choice, and a disabled account is installed for, never silently
-        // signed back in (§7). Elsewhere the saved accounts become an explicit choice; a missing program
-        // installs from the row's press only where that single usable account (or a read empty) leaves
-        // nothing to choose between.
-        // The shortcut is NATURAL only on a fresh row: an answer the owner gave that this roster no
-        // longer offers must not turn the sole survivor into the press's silent profile — the survivor
-        // renders as that explicit choice (placeholder until the owner names it), never as a substitute.
-        const remembered = String(chosen?.[family.harness] || '');
-        const sole = own.length === 1 ? String(own[0].profile_id || '') : '';
-        const profile = accountsKnown && own.length === 1 && own[0].enabled !== false && !own[0].location_refusal
-            && (!remembered || remembered === sole) ? sole : '';
-        const row = Boolean(missing) && !connectedFamily && accountsKnown && own.length <= 1 && (own.length === 0 || profile);
-        // The picker names every saved account, the switched-off and refused ones among them as disabled options (§7).
-        const choices = accountsKnown && !connectedFamily && !profile && own.length && !missing
-            ? own.map((candidate) => ({ id: String(candidate.profile_id || ''), away: Boolean(candidate.location_refusal),
-                disabled: candidate.enabled === false || Boolean(candidate.location_refusal) })).filter((choice) => choice.id) : null;
-        // A remembered pick survives only while the CURRENT roster still offers it ENABLED — never a removed or switched-off stand-in.
-        const picked = choices?.some((choice) => choice.id === chosen?.[family.harness] && !choice.disabled)
-            ? chosen[family.harness] : '';
-        // Nothing usable left to choose with the program installed: the ordinary Add another is the separate step to a NEW account (§7).
-        const newAccount = Boolean(choices) && !choices.some((choice) => !choice.disabled);
-        // The press is withheld for an absent program the engine cannot install, and while the program is missing
-        // with saved accounts but no single usable default: the line installs only, and a Connect there would
-        // start an unnamed second account (§7). A connected family keeps its Add another — its sign-in proved the program runs.
-        const pressable = !accountsUnsupported && !(missing && !missing.installable)
-            && !(Boolean(missing) && !connectedFamily && !row && own.length > 0);
-        return familyRowHtml({ ...family, label: familyLabel(family.harness, snapshot, { catalogKnown }) }, { connectable: pressable,
-            status: familyStatusText(snapshot, family.harness, { accountsKnown, accountsUnsupported }), connected: connectedFamily,
-            program: programLine(family.harness, { install: Boolean(missing) && !row }),
-            missing: row ? missing : null, profile, choices, picked, newAccount, models: modelFamilies.includes(family.harness),
-        });
+    const signedIn = new Set(accountsKnown ? connectedHarnesses(snapshot) : []);
+    return AGENT_FAMILIES.filter(({ harness }) => harness !== omit).map(({ harness }) => {
+        const missing = programMissing(harness), connected = signedIn.has(harness);
+        const press = familyPress(snapshot, harness, { accountsKnown, missing, connected, remembered: String(chosen?.[harness] || '') });
+        return familyRowHtml({ harness, connected, press, here, trouble: trouble(harness), unsupported: accountsUnsupported,
+            label: nameOf(harness, familyLabel(harness, snapshot, { catalogKnown })),
+            status: familyStatusText(snapshot, harness, { accountsKnown, accountsUnsupported }),
+            waits: waiting?.harness === harness ? waiting.words : '', busy: Boolean(waiting?.busy),
+            program: programLine(harness, { install: Boolean(missing) && !press.installs }) });
     }).join('') + others;
-}
-
-export function agentsStepHtml() {
-    // The static skeleton. Everything that moves (family rows, the service note, the outcome
-    // sentence) is patched in place afterwards, so a status tick never rebuilds the login card.
-    return `
-        <div class="panel-card" id="agents-accounts">
-            <h3>Subscriptions</h3>
-            <div id="agents-status-row" class="wizard-access-row" hidden>
-                <div id="agents-status-note" class="wizard-inline-note agent-service-note"></div>
-                <button id="agents-retry" class="btn btn-default" type="button" hidden>Try again</button>
-            </div>
-            <div id="agents-family-list" class="agent-family-list"></div>
-            <div class="wizard-inline-note agent-limits-note">Subscription limits still apply. This connection does not enable paid credits or change your provider's spending limits.</div>
-            <div id="agents-login-host"></div>
-            <div id="agents-outcome" class="agent-outcome"></div>
-        </div>
-    `;
 }
 
 // ---------------------------------------------------------------------------
 // The controller.
 // ---------------------------------------------------------------------------
+
+/** Nothing left out: where every new way to think begins. */
+export const WITH_HELPERS = Object.freeze({ skip: false, leftOut: Object.freeze([]) });
 
 /**
  * @param {object} options
@@ -639,15 +443,14 @@ export function agentsStepHtml() {
  * @param {object}   [options.store]      the shared Claudexor status store
  * @param {Function} [options.fetchImpl]  transport for the login card
  * @param {Function} [options.isVisible]  is the Agents step on screen right now
+ * @param {Function} [options.held]  is a save of this draft under way
  * @param {Function} [options.onChange]   called with the connected harness list and, of it, the families a model can use
  * @param {Function} [options.previewPayload] current open provider/local draft
  * @param {Function} [options.previewTransport] injectable preview request
  * @param {Function} [options.heldPreview] (request, answer) → the request to ask instead for roster and limits, or null
- * @param {Function} [options.onIncluded] called with `{ skipPresets, leftOut }` before the list is made anew for them
- * @param {Function} [options.onRetry] the one press that reads accounts, models and the preview again
- * @param {Function} [options.setup]   `{ byHand, busy, saving, access }`: can the owner choose models, are presses held,
- *   is Start saving, can setup run without a subscription (null: no key or local model, false: a key refused or not answered yet)
- * @param {Function} [options.onSubagentsChange] receives the editable canonical list
+ * @param {Function} [options.loginView]  (active, facts) → the sign-in as this host draws it, '' for the ordinary card
+ * @param {Function} [options.onLogin]    called when the sign-in took another state, or its card is gone
+ * @param {Function} [options.nameOf]     (harness, the engine's name) → the family's name on this page
  * @param {object}   [options.setupContract] provider names and native session account scope
  * @returns {object} controller
  */
@@ -656,42 +459,38 @@ export function createAgentsStep({
     store = claudexorStatus,
     fetchImpl = null,
     isVisible = () => true,
+    held = () => false,
     onChange = () => {},
     previewPayload = () => ({}),
     previewTransport = (payload) => apiClient.previewOnboardingSubagents(payload),
-    heldPreview = () => null, onIncluded = () => {}, onRetry = () => {}, setup = () => ({ byHand: true, busy: false }),
-    onSubagentsChange = () => {}, readApiCatalog, apiCatalogAllowed, supportsScopes,
+    heldPreview = () => null,
     setupContract = {},
     onSetupPreview = () => {},
     onPreviewStatus = () => {},
     onStatus = () => {},
     maintenanceApi = apiClient,
+    loginView = () => '', onLogin = () => {}, nameOf = (_harness, label) => label, here = () => true, omit = () => '',
+    loginWords = () => '',
 } = {}) {
     const getDoc = typeof doc === 'function' ? doc : () => doc;
     const state = {
         connected: [],
-        subscriptions: [],  // an unanswered poll does not cancel an earlier request to check subscriptions
+        subscriptions: [],  // of them, those that can give a helper; an unanswered poll does not cancel an earlier request to check
         models: [],
-        skipPresets: false,
-        leftOut: [],  // the programs the owner goes on without, kept while one is signed out
-        named: null,  // the last refusal that named programs, from the preview or from Start, until either answers otherwise
-        startRefused: false,  // Start refused the agent defaults, and no preview has answered since
-        rebuild: false,  // the owner changed what setup includes, and the list does not show it yet
-        ownList: null,  // an edited list before that change and after it, and the programs that lost their reviewers in it
-        generated: false,  // the list shown came from agent defaults, not from what is saved
+        without: WITH_HELPERS,  // the programs setup goes on without, `leftOut`; `skip`: the host is told all of them. Nobody else holds it
+        refused: null,  // the last refusal about helpers, of the preview or of Start, until a preview answers otherwise
         disposed: false,
         unsubscribe: null,
         pageHideBound: null,
         pageHideTarget: null,
         listHtml: null,
-        previewGeneration: 0,
         accountChoice: {},
         previewAppliedSignature: '',
         previewPending: false,
-        previewRetryAfter: null,
         previewFailure: null,
         previewStatusSignature: '',
-        modelFamilies: [],
+        loginSaid: '',
+        leaving: null,  // the sign-in that was given up: it ends once its start has answered
     };
 
     function el(id) {
@@ -713,11 +512,12 @@ export function createAgentsStep({
             mode: LOGIN_CARD_FULL,
             doc: getDoc,
             ...(fetchImpl ? { fetchImpl } : {}),
+            cardHtml: drawLogin,
             ...programs.loginHooks(),
             // The rows' own decision (§7), honoured inside the card too — an open name face's submit included.
             signInWithheld: (harness) => {
                 const missing = programs.missing(harness);
-                const family = familyLabel(harness, store.snapshot || {}, { catalogKnown: Boolean(store.catalogKnown) });
+                const family = named(harness);
                 if (missing && !missing.installable) {
                     return fmt('{family} is not installed where Claudexor runs and cannot be installed here.', { family });
                 }
@@ -731,14 +531,34 @@ export function createAgentsStep({
                 return '';
             },
             refuseDisabled: true,
-            // Another sign-in the card found running answers later (#5499): revealed once above the pinned footer
-            // (the page's scroll padding), unless the page has moved meanwhile.
-            reveal: () => {
-                const win = getDoc()?.defaultView;
-                const top = win?.scrollY;
-                return (node) => { if (win && win.scrollY === top) node?.scrollIntoView?.({ block: 'nearest' }); };
-            },
-            onSettled: () => { void programs.read(); paint(); },
+            onSettled: () => { void programs.read(); paint(); noticeLogin(); },
+        });
+    }
+
+    const named = (harness) => nameOf(harness, familyLabel(harness, store.snapshot || {}, { catalogKnown: Boolean(store.catalogKnown) }));
+
+    // The host's own drawing, else the ordinary card with the family named in this page's words and without a mark.
+    function drawLogin(active, now, facts) {
+        noticeLogin();
+        const shown = { ...active, familyLabel: named(active.harness) };
+        return loginView(shown, { ...facts, now, name: shown.familyLabel })
+            || loginCardHtml(shown, now, { ...facts, heading: (_harness, { label, profile }) => escapeHtml(profile ? `${label} (${profile})` : label) });
+    }
+
+    // The card repaints by itself on every poll; the rows and the page hear only of another state. After the paint under way.
+    function noticeLogin() {
+        void Promise.resolve().then(() => {
+            if (state.disposed) return;
+            const active = login?.active, job = jobStateSummary(active?.envelope);
+            const said = active ? JSON.stringify([active.harness, active.jobId, job.state, job.phase, active.verdict?.kind, active.error, active.opened,
+                active.confirming, active.preparingRuntime, active.closing, active.switching, Boolean(active.needsProfile), loginWords(active, named(active.harness), store.snapshot)]) : '';
+            if (said === state.loginSaid) return;
+            state.loginSaid = said;
+            paint();
+            onLogin();
+            // Pressed from its row, it may open below what is seen: each new state is brought into view once.
+            const host = el('agents-login-host');
+            if (active && el('agents-family-list')?.contains?.(host)) host.firstElementChild?.scrollIntoView?.({ block: 'nearest' });
         });
     }
 
@@ -751,158 +571,109 @@ export function createAgentsStep({
         doc: getDoc,
         win: () => getDoc()?.defaultView,
         store,
-        onChange: onSubagentsChange,
-        readApiCatalog, apiCatalogAllowed, supportsScopes,
         baseline: 'generated', nativeSessionAccountScope: setupContract.nativeSessionAccountScope,
     });
 
-    // A draft goes with the read of the saved agents it descends from: the server refuses once those moved.
+    // A list Start sends goes with the read of the saved agents it descends from: the server refuses once those moved.
     const assignmentGuard = () => (subagents.assignmentsRead ? { assignments_if_unchanged: subagents.assignmentsRead } : {});
 
-    const declaration = () => subscriptionDeclaration({ connected: state.subscriptions, skipPresets: state.skipPresets, leftOut: state.leftOut });
-    const failedPrograms = () => (state.skipPresets ? []
-        : (state.named?.programs || []).filter((row) => !state.leftOut.includes(row.harness)));
-    const labelsOf = (harnesses) => familyLabels(harnesses, store.snapshot, { catalogKnown: Boolean(store.catalogKnown) }).join(', ');
-    // With the access setup had then: the server judged for that one whether it can go on without the programs named.
-    const nameRefusal = (failure) => { state.named = failure.programs ? { ...failure, access: setup().access } : null; };
+    const declaration = () => subscriptionDeclaration({ connected: state.subscriptions, skipPresets: state.without.skip, leftOut: state.without.skip ? [] : state.without.leftOut });
+    const failedPrograms = () => (state.without.skip ? [] : (state.refused?.programs || []).filter((row) => !state.without.leftOut.includes(row.harness)));
+    /** Whether `harness`, signed in, gives a helper as far as is known: it is not left out, and no refusal names it. */
+    const helps = (harness) => !state.without.skip && !state.without.leftOut.includes(harness) && !failedPrograms().some((row) => row.harness === harness);
 
-    // The list as the owner edited it; '' while it is untouched, for the server then makes it anew and is never sent it.
-    const editedList = () => (subagents.dirty || subagents.allowEmptyReviewPool ? JSON.stringify(subagents.setting) : '');
-
-    // Whether it is still as the last change of `include` left it. Setup chose its reviewers then, so like a generated
-    // list it is made anew for every later draft, from what the owner had written, until the owner edits it.
-    const recovered = () => Boolean(state.ownList) && state.ownList.shown === editedList();
-
-    // A roster sent goes with its confirmed empty pool, as Start sends it: the preview then picks no reviewer for it.
-    function previewRequest() {
-        return {
-            ...(previewPayload() || {}),
-            ...(editedList() ? { OUROBOROS_SUBAGENTS: recovered() ? state.ownList.before : subagents.setting, ...assignmentGuard(),
-                ...(subagents.allowEmptyReviewPool ? { [ALLOW_EMPTY_REVIEW_POOL]: true } : {}) } : {}),
-            ...declaration(),
-        };
+    /** What going on without the refused programs is, `{ names, change }`; null where the host offers none. By name while
+     *  another program still gives a helper, else all that are signed in; Main's own plan is one of them only if it is
+     *  refused itself or is alone. */
+    function wayOn(programs) {
+        const { canExclude, canSkip } = state.refused, named = programs.map((row) => row.harness);
+        if (named.length && canExclude && state.subscriptions.some(helps)) return { names: named, change: { leftOut: [...state.without.leftOut, ...named] } };
+        const rest = state.subscriptions.filter((harness) => !named.includes(harness)), others = rest.filter((harness) => harness !== omit());
+        const names = [...named, ...(named.length || others.length ? others : rest)];
+        return canSkip && names.length ? { names, change: { skip: true, leftOut: names } } : null;
     }
+
+    /** The one change of what setup goes on without, `{ skip, leftOut }`: the list is asked for anew at once, nothing is saved. */
+    function setWithout(change = {}) {
+        state.without = { ...state.without, ...change };
+        paint();
+        return refreshSubagentsPreview({ force: true });
+    }
+
+    // The list itself is never sent here: setup has no editor of it, so the server makes it anew for every draft.
+    const previewRequest = () => ({ ...(previewPayload() || {}), ...declaration() });
 
     function currentPreviewSignature() {
         return JSON.stringify(previewRequest());
     }
 
-    function previewMoved() {
-        paintPrograms();
-        onPreviewStatus();
-    }
-
-    /** The one change of what setup includes: the list follows at once, an edited one too, and nothing is saved. */
-    function include(change) {
-        Object.assign(state, change, { rebuild: true });
-        onIncluded({ skipPresets: state.skipPresets, leftOut: [...state.leftOut] });
-        paint();
-        return refreshSubagentsPreview({ force: true });
-    }
-
-    // A remount or second press can ask for the same draft while it is being read. A status
-    // change supersedes the read. Navigation then follows the new answer, never a stale refusal.
-    let latest;
+    const refuse = (failure) => { state.refused = failure.programs || failure.canSkip ? failure : null; };
+    let latest = null;  // the newest read, `{ signature, status, answer }`; null once the draft moved from under it
+    /** Ask for this draft's list. A press for the draft that is being read joins that read, unless the accounts moved since. */
     function refreshSubagentsPreview({ force = false } = {}) {
-        if (state.disposed || setup().saving) return Promise.resolve(false);
-        const payload = previewRequest();
-        const signature = JSON.stringify(payload);
-        if (state.previewPending && latest?.signature === signature && latest.status === state.previewStatusSignature) return latest.answer;
-        if (!force && !state.rebuild && !state.previewFailure && !state.startRefused && subagents.loaded
-                && signature === state.previewAppliedSignature) return Promise.resolve(true);
-        const request = { signature, status: state.previewStatusSignature };
-        latest = request;
-        request.answer = readPreview(payload, request);
-        return request.answer;
+        if (state.disposed) return Promise.resolve(false);
+        const payload = previewRequest(), signature = JSON.stringify(payload), status = state.previewStatusSignature;
+        if (state.previewPending && latest.signature === signature && latest.status === status) return latest.answer;
+        if (!force && signature === state.previewAppliedSignature && subagents.loaded) return Promise.resolve(true);
+        const request = latest = { signature, status };
+        return request.answer = readPreview(payload, request);
     }
 
     async function readPreview(payload, request) {
-        const edited = editedList();
-        const newer = () => !state.disposed && latest && latest !== request ? latest.answer : false;
-        state.previewPending = true;
-        state.previewRetryAfter = null;
-        state.previewFailure = null;
-        const generation = ++state.previewGeneration;
+        const stale = () => state.disposed || latest !== request;
+        const newer = () => (!state.disposed && latest ? latest.answer : false);  // whoever waited hears of the newer draft
+        Object.assign(state, { previewPending: true, previewFailure: null });
         subagents.previewStarted();
-        previewMoved();
+        onPreviewStatus();
         try {
             let response = await previewTransport(payload);
-            if (state.disposed || generation !== state.previewGeneration) return newer();
-            // A different compiled draft supplies proposals only. Ask once for the held draft, keeping the same
-            // generation, and adopt the original proposals only together with a roster and limits for that draft.
+            if (stale()) return newer();
+            // A different compiled draft supplies proposals only. Ask once for the held draft within the same read,
+            // and adopt the original proposals only together with a roster and limits for that draft.
             const held = heldPreview(payload, response);
             if (held) {
                 const final = await previewTransport(held);
-                if (state.disposed || generation !== state.previewGeneration) return newer();
+                if (stale()) return newer();
                 if (Object.entries(final.model_settings || {}).some(([key, value]) => key in held && held[key] !== value)) {
                     throw new Error(tx('Setup suggestions no longer match the models shown. Try again.'));
                 }
                 response = { ...final, model_settings: response.model_settings };
             }
-            // A list edited while it was made anew is the owner's: that one is asked for.
-            const remade = state.rebuild || recovered();
-            if (remade && editedList() !== edited) {
-                latest = null;  // undo may send the very same bytes for a different edit
-                return refreshSubagentsPreview({ force: true });
-            }
-            Object.assign(state, { named: null, startRefused: false });
-            const result = remade && edited ? subagents.applyOwnerPreview(response)
-                : subagents.dirty ? { applied: true } : subagents.applyGeneratedPreview(response);
+            state.refused = null;
+            const result = subagents.applyGeneratedPreview(response);
             if (!result.applied) {
                 state.previewFailure = { detail: result.error || tx('Available subagents preview was not applied.') };
                 return false;
             }
-            if (!subagents.dirty) state.generated = response.source === 'onboarding_default';
-            // With everything included again the list is the owner's own, and no later draft changes it.
-            if (remade) Object.assign(state, { rebuild: false, ownList: edited && (state.skipPresets || state.leftOut.length)
-                ? { before: payload.OUROBOROS_SUBAGENTS, shown: editedList(), changes: removedMarks(payload.OUROBOROS_SUBAGENTS, subagents.setting) } : null });
-            state.previewAppliedSignature = request.signature;
-            onSubagentsChange(subagents.setting);
             onSetupPreview(response);
             state.previewAppliedSignature = currentPreviewSignature();
             return true;
         } catch (error) {
-            if (state.disposed) return false;
+            if (stale()) return newer();  // it refused a draft that is not this one any more
             const failure = { code: error?.body?.code || '', canSkip: Boolean(error?.body?.can_skip),
                 detail: String(error?.body?.detail || error?.message || error), ...namedPrograms(error?.body) };
-            // A refusal that settles after a model edit is dropped and the edited draft asked again, unless the engine did
-            // not answer: that one stands for the edited draft too (engineUnanswered), and nothing is asked on its account.
-            const standing = generation !== state.previewGeneration;
-            if (standing && (state.previewRetryAfter !== generation || !engineUnanswered(failure.code))) return newer();
-            if (standing) state.previewRetryAfter = null;
             state.previewFailure = failure;
-            nameRefusal(failure);
-            subagents.setPreviewFailure(failure.programs ? { message: programFailureWords(failure.programs, labelsOf) } : error);
-            if (standing) previewMoved();
+            refuse(failure);
+            subagents.setPreviewFailure(error);
             return false;
         } finally {
-            if (generation === state.previewGeneration) {
+            if (latest === request) {
                 state.previewPending = false;
-                if (!state.disposed) previewMoved();
-            } else if (!state.disposed && state.previewRetryAfter === generation) {
-                state.previewRetryAfter = null;
-                if (isVisible()) void refreshSubagentsPreview();
+                paint();
+                if (!state.disposed) onPreviewStatus();
             }
         }
     }
 
-    // An edited list can go straight to Start. Retire the outstanding read and any deferred retry,
-    // keeping the shown list and its signature for a refused save or a Check status read.
-    function retirePreview({ refresh = false } = {}) {
-        // Never adopt roster/limits calculated from the old draft. An edit while a preview was in flight asks once more
-        // when it settles, unless a newer preview, another kind of draft edit or an engine that did not answer stands.
-        if (!refresh) state.previewRetryAfter = null;
-        else if (state.previewPending) state.previewRetryAfter = state.previewGeneration;
-        state.previewGeneration += 1;
+    // Never adopt roster/limits calculated from the old draft; the next way forward asks for this one. An edit that left
+    // the draft as it was asked for, or as its answer completed it, retires nothing.
+    function invalidateGeneratedPreview() {
+        if ([latest?.signature, state.previewAppliedSignature].includes(currentPreviewSignature())) return;
         latest = null;
-        state.previewPending = false;
-    }
-
-    function invalidateGeneratedPreview(options) {
-        retirePreview(options);
         state.previewAppliedSignature = '';
+        state.previewPending = false;
         state.previewFailure = null;
-        previewMoved();
+        onPreviewStatus();
     }
 
     function ensureLogin() {
@@ -934,81 +705,58 @@ export function createAgentsStep({
                 programMissing: programs.missing,
                 others: programs.others({ waitSaid: recovering }),
                 chosen: state.accountChoice,
-                modelFamilies: state.modelFamilies,
+                omit: omit(), nameOf, here: here(), waiting: waitingRow(),
+                trouble: (harness) => (state.without.leftOut.includes(harness) ? 'Left out'
+                    : PROGRAM_TROUBLE[failedPrograms().find((row) => row.harness === harness)?.reason] || ''),
             });
             if (html !== state.listHtml) {
                 state.listHtml = html;
                 rebuildList(list, html);
             }
         }
+        // Before anybody has pressed anything a list that was not asked for yet is nothing to report.
         const noted = el('agents-status-row');
-        if (noted) noted.hidden = !unavailable;
+        const tell = unavailable && (recovering || unavailable.tone !== 'muted') ? unavailable : null;
+        if (noted) noted.hidden = !tell;
         const note = el('agents-status-note');
         if (note) {
-            note.textContent = unavailable ? unavailable.text : '';
-            if (unavailable) note.dataset.tone = unavailable.tone;
+            note.textContent = tell ? tell.text : '';
+            if (tell) note.dataset.tone = tell.tone;
         }
         const retry = el('agents-retry');
-        if (retry) retry.hidden = unsupported || !unavailable || unavailable.tone === 'muted';
-        paintPrograms();
+        if (retry) retry.hidden = unsupported || !tell || tell.tone === 'muted';
+        placeLogin();
         login?.render();
     }
 
-    // The rows of `programRowsHtml` on the step that is shown, and what the accounts card says of the same programs. A
-    // refusal stays in words while it is asked about again, and words that did not change are not written over themselves.
-    const painted = new WeakMap();
-    function paintPrograms() {
-        const failed = failedPrograms(), left = state.leftOut, without = state.skipPresets || left.length > 0, { byHand, busy, access } = setup();
-        const { detail = '', canExclude = false, access: judged = null } = (failed.length && state.named) || {};
-        // The server counts a key as the form spells it. With no other program included, one refused or gone carries nothing.
-        const goesOn = canExclude && (judged === null || (judged && access)
-            || state.subscriptions.some((harness) => !left.includes(harness) && !failed.some((row) => row.harness === harness)));
-        const set = (id, said, facts = {}) => {
-            const node = el(id);
-            if (node && painted.get(node) !== said) { painted.set(node, said); node.textContent = said; }
-            return node && Object.assign(node, facts);
-        };
-        const press = (id, said) => set(id, said, { hidden: !said, disabled: busy || state.previewPending });
-        set('agents-outcome', agentsOutcomeText(state.connected, {
-            accountsKnown: accountsKnown(), accountsUnsupported: Boolean(store.accountsUnsupported), recovering: Boolean(store.unavailableNote('accounts')?.recovering),
-            catalogKnown: Boolean(store.catalogKnown), snapshot: store.snapshot, models: state.models,
-            suggested: state.skipPresets || failed.length ? [] : state.subscriptions.filter((harness) => !left.includes(harness)),
-        }));
-        const focused = getDoc()?.activeElement;
-        const refusal = set('onboarding-programs-note', failed.length ? programFailureWords(failed, labelsOf, { alone: !canExclude && byHand }) : '');
-        set('onboarding-programs-raw', detail);
-        const kept = set('onboarding-left-out-note', without ? leftOutWords(left, labelsOf, { skipPresets: state.skipPresets,
-            ...(subagents.dirty && state.ownList?.changes) }) : '');
-        const presses = [press('onboarding-programs-retry', failed.length ? 'Try again' : ''),
-            press('onboarding-programs-skip', goesOn ? fmt('Continue without {names}', { names: labelsOf(failed.map((row) => row.harness)) }) : ''),
-            press('onboarding-left-out-undo', state.skipPresets ? 'Use agent defaults' : without ? fmt('Include {names}', { names: labelsOf(left) }) : '')];
-        for (const [id, shown] of [['onboarding-programs-row', failed.length > 0], ['onboarding-left-out-row', without]]) {
-            Object.assign(el(id) || {}, { hidden: !shown });
-        }
-        // A focused press that is gone or waits hands the focus to the words that stand there now.
-        if (focused && presses.includes(focused) && (focused.hidden || focused.disabled)) (failed.length ? refusal : kept)?.focus?.({ preventScroll: true });
+    // The row of a helper whose sign-in is under way says what it waits for and offers Cancel; what the person has to do
+    // stands right under it. A failure or a name to give is the card's own to say, and the row keeps its press.
+    function waitingRow() {
+        const active = login?.active;
+        if (!active || active.error || active.needsProfile || active.observed || (active.verdict && active.verdict.kind !== 'success')) return null;
+        const ending = active.closing || active === state.leaving;
+        return { harness: active.harness, words: ending ? fmt('Ending the sign-in') : loginWords(active, named(active.harness), store.snapshot), busy: ending };
+    }
+    function giveUp() {
+        const active = login?.active;
+        if (!active) return Promise.resolve('released');
+        state.leaving = active;
+        paint();
+        return login.close(active);
+    }
+    function placeLogin() {
+        const list = el('agents-family-list'), host = el('agents-login-host');
+        const row = list && login?.active && list.querySelector(`[data-agent-family="${login.active.harness}"]`);
+        if (row && host && row.nextElementSibling !== host) row.after?.(host);
     }
 
-    /** Bring a row into view after a press elsewhere, its words first for a keyboard or a screen reader. */
-    function reveal(id) {
-        const note = el(id);
-        note?.scrollIntoView?.({ block: 'nearest' });
-        note?.focus?.({ preventScroll: true });
-    }
-
-    /** The presses of the rows a step just drew. */
-    function bindPrograms() {
-        el('onboarding-programs-retry')?.addEventListener('click', () => onRetry());
-        el('onboarding-programs-skip')?.addEventListener('click', () => include({
-            leftOut: [...new Set([...state.leftOut, ...failedPrograms().map((one) => one.harness)])] }));
-        el('onboarding-left-out-undo')?.addEventListener('click', () => include(state.skipPresets ? { skipPresets: false } : { leftOut: [] }));
-        paintPrograms();
-    }
-
-    // A rebuild keeps the focused control of the same family (docs/DESIGN.md principle 6).
+    // A rebuild keeps the focused control of the same family (docs/DESIGN.md principle 6), and the sign-in under a row
+    // steps aside while the rows are replaced: a code being typed there stays.
     function rebuildList(list, html) {
         const active = getDoc()?.activeElement;
-        const control = list.contains(active) && ['data-agent-connect', 'data-program-action', 'data-agent-account'].find((name) => active.hasAttribute(name));
+        const host = el('agents-login-host'), within = Boolean(host && list.contains(host)), typing = within && host.contains(active);
+        if (within) list.after(host);
+        const control = list.contains(active) && ['data-agent-connect', 'data-agent-cancel', 'data-program-action', 'data-agent-account'].find((name) => active.hasAttribute(name));
         const home = control && active.closest('[data-program], [data-agent-family], [data-programs-unknown]');
         const where = home && ['program', 'agentFamily'].map((key) => home.dataset[key] && `[data-${key === 'program' ? 'program' : 'agent-family'}="${home.dataset[key]}"]`).find(Boolean);
         list.innerHTML = html;
@@ -1032,12 +780,19 @@ export function createAgentsStep({
             if (pick === '' && !button.hasAttribute('data-agent-new')) return;
             ensureLogin().start(button.getAttribute('data-agent-connect'), pick || button.dataset?.agentProfile || '');
         }));
+        list.querySelectorAll('[data-agent-cancel]').forEach((button) => button.addEventListener('click', () => { void giveUp(); }));
         programs.bind(list);
-        if (home) list.querySelector(control === 'data-agent-account' && where
+        placeLogin();
+        if (typing) active.focus?.({ preventScroll: true });
+        if (home && !typing) list.querySelector(control === 'data-agent-account' && where
             ? `${where} [data-agent-account]` : `${where || '[data-programs-unknown]'} [${control}="${active.getAttribute(control)}"]`)?.focus({ preventScroll: true });
     }
 
+    // While a save is out the draft it sent stands: what is read meanwhile is taken in once that save was refused.
+    let missed = null;
     function adopt(view) {
+        missed = null;
+        if (held()) { missed = view; return; }
         const read = view && view.reads && view.reads.accounts === 'ok';
         const next = read ? connectedHarnesses(store.snapshot) : [];
         if (read) state.subscriptions = presetHarnesses(store.snapshot, view.reads.catalog);
@@ -1082,19 +837,8 @@ export function createAgentsStep({
         programs.observe({ remount: true });
         paint();
         subagents.mount();
-        // The wizard's API keys are typed on the Accounts step, so the provider list is re-derived
-        // on every entry into a step that shows these rows — never at construction, when no key exists yet.
-        applySourceContext();
         refreshSubagentsPreview();
         store.refresh();
-    }
-
-    /** The roster editor offers the providers the current draft has keys for. */
-    function applySourceContext() {
-        subagents.setSourceContext({
-            settings: previewPayload() || {},
-            providerProfiles: setupContract.providerProfiles,
-        });
     }
 
     /**
@@ -1112,9 +856,14 @@ export function createAgentsStep({
 
     /** Resolve sign-in custody as far as the bounded completion window proves. */
     async function disposeForCompletion() {
+        // A start the host has not answered (its engine is still being installed) names no sign-in to stop yet. Setup, which
+        // is saved, does not wait for that; the cancel still goes out if the answer finds this page.
+        const unanswered = Boolean(login?.active?.preparingRuntime);
         // A known retained job cannot be improved by repeating cancel; only an unknown transport
         // result remains retryable. Local detach still makes no claim the daemon released custody.
-        let custody = await dispose();
+        const ending = dispose();
+        if (unanswered) return 'unknown';
+        let custody = await ending;
         for (let attempt = 0; custody === 'unknown' && attempt < LOGIN_RELEASE_RETRIES; attempt += 1) {
             await new Promise((resolve) => setTimeout(resolve, LOGIN_RELEASE_RETRY_MS));
             custody = await dispose();
@@ -1154,42 +903,44 @@ export function createAgentsStep({
         disposeForCompletion,
         detach,
         get connected() { return [...state.connected]; },
-        // The payload the family names are spoken from. The wizard's review step renders the SAME
-        // families one screen later, and without this it fell back to the bootstrap product names —
-        // so an engine rename showed up here and silently un-renamed itself in the summary.
+        // What the family names are spoken from: Review names the same families one screen later.
         get snapshot() { return store?.snapshot || null; },
         get catalogKnown() { return Boolean(store?.catalogKnown); },
         get accountsKnown() { return accountsKnown(); },
-        get recovering() { return Boolean(store.unavailableNote('accounts')?.recovering); },
+        get login() { return login?.active || null; },
+        /** How a press on one of the page's own buttons signs `harness` in (`familyPress`). */
+        pressOf: (harness) => familyPress(store.snapshot, harness, { accountsKnown: accountsKnown(), missing: programs.missing(harness) }),
+        /** Sign `harness` in: `profile` a saved account, '' a new one. */
+        signIn(harness, profile = '') { if (!state.disposed) return ensureLogin().start(harness, profile); return undefined; },
+        /** Give the running sign-in up: 'released' once it is proved stopped (the controller's own word). */
+        leaveLogin: giveUp,
+        repaintLogin: () => login?.render(),
         get reads() { return store.reads; },
         refreshStatus() { return store.refresh(); },
-        adoptCatalog: subagents.adoptCatalog, refreshCatalogs: subagents.refreshCatalogs,
-        // The declared sources also name which families serve model roles, for their rows.
-        adoptSources(data) {
-            state.modelFamilies = (data?.sourceDescriptors || data?.model_sources || []).map((source) => source.credentialHarness);
-            subagents.adoptSources(data);
+        get availableSubagents() { return subagents.setting; },
+        get assignmentGuard() { return assignmentGuard(); },  // Start sends it beside the draft
+        get without() { return state.without; },
+        setWithout, declaration,
+        helps,
+        /** The refusal about helpers that stands, `{ code, detail, programs, way }`: the programs it names that are not left
+         *  out yet, none where it names nobody, and the way on (`wayOn`). Null for none, or for one with neither. */
+        get refusal() {
+            const { refused, without } = state, programs = failedPrograms();
+            const way = refused && !without.skip && (programs.length || !refused.programs) ? wayOn(programs) : null;
+            return programs.length || way ? { code: refused.code, detail: refused.detail, programs, way } : null;
+        },
+        /** Start's refusal stands as that of a preview does; what was read under the save is taken in now. */
+        refusedAtStart(failure) {
+            if (missed) adopt(missed);
+            if (failure?.programs || failure?.canSkip) refuse(failure);
             paint();
         },
-        resetCatalogs() { subagents.resetCatalogs(); },
-        get availableSubagents() { return subagents.setting; },
-        get subagentsLoaded() { return subagents.loaded && !state.rebuild; },  // an old list is no count for a new choice
-        get seats() { return subagents.seats; },  // each reviewer's seat, from the editor's rows and its one preview
-        get assignmentGuard() { return assignmentGuard(); },  // Start sends it beside the draft
-        reloadSavedAgents() { state.ownList = null; subagents.discardDraft(); return refreshSubagentsPreview({ force: true }); },
-        get allowEmptyReviewPool() { return subagents.allowEmptyReviewPool; },
-        setProcessingPreference(value) { subagents.setProcessingPreference(value); },
-        /** Re-derive the provider list after the owner edits Accounts. */
-        setSourceContext(context) {
-            if (context) subagents.setSourceContext(context);
-            else applySourceContext();
-        },
-        /** Start names an untouched list of agent defaults with subscription agents: the server checks those once more. */
-        get generatedRoster() {
-            return state.generated && !editedList() && subagents.setting.items.some((row) => row.route.kind === ROUTE_KIND_AGENT_SESSION)
-                ? { generatedSubagents: true } : {};
+        /** The accounts were asked for and have not answered, or not yet. A stopped engine was asked nothing. */
+        get unchecked() {
+            const note = store.unavailableNote('accounts');
+            return store.reads.accounts === 'unread' || Boolean(note && (note.recovering || note.tone !== 'muted'));
         },
         get generatedPreviewReady() {
-            if (subagents.dirty && !recovered()) return !state.rebuild;
             try {
                 return subagents.loaded && !state.previewPending && !state.previewFailure
                     && state.previewAppliedSignature === currentPreviewSignature();
@@ -1199,44 +950,9 @@ export function createAgentsStep({
         },
         get previewPending() { return state.previewPending; },
         get previewError() { return state.previewFailure?.detail || ''; },
-        // For a line beside the buttons: the server's words as they came, or where the programs it names stand.
-        get previewSaid() { return failedPrograms().length ? CHOOSE_ABOVE : this.previewError && { raw: this.previewError }; },
+        get previewSaid() { return this.previewError && { raw: this.previewError }; },  // for a line that shows it as it came
         get previewFailure() { return state.previewFailure; },
-        get failedPrograms() { return failedPrograms(); },  // the rows name them, with the ways on
-        get startRefused() { return state.startRefused; },
-        retirePreview,
-        /** Start's own refusal of the agent defaults stands in the rows until a preview answers. A later Start that
-         *  saved, or may have, retires every earlier refusal: its ways on were about a list nobody had saved. */
-        noteStartRefusal(failure) {
-            retirePreview();  // Check status can also settle a save after a new read began.
-            state.startRefused = failure?.saved === false && Boolean(failure.canSkip);
-            if (state.startRefused) nameRefusal(failure);
-            else if (failure?.saved || failure?.saved === null) Object.assign(state, { named: null, previewFailure: null });
-            paintPrograms();
-            return state.startRefused && failedPrograms().length > 0;  // the rows name what to choose about
-        },
-        bindPrograms, paintPrograms,  // again when what `setup` answers moved
-        /** A finished access edit: what a refusal offers is asked for anew when setup gained or lost an access of its own,
-         *  and not of a form that Accounts itself still holds. */
-        accessMoved() {
-            const { byHand, access } = setup();
-            if (byHand && failedPrograms().length && Boolean(state.named.access) !== Boolean(access)) void refreshSubagentsPreview({ force: true });
-        },
-        revealRefusal() { if (failedPrograms().length) reveal('onboarding-programs-note'); },
-        validateSubagents() { return subagents.validate(); },
-        // Finish is the wizard's commit: the roster then shows its own errors
-        // beside the rows they name when the owner steps back here.
-        noteSaveAttempt() { subagents.noteSaveAttempt(); },
         refreshSubagentsPreview,
         invalidateGeneratedPreview,
-        async setSkipPresets(value) {
-            if (Boolean(value) !== state.skipPresets) {
-                const ready = await include({ skipPresets: Boolean(value) });
-                if (ready && value) reveal('onboarding-left-out-note');  // pressed in the footer, said above
-                return ready;
-            }
-            return true;
-        },
-        declaration,
     };
 }
