@@ -1,6 +1,6 @@
 """Every server retirer releases what it may and reports what it keeps, in one shape (O5 / O10).
 
-The five retirers of disposable planes (``docs/PERSISTENCE.md`` ``[disposable: ...]`` rows, named by
+The retirers of disposable planes (``docs/PERSISTENCE.md`` ``[disposable: ...]`` rows, named by
 ``tests/test_persistence_lifetimes.py::SERVER_RETIRERS``) are each witnessed here in both directions: one
 fixture it can release goes (``released``), one it must keep stays and is reported as a typed hold
 (``holds: [{class, count, example, since}]``, the engine's ``GcHold`` shape, through
@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import pathlib
 from typing import Callable, Dict, List
+
+import pytest
 
 from ouroboros import drive_pass, maintenance_jobs, server_maintenance, store_import
 from ouroboros import subagent_worktrees as trees
@@ -402,6 +405,68 @@ def test_a_stopped_copy_retirement_pass_keeps_its_rows_holds_and_records_only_wh
     assert not second.exists() and (row()["released"], row()["held"], row()["holds"]) == (1, 2, whole["holds"])
 
 
+# ---- the ready copies new ones are cloned from (macOS) ------------------------------------------------------------
+
+@pytest.fixture
+def ready_copies(tmp_path, monkeypatch):
+    """Two ready copies as the pass meets them: a copy of ``used``'s repository stands, none of ``left``'s does."""
+    from ouroboros.ready_copy import READY
+    from ouroboros.unindexed import COPIES
+
+    root, copies = _root(tmp_path, "data"), tmp_path.resolve() / "wtroot" / COPIES
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(copies.parent))
+    monkeypatch.setattr(server_maintenance, "DATA_DIR", root)
+    monkeypatch.setattr("supervisor.queue.task_settlement_liveness", _probe("none"))
+    _own_generation_only(monkeypatch)
+    for name in ("left", "used"):
+        common = tmp_path / name / ".git"
+        (common / "worktrees" / "copy").mkdir(parents=True)
+        (common / "worktrees" / "copy" / "gitdir").write_text(f"{copies / name / '.git'}\n", encoding="utf-8")
+        (copies / READY / name / "whole" / "files").mkdir(parents=True)
+        (copies / READY / name / "lock").touch()
+        (copies / READY / name / "current").write_text(
+            json.dumps({"folder": "whole", "tree": "t", "common": str(common)}), encoding="utf-8")
+    (copies / "used").mkdir()
+    (copies / "used" / ".git").touch()
+    return root, copies / READY
+
+
+posix = pytest.mark.skipif(os.name != "posix", reason="Windows lets nobody rename a folder that holds an open lock")
+
+
+@posix
+@witness("ouroboros.ready_copy.retire_ready_copies")
+def test_the_copy_pass_releases_a_ready_copy_nobody_needs_and_holds_one_its_copies_stand_beside(ready_copies):
+    import threading
+
+    root, homes = ready_copies
+    server_maintenance._prune_worktrees(threading.Event())
+    row = maintenance_jobs.job(root, "copy_retirement")
+    assert [entry.name for entry in homes.iterdir()] == ["used"] and row["released"] == 1
+    assert [(hold["class"], hold["count"], hold["example"]) for hold in row["holds"]] == [
+        ("copy_source_in_use", 1, str(homes / "used"))]
+    assert [event["released"] for event in _events(root, "subagent_worktree_prune")] == [1]
+    server_maintenance._prune_worktrees(threading.Event())
+    assert maintenance_jobs.job(root, "copy_retirement") == row and len(_events(root, "subagent_worktree_prune")) == 1
+
+
+@posix
+def test_a_copy_pass_stopped_among_the_ready_copies_records_what_went_and_keeps_its_rows_holds(ready_copies):
+    root, homes = ready_copies
+    before = record_pass(root, "copy_retirement", maintenance_jobs.pass_report(0, [{"class": "task_live", "count": 3, "example": "x"}]))
+
+    class ClosesAfterOne:
+        asked = 0
+
+        def is_set(self) -> bool:
+            self.asked += 1
+            return self.asked > 1
+    server_maintenance._prune_worktrees(ClosesAfterOne())
+    row = maintenance_jobs.job(root, "copy_retirement")
+    assert [entry.name for entry in homes.iterdir()] == ["used"]
+    assert (row["released"], row["holds"]) == (1, before["holds"]), "what the pass did not reach is still held"
+
+
 # ---- review checkouts --------------------------------------------------------------------------------------------
 
 @witness("ouroboros.review_checking_prune.prune_review_checkouts")
@@ -582,4 +647,4 @@ def test_a_retirer_pass_that_throws_leaves_a_fact_until_one_returns(tmp_path, mo
 def test_every_witness_names_a_test_of_this_module():
     for dotted, name in WITNESSES.items():
         assert name.startswith("test_") and callable(globals()[name]), dotted
-    assert len(WITNESSES) == 5
+    assert len(WITNESSES) == 6

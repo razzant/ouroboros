@@ -18,6 +18,7 @@ import time
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence
 
 from ouroboros.platform_layer import IS_MACOS
+from ouroboros.ready_copy import start_from_ready
 from ouroboros.work_domain_commands import command_owner
 
 log = logging.getLogger(__name__)
@@ -51,8 +52,9 @@ class CopyWatch:
         self.ended = self.cause = ""  # what ended the write early (STOPPED or TIME_OVER) and the control's own word for it
         self.files: Optional[int] = None
         self.workers: Optional[int] = None  # as asked of Git here; None leaves Git's own setting
-        self._began: Optional[float] = None  # while ``read-tree`` runs
-        self.write_seconds: Optional[float] = None  # ``read-tree`` alone; None: it never started
+        self.cloned = False  # the copy started from a ready one (``ready_copy``)
+        self._began: Optional[float] = None  # while the files are written
+        self.write_seconds: Optional[float] = None  # from the first look for a ready copy to ``read-tree``'s end; None: nothing was written
 
     def __call__(self) -> bool:
         """The process wait's stop reader: True ends Git."""
@@ -107,7 +109,7 @@ class CopyWatch:
                 **({"reason": truncate_for_log(reason, _REASON_CHARS)} if reason else {}),
                 **({"reason_chars": len(reason)} if len(reason) > _REASON_CHARS else {}),  # its middle was cut out
                 "seconds": round(time.monotonic() - began, 1), "write_seconds": self.write_seconds,
-                "files": self.files, "workers": self.workers, "load": load})
+                "files": self.files, "cloned": self.cloned, "workers": self.workers, "load": load})
         except Exception:  # a record of the copy never decides the copy
             log.debug("A reviewer copy's outcome was not recorded", exc_info=True)
 
@@ -163,10 +165,11 @@ def _stop_after(cmd: Sequence[str], measured: Any) -> Exception:
 
 
 def write_files(git: Callable[..., subprocess.CompletedProcess], tree: str, watch: CopyWatch, *,
-                env: Dict[str, str], parallel: bool = False) -> subprocess.CompletedProcess:
+                env: Dict[str, str], checkout: Any = None, parallel: bool = False) -> subprocess.CompletedProcess:
     """Fill the copy ``git(args, env=, timeout=, stop=)`` works in with ``tree``, index and files. Submodules are
-    never entered: their folders belong to the author's repository. ``parallel``: macOS may write it with several
-    processes."""
+    never entered: their folders belong to the author's repository. ``checkout``: the copy's new folder, which macOS
+    first fills from a ready copy; ``read-tree`` then writes what that left. ``parallel``: macOS may write it with
+    several processes."""
     if parallel:
         env, watch.workers = _parallel(git, env, watch)
     listed = _looked_up(git, ["ls-tree", "-r", "-z", "--name-only", tree], env, watch)
@@ -174,10 +177,11 @@ def write_files(git: Callable[..., subprocess.CompletedProcess], tree: str, watc
         watch.files = (listed.stdout or b"").count(b"\0")
     began = watch._began = time.monotonic()
     try:
+        watch.cloned = checkout is not None and start_from_ready(checkout, git, env, tree=tree, stop=watch)
         return git(["read-tree", "--reset", "-u", "--no-recurse-submodules", "--no-sparse-checkout", tree],
                    env=env, timeout=None, stop=watch)
     except BaseException as exc:
-        if getattr(exc, "process_not_started", None) is True:
+        if getattr(exc, "process_not_started", None) is True and not watch.cloned:
             began = None
         raise
     finally:

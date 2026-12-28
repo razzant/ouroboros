@@ -776,6 +776,42 @@ def test_macos_writes_the_shared_copy_with_several_processes_unless_a_setting_sa
     assert slow_git.workers == (chosen or (str(min(8, os.cpu_count() or 1)) if system == "macos" else ""))
 
 
+def test_a_stop_between_two_clones_settles_the_shared_copys_marker_and_the_same_round_is_cloned_whole(
+        subject, monkeypatch, tmp_path):
+    """``ready_copy`` (macOS; a plain copy stands in for the clone): no Git of ours runs between two clones, and the
+    marker of a copy whose writer's end is unknown would hold the round until another boot."""
+    from ouroboros import ready_copy
+    from ouroboros.tools import shell_process
+
+    if subprocess.run(["git", "var", "GIT_ATTR_GLOBAL"], capture_output=True).returncode not in (0, 1):
+        pytest.skip("a Git before 2.42 does not say which attribute files it reads")
+    (subject.repo / "pkg").mkdir()
+    (subject.repo / "pkg" / "b.txt").write_bytes(b"b\n")
+    _git(subject.repo, "config", "core.fileMode", "true")
+    _git(subject.repo, "add", "-A")
+    _git(subject.repo, "commit", "-qm", "a folder")
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "copies"))
+    monkeypatch.setattr(ready_copy, "IS_MACOS", True)
+    entry, stopping = subject.data / "state" / "review_checkouts" / subject.name, [True]
+
+    def clone(source, target):
+        shutil.copytree(source, target) if source.is_dir() else shutil.copy2(source, target)
+        if stopping and target.parent.name == "repo.noindex":
+            ask_to_stop(subject.data, TASK)
+        return True
+    monkeypatch.setattr(ready_copy, "_clone", clone)
+    write_task_result(subject.data, TASK, "running", root_task_id=TASK)
+    with running(subject.ctx, subject.data, TASK), pytest.raises(shell_process.CommandStopped):
+        _wave(subject)
+    assert sorted(os.listdir(entry / "repo.noindex")) == [".git", "a.txt"]
+    assert json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))["materializing"] is False
+    forget(subject.data, subject.ctx)
+    stopping.clear()
+    with isolated_checkout(subject.ctx, subject.spec, token=lambda _identity: subject.name) as frozen:
+        assert _git(frozen.checkout, "write-tree") == frozen.tree_sha and _git(frozen.checkout, "status", "--porcelain") == "A  pkg/b.txt"
+    assert [(row["outcome"], row["cloned"]) for row in copies_recorded(subject.data)] == [("stopped", False), ("ready", True)]
+
+
 @posix_git
 @pytest.mark.parametrize("ending", ["ready", "stop", "deadline"])
 def test_replacing_a_stopped_copy_takes_the_time_git_needs_until_a_stop_or_the_deadline(

@@ -5,9 +5,10 @@ task copy, an own-body candidate — is a linked ``git worktree`` under a root O
 ``data/``. A copy of the source's CURRENT files starts from a snapshot commit that git itself makes: a
 private index seeded from the source's real index stages the tracked files and every untracked file Git does
 not ignore, ``commit-tree`` records it and a ref under ``refs/ouroboros/delegated/`` pins it. ``git worktree
-add --detach --no-checkout`` plus ``reset --hard`` (no hooks) checks it out. A linked worktree shares the
-source's object database, so shallow and partial clones work, and a source edit after the snapshot cannot
-reach the copy. The copy shares the source repository's refs, stash, hooks and config.
+add --detach --no-checkout`` plus ``reset --hard`` (no hooks) checks it out, on macOS over a clone of a ready
+copy (``ready_copy``). A linked worktree shares the source's object database, so shallow and partial clones
+work, and a source edit after the snapshot cannot reach the copy. The copy shares the source repository's refs,
+stash, hooks and config.
 
 git has no automatic worktree garbage collection, so each copy has one durable
 record file ``data/state/private_copies/<name>.json``, written BEFORE the effect
@@ -44,7 +45,7 @@ from ouroboros.utils import atomic_write_json, fsync_folder, utc_now_iso, write_
 from ouroboros.config import DATA_DIR, get_subagent_worktree_root
 from ouroboros.retention import age_cutoff, get_gc_retention_days
 from ouroboros.unindexed import copy_path  # new checkouts are born where desktop search skips them
-from ouroboros import git_observation, owner_keep, work_domain, workspace_file_outputs, worktree_removal
+from ouroboros import git_observation, owner_keep, ready_copy, work_domain, workspace_file_outputs, worktree_removal
 
 log = logging.getLogger(__name__)
 
@@ -538,9 +539,6 @@ class ExecutionSnapshotHandle:
     copy_root: str = ""  # Set when the run starts below the root of this prepared copy.
     clean_dispatch: bool = False
 
-def _git_env_index(index_path: Path) -> Dict[str, str]:
-    return _host_env(GIT_INDEX_FILE=str(index_path))
-
 
 def _git_env(repo_dir: Path, *args: str, env: Dict[str, str], check: bool = True,
              input_bytes: bytes = b"", run: Optional[Callable[..., Any]] = None) -> subprocess.CompletedProcess:
@@ -606,7 +604,7 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
     real_index = located if located.is_absolute() else source / located
     private = work_domain.private_dir(source, "ouroboros-snapshot-index-")  # never among the copies
     index = private / "index"
-    env = _git_env_index(index)
+    env = _host_env(GIT_INDEX_FILE=str(index))
     excluded: List[Dict[str, Any]] = []
     try:
         if work_domain.is_file(real_index):  # a work repository's index, scratch and files are the work domain's
@@ -711,6 +709,7 @@ def _check_out(target: Path, wt_path: Path, commit: str, *, branch: str = "") ->
         _git(target, "worktree", "add", "--no-checkout", "--force", str(wt_path), branch)
     else:
         _git(target, "worktree", "add", "--detach", "--no-checkout", str(wt_path), commit)
+    ready_copy.start_from_ready(wt_path)  # macOS: then nearly nothing is left to write
     _git(wt_path, "reset", "--hard", "--quiet", "--no-recurse-submodules")
 
 

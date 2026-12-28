@@ -88,7 +88,7 @@ def clone_or_copy2(source: Any, destination: Any) -> Any:
     return shutil.copy2(source, destination)
 
 
-def _clonefile(source: pathlib.Path, destination: pathlib.Path) -> bool:
+def _clonefile(source: pathlib.Path, destination: pathlib.Path, flags: int = 0) -> bool:
     import ctypes
 
     try:
@@ -99,7 +99,7 @@ def _clonefile(source: pathlib.Path, destination: pathlib.Path) -> bool:
     clonefile.restype = ctypes.c_int
     # A refusal (another volume, a non-APFS filesystem, an unreadable source) leaves no file behind:
     # the streamed copy then succeeds or reports the real fault with its own message.
-    return clonefile(os.fsencode(source), os.fsencode(destination), 0) == 0
+    return clonefile(os.fsencode(source), os.fsencode(destination), flags) == 0
 
 
 def _ficlone(source: pathlib.Path, destination: pathlib.Path) -> bool:
