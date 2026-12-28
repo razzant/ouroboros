@@ -190,7 +190,7 @@ test('programs that are named come into sight once and stay in it while a row ab
     top = 320;  // where that left them: just clear of the lower edge
     page.state.runtimeMode = 'pro';  // the row above them reads otherwise now, a line longer
     assert.deepEqual(await refresh(), [true, 200]);
-    for (top of [380, 500]) {  // the person went up to the rows: a part of the words is still seen, or none
+    for (top of [340, 500]) {  // the person went up to the rows: a part of the words is still seen, or none
         page.state.runtimeMode = pro() ? 'advanced' : 'pro';
         assert.equal((await refresh())[1], 200);
     }
