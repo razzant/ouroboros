@@ -528,7 +528,6 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         return reloadSavedAgents();
     }
 
-    let asking = '';  // the draft the last preview was asked for
     function edited() {
         if (!sheet) return;
         Object.assign(state, { error: '', failure: null, saveAttemptEdited: true });
@@ -540,8 +539,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
             if (main && main !== state.mainModel) takeMain(main);
             followMain();
         }
-        const draft = JSON.stringify(previewDraft());
-        if (draft !== asking) { asking = draft; agents()?.invalidateGeneratedPreview(); }
+        agents()?.invalidateGeneratedPreview();
         sync();
     }
 

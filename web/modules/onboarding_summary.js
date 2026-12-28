@@ -80,11 +80,11 @@ export function createSummaryStep({ bootstrap = {}, contract = {}, state, limits
     // What Start goes on without. Who checks the work is named only from the answer Start would save; a `saved` list is
     // not this Start's to change.
     function withoutWords(read) {
-        const { without: { skip, leftOut }, asking, ready, saved } = read.agents;
+        const { without: { skip, leftOut }, ready, saved, previewError } = read.agents;
         if (saved) return tx('My saved helpers stay as they are.');
         if (!skip) return leftOut.length === 1 ? fmt('I start without {names}. It stays signed in; you can add it later in Settings › Agents.', { names: leftNames(leftOut, read) })
             : fmt('I start without {names}. They stay signed in; you can add them later in Settings › Agents.', { names: leftNames(leftOut, read) });
-        if (!ready) return `${tx('I start without helpers.')}${asking ? '' : ` ${tx('I could not choose who checks my work yet.')}`}`;
+        if (!ready) return `${tx('I start without helpers.')}${previewError ? ` ${tx('I could not choose who checks my work yet.')}` : ''}`;
         const names = [...new Set(reviewPoolRows(read.catalog).map((row) => compactModel(routeModelFields(row.route || {}).model) || row.subagent_id))];
         return `${names.length ? fmt('I start without helpers. My work is checked by {names}.', { names: names.join(', ') })
             : tx('I start without helpers. My main model checks its own work.')} ${tx('Start Ouroboros saves this.')}`;

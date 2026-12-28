@@ -652,8 +652,10 @@ export function createAgentsStep({
         }
     }
 
-    // Never adopt roster/limits calculated from the old draft; the next way forward asks for this one.
+    // Never adopt roster/limits calculated from the old draft; the next way forward asks for this one. An edit that left
+    // the draft as it was asked for, or as its answer completed it, retires nothing.
     function invalidateGeneratedPreview() {
+        if ([latest?.signature, state.previewAppliedSignature].includes(currentPreviewSignature())) return;
         latest = null;
         state.previewAppliedSignature = '';
         state.previewPending = false;

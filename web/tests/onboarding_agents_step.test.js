@@ -1547,6 +1547,27 @@ test('two presses for one draft join one read, and whoever waits hears of the ne
     step.detach();
 });
 
+test('an edit that leaves the draft as it was asked for, or as the answer completed it, retires no answer', async () => {
+    let draft = { OUROBOROS_MODEL: '' }, fail = false;
+    const step = createAgentsStep({ doc: fakeDom().doc, previewPayload: () => ({ ...draft }),
+        onSetupPreview: (answer) => { draft = { ...draft, ...answer.model_settings }; },
+        previewTransport: async () => { if (fail) throw new Error('Down.'); return { source: 'onboarding_default', model_settings: { OUROBOROS_MODEL: 'proposed' }, available_subagents: { enabled: true, items: [] } }; } });
+    const reading = step.refreshSubagentsPreview();
+    step.invalidateGeneratedPreview();
+    assert.equal(step.previewPending, true, 'still the draft that is being asked about');
+    assert.equal(await reading, true);
+    step.invalidateGeneratedPreview();
+    assert.deepEqual([draft.OUROBOROS_MODEL, step.generatedPreviewReady], ['proposed', true]);
+    fail = true;
+    await step.refreshSubagentsPreview({ force: true });
+    step.invalidateGeneratedPreview();
+    assert.equal(step.previewError, 'Down.', 'a failure about this very draft stands');
+    draft = { OUROBOROS_MODEL: 'another' };
+    step.invalidateGeneratedPreview();
+    assert.deepEqual([step.previewError, step.generatedPreviewReady], ['', false]);
+    step.detach();
+});
+
 test('a late preview settlement cannot notify or apply after the wizard detaches', async () => {
     const dom = fakeDom();
     let resolvePreview;

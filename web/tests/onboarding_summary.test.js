@@ -148,8 +148,8 @@ test('going on without helpers names who checks the work only from the answer St
     assert.deepEqual(under(page), [['I start without helpers.', 'Take it back']], 'the list of before is no answer');
     assert.equal(words(page.body.querySelector('.signin-wait')), 'Choosing who checks my work');
     const say = (agents, catalog = page.facts.catalog) => { page.facts.agents = { ...page.facts.agents, ...agents }; page.facts.catalog = catalog; page.step.refresh(page.body); return under(page)[0][0]; };
-    assert.equal(say({ asking: false }), 'I start without helpers. I could not choose who checks my work yet.');
-    assert.equal(say({ ready: true }), 'I start without helpers. My work is checked by gpt-test. Start Ouroboros saves this.');
+    assert.equal(say({ asking: false, previewError: 'No answer.' }), 'I start without helpers. I could not choose who checks my work yet.');
+    assert.equal(say({ previewError: '', ready: true }), 'I start without helpers. My work is checked by gpt-test. Start Ouroboros saves this.');
     const panel = ['google/gemini-4-hydrogen', 'openai/gpt-6.1-sol', 'anthropic/claude-opus-5.5'].map((model, index) => reviewer(`review-${index + 1}`, model));
     assert.equal(say({}, { enabled: true, items: panel }), 'I start without helpers. My work is checked by gemini-4-hydrogen, gpt-6.1-sol, claude-opus-5.5. Start Ouroboros saves this.');
     assert.match(say({}, { enabled: true, items: [] }), /My main model checks its own work\./);
