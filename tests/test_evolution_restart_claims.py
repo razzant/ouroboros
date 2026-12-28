@@ -832,6 +832,8 @@ def test_boot_backfills_the_cycle_outcome_row_a_crash_lost(tmp_path, monkeypatch
     absorbed = evolution_lifecycle._read_evolution_campaign()["transaction_history"][-1]
     assert absorbed["cycle_outcome"] == "absorbed"
     assert not ledger.exists()  # the campaign says absorbed; the ledger says nothing
+    # The campaign takes another objective before the row is replayed: the row names none rather than that one.
+    assert evolution_lifecycle.start_evolution_campaign("Another objective", source="test")["id"] == campaign["id"]
 
     monkeypatch.undo()
     monkeypatch.setattr(
@@ -844,6 +846,7 @@ def test_boot_backfills_the_cycle_outcome_row_a_crash_lost(tmp_path, monkeypatch
     assert [(row["task_id"], row["cycle_outcome"], row["source"]) for row in tagged] == [
         (tx["task_id"], "absorbed", "boot_backfill"),
     ]
+    assert [(row["campaign_objective"], row["objective_fp"]) for row in tagged] == [("", tx["objective_fp"])]
     assert "absorbed=1" in build_solve_capability_digest(tmp_path)
 
     agent_startup_checks.verify_restart(_boot_env(tmp_path), sha)
