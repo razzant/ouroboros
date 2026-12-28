@@ -298,7 +298,7 @@ function groupHeadHtml(title, { copy = '', actions = '', count = '' } = {}) {
  *   an install comes from its catalog entry, so a list that settles later changes no card, sheet or dialog),
  *   catalog({refresh}): Promise<catalog>, runInstalledAction(name, action, options): Promise,
  *   confirmFirstStart(sourceId): Promise, compare(item, installedRow): Promise<'replace'|'keep'|null>,
- *   toast(msg, tone), showInstalled(name, opener) }.
+ *   toast(msg, tone), showInstalled(name, opener), openSettings(path, {opener}) }.
  */
 export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi }) {
     const state = {
@@ -317,12 +317,14 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             <label class="ui-field-inline skills-browse-filter"><span>Source</span><select class="ui-control" data-browse-source aria-label="Source"><option value="all">All sources</option></select></label>
             <label class="ui-field-inline skills-browse-filter"><span>Sort</span><select class="ui-control" data-browse-sort aria-label="Sort"></select></label>
             <label class="ui-switch-field"><span class="ui-switch"><input type="checkbox" role="switch" data-browse-official aria-checked="false"><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></span><span>Official only</span></label>
+            <button type="button" class="btn btn-ghost btn-sm skills-browse-sources" data-browse-sources>Sources${doorSignHtml()}</button>
         </div>`;
     pane.innerHTML = '<div class="skills-browse"><div class="skills-category-strip scroll-fade-x" data-browse-categories role="group" aria-label="Categories" data-scroll-x></div><div class="ui-status skills-browse-status" data-browse-status role="status" aria-live="polite"></div><div data-browse-board></div><div class="skills-browse-more" data-browse-more hidden><button type="button" class="btn btn-ghost btn-sm" data-browse-action="browse_more">Show more</button></div></div>';
     const searchInput = chrome.querySelector('[data-browse-search]');
     const sourceSelect = chrome.querySelector('[data-browse-source]');
     const sortSelect = chrome.querySelector('[data-browse-sort]');
     const officialToggle = chrome.querySelector('[data-browse-official]');
+    const sourcesDoor = chrome.querySelector('[data-browse-sources]');
     const statusEl = pane.querySelector('[data-browse-status]');
     const board = pane.querySelector('[data-browse-board]');
     const categoriesEl = pane.querySelector('[data-browse-categories]');
@@ -343,6 +345,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     // a search row that share an id but differ in title never redirect each other's card.
     let drawnById = new Map();
     let drawnHtml = null;  // the board's markup as render() last drew it; null once a card was written into since
+    let drawnListed = false;  // the installed list had been read by then: without it there is no shelf
     function sourcePresent(item) {
         const { rows, error } = host.sourceSnapshot();
         return Array.isArray(rows) && !error ? rows.some((row) => row.id === item.source_id) : null;
@@ -560,7 +563,9 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         const items = browsing ? visibleItems() : sortCatalogItems(visibleItems(), state.sort, state.query);  // a registry's page keeps its order
         statusEl.innerHTML = escapeHtml(statusLine(items.length));
         statusEl.dataset.tone = (state.catalogError && !state.catalog) || (browsing && state.browse?.error) ? 'danger' : 'muted';
-        const shelf = shelfItems(state.catalog, host.installedByName(), state);
+        const listing = host.installedByName();
+        drawnListed = Boolean(listing);
+        const shelf = shelfItems(state.catalog, listing, state);
         // Shown once: Hide dismisses the shelf on this device for good (SPEC §8.2).
         const showShelf = shelf.length > 0 && !readHiddenShelf();
         drawnById = new Map(items.map((item) => [item.id, item]));  // the shelf's cards are among them: it stands on the unfiltered board
@@ -610,6 +615,8 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     function repaintStates() {
         if (destroyed) return;
         const listing = host.installedByName();
+        // A catalog that answered before the installed list was drawn without the shelf that list decides.
+        if (state.catalog && listing && !drawnListed) { render(); return; }
         for (const card of board.querySelectorAll('[data-item].marketplace-card')) {
             const item = drawnById.get(card.dataset.item);
             if (!item) continue;
@@ -907,6 +914,8 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     sourceSelect.addEventListener('change', onSource);
     sortSelect.addEventListener('change', onSort);
     officialToggle.addEventListener('change', onOfficial);
+    const onSources = () => host.openSettings('extensions/sources', { opener: sourcesDoor });
+    sourcesDoor.addEventListener('click', onSources);
 
     // The newest read of the catalogs and sources: a search waits for it to know which registry to ask.
     let loaded = Promise.resolve();
@@ -944,6 +953,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             sourceSelect.removeEventListener('change', onSource);
             sortSelect.removeEventListener('change', onSort);
             officialToggle.removeEventListener('change', onOfficial);
+            sourcesDoor.removeEventListener('click', onSources);
         },
     };
 }

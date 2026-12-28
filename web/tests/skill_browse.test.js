@@ -580,6 +580,42 @@ test('cards and the shelf say how each entry installs while its source\'s settin
     } finally { browse.destroy(); restore(); }
 });
 
+test('a cold opening: the catalog that answers before the installed list gets its shelf when that list is read; a later list moves nothing on the board', async (t) => {
+    const { pane, chrome, restore } = browseDom();
+    t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));
+    const source = { id: 'ouroboros', name: 'Ouroboros', kind: 'hub', trust: 'trusted' };
+    const entry = (name, recommended = false) => ({ id: `ouroboros/${name}`, name, source_id: source.id, source_name: source.name, trust: source.trust, recommended });
+    let listing = null;
+    const browse = createSkillBrowse({ pane, chrome, host: { installedByName: () => listing, sources: async () => {}, sourceSnapshot: () => ({ rows: [source] }),
+        catalog: async () => ({ starter: { state: 'upgrade' }, sources: [source], items: [entry('tiles', true), entry('weather')] }) } });
+    const shelf = () => pane.querySelectorAll('[data-browse-grid="recommended"] .skills-card-name').map((name) => name.textContent.replace('›', ''));
+    try {
+        await browse.show();
+        assert.deepEqual(shelf(), [], 'which of them the owner has is not known yet');
+        listing = new Map();
+        browse.repaintStates();
+        assert.deepEqual(shelf(), ['tiles']);
+        const drawn = pane.querySelector('[data-browse-grid="recommended"] .marketplace-card');
+        listing = new Map([['tiles', { name: 'tiles', enabled: true, review_status: 'clean', install: { source } }]]);
+        browse.repaintStates();
+        assert.equal(pane.querySelector('[data-browse-grid="recommended"] .marketplace-card') === drawn, true, 'installed now: its card says so where it stands');
+        assert.match(drawn.querySelector('.skills-status-text').textContent, /^On/);
+    } finally { browse.destroy(); restore(); }
+});
+
+test('the door to Sources ends Browse\'s row of controls and opens over Browse, to come back to the door', () => {
+    const { pane, chrome, restore } = browseDom();
+    const gone = [];
+    const browse = createSkillBrowse({ pane, chrome, host: { installedByName: () => null, sourceSnapshot: () => ({ rows: [] }), openSettings: (path, options) => gone.push([path, options]) } });
+    try {
+        const door = chrome.querySelector('[data-browse-sources]');
+        assert.deepEqual([[...door.parentElement.children].at(-1) === door, door.textContent.replace('›', '')], [true, 'Sources']);
+        door.click();
+        assert.equal(gone[0][0], 'extensions/sources');
+        assert.equal(gone[0][1].opener === door, true);
+    } finally { browse.destroy(); restore(); }
+});
+
 test('a confirmed catalog change keeps the old sheet’s facts and withdraws its action, while the fresh card acts on the fresh offer', async (t) => {
     const { doc, pane, chrome, restore } = browseDom();
     t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));
