@@ -96,7 +96,7 @@ def sweep(parents: Optional[Iterable[Path]] = None, *, grace_sec: float = GRACE_
                         remove_scratch_tree(entry.path)
                     else:
                         os.unlink(entry.path)
-                settle(root)  # another gate at the same work may have taken it
+                marker.unlink(missing_ok=True)  # another gate at the same work may have taken it
                 root.rmdir()
                 removed.append(root)
             except (OSError, ValueError, TypeError, KeyError) as exc:
