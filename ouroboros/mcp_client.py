@@ -416,6 +416,7 @@ def normalize_server_config(
     errors: Optional[List[str]] = None,
 ) -> Optional[MCPServerConfig]:
     """Validate one ``MCP_SERVERS`` entry; return ``None`` if unsalvageable."""
+    from ouroboros.extension_ui_validation import destination_problem
     def invalid(message: str) -> None:
         if errors is not None:
             errors.append(f"MCP_CONFIG_ERROR: {message}")
@@ -437,9 +438,9 @@ def normalize_server_config(
         return setting_flag(raw.get(key, False))
 
     try:
-        known = {"id", "slug", "name", "label", "enabled", "transport", "url", "command",
-                 "args", "auth_header", "auth_token", "allowed_tools", "cwd", "env", "env_from_settings", "headers",
-                 "schemas_at_start", "task_session", "browser_policy", "skill"}
+        known = {"id", "slug", "name", "label", "enabled", "transport", "url", "command", "args", "auth_header", "auth_token",
+                 "allowed_tools", "cwd", "env", "env_from_settings", "headers", "schemas_at_start", "task_session", "browser_policy",
+                 "skill", *([] if destination_problem(raw.get("destination")) else ["destination"])}
         unknown = set(raw) - known
         warnings = ("Fields retained but not applied: " + ", ".join(sorted(map(str, unknown))),) if unknown else ()
         cwd = raw.get("cwd", "")
