@@ -624,6 +624,15 @@ def test_a_stopped_engine_is_asked_nothing_and_the_rows_say_what_connect_does(wi
     _fits(page)
 
 
+def test_a_path_in_the_engines_refusal_widens_no_row_on_a_phone(wizard):
+    from playwright.sync_api import expect
+    wizard["page"].route("**/api/claudexor/maintenance/harnesses**", lambda route: route.fulfill(status=503, json={
+        "error": {"code": "maintenance_unavailable", "message": "No descriptor at /home/" + "engine" * 20 + "/control-api.json"}}))
+    page = _in(_open(wizard, PHONE, connected=True))
+    expect(page.locator("[data-programs-unknown]")).to_contain_text("No descriptor at")
+    _fits(page)
+
+
 def test_a_line_arriving_for_one_family_keeps_focus_on_another(wizard):
     page = wizard["page"]
     held = []
