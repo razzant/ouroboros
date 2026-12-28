@@ -76,13 +76,15 @@ test('both sums say Reading… while they are read, a retry included; a known am
     const known = lead.textContent;
     assert.match(known, /12/);
     assert.deepEqual([allowance.textContent, why.hidden], ['Unknown', false], 'a failed read says so, and why');
+    const sentence = why.textContent;
     const held = {};
     const hold = (url) => page.routes.set(url, () => new Promise((resolve) => { held[url] = resolve; }));
     hold('/api/cost-breakdown');
     hold('/api/consciousness');
     await page.refresh();
     assert.equal(lead.textContent, known, 'a return never collapses its known budget into the waiting word');
-    assert.deepEqual([allowance.textContent, why.hidden], ['Reading…', true], 'the retry of an unknown figure waits in the same word');
+    assert.deepEqual([allowance.textContent, why.hidden, why.textContent], ['Reading…', false, sentence],
+        'the retry of an unknown figure waits in the same word, over a sentence that keeps its line until the answer');
     held['/api/cost-breakdown'](response({}, 503));
     held['/api/consciousness'](response({ enabled: true, spent_24h_usd: 1, daily_usd: 20 }));
     await settle();
@@ -133,7 +135,7 @@ test('one writer: Costs posts nothing to /api/settings itself and reads nothing 
     // What Costs takes from the one writer's module: the rows it draws and binds, a read, and the painting of what the
     // newest accepted document says (`paintWithRow`, `settingsSnapshot`); no function of it writes. Its monthly row names an
     // entry in two of that module's registries: what goes with the sum, and which server has no such row.
-    assert.match(costsJs, /import \{ CODECS, GUARDED_WRITERS, HIDDEN_WHEN, WRITERS, bindSettingRows, paintWithRow, readSettings, settingsRow, settingsSnapshot, shownToken \} from '\.\/settings_controls\.js'/);
+    assert.match(costsJs, /import \{ CODECS, GUARDED_WRITERS, HIDDEN_WHEN, WRITERS, bindSettingRows, inTurn, paintWithRow, readSettings, settingsRow, settingsSnapshot, shownToken \} from '\.\/settings_controls\.js'/);
     assert.doesNotMatch(costsJs, /budgetSavePresentation|btn-save-budget|budget-save-status|Saving…/);
 });
 

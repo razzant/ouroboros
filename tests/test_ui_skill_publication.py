@@ -62,9 +62,7 @@ def test_skills_card_geometry_tracks_card_width_and_keeps_grant_on_card(direct_s
             # Docked, like the first measured width: below 720 the sidebar is an off-screen drawer.
             page = browser.new_page(viewport={'width': 720, 'height': 900})
             page.goto(url, wait_until='domcontentloaded')
-            open_extensions(page)
-            # At 720 Extensions' box holds one column: its list first; the Skills row opens the installed skills.
-            page.locator('#page-skills [data-extensions-open="installed"]').click()
+            open_extensions(page, 'extensions/skills')
             page.wait_for_selector(f'.skills-card[data-skill="{names[1]}"]')
             measurements = []
             for viewport, sidebar in [(720, 280), (1100, 560), (1440, 280)]:  # 720 = the docked layout's first width (layout.js)
@@ -145,7 +143,7 @@ def test_forget_publication_record_clears_only_the_record_shown(direct_server_wi
             external = []
             page.route('https://github.com/**', lambda route: (external.append(route.request.url), route.abort()))
             page.goto(url, wait_until='domcontentloaded')
-            open_extensions(page)
+            open_extensions(page, 'extensions/skills')
             own = page.locator(f'.skills-card[data-skill="{name}"]')
             own.locator('.skills-details > summary').click()
             # The row labelled exactly «Publication» (a folder path may contain the word).

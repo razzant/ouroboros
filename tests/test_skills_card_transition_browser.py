@@ -603,14 +603,15 @@ def test_placeholder_focus_follows_only_a_visible_replacement(skills_browser, br
         if filtered:
             page.locator('[data-installed-filter="off"]').click()
         card.locator('.skills-card-name').focus()
-        before = page.locator('.skills-scroll').evaluate('(node) => node.scrollTop')
+        scroller = page.locator('.skills-scroll:visible')
+        before = scroller.evaluate('(node) => node.scrollTop')
         page.evaluate("window.oldCalendar = document.querySelector('.skills-card[data-skill=calendar]')")
         _automatic_read(page, skills, lambda: listing.append({**_installed("calendar"), "enabled": filtered}))
         page.wait_for_function("document.querySelector('.skills-card[data-skill=calendar]') !== oldCalendar")
         assert card.locator('.skills-toggle').count() == 1
         assert card.is_hidden() == filtered
         assert page.evaluate("document.activeElement === document.querySelector('.skills-card[data-skill=calendar] .skills-card-name')") == (not filtered)
-        assert abs(page.locator('.skills-scroll').evaluate('(node) => node.scrollTop') - before) <= 1
+        assert abs(scroller.evaluate('(node) => node.scrollTop') - before) <= 1
         assert no_overflow(page)
         capture(page, browser_name, 390, f"replacement-focus-filtered-{filtered}")
     finally:

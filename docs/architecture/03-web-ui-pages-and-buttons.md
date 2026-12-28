@@ -1,6 +1,6 @@
 # 3. Web UI Pages & Buttons
 
-My human sees and steers me on one web page, in the desktop app, browsers, Docker, Telegram and on phones: Main, Projects, Circles, Files, Widgets, Extensions, Dashboard (logs, costs) and Settings. It has no build step. What it shows, the host decides: where a message belongs, how a work ended and whether it still runs.
+My human sees and steers me on one web page, in the desktop app, browsers, Docker, Telegram and on phones: Main, Projects, Circles, Files, Widgets, Dashboard (logs, costs) and Settings. It has no build step. What it shows, the host decides: where a message belongs, how a work ended and whether it still runs.
 
 ```
 web/modules/ — the browser modules by what they do; my tool `query_code` gives the complete list (`module_map`)
@@ -40,10 +40,10 @@ Works, questions and cards (§3.1)
 Pages
   dashboard.js, live_pages.js — the Dashboard and pages shared with Settings
   logs.js, task_checkpoints.js, cancel_presentation.js, worker_sha_presentation.js — Logs
-  costs*.js, cost_project_days.js — Costs
+  costs*.js, cost_month.js, cost_levels.js, cost_project_days.js — Costs
   files.js, files_say.js — Files
-  extensions.js, section_levels.js, skills.js, skill_*.js — Extensions
-  mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js, mcp_receipts.js, mcp_recovery.js, mcp_mend.js — MCP servers
+  extensions_sheet.js, connections.js, service_*.js, section_levels.js, skills.js, skill_*.js — Extensions
+  mcp_*.js — MCP servers
   widgets.js, widget_*.js, masonry.js — Widgets
 Settings and accounts (§3.2)
   settings_ui.js, settings_home.js, settings_rows.js, settings_controls.js, settings_policy.js — the pages, search and saving
@@ -109,11 +109,11 @@ Code: `files.js`, `files_say.js`.
 
 ### Extensions and Widgets
 
-**Extensions** holds Skills, MCP servers, Browse and Sources. *Browse* shows a saved catalog and live registries. Install checks that a catalog's release is still the one on the card and refuses files that do not match its digest; a registry gives none. Why an MCP server does not work is judged once, from its status, so its page, the list and Ouroboros's card in Settings show the same cause and the same button.
+**Extensions** in Settings is one sheet of what I am connected to. A service is one row there: the skills and MCP servers that name it in their `destination`, or belong to such a skill, with its sign-ins and its chats; nothing joins by a title alone. Its page switches all of them off and on, one part after another. The skills have a page of their own beside *Browse*, which shows a saved catalog and live registries; MCP servers and Sources are found by the sheet's search. Install checks that a catalog's release is still the one on the card and refuses files that do not match its digest; a registry gives none. Why an MCP server does not work is judged once, from its status, so its page, the list and Ouroboros's card in Settings show the same cause and the same button.
 
 Merge, Replace and Keep (answers to a skill's update), Skip review, a grant of access and the deletion of a skill made here apply only to the exact files that were shown; if these have changed, the server refuses. Enable and Uninstall name only the skill, Repair also its folder (CLIENT_CONTRACT §11–12). Changes to skills wait in a queue; a later Off from my human wins over a waiting turn-on, not over an installation and its grants.
 
-Code: `extensions.js`, `skills.js`, `mcp_recovery.js`, `host_modules.js` (held page modules).
+Code: `extensions_sheet.js`, `connections.js` (which parts are one service), `service_switch.js`, `skills.js`, `mcp_recovery.js`, `host_modules.js` (held page modules).
 
 #### Widgets page
 
@@ -163,13 +163,13 @@ Consciousness, Evolution, Costs, Updates and Storage also open from Settings.
 
 **Activity** shows the queue, what tasks left running, and schedules. It follows the queue by itself while something of mine works. A partial answer does not mean idle.
 
-**Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names the groups, such as Agents or Web search, whose spending the limits cannot fully count. While my human has a limit for each month, the first card shows this month's money and when it starts over. A new total budget or monthly limit applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards; a Continue keeps the limit of its work, and a lower new one holds for it too. It counts the work that waits for that month's money and goes on by itself. Raising any other limit resumes no held wake.
+**Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names the groups, such as Agents or Web search, whose spending the limits cannot fully count. While my human has a limit for each month, the page opens on that month: its money and when it starts over. Everything else stands a level further, in Full breakdown, where a door or a search row that names one of its settings lands. A new total budget or monthly limit applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards; a Continue keeps the limit of its work, and a lower new one holds for it too. It counts the work that waits for that month's money and goes on by itself. Raising any other limit resumes no held wake.
 
 **Storage** lists what can go, and *Remove* deletes the items chosen in this ordinary list, after checking each again; what it could not delete is named, and only what already lay in the trash is tried again. Stop asks the removal to end and brings nothing back. Two other choices accept a loss, so only my human can make them, not my tool `free_storage`: discarding something by hand, and the saved groups, kinds of saved work that are never removed automatically.
 
 **Evolution.** Stop campaign cancels the cycles and, once none is alive, closes the campaign for good. Start is disabled while Access is Light (§6.13).
 
-Code: `live_pages.js`; `consciousness_dashboard.js`, `consciousness_held_wake.js`; `logs.js`, `log_events.js`, `logs_raw.js`; `activity.js`, `activity_clock.js`, `activity_watch.js`; `costs.js`, `limit_words.js`; `storage.js`, `storage_free.js`, `storage_removers.js`; `evolution_history.py`.
+Code: `live_pages.js`; `consciousness_dashboard.js`, `consciousness_held_wake.js`; `logs.js`, `log_events.js`, `logs_raw.js`; `activity.js`, `activity_clock.js`, `activity_watch.js`; `costs.js`, `cost_levels.js`, `limit_words.js`; `storage.js`, `storage_free.js`, `storage_removers.js`; `evolution_history.py`.
 
 #### Updates
 

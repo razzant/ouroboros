@@ -1,11 +1,11 @@
-// The skill views of Extensions (extensions.js draws the place): Skills, the installed skills (what Ouroboros can do
-// now), and the skill catalog's Browse (what else it could do, from every connected source) and Sources (where skills
-// come from and how much each place is trusted) are three of its pages, never tabs; MCP servers is its fourth. The
-// views stay one mounted block; the section says which one is on screen (`showView`, `hideViews`). Skills never waits
-// for a source or GitHub: it reads the local listing and the serialized lifecycle queue, and every owner action keeps
-// its own words, confirmation and refusal. Browse and Sources live in their own modules. A skill's own form opens over
-// Skills as a level of the section; Accounts and Permissions open in Settings with Back to Extensions.
-import { createExtensions } from './extensions.js';
+// The skill views of Settings › Extensions: Skills, the installed skills (what Ouroboros can do now), and the skill
+// catalog's Browse (what else it could do, from every connected source) and Sources (where skills come from and how much
+// each place is trusted) are three pages, never tabs. They are drawn once and stay mounted; Settings holds them as its
+// levels (settings.js `hold`) and says which one is on screen (`showView`, `hideViews`). Skills never waits for a source
+// or GitHub: it reads the local listing and the serialized lifecycle queue, and every owner action keeps its own words,
+// confirmation and refusal. Browse and Sources live in their own modules. What a view opens (`go`: a skill's own form,
+// another view, Accounts, Permissions) lies over it, and Back returns to the control that was pressed.
+import { extensionsOnScreen, paintExtensions, sayExtensions } from './service_facts.js';
 import { bindMenu } from './ui_interactions.js';
 import { captureQuestionPlace, openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
@@ -30,6 +30,7 @@ import { grantItemLabel, manifestUnread, nameMatch, opensDetail, plural, popular
 import { runSkillPublishFlow } from './skill_publish_flow.js';
 import { installedTime, modalSurfaces } from './ui_helpers.js';
 import { readConnectedServers } from './mcp_settings.js';
+import { readSkills } from './settings_extension_forms.js';
 import { applyStandingSnapshot, handleStandingToggle } from './skill_standing_tools.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
@@ -52,19 +53,19 @@ const NOTHING_NEEDS_YOU = 'Nothing needs you now.';
 const WORK_POLL_MS = 3000;
 const REVIEW_POLL_MS = 15000;
 
-// The band's end over a skill view: its own actions, where they stood beside the tabs.
+// The band's end over a skill view: the views' own actions.
 export const SKILLS_ACTIONS = '<button id="skills-update-all" class="btn btn-default btn-sm" hidden>Update all</button><button id="skills-refresh" class="btn btn-default btn-sm">Refresh</button>';
 
-// The three skill views as one block of the section's page column: each view's search row, then their one scroller.
+// The three skill views, each a page of Settings with its own address: its search row over its own scroller.
+const VIEWS = { 'extensions/skills': 'installed', 'extensions/browse': 'browse', 'extensions/sources': 'sources' };
+const viewHtml = (path, title, chrome, panel) => `<section class="settings-live-page" data-settings-page="${path}" aria-label="${title}" tabindex="-1" hidden>${chrome}
+            <div class="skills-scroll scroll-fade-y"><div class="skills-tab-panel" id="skills-pane-${VIEWS[path]}">${panel}</div></div></section>`;
 export function skillsViewsTemplate() {
-    return `
+    return viewHtml('extensions/skills', 'Skills', `
             <div class="skills-search-chrome" data-chrome-pane="installed">
                 <label class="ui-search skills-search">${SHELL_ICONS.search}<input type="search" id="skills-installed-search" placeholder="Find an installed skill" aria-label="Find an installed skill" autocomplete="off"></label>
                 <div class="skills-filter-strip scroll-fade-x" id="skills-installed-filters" role="group" aria-label="Show" data-scroll-x></div>
-            </div>
-            <div class="skills-search-chrome" data-chrome-pane="browse" id="skills-browse-chrome" hidden></div>
-            <div class="skills-scroll scroll-fade-y">
-                <div class="skills-tab-panel" id="skills-pane-installed" data-pane="installed">
+            </div>`, `
                     <section id="skills-page-modules" class="ui-card skills-page-modules" aria-label="Needs you" hidden></section>
                     <div id="skills-status" class="ui-status skills-list-status" role="status" aria-live="polite"></div>
                     <div id="skills-org-requirements" hidden></div>
@@ -74,11 +75,9 @@ export function skillsViewsTemplate() {
                         <p>No skills yet. Pick one in Browse, or ask Ouroboros: “find a skill for …”.</p>
                         <button type="button" class="btn btn-primary btn-sm" data-skills-goto="browse">Browse skills</button>
                     </div>
-                </div>
-                <div class="skills-tab-panel" id="skills-pane-browse" data-pane="browse" hidden></div>
-                <div class="skills-tab-panel" id="skills-pane-sources" data-pane="sources" hidden></div>
-            </div>
-    `;
+                `)
+        + viewHtml('extensions/browse', 'Browse', '<div class="skills-search-chrome" data-chrome-pane="browse" id="skills-browse-chrome"></div>', '')
+        + viewHtml('extensions/sources', 'Sources', '', '');
 }
 
 export function lifecycleEventsFromQueue(queueResp) {
@@ -382,20 +381,15 @@ async function postWithFeedback(url, body) {
 }
 
 async function fetchSkills(signal) {
-    const extResp = await apiClient.extensions({ signal });
+    const extResp = await readSkills({ signal });  // the list, the forms' titles and search hear the same answer
     if (!Array.isArray(extResp?.skills)) throw new Error(tx('Installed skills response is unavailable.'));
     return { skills: extResp.skills, live: extResp.live || {}, deployment: extResp.deployment || null };
 }
 
 export function initSkills(ctx = {}) {
-    // The section draws the place: its list of pages, the band and the page column these views stand in.
-    const section = createExtensions({ ctx, viewsHtml: skillsViewsTemplate(), toolbarHtml: SKILLS_ACTIONS,
-        views: { show: (view) => showView(view), hide: () => hideViews(), placeShown: () => placeShown(),
-            rowsShown: () => readInstalled({ quiet: true, join: true }) },
-        facts: () => sectionFacts() });
-
-    const root = document.getElementById('page-skills');
-    const viewsRoot = root.querySelector('[data-extensions-views]');   // the views' own box: their presses stay theirs
+    // Settings mounts the views and says which one is on screen; nothing below looks a node up before this.
+    const { go, pages } = ctx.hold({ pagesHtml: skillsViewsTemplate(), actionsHtml: SKILLS_ACTIONS, dispose: () => destroy(),
+        shows: (path) => (path ? showView(VIEWS[path]) : hideViews()) });
     const container = document.getElementById('skills-list');
     const status = document.getElementById('skills-status');
     const requirementsEl = document.getElementById('skills-org-requirements');
@@ -441,7 +435,7 @@ export function initSkills(ctx = {}) {
         if (!destroyed) paintPageModuleCases(document.getElementById('skills-page-modules'), pageModuleFacts());
         if (destroyed || document.hidden || !snapshot) return;
         if (visible) paintInstalled();
-        else if (section.rowsOnScreen()) section.paintAnswers();
+        else paintExtensions();
     };
     const stopContributionFacts = contributions?.onChange?.(onPageModuleFacts);
     const stopHostFacts = getHostModules()?.onFactsChange?.(onPageModuleFacts);
@@ -454,7 +448,7 @@ export function initSkills(ctx = {}) {
     function paintSourceFacts() {
         if (visible && activeTab === 'sources') sourcesView.repaint();
         browse.repaintSheet();
-        section.paintAnswers();
+        paintExtensions();
     }
     const store = {
         // Arriving views join the place's read. An explicit refresh or write can supersede it.
@@ -574,10 +568,15 @@ export function initSkills(ctx = {}) {
         return data;
     }
 
-    // What the section's list says about these views, from reads already made (never a read of its own).
+    // What the sheet of Extensions says of these views (extensions_sheet.js), from reads already made (never a read of its own).
     function sectionFacts() {
+        const listed = snapshot?.rawSkills ? projected().filter((skill) => !skill.lifecycle_virtual) : null;
+        const on = listed ? listed.filter((skill) => skill.enabled).length : null;
         return {
             installed: snapshot?.rawSkills ? snapshot.rawSkills.length : null,
+            on,
+            off: listed ? listed.length - on : null,
+            catalog: cache.catalogValue?.items?.length ?? null,
             installedFailed,
             needs: snapshot?.rawSkills ? installedFilterCounts(projected(), pageModuleFacts(), signIn).needs : 0,
             working: inFlightCount(lifecycleEventsFromQueue(snapshot?.queue)),
@@ -625,8 +624,8 @@ export function initSkills(ctx = {}) {
         updateAllBtn.hidden = !(activeTab === 'installed' && candidates.length >= 2);
         updateAllBtn.textContent = `Update ${candidates.length}`;
         updateAllBtn.setAttribute('aria-label', `Update ${candidates.length} trusted skills`);
-        // Work in flight and what needs the owner are said by the Skills row of the section's list.
-        section.paintAnswers();
+        // Work in flight and what needs the owner are said by the Skills row of Extensions.
+        paintExtensions();
     }
 
     function paintInstalled({ replace = false } = {}) {
@@ -702,12 +701,11 @@ export function initSkills(ctx = {}) {
         hintTimer = 0;
     }
 
-    // The rail and a view shown together share one read. Refresh supersedes an older read; a hint (a change, the tab
-    // shown again, the socket reopened) is read once, for the rail and the views alike, after the read on its way has
-    // answered (`scheduleHintRead`): the section asks for its rows only as its list comes on screen (`rowsShown`).
+    // The rows of Extensions and the views share one read. Refresh supersedes an older read; a hint (a change, the tab shown
+    // again, the socket reopened) is read once, for both alike, after the read on its way has answered (`scheduleHintRead`).
     let listingOnWay = null;
-    // The listing is wanted while a skill view or the section's list of pages is on screen.
-    const needsListing = () => !destroyed && !document.hidden && (visible || section.rowsOnScreen());
+    // The listing is wanted while a skill view or the page with their rows is on screen.
+    const needsListing = () => !destroyed && !document.hidden && (visible || extensionsOnScreen());
     const sayLoading = () => { status.dataset.tone = 'muted'; status.textContent = 'Loading installed skills…'; };
     function readInstalled({ quiet = false, join = false } = {}) {
         if (join && listingOnWay) {
@@ -792,7 +790,7 @@ export function initSkills(ctx = {}) {
             if (!current()) return;
             listingReadState = 'failed';
             installedFailed = true;
-            section.paintAnswers();
+            paintExtensions();
             emptyEl.hidden = true;
             const reason = err?.name === 'StateReadEnded' && err.reason === 'expired' ? tx('the request took too long') : err.message || err;
             status.dataset.tone = 'danger';
@@ -1190,22 +1188,23 @@ export function initSkills(ctx = {}) {
             // Accounts and keys reveals the row of the first key the button names (a stored key's row is its name). Back
             // returns to the pressed control, or for a menu's item to that menu's ⋯ (WebKit focuses no pressed button).
             const opener = options.node?.closest('.skills-card-menu')?.querySelector('[data-skill-menu-trigger]') || options.node;
-            void ctx.openSettings?.(settingsPage, { row: String(options.keys || '').split(',')[0].trim(), opener, view: settingsPage === 'agents' ? 'reviewers' : '' });
+            go(settingsPage, { row: String(options.keys || '').split(',')[0].trim(), opener, view: settingsPage === 'agents' ? 'reviewers' : '' });
             return false;
         }
-        // The skill's own form stays with the skill: a level over Skills; Back returns to its card, to the pressed control
-        // while it still stands, else (an item of the card's menu is gone by then) to the menu's button.
+        // Back from the skill's own form returns to its card: to the pressed control while it still stands, else (an item
+        // of the card's menu is gone by then) to the menu's button.
         if (action === 'open_settings') {
             const pressed = options.node;
-            section.go(`skill/${encodeURIComponent(name)}`, {
+            go(`skill/${encodeURIComponent(name)}`, {
                 opener: () => (pressed?.isConnected && pressed.getClientRects().length ? pressed
-                    : viewsRoot.querySelector(`.skills-card[data-skill="${CSS.escape(name)}"] [data-skill-menu-trigger]`)),
+                    : container.querySelector(`.skills-card[data-skill="${CSS.escape(name)}"] [data-skill-menu-trigger]`)),
             });
             return false;
         }
         if (action === 'read_findings') { openFindings(name); return false; }
         if (action === 'find_in_browse') {
-            if (await section.open('browse', { opener: options.node }) && visible && activeTab === 'browse') void browse.searchFor(name);
+            go('extensions/browse', { opener: options.node });
+            void browse.searchFor(name);
             return false;
         }
         const ask = captureSkillQuestion(readView);
@@ -1306,7 +1305,7 @@ export function initSkills(ctx = {}) {
             return;
         }
         const goto = event.target.closest('[data-skills-goto]');
-        if (goto) { void section.open(goto.dataset.skillsGoto, { opener: goto }); return; }
+        if (goto) { go('extensions/browse', { opener: goto }); return; }
         const reveal = event.target.closest('[data-skills-reveal]');  // a case's Open: its skill's own card
         if (reveal) { requestInstalledSkill(reveal.dataset.skillsReveal, listingReadController, true); return; }
         const chip = event.target.closest('[data-installed-filter]');
@@ -1448,22 +1447,16 @@ export function initSkills(ctx = {}) {
         pageModuleFacts,
         showInstalled: async (name, opener) => {
             const beforeOpen = listingReadController;
-            if (!await section.open('installed', { opener }) || !visible || activeTab !== 'installed') return;
+            go('extensions/skills', { opener });
             searchInput.value = name;
             applyInstalledFilter();
             requestInstalledSkill(name, beforeOpen);
         },
-        showMadeHere: () => { filter = 'made'; return section.open('installed'); },
-        // Skill sources open here as a level over Sources; the rest of Settings with Back to Extensions.
-        openSettings: (path, options = {}) => section.fromPage(path, options),
+        showMadeHere: (opener) => { filter = 'made'; go('extensions/skills', { opener }); },
+        openSettings: go,
     };
     const browse = createSkillBrowse({ pane: document.getElementById('skills-pane-browse'), chrome: document.getElementById('skills-browse-chrome'), host });
     const sourcesView = createSkillSources({ pane: document.getElementById('skills-pane-sources'), host, readView });
-
-    function activateTab(tabName) {
-        root.querySelectorAll('.skills-tab-panel').forEach((panel) => { panel.hidden = panel.dataset.pane !== tabName; });
-        root.querySelectorAll('.skills-search-chrome').forEach((row) => { row.hidden = row.dataset.chromePane !== tabName; });
-    }
 
     async function showActive({ refresh = false } = {}) {
         if (activeTab === 'installed') return readInstalled({ quiet: Boolean(snapshot), join: true });
@@ -1476,32 +1469,28 @@ export function initSkills(ctx = {}) {
         if (!firstStartAsked && stillHere()) void host.confirmFirstStart(undefined, stillHere);  // asks by itself, so never in a hidden browser tab
     }
 
-    // A view is the section's open page (extensions.js calls this when Skills, Browse or Sources comes on screen).
+    // Skills, Browse or Sources came on screen, drawn with the source list last read: a slow answer holds up no view. That
+    // list, which also supplies the views' trust facts, is read again behind it.
     function showView(view) {
         closeMenus();
         requestedSkill = '';
         ++viewVisit;
         activeTab = view;
         visible = true;
-        activateTab(view);
         paintChrome();
         // The retained cards must match the selected filter before the new read answers.
         if (view === 'installed') applyInstalledFilter();
         showActive();
+        void store.sources({ fresh: true }).catch(() => null);
     }
 
-    // No view is on screen: another page of the section, a level over a view, or another place.
+    // No view is on screen: another page of Settings, a level over a view, or another place.
     function hideViews() {
         closeMenus();
         requestedSkill = '';
         visible = false;
         clearTimeout(pollTimer);
         sheet?.close();
-    }
-
-    // Sources also supplies the trust facts used by the skill views.
-    function placeShown() {
-        store.sources({ fresh: true }).catch(() => null);
     }
 
     const onRefresh = async () => {
@@ -1548,7 +1537,7 @@ export function initSkills(ctx = {}) {
     refreshBtn.addEventListener('click', onRefresh);
     updateAllBtn.addEventListener('click', updateAll);
     searchInput.addEventListener('input', onSearch);
-    viewsRoot.addEventListener('click', onClick);
+    pages.forEach((page) => page.addEventListener('click', onClick));
     container.addEventListener('change', onChange);
     container.addEventListener('toggle', onToggle, true);
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -1556,25 +1545,34 @@ export function initSkills(ctx = {}) {
 
     // Another surface asks for one installed skill's entry ({skill}), a Browse search ({query}) or category ({category}), as
     // the dictation chooser's engines (dictation_chooser.js) and a place's connector (place_sheet.js) do, or a page ({path,
-    // opener}: a room's MCP server link, chat_media.js). The explicit target opens regardless of the previously selected page.
+    // opener}: a room's MCP server link, chat_media.js).
     const onOpenSkills = async (event) => {
         const { skill = '', service = '', query = '', category = '', path = '', opener = null } = event?.detail || {};
         const request = ++openRequest;
         const beforeOpen = listingReadController;
         requestedSkill = ''; requestedService = skill ? String(service || '') : '';
         closeMenus();
-        if (!await section.open(path || (skill ? 'installed' : 'browse'), opener ? { opener } : {}) || request !== openRequest || destroyed || path) return;
+        if (!await ctx.openSettings(path || (skill ? 'extensions/skills' : 'extensions/browse'), opener ? { opener } : {}) || request !== openRequest || destroyed || path) return;
         if (!skill && category) { await browse?.showCategory(category); return; }
         if (!skill) { await browse?.searchFor(query); return; }
         if (!visible || activeTab !== 'installed') return;
         requestInstalledSkill(skill, beforeOpen);
     };
     window.addEventListener('ouro:open-skills', onOpenSkills);
+    sayExtensions({ facts: sectionFacts, shown() {
+        void readInstalled({ quiet: true, join: true });
+        void store.sources({ fresh: true }).catch(() => null);
+    },
+    // A skill's own acts, pressed from another page of Extensions: its switch, which answers what the host answered and throws
+    // what the card would say; any other act of its card by its name; its card; and Browse with some words searched.
+    turn: (name, on, { say = showToast, ask = captureSkillQuestion(readView) } = {}) => (on ? turnOn(name, null, say, ask) : toggleSkillEnabled(name, false, say)),
+    act: host.runInstalledAction, showSkill: host.showInstalled,
+    browseFor(words, opener) { go('extensions/browse', { opener }); void browse.searchFor(words); },
+    showSide() {} });
     paintFilters(null);
     onPageModuleFacts();
 
-    // `open` is the app's door to the section (app.js `openExtensions`, Settings' door).
-    return { open: section.open, capture: section.capture, destroy() {
+    function destroy() {
         destroyed = true;
         clearListingTimers();
         listingReadController?.abort();
@@ -1582,7 +1580,6 @@ export function initSkills(ctx = {}) {
         sheet?.close();
         browse.destroy();
         sourcesView.destroy();
-        section.destroy();
         stopSync.forEach((off) => off?.());
         offLifecycle();
         stopContributionFacts?.();
@@ -1590,11 +1587,11 @@ export function initSkills(ctx = {}) {
         refreshBtn.removeEventListener('click', onRefresh);
         updateAllBtn.removeEventListener('click', updateAll);
         searchInput.removeEventListener('input', onSearch);
-        viewsRoot.removeEventListener('click', onClick);
+        pages.forEach((page) => page.removeEventListener('click', onClick));
         container.removeEventListener('change', onChange);
         container.removeEventListener('toggle', onToggle, true);
         document.removeEventListener('visibilitychange', onVisibilityChange);
         window.removeEventListener('ouro:open-skills', onOpenSkills);
         stopFolds();
-    } };
+    }
 }

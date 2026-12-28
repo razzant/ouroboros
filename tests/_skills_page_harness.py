@@ -31,20 +31,25 @@ def _document() -> str:
     return (
         f'<!doctype html><html><head>{sheets}</head><body><main id="content"></main>'
         '<script type="module">'
-        'const [{initSkills},{startHostModules},{getContributions}]=await Promise.all(['
-        'import("/static/modules/skills.js"),import("/static/modules/host_modules.js"),import("/static/modules/contributions.js")]);'
+        'const [{initSettings},{initSkills},{settingsAddress,settingsRoot},{startHostModules},{getContributions}]=await Promise.all(['
+        'import("/static/modules/settings.js"),import("/static/modules/skills.js"),import("/static/modules/settings_pages.js"),'
+        'import("/static/modules/host_modules.js"),import("/static/modules/contributions.js")]);'
         'if(new URL(location.href).searchParams.has("host_modules")){const contributions=getContributions();contributions.attach();window.hostRuntime=startHostModules({store:contributions});}'
         'const events=new EventTarget();window.skillSocketEvent=(type)=>events.dispatchEvent(new Event(type));'
         'const ws={on(type,fn){events.addEventListener(type,fn);return()=>events.removeEventListener(type,fn);}};'
-        # Extensions is the place (extensions.js): the app's state and showPage, as app.js gives them, then Skills opened
-        # as an explicit request does, at every width (the list alone would stand first in one column).
+        # The skill pages stand in the real Settings (settings.js `hold`): the app's state and showPage, as app.js gives them,
+        # then Skills opened as an explicit request does. A door that leads out of Extensions is kept for the test to read.
         'const state={activePage:""};'
         'const showPage=async(page,options={})=>{window.shownPage=page;if(state.activePage!==page){state.activePage=page;'
         'document.querySelectorAll(".page").forEach((el)=>el.classList.toggle("active",el.id===`page-${page}`));'
         'window.dispatchEvent(new CustomEvent("ouro:page-shown",{detail:{page}}));}options.enter?.();return true;};'
-        'window.skillsView=initSkills({ws,state,showPage,'
-        'openSettings:(path,options)=>{window.settingsOpened=[path,options];return true;}});'
-        'await window.skillsView.open("installed");'
+        'const settings=initSettings({ws,state,showPage});'
+        'const inside=(open)=>(path,options)=>{if(settingsRoot(settingsAddress(path))==="extensions")return open(path,options);'
+        'window.settingsOpened=[path,options];return true;};'
+        'initSkills({ws,state,showPage,openSettings:inside(settings.open),'
+        'hold(parts){const held=settings.hold(parts);return{...held,go:inside(held.go)};}});'
+        'window.skillsView={open:settings.open,destroy:()=>window.dispatchEvent(new PageTransitionEvent("pagehide"))};'
+        'await settings.open("installed");'
         '</script></body></html>'
     )
 
@@ -178,7 +183,7 @@ def open_skills(page, **facts) -> SkillsPage:
 
 
 def open_view(page, name: str):
-    """Open a page of Extensions (`installed`, `browse`, `sources`, `tools`) as its list's row does, at any width."""
+    """Open a page of Extensions (`installed`, `browse`, `sources`, `tools`) by its address, at any width."""
     assert page.evaluate("(name) => window.skillsView.open(name)", name) is not False
 
 
@@ -196,7 +201,6 @@ def capture(page, browser_name, width, state):
 
 def no_overflow(page) -> bool:
     return page.evaluate("""() => {
-        const scroll = document.querySelector('.skills-scroll');
         return document.documentElement.scrollWidth <= window.innerWidth
-            && (!scroll || scroll.scrollWidth - scroll.clientWidth <= 1);
+            && [...document.querySelectorAll('.skills-scroll')].every((scroll) => scroll.scrollWidth - scroll.clientWidth <= 1);
     }""")

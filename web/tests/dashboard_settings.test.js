@@ -10,7 +10,8 @@ import { STATUS_READ_LIFETIME_MS, accountRows } from '../modules/claudexor_statu
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { AUTONOMY_LEVELS } from '../modules/consciousness_autonomy.js';
 import { cardWords, initConsciousnessDashboard, waitWords } from '../modules/consciousness_dashboard.js';
-import { allowancePresentation, costDashboardPresentation, initCosts, subscriptionDoors } from '../modules/costs.js';
+import { allowancePresentation, costDashboardPresentation, initCosts } from '../modules/costs.js';
+import { subscriptionDoors } from '../modules/costs_subscriptions.js';
 import { focusSettingRow, initDashboard, mountTabSettings } from '../modules/dashboard.js';
 import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_pages.js';
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
@@ -1001,10 +1002,10 @@ test('returning to a Settings level preserves its history entry, including a ref
                 } }) });
             sub.after(() => nav.destroy());
             const panel = new NodeStub('section'); mount.append(panel);
-            panel.innerHTML = renderPageHeader({ page: 'skills' }) + '<input data-setting-control>';
+            panel.innerHTML = renderPageHeader({ page: 'widgets' }) + '<input data-setting-control>';
             const off = bindPageBack({ layers, currentHeader: () => panel.querySelector('.app-page-header'), doc: document, win: window });
             sub.after(off);
-            await nav.go('skills', () => {});
+            await nav.go('widgets', () => {});
             returning = true;
             const field = panel.querySelector('input');
             field.blur = () => { order.push('blur'); document.activeElement = document.body; };
@@ -2677,8 +2678,8 @@ test('Costs gives back what it took when its owner destroys it: its socket, its 
 
 test('the app that mounts Costs destroys it with its other pages when the window goes', () => {
     const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
-    assert.ok(/const costs = initCosts\(\{ \.\.\.ctx, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls, onTabAnswer: tabAnswer\('costs'\) \}\);/.test(app),
-        'the owner keeps what initCosts answers, and hands it the band as it hands Logs');
+    assert.ok(/const costs = initCostsPage\(\{ \.\.\.ctx, layers, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls, onTabAnswer: tabAnswer\('costs'\) \}\);/.test(app),
+        'the owner keeps what initCostsPage answers, and hands it the band as it hands Logs');
     assert.ok(/costs\.destroy\(\);/.test(app.slice(app.indexOf("window.addEventListener('pagehide'"))), 'and gives it back where the other pages are');
 });
 

@@ -11,7 +11,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import HOME, home_answer, needs, open_settings, search_settings, settings_page, top_path
-from tests.settings_section_helpers import header_back, lead_name, show_card, show_page
+from tests.settings_section_helpers import extensions_door, header_back, lead_name, show_card, show_page
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -91,7 +91,7 @@ def test_the_home_answers_from_passive_reads_and_the_card_lists_what_waits(subsc
     ui["settings"]["_meta"]["restart_state"] = {**WAITING, "restart_required": False, "restart_keys": []}
     # The list reads its answers when it comes on screen (settings.js look, #3470), not at a press beside it: Settings
     # shown again after another page reads what waits again.
-    show_page(page, "skills")
+    show_page(page, "widgets")
     ui["reads"].clear()
     show_page(page, "settings")
     page.wait_for_function("() => !document.querySelector('#page-settings [data-needs=restart]')")
@@ -128,7 +128,7 @@ def test_a_stopped_tool_server_is_named_on_the_list_and_asked_again_from_the_car
     expect(note).to_have_text("No answer in time")
     expect(button).to_have_text("Reconnect")
     expect(button).to_be_in_viewport(ratio=1)
-    door = page.locator(f'{HOME} [data-settings-open="page:skills"]')
+    door = page.locator(f'{HOME} [data-settings-open="extensions"]')
     expect(door.locator("[data-settings-answer]")).to_have_text(re.compile(r"^Slack stopped · .*1 of 1 MCP server on$"))
     expect(door.locator('.settings-door-mark[data-hue="owner"]')).to_be_attached()
     expect(card.locator("[data-being-count]")).to_have_text("One thing needs you")
@@ -165,7 +165,7 @@ def test_a_stopped_tool_server_is_named_on_the_list_and_asked_again_from_the_car
     expect(card.locator("[data-being-count]")).to_be_hidden()
     expect(door.locator("[data-settings-answer]")).not_to_contain_text("stopped")
     setup_browser.capture(page, f"settings-stopped-server-again-{width}x{height}")
-    show_page(page, "skills")
+    show_page(page, "widgets")
     show_page(page, "settings")
     expect(row).to_have_count(0)
     page.close()
@@ -252,16 +252,17 @@ SKILLS = {"skills": [dict(name=f"gate_skill_{i}", description="An installed skil
 
 
 def test_a_skill_form_opened_from_skills_leads_back_to_skills(subscription_ui):
-    """Extensions: a skill's own form is a level over its Skills page, with Back to Skills."""
+    """A skill's own form is a level over the Skills page it was opened from, with Back to Skills."""
     ui = subscription_ui
     page = ui["new_page"](viewport={"width": 320, "height": 640}, has_touch=True)
     page.route("**/api/extensions", lambda route: route.fulfill(json=SKILLS))
     page.goto(ui["url"] + "/#skills")
-    # A phone opens Extensions as its list; its Skills row opens the installed skills.
-    page.locator('#page-skills [data-extensions-open="installed"]').click()
+    # The old address opens Extensions in Settings; its count of skills opens the installed skills.
+    extensions_door(page, "extensions/skills").click()
+    skills = settings_page(page, "extensions/skills")
     card = page.locator('.skills-installed-card[data-skill="gate_skill_7"]')
     card.wait_for(state="visible")
-    offered = page.locator('#page-skills [role="menuitem"][data-skill-action="open_settings"]').evaluate_all(
+    offered = skills.locator('[role="menuitem"][data-skill-action="open_settings"]').evaluate_all(
         "items => items.map((item) => item.dataset.skill)")
     assert offered == ["gate_skill_7"], "only the skill that registered a form offers its settings"
 
@@ -271,7 +272,7 @@ def test_a_skill_form_opened_from_skills_leads_back_to_skills(subscription_ui):
         page.locator('[role="menuitem"][data-skill-action="open_settings"][data-skill="gate_skill_7"]:visible').click()
 
     card.locator("[data-skill-menu-trigger]").scroll_into_view_if_needed()
-    kept = page.evaluate("() => document.querySelector('#page-skills .skills-scroll').scrollTop")
+    kept = skills.locator(".skills-scroll").evaluate("node => node.scrollTop")
     assert kept > 0, "the Skills list scrolls at this size, so its place is worth keeping"
     open_form()
     level = settings_page(page, "skill/gate_skill_7")
@@ -282,21 +283,20 @@ def test_a_skill_form_opened_from_skills_leads_back_to_skills(subscription_ui):
     back = header_back(page)
     assert back.is_visible() and back.get_attribute("aria-label") == back.get_attribute("title") == "Back to Skills"
     assert lead_name(page) == "Gate skill settings"
-    assert page.locator("#page-skills .app-page-header [data-mobile-nav-toggle]").is_hidden()
-    assert page.locator("#page-settings").is_hidden(), "the form stands in Extensions, not in Settings"
+    assert page.locator("#page-settings .app-page-header [data-mobile-nav-toggle]").is_hidden()
+    assert skills.is_hidden(), "the form lies over Skills, which stays drawn under it"
     assert page.locator("#extension-settings-sections").count() == 1
     # Only the opened skill's route was read for values.
     assert [path for path in _paths(ui) if path.startswith("api/extensions/")] == ["api/extensions/gate_skill_7/settings"]
     setup_browser.capture(page, "settings-skill-form-320x640")
     page.keyboard.press("Escape")
-    page.locator("#page-skills").wait_for(state="visible")
-    assert page.locator("#page-settings").is_hidden()
+    skills.wait_for(state="visible")
     level.wait_for(state="detached")
-    assert top_path(page) == "", "a local child closes back to the retained Skills view"
-    assert page.evaluate("() => document.querySelector('#page-skills .skills-scroll').scrollTop") == kept
+    assert top_path(page) == "extensions/skills", "a local child closes back to the retained Skills page, and closes nothing else"
+    assert skills.locator(".skills-scroll").evaluate("node => node.scrollTop") == kept
     # The named header Back does the same.
     open_form()
     level.wait_for(state="visible")
     header_back(page).click()
-    page.locator("#page-skills").wait_for(state="visible")
+    skills.wait_for(state="visible")
     page.close()

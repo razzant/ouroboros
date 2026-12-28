@@ -154,11 +154,12 @@ export function bindScrollFade(scroller, { axis = 'y', region = '', stop = false
         // Only focus the keyboard can see is brought clear of the fade. A pointer's focus precedes its click (moving the
         // pressed row would lose the release), and focus handed back after a pointer's menu or dialog must not drag the
         // list after a row that moved meanwhile (a pinned project's row going to the top). A row the keyboard gets back
-        // where it stood stays there; one that moved meanwhile is brought clear.
+        // where it stood stays there; one that moved meanwhile is brought clear. A level or a window that takes the
+        // keyboard for want of a control (`data-layer-landing`) is what the reader begins at, no row to bring into view.
         const row = event.target;
         const unmoved = left?.row === row && offset(row).every((at, i) => Math.abs(at - left.at[i]) < 1);
         left = null;
-        if (row && row !== scroller && !unmoved && !isRestoringFocus(row)
+        if (row && row !== scroller && !unmoved && !isRestoringFocus(row) && !row.hasAttribute?.('data-layer-landing')
             && row.matches?.(':focus-visible') && scroller.contains?.(row)) {
             // A labelled control (a switch and its words) comes clear with its label, then the control itself.
             const label = row.closest?.('label');

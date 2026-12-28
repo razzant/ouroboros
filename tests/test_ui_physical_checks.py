@@ -233,10 +233,10 @@ def test_what_was_not_measured_is_said_and_never_reads_clean():
     single = _view(_band([_control("New circle", 18)]), page="circles")  # one control: nothing to compare it with
     empty = _view(_band([]), page="widgets")
     shut = {"page": "settings", "viewport": "v", "bands": [], "missing": "TimeoutError: Timeout 15000ms exceeded."}
-    door = {"page": "skills", "viewport": "v", "bands": [], "not_walked": "no sidebar row opens it"}
+    door = {"page": "hidden", "viewport": "v", "bands": [], "not_walked": "no sidebar row opens it"}
     found = checks.judge_band([pair, single, empty, door])
     assert found["status"] == "clean" and found["reason"].startswith("2 control(s) in 1 band(s) on 1 page view(s)"), found
-    assert "2 band(s) without a line" in found["reason"] and "not walked: skills" in found["reason"], found
+    assert "2 band(s) without a line" in found["reason"] and "not walked: hidden" in found["reason"], found
     assert [row["page"] for row in found["observations"] if row.get("compared")] == ["circles", "widgets"]
     # A page that did not open: the walk is incomplete, not clean; with a control off its line, it warns.
     incomplete = checks.judge_band([pair, shut])
@@ -398,7 +398,7 @@ def test_a_menu_over_a_control_is_counted_and_never_warned():
 
 def test_nothing_measured_is_not_run_and_never_clean():
     shut = {"page": "settings", "viewport": "v", "bands": [], "missing": "TimeoutError: Timeout 15000ms exceeded."}
-    door = {"page": "skills", "viewport": "v", "bands": [], "not_walked": "no sidebar row opens it"}
+    door = {"page": "hidden", "viewport": "v", "bands": [], "not_walked": "no sidebar row opens it"}
     for views in ([], [_screen()], [shut], [_screen(), door]):
         nothing = checks.judge_cover(views)
         assert nothing["status"] == "not_run" and "nothing to measure" in nothing["reason"], nothing
@@ -410,7 +410,7 @@ def test_nothing_measured_is_not_run_and_never_clean():
     assert incomplete["status"] == "not_run" and incomplete["reason"].startswith("incomplete:"), incomplete
     assert {"page": "settings", "viewport": "v", "missing": shut["missing"]} in incomplete["observations"]
     assert checks.judge_cover([_screen(_layer("notice", "Search failed", _over("Close"))), shut])["status"] == "warn"
-    assert "not walked: skills" in checks.judge_cover([clear, door])["reason"]
+    assert "not walked: hidden" in checks.judge_cover([clear, door])["reason"]
 
 
 def test_a_page_whose_cover_read_failed_leaves_the_walk_incomplete_and_names_the_error():

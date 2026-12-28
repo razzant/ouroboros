@@ -215,9 +215,9 @@ def test_publication_says_actual_visibility_through_confirmation_and_task(skills
                 assert ("becomes public" in payload[field]) == (target != "private")
             toast = page.locator(".toast", has_text=f"publication task publish-{target} started")
             toast.wait_for()
-            # This harness mounts Extensions alone. A successful publication hands the task to chat.
+            # This harness mounts Settings alone. A successful publication hands the task to chat.
             assert page.evaluate("window.shownPage") == "chat"
-            assert page.locator("#page-skills").is_hidden()
+            assert page.locator("#page-settings").is_hidden()
             toast.wait_for(state="detached")
         assert errors == []
     finally:

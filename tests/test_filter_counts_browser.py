@@ -1,7 +1,7 @@
 """A counted filter in real engines (owner decision of 27.11.2026, #4374 item 4): its count is a small mark beside its
 words that draws no box of its own, so it takes no inset. Each chip's words come first and its number after them, and
 the chosen chip's words and number stand at equal insets from its two ends, in either writing direction; the five
-filters of Extensions › Skills stand on one row in the owner's
+filters of Settings › Extensions › Skills stand on one row in the owner's
 window (1230×838, the sidebar at the width the owner keeps) with two-digit counts. While the count kept a padding the
 chosen chip's ink sat 13 px from its start and 17 px from its end, and the fifth filter went to a second row (review of
 02.12.2026). A count not known is an empty mark that takes no room: Settings › Agents with its roster unread says All
@@ -29,7 +29,8 @@ import pytest
 from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_room_shared import VIEWPORT, shot
 from tests._skills_page_harness import fixture
-from tests.settings_browser_helpers import EXTENSIONS, HOME, LANGUAGES, install_language, open_settings, wait_language
+from tests.settings_browser_helpers import HOME, LANGUAGES, SETTINGS, install_language, open_settings, wait_language
+from tests.settings_section_helpers import extensions_door
 from tests.test_agents_settings_browser import LOOK, RosterServer
 from tests.test_design_system_gate_browser import rest
 from tests.test_phone_keyboard_recovery_browser import touch_drag
@@ -38,10 +39,10 @@ from tests.test_skills_sources_browser import _catalog, _sources
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
 
-CHIPS = f"{EXTENSIONS} #skills-installed-filters .filter-chip"
+CHIPS = f"{SETTINGS} #skills-installed-filters .filter-chip"
 INSTALLED_STRIP = "#skills-installed-filters"
 INSTALLED_CHROME = '.skills-search-chrome[data-chrome-pane="installed"]'
-BROWSE_CHIPS = f"{EXTENSIONS} [data-browse-categories] .filter-chip"
+BROWSE_CHIPS = f"{SETTINGS} [data-browse-categories] .filter-chip"
 AGENT_CHIPS = '#page-settings [data-settings-page="agents"] [data-agents-filter]'
 SIDEBAR = 426
 # Each chip's row, its words and number, the insets of its ink (the words' and the number's own text, not their boxes)
@@ -84,7 +85,7 @@ def route_configured_browse(page):
 
 
 def _installed(ui, width, height, *, language=None, touch=False, browse=False):
-    """Extensions › Skills through Settings' door, its five filters counted; answers the page and their measures. With
+    """Settings › Extensions › Skills, its five filters counted; answers the page and their measures. With
     `language` the install is in that language throughout (settings_browser_helpers.install_language); with `touch` a
     finger is the pointer; with `browse` Browse reads the fixture catalog and its sources."""
     page = ui["new_page"](viewport={"width": width, "height": height}, **({"has_touch": True} if touch else {}))
@@ -99,8 +100,9 @@ def _installed(ui, width, height, *, language=None, touch=False, browse=False):
     if language:
         wait_language(page, language)
     page.locator(HOME).wait_for(state="visible")
-    page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
-    page.locator(f'{EXTENSIONS} [data-extensions-open="installed"][aria-current="page"]').wait_for()
+    page.locator(f'{HOME} [data-settings-open="extensions"]').click()
+    extensions_door(page, "extensions/skills").click()
+    page.locator(f'{SETTINGS} [data-settings-page="extensions/skills"]').wait_for()
     page.wait_for_function("(s) => [...document.querySelectorAll(s)].filter((c) => c.querySelector('.filter-count')?.textContent).length === 5",
                            arg=CHIPS)
     # The preferences read is independent of the listing. Wait for the saved column width to be applied;
@@ -111,7 +113,7 @@ def _installed(ui, width, height, *, language=None, touch=False, browse=False):
     rest(page)
     page.wait_for_function("""selector => {
         const chip = document.querySelector(`${selector}.active`);
-        const view = chip?.closest('.extensions-views');
+        const view = chip?.closest('[data-settings-page]');
         if (!view || view.hasAttribute('data-settings-arrive') || getComputedStyle(chip).visibility !== 'visible') {
             return false;
         }
@@ -218,7 +220,7 @@ def _tap_across(page, selector, name):
 @pytest.mark.parametrize("strip", ["agents", "skills"])
 def test_a_tap_just_past_a_filter_toward_the_next_line_chooses_that_filter(ui, strip):
     """On a phone (320×640) Agents' fourth filter, Unavailable, takes a line of its own once the engine's status counts
-    it; on a tablet beside the owner's sidebar (1133×744, Extensions' list beside the page) Skills and Browse wrap
+    it; in a small tablet's window (800×744, the list of Settings beside the page) Skills and Browse wrap
     theirs. The first tap chooses the second line's chip, so the second tap, under All, is seen to choose All again.
     Before the chip owned the full height, the tap under All could choose the chip below it (#4599)."""
     from playwright.sync_api import expect
@@ -234,11 +236,11 @@ def test_a_tap_just_past_a_filter_toward_the_next_line_chooses_that_filter(ui, s
         expect(page.locator(AGENT_CHIPS)).to_have_count(4)
         _tap_across(page, AGENT_CHIPS, f"filter-wrap-agents-{engine}-320x640")
         return
-    page, _chips = _installed(ui, 937, 744, touch=True, browse=True)
-    _tap_across(page, CHIPS, f"filter-wrap-installed-{engine}-937x744")
-    page.locator(f'{EXTENSIONS} [data-extensions-open="browse"]').click()
-    page.locator(f'{EXTENSIONS} .marketplace-card[data-item="ouroboros/weather"]').wait_for()
-    _tap_across(page, BROWSE_CHIPS, f"filter-wrap-browse-{engine}-1133x744")
+    page, _chips = _installed(ui, 800, 744, touch=True, browse=True)
+    _tap_across(page, CHIPS, f"filter-wrap-installed-{engine}-800x744")
+    open_settings(page, "extensions/browse")
+    page.locator(f'{SETTINGS} .marketplace-card[data-item="ouroboros/weather"]').wait_for()
+    _tap_across(page, BROWSE_CHIPS, f"filter-wrap-browse-{engine}-800x744")
 
 
 # Both edges of the final chip must hit it at the same scroll position, without auto-scrolling it into view.
@@ -407,13 +409,13 @@ def test_the_last_installed_filter_stays_in_reach_above_the_keyboard(ui, visible
     }""")
     x, y = result["point"]
     assert result["layoutHeight"] == layout_height and result["visible"] == visible and result["scrollY"] == 0, result
-    assert result["roomHeight"] == visible, ("the room uses the short height before the tap", result)
+    assert visible * 0.8 < result["roomHeight"] < visible, ("the window uses the short height before the tap", result)
     assert result["overflow"] in {"auto", "scroll"} and result["listHeight"] >= 44 and result["listOffset"] > 0, result
     assert 0 < x < width and 0 < y < visible and result["hit"], ("the filtered result is in reach", result)
     page.touchscreen.tap(x, y)
     expect(details).to_have_js_property("open", True)
     tap_height = page.evaluate("() => window.__detailsTapRoomHeight")
-    assert tap_height == visible, ("the room still uses the short height at the Details click", tap_height, result)
+    assert tap_height == result["roomHeight"], ("the window still uses the short height at the Details click", tap_height, result)
     shot(page, f"filter-reach-installed-{ui['engine']}-{width}x{layout_height}-visible{visible}",
          {"x": 0, "y": 0, "width": width, "height": visible})
     page.close()

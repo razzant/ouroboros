@@ -1,7 +1,7 @@
 ---
 name: ui_look
 description: "One read-only tool that looks at Ouroboros's own interface on the live data: the places a change touches, at the owner's window and a phone, in both themes; measurements first, frames as files on request."
-version: 0.1.2
+version: 0.1.3
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -29,11 +29,11 @@ test, check, release step or schedule looks at the product's screens with it.
   `web/` (`web_root`, else this task's body candidate, else the system copy this work
   edits) and the served one, or the files in `changed`. A page whose module imports a
   changed module is looked at whole, with each of its views (tabs, a Dashboard view, a
-  Settings or Extensions page); a class only an app-level module draws, or a class of a
-  changed CSS rule (with its breakpoint), is looked for on every screen. `web/ui.css`,
-  `web/theme.js`, `web/app.js`, `web/index.html`, a changed token or a new order of a
-  stylesheet's rules touch every place. `places` names places instead; `rooms` opens the
-  first Project rooms whatever the plan.
+  Settings page and the pages it lists); a class only an app-level module draws, or a
+  class of a changed CSS rule (with its breakpoint), is looked for on every screen.
+  `web/ui.css`, `web/theme.js`, `web/app.js`, `web/index.html`, a changed token or a new
+  order of a stylesheet's rules touch every place. `places` names places instead, or one
+  page (`settings/extensions`); `rooms` opens the first Project rooms whatever the plan.
 - **How it looks.** At the owner's window from the task's `owner_client` fact (its size and
   pixel ratio; a touch window measures 44 px targets, through the hit area the page adds)
   and at the other kind of window: a 390 px phone beside a desk, a desk beside a touch or

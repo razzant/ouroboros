@@ -1,8 +1,9 @@
 ---
 name: windows_computer_use
 description: Windows desktop reading and element actions through the UI Automation text tree (roles, labels, states, coordinates) - no screenshots, no coordinate clicks.
-version: 0.1.1
+version: 0.1.2
 type: extension
+destination: host
 entry: plugin.py
 plugin_api: "2.0"
 runtime: python3

@@ -8,35 +8,24 @@ import { createLayerStack } from '../modules/layers.js';
 import { createRoomHeader } from '../modules/chat_header.js';
 import { ClassList, installDom, restoreDom } from './chat_dom_fixture.js';
 
-test('Extensions keeps the shared section band; its own box decides, never the window', () => {
+test('the skill pages keep the band and the geometry of every page of Settings; the place\'s box decides, never the window', () => {
     const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
     const ui = readFileSync(new URL('../ui.css', import.meta.url), 'utf8');
-    // The place is a section (ui.css "The section list"): the shared container measures it. Its own
-    // container left with the old Skills page, and the views are pages of the section, so no tabs band
-    // of its own survives.
+    const settings = readFileSync(new URL('../settings.css', import.meta.url), 'utf8');
+    // Settings is a section (ui.css "The section list"): the shared container measures it. Extensions has no container,
+    // band or shell of its own (docs/DESIGN.md §10 "A section with pages").
     assert.match(ui, /\.section-place \{\n    container: sectionplace \/ inline-size;/);
-    assert.doesNotMatch(css, /#page-skills \{ container:/, 'no container of its own: the retired skillspage is gone');
-    assert.doesNotMatch(css, /@container skillspage/);
-    assert.doesNotMatch(css, /#page-skills[^{]*\.app-page-tabs/, 'no tabs band survives the section');
+    for (const sheet of [css, settings, ui]) assert.doesNotMatch(sheet, /#page-skills|\.extensions-|@container skillspage/);
     assert.match(css, /html\[data-layout="docked"\] \.app-page-header\[data-lead\] \{[\s\S]*?grid-template-areas: "title toolbar"/,
         'a wide column keeps the single existing row');
-    // The views own only their search and scroller; the band's end holds the open view's actions, and a
-    // registry page hides that end (extensions.js paintLead).
-    assert.match(css, /\.extensions-toolbar \{ margin-inline-start: auto; \}/);
-    assert.match(css, /\.extensions-toolbar\[hidden\] \{ display: none; \}/);
-    assert.match(css, /#page-skills,\n#page-widgets \{\n    flex-direction: column;\n    min-height: 0;\n    overflow: hidden;\n\}/);
-    assert.match(css, /#page-skills \.skills-scroll \{ padding-top: 0; \}/);
-    assert.match(css, /#page-skills :is\(\.skills-scroll, \.skills-search-chrome\) \{ padding-inline: var\(--page-header-padding-x\); \}/);
-    assert.match(css, /\.extensions-views > \.skills-search-chrome \{ margin-top: var\(--space-2\); \}/);
-    // A return and a page alone rearrange the band by the place's own box, never the window's width.
-    const narrow = css.slice(css.indexOf('.extensions-mark[hidden]'), css.indexOf('.extensions-views[data-settings-arrive'));
-    assert.ok(narrow.includes('@container sectionplace (max-width: calc(40rem - 0.02px)) {'), 'the place\'s box decides');
-    assert.doesNotMatch(narrow, /@media/, 'the column decides, never the window\'s width');
-    assert.match(narrow, /html\[data-layout="stack"\] #page-skills\[data-section-view="page"\] > \.app-page-header \{ grid-template-columns: minmax\(0, 1fr\); grid-template-areas: "lead"; \}/,
-        'a page alone is one lead row: its round Back and its own name');
-    assert.match(narrow, /#page-skills\[data-section-view="home"\] > \.app-page-header\[data-return\] \.section-lead-page \{ display: flex; \}/);
-    assert.match(narrow, /#page-skills\[data-section-view="home"\] > \.app-page-header\[data-return\] \.section-lead-rail \{ display: none; \}/,
-        'a return takes the list\'s row');
+    // A skill page owns only its search and scroller, on the inset of the page's column; its actions end the band's row.
+    assert.match(settings, /\.settings-lead-actions \{ margin-inline-start: auto; \}/);
+    assert.match(settings, /\.settings-lead-actions\[hidden\] \{ display: none; \}/);
+    assert.match(settings, /\.settings-levels > \.settings-live-page \{ grid-area: 1 \/ 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; \}/);
+    assert.match(css, /\.skills-scroll \{ padding: 0 var\(--page-header-padding-x\) var\(--space-5\); \}/);
+    assert.match(css, /\.skills-search-chrome \{\n    flex: 0 0 auto;\n    margin: var\(--space-2\) 0 12px;\n    padding: 0 var\(--page-header-padding-x\);/);
+    assert.match(css, /@container sectionplace \(min-width: 40rem\) \{\n    \.settings-shell\[data-section-view="page"\] :is\(\.skills-scroll, \.skills-search-chrome\) \{ padding-inline-start: var\(--space-4\); \}/,
+        'beside the list the page\'s own box decides, as for every page there');
 });
 
 test('a section band has the same inset without native chrome and one leading edge with or without a return', () => {
@@ -452,7 +441,7 @@ test('the optional toolbar class cannot create an HTML attribute or node', () =>
 test('a named return occupies one shell slot in both layouts, and clearing releases it', (t) => {
     const { mount, window } = setup(t);
     const page = new NodeStub(); page.className = 'page';
-    page.innerHTML = renderPageHeader({ page: 'skills', tabsHtml: '<div role="tablist"></div>' });
+    page.innerHTML = renderPageHeader({ page: 'widgets', tabsHtml: '<div role="tablist"></div>' });
     mount.append(page);
     const header = page.querySelector('.app-page-header');
     header.toggleAttribute = (name, on) => on ? header.setAttribute(name, '') : header.removeAttribute(name);

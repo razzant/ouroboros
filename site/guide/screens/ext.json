@@ -188,8 +188,8 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"browse\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/browse\"]"],
         ["fill", "#skills-browse-chrome input[type=\"search\"]", "calendar"]
       ]
     },
@@ -645,8 +645,8 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"installed\"]"]
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/skills\"]"]
       ]
     },
     "grant-ask": {
@@ -654,8 +654,8 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"installed\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/skills\"]"],
         ["tap", ".skills-card[data-skill=\"slack_bridge\"] [data-skill-action=\"grant\"]"]
       ]
     },
@@ -663,7 +663,8 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["fill", "[data-connections-search]", "MCP servers"],
         ["tap", "[data-extensions-open=\"tools\"]"]
       ]
     },
@@ -671,7 +672,8 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["fill", "[data-connections-search]", "MCP servers"],
         ["tap", "[data-extensions-open=\"tools\"]"],
         ["tap", "[data-tools-add]"],
         ["fill", "[data-mcp-field=\"name\"]", "Sentry"],
@@ -682,8 +684,8 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"installed\"]"],
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/skills\"]"],
         ["tap", ".skills-card[data-skill=\"telegram\"] [data-skill-menu-trigger]"]
       ]
     },
@@ -691,8 +693,8 @@
       "do": [
         ["nav"],
         ["tap", "[data-nav-page=\"settings\"]"],
-        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
-        ["tap", "[data-extensions-open=\"installed\"]"]
+        ["tap", "#page-settings [data-settings-open=\"extensions\"]"],
+        ["tap", "[data-extensions-open=\"extensions/skills\"]"]
       ]
     }
   }

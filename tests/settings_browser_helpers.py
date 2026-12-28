@@ -8,16 +8,13 @@ the shell's (settings.js: ``[data-settings-home]``, ``[data-settings-page]``, ``
 rows ``[data-needs]``, the search field ``#settings-search`` and a result ``[data-settings-result]``) and the row
 helper's (settings_controls.js:
 ``[data-setting-row]``, ``[data-setting-control]``, ``[data-setting-result]``; an editor's ``[data-entry-id]``,
-``[data-editor-save]``, ``[data-editor-result]``). The pages that moved to Extensions (MCP servers, a skill's form, the
-skill sources) keep their old addresses: the opener shows them in ``#page-skills``, and the helpers read whichever
-section is shown."""
+``[data-editor-save]``, ``[data-editor-result]``)."""
 from __future__ import annotations
 
 from urllib.parse import urlparse
 
 SETTINGS = "#page-settings"
 HOME = f"{SETTINGS} [data-settings-home]"
-EXTENSIONS = "#page-skills"
 
 # An install in a left-to-right and in a right-to-left language: the fields the page reads of the gateway's answer
 # (gateway/ui_i18n.py memory_payload), a profile and no words of its own, so labels stay English and only the
@@ -41,17 +38,9 @@ def wait_language(page, language):
                            arg=[language["language"], "rtl" if language["profile"]["direction"] == "rtl" else ""])
 
 
-def in_extensions(path: str) -> bool:
-    """A page of Extensions (settings_pages.js ``extensionsPageOf``): its old Settings address opens it there."""
-    head = str(path or "").split("/")[0]
-    return head in {"tools", "skill"} or path == "skill-sources"
-
-
 def settings_page(page, path: str = ""):
-    """The locator of the level showing `path` ('' is the home); a page of Extensions is drawn in that place."""
-    if not path:
-        return page.locator(HOME)
-    return page.locator(f'{EXTENSIONS if in_extensions(path) else SETTINGS} [data-settings-page="{path}"]')
+    """The locator of the level showing `path` ('' is the home)."""
+    return page.locator(f'{SETTINGS} [data-settings-page="{path}"]' if path else HOME)
 
 
 def open_settings(page, path: str = "", row: str = "", *, timeout: float = 10_000):
@@ -66,14 +55,15 @@ def open_settings(page, path: str = "", row: str = "", *, timeout: float = 10_00
     return level
 
 
-# Settings has no tab strip: what it shows is its home, every page a module registered, the pages it shows beside the
-# Dashboard (live_pages.js), and, where a page lists entries, the editor of one. `skill` is the list of skill forms; a
-# skill's own page needs a skill, so the caller names one that registered a form. A path no page registers is no view:
-# it lands on the home.
+# Settings has no tab strip: what it shows is its home, every page a module registered, the skill pages it keeps mounted
+# (skills.js), the pages it shows beside the Dashboard (live_pages.js), and, where a page lists entries, the editor of
+# one. `skill` is the list of skill forms; a skill's own page needs a skill, so the caller names one that registered a
+# form. A path no page registers is no view: it lands on the home.
 SETTINGS_PATHS = """async (skill) => {
     const { settingsPagePrefixes } = await import('/static/modules/settings_pages.js');
     const { LIVE_PAGES } = await import('/static/modules/live_pages.js');
-    return [...settingsPagePrefixes().flatMap((path) => (path === 'skill' && skill ? ['skill', `skill/${skill}`] : [path])), ...LIVE_PAGES];
+    const kept = [...document.querySelectorAll('#page-settings .settings-live-page')].map((each) => each.dataset.settingsPage);
+    return [...new Set([...settingsPagePrefixes().flatMap((path) => (path === 'skill' && skill ? ['skill', `skill/${skill}`] : [path])), ...kept, ...LIVE_PAGES])];
 }"""
 SETTLED = "() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))"
 
@@ -107,13 +97,11 @@ def walk_settings(page, measure, *, skill: str = "", settle=None):
     return paths
 
 
-# The section shown now: Settings, or Extensions where a page of Extensions was asked of Settings (settings.js).
-_SHOWN_LEVELS = ("[...document.querySelectorAll('#page-settings.active [data-settings-page], #page-skills.active "
-                 "[data-settings-page]')]")
+_SHOWN_LEVELS = "[...document.querySelectorAll('#page-settings.active [data-settings-page]')]"
 
 
 def top_path(page) -> str:
-    """The path the shown section shows now ('' is the home): the visible level, else the home."""
+    """The path Settings shows now ('' is the home): the visible level, else the home."""
     return page.evaluate(f"""() => {{
         const levels = {_SHOWN_LEVELS}.filter((e) => !e.hidden);
         return levels.length ? levels.at(-1).dataset.settingsPage : '';
@@ -123,14 +111,12 @@ def top_path(page) -> str:
 def go_back(page):
     """Press the section header's Back and return the path shown after it."""
     before = top_path(page)
-    place = page.locator("#page-settings.active, #page-skills.active").get_attribute("id")
-    page.locator("#page-settings.active > .app-page-header [data-shell-back], "
-                 "#page-skills.active > .app-page-header [data-shell-back]").click()
-    page.wait_for_function("""([place, before]) => {
-        const root = document.getElementById(place);
+    page.locator("#page-settings.active > .app-page-header [data-shell-back]").click()
+    page.wait_for_function("""before => {
+        const root = document.getElementById('page-settings');
         return !root.classList.contains('active') || ![...root.querySelectorAll('[data-settings-page]')]
             .some(e => !e.hidden && e.dataset.settingsPage === before);
-    }""", arg=[place, before])
+    }""", arg=before)
     return top_path(page)
 
 
@@ -171,7 +157,7 @@ _WATCH_ROW = """id => {
         if (records.some((record) => row(record.target)?.dataset.settingRow === id
             && (record.type === 'attributes' ? record.target.getAttribute('aria-busy') === 'true' : Boolean(line(record.target))))) seen.moved = true;
     });
-    observer.observe(document.querySelector('#page-settings.active, #page-skills.active') || document.querySelector('#page-settings'),
+    observer.observe(document.querySelector('#page-settings'),
         { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['aria-busy'] });
     window.__ouroRowWatch?.observer.disconnect();
     window.__ouroRowWatch = { seen, observer };
@@ -202,7 +188,7 @@ def commit_row(page, row_id: str, value=None, *, timeout: float = 10_000) -> str
         control.fill(str(value))
         control.evaluate("element => element.blur()")
     page.wait_for_function("""id => {
-        const rows = [...document.querySelectorAll(`#page-settings [data-setting-row="${CSS.escape(id)}"], #page-skills [data-setting-row="${CSS.escape(id)}"]`)];
+        const rows = [...document.querySelectorAll(`#page-settings [data-setting-row="${CSS.escape(id)}"]`)];
         const row = rows.find((node) => node.getClientRects().length);
         const line = row?.querySelector('[data-setting-result]');
         if (!(line && window.__ouroRowWatch?.seen.moved && !row.querySelector('[aria-busy="true"]') && line.textContent.trim())) return false;
@@ -232,8 +218,7 @@ def press_editor_save(page, *, timeout: float = 10_000, answer=None) -> str:
     if answer is not None:
         answer(page)
     page.wait_for_function("""before => {
-        const levels = [...document.querySelectorAll('#page-settings.active [data-settings-page], #page-skills.active [data-settings-page]')]
-            .filter((e) => !e.hidden);
+        const levels = [...document.querySelectorAll('#page-settings.active [data-settings-page]')].filter((e) => !e.hidden);
         const editor = levels.at(-1);
         const line = editor?.querySelector('[data-editor-result]');
         const save = editor?.querySelector('[data-editor-save]');

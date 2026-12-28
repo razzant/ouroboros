@@ -879,6 +879,9 @@ and pre-ledger history, rows without a readable time. All `day` rows together eq
   processor time, once, nearly all of it inside SQLite with the interpreter free, and
   8 MB of memory. In WAL writers go on meanwhile; with a rollback journal (§1) a COMMIT
   waits for that one read. A write carries one summary row more.
+- **One day by work** (`gateway/cost_month.py`, the Costs page) is read from that day's calls
+  alone, in short reads by their place in the ledger, under the same rule of whose day it
+  is; so its rows add up to the stored day. 10,000 calls of 300,000 take under a second.
 - **An older version** does not read the scope and leaves its rows alone. The journal of
   §7 does not carry them; the import that follows counts its days as it builds the
   store, so a new ledger is counted from its birth.

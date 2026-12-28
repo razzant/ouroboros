@@ -91,8 +91,8 @@ const obstacle = (key, words, { why = '', act = '', label = '' } = {}) => `<div 
     <span class="ui-row-title">${words}</span><span class="ui-row-meta">${why}</span>
     <span class="ui-row-actions">${act ? `<button type="button" class="btn btn-default btn-sm" ${act}>${label}</button>` : ''}</span></div>`;
 const CONFIRM = { act: 'data-form-confirm', label: 'Confirm' };
-const EXTENSIONS = { act: 'data-door="page:skills"', label: 'Open Extensions' };
-const skillDoor = (skill) => `data-door="skills:skill/${encodeURIComponent(skill)}"`;
+const EXTENSIONS = { act: 'data-door="extensions"', label: 'Open Extensions' };
+const skillDoor = (skill) => `data-door="skill/${encodeURIComponent(skill)}"`;
 
 /**
  * The form of one part. `part(routing)` is what is saved (null: nothing yet), `draftOf(part, seen)` the draft that says
@@ -474,7 +474,7 @@ function mountRules(container, { path, ctx }) {
         }
         if (!router) return '';
         return `<button type="button" class="ui-row settings-row" data-row-key="door" data-kind="door" ${skillDoor(skillOfRouter(router))}><span class="ui-row-title">Skill</span>
-            <span class="ui-row-meta">${SKILL_HELP}</span><span class="ui-row-actions"><span class="settings-row-value" data-i18n-authored>${escapeHtml(title)}</span>${doorSign('skills:skill')}</span></button>`;
+            <span class="ui-row-meta">${SKILL_HELP}</span><span class="ui-row-actions"><span class="settings-row-value" data-i18n-authored>${escapeHtml(title)}</span>${doorSign('skill')}</span></button>`;
     }
     function paint({ seen, draft }) {
         // Nothing can apply rules, none are saved and none are begun: the page says what is needed, with no form to

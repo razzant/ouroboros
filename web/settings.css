@@ -31,8 +31,9 @@ html[data-layout="docked"] .settings-page { overflow-y: scroll; }
 html[data-layout="stack"] .settings-page { padding-inline: 12px; }
 .settings-levels > .settings-page { grid-area: 1 / 1; }
 .settings-page[hidden] { display: none; }
-/* A page both lists show (live_pages.js): the level is only its place. The page's one body stands in it as in its
-   Dashboard panel, the scroller with its own inset (style.css "The Dashboard tab body"). */
+/* A page its own module keeps mounted: the level is only its place. The one body of a page both lists show (live_pages.js)
+   stands in it as in its Dashboard panel, the scroller with its own inset (style.css "The Dashboard tab body"); a skill
+   page (skills.js) is a search row over its scroller. */
 .settings-levels > .settings-live-page { grid-area: 1 / 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .settings-live-page[hidden] { display: none; }
 .settings-live-page:focus, .settings-live-page > .dashboard-body:focus { outline: none; }
@@ -51,8 +52,11 @@ html[data-layout="stack"] .settings-page { padding-inline: 12px; }
    over the home alone, stands its search field; over a page, `(‹) <page>` in the header's one title style. The band
    holds no actions of Settings' own pages (style.css, a section place's band), so the field ends where the cards end;
    a page both lists show brings the control its band holds (Costs' Refresh, live_pages.js: `[data-controls]`), and
-   the band then stands in flow over the page, as the Dashboard's does. */
+   the band then stands in flow over the page, as the Dashboard's does. The skill pages' actions (settings.js `hold`)
+   end the row over their pages alone, which always lie deeper than the list. */
 .settings-lead .settings-search { flex: 1 1 auto; min-width: 0; }
+.settings-lead-actions { margin-inline-start: auto; }
+.settings-lead-actions[hidden] { display: none; }
 
 /* Two panes: the home is the rail beside the page, and a page is always open (settings.js: the last one opened, Models
    the first time; the list's Ouroboros row opens Ouroboros's card in the page's pane). */
@@ -701,12 +705,12 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
     }
 
     /* A narrow field row: the input on its own line, the buttons under it from the left. */
-    :where(#page-settings, #page-skills) .secret-input-row {
+    :where(#page-settings) .secret-input-row {
         display: flex;
         flex-wrap: wrap;
     }
-    :where(#page-settings, #page-skills) .secret-input-row > input,
-    :where(#page-settings, #page-skills) .secret-input-row > .settings-secret-value { flex: 1 1 100%; }
+    :where(#page-settings) .secret-input-row > input,
+    :where(#page-settings) .secret-input-row > .settings-secret-value { flex: 1 1 100%; }
 
 }
 /* Outside Settings these classes keep their window rule (the first-run wizard, a place's sheet, Costs, a secret
@@ -727,12 +731,12 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
     .settings-provider-head > .settings-provider-toggle:where(:not(#page-settings *)) { flex-basis: 100%; }
 
     /* A narrow field row: the input on its own line, the buttons under it from the left. */
-    .secret-input-row:where(:not(#page-settings *, #page-skills *)) {
+    .secret-input-row:where(:not(#page-settings *)) {
         display: flex;
         flex-wrap: wrap;
     }
-    .secret-input-row > input:where(:not(#page-settings *, #page-skills *)),
-    .secret-input-row > .settings-secret-value:where(:not(#page-settings *, #page-skills *)) { flex: 1 1 100%; }
+    .secret-input-row > input:where(:not(#page-settings *)),
+    .secret-input-row > .settings-secret-value:where(:not(#page-settings *)) { flex: 1 1 100%; }
 
 }
 
@@ -996,12 +1000,12 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
 .mcp-import-entry-head { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
 .mcp-import-choice { display: inline-flex; align-items: center; gap: var(--checkbox-gap); cursor: pointer; }
 @container (max-width: 26rem) {
-    :where(#page-settings, #page-skills) .mcp-header-row { grid-template-columns: minmax(0, 1fr); }
+    :where(#page-settings) .mcp-header-row { grid-template-columns: minmax(0, 1fr); }
 }
-/* Outside Settings and Extensions these classes keep their window rule (the first-run wizard, a place's sheet, Costs,
+/* Outside Settings these classes keep their window rule (the first-run wizard, a place's sheet, Costs,
    a secret request): there no pane measures them. */
 @media (max-width: 600px) {
-    .mcp-header-row:where(:not(#page-settings *, #page-skills *)) { grid-template-columns: minmax(0, 1fr); }
+    .mcp-header-row:where(:not(#page-settings *)) { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* About (Host computer › About): a centred block in its card, its name at the page size and the versions as one meta line. */
@@ -1060,8 +1064,7 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
 .settings-row-fact { flex-basis: 100%; }
 /* Main, a fallback or a role whose key cannot send: its line says so in the warning colour (these rows have no tinted
    body, so the light theme's unset warning word would leave it unmarked). */
-#page-settings :is(.ui-row-meta, .models-main-meta, [data-setting-meta])[data-tone="warn"],
-#page-skills :is(.ui-row-meta, [data-setting-meta])[data-tone="warn"] { color: var(--status-warn-fg); }
+#page-settings :is(.ui-row-meta, .models-main-meta, [data-setting-meta])[data-tone="warn"] { color: var(--status-warn-fg); }
 .settings-row-result { min-height: 0; }
 /* A row's result stands on a line of its own under the row's words and control, the full width of the row (the rows
    draw it after their control). It never lies over the title, the words or the control, and the control does not move
@@ -1553,3 +1556,138 @@ textarea.ui-control.settings-rules-text {
 .agent-family-accounts .account-resource-panel { margin-top: var(--space-2); }
 .agent-family-accounts .account-resource-head { flex-wrap: wrap; }
 .agent-family-accounts .account-resource-head > h5 { overflow-wrap: normal; }
+
+/* ---- Settings › Extensions: the sheet of connections (extensions_sheet.js) and a service's page (service_page.js) ----
+   One list of services by what they are for. A row is a door: a 20 px glyph in a 22 px column, the name, one fact at its end
+   and the chevron, or a button beside the door in its place. In one column the groups follow the order they are read in; from
+   600 px of the page what a person works with stands beside where Ouroboros talks. */
+.connections { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.connections p { margin: 0; }
+.connections-said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.connections-search { --search-h: 44px; }
+.connections .section-group-title { padding-inline: 18px; }
+.connection-groups { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4) 18px; align-items: start; }
+.connection-groups[hidden], .connections [hidden] { display: none; }
+@container settingspane (min-width: 600px) {
+    .connection-groups { grid-template: auto auto auto 1fr / repeat(2, minmax(0, 1fr)); }
+    .connection-groups > * { grid-column: 1; }
+    .connection-groups > :only-child { grid-column: 1 / -1; }
+    /* The second column is the work's beside where Ouroboros talks, else the skills'. */
+    .connection-groups > :is([data-group="work"]:not(:first-child), [data-group="skills"]:not(:only-child)) { grid-column: 2; grid-row: 1 / -1; }
+    .connection-groups > [data-group="work"]:not(:first-child) ~ [data-group="skills"]:not(:only-child) { grid-column: 1; grid-row: auto; }
+}
+.connection-rows { --card-pad: 6px; display: flex; flex-direction: column; gap: 0; min-width: 0; }
+.connection-row { display: flex; align-items: center; min-width: 0; scroll-margin-top: calc(var(--settings-pin-top) + var(--space-2)); }
+.connection-row > .btn { flex: none; margin-inline: var(--space-1) 6px; }
+.connection-door {
+    flex: 1 1 auto;
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-width: 0;
+    min-height: 45px;
+    padding: 0 10px 0 var(--space-3);
+    border: 0;
+    border-radius: var(--radius-inner);
+    background: transparent;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: var(--type-body);
+    line-height: var(--line-body);
+    text-align: start;
+    cursor: pointer;
+    transition: var(--motion-tone);
+}
+@media (hover: hover) { .connection-door:hover { background: var(--tone-quiet-hover); } }
+.connection-door:active { filter: var(--press); }
+.connection-door:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+html[data-layout="stack"] .connection-door { min-height: 52px; }
+.connection-glyph { flex: none; display: grid; place-items: center; width: 22px; height: 22px; color: var(--text-secondary); }
+/* A long name leaves its fact room for a count of three digits; the owner's move is always read whole. */
+.connection-name { flex: 0 1 auto; min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.connection-fact {
+    flex: 1 1 0;
+    min-width: 3.75rem;
+    overflow: hidden;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+    text-align: end;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.connection-fact:empty { display: none; }
+.connection-fact[data-owner] { flex: 1 0 auto; color: var(--status-warn-fg); font-weight: 600; }
+.connection-door > .ui-door-sign { margin-inline-start: auto; color: var(--text-disabled); }
+.connection-row[data-quiet] :is(.connection-name, .connection-glyph) { color: var(--text-meta); }
+.connection-none { padding: var(--space-3); color: var(--text-meta); }
+.connection-off > summary {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-height: 40px;
+    padding-inline: var(--space-3);
+    border-radius: var(--radius-inner);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    list-style: none;
+    cursor: pointer;
+}
+.connection-off > summary::-webkit-details-marker { display: none; }
+.connection-off > summary > svg { flex: none; width: 22px; color: var(--text-disabled); transition: rotate var(--motion-fade) var(--ease-sheet); }
+.connection-off[open] > summary > svg { rotate: 180deg; }
+@media (hover: hover) { .connection-off > summary:hover { background: var(--tone-quiet-hover); } }
+.connection-off > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+html[data-layout="stack"] .connection-off > summary { min-height: 48px; }
+
+/* What is broken: the amber of the owner's move, with the one button that mends it; answered again, it is green in its place. */
+.connection-lines { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.connection-line {
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: var(--space-2) 14px;
+    min-height: 68px;
+    padding: var(--space-3) 14px var(--space-3) 18px;
+    border-radius: var(--radius-object);
+    background: var(--tone-amber);
+    transition: var(--motion-tone);
+}
+.connection-line:focus { outline: none; }
+.connection-line:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.connection-line-said { color: var(--status-warn-fg); font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; }
+.connection-line .connection-glyph { color: var(--status-warn-fg); }
+.connection-line-why { color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); }
+.connection-line > .btn { min-width: 116px; }
+.connection-line-raw { grid-column: 2 / -1; min-width: 0; }
+.connection-line[data-tone="ok"] { background: var(--tone-green); }
+.connection-line[data-tone="ok"] :is(.connection-line-said, .connection-glyph) { color: var(--status-ok-fg); }
+html[data-layout="stack"] .connection-line { --control-h: var(--touch-target-min); grid-template-columns: 22px minmax(0, 1fr) auto; }
+html[data-layout="stack"] .connection-line > .btn { grid-column: 1 / -1; }
+
+/* One quiet fact with its way on, and the sign-in open under a row or a line: trays, never a second card. */
+.connections-note, .connection-step { border-radius: var(--radius-inner); background: var(--surface-tray); }
+.connections-note { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) var(--space-2) 18px; }
+.connections-note > span { flex: 1 1 12rem; min-width: 0; font-size: var(--type-body); line-height: var(--line-body); overflow-wrap: anywhere; }
+.connections-note[data-tone="danger"] > span { color: var(--status-error-fg); }
+.connections-note[data-tone="warn"] > span { color: var(--status-warn-fg); }
+/* The block of a skill's card, here for one service: while its form is open the form is all of it. */
+.connection-step { display: flex; align-items: flex-start; gap: var(--space-2); margin: 2px 0; padding: var(--space-3); scroll-margin-bottom: var(--space-4); }
+.connection-step .skills-tray { padding: 0; background: transparent; }
+.connection-step .settings-card-head:has(+ [data-sign-in-part="editor"]:not([hidden])) { display: none; }
+.connections .settings-card-title { display: block; min-height: 0; }
+.connection-step:focus { outline: none; }
+.connection-step > [data-step-body] { flex: 1 1 auto; min-width: 0; }
+.connection-step-close { flex: none; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-secondary); cursor: pointer; }
+@media (hover: hover) { .connection-step-close:hover { background: var(--tone-quiet-hover); color: var(--text-primary); } }
+
+/* A service's page: what it does now and its switch, then its accounts, its chats by circle and what it is made of. */
+.connection-lead { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
+.connection-lead-words { flex: 1 1 10rem; min-width: 0; }
+.connections [data-service-head], .connections [data-service-accounts], .connections [data-service-body] { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.connections [data-service-head]:empty, .connections [data-service-body]:empty { display: none; }
+.connection-chats { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4) 18px; align-items: start; }
+.connection-chats-column { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+@container settingspane (min-width: 600px) { .connection-chats:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

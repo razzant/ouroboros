@@ -19,7 +19,7 @@ pytest_plugins = ("tests.test_ui_smoke_playwright",)
 pytestmark = [pytest.mark.ui_browser]
 
 MONTH, ZONE = "OUROBOROS_MONTHLY_BUDGET_USD", "OUROBOROS_BUDGET_TIMEZONE"
-FIELD, ROW = f"#setting-{MONTH}", f'[data-setting-row="{MONTH}"]'
+FIELD, ROW = (f'[data-costs-view="breakdown"] {part}' for part in (f"#setting-{MONTH}", f'[data-setting-row="{MONTH}"]'))
 HERE = "America/New_York"
 
 
@@ -77,6 +77,11 @@ def test_the_limit_for_each_month_goes_from_the_page_to_the_ledger_and_back(dire
             expect(page.locator(f"#{node}")).to_have_text(words, timeout=60_000)
         assert page.inner_text("#cost-when").replace("\u00a0", " ").endswith(when)
 
+    def breakdown(page):
+        """While a month rules the page opens on it; the sum's row and the all-time facts stand a level further."""
+        page.locator('[data-costs-view="month"] >> text=Full breakdown').click(timeout=60_000)
+        expect(page.locator(FIELD)).to_be_visible()
+
     def typed(page, text):
         with _saving(page):
             page.fill(FIELD, text)
@@ -92,10 +97,12 @@ def test_the_limit_for_each_month_goes_from_the_page_to_the_ledger_and_back(dire
             card(page, "Total budget", "$101", "$99 left")
             assert "spent since" not in page.inner_text(f"{FIELD}-meta")
             typed(page, "20")
+            breakdown(page)
             card(page, "This month", "$2", "$18 left", turns)
             assert stored() == {MONTH: 20, ZONE: HERE}
 
             other = opened(browser, "Asia/Tokyo")  # a raise from another country moves no midnight
+            breakdown(other)
             card(other, "This month", "$2", "$18 left", turns)
             typed(other, "30")
             card(other, "This month", "$2", "$28 left", turns)
@@ -106,10 +113,11 @@ def test_the_limit_for_each_month_goes_from_the_page_to_the_ledger_and_back(dire
 
             typed(page, "1")
             card(page, "This month", "$2", "Limit reached: new paid work is refused", turns)
-            _nav(page, "chat")
+            page.click(".place-window .place-close")
             expect(page.locator("#chat-budget-text")).to_have_text("$2 of $1", timeout=60_000)
             _nav(page, "dashboard")
             page.click('[data-dashboard-tab="costs"]')
+            breakdown(page)
             with _saving(page):
                 page.click(f"{ROW} [data-setting-no-limit]")  # "Remove the monthly limit", its own act
             card(page, "Total budget", "$101", "$99 left")

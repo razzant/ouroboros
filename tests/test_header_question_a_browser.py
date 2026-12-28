@@ -15,6 +15,8 @@ import pytest
 from tests import test_subscription_setup_browser as setup_browser
 from tests._shared import answer_projects
 from tests._shell_navigation import close_place, open_nav, rest
+from tests.settings_browser_helpers import open_settings
+from tests.settings_section_helpers import extensions_door, extensions_page, open_extensions
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -346,24 +348,29 @@ def test_page_bars_hold_their_navigation_on_a_desk_and_keep_it_under_the_row_on_
     engine = engine_ui['engine']
     page = _open(engine_ui, 1087, 801)
     try:
-        extensions = page.locator('#page-skills')
-        rail = extensions.get_by_role('navigation', name='Extensions')
-        installed = rail.locator('[data-extensions-open="installed"]')
-        refresh = extensions.locator('#skills-refresh')
-        for name in ('skills', 'files'):
+        settings, extensions, skills = page.locator('#page-settings'), extensions_page(page), page.locator('#skills-pane-installed')
+        installed = extensions.locator('[data-extensions-open="extensions/skills"]').first
+        refresh = settings.locator('#skills-refresh')
+
+        def show(name):  # Skills is a page of Settings over Extensions; it answers the place whose bar it stands under
+            if name == 'skills':
+                open_extensions(page, 'extensions/skills')
+                return 'settings'
             open_nav(page, name)
-            bar = page.evaluate(BAR, name)
+            return name
+
+        for name in ('skills', 'files'):
+            bar = page.evaluate(BAR, show(name))
             assert bar['lead'] and 'data-lead' in bar['attrs'] and not bar['under'], (name, bar)
             assert bar['height'] == 58 and bar['centres'] and max(bar['centres']) - min(bar['centres']) <= 1, (name, bar)
             assert abs(bar['centres'][0] - 29) <= 1, (name, bar)
             if name == 'files':
                 assert abs(bar['first'] - 20) <= 1, bar  # the folder path starts the band
             else:
-                assert rail.locator('.section-row-title').all_inner_texts() == ['Skills', 'MCP servers', 'Browse', 'Sources']
-                assert installed.is_visible() and installed.get_attribute('aria-current') == 'page'
-                assert extensions.get_by_role('tablist').count() == 0
-                assert extensions.locator('#skills-pane-installed').is_visible()
-                assert refresh.is_visible()
+                assert extensions.locator('.section-group-title').last.text_content() == 'Skills'
+                assert settings.locator('[data-settings-open="extensions"]').get_attribute('aria-current') == 'page'
+                assert settings.locator('.settings-live-page').get_by_role('tablist').count() == 0
+                assert skills.is_visible() and refresh.is_visible()
                 end = refresh.evaluate("el => document.querySelector('.place-close').getBoundingClientRect().left - el.getBoundingClientRect().right")
                 assert 6 <= end <= 10, end  # the page action ends the row, beside the window's own ×
             # The strip lends its shadows room below the bar but never takes a press meant for the page.
@@ -379,8 +386,7 @@ def test_page_bars_hold_their_navigation_on_a_desk_and_keep_it_under_the_row_on_
         for top in (66, 52, 33):
             _band(page, top)
             for name in ('skills', 'files'):
-                open_nav(page, name)
-                native = page.evaluate(BAR, name)
+                native = page.evaluate(BAR, show(name))
                 assert native['height'] == 58 and all(abs(c - 29) <= 1 for c in native['centres']), (top, name, native)
         _band(page)
         page.set_viewport_size({'width': 1280, 'height': 801})
@@ -429,24 +435,27 @@ def test_page_bars_hold_their_navigation_on_a_desk_and_keep_it_under_the_row_on_
         assert page.locator('#page-costs').is_visible()
         assert page.locator('#page-dashboard [role=tablist]').is_visible()
 
-        # Extensions by its own address, so no return to Settings stands under its levels (its sidebar row is gone,
-        # owner 24.11; entered through Settings' door it would be that jump's level).
+        # Extensions by its old address, a page of Settings; on a phone Skills lies over it, under one row that holds its
+        # Back, its name and its action.
         page.evaluate("location.hash = 'skills'")
         page.reload()  # the address is read when the page loads
-        extensions.wait_for(state='visible')
+        installed.wait_for()
+        installed.click()
+        skills.wait_for()
         page.set_viewport_size({'width': 390, 'height': 844})
-        back = extensions.get_by_role('button', name='Back to Extensions', exact=True)
+        back = settings.get_by_role('button', name='Back to Extensions', exact=True)
         back.click()
         installed.wait_for()
-        header = extensions.locator('.app-page-header')
+        header = settings.locator('.app-page-header')
         band = header.bounding_box()
-        assert rail.bounding_box()['y'] >= band['y'] + band['height'] - 1
-        assert extensions.locator('#skills-pane-installed').is_hidden()
+        assert extensions.bounding_box()['y'] >= band['y'] + band['height'] - 1
+        assert skills.is_hidden()
         installed.click()
-        assert rail.is_hidden() and extensions.locator('#skills-pane-installed').is_visible()
+        skills.wait_for()
+        assert extensions.is_hidden()
         assert header.get_by_role('heading', name='Skills', exact=True).is_visible()
         assert back.is_visible() and refresh.is_visible()
-        assert page.evaluate(BAR, 'skills')['height'] <= 67
+        assert page.evaluate(BAR, 'settings')['height'] <= 67
     finally:
         page.close()
 
@@ -741,9 +750,9 @@ def test_files_navigation_and_actions_survive_resizing(engine_ui, theme):
 
 
 @pytest.mark.parametrize('theme', ['light', 'dark'])
-def test_extensions_pages_and_existing_toolbar_survive_a_narrow_content_column(engine_ui, theme):
-    """Extensions (the place whose id stays `skills`): the skill view's actions end the head and stay inside the window
-    at its narrowest; its pages are the list's rows, never tabs, and each row still opens its page."""
+def test_the_skill_pages_and_their_toolbar_survive_a_narrow_content_column(engine_ui, theme):
+    """The skill pages of Settings: their actions end the head and stay inside the window at its narrowest; they are opened
+    by the rows of Extensions, never tabs, and stay the same elements through every width."""
     page = _open(engine_ui, 720, 801)
     try:
         page.unroute('**/api/extensions')
@@ -753,53 +762,57 @@ def test_extensions_pages_and_existing_toolbar_survive_a_narrow_content_column(e
              'source': {'id': 'official'}, 'release': {'version': '1'},
              'update_available': {'digest': str(i) * 64, 'version': '2'}}} for i in (1, 2)], 'live': {}}))
         page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
-        open_nav(page, 'skills')
+        open_extensions(page)
         page.evaluate("() => window.dispatchEvent(new CustomEvent('ouro:open-skills', { detail: { skill: 'update-1' } }))")
         page.locator('#skills-update-all').wait_for()
-        assert page.locator('#page-skills [role="tab"]').count() == 0
-        page.evaluate("window.__skillsViews = document.querySelector('[data-extensions-views]')")
+        views = '#page-settings .settings-live-page[data-settings-page^="extensions/"]'
+        assert page.locator(f'{views} [role="tab"]').count() == 0
+        page.evaluate("views => { window.__skillPages = [...document.querySelectorAll(views)]; }", views)
         assert page.evaluate("document.getElementById('place-window').clientWidth") == 568, 'the narrowest docked window: one column'
-        assert page.locator('#page-skills .app-page-title').evaluate("el => getComputedStyle(el).clipPath === 'inset(50%)'")
-        assert page.locator('[data-extensions-views]').evaluate('el => el === window.__skillsViews')
+        assert page.locator('#page-settings .app-page-title').evaluate("el => getComputedStyle(el).clipPath === 'inset(50%)'")
         for selector in ('#skills-update-all', '#skills-refresh'):
             button = page.locator(selector)
             button.scroll_into_view_if_needed()
             assert button.evaluate("el => { const r=el.getBoundingClientRect(), c=document.getElementById('place-window').getBoundingClientRect(); return r.left >= c.left && r.right <= c.right; }")
             button.click(trial=True)
         setup_browser.capture(page, f'extensions-narrow-{engine_ui["engine"]}-{theme}')
-        for name, pane in (('sources', '#skills-pane-sources'), ('browse', '#skills-pane-browse'), ('installed', '#skills-pane-installed')):
-            row = page.locator(f'#page-skills [data-extensions-open="{name}"]')
-            if not row.is_visible():  # one column: Back returns to the list, whose row opens the page
-                page.locator('#page-skills [data-shell-back]').click()
-            row.click()
+        lead = page.locator('#page-settings [data-shell-back]')
+        for name, pane in (('extensions/sources', '#skills-pane-sources'), ('extensions/browse', '#skills-pane-browse'),
+                           ('extensions/skills', '#skills-pane-installed')):
+            lead.click()  # one column: Back returns to Extensions, which leads to the page
+            extensions_door(page, name).click()
             page.locator(pane).wait_for(state='visible')
         page.set_viewport_size({'width': 1280, 'height': 801})
-        page.wait_for_function("document.querySelector('#page-skills .extensions-shell').dataset.sectionView === 'page'")
-        assert page.locator('#page-skills [data-extensions-open="installed"]').get_attribute('aria-current') == 'page'
+        page.wait_for_function("document.querySelector('#page-settings .settings-shell').dataset.sectionView === 'page'")
+        assert page.locator('#page-settings [data-settings-open="extensions"]').get_attribute('aria-current') == 'page'
         assert page.evaluate('document.scrollingElement.scrollWidth <= innerWidth')
-        # The page column keeps a single round return and the existing toolbar, above/below 40rem.
+        # The page column keeps one Back, its name and the toolbar, above and below 40rem: a round Back for the page under
+        # it; a return to another place names it (owner 27.11.2026), `‹ Dashboard › Costs`, before the page's own name, on one line.
         for column in (568, 733):
             page.set_viewport_size({'width': column + 152, 'height': 801})  # the window and the app beside it
-            open_nav(page, 'settings')
-            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
-            assert page.evaluate("() => window.__ouroSettings.open('installed', { opener: document.querySelector('#page-settings [data-settings-open=\"page:skills\"]') })") is not False
-            page.locator('#page-skills [data-extensions-rail]').wait_for(state='visible' if column >= 640 else 'hidden')
-            page.locator('#skills-pane-installed').wait_for(state='visible')
-            lead = page.locator('#page-skills [data-shell-back]')
-            assert lead.get_attribute('aria-label') == lead.get_attribute('title') == 'Back to Settings'
-            # A return to another place names it (owner 27.11.2026): `‹ Settings`, then the page's own name, one line.
-            named = lead.evaluate("""n => ({words: n.querySelector('.shell-back-label')?.innerText.trim() || '',
-                wide: n.offsetWidth > n.offsetHeight, name: n.closest('.section-lead-page')
-                    .querySelector('[data-extensions-lead-name]').getBoundingClientRect().width})""")
-            assert named['words'] == 'Settings' and named['wide'] and named['name'] > 1, (column, named)
-            assert page.locator('#page-skills [data-shell-back]:visible').count() == 1
-            for selector in ('#skills-update-all', '#skills-refresh'):
-                button = page.locator(selector)
-                assert button.evaluate("el => { const r=el.getBoundingClientRect(), c=document.getElementById('place-window').getBoundingClientRect(); return r.left >= c.left && r.right <= c.right; }")
-                button.click(trial=True)
-            assert page.locator('#page-skills [role="tab"]').count() == 0
-            lead.click()
-            page.locator('#page-settings.active').wait_for(state='visible')
+            for jump in (False, True):
+                if jump:
+                    open_nav(page, 'dashboard')
+                    page.locator('#page-dashboard [data-dashboard-tab="costs"]').click()
+                    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+                    assert page.evaluate("() => window.__ouroSettings.open('installed')") is not False
+                else:
+                    open_settings(page, 'extensions/skills')
+                page.locator('#page-settings [data-settings-home]').wait_for(state='visible' if column >= 640 else 'hidden')
+                page.locator('#skills-pane-installed').wait_for(state='visible')
+                assert lead.get_attribute('aria-label') == lead.get_attribute('title') == ('Back to Dashboard › Costs' if jump else 'Back to Extensions')
+                named = lead.evaluate("""n => ({words: [...n.querySelectorAll('.shell-back-label > span')].map((part) => part.innerText).join(' › '),
+                    wide: n.offsetWidth > n.offsetHeight, name: n.closest('.section-lead-page')
+                        .querySelector('[data-settings-lead-name]').getBoundingClientRect().width})""")
+                assert named['wide'] == jump and (not jump or named['words'] == 'Dashboard › Costs') and named['name'] > 1, (column, jump, named)
+                assert page.locator('#page-settings [data-shell-back]:visible').count() == 1
+                for selector in ('#skills-update-all', '#skills-refresh'):
+                    button = page.locator(selector)
+                    assert button.evaluate("el => { const r=el.getBoundingClientRect(), c=document.getElementById('place-window').getBoundingClientRect(); return r.left >= c.left && r.right <= c.right; }")
+                    button.click(trial=True)
+        lead.click()
+        page.locator('#page-dashboard.active').wait_for(state='visible')
+        assert page.evaluate("views => [...document.querySelectorAll(views)].every((el, i) => el === window.__skillPages[i])", views)
     finally:
         page.close()
 
@@ -966,8 +979,8 @@ def test_a_place_opened_from_a_project_gives_it_back_and_a_named_return_yields_t
                 'circles': place("() => window.dispatchEvent(new CustomEvent('ouro:open-circles'))", "() => document.querySelector('#page-circles.active')",
                                  ['#page-circles > .app-page-header', '.app-page-title', '.app-page-toolbar button']),
                 'skills': place("() => window.dispatchEvent(new CustomEvent('ouro:open-skills', {detail: {skill: 'fixture'}}))",
-                                "() => document.querySelector('#page-skills.active #skills-refresh')?.getClientRects().length",
-                                ['#page-skills > .app-page-header', '[data-extensions-lead-name], .app-page-title', '#skills-refresh'])}
+                                "() => document.querySelector('#page-settings.active #skills-refresh')?.getClientRects().length",
+                                ['#page-settings > .app-page-header', '[data-settings-lead-name], .app-page-title', '#skills-refresh'])}
             from_long_project(f"() => window.dispatchEvent(new CustomEvent('ouro:open-project', {{detail: {{project: {json.dumps(BETA)}}}}}))",
                               "() => document.querySelector('.project-panel.open #project-panel-title')?.textContent === 'Beta'")
             seen[width] = page.evaluate(RETURN_PAINT, ['.project-panel.open .project-panel-bar', '#project-panel-title', '[data-chat-command="panic"]'])
@@ -1090,7 +1103,7 @@ SECTION_START = """(place) => {
     rail.scrollTop = 0;
     const row = [...rail.querySelectorAll('.section-row')].find(shown);
     const pane = [...root.querySelectorAll('.settings-page, .dashboard-panel:not([hidden]) > .dashboard-body')].find(shown);
-    const card = pane.scrollTop < 1 ? [...pane.querySelectorAll('.ui-card')].find(shown) : null;
+    const card = pane.scrollTop < 1 ? [...pane.querySelectorAll('.ui-card, .connections-search')].find(shown) : null;  // Extensions starts with its search
     const lead = [...pane.querySelectorAll('.settings-page-lead')].find(shown);
     return {row: row.getBoundingClientRect().top, start: pane.getBoundingClientRect().top + parseFloat(getComputedStyle(pane).paddingTop),
         card: card ? card.getBoundingClientRect().top : null, lead: lead ? lead.textContent.trim() : null};
@@ -1117,7 +1130,7 @@ UNBROKEN = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 
 @pytest.mark.parametrize('band', [66, 0], ids=['mac-band', 'browser'])
 def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes_a_second_line(engine_ui, band):
-    """Owner 27.11.2026, where the rail is narrowest (240 px): a first-level page of Settings and of Extensions and every
+    """Owner 27.11.2026, where the rail is narrowest (240 px): a first-level page of Settings, a page over it and every
     Dashboard page start with their first card, level with the list's first row, in the Mac window and in a plain browser,
     with no caption line over it; a row's answer takes a second line instead of an ellipsis and stops there, a long
     unbroken name wraps, and the row's mark stands over its sign in one column, a mark alone on the same axis; the
@@ -1130,16 +1143,20 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
         open_nav(page, 'settings')
         assert abs(page.locator('#page-settings .section-rail').bounding_box()['width'] - 240) <= 1, 'the narrowest rail'
         starts = {}
-        for path in ('models', 'accounts', 'permissions', 'agents', 'rules', 'notifications', 'computer'):
+        for path in ('models', 'accounts', 'permissions', 'agents', 'rules', 'notifications', 'computer', 'extensions'):
             page.locator(f'#page-settings [data-settings-open="{path}"]').click()
             page.locator(f'#page-settings [data-settings-page="{path}"]').wait_for(state='visible')
             page.evaluate(frames)
             starts[f'settings/{path}'] = page.evaluate(SECTION_START, 'settings')
-        door = '#page-settings [data-settings-open="page:skills"]'  # a door to another place: its end holds the sign
+        door = '#page-settings [data-settings-open="page:circles"]'  # a door to another place: its end holds the sign
         words = {name: page.evaluate(ROW_WORDS, [door, text, True])
                  for name, text in (('short', '3 skills'), ('two', TWO_LINES), ('many', MANY_LINES), ('unbroken', UNBROKEN))}
         bare = page.evaluate(ROW_WORDS, [door, '3 skills', False])
-        alone = page.evaluate(ROW_WORDS, ['#page-settings [data-settings-open="accounts"]', '3 keys', True])  # a mark, no sign
+        alone = page.evaluate(ROW_WORDS, ['#page-settings [data-settings-open="extensions"]', '3 keys', True])  # a mark, no sign
+        extensions_door(page, 'tools').click()
+        extensions_page(page, 'tools').wait_for(state='visible')
+        page.evaluate(frames)
+        starts['settings/tools'] = page.evaluate(SECTION_START, 'settings')
         open_nav(page, 'dashboard')
         first = page.evaluate("""() => [...document.querySelectorAll('#page-dashboard .dashboard-tabs [data-dashboard-tab]')].map((row) => {
             const answer = row.querySelector('.section-row-answer');
@@ -1150,14 +1167,8 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
             page.evaluate(frames)
             starts[f'dashboard/{tab}'] = page.evaluate(SECTION_START, 'dashboard')
         dashboard = page.evaluate(ROW_WORDS, ['#page-dashboard [data-dashboard-tab="costs"]', MANY_LINES, True])
-        open_nav(page, 'skills')
-        page.locator('#page-skills [data-extensions-open="tools"]').click()
-        page.locator('#page-skills [data-settings-page="tools"]').wait_for(state='visible')
-        page.evaluate(frames)
-        starts['extensions/tools'] = page.evaluate(SECTION_START, 'skills')
-        extensions = page.evaluate(ROW_WORDS, ['#page-skills [data-extensions-open="installed"]', TWO_LINES, False])
         print(json.dumps({'starts': starts, 'words': words, 'bare': bare, 'alone': alone, 'dashboard': [first, dashboard],
-                          'extensions': extensions, 'band': band, 'engine': engine_ui['engine']}))
+                          'band': band, 'engine': engine_ui['engine']}))
         for where, start in starts.items():
             assert abs(start['start'] - start['row']) < 0.5, (where, start)
             # Every page starts with its first card; only Logs' reading list may stand scrolled to its newest entry.
@@ -1170,7 +1181,7 @@ def test_a_sections_first_card_stands_on_its_lists_first_row_and_an_answer_takes
         assert words['many']['lines'] == 2 and words['many']['cut'], words
         assert words['unbroken']['lines'] <= 2 and not words['unbroken']['wide'], words
         assert words['two']['height'] > words['short']['height'] == bare['height'], words  # a row grows only with words
-        assert dashboard['lines'] == 2 and extensions['lines'] == 2 and not extensions['cut'], (dashboard, extensions)
+        assert dashboard['lines'] == 2, dashboard
         # The end is one column: the mark over the sign, on one centre line.
         mark, arrow = words['short']['end']
         assert abs(mark['cx'] - arrow['cx']) < 1 and mark['bottom'] <= arrow['top'] + 0.5, words['short']

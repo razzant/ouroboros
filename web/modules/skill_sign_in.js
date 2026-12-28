@@ -446,9 +446,10 @@ const draftOf = (group) => {
 /**
  * Details › Sign-ins on the skill's sheet. `status` is the last status read (null reads it now); `reload()` reads it
  * again and answers it (the page repaints its cards from the same answer); `open` is the control that opened the
- * sheet, whose `data-sign-in-*` name a service and, with `data-sign-in-begin`, an account to sign in. Returns the disposer.
+ * sheet, whose `data-sign-in-*` name a service and, with `data-sign-in-begin`, an account to sign in; `only` leaves out the
+ * skill's other services. Returns the disposer.
  */
-export function mountSkillSignIn(container, skillName, { status = null, reload = readSignInStatus, open = null, ask: wanted = null } = {}) {
+export function mountSkillSignIn(container, skillName, { status = null, reload = readSignInStatus, open = null, only = '', ask: wanted = null } = {}) {
     const doc = container.ownerDocument, win = doc.defaultView;
     const states = new Map(), written = new WeakMap();
     const lifetime = new AbortController();
@@ -456,7 +457,7 @@ export function mountSkillSignIn(container, skillName, { status = null, reload =
     const isWaiting = () => [...states.values()].some((state) => state.editor?.kind === 'waiting');
     let ask = wanted || (open?.dataset?.signInService
         ? { service: open.dataset.signInService, account: open.dataset.signInAccount || '', begin: open.dataset.signInBegin !== undefined } : null);
-    const services = () => servicesOf(current, skillName);
+    const services = () => servicesOf(current, skillName).filter((row) => !only || row.service === only);
     const stateOf = (id) => states.get(id) || states.set(id, { editor: null, confirm: null, results: new Map(), dirty: false, busy: false }).get(id);
     const groupOf = (id) => [...container.querySelectorAll('[data-sign-in-group]')].find((node) => node.dataset.signInGroup === id) || null;
     const pageHost = () => win?.location?.hostname || '';

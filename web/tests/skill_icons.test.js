@@ -103,7 +103,7 @@ function handDrawnFaults(sources) {
 function unnamedGlyphs(sources) {
     const missing = [];
     for (const path of Object.keys(MOVED).concat(['modules/page_icons.js', 'modules/chat.js', 'modules/costs.js',
-        'modules/dashboard.js', 'modules/extensions.js', 'modules/settings_home.js', 'modules/update_status.js', 'modules/peer_intro.js'])) {
+        'modules/dashboard.js', 'modules/extensions_sheet.js', 'modules/settings_home.js', 'modules/update_status.js', 'modules/peer_intro.js'])) {
         const source = sources(path);
         for (const [, args] of source.matchAll(/fluentIcon\(([^()]*)\)/g)) {
             const [first, ...rest] = args.split(',');  // the name (or a choice of names), the size, the style

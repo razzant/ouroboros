@@ -14,6 +14,7 @@ from urllib.request import urlopen
 
 import pytest
 
+from tests.settings_section_helpers import open_extensions
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
 
 
@@ -50,7 +51,8 @@ def test_skills_shows_native_unix_and_keeps_owner_off(direct_server_with_data, t
         browser = p.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 1100, "height": 800})
-            page.goto(url + "/#skills")
+            page.goto(url)
+            open_extensions(page, "extensions/skills", timeout=30_000)
             card = page.locator('.skills-card[data-skill="unix_computer_use"]')
             card.wait_for(timeout=30000)
             toggle = card.locator(".skills-toggle")
@@ -67,7 +69,8 @@ def test_skills_shows_native_unix_and_keeps_owner_off(direct_server_with_data, t
             host["stop_server"]()
             ensure_builtin_skills(drive, repo_dir=repo, dependency_pass=False)
             host["start_server"]()
-            page.goto(url + "/#skills")
+            page.goto(url)
+            open_extensions(page, "extensions/skills", timeout=30_000)
             card.wait_for(timeout=30000)
             assert not toggle.is_checked()
             assert page.locator('.skills-card[data-skill="windows_computer_use"]').count() == 0

@@ -132,7 +132,7 @@ test('a server that does not work is said in one fact, with its cause in plain w
         [{ transport: 'stdio', skill: 'slack_skill', skill_error: 'MCP_SKILL_UNAVAILABLE: disabled', ...unlisted }, 'its skill can’t run it now', 'open', 'Open'],
     ];
     for (const [row, why, act, button] of cases) {
-        assert.deepEqual(slack(row), { said: 'Slack stopped', brief: 'Stopped: Slack', fact: 'Stopped', why, act, button, label: `${button}: Slack`, stopped: true }, JSON.stringify(row));
+        assert.deepEqual(slack(row), { said: 'Slack stopped', fact: 'Stopped', why, act, button, label: `${button}: Slack`, stopped: true }, JSON.stringify(row));
         const words = Object.values(slack(row)).join(' ');
         assert.doesNotMatch(words, /tools? off|\d+ tools?\b|since|ago/, 'a failed list keeps the last tools, and times stand among the facts of its page');
         assert.doesNotMatch(words, /MCP_|TaskGroup/, 'codes and library text stay behind Details');
@@ -185,17 +185,17 @@ test('a finished sign-in is signed in only where the server did not ask again an
     assert.deepEqual(['signedIn', 'tone', 'next'].map((key) => signInOutcome(listed)[key]), [true, 'ok', '']);
     assert.deepEqual(['signedIn', 'tone', 'next'].map((key) => signInOutcome(failed)[key]), [true, 'warn', 'Press Refresh to list its tools again.']);
     assert.equal(signInOutcome(failed, { away: true }).next,
-        'Return to Ouroboros and press Refresh on this server’s page in Extensions › MCP servers to list its tools again.');
+        'Return to Ouroboros and press Refresh on this server’s page in Settings › Extensions to list its tools again.');
     const again = signInOutcome(asked, { button: 'Sign in again' });
     assert.deepEqual([again.signedIn, again.text, again.next],
         [false, 'The server asked for a sign-in or more access before listing its tools.', 'Press Sign in again above.']);
     assert.equal(signInOutcome(asked).next, 'The sign-in line above says what it needs.', 'no button on the page now: no button named');
-    assert.equal(signInOutcome(asked, { away: true }).next, 'Return to Ouroboros and sign in again on this server’s page in Extensions › MCP servers.');
+    assert.equal(signInOutcome(asked, { away: true }).next, 'Return to Ouroboros and sign in again on this server’s page in Settings › Extensions.');
     // A sign-in that stands but needs more access is signed in, and its step gives that access; a refused one is not signed in.
     const more = { ok: false, code: 'MCP_AUTH_REQUIRED', reason: 'insufficient_scope', signed_in: true, error: 'HTTP 403' };
     assert.deepEqual(['signedIn', 'next'].map((key) => signInOutcome(more, { button: 'Sign in again' })[key]), [true, 'Press Sign in again above.']);
     assert.equal(signInOutcome(more, { away: true }).next,
-        'Return to Ouroboros and sign in again on this server’s page in Extensions › MCP servers to give it that access.');
+        'Return to Ouroboros and sign in again on this server’s page in Settings › Extensions to give it that access.');
     assert.equal(signInOutcome({ ...more, reason: 'token_rejected', signed_in: false }).signedIn, false);
     const changed = signInOutcome(stale);
     assert.equal(changed.signedIn, false);
@@ -207,7 +207,7 @@ test('a finished sign-in is signed in only where the server did not ask again an
     for (const listing of [{ ok: false, not_started: true }, { ok: false, not_started: true, code: 'MCP_DISABLED' }]) {
         assert.equal(signInOutcome(listing).next, '', 'on its page the status says the rest');
         assert.deepEqual(['signedIn', 'next'].map((key) => signInOutcome(listing, { away: true })[key]),
-            [true, 'Check the current connection in Extensions › MCP servers.'], JSON.stringify(listing));
+            [true, 'Check the current connection in Settings › Extensions.'], JSON.stringify(listing));
     }
 });
 

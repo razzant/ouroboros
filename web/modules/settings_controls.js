@@ -116,6 +116,7 @@ let settingsFlight = null;       // only an in-flight read of the shared documen
 let readFailed = false;          // a shared read failed and none was accepted since; only cold rows return to Reading… on another attempt
 const ROW_STATES = new Map();    // row id -> write queue, outcome and draft
 const BOUND = new Map();         // row id -> the painters of that row on screen
+const SAID = new WeakMap();      // a row's node -> the outcome it was last painted with
 const ENTRY_QUEUES = new Map();  // list key -> the tail of its entry writes
 const SETTINGS_READS = new Set();
 const INTERVAL_WRITES = new Map();  // saved subject -> latest interval press and the timed-out choices still able to land
@@ -134,7 +135,7 @@ const rowDescriptor = (row) => row.codec === 'modelKeys' ? { id: row.id, keys: r
 
 function rowState(row) {
     if (!ROW_STATES.has(row.id)) {
-        ROW_STATES.set(row.id, { row: rowDescriptor(row), busy: false, job: null, turn: null, waiting: null, outcome: null, seen: false, typed: null, back: null, over: '', unit: null, reread: false, sent: undefined, left: null });
+        ROW_STATES.set(row.id, { row: rowDescriptor(row), busy: false, job: null, turn: null, waiting: null, outcome: null, seen: false, typed: null, back: null, at: null, over: '', unit: null, reread: false, sent: undefined, left: null });
     }
     return ROW_STATES.get(row.id);
 }
@@ -1125,6 +1126,7 @@ export function exactInteger(text) {
 /** Typed text as the value to send, or the sentence that refuses it here. A bound that may be `unlimited` goes to
  *  the server as typed: it refuses a blank, a zero or a word and says why; one with declared bounds refuses here.
  *  Text typed in a larger `unit` (minutes) is read in it, its bounds too, and goes as a whole number of the stored one.
+ *  With `blankKeeps` an emptied field stands for the value it showed (a sum changed where it is said, cost_month.js).
  *  `integer: 'exact'` reads the text by `exactInteger`, so no other text becomes a number it does not name. */
 function parseTyped(row, text, unit = null) {
     const control = controlOf(row);
@@ -1138,9 +1140,10 @@ function parseTyped(row, text, unit = null) {
     const trimmed = String(text ?? '').trim();
     const factor = unit?.factor || 1;
     // One decimal comma reads as the point in a larger unit and before a sum's cents (a phone's decimal key types it in
-    // many languages); `1,000` dollars stays unread, and any other field in its stored unit reads its text as before.
+    // many languages); `1,000` dollars stays unread, as does `+500`, which asks to add; any other field in its stored unit reads as before.
     const comma = factor !== 1 ? /^[^.,]*,[^.,]*$/ : control.unit === '$' ? /^\d*,\d{1,2}$/ : null;
-    const number = trimmed === '' ? NaN : control.integer === 'exact' ? exactInteger(trimmed) ?? NaN
+    if (trimmed === '' && control.blankKeeps) return { value: currentValue(row) };  // erasing changes nothing
+    const number = trimmed === '' || (control.unit === '$' && trimmed[0] === '+') ? NaN : control.integer === 'exact' ? exactInteger(trimmed) ?? NaN
         : Number(comma?.test(trimmed) ? trimmed.replace(',', '.') : trimmed);
     const [min, max] = [bound(control.min), bound(control.max)].map((limit) => (limit === null ? null : limit / factor));
     const unbounded = trimmed === '' || ['unlimited', 'inf', '\u221e'].includes(trimmed.toLowerCase());  // settings_scales.UNLIMITED_ALIASES
@@ -1257,7 +1260,7 @@ function paintRow(node, row, ctx) {
     const control = controlOf(row);
     const stored = currentValue(row);
     const shown = state.busy && !state.job.local ? state.job.value : stored;
-    const forced = Boolean(state.outcome && !state.seen && state.outcome.state === 'changed_elsewhere');
+    const forced = state.outcome?.state === 'changed_elsewhere' && SAID.get(node) !== state.outcome;  // once in each place the row stands
     const doc = node.ownerDocument || globalThis.document;
     const controls = node.querySelectorAll('[data-setting-control]');
     // The value still in force while a restart waits: the write's answer, the row's codec, else the server's list.
@@ -1274,11 +1277,14 @@ function paintRow(node, row, ctx) {
         const held = (input) => !forced && input !== state.back && (doc?.activeElement === input || input.dataset.settingDirty === '1');
         if (forced || (state.typed === null && !state.pairDraft && ![...controls].some(held))) state.unit = unitOf(control, shown);
         const text = (value) => (control.kind === 'secret' || (control.noLimit && isUnlimited(value)) ? '' : value === undefined ? undefined : inUnit(state.unit, value));
+        // The same row may stand in two places of a page: the one being typed in keeps the token of what it was typed over.
+        const typedElsewhere = (input) => [state.at, doc?.activeElement].some((at) => at && at !== input && (at === doc?.activeElement || at.dataset.settingDirty === '1')
+            && at.closest?.('[data-setting-row]')?.dataset.settingRow === row.id);
         const texts = control.kind === 'pair' ? (stored || []).map((value, i) => state.pairDraft?.[i]?.text ?? text(value))
             : state.typed !== null ? [].concat(state.typed) : [].concat(Array.isArray(shown) ? shown.map(text) : text(shown));
         controls.forEach((input, i) => {
             if (!held(input) && texts[i] !== undefined && input.value !== texts[i]) input.value = texts[i];
-            if (input.value === text(stored)) state.over = lastSettings?._meta?.tokens?.[row.keys[0]] || '';
+            if (input.value === text(stored) && !typedElsewhere(input)) state.over = lastSettings?._meta?.tokens?.[row.keys[0]] || '';
         });
         // The fields' names and the unit word are written when the unit changes (the word keeps its English key), never
         // compared as text: another language's overlay translates them in place, and a write would undo it every paint.
@@ -1350,6 +1356,7 @@ function paintRow(node, row, ctx) {
     const meta = unread || (waits ? `Running: ${valueWords(row, running)} · after restart: ${valueWords(row, stored)}` : note);
     setRowMeta(node.querySelector('[data-setting-meta]'), meta);
     paintResult(node.querySelector('[data-setting-result]'), state.readbackUnknown ? null : outcomeLine(row, state.outcome), row);
+    SAID.set(node, state.outcome);
     if (state.outcome) state.seen = true;
     const settled = !state.outcome || ['saved', 'saved_then_failed', 'unchanged', 'changed_elsewhere'].includes(state.outcome.state);
     if (control.kind !== 'custom' || (!state.busy && state.typed === null && settled)) ctx.onPaint?.(lastSettings, row, node);
@@ -1432,7 +1439,7 @@ export function bindSettingRows(container, ctx = {}) {
         event.target.dataset.settingDirty = '1';
         if (binding.row.control?.kind === 'custom') state.typed = event.target.value;
         // An edit of the row starts a new subject: its last result goes.
-        Object.assign(state, { outcome: null, back: null });
+        Object.assign(state, { outcome: null, back: null, at: event.target });
         binding.paint();
     };
     const onChange = (event) => {

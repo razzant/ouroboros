@@ -1,5 +1,5 @@
-/** The window over everything (docs/DESIGN.md "Shell"): the six places that hold no conversation (Settings, Dashboard,
- * Circles, Files, Widgets, Extensions) open in one window over the rooms, the list and its icons. Nothing outside it can
+/** The window over everything (docs/DESIGN.md "Shell"): the five places that hold no conversation (Settings, Dashboard,
+ * Circles, Files, Widgets) open in one window over the rooms, the list and its icons. Nothing outside it can
  * be used while it is open; closed, everything is as it was.
  *
  * The box and its veil are made once, at start, beside what they cover, and every place mounts in the box then
@@ -25,7 +25,7 @@
 import { isCoarsePointer, placeIsSheet } from './layout.js';
 import { motionMs, reducedMotion, sheetTiming } from './motion.js';
 import { SHELL_ICONS } from './page_icons.js';
-import { navRowFor, pageLabel } from './pages.js';
+import { pageLabel } from './pages.js';
 import { takesTyping } from './selection_lifecycle.js';
 import { placeNoticesSoon } from './toast.js';
 
@@ -63,7 +63,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
     let motion = null;     // the window on its way in or out: { tracks, rate, settle, end }
     let entry = null;      // the way in of an open window, else null
     let exit = null;       // the way out of a closed window: a reopening voids it
-    let covering = null;   // a closing whose room is still covered: { row, back, to, done, settle }
+    let covering = null;   // a closing whose room is still covered: { was, back, to, done, settle }
     let press = null;      // the pointer's last press outside an open window: what it was on, and what had the focus then
     let before = null;     // what had the focus as the window opened
     let overPopup = false; // the press now going on began while a menu was open, so it is that menu's
@@ -72,7 +72,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
     const field = () => room()?.page.querySelector('.chat-field textarea');
     const usable = (node) => Boolean(node?.isConnected && node.getClientRects().length && !node.closest('[inert], [hidden]'));
     const settle = (uncovered) => { const closing = covering; covering = null; closing?.settle(uncovered); return closing; };
-    const iconOf = (row) => app.querySelector(`.nav-rail [data-nav-page="${row}"]`);
+    const iconOf = (place) => app.querySelector(`.nav-rail [data-nav-page="${place}"]`);
     const drawAsLeaving = (on, shown = [...box.querySelectorAll('.page[data-leaving]')]) => {
         for (const part of [...parts, ...shown]) part?.toggleAttribute('data-leaving', on);
     };
@@ -173,7 +173,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
     }
 
     function shut(was) {
-        const row = navRowFor(was), way = move(true, placeIsSheet() || iconOf(row));
+        const way = move(true, placeIsSheet() || iconOf(was));
         clearReturns();  // the window's own, while its layer still marks where they begin
         layers.remove(LAYER);
         hide(true);  // no dialog for the layer stack from now on; inert, which styles the whole page anew, waits for the end
@@ -181,7 +181,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
         drawAsLeaving(true, [pageOf(was)]);  // drawn until the window has gone
         for (const part of parts) part.classList.remove('open');
         entry = null;
-        const closing = covering = { row, back: false, to: null };
+        const closing = covering = { was, back: false, to: null };
         closing.done = new Promise((done) => { closing.settle = done; });
         const mine = exit = way.then(() => {
             if (exit !== mine) return;
@@ -211,7 +211,7 @@ export function createPlaceWindow({ app, layers, room, leave, clearReturns }) {
     }
     function focusBack(closing, selected, at = doc.activeElement) {
         if (at && at !== doc.body && !box.contains(at) && !at.closest('[inert]')) return;
-        const draft = field(), icon = iconOf(closing.row);
+        const draft = field(), icon = iconOf(closing.was);
         for (const target of [closing.to, before, ...(selected ? [] : [!isCoarsePointer() && draft?.value.trim() && draft, icon])]) {
             if (!target || !usable(target)) continue;
             const { scrollTop } = target;

@@ -2617,7 +2617,7 @@ function levelsOf(world) {
         levels.announce();
         return true;
     };
-    const levels = createSectionLevels({ place: 'settings', pane: world.container, shown: () => place.shown,
+    const levels = createSectionLevels({ pane: world.container, shown: () => place.shown,
         ctx: { ...world.ctx, openSettings: go, onScreen: (path) => levels.onScreen(path), releaseAside: (path) => levels.releasePage(path) } });
     const newKey = async (...pair) => {
         go('accounts/key/custom');

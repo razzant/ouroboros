@@ -56,11 +56,11 @@ def test_theme_choice_reload_and_main_surfaces(subscription_ui):
     capture(page, 'theme-light-settings')
     for name in ['files', 'skills', 'widgets', 'dashboard']:
         if name == 'skills':
-            open_extensions(page)  # through Settings' door: it has no place in the rail (owner 24.11)
+            open_extensions(page, 'extensions/skills')  # a page of Settings
         else:
             close_place(page)
             page.locator(f'[data-nav-page="{name}"]').click()
-        page.wait_for_selector(f'#page-{name}.active')
+            page.wait_for_selector(f'#page-{name}.active')
         capture(page, f'theme-light-{name}')
     ui['errors'].watch(page)  # the reloads may cut off the page's own reads (tests/ui_console_errors.py)
     page.reload()
