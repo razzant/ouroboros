@@ -580,6 +580,11 @@ def test_no_hook_expiration_and_no_replay(channel):
     [(project, key, text, _)] = channel.notes
     assert (project, key) == (channel.ctx.project_id, f"peer-placement:{ref}")
     assert "did not reach the selected turn" in text and "nothing was queued" in text and SIGNED not in text
+    # The offer was accepted here and closed unread: known, unlike a watch that merely ran out.
+    facts = channel.sender.read(correlation_id=ref, ctx=channel.ctx)["correlation"]
+    assert (sent["letter_fate"], facts["letter_fate"]) == ("offered", "not_delivered") and "letter_taken" not in facts
+    # While it was still open it was no take either: the sender already learned whom to tell if work hung on it.
+    assert "An offer is not a take" in sent["guidance"] and "tell your human in Main now" in sent["guidance"]
 
 
 def test_take_after_inline_wait_is_a_fact_in_the_origin_room_not_a_shared_answer(channel):
@@ -596,7 +601,8 @@ def test_take_after_inline_wait_is_a_fact_in_the_origin_room_not_a_shared_answer
     channel.append("task_complete", last_agent_message="Shared result, not a reply.")
     facts = channel.sender.read(correlation_id=ref, ctx=channel.ctx)["correlation"]
     assert facts["status"] == "delivered_steered" and facts["turn_id"] == TURN and facts["letter_taken"] is True
-    assert facts["reply_status"] == "not_separate" and "reply_text" not in facts and "observed_reply" not in facts
+    assert (facts["letter_fate"], facts["reply_status"]) == ("taken", "not_separate")
+    assert "reply_text" not in facts and "observed_reply" not in facts
     assert _until(lambda: channel.notes) and not channel.late
     [(project, key, text, _incarnation)] = channel.notes
     assert (project, key) == (channel.ctx.project_id, f"peer-placement:{ref}")
@@ -850,8 +856,8 @@ def test_lost_setup_is_recovered_to_the_sending_room_once(tmp_path, monkeypatch,
 
     if entry == "startup":
         watcher._start()
-        assert [notice["key"] for notice in box.due_notices()] == (
-            [] if room in ("local", "no_notifier") else ["peer-placement:lost"])
+        assert sorted(notice["key"] for notice in box.due_notices()) == (
+            [] if room in ("local", "no_notifier") else ["peer-placement:lost", "peer-untaken:native"])
         assert not notes  # startup records the debt without outward delivery
     watcher.watch_once()
     recovered = box.get("lost")
@@ -864,10 +870,12 @@ def test_lost_setup_is_recovered_to_the_sending_room_once(tmp_path, monkeypatch,
     watcher.watch_once()
     assert box.get("lost") == recovered and not results and not box.due_notices()
     if room == "open":
-        [(project, key, text, incarnation)] = notes
-        assert (project, key, incarnation) == ("home", "peer-placement:lost", "original")
-        assert "did not reach the selected turn" in text and "nothing was queued" in text
-        assert SIGNED not in text and "synthetic-digest" not in text
+        assert len(notes) == 2 and {(note[0], note[3]) for note in notes} == {("home", "original")}
+        texts = {note[1]: note[2] for note in notes}  # an offer never armed, and a letter whose outcome nobody recorded
+        assert "did not reach the selected turn" in texts["peer-placement:lost"]
+        assert "nothing was queued" in texts["peer-placement:lost"]
+        assert "never confirmed that it took Ouroboros letter native" in texts["peer-untaken:native"]
+        assert SIGNED not in str(texts) and "synthetic-digest" not in str(texts)
     else:
         assert not notes
 

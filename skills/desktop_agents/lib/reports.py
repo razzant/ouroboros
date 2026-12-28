@@ -68,11 +68,13 @@ def other_room_correlation(record: dict) -> dict:
 
 
 def read_correlation(record: dict, offset: int) -> dict:
-    """The kept correlation, already admitted for this room, before the chat's turns."""
+    """The kept correlation, already admitted for this room, before the chat's turns. Only here does a reader learn
+    which work sent the letter (its task, and its root where the sender's own record named one)."""
+    record = {**record, "letter_fate": c.letter_fate(record)}
     out = {k: record.get(k) for k in (
-        "corr_id", "state", "status", "last_error", "at_expiry", "historical_status", "created_at",
+        "corr_id", "state", "status", "letter_fate", "last_error", "at_expiry", "historical_status", "created_at",
         "reply_delivered_at", "delivered_by", "late_delivery", "pointer", "delivered_as", "interrupted",
-        "model_default", "delivery") if record.get(k) not in (None, "")}
+        "model_default", "delivery", "origin_task_id", "origin_root_task_id") if record.get(k) not in (None, "")}
     if record.get("state") == WAITING or record.get("at_expiry"):  # until when the chat is looked at, or was
         out["watched_until"] = record.get("expires_at")
     if c.cursor_socket(record) and record.get("at_expiry") and (history := c.transport_history(record)):
@@ -124,26 +126,52 @@ def _missed_timing_wording(record: dict) -> str:
     return "deferred; missed requested timing"
 
 
-def _send_timing_guidance(out: dict, record: dict) -> None:
-    """The inline sender's next step. A timed-out observation is no proof of native deferral or non-delivery."""
+_NO_RESEND = "Do not resend."
+_READ_ON = "Read this reference later; do not resend."
+_ESCALATE = ("If work or a decision depends on this, tell your human in Main now: which chat, what is at risk "
+             "and what would help.")
+_CLAUDE_HOLD = ("A chat that bypasses permission prompts holds this sender's letters by "
+                "default. Desktop shows no approval dialog; they can expire unread. Only your human can choose to "
+                "switch that chat to ordinary prompting. The recipient's current policy is unknown.")
+_NEXT = {  # by the letter's fate: what is known, and whether its timing or arrival is in doubt
+    c.NOT_SENT: ("Nothing was sent by this call. Check the reason and any earlier attempt first.", True),
+    c.NOT_DELIVERED: ("The letter was never handed to the chat and no longer waits.", True),
+    c.UNCONFIRMED: (f"The chat has not confirmed taking this letter. It may still take it later. {_READ_ON}", True),
+    c.WATCH_ENDED: ("Observation ended without confirming receipt. Do not resend it.", True),
+    "held": (f"The chat holds this letter until its person goes on there. {_READ_ON}", True),
+    "queued": (f"The letter waits for the chat's next turn. {_READ_ON}", False),
+    "offered": (f"An offer is not a take: the original turn can still take this letter or end without it. {_READ_ON}",
+                True)}
+
+
+def _separate_input(record: dict, *, answered: bool = False) -> dict:
+    """The timing of Claude's standalone input, said from the one record snapshot the rest of its result shows."""
     separate = c.claude_separate_state(record)
+    advice = _NO_RESEND if answered else _READ_ON
     if separate in ("busy", "running"):
-        out["guidance"] = ("Claude Code took this letter as a separate input, not into the turn seen running before "
-                           "the send. Report the missed correction; check this reference and do not resend.")
-        return
-    if out.get("missed_now"):
-        if c.peer_now(record):
-            out["guidance"] = ("Report that the chat did not confirm taking this letter within the wait. It may still "
-                               "take it later; watch this reference and do not resend.")
-            return
-        out["guidance"] = ("The recipient deferred this letter. Report the missed timing now; observe this "
-                           "reference, never resend it.")
-    elif separate and separate != "idle":
-        out["guidance"] = ("Claude Code took this letter as a separate input. Its state before the send was not "
-                           "confirmed, so do not claim it reached an ongoing turn; check this reference and do not resend.")
-    elif record.get("delivery") == c.SEND_NOW and (out["status"] == c.SENT_UNCONFIRMED or out["turn_effect"] == "unknown"):
-        out["guidance"] = ("Report any time-sensitive correction as unconfirmed now; "
-                           "check this reference and do not resend the letter.")
+        return {"guidance": "Claude Code took this letter as a separate input, not into the turn seen running before "
+                            f"the send. {advice}"}
+    if separate and separate != "idle":
+        return {"guidance": "Claude Code took this letter as a separate input. Its state before the send was not "
+                            f"confirmed, so do not claim it reached an ongoing turn. {advice}"}
+    return {}
+
+
+def guide(out: dict, program: str) -> dict:
+    """A send's result with its status, the letter's fate and the sender's next step first. A letter that may not have
+    arrived, or came at another time than asked, says whom to tell; whether it mattered is the sender's judgment.
+    Only the result itself is read: a take proven since belongs to the next read, not beside this status."""
+    fate, timing = out.get("letter_fate"), out.pop("guidance", "")
+    said, doubt = _NEXT.get(fate, ("", False))
+    if fate in (c.UNCONFIRMED, c.WATCH_ENDED) and program == "claude_code":
+        clue = ("The last mode recorded before sending was bypass; it may have changed."
+                if out.get("bypass_seen_before_send") else "The chat may have been busy.")
+        said += f" {clue} {_CLAUDE_HOLD}"
+    if fate == c.TAKEN and out.get("missed_now") and not timing:
+        timing = f"Receipt is confirmed. The earlier timing miss still stands. {_NO_RESEND}"
+    said = " ".join(part for part in (timing or said, _ESCALATE if doubt or out.get("missed_now") else "") if part)
+    first = {"status": out.get("status"), "letter_fate": fate, **({"guidance": said} if said else {})}
+    return {**first, **out}
 
 
 def late_report(record: dict, text: str) -> tuple[dict, int]:
@@ -164,11 +192,10 @@ def answered(record: dict) -> dict:
     from the kept one, and ``late_answer`` is never null for an answer that is here."""
     corr_id, reply = str(record["corr_id"]), str(record.get("reply_text") or "")
     if unproved := unproved_reply(record):
-        return result(unproved["status"], unproved["last_error"], corr_id)
-    out = c.show_placement({**result(c.DELIVERED_REPLIED, corr_id=corr_id), **c.turn_facts(record)},
-                           c.missed_now(record))
-    if out["turn_effect"] == "separate":
-        _send_timing_guidance(out, record)
+        return {**result(unproved["status"], unproved["last_error"], corr_id),
+                "letter_fate": c.letter_fate({**record, **unproved})}
+    out = c.show_placement({**result(c.DELIVERED_REPLIED, corr_id=corr_id), **c.turn_facts(record),
+                            **_separate_input(record, answered=True)}, c.missed_now(record))
     if not (record.get("late_report") or record.get("call_ref")):
         return {**out, **_reply_page(reply, corr_id, 0)}
     report, kept = late_report(record, reply)
@@ -205,14 +232,13 @@ def send_status(corr_id: str, current: dict, program: str, status: str, detail: 
         detail = f"{who} took this letter."
     if status == c.DELIVERED_STEERED:
         detail = STEERED_DETAIL
-    out = c.show_placement({**result(status, str(error or detail), corr_id), **receipt, **c.turn_facts(current)},
-                           c.missed_now(current))
-    _send_timing_guidance(out, current)
+    out = c.show_placement({**result(status, str(error or detail), corr_id), **receipt, **c.turn_facts(current),
+                            **_separate_input(current)}, c.missed_now(current))
     if program == "cursor" and (reason := (current.get("pre_send_watermark") or {}).get("why")):
         out["observed_why"] = reason
     if current.get("state") in ACTIVE:
-        out["note"] = ("A later answer comes back to this work through the host, if it still reads (else to a "
-                       "local reply turn in this room)" if has_call_ref else "A later answer is kept for this room")
+        out["note"] = ("If an answer comes, it comes back to this work through the host, if it still reads (else to a "
+                       "local reply turn in this room)" if has_call_ref else "If an answer comes, it is kept for this room")
         out["note"] += "; " + _tool_call("desktop_agent_read", f"correlation_id='{corr_id}'") + " shows it."
         out["watched_until"] = current.get("expires_at")  # the last look at the chat happens then
     return out

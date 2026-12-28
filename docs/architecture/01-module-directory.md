@@ -23,7 +23,7 @@ supervisor/__init__.py — only marks `supervisor/` as a Python package
 supervisor/state.py, state_initialization.py, first_meeting.py — `state/state.json`, budget left, new or reset installation (§2)
 supervisor/work_stop_migration.py, direct_roots.py — one-time takeover of what older versions saved about tasks
 supervisor/message_bus.py, message_ingress.py, log_addressing.py, ouroboros/owner_commands.py — messages taken once, addressed, commands (§4.1)
-supervisor/worker_chat_lane.py, conversation_lane.py, inline_carrier.py, active_activity.py, update_quiz_turn.py — conversation turns: no queue, workers of their own (§5)
+supervisor/worker_chat_lane.py, program_turn.py, conversation_lane.py, inline_carrier.py, active_activity.py, update_quiz_turn.py — conversation workers and admission (§5)
 supervisor/worker_promotion.py, events_project_routing.py, events_coop_checkpoint.py, ouroboros/promotion_source.py — tasks and Projects begun from chat, a Project folder's commit (§6.7)
 supervisor/events.py, event_observation.py, event_taxonomy.py, events_worker_reports.py — the event bus from the workers (§5)
 supervisor/events_task_done.py, events_chat_delivery.py, card_delivery.py, progress_writer.py, progress_delivery.py — a task's progress, chat messages and cards, up to Done (§5.1)
