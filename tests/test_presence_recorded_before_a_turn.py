@@ -4,6 +4,7 @@ import pytest
 
 from ouroboros import places
 from ouroboros.dialogue_provenance import dialogue_text
+from ouroboros.presence_runner import presence_turn_task_id
 from tests._dialogue import chat_rows
 from tests.test_conversation_lane_presence import lane as lane  # noqa: F401 -- fixture
 from tests.test_owner_wait_pool import pool as pool  # noqa: F401 -- fixture
@@ -83,12 +84,33 @@ def test_an_early_request_for_an_event_whose_turn_is_starting_neither_waits_nor_
     assert box["response"].json()["status"] == "continuing" and settled(h, turn_ref(h, 1))["text"] == "At nine."
 
 
-def test_a_chat_connected_separately_while_its_message_waits_still_gets_the_answer(v2):
-    """The closer place gives the event another id. Its room keeps one row, under the id it was recorded with."""
-    h, everywhere = v2, {"connector": "bridge", "provider": "chat", "account_id": "a", "wakes": ["mention"]}
-    places.connect_place(h.root, **everywhere)
+EVERY_CHAT = {"connector": "bridge", "provider": "chat", "account_id": "a", "wakes": ["mention"]}
+
+
+def test_messages_keep_the_place_they_were_recorded_under_when_their_chat_is_connected_separately(v2):
+    """The closer place would give them other ids: a turn that found nothing of theirs, or a second answer."""
+    h = v2
+    places.connect_place(h.root, **EVERY_CHAT)
+    assert post(h, 1, "Hello", room="own", extra={"stop_after": "hearing"}).json()["status"] == "recorded"
+    assert post(h, 2, "do you bake?", room="own", extra={"stop_after": "record"}).json()["status"] == "recorded"
+    closer = places.connect_place(h.root, conversation_id="own", scope="conversation", **EVERY_CHAT)
+    h.script = [finish_call("Every day."), finish_call("In the closer place.")]
+    begun = post(h, 1, "Hello", room="own", extra={"followers": ["chat:a:2"]}).json()
+    assert settled(h, begun["turn_ref"])["text"] == "Every day." and seen(h.calls[0]) == ["chat:a:2"]
+    wait_until(lambda: not h.host.presence_turns.live(), "the turn's end")
+    later = post(h, 2, "do you bake?", room="own").json()  # sent on late, after a restart of its connector
+    assert (later["status"], later["outcome"]) == ("completed", "silent") and len(h.calls) == 1
+    new = post(h, 3, "and cakes?", room="own").json()
+    assert new["turn_ref"] == presence_turn_task_id(closer.place_id, "chat:a:3")
+    assert settled(h, new["turn_ref"])["text"] == "In the closer place."
+
+
+def test_a_message_recorded_under_a_place_that_is_paused_since_is_answered_by_the_closer_one(v2):
+    h = v2
+    wide = places.connect_place(h.root, **EVERY_CHAT)
     assert post(h, 1, "do you bake?", room="own", extra={"stop_after": "hearing"}).json()["status"] == "recorded"
-    places.connect_place(h.root, conversation_id="own", scope="conversation", **everywhere)
+    places.connect_place(h.root, conversation_id="own", scope="conversation", **EVERY_CHAT)
+    places.edit_place(h.root, wide.place_id, "set_state", author="owner", state="paused")
     h.script = [finish_call("Every day.")]
     begun = post(h, 1, "do you bake?", room="own").json()
     assert begun["status"] == "continuing" and settled(h, begun["turn_ref"])["text"] == "Every day."

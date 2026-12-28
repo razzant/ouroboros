@@ -717,6 +717,33 @@ def test_a_store_held_as_a_turn_begins_leaves_its_event_to_come_again(v2, monkey
     assert post(h, 1).json()["status"] == "continuing" and settled(h, turn)["text"] == "Answer." and len(h.calls) == 1
 
 
+def test_a_store_held_between_a_turns_record_and_its_reading_back_does_not_end_the_turn(v2, monkeypatch):
+    """Off WAL another writer keeps readers out. The record is committed by then and keeps every other attempt away."""
+    from contextlib import closing
+
+    from ouroboros import presence_runner, store
+    from tests._store_journal_shared import exclusive_hold
+
+    h, turn, read, refused = v2, turn_ref(v2, 1), presence_runner.load_task_result, []
+
+    def held_once(root, task_id, *args, **kwargs):
+        if refused or task_id != turn or (read(root, turn, strict=True) or {}).get("status") != "running":
+            return read(root, task_id, *args, **kwargs)
+        with closing(exclusive_hold(store.store_path(root))) as writer:
+            try:
+                return read(root, task_id, *args, **kwargs)
+            except store.StoreBusy as busy:
+                refused.append(busy.reason)
+                raise
+            finally:
+                writer.execute("ROLLBACK")
+
+    monkeypatch.setattr(presence_runner, "load_task_result", held_once)
+    h.script = [finish_call("Answer.")]
+    assert post(h, 1).json()["status"] == "continuing" and refused == ["contention"]
+    assert settled(h, turn)["text"] == "Answer." and len(h.calls) == 1
+
+
 def test_distinct_conversations_run_their_own_authors_side_by_side(v2, monkeypatch):
     monkeypatch.setenv("OUROBOROS_PRESENCE_MAX_ACTIVE", "2")
     h, go = v2, threading.Event()

@@ -617,6 +617,33 @@ def _captured_arrival(root, metadata: dict, captured: str, identity: str, facts,
     return task, event
 
 
+def _settle_taken(root, arrival: dict, event, author: str):
+    from ouroboros.presence_carrier import held_store
+    from ouroboros.presence_runner import PresenceTurnError
+
+    try:
+        return settle_heard(root, arrival, event, HANDED_TO_AUTHOR, recipient=author)
+    except PresenceTurnError as exc:
+        raise held_store(exc) or exc  # a held store by its own type, which the wait around this knows
+
+
+def recorded_under(root, event) -> tuple[str, bool]:
+    """The place this event's room row was recorded under ("" for a new event), and whether that place has decided about
+    it: heard it, or begun its turn."""
+    from ouroboros import dialogue_store
+    from ouroboros.place_arrivals import heard_replay
+    from ouroboros.presence_runner import presence_chat_id
+    from ouroboros.task_results import load_task_result
+
+    if not dialogue_store.present(root):
+        return "", False
+    with dialogue_store.transaction(root, write=False) as conn:
+        row = dialogue_store._existing_named(conn, presence_chat_id(event.conversation_key), event.source_event_id)
+        body = dialogue_store.decode(row["body"]) if row is not None else {}
+    place, first = str(body.get("place_id") or ""), str(body.get("task_id") or "")
+    return place, bool(place and (heard_replay(root, first) or load_task_result(root, first, strict=True)))
+
+
 def first_mail(root, admission, event, *, then):
     """The callback of an author whose intake just opened: its followers, then ``then``, the early answer. So a follower
     sent on after that answer is settled already."""
@@ -668,8 +695,7 @@ def take_followers(root, admission, event, task: dict) -> None:
             if offer_arrival(root, arrival, later, wake=wake) != (HANDED_TO_AUTHOR, task["id"]):
                 return
             # Read now, it must not be asked about again: a store that another writer holds is waited out here.
-            retry_presend(functools.partial(settle_heard, root, arrival, later, HANDED_TO_AUTHOR, recipient=task["id"]),
-                          check=False)
+            retry_presend(functools.partial(_settle_taken, root, arrival, later, task["id"]), check=False)
     except Exception:
         logging.getLogger(__name__).warning(
             "Presence %s could not take all its first mail; the connector sends it on", task["id"], exc_info=True)

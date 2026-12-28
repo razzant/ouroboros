@@ -1433,14 +1433,11 @@ def run_presence_turn(
         from ouroboros.task_status import execution_owner_record
 
         from ouroboros.place_arrivals import heard_replay, intake_lock, retain_focus_source
-        from ouroboros.presence_carrier import _STORED_FIELDS
+        from ouroboros.presence_carrier import _STORED_FIELDS, held_store
         start_bound = False
-
-        def keep_source() -> None:
-            if admission.place is not None:
-                retain_focus_source(drive_root, _task_id(admission, event),
-                                    named=(presence_chat_id(event.conversation_key), event.source_event_id))
-
+        keep_source = (lambda: None) if admission.place is None else functools.partial(
+            retain_focus_source, drive_root, _task_id(admission, event),
+            named=(presence_chat_id(event.conversation_key), event.source_event_id))
         try:
             with intake_lock(drive_root, event.conversation_key):
                 heard = heard_replay(drive_root, task_id, identity, event.continuation_version)
@@ -1448,13 +1445,17 @@ def run_presence_turn(
                     return heard
                 if live_turn is None:
                     keep_source()  # before the record, which no other attempt gets past: refused here, the event comes again
-                write_task_result(Path(drive_root), task_id, STATUS_RUNNING,
-                                  execution_owner=execution_owner_record(drive_root, task, "presence"),
-                                  create_only=True, strict_existing_dict=True, started_at=utc_now_iso(),
-                                  # whole from its first row: a stop before the agent's own start still returns this turn
-                                  **{key: task[key] for key in _STORED_FIELDS if task.get(key) not in (None, "")},
-                                  _is_direct_chat=True, source=task["source"], result="Task is running.")
-                start = _stored_turn(Path(drive_root), task_id, identity)
+                start = write_task_result(Path(drive_root), task_id, STATUS_RUNNING,
+                                          execution_owner=execution_owner_record(drive_root, task, "presence"),
+                                          create_only=True, strict_existing_dict=True, started_at=utc_now_iso(),
+                                          # whole from its first row: a stop before the agent's own start still returns this turn
+                                          **{key: task[key] for key in _STORED_FIELDS if task.get(key) not in (None, "")},
+                                          _is_direct_chat=True, source=task["source"], result="Task is running.")
+                try:
+                    start = _stored_turn(Path(drive_root), task_id, identity)
+                except PresenceTurnError as exc:
+                    if held_store(exc) is None:  # else its write is committed: another writer keeps readers out, not the record
+                        raise
                 if str(start.get("status") or "") != STATUS_RUNNING or (
                         start.get("metadata") or {}).get("presence_event_identity") != identity:
                     raise ValueError("Presence start record was not bound to this event")
