@@ -762,7 +762,7 @@ def _open_nested_full_output(page, url, project):
     child = page.locator(f'{feed} .chat-live-card[data-task-id="nested-child"]')
     for card in (parent, child):
         card.wait_for(state='attached')
-        if card is child:  # a helper is read under its root's map once picked there
+        if card is child:  # a helper is read on its root's map once picked there
             pick_on_map(page, 'nested-child', within=feed)
         if card.get_attribute('data-expanded') != '1':
             card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
@@ -792,7 +792,7 @@ def test_wheel_inside_full_output_neither_pages_nor_follows_until_its_edge(direc
     with sync_playwright() as pw:
         browser = getattr(pw, browser_engine).launch(headless=True)
         try:
-            # The helper's card stands under its root's map: a room this tall shows its output above the composer that
+            # The helper's card stands on its root's map: a room this tall shows its output above the composer that
             # floats over the feed's foot while the feed stands at its top.
             page = browser.new_page(viewport={'width': 1280, 'height': 1000})
             feed, _child, _line, body = _open_nested_full_output(page, direct_server_with_data['url'], project)

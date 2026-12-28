@@ -65,7 +65,7 @@ server_auth.py, browser_boundary.py, peer_door.py — who may reach the server: 
 starlette_backport.py, multipart_backport.py — later fixes for two libraries kept for Python 3.10 (DEPLOYMENT)
 gateway/router.py, __init__.py, endpoint_index.py, schema.py, _helpers.py — routes, endpoint list and checks of bodies (§4, §11)
 gateway/ws.py, chat_receipts.py, task_events.py — live frames to pages and a task's event stream (§3.1, §4.1)
-gateway/state.py, state_publication.py, work_projection.py, work_status.py — `/api/state` and each work's status (§3.1)
+gateway/state.py, state_publication.py, work_projection.py, work_status.py, member_usage.py — `/api/state`, each work's status and what its helpers spent (§3.1)
 gateway/main_decisions.py, ouroboros/obligations.py — what is still owed and what waits for my human in Main (§3.1)
 server_owner_routing.py, server_routing_context.py, work_reply.py, room_reader.py — where my human's message goes (§5)
 client_surface.py, chat_references.py, peer_letter_reply.py — a message's screen and quoted words (§11.1)

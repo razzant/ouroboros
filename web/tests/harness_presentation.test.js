@@ -153,7 +153,7 @@ test('Chat renders the executor evidence chip through the shared identity SSOT',
     const logSource = readFileSync(new URL('../modules/executor_card_facts.js', import.meta.url), 'utf8');  // executorChip
     assert.match(chatSource, /renderLiveCardMeta/);
     assert.match(activitySource, /const chip = record\.executorChip;/);
-    assert.match(activitySource, /executorIdentityMarkup\(chip, \{ model: fact \}\)/);
+    assert.match(activitySource, /executorIdentityMarkup\(chip, \{ model: fact, face \}\)/);
     const identitySource = readFileSync(new URL('../modules/harness_presentation.js', import.meta.url), 'utf8');
     assert.match(identitySource, /harnessIdentityMarkup\(chip\.harness/);
     assert.match(logSource, /harnessPresentation\(harness\)\.label/);
