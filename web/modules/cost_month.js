@@ -248,7 +248,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
 
     /* The two numbers. A field is open while it is typed in or holds a refused text, else its number stands: the limit in force
        by the same word as the amount beside it. What was typed and is not confirmed stays in the field and in the row's line. */
-    const rows = [MONTH_KEY, MIND_KEY].map((key) => { const row = rowById(key); return { ...row, control: { ...row.control, blankKeeps: true } }; });
+    const rows = [MONTH_KEY, MIND_KEY].map((key) => ({ ...rowById(key), inText: true }));
     const refused = (node) => rowRefused(node.dataset.settingRow);
     let lifting = false;  // Remove was the last thing pressed here
     const pieces = (node) => ({ now: node.querySelector('[data-costs-number]'), field: node.querySelector('[data-costs-field]'),
@@ -288,7 +288,8 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         if (!node || event.isComposing || (event.key !== 'Escape' && (onRemove || event.key !== 'Enter'))) return;
         event.preventDefault();
         if (onRemove) limits.takeBack(pieces(node).input);
-        if (!refused(node)) closeField(node);
+        if (refused(node)) pieces(node).input.dataset.settingDirty = '1';  // Enter sends a refused text once more: the connection may be back
+        closeField(node);
     });
     host.addEventListener('focusout', (event) => {
         const node = editorOf(event.target);

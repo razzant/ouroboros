@@ -806,3 +806,101 @@ test('a day\'s sum another window set is in the field too, before anything is ty
     await page.press(page.now(MIND));
     assert.deepEqual([page.now(MIND).textContent, page.field(MIND).value, page.text('[data-costs-mind]')], ['$120', '120', 'Resting: its 24 hours are spent']);
 });
+
+/* ---- What may change a limit: the sum somebody meant, over the one they saw --------------------------------------------- */
+
+const LEVELS = ['month', 'breakdown'];
+/** A sum's editor on one of the page's two levels, handled as an engine does: one input for every key, then the change and the focus going. */
+async function editorOn(page, level, key) {
+    page.handle.showLevel(level);
+    await settle();
+    const view = level === 'month' ? page.calendar : page.mount.querySelector('.costs-budget'), node = view.querySelector(`[data-setting-row="${key}"]`), field = node.querySelector('[data-setting-control]');
+    return { field, node, said: () => plain(node.querySelector('[data-setting-result]').textContent),
+        async open() { if (level === 'month') await page.press(page.now(key)); else field.focus(); },
+        async type(...words) { for (const each of words) { field.value = each; await view.fire('input', { target: field }); } },
+        async leave() {
+            page.document.activeElement = null;
+            await view.fire('change', { target: field });
+            await view.fire('focusout', { target: field });
+            await settle();
+        } };
+}
+/** No connection for the settings; a save that is sent lands all the same, and its answer is lost. Answers what brings the connection back. */
+function offline(page) {
+    const kept = page.routes.get('/api/settings'), lost = () => { throw new TypeError('Failed to fetch'); };
+    page.server.answer = (body, save) => { save(body); return lost(); };
+    page.routes.set('/api/settings', (url, init) => (init?.method === 'POST' ? kept(url, init) : lost()));
+    return () => { page.server.answer = null; page.routes.set('/api/settings', kept); };
+}
+const SUMS = [[MONTH, 10000, 'limit'], [MIND, 100, 'daily']];
+
+for (const level of LEVELS) for (const [key, sum, held] of SUMS) {
+    test(`an emptied field is Escape, after a lost answer too: nothing is sent for it (${level}, ${key})`, async (t) => {
+        const page = await costsPage(t), { server } = page, back = offline(page), editor = await editorOn(page, level, key);
+        await editor.open();
+        await editor.type(String(sum));
+        await editor.leave();
+        await page.poll();
+        await editor.open();
+        await editor.type('');
+        back();  // the settings can be read again as the field is left
+        await editor.leave();
+        assert.deepEqual([server.posts.map((body) => body[key]), server[held]], [[sum], sum], 'the cut that landed stands');
+        await page.poll();
+        await page.close();
+        await page.open();
+        assert.deepEqual([editor.field.value, editor.said(), page.now(key).textContent, server.posts.length], [String(sum), '', `$${sum.toLocaleString('en-US')}`, 1]);
+    });
+
+    test(`a sum typed key by key goes over the one its field showed, though a newer one is what stood in it for a moment (${level}, ${key})`, async (t) => {
+        const page = await costsPage(t), { server } = page, editor = await editorOn(page, level, key);
+        await editor.open();
+        await editor.type('5');
+        server.other({ [key]: 50 });  // another window's cut, and this page hears of it
+        await page.poll();
+        await editor.type('50', '500');
+        await editor.leave();
+        assert.deepEqual([server.posts.at(-1)[key], server.posts.at(-1).if_unchanged[key], server[held]], [500, `${key}@0`, 50]);
+        assert.deepEqual([editor.said(), editor.field.value], ['Changed on another device. This is the current value.', '50']);
+    });
+
+    test(`a sum that could not be sent is not saved and keeps its text; the read that comes settles the one sent before it alone (${level}, ${key})`, async (t) => {
+        const page = await costsPage(t), { server } = page, back = offline(page), editor = await editorOn(page, level, key), next = sum * 2;
+        await editor.open();
+        await editor.type(String(sum));
+        await editor.leave();
+        assert.equal(editor.said(), level === 'month' ? `$${sum.toLocaleString('en-US')} is not confirmed yet` : 'Not confirmed yet');
+        await editor.open();
+        await editor.type(String(next));
+        await editor.leave();
+        const unsent = ['Not saved. Couldn\'t reach Ouroboros.', String(next)];
+        assert.deepEqual([server.posts.map((body) => body[key]), editor.said(), editor.field.value], [[sum], ...unsent]);
+        back();
+        await page.poll();  // the state has the first sum, so the settings are read
+        await page.poll();
+        const twin = await editorOn(page, LEVELS.find((name) => name !== level), key);
+        for (const each of [editor, twin]) assert.deepEqual([each.said(), each.field.value], unsent, 'the first sum is the one the read confirmed');
+        await editorOn(page, level, key);
+        await editor.open();
+        await editor.type(String(next));
+        await editor.leave();
+        assert.deepEqual([server.posts.map((body) => body[key]), server.posts.at(-1).if_unchanged[key], server[held]], [[sum, next], `${key}@1`, next], 'over this window\'s own sum');
+        assert.match(editor.said(), /^Saved · /);
+    });
+}
+
+test('Enter on a refused text sends it once more, for the connection may be back; on one that is no sum it changes nothing', async (t) => {
+    const page = await costsPage(t), { server } = page;
+    const enter = async () => { assert.equal(await page.key(page.field(MONTH), 'Enter'), true); await page.leaveField(MONTH, page.now(MONTH)); };
+    server.answer = () => response({ error: 'Another save is out.', saved: false }, 503);
+    await page.type(MONTH, '50000');
+    await enter();
+    assert.deepEqual([page.said(MONTH), page.now(MONTH).hidden, page.field(MONTH).value], ['Not saved. Another save is out.', true, '50000']);
+    server.answer = null;
+    await enter();
+    assert.deepEqual([server.posts.length, server.limit, page.now(MONTH).hidden, page.said(MONTH)], [2, 50000, false, 'Saved · was $40,000 · Undo']);
+    await page.type(MONTH, '40k');
+    await enter();
+    await enter();
+    assert.deepEqual([server.posts.length, page.now(MONTH).hidden, page.field(MONTH).value, page.said(MONTH)], [2, true, '40k', 'Not saved. Enter a number, 0.01 or more.']);
+});

@@ -164,7 +164,7 @@ test('leaving a limit\'s field saves it with the app\'s origin and the row says 
     assert.equal(noLimit('OUROBOROS_TASK_ABS_CEILING_SEC').getAttribute('aria-pressed'), 'true');
 });
 
-test('0 is the allowance\'s own choice; an emptied field is no number, and the total keeps the contract\'s floor', async (t) => {
+test('0 is the allowance\'s own choice; an emptied field changes nothing, and the total keeps the contract\'s floor', async (t) => {
     const page = costsPage(t);
     await page.refresh();
     const type = async (key, text) => {
@@ -179,7 +179,7 @@ test('0 is the allowance\'s own choice; an emptied field is no number, and the t
     await type('OUROBOROS_CONSCIOUSNESS_DAILY_USD', ' ');
     await type('TOTAL_BUDGET', '0');
     assert.equal(page.posts.length, 1, 'neither is sent');
-    assert.equal(page.line('OUROBOROS_CONSCIOUSNESS_DAILY_USD'), 'Not saved. Enter a number, 0 or more.');
+    assert.deepEqual([page.field('OUROBOROS_CONSCIOUSNESS_DAILY_USD').value, page.line('OUROBOROS_CONSCIOUSNESS_DAILY_USD')], ['0', ''], 'what stands comes back, as Escape would bring it');
     assert.equal(page.line('TOTAL_BUDGET'), 'Not saved. Enter a number, 0.01 or more.');
     assert.equal(page.field('TOTAL_BUDGET').value, '0', 'the typed text stays');
 });
@@ -390,24 +390,20 @@ test('a sum goes with the page\'s zone, the first card turns to the month at onc
     assert.deepEqual([page.meta(TOTAL), page.act.hidden, how()], [rowById(TOTAL).meta, true, 'How the total and per-task limits count']);
 });
 
-test('the monthly limit is removed by its own words and comes back by Undo; an emptied field is the server\'s to refuse', async (t) => {
+test('the monthly limit is removed by its own words and comes back by Undo; an emptied field sends nothing', async (t) => {
     const page = await monthPage(t, { month: monthFacts(RULES) });
     await page.poll();
     assert.deepEqual([page.field(MONTH).value, page.act.hidden], ['40000', false]);
     await page.type(MONTH, '0');
     assert.deepEqual([page.posts.length, page.line(MONTH)], [0, 'Not saved. Enter a number, 0.01 or more.'], 'zero is no monthly limit and no removal');
-    page.server.answer = () => response({ error: 'Enter a sum above zero.', saved: false }, 400);
     await page.type(MONTH, '');
-    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: '' }, 'an empty field is never taken for "no limit"');
-    assert.equal(page.line(MONTH), 'Not saved. Enter a sum above zero.');
-    assert.equal(page.lead()[0], 'This month');
-    page.server.answer = null;
+    assert.deepEqual([page.posts.length, page.line(MONTH), page.field(MONTH).value, page.lead()[0]], [0, '', '40000', 'This month'], 'an empty field is never taken for "no limit"');
     await page.press(page.act);
     assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 'unlimited' }, 'no zone goes with "no limit"');
     assert.deepEqual([page.line(MONTH), page.field(MONTH).value, page.act.hidden], ['Saved · was 40000 · Undo', '', true]);
     assert.deepEqual(page.lead(), TODAY);
     await page.press(page.row.querySelector('[data-setting-undo]'));
-    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 40000, [ZONE]: 'Europe/Moscow', if_unchanged: { [MONTH]: `${MONTH}@2` } },
+    assert.deepEqual(page.posts.at(-1).body, { [MONTH]: 40000, [ZONE]: 'Europe/Moscow', if_unchanged: { [MONTH]: `${MONTH}@1` } },
         'the sum that comes back is a first sum again');
     assert.equal(page.lead()[0], 'This month');
 });

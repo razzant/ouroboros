@@ -17,7 +17,7 @@ export const ROWS = [
     // Its codec and hidden-when entry, and the words the month's money adds to it, are costs.js's.
     { id: 'OUROBOROS_MONTHLY_BUDGET_USD', keys: ['OUROBOROS_MONTHLY_BUDGET_USD'], page: 'costs', fold: false,
         name: 'Limit for each month', meta: 'Paid work stops when the month\u2019s known spend reaches it.', more: '',
-        control: { kind: 'number', unit: '$', min: 0.01, noLimit: 'Remove the monthly limit', empty: 'none' },
+        control: { kind: 'number', unit: '$', min: 0.01, noLimit: 'Remove the monthly limit', empty: 'none', blankKeeps: true },
         aliases: ['Monthly limit', 'Monthly budget', 'Monthly budget ($)', 'spending limit'],
         writer: 'shownSum', codec: 'monthlySum', confirm: '', hiddenWhen: 'noMonthlySum' },
     { id: 'OUROBOROS_PER_TASK_COST_USD', keys: ['OUROBOROS_PER_TASK_COST_USD'], page: 'costs', fold: false,
@@ -28,7 +28,7 @@ export const ROWS = [
     { id: 'OUROBOROS_CONSCIOUSNESS_DAILY_USD', keys: ['OUROBOROS_CONSCIOUSNESS_DAILY_USD'], page: 'costs', fold: false,
         name: 'Consciousness per 24 hours',
         meta: 'Its wake-ups, replies in places and the work they start, over a rolling 24 hours.', more: '',
-        control: { kind: 'number', unit: '$', min: 0 },
+        control: { kind: 'number', unit: '$', min: 0, blankKeeps: true },
         aliases: ['Consciousness per 24 hours ($)', 'Spending limit over 24 hours', 'Daily allowance'],
         writer: 'shownSum', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_MAX_ROUNDS', keys: ['OUROBOROS_MAX_ROUNDS'], page: 'costs', fold: true,

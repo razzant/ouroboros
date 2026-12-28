@@ -649,6 +649,13 @@ test('an outcome without an answer carries the sum that was sent, and never a se
     assert.doesNotMatch(JSON.stringify(secret), /sk-just-typed/);
 });
 
+test('a sum waiting behind another goes over the one just saved, not over the one its field showed', async (t) => {
+    const { server } = await start(t, [ALLOWANCE]);
+    const saved = await Promise.all([commitSetting(ALLOWANCE, 400), commitSetting(ALLOWANCE, 500)]);
+    assert.deepEqual([saved.map(({ state }) => state), server.posts.map((body) => body.if_unchanged[ALLOWANCE.id]), server.values[ALLOWANCE.id]],
+        [['saved', 'saved'], [`${ALLOWANCE.id}@0`, `${ALLOWANCE.id}@1`], 500]);
+});
+
 test('an unknown outcome of a list or a map is judged field by field: an entry that did not land is never called saved', async (t) => {
     const LIST = testRow('T_LIST', { kind: 'custom' });
     const MAP = testRow('T_MAP', { kind: 'custom' });

@@ -764,6 +764,8 @@ async function writeOnce(state, job) {
         try {
             if (!await readSettings({ acceptedOnly: agreed })) throw new Error('A newer read or write came first');
         } catch (error) {
+            // It never left, so the write before it is the one in doubt: what was typed waits in its field.
+            if (isTyped(row) && !agreed) return refusal(row, failureSentence(error), 'settings_unread');
             return { state: 'unknown', effect: effectOf(row), withheld: '', message: failureSentence(error), code: '' };
         }
         state.reread = false;
@@ -1068,8 +1070,8 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
 export function outcomeLine(row, outcome) {
     if (!outcome || outcome.state === 'unchanged') return null;
     const say = (text, tone, more = {}) => ({ text, tone, undo: false, note: '', details: '', ...more });
-    // A sum said in the text (`blankKeeps`) is written there as an amount, and no field on screen shows what was sent.
-    const sum = (value) => (row.control?.blankKeeps && Number.isFinite(value) ? formatLimitUsd(value, value, 'limit') : '');
+    // A sum said in the text (`inText`, cost_month.js) is written there as an amount, and no field on screen shows what was sent.
+    const sum = (value) => (row.inText && Number.isFinite(value) ? formatLimitUsd(value, value, 'limit') : '');
     if (outcome.removed) return say(outcome.lost ? 'No value is saved · the reply was lost' : 'No value is saved', 'warn', { note: outcome.message });
     if (outcome.state === 'refused') return say(fmt('Not saved. {message}', { message: outcome.message }), 'danger', { details: outcome.details || '' });
     if (outcome.state === 'unknown') return say(sum(outcome.sent) ? fmt('{amount} is not confirmed yet', { amount: sum(outcome.sent) }) : 'Not confirmed yet', 'warn');
@@ -1141,7 +1143,6 @@ export function exactInteger(text) {
 /** Typed text as the value to send, or the sentence that refuses it here. A bound that may be `unlimited` goes to
  *  the server as typed: it refuses a blank, a zero or a word and says why; one with declared bounds refuses here.
  *  Text typed in a larger `unit` (minutes) is read in it, its bounds too, and goes as a whole number of the stored one.
- *  With `blankKeeps` an emptied field stands for the value it showed (a sum changed where it is said, cost_month.js).
  *  `integer: 'exact'` reads the text by `exactInteger`, so no other text becomes a number it does not name. */
 function parseTyped(row, text, unit = null) {
     const control = controlOf(row);
@@ -1157,7 +1158,6 @@ function parseTyped(row, text, unit = null) {
     // One decimal comma reads as the point in a larger unit and before a sum's cents (a phone's decimal key types it in
     // many languages); `1,000` dollars stays unread, as does `+500`, which asks to add; any other field in its stored unit reads as before.
     const comma = factor !== 1 ? /^[^.,]*,[^.,]*$/ : control.unit === '$' ? /^\d*,\d{1,2}$/ : null;
-    if (trimmed === '' && control.blankKeeps) return { value: currentValue(row) };  // erasing changes nothing
     const number = trimmed === '' || (control.unit === '$' && trimmed[0] === '+') ? NaN : control.integer === 'exact' ? exactInteger(trimmed) ?? NaN
         : Number(comma?.test(trimmed) ? trimmed.replace(',', '.') : trimmed);
     const [min, max] = [bound(control.min), bound(control.max)].map((limit) => (limit === null ? null : limit / factor));
@@ -1299,7 +1299,7 @@ function paintRow(node, row, ctx) {
             : state.typed !== null ? [].concat(state.typed) : [].concat(Array.isArray(shown) ? shown.map(text) : text(shown));
         controls.forEach((input, i) => {
             if (!held(input) && texts[i] !== undefined && input.value !== texts[i]) input.value = texts[i];
-            if (input.value === text(stored) && !typedElsewhere(input)) state.over = lastSettings?._meta?.tokens?.[row.keys[0]] || '';
+            if (input.value === text(stored) && input.dataset.settingDirty !== '1' && !typedElsewhere(input)) state.over = lastSettings?._meta?.tokens?.[row.keys[0]] || '';
         });
         // The fields' names and the unit word are written when the unit changes (the word keeps its English key), never
         // compared as text: another language's overlay translates them in place, and a write would undo it every paint.
@@ -1468,6 +1468,7 @@ export function bindSettingRows(container, ctx = {}) {
         if (rowState(row).back === event.target) return;  // what Escape put back is no change, whatever the engine takes it for
         if (row.control?.kind === 'switch') { void commitValue(row, Boolean(event.target.checked), ctx); return; }
         if (!isTyped(row)) { void commitValue(row, event.target.value, ctx); return; }
+        if (row.control.blankKeeps && !event.target.value.trim()) { giveBack(event.target); return; }  // erased is Escape: nothing is sent, what stands comes back
         const inputs = [...node.querySelectorAll('[data-setting-control]')];
         if (row.control.kind === 'pair') void commitPair(row, inputs, event.target, ctx);
         inputs.forEach((input) => { delete input.dataset.settingDirty; });
@@ -1520,6 +1521,7 @@ export function bindSettingRows(container, ctx = {}) {
         repaintRow(row.id);  // here, the same row elsewhere, and what a page says beside it
         if (refused || input.value !== text) event.preventDefault();
     };
+    const giveBack = (input) => takeBack({ target: input, preventDefault() {} });
     // A `choices` group as a radio group: the arrows, Home and End move between its options. A press chooses, never
     // the arrow itself: a choice is written at once and may ask first.
     const onKeydown = (event) => {
@@ -1548,7 +1550,7 @@ export function bindSettingRows(container, ctx = {}) {
         paint: () => bindings.forEach(({ paint }) => paint()),
         leave,
         save: (input) => onChange({ target: input }),
-        takeBack: (input) => takeBack({ target: input, preventDefault() {} }),
+        takeBack: giveBack,
         dispose() {
             leave();
             bindings.forEach(({ row, paint }) => BOUND.get(row.id)?.delete(paint));
