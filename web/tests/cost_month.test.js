@@ -56,8 +56,12 @@ test('Consciousness says the state the host has it in, its day and what a full m
         ['Awake, $177 left now', 'Awake, $0 left now', 'Paused']);
     assert.equal(say(rests)[0], 'Awake, $177 left now', 'a stop of the month before is not this month\'s');
     // What the host could not read is not known, whatever it spent.
-    assert.deepEqual([say({ allowanceStatus: 'allowance_unknown', spentUsd: null }), say({ status: 'allowance_unknown' })[0]],
+    assert.deepEqual([say({ allowanceStatus: 'allowance_unknown', spentUsd: null }), say({ status: 'allowance_unknown', allowanceStatus: '' })[0]],
         [['Not known now', '', '— of', 'At most $9,300 of the $40,000 in a full month'], 'Not known now']);
+    // What the last wake met is said only while nothing is said of now: the sum may have been raised, or the ledger not read, since.
+    const skipped = { status: 'allowance_exhausted' };
+    assert.deepEqual([say({ ...skipped, allowanceStatus: 'available' })[0], say({ ...skipped, allowanceStatus: 'allowance_unknown', spentUsd: null })[0], say({ ...skipped, allowanceStatus: '' })[0]],
+        ['Awake, $177 left now', 'Not known now', 'Resting until about 10:51']);
     // Of a month to come only its day is said: what it spent and does is today's.
     assert.deepEqual(say({ spentUsd: 322.4, allowanceStatus: 'exhausted' }, { ahead: true, key: '2027-02' }), ['', '', '', 'At most $8,400 of the $40,000 in a full month']);
 });
@@ -286,10 +290,20 @@ test('a pressed day\'s answer is its cell too: a late price never leaves two sum
     page.server.days['2026-12-04'] = { usd: 980 };  // and the month is read again under the open sheet
     page.clock('2026-12-22T21:10:00Z');
     await page.poll();
-    assert.deepEqual([page.words(4), head(), todayIs(page)], ['$975', '$975', ['2026-12-23']]);
+    assert.deepEqual([page.words(4), head(), todayIs(page)], ['$980', '$980', ['2026-12-23']], 'the older reading of the sheet does not stand over the newer month');
+    assert.match(page.pressed()[1], /\$980$/, 'the sheet is read again with it: its works add up to its sum');
+    // Money that was held and came to nothing leaves the day its button, which the sheet stands on; a read of the day that fails, its works.
+    page.server.down.add('day');
+    page.server.days['2026-12-04'] = { usd: 0 };
+    const anchor = page.day(4), works = page.pressed()[1];
+    page.clock('2026-12-23T21:10:00Z');
+    await page.poll();
+    assert.deepEqual([page.words(4), head(), page.day(4) === anchor, page.pressed()[1]], ['$0', '$0', true, works]);
+    page.server.down.clear();
+    page.server.days['2026-12-04'] = { usd: 990 };
     await page.close();
     await page.open();
-    assert.equal(page.words(4), '$980', 'read anew each time the page is shown');
+    assert.equal(page.words(4), '$990', 'read anew each time the page is shown');
     // A past month's own sum is the sum of the days under it.
     await page.press(page.turns[0]);
     page.server.days['2026-11-03'] = { usd: 5500.4, unpriced: 1 };
@@ -338,11 +352,42 @@ test('the month says beside what is left how much its calls may still add, a pas
     const page = await costsPage(t, { days: { ...december(), '2026-11-28': { usd: 900, pending: 40 }, '2026-12-08': { usd: 3530, pending: 800 }, '2026-12-22': { usd: 0, pending: 12.4 } } });
     const said = () => page.text('[data-costs-note]').match(/Up to (\S+) unconfirmed\./)?.[1] || '';
     assert.equal(said(), '$813', 'both days, rounded up as the days are written');
+    assert.deepEqual([page.day(8), page.day(7)].map((day) => day.getAttribute('aria-label')), ['December 8, $3,530, still being counted', 'December 7, $950'], 'a day with money still out never sounds settled');
     await page.press(page.turns[1]);
     assert.equal(said(), '');
     await page.press(page.turns[0]);
     await page.press(page.turns[0]);
     assert.equal(said(), '$40');
+    // The running month's is the word of the same state as what it has spent, so a call that settles is never counted twice.
+    await page.press(page.turns[1]);
+    const asked = page.asked().length;
+    page.server.days['2026-12-08'] = { usd: 4330 };
+    await page.poll();
+    assert.deepEqual([page.text('[data-costs-figure]'), said()], ['$11,400', '$13']);
+    page.server.days['2026-12-22'] = { usd: 0, pending: 80, unresolved: 10 };
+    await page.poll();
+    assert.deepEqual([said(), page.asked().length], ['$90', asked], 'held for running calls and left by ended ones, without a read of the days');
+    page.server.accounting = { reserved_usd: null, unresolved_upper_bound_usd: null };
+    await page.poll();
+    assert.equal(said(), '$813', 'a state that does not say leaves what the days have');
+});
+
+test('a first limit says what the calls of its month may still add, not what all the calls before it may', async (t) => {
+    const page = await costsPage(t, { limit: null, days: { ...december(), '2026-11-28': { usd: 900, unresolved: 500 }, '2026-12-08': { usd: 3530, pending: 40 } } }), { out } = page.server.hold = { path: 'state', out: [] };
+    const card = page.mount.querySelector('.costs-budget'), field = card.querySelector(`#setting-${MONTH}`), note = () => page.text('[data-costs-note]');
+    field.value = '40000';
+    await card.fire('input', { target: field });
+    await card.fire('change', { target: field });
+    await settle();
+    assert.deepEqual([page.calendar.hidden, note(), out.length], [false, '3 calls without a price. Up to $40 unconfirmed.', 1], 'the state has not answered for the new limit yet');
+    out.shift()();
+    await settle();
+    assert.equal(note(), '3 calls without a price. Up to $40 unconfirmed.');
+});
+
+test('days that were never read leave the word of the state on what is unconfirmed', async (t) => {
+    const page = await costsPage(t, { down: new Set(['month']), days: { ...december(), '2026-12-22': { usd: 0, unresolved: 40 } } });
+    assert.deepEqual([page.text('[data-costs-status]'), page.text('[data-costs-note]')], ['The days could not be read.', '3 calls without a price. Up to $40.00 unconfirmed.']);
 });
 
 test('small sums keep their cents: a past month is rounded as its days are, never up to a dollar', async (t) => {
@@ -942,3 +987,55 @@ for (const [step, elsewhere] of [[0, 'a past month'], [1, 'the month to come']])
         assert.deepEqual([server.posts.length, server.limit, server.daily], [4, 50000, 500], 'nothing was sent but the four saves');
     });
 }
+
+/* ---- One read at a time, each for its own month ------------------------------------------------------------------------- */
+
+test('a month that was read while it ran is read again for its last charges when it is turned to, once', async (t) => {
+    const page = await costsPage(t, { now: '2026-12-30T09:00:00Z', limit: 5000, days: { '2026-11-03': { usd: 5 }, '2026-12-01': { usd: 80 } } });
+    await page.press(page.turns[0]);
+    page.server.days['2026-12-31'] = { usd: 950 };
+    page.clock('2027-01-01T09:00:00Z');
+    await page.poll();
+    const asked = page.asked().length, seen = () => [page.text('[data-costs-name]'), page.text('[data-costs-figure]'), page.words(31), page.asked().length - asked];
+    page.server.down.add('month');
+    await page.press(page.turns[1]);
+    assert.deepEqual([...seen(), page.text('[data-costs-status]')], ['December 2026', '—', '', 1, 'The days could not be read.'], 'what it had spent by the 30th is not what it spent');
+    page.server.down.clear();
+    await page.press(page.at('[data-costs-again]'));
+    assert.deepEqual(seen(), ['December 2026', '$1,030', '$950', 2]);
+    await page.press(page.turns[1]);
+    await page.press(page.turns[0]);
+    assert.deepEqual(seen(), ['December 2026', '$1,030', '$950', 3], 'January was read once meanwhile, December no more');
+});
+
+test('a read under way is its own month\'s: the month to come names none, a turn back joins it, and a month that begins does not wait for it', async (t) => {
+    const page = await costsPage(t, { now: '2026-12-31T20:50:00Z', lasts: null, hold: { path: 'month', out: [] } }), { out } = page.server.hold;
+    const status = () => (page.at('.costs-month-status').hidden ? '' : page.text('[data-costs-status]'));
+    assert.deepEqual([status(), out.length], ['Reading the days…', 1]);
+    await page.press(page.turns[1]);
+    assert.deepEqual([page.text('[data-costs-name]'), status()], ['January 2027', '']);
+    await page.press(page.turns[0]);
+    assert.deepEqual([page.text('[data-costs-name]'), status(), out.length], ['December', 'Reading the days…', 1], 'the read that is out is this one');
+    page.clock('2026-12-31T21:00:20Z');
+    await page.poll();
+    assert.deepEqual([page.text('[data-costs-name]'), status(), out.length], ['January', 'Reading the days…', 2]);
+    out.shift()();
+    await settle();
+    assert.deepEqual([status(), out.length], ['Reading the days…', 1], 'December\'s answer is nobody\'s now');
+    out.shift()();
+    await settle();
+    assert.deepEqual([status(), todayIs(page), out.length], ['', ['2027-01-01'], 0]);
+});
+
+test('a day\'s sum cut in another window reaches the allowance card of Full breakdown, by the state or by the settings, in one read', async (t) => {
+    const page = await costsPage(t), card = () => ['spent', 'of', 'left'].map((part) => page.mount.querySelector(`#costs-allowance-${part}`).textContent);
+    await page.press(page.at('[data-costs-full]'));
+    const reads = () => page.calls.filter((url) => url === '/api/consciousness').length;
+    for (const [daily, hears] of [[150, () => page.poll()], [130, () => { page.ws.emit('open', { previouslyConnected: true }); return settle(); }]]) {
+        const from = reads();
+        page.server.other({ [MIND]: daily });
+        await hears();
+        await page.poll();
+        assert.deepEqual([card(), reads() - from], [['$123', `of $${daily}`, `$${daily - 123} left`], 1]);
+    }
+});

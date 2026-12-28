@@ -30,9 +30,9 @@ const known = (rows) => {
 };
 
 /**
- * The server in `env.routes`. `days` is its ledger, `{ 'YYYY-MM-DD': { usd, unpriced, pending, works } }`; `skew` how far its clock is
+ * The server in `env.routes`. `days` is its ledger, `{ 'YYYY-MM-DD': { usd, unpriced, pending, unresolved, works } }`; `skew` how far its clock is
  * ahead of this device's, in ms; `limit` null for no monthly limit. Everything may be changed on the answered object: `days`, `limit`,
- * `daily`, `lasts`, `mind` (more of Consciousness's snapshot), `month` (more of `accounting.month`) and `down` (paths that fail).
+ * `daily`, `lasts`, `mind` (more of Consciousness's snapshot), `month` and `accounting` (more of the state's money) and `down` (paths that fail).
  * `other(values)` saves as another window does, `posts` is what this one sent.
  */
 export function costsServer(env, { days = december(), limit = 40000, daily = 300, spent24 = 122.2, lasts = '2026-12-31T02:24:00+00:00', skew = 0, tokens = true, ...more } = {}) {
@@ -40,6 +40,9 @@ export function costsServer(env, { days = december(), limit = 40000, daily = 300
     const today = () => new Date(Date.now() + server.skew + OFFSET).toISOString().slice(0, 10);
     const running = () => today().slice(0, 7);
     const rows = (key) => Object.entries(server.days).filter(([day]) => day.startsWith(key)).map(([, row]) => row);
+    /** What calls without a final outcome may still add: held for running ones, unreconciled for ended ones (`cost_month._pending`). */
+    const still = (rows) => ['pending', 'unresolved'].map((part) => rows.reduce((sum, row) => sum + (row[part] || 0), 0));
+    const mayAdd = (row = {}) => still([row]).reduce((a, b) => a + b);
     server.facts = () => {
         const key = running(), money = known(rows(key)), spent = money.spent_usd ?? 0, rule = server.limit !== null, left = rule ? Math.max(0, server.limit - spent) : null;
         return { key, zone: 'Europe/Moscow', limit_usd: server.limit, counting: false, spent_usd: spent, left_usd: left, unpriced: money.unpriced,
@@ -50,12 +53,12 @@ export function costsServer(env, { days = december(), limit = 40000, daily = 300
     server.view = (key) => {
         const last = today(), length = new Date(Date.UTC(Number(key.slice(0, 4)), Number(key.slice(5)), 0)).getUTCDate();
         const cells = Array.from({ length }, (_, at) => `${key}-${two(at + 1)}`).filter((day) => day <= last)
-            .map((day) => ({ day, ...known([server.days[day] || {}]), pending_usd: server.days[day]?.pending || 0 }));
+            .map((day) => ({ day, ...known([server.days[day] || {}]), pending_usd: mayAdd(server.days[day]) }));
         return { cost_month: { available: true, month: key, today: last, now: server.facts(), ...known(rows(key)), days: cells, no_days: null, earlier_usd: server.earlier } };
     };
     server.pressed = (day) => {
         const row = server.days[day] || {}, works = row.works || (row.usd || row.unpriced ? [{ task_id: 'w1', name: 'Compare the two engines', chat_id: 1, usd: row.usd, unpriced: row.unpriced }] : []);
-        return { cost_day: { available: true, day, zone: 'Europe/Moscow', ...known([row]), pending_usd: row.pending || 0,
+        return { cost_day: { available: true, day, zone: 'Europe/Moscow', ...known([row]), pending_usd: mayAdd(row),
             works: works.map(({ usd, unpriced, ...work }) => ({ ...work, ...known([{ usd, unpriced }]) })), consciousness: null, outside: null, more: null } };
     };
     // What is saved, each value under a token that a newer one replaces, whoever saved it (owner_settings.setting_tokens).
@@ -84,7 +87,9 @@ export function costsServer(env, { days = december(), limit = 40000, daily = 300
     }
     env.routes.set('/api/cost-breakdown', response({}, 503));
     env.routes.set('/api/consciousness', answer('consciousness', server.consciousness));
-    env.routes.set('/api/state', answer('state', () => ({ accounting: { available: true, ...(server.older ? {} : { month: server.facts() }) },
+    // The state's money is that of the limit in force: the month's while a month rules, else all of it (`usage_days.limit_money`).
+    const held = () => { const [reserved_usd, unresolved_upper_bound_usd] = still(rows(server.limit === null ? '' : running())); return { reserved_usd, unresolved_upper_bound_usd }; };
+    env.routes.set('/api/state', answer('state', () => ({ accounting: { available: true, ...held(), ...(server.older ? {} : { month: server.facts() }), ...server.accounting },
         bg_consciousness_enabled: server.consciousness().enabled, bg_consciousness_state: server.consciousness() })));
     env.routes.set('/api/settings', (url, init = {}) => {
         if (init.method !== 'POST') return answer('settings', () => ({ ...values(), _meta: { effects: { [MONTH]: 'now', [MIND]: 'now' }, ...(tokens ? { tokens: Object.fromEntries(Object.keys(values()).map((key) => [key, token(key)])) } : {}) } }))(url, init);

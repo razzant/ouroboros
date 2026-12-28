@@ -438,6 +438,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     // the settings say the same sum (`askAnew`).
     let month = stateSnapshots ? undefined : null;
     let unresolved = 0;  // the bound of that limit's charges that have not settled, from the same body
+    let pending = null;  // what the month's calls without a final outcome may still add in all, by that body; null where it does not say
     let monthSaid = null;  // that word as the page says it (`monthPresentation`)
     let monthlySum;  // the sum the page's amounts were read for, null for none: another one is read about anew
     let heard = null, doubted, doubtedDay;  // the newest settings document compared with it, and the two sums one was asked about
@@ -462,7 +463,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     let levelSaid = null;  // the last `${hasLevels}:${level}` told
     let lastMonth = null;  // the last month a state brought: what was spent stands while a new sum waits for its own word
     let mind = null;  // Consciousness by the same body, so its row of the calendar never speaks of another month or limit
-    const hasLevels = () => decided && (month !== undefined ? Boolean(monthPresentation(month)?.lead) : optionalFiniteNumber(monthlySum !== undefined ? monthlySum : savedSum()) !== null);
+    const hasLevels = () => decided && optionalFiniteNumber(month !== undefined ? month?.limit_usd : monthlySum !== undefined ? monthlySum : savedSum()) !== null;
     const fullShown = () => level === 'breakdown' || !hasLevels();
     // What the page has out, one read of each kind. A newer read of its kind and the page's leaving end it: its transport is
     // aborted and its answer dropped.
@@ -718,7 +719,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         renderLead();
         // A sum just saved is said over what the month has spent already; how long it lasts waits for the state.
         calendar.paint({ facts: month || (monthlySum && lastMonth ? { ...lastMonth, limit_usd: monthlySum, left_usd: null, lasts_until: null, waiting: 0 } : null),
-            snapshot: mind, room: roomTimeText(mind?.allowanceRoomAfter, { named: false }) });
+            pending, snapshot: mind, room: roomTimeText(mind?.allowanceRoomAfter, { named: false }) });
         paintLevel();
         if (month === undefined) return;  // the rows keep what they last said
         const { lead = null, line = '', counting = false } = monthSaid || {};
@@ -786,7 +787,9 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         if (body) {
             month = body.accounting?.month || null;
             if (month) lastMonth = month;
-            unresolved = optionalFiniteNumber(body.accounting?.unresolved_upper_bound_usd) || 0;
+            const [held, ended] = [body.accounting?.reserved_usd, body.accounting?.unresolved_upper_bound_usd].map(optionalFiniteNumber);
+            unresolved = ended || 0;
+            pending = held === null || ended === null || !monthRules({ month }) ? null : held + ended;  // as its days add it up (gateway/cost_month.py)
             const day = mind?.dailyUsd, sum = month?.limit_usd ?? null;
             mind = normalizeConsciousness(body.bg_consciousness_state || {}, { enabled: body.bg_consciousness_enabled });
             // A sum set, raised or removed, in this window or another: its row and the server's note of how the limits count,
@@ -796,7 +799,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             if (readFor !== undefined && sum !== readFor) {
                 if (sum === null) allTime = { state: 'loading' };
                 loadLimits(); loadCosts(); loadAllowance();
-            } else if (mind.dailyUsd !== day && ![null, doubtedDay, mind.dailyUsd].includes(savedDaily())) loadLimits();  // the day's sum moved elsewhere
+            } else if (mind.dailyUsd !== day && ![null, doubtedDay, mind.dailyUsd].includes(savedDaily())) { loadLimits(); loadAllowance(); }  // the day's sum moved elsewhere
         }
         if (!decided && (body || unread)) {
             decided = true;
@@ -826,11 +829,12 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     }
     const savedDaily = () => optionalFiniteNumber(settingsSnapshot()?.[ALLOWANCE_KEY]);
     /** The day's sum of Consciousness in the settings, just saved or read, stands at once over what its last 24 hours have spent, by
-     *  the host's own rule; the state is asked for its word. */
+     *  the host's own rule; the state is asked for its word, and the card of the allowance for its own. */
     function takeDaily() {
+        loadAllowance();
         const sum = savedDaily(), { spentUsd } = mind || {};
         if (!stateSnapshots || !mind || sum === null) return;
-        mind = { ...mind, dailyUsd: sum, allowanceRoomAfter: '', status: mind.status === 'allowance_exhausted' ? '' : mind.status,
+        mind = { ...mind, dailyUsd: sum, allowanceRoomAfter: '',
             allowanceStatus: spentUsd === null ? 'allowance_unknown' : spentUsd >= sum ? 'exhausted' : 'available' };
         paintMonth();
         stateSnapshots.retire();  // a state read before speaks of the sum that is gone
@@ -983,8 +987,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         if (source !== 'settings-row' || home !== LIMITS_PAGE) { refreshCostsPanel(); return; }
         // One of this card's own rows was saved: read again only what that limit moves. The total budget moves the held
         // wake's line too (a raise resumes nothing, so the line stays while the wake waits, read afresh).
-        if (row === TOTAL_KEY) loadCosts();
-        if (row === TOTAL_KEY || row === ALLOWANCE_KEY) loadAllowance();
+        if (row === TOTAL_KEY) { loadCosts(); loadAllowance(); }
         if (row === ALLOWANCE_KEY) takeDaily();
         if (row === MONTH_KEY && stateSnapshots) { askAnew(savedSum() ?? null); loadLimits(); }
     });
