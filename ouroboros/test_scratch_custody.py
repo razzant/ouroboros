@@ -5,8 +5,9 @@ killed does neither. Plain ``pytest`` never deletes its session folder, because 
 every process its tests started is gone. So each of these folders is born with the pid of the process that answers for it
 and keeps it for as long as nobody has settled it. A commit gate that finds this process provably gone notes the time, and
 a gate a day after that removes the folder, unless something inside asks to be kept. A pid that went to another process
-only puts this off, and a folder without the record is never touched. Only the gate sweeps: it runs the installed body's
-code, while a launcher runs that of the tree under test, and other runs of the machine live in the same place.
+only puts this off. A folder without the record is never touched, nor is a copy: the record names its folder by inode.
+Only the gate sweeps: it runs the installed body's code, while a launcher runs that of the tree under test, and other
+runs of the machine live in the same place.
 """
 from __future__ import annotations
 
@@ -36,13 +37,15 @@ def answer_for(root: Path) -> None:
     from ouroboros.utils import atomic_write_json
 
     with suppress(OSError):  # the record of the launcher stays then
-        atomic_write_json(Path(root) / OWNER_MARKER, {"pid": os.getpid()})
+        atomic_write_json(Path(root) / OWNER_MARKER, {"pid": os.getpid(), "inode": os.stat(root).st_ino})
 
 
 def settle(root: Path) -> None:
-    """The run reached its end and decided about ROOT itself: what stays there stays on purpose."""
-    with suppress(OSError):  # no reason to change what the run reports
-        (Path(root) / OWNER_MARKER).unlink()
+    """The run reached its end and decided about ROOT itself: what stays there stays on purpose. Never raises."""
+    try:
+        (Path(root) / OWNER_MARKER).unlink(missing_ok=True)
+    except OSError as exc:
+        test_environment.retain_tree(root, f"its owner record could not be removed: {exc}")
 
 
 def temp_parents() -> List[Path]:
@@ -74,6 +77,8 @@ def sweep(parents: Optional[Iterable[Path]] = None, *, grace_sec: float = GRACE_
                         or uid is not None and info.st_uid != uid):
                     continue
                 record = json.loads(marker.read_text(encoding="utf-8"))
+                if record["inode"] != info.st_ino:
+                    continue
                 if "gone" not in record:
                     pid = record["pid"]
                     if type(pid) is int and pid > 0 and pid_provably_gone(pid):
@@ -91,7 +96,7 @@ def sweep(parents: Optional[Iterable[Path]] = None, *, grace_sec: float = GRACE_
                         remove_scratch_tree(entry.path)
                     else:
                         os.unlink(entry.path)
-                marker.unlink()
+                settle(root)  # another gate at the same work may have taken it
                 root.rmdir()
                 removed.append(root)
             except (OSError, ValueError, TypeError, KeyError) as exc:

@@ -50,7 +50,8 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     _PYTEST_ROOT = pathlib.Path(tempfile.mkdtemp(
         prefix="p" if _SAFE_TEMP_ROOT else "ouroboros-pytest-", dir=_SAFE_TEMP_ROOT or None))
     if not _SAFE_TEMP_ROOT:  # no launcher releases a bare run's root: a commit gate does (ouroboros/test_scratch_custody.py)
-        (_PYTEST_ROOT / ".ouroboros-test-owner.json").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        (_PYTEST_ROOT / ".ouroboros-test-owner.json").write_text(
+            json.dumps({"pid": os.getpid(), "inode": _PYTEST_ROOT.stat().st_ino}), encoding="utf-8")
     _environment = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1]
                                     / "ouroboros" / "test_environment.py"))
     _PYTEST_DEFAULTS = _environment["isolated_environment"](

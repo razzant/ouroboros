@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -88,13 +89,16 @@ def test_plain_pytest_names_itself_the_owner_of_its_session_folder(tmp_path):
     assert run.returncode == 0, run.stdout + run.stderr
     root, = _roots(tmp_path)
     report, = root.rglob("report.xml")  # a report asked for by name, in the folder's own disposable home
+    copy = shutil.copytree(root, tmp_path / f"{root.name}-to-look-into")  # with the record in it
     owner = (root / custody.OWNER_MARKER).read_bytes()
     assert _sweep(tmp_path) == [] and report.is_file()  # anything kept inside holds the whole folder, for good
     assert not (root / custody.OWNER_MARKER).exists()
     for marker in list(root.rglob(RETENTION_MARKER)):
         marker.unlink()
     (root / custody.OWNER_MARKER).write_bytes(owner)
-    assert _sweep(tmp_path) == [root]
+    for marker in list(copy.rglob(RETENTION_MARKER)):
+        marker.unlink()
+    assert _sweep(tmp_path) == [root] and (copy / custody.OWNER_MARKER).is_file()
 
 
 def test_only_a_proven_end_counts_and_a_cut_off_removal_is_taken_up_again(tmp_path, monkeypatch):
@@ -106,6 +110,8 @@ def test_only_a_proven_end_counts_and_a_cut_off_removal_is_taken_up_again(tmp_pa
                "ob-nobody": {"pid": 0}, "other-gone": {"pid": gone.pid}, "ob-unmarked": None}
     for name, record in records.items():
         (tmp_path / name / "session" / "deep").mkdir(parents=True)
+        if record:
+            record["inode"] = (tmp_path / name).stat().st_ino
         if record is not None:
             (tmp_path / name / custody.OWNER_MARKER).write_text(json.dumps(record), encoding="utf-8")
     elsewhere = tmp_path / "elsewhere"
@@ -124,7 +130,34 @@ def test_only_a_proven_end_counts_and_a_cut_off_removal_is_taken_up_again(tmp_pa
     monkeypatch.setattr(test_evidence, "remove_scratch_tree", remove)
     assert custody.sweep([tmp_path], grace_sec=0) == [tmp_path / "ob-gone"]
     assert {path.name for path in tmp_path.iterdir()} >= records.keys() - {"ob-gone"}
-    custody.settle(tmp_path / "ob-living" / custody.OWNER_MARKER)  # a folder that cannot be settled changes no run
+
+
+def test_a_record_that_cannot_be_removed_holds_the_folder_and_changes_no_run(tmp_path, monkeypatch):
+    (tmp_path / "ob-ended").mkdir()
+    custody.answer_for(tmp_path / "ob-ended")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("in use")))
+        custody.settle(tmp_path / "ob-ended")
+    monkeypatch.setattr("ouroboros.platform_layer.pid_provably_gone", lambda _pid: True)
+    assert _sweep(tmp_path) == [] and (tmp_path / "ob-ended").is_dir()
+    assert retire_synthetic_retention(tmp_path / "ob-ended", "its owner record could not be removed: in use")
+
+
+def test_two_gates_at_the_same_folder_leave_nothing(tmp_path, monkeypatch):
+    from ouroboros import test_evidence
+
+    root = tmp_path / "ob-gone"
+    (root / "session").mkdir(parents=True)
+    custody.answer_for(root)
+    monkeypatch.setattr("ouroboros.platform_layer.pid_provably_gone", lambda _pid: True)
+    remove = test_evidence.remove_scratch_tree
+
+    def and_another_gate_settles_it(path):
+        custody.settle(root)  # it met folders that vanished under it, and took them for a hold
+        remove(path)
+
+    monkeypatch.setattr(test_evidence, "remove_scratch_tree", and_another_gate_settles_it)
+    assert _sweep(tmp_path) == [root] and not root.exists()
 
 
 def test_a_commit_gate_removes_what_was_found_abandoned_a_day_ago(tmp_path, monkeypatch):
@@ -139,7 +172,7 @@ def test_a_commit_gate_removes_what_was_found_abandoned_a_day_ago(tmp_path, monk
     (tmp_path / "repo" / ".git").mkdir(parents=True)
     for name, hours in (("ob-old", 25), ("ouroboros-pytest-old", 25), ("ob-young", 23)):
         (tmp_path / name / "session").mkdir(parents=True)
-        record = {"pid": 1, "gone": time.time() - hours * 3600}
+        record = {"pid": 1, "inode": (tmp_path / name).stat().st_ino, "gone": time.time() - hours * 3600}
         (tmp_path / name / custody.OWNER_MARKER).write_text(json.dumps(record), encoding="utf-8")
     monkeypatch.setattr(custody, "temp_parents", lambda: [tmp_path])
     monkeypatch.setattr(test_evidence, "evidence_directory", started)  # the gate's own work begins here
