@@ -2,12 +2,15 @@
 // it. A row says what was chosen and, muted under it, what holds it or what is still to come; its Change goes to the
 // step it was chosen on. The skills step paints its own two rows (Skills and a connection card's) into the node left
 // for them and the limits step hands over its three, so no choice is worded twice. Late reads rewrite only the rows
-// whose words moved. Under the rows stands a way out of a refused Start, only while it is needed. What the server
-// fills in by itself (models by role, helpers, reviewers) is changed in Settings › Models and Agents.
+// whose words moved. Under the rows stands a way out of a refused Start, only while it is needed, and what Start goes on
+// without, until it is taken back. What the server fills in by itself (models by role, helpers, reviewers) is changed in
+// Settings › Models and Agents.
+import { compactModel } from './harness_presentation.js';
+import { waitHtml } from './harness_login_steps.js';
 import { familyLabels } from './onboarding_agents_step.js';
 import { planName } from './onboarding_way.js';
 import { fluentIcon } from './page_icons.js';
-import { apiConnections } from './route_editor_primitives.js';
+import { apiConnections, routeModelFields } from './route_editor_primitives.js';
 import { reviewPoolRows } from './subagents_settings.js';
 import { fmt, tx } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
@@ -16,6 +19,12 @@ const trim = (value) => String(value ?? '').trim();
 // A kind whose key's own note (the setup contract's field) says who routes its requests: said once more before Start
 // while a key of it can send.
 const ROUTING_NOTES = { aimlapi: 'AIMLAPI_API_KEY' };
+// Why signed-in programs give no helper (`OnboardingProgramFailure`), said of one of them or of `several`.
+const CAUSES = {
+    empty: () => '{names} listed no models.',
+    unreadable: () => 'I could not read the models of {names}.',
+    incompatible: (several) => (several ? '{names} do not list a model my helpers need.' : '{names} does not list a model my helpers need.'),
+};
 
 /** One row: a glyph, what it is about, what was chosen with a quieter line under it, and Change. `value` and `note` are
  *  finished words (`fmt`), or a name to be shown as written (`authored`). `change`: the attributes of its button, ''
@@ -37,11 +46,13 @@ export function createSummaryStep({ contract = {}, state, limitsRows, keySaid = 
     const meta = (contract.steps || []).find((step) => step.id === 'summary') || {};
     let confirmedFor = '';  // the helpers' list «without reviewers» was ticked for; another list asks again
 
+    const isMain = (id, { thinks }) => thinks?.kind === 'subscription' && id === thinks.source;
+    const programs = (ids, { agents }) => familyLabels(ids, agents.snapshot, { catalogKnown: agents.catalogKnown })
+        .map((label, index) => (ids[index] === 'codex' ? planName('codex') : label));
+
     function signinRow(read) {
-        const { thinks } = read;
-        const helpers = (state.agentsConnected || []).filter((id) => thinks?.kind !== 'subscription' || id !== thinks.source);
-        const names = familyLabels(helpers, read.agents.snapshot, { catalogKnown: read.agents.catalogKnown })
-            .map((label, index) => (helpers[index] === 'codex' ? planName('codex') : label));
+        const { thinks, agents: { without } } = read;
+        const names = programs((state.agentsConnected || []).filter((id) => !isMain(id, read) && !without.skip && !without.leftOut.includes(id)), read);
         const said = (contract.providerFields || []).map(({ stateKey }) => trim(state[stateKey]) && keySaid(stateKey)).find(Boolean);
         return { icon: 'key', title: 'Sign-in', value: thinks?.name || tx('Not chosen'), authored: Boolean(thinks?.name), step: 'accounts',
             note: [thinks?.error, said, thinks?.before && fmt('before: {name}', { name: thinks.before.name }),
@@ -52,12 +63,34 @@ export function createSummaryStep({ contract = {}, state, limitsRows, keySaid = 
     const above = (read) => html(signinRow(read));
     const below = () => limitsRows().map(html).join('');
 
-    // Who reviews the work once the usual helpers were skipped: their names, or the main model alone.
-    function recoveryWords(read) {
-        if (!state.recoveryPrepared) return '';
-        const names = [...new Set(reviewPoolRows(read.catalog).map((row) => trim(row.name) || trim(row.route?.target_id) || row.subagent_id))];
+    // The programs that give no helper: each cause once, then the ways on. While they are asked about again the words stay.
+    function refusedHtml(read) {
+        const { refusal, asking } = read.agents;
+        if (!refusal) return '';
+        const said = Object.entries(CAUSES).map(([reason, words]) => [words, refusal.programs.filter((row) => row.reason === reason).map(({ harness }) => harness)])
+            .filter(([, ids]) => ids.length).map(([words, ids]) => fmt(words(ids.length > 1), { names: programs(ids, read).join(', ') })).join(' ');
+        const ways = `<button type="button" class="btn btn-default" data-review-again>Try again</button>${refusal.canExclude
+            ? `<button type="button" class="btn btn-default" data-review-without data-i18n-fmt="review">${escapeHtml(fmt('Go on without {names}', { names: leftNames(refusal.programs.map(({ harness }) => harness), read) }))}</button>` : ''}`;
+        return `<div class="review-answer review-ways" data-review-refused><span data-i18n-fmt="review">${escapeHtml(said)}</span>${asking ? waitHtml(fmt('Asking again')) : ways}${refusal.detail
+            ? `<details class="ui-disclosure"><summary>Details</summary><pre class="ui-result-details" data-i18n-server>${escapeHtml(refusal.detail)}</pre></details>` : ''}</div>`;
+    }
+    // The plan that thinks goes on thinking: only its helper is left out.
+    const leftNames = (ids, read) => programs(ids, read).map((name, index) => (isMain(ids[index], read) ? fmt('{name} as a helper', { name }) : name)).join(', ');
+
+    // What Start goes on without. Who checks the work is named only from the answer Start would save.
+    function withoutWords(read) {
+        const { without: { skip, leftOut }, asking, ready } = read.agents;
+        if (!skip) return leftOut.length === 1 ? fmt('I start without {names}. It stays signed in; you can add it later in Settings › Agents.', { names: leftNames(leftOut, read) })
+            : fmt('I start without {names}. They stay signed in; you can add them later in Settings › Agents.', { names: leftNames(leftOut, read) });
+        if (!ready) return `${tx('I start without helpers.')}${asking ? '' : ` ${tx('I could not choose who checks my work yet.')}`}`;
+        const names = [...new Set(reviewPoolRows(read.catalog).map((row) => compactModel(routeModelFields(row.route || {}).model) || row.subagent_id))];
         return `${names.length ? fmt('I start without helpers. My work is checked by {names}.', { names: names.join(', ') })
             : tx('I start without helpers. My main model checks its own work.')} ${tx('Start Ouroboros saves this.')}`;
+    }
+    function withoutHtml(read) {
+        const { without: { skip, leftOut }, asking } = read.agents;
+        return (skip || leftOut.length > 0) && `<div class="review-answer review-ways" data-review-left><span data-i18n-fmt="review">${escapeHtml(withoutWords(read))}</span>${skip && asking
+            ? waitHtml(fmt('Choosing who checks my work')) : ''}<button type="button" class="btn btn-default" data-review-back>Take it back</button></div>`;
     }
 
     // The routing words of every kind an enabled, configured key of this draft serves, each once.
@@ -71,11 +104,10 @@ export function createSummaryStep({ contract = {}, state, limitsRows, keySaid = 
     function wayOutHtml(read) {
         const refused = failure() || {};
         const alone = refused.code === 'empty_review_pool' || state.allowNoReviewers;
-        return [alone && `<label class="review-answer"><input type="checkbox" class="ui-checkbox" data-review-alone${state.allowNoReviewers ? ' checked' : ''}>
+        return [refusedHtml(read), withoutHtml(read), alone && `<label class="review-answer"><input type="checkbox" class="ui-checkbox" data-review-alone${state.allowNoReviewers ? ' checked' : ''}>
                 <span>Start without reviewers. My main model checks its own work.</span></label>`,
             /\bUltrafast\b/.test(refused.text) && `<div class="review-answer"><span>Main was on Ultrafast, and it now runs somewhere else.</span>
                 <button type="button" class="btn btn-default btn-sm" data-review-speed>Use the default speed</button></div>`,
-            recoveryWords(read) && `<p class="sheet-note" data-recovery-note data-i18n-fmt="review">${escapeHtml(recoveryWords(read))}</p>`,
             routingWords(read) && `<p class="sheet-note" data-routing-notice>${escapeHtml(routingWords(read))}</p>`].filter(Boolean).join('');
     }
 
@@ -92,14 +124,17 @@ export function createSummaryStep({ contract = {}, state, limitsRows, keySaid = 
                     <div data-starter-skills="row"></div>
                     <div data-review-part="below">${shown.below}</div>
                 </div>
-                <div class="review-out" data-review-part="out">${shown.out}</div>`;
+                <div class="review-out" data-review-part="out" tabindex="-1">${shown.out}</div>`;
         },
         bind(root) {
             const rows = [...root.querySelectorAll('[data-review-part]')];
             rows.forEach((part) => part.addEventListener('click', ({ target }) => {
-                const change = target.closest('[data-review-change]');
+                const change = target.closest('[data-review-change]'), { refusal, without } = reads().agents;
                 if (change) go(change.dataset.reviewChange);
                 else if (target.closest('[data-review-speed]')) void recover.mainAtDefaultSpeed?.();
+                else if (target.closest('[data-review-again]')) void recover.askAgain();
+                else if (target.closest('[data-review-without]')) recover.goWithout({ leftOut: [...without.leftOut, ...refusal.programs.map(({ harness }) => harness)] });
+                else if (target.closest('[data-review-back]')) recover.goWithout(without.skip ? { skip: false } : { leftOut: [] });
             }));
             rows.forEach((part) => part.addEventListener('change', ({ target }) => {
                 if (!target.closest('[data-review-alone]')) return;
@@ -107,13 +142,24 @@ export function createSummaryStep({ contract = {}, state, limitsRows, keySaid = 
                 recover.allowNoReviewers?.(target.checked);
             }));
         },
-        /** Rewrites only what now reads otherwise, so a late read takes no press and no focus. */
+        /** What waits for an answer comes into view and has the focus; without any, the step's title. */
+        lead(root) {
+            const out = root.querySelector('[data-review-part="out"]');
+            out?.scrollIntoView?.({ block: 'nearest' });
+            (shown.out ? out : root.querySelector('.step-title'))?.focus?.({ preventScroll: true });
+        },
+        /** Rewrites only what now reads otherwise, so a late read takes no press and no focus: a control that is gone
+         *  leaves it to the words that stand there now. */
         refresh(root) {
             const read = reads();
             if (state.allowNoReviewers && JSON.stringify(read.catalog ?? null) !== confirmedFor) recover.allowNoReviewers?.(false);
             for (const [name, markup] of Object.entries(parts(read))) {
                 const part = root.querySelector(`[data-review-part="${name}"]`);
-                if (part && shown[name] !== markup) part.innerHTML = shown[name] = markup;
+                if (!part || shown[name] === markup) continue;
+                const at = part.ownerDocument.activeElement, held = at !== part && part.contains(at);
+                const press = held && at.getAttributeNames().find((attribute) => attribute.startsWith('data-review-'));
+                part.innerHTML = shown[name] = markup;
+                if (held) (press && part.querySelector(`[${press}="${at.getAttribute(press)}"]`) || part).focus({ preventScroll: true });
             }
         },
     };

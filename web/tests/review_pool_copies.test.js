@@ -129,14 +129,12 @@ test('reopened setup Keep one compares the preview computers and accounts in bot
         pinned('duplicate', 'mac-a'), pinned('other-account', 'mac-b')]),
         computers: { agents: { home: 'local', duplicate: 'local', 'other-account': 'local' }, new_sessions: 'test-box' },
         source: 'configured_by_owner' };
-    for (const receive of ['applyGeneratedPreview', 'applyOwnerPreview']) {
-        const dom = accessEditorDom(), changes = [];
-        const editor = createAvailableSubagentsEditor({ doc: dom.doc, win: null, onChange: (value) => changes.push(value) });
-        assert.equal(editor[receive](preview).applied, true);
-        dom.toolbar.keepOne.emit('click');
-        assert.deepEqual(changes.at(-1).items.map((row) => row.subagent_id), ['inherit', 'home', 'other-account']);
-        editor.destroy();
-    }
+    const dom = accessEditorDom(), changes = [];
+    const editor = createAvailableSubagentsEditor({ doc: dom.doc, win: null, onChange: (value) => changes.push(value) });
+    assert.equal(editor.applyGeneratedPreview(preview).applied, true);
+    dom.toolbar.keepOne.emit('click');
+    assert.deepEqual(changes.at(-1).items.map((row) => row.subagent_id), ['inherit', 'home', 'other-account']);
+    editor.destroy();
 });
 
 // The setup step over the real editor, answered like the endpoint: where each id runs is what is saved for it, and a
@@ -189,20 +187,14 @@ test('an edited old row and Keep one: its genuine copy still leaves, and nothing
     step.detach();
 });
 
-test('a draft stays on the read it came from: a moved read refuses it, and Reload shows the moved agent', async () => {
+test('a list goes to Start with the read it came from; asked for again it shows the moved agent and carries the new read', async () => {
     const world = { agents: {}, read: 'before' };
     const { dom, step, requests, ids } = reopenedSetup([session('a'), session('b')], world);
     assert.equal(await step.refreshSubagentsPreview(), true);
-    assert.equal(requests[0].assignments_if_unchanged, undefined, 'a read of the saved agents carries no guard');
-    dom.toolbar.keepOne.emit('click');
-    assert.deepEqual(ids(), ['a']);
     Object.assign(world, { agents: { b: 'test-box' }, read: 'after' });  // another window moves b
-    assert.equal(await step.refreshSubagentsPreview({ force: true }), false);
-    assert.equal(step.previewFailure.code, 'settings_changed_elsewhere');
-    assert.deepEqual(requests.at(-1).assignments_if_unchanged, { read: 'before' }, 'the draft keeps the read it came from');
-    assert.deepEqual(ids(), ['a'], 'the draft stays until Reload is pressed');
-    assert.equal(await step.reloadSavedAgents(), true);
-    assert.equal(requests.at(-1).OUROBOROS_SUBAGENTS, undefined);
+    assert.deepEqual(step.assignmentGuard, { assignments_if_unchanged: { read: 'before' } }, 'Start is refused with it');
+    assert.equal(await step.setWithout(), true);
+    assert.deepEqual(requests.map((request) => ['OUROBOROS_SUBAGENTS' in request, 'assignments_if_unchanged' in request]), [[false, false], [false, false]], 'a read of the saved agents carries no guard');
     assert.deepEqual(step.assignmentGuard, { assignments_if_unchanged: { read: 'after' } });
     assert.deepEqual(ids(), ['a', 'b']);
     dom.toolbar.keepOne.emit('click');

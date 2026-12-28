@@ -26,7 +26,6 @@ import {
     onboardingSettingsDraft,
     ownChanges,
     readCompletionAnswer,
-    setupMainBinding,
     subscriptionDeclaration,
     subagentPreviewStatusSignature,
 } from '../modules/onboarding_agents_step.js';
@@ -44,16 +43,14 @@ function snapshotWith(harnesses) {
     return {
         daemon: { state: 'running' },
         reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' },
-        harnesses: [{ id: 'claude' }, { id: 'codex' }, { id: 'cursor' }, { id: 'agy' }],
-        // The unified roster: a connected family is a verified named row (the
-        // engine's migrated default login), with `enabled` absent (fail-open).
+        harnesses: ['claude', 'codex', 'cursor', 'agy'].map((id) => ({ id, enabled: true })),
         profiles: {
             profiles: harnesses.map((harness) => ({
-                profile: { harness_id: harness, profile_id: `${harness}-default` },
+                profile: { harness_id: harness, profile_id: `${harness}-default`, enabled: true, credential_kind: 'config_dir_login' },
                 status: { verification: 'passed', verification_source: 'vendor' },
             })),
             harnessAccounts: [],
-            accountPools: [],
+            accountPools: harnesses.map((harness_id) => ({ harness_id, next_up: { kind: 'none' } })),
         },
         quota: [],
     };
@@ -306,6 +303,7 @@ test('family sign-in counts stay independent of enabled-only preset admission', 
 
     // Absent stays connected: the fail-open default, exactly like the panel.
     const absent = snapshotWith(['claude']);
+    delete absent.profiles.profiles[0].profile.enabled;
     assert.deepEqual(connectedHarnesses(absent), ['claude']);
 });
 
@@ -747,180 +745,6 @@ test('the generated onboarding draft shows a credentialed one-harness API scout 
     assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML, /Reviewers: 1/);
     step.detach();
     store.dispose();
-});
-
-test('a generated draft whose rows carry no Reviewer mark confirms no empty pool by itself', async () => {
-    const store = createClaudexorStatusStore({
-        fetchImpl: async () => json(200, snapshotWith([])),
-        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
-        pollMs: 5000,
-    });
-    const dom = fakeDom();
-    const step = createAgentsStep({
-        doc: dom.doc,
-        store,
-        previewTransport: async () => ({
-            source: 'onboarding_default',
-            diagnostics: [],
-            available_subagents: { enabled: true, items: [{
-                subagent_id: 'api_scout', recommended_use: 'Research.',
-                route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' },
-            }] },
-        }),
-    });
-    try {
-        step.mount();
-        await flush();
-        await flush();
-        assert.equal(step.allowEmptyReviewPool, false);
-        assert.match(dom.nodes.get('onboarding-available-subagents').innerHTML,
-            /No row is marked Reviewer, so the main model reviews alone: one model, no second opinion\./);
-    } finally {
-        step.detach();
-        store.dispose();
-    }
-});
-
-// Start sends "Save without reviewers" beside the roster it confirms; a preview sent that roster carries the same
-// confirmation, so the server judges the list Start saves and picks no reviewer for it (`keeps_posted`).
-test('a preview sent the roster carries its confirmed empty pool, as Start does', async () => {
-    const store = createClaudexorStatusStore({
-        fetchImpl: async () => json(200, snapshotWith([])),
-        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
-        pollMs: 5000,
-    });
-    const dom = fakeDom();
-    const editor = accessEditorDom();  // the real editor binder, so the owner's tick can be pressed
-    dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
-    const previews = [];
-    const step = createAgentsStep({
-        doc: dom.doc,
-        store,
-        previewTransport: async (payload) => {
-            previews.push(payload);
-            return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items: [{
-                subagent_id: 'api_scout', recommended_use: 'Research.',
-                route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' },
-            }] } };
-        },
-    });
-    const sent = () => ['OUROBOROS_SUBAGENTS', ALLOW_EMPTY_REVIEW_POOL].map((key) => key in previews.at(-1));
-    try {
-        step.mount();
-        await flush();
-        await flush();
-        assert.deepEqual(sent(), [false, false], 'a generated draft is not sent back');
-        editor.row(0).querySelector('[data-subagent-field="recommended_use"]').emit('input', 'Edited research.');
-        await step.refreshSubagentsPreview({ force: true });
-        assert.deepEqual(sent(), [true, false], 'unconfirmed, the roster goes alone');
-        assert.equal(previews.at(-1).OUROBOROS_SUBAGENTS.items[0].recommended_use, 'Edited research.');
-        editor.toolbar.allowEmpty.toggle(true);
-        assert.equal(step.allowEmptyReviewPool, true);
-        await step.refreshSubagentsPreview({ force: true });
-        assert.deepEqual(sent(), [true, true]);
-        assert.equal(previews.at(-1)[ALLOW_EMPTY_REVIEW_POOL], true);
-        editor.toolbar.allowEmpty.toggle(false);
-        await step.refreshSubagentsPreview({ force: true });
-        assert.deepEqual(sent(), [true, false], 'a withdrawn confirmation is not sent');
-    } finally {
-        step.detach();
-        store.dispose();
-    }
-});
-
-// Go on without helpers after a refused preview sends the team shown and takes the list returned for it (applyOwnerPreview).
-// The owner's "Save without reviewers" stays with that same team; a different team returned asks for it again.
-test('Skip after a refused preview keeps the confirmed empty pool for the same team only', async () => {
-    const scout = { subagent_id: 'api_scout', recommended_use: 'Research.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } };
-    const planner = { subagent_id: 'api_planner', recommended_use: 'Plans.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } };
-    for (const [returned, kept] of [[[scout], true], [[scout, planner], false]]) {
-        const store = createClaudexorStatusStore({
-            fetchImpl: async () => json(200, snapshotWith([])),
-            doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
-            pollMs: 5000,
-        });
-        const dom = fakeDom();
-        const editor = accessEditorDom();  // the real editor binder, so the owner's tick can be pressed
-        dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
-        const previews = [];
-        let items = [scout];  // null: the preview is refused
-        const step = createAgentsStep({
-            doc: dom.doc,
-            store,
-            previewTransport: async (payload) => {
-                previews.push(payload);
-                if (!items) throw new Error('Automatic assignments unavailable.');
-                return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items } };
-            },
-        });
-        try {
-            step.mount();
-            await flush();
-            await flush();
-            editor.toolbar.allowEmpty.toggle(true);
-            items = null;
-            await step.refreshSubagentsPreview({ force: true });
-            assert.ok(step.previewError, 'the preview was refused');
-            assert.equal(step.allowEmptyReviewPool, true, 'a refused preview leaves the confirmation as it was');
-            items = returned;
-            assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
-            assert.equal(previews.at(-1)[ALLOW_EMPTY_REVIEW_POOL], true, 'Skip sends the team shown with its confirmation');
-            assert.equal(step.availableSubagents.items.length, returned.length);
-            assert.equal(step.allowEmptyReviewPool, kept);
-            assert.equal(/data-review-pool-allow-empty checked/.test(editor.html()), kept, 'the tick shows what Start sends');
-            await step.refreshSubagentsPreview({ force: true });  // the next request carries it as Start would
-            assert.equal(ALLOW_EMPTY_REVIEW_POOL in previews.at(-1), kept);
-        } finally {
-            step.detach();
-            store.dispose();
-        }
-    }
-});
-
-// Reload saved agents drops the draft with its "Save without reviewers": a team saved meanwhile elsewhere is asked
-// again once its last reviewer is switched off, and the next request does not carry the old confirmation.
-test('Reload saved agents does not carry an old Save without reviewers to the team read back', async () => {
-    const scout = { subagent_id: 'api_scout', recommended_use: 'Research.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-luna' } };
-    const planner = { subagent_id: 'api_planner', recommended_use: 'Plans.', route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } };
-    const store = createClaudexorStatusStore({
-        fetchImpl: async () => json(200, snapshotWith([])),
-        doc: { hidden: false, addEventListener() {}, removeEventListener() {} },
-        pollMs: 5000,
-    });
-    const dom = fakeDom();
-    const editor = accessEditorDom();
-    dom.nodes.set('onboarding-available-subagents', editor.doc.getElementById('onboarding-available-subagents'));
-    const previews = [];
-    let items = [scout];
-    const step = createAgentsStep({
-        doc: dom.doc,
-        store,
-        previewTransport: async (payload) => {
-            previews.push(payload);
-            return { source: 'onboarding_default', diagnostics: [], available_subagents: { enabled: true, items } };
-        },
-    });
-    try {
-        step.mount();
-        await flush();
-        await flush();
-        editor.toolbar.allowEmpty.toggle(true);
-        assert.equal(step.allowEmptyReviewPool, true);
-        assert.equal(await step.reloadSavedAgents(), true);  // explicit Reload also drops consent for an identical list
-        assert.equal(step.allowEmptyReviewPool, false);
-        editor.toolbar.allowEmpty.toggle(true);
-        assert.equal(step.allowEmptyReviewPool, true);
-        items = [{ ...scout, review_eligible: true }, planner];  // the saved team, changed meanwhile in another window
-        assert.equal(await step.reloadSavedAgents(), true);
-        assert.equal(step.availableSubagents.items.length, 2);
-        editor.row(0).querySelector('[data-subagent-field="enabled"]').toggle(false);  // its last reviewer off
-        assert.equal(step.allowEmptyReviewPool, false);
-        await step.refreshSubagentsPreview({ force: true });
-        assert.equal(ALLOW_EMPTY_REVIEW_POOL in previews.at(-1), false);
-    } finally {
-        step.detach();
-        store.dispose();
-    }
 });
 
 test('a model change regenerates a clean onboarding draft and invalidates the older receipt', async () => {
@@ -1570,7 +1394,7 @@ test('the skip choice stands in what the preview is asked with', async () => {
     step.mount();
     await flush();
 
-    await step.setSkipPresets(true);
+    await step.setWithout({ skip: true });
     assert.deepEqual([asked.at(-1).subscriptionsConnected, asked.at(-1).skipSubscriptionPresets], [true, true]);
     step.detach();
     store.dispose();
@@ -1609,7 +1433,7 @@ test('the skip choice refreshes a failed subscription preview before completion'
     await flush();
     assert.equal(step.generatedPreviewReady, false);
 
-    assert.equal(await step.setSkipPresets(true), true);
+    assert.equal(await step.setWithout({ skip: true }), true);
     assert.equal(previews.at(-1).skipSubscriptionPresets, true);
     assert.equal(step.generatedPreviewReady, true);
     assert.equal(step.availableSubagents.items[0].subagent_id, 'api-scout');
@@ -1618,12 +1442,10 @@ test('the skip choice refreshes a failed subscription preview before completion'
     store.dispose();
 });
 
-test('preview status exposes the typed cause and explicit recovery replacement lasts one request', async () => {
+test('preview status exposes the typed cause until an answer replaces it', async () => {
     const dom = fakeDom();
-    const calls = [];
     const notices = [];
     let fail = true;
-    const response = { source: 'api_default', diagnostics: [], available_subagents: { enabled: true, items: [] } };
     const step = createAgentsStep({
         doc: dom.doc,
         previewPayload: () => ({ OUROBOROS_MODEL: 'claudexor::codex=owner-main' }),
@@ -1631,44 +1453,50 @@ test('preview status exposes the typed cause and explicit recovery replacement l
             if (fail) throw Object.assign(new Error('Generic failure; see detail below.'), {
                 body: { code: 'models_unavailable', detail: 'The selected account returned no models.', can_skip: true },
             });
-            return response;
+            return { source: 'api_default', diagnostics: [], available_subagents: { enabled: true, items: [] } };
         },
         onPreviewStatus: () => notices.push({ pending: step.previewPending, error: step.previewError }),
-        onSetupPreview: (_, { replaceReviewers }) => calls.push(replaceReviewers),
     });
     assert.equal(await step.refreshSubagentsPreview(), false);
     assert.deepEqual(step.previewFailure, { code: 'models_unavailable', canSkip: true,
         detail: 'The selected account returned no models.' });
-    assert.deepEqual(notices.at(-1), { pending: false, error: 'The selected account returned no models.' });
+    assert.deepEqual([step.refusal, notices.at(-1)], [null, { pending: false, error: 'The selected account returned no models.' }]);
     fail = false;
-    assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
-    assert.equal(await step.refreshSubagentsPreview({ force: true }), true);
-    assert.deepEqual(calls, [true, false]);
+    assert.equal(await step.setWithout({ skip: true }), true);
+    assert.deepEqual([step.previewFailure, notices.at(-1)], [null, { pending: false, error: '' }]);
     step.detach();
 });
 
-test('explicit reviewer recovery sends the visible clean roster and adopts the returned owner draft', async () => {
+test('the list is asked for anew under what setup goes on without and is never sent back; the next generation follows too', async () => {
     const dom = fakeDom(), requests = [];
-    const actor = { subagent_id: 'original', recommended_use: 'Inspect the task.',
-        route: { kind: 'api_model', target_id: 'claudexor::codex=original' }, effort: 'high' };
-    const recoveryActor = { ...actor, subagent_id: 'main-reviewer',
-        route: { kind: 'api_model', target_id: 'claudexor::codex=main' } };
-    const generated = { enabled: true, items: [actor] };
-    const recovered = { enabled: true, items: [actor, recoveryActor] };
+    const actor = (id) => ({ subagent_id: id, recommended_use: 'Inspect the task.', review_eligible: true,
+        route: { kind: 'api_model', target_id: `claudexor::codex=${id}` }, effort: 'high' });
+    const lists = ['defaults', 'factory', 'factory-of-a-new-main'].map((id) => ({ enabled: true, items: [actor(id)] }));
     const step = createAgentsStep({ doc: dom.doc,
-        previewTransport: async (payload) => {
-            requests.push(payload);
-            return { source: 'onboarding_default', available_subagents:
-                requests.length === 2 || requests.length === 4 ? recovered : generated };
-        } });
+        previewTransport: async (payload) => { requests.push(payload); return { source: 'onboarding_default', available_subagents: lists[requests.length - 1] }; } });
     assert.equal(await step.refreshSubagentsPreview(), true);
-    assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
-    assert.deepEqual(requests[1].OUROBOROS_SUBAGENTS, generated, 'clean visible actors are part of explicit recovery');
-    assert.deepEqual(step.availableSubagents, recovered);
+    assert.equal(await step.setWithout({ skip: true }), true);
+    assert.deepEqual(step.availableSubagents, lists[1]);
     assert.equal(await step.refreshSubagentsPreview({ force: true }), true);
-    assert.deepEqual(step.availableSubagents, recovered, 'ordinary generation cannot remove the owner recovery actor');
-    assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
-    assert.deepEqual(requests[3].OUROBOROS_SUBAGENTS, recovered, 'reprepare includes the already authored roster');
+    assert.deepEqual(step.availableSubagents, lists[2], 'the list without helpers still follows Main');
+    assert.deepEqual(requests.map((request) => ['OUROBOROS_SUBAGENTS' in request, request.skipSubscriptionPresets]), [[false, false], [false, true], [false, true]]);
+    step.detach();
+});
+
+test('two presses for one draft join one read, and whoever waits hears of the newest draft, even when the older read fails last', async () => {
+    let main = 'first';
+    const replies = [];
+    const step = createAgentsStep({ doc: fakeDom().doc, previewPayload: () => ({ OUROBOROS_MODEL: main }),
+        previewTransport: () => new Promise((resolve, reject) => replies.push({ resolve, reject })) });
+    const first = step.refreshSubagentsPreview({ force: true }), second = step.refreshSubagentsPreview({ force: true });
+    assert.equal(replies.length, 1, 'two presses on the same draft');
+    main = 'second';
+    const current = step.refreshSubagentsPreview();
+    replies[1].resolve({ source: 'onboarding_default', available_subagents: { enabled: true, items: [] } });
+    assert.equal(await current, true);
+    replies[0].reject(Object.assign(new Error('late'), { body: { programs: [{ harness: 'cursor', reason: 'empty', detail: '' }], can_exclude: true } }));
+    assert.deepEqual(await Promise.all([first, second]), [true, true]);
+    assert.deepEqual([step.refusal, step.generatedPreviewReady], [null, true]);
     step.detach();
 });
 
@@ -1773,20 +1601,6 @@ test('a held ask follows the tier map Start sends on the proposed routes beside 
     assert.equal(heldModelPreview(request, { model_settings: { OUROBOROS_MODEL_LIGHT: '' } }, held, mayPropose, [], send), null,
         'a Light left following Main changes no tier: the answer stands');
     assert.equal(heldModelPreview(sent(null)(held), own, held, mayPropose, [], sent(null)), null, 'no kept old tier, nothing filled');
-});
-
-// Summary says Main changed after Go on without helpers when this binding moved since (onboarding_summary.js `recoveryMain`).
-test('Main\'s binding holds the kept old tier it runs on until a tier is picked for Main, Default too', () => {
-    const state = { mainModel: 'claudexor::codex=main', modelAccounts: {}, modelProcessingPreferences: {}, tierChoices: [],
-        retainedTier: { tier: 'fast', launch: {} } };
-    const prepared = setupMainBinding(state);
-    assert.equal(prepared, JSON.stringify(['claudexor::codex=main', '', 'fast']));
-    state.tierChoices.push('vision');
-    assert.equal(setupMainBinding(state), prepared, 'a tier picked for another role leaves Main as prepared');
-    state.tierChoices.push('main');  // Default picked for Main: the old tier no longer fills it
-    assert.equal(setupMainBinding(state), JSON.stringify(['claudexor::codex=main', '', '']));
-    assert.equal(setupMainBinding({ ...state, tierChoices: [], modelProcessingPreferences: { main: 'standard' } }),
-        JSON.stringify(['claudexor::codex=main', '', 'standard']), 'the launch map first');
 });
 
 test('the wizard roster offers the providers whose keys the owner has typed so far', async () => {

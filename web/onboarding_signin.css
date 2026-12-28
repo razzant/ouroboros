@@ -65,6 +65,7 @@
 .signin-words > .signin-wait { justify-content: flex-start; min-height: 16px; gap: 8px; font-size: var(--type-meta); line-height: 1.35; font-weight: 400; }
 .signin-ready { display: inline-flex; flex: none; align-items: center; gap: 8px; color: var(--status-ok-fg); font-size: var(--type-meta); line-height: 1.35; font-weight: 600; }
 .signin-ready:last-child { padding-inline-end: 8px; }
+.signin-ready[data-tone="warn"] { color: var(--status-warn-fg); }
 .signin-ready > i { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--tone-green); }
 .sheet-row > .btn { --button-font-size: var(--type-meta); flex: none; white-space: nowrap; }
 .sheet-row > .btn-default { --control-h: 30px; --control-pad-x: 13px; }

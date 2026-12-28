@@ -3,7 +3,7 @@
 // draft compilation is read-only and completion is one atomic transaction.
 
 import { apiClient } from './api_client.js';
-import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, familyLabel } from './claudexor_status_store.js';
+import { ACCOUNTS_UNSUPPORTED_STATUS, claudexorStatus, accountRows, familyLabel, nextUpAccount } from './claudexor_status_store.js';
 import { LOGIN_CARD_FULL, createLoginCardController, loginCardHtml } from './harness_login_cards.js';
 import { jobStateSummary } from './harness_login_facts.js';
 import { waitHtml } from './harness_login_steps.js';
@@ -12,10 +12,7 @@ import { saidMetaParts } from './harness_presentation.js';
 import { fmt, tx } from './i18n.js';
 import { bindFamilyPrograms } from './model_program.js';
 import { controlIcon } from './page_icons.js';
-import {
-    ALLOW_EMPTY_REVIEW_POOL,
-    createAvailableSubagentsEditor,
-} from './subagents_settings.js';
+import { createAvailableSubagentsEditor } from './subagents_settings.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY, kindServesModels } from './route_editor_primitives.js';
 import { offeredAccess } from './setup_restart.js';
@@ -53,6 +50,14 @@ export function connectedHarnesses(snapshot, { models = false } = {}) {
     return AGENT_FAMILIES.map((f) => f.harness).filter((harness) => passed.has(harness));
 }
 
+// As in subscription_routable_harnesses, the pool must exist but spent quota does not disqualify a seat.
+// If the program read failed, ask the server to check it instead of silently dropping its subscription.
+function presetHarnesses(snapshot, catalogRead) {
+    const seats = new Set(accountRows(snapshot, { subscriptionSeats: true }).map((row) => row.harness));
+    return BOOTSTRAP_HARNESSES.filter((id) => seats.has(id) && nextUpAccount(snapshot, id)
+        && (catalogRead !== 'ok' || snapshot.harnesses?.some((row) => row?.id === id && row.enabled)));
+}
+
 export function familyLabels(harnesses, snapshot, { catalogKnown = false } = {}) {
     // ONE authority, shared with the Agents tab: prefer the engine's own display_name, fall back to
     // the bootstrap product names. Passing the snapshot keeps this pure and node-testable; without
@@ -63,18 +68,28 @@ export function familyLabels(harnesses, snapshot, { catalogKnown = false } = {})
 }
 
 /**
- * The declaration the wizard posts with the completion payload.
+ * The declaration the preview and Start both send (`declaration` below, their one maker).
  *
  * `subscriptionsConnected` is a REQUEST ("go look at the daemon"), never an authority: the endpoint
- * re-reads live account state. It is set from what this step OBSERVED, so an unread account facet
- * declares nothing (BIBLE P1: a gap is not a zero).
+ * re-reads live account state. A program may be named by that read before the page's own poll sees it.
+ * Keep every explicit omission through Start, including while the roster is unread.
  */
-export function subscriptionDeclaration({ connected = [], skipPresets = false } = {}) {
+export function subscriptionDeclaration({ connected = [], skipPresets = false, leftOut = [] } = {}) {
     return {
-        subscriptionsConnected: (connected || []).length > 0,
+        subscriptionsConnected: (connected || []).some((name) => !leftOut.includes(name)),
         skipSubscriptionPresets: Boolean(skipPresets),
+        ...(leftOut.length ? { skipSubscriptionPresetsFor: [...leftOut] } : {}),
     };
 }
+
+// Why a signed-in program gives no helper (`OnboardingProgramFailure`), as its row says it; Review has the sentences.
+const PROGRAM_TROUBLE = { empty: 'No models listed', unreadable: 'Models not read', incompatible: 'No model that fits' };
+
+/** The programs a typed refusal names (`OnboardingPresetFailureResponse`) and whether the others make a set without
+ *  them. A refusal about the engine or its accounts names none. */
+const namedPrograms = (body) => (Array.isArray(body?.programs) && body.programs.length && body.programs.every(
+    (row) => typeof row?.harness === 'string' && Object.hasOwn(PROGRAM_TROUBLE, row.reason))
+    ? { programs: body.programs, canExclude: body.can_exclude === true } : {});
 
 /** Open provider/local/model draft shared by preview and final completion. */
 export function onboardingSettingsDraft({
@@ -126,14 +141,6 @@ export function ownChanges(draft, opened, starts) {
     return Object.fromEntries(Object.entries(draft).filter(([key]) => !left.includes(key)));
 }
 
-/** Main as Go on without helpers prepares the reviewers for it: its model, account and the tier it runs on, its own, else
- *  the kept old tier until one is picked for Main, Default too (model_role_values.retainedTierOf). */
-export function setupMainBinding(state) {
-    const { tier = '', chosen = [] } = state.retainedTier || {};
-    const kept = chosen.includes('main') || state.tierChoices?.includes('main') ? '' : tier;
-    return JSON.stringify([state.mainModel, state.modelAccounts?.main || '', state.modelProcessingPreferences?.main || kept || '']);
-}
-
 /** Accept an answer for the draft plus the proposals the wizard will actually take. If some differ, or the role tier
  *  map Start sends on those final routes (`tiersOf`: a kept old tier fills a role a proposal leaves serving itself)
  *  differs from the one asked with, ask once for the held draft, keeping the existing preview generation check and
@@ -177,9 +184,9 @@ export const EARLIER_SAVE_OTHER_VALUES_TEXT = 'The earlier save is confirmed, bu
 export function readCompletionAnswer({ status = 0, ok = false, parsed = false, data = null } = {}) {
     const body = data && typeof data === 'object' ? data : {};
     if (!ok) {
-        // TYPED refusals (daemon unreachable, a seat no live model id satisfies,
+        // TYPED refusals (daemon unreachable, a program with nothing to run,
         // an install that stopped being first-run) keep their code, the engine's
-        // own sentence, the skip offer, and whether bytes reached disk.
+        // own sentence, the programs it names, the skip offer, and whether bytes reached disk.
         return {
             failure: {
                 message: String(body.error || `HTTP ${status}`),
@@ -187,6 +194,7 @@ export function readCompletionAnswer({ status = 0, ok = false, parsed = false, d
                 code: String(body.code || ''),
                 detail: String(body.detail || ''),
                 canSkip: Boolean(body.can_skip),
+                ...namedPrograms(body),
                 // Tri-state, as the server sends it: `null` is the typed 503
                 // `settings_save_timeout` — the save body kept running in the
                 // server past its bound, so whether the bytes landed is
@@ -324,10 +332,11 @@ export function familyStatusText(snapshot, harness, { accountsKnown = true, acco
     return { tone: status.tone, text: status.label };
 }
 
-export function subagentPreviewStatusSignature(view, snapshot) {
+export function subagentPreviewStatusSignature(view, snapshot, subscriptions) {
     return JSON.stringify([
         view?.reads?.catalog || '',
         view?.reads?.accounts || '',
+        subscriptions,
         (snapshot?.harnesses || []).map((harness) => [
             String(harness?.id || ''),
             String(harness?.models_error || ''),
@@ -380,7 +389,7 @@ export function familyPress(snapshot, harness, { accountsKnown = true, missing =
 const accountWords = (choice) => (choice.away ? fmt('{account} · unavailable in this location', { account: choice.id }) : choice.id);
 
 /** One helper: its name in words, what it does and what is wrong, and at the end its state or its one press. */
-function familyRowHtml({ harness, label, status, connected, press, waits = '', busy = false, unsupported = false, program = '', here = true }) {
+function familyRowHtml({ harness, label, status, connected, press, waits = '', busy = false, unsupported = false, program = '', here = true, trouble = '' }) {
     const { choices, picked, newAccount, installs, profile, own } = press;
     const action = newAccount ? 'Add another' : installs ? 'Install & connect' : 'Connect';
     const work = REVIEW_CAPABLE_AGENT_HARNESSES.has(harness) ? 'Does tasks and checks the work' : 'Does tasks';
@@ -391,7 +400,7 @@ function familyRowHtml({ harness, label, status, connected, press, waits = '', b
         + `${picked ? '' : '<option value="" disabled selected>Account…</option>'}`
         + `${choices.map((choice) => `<option value="${escapeHtml(choice.id)}"${choice.disabled ? ' disabled' : ''}${choice.id === picked ? ' selected' : ''}${choice.away ? '' : ' data-i18n-authored'}>${escapeHtml(accountWords(choice))}</option>`).join('')}</select>` : '';
     const end = waits ? `<button type="button" class="btn btn-ghost" data-agent-cancel${busy ? ' disabled' : ''}>Cancel</button>`
-        : connected ? readyHtml('Signed in')
+        : connected ? (trouble ? `<span class="signin-ready" data-tone="warn">${trouble}</span>` : readyHtml('Signed in'))
             : !unsupported && !press.withheld ? `${accounts}<button type="button" class="btn btn-default"${accounts && !picked && !newAccount ? ' disabled' : ''} data-agent-connect="${escapeHtml(harness)}"${newAccount ? ' data-agent-new' : ''}${profile ? ` data-agent-profile="${escapeHtml(profile)}"` : ''}>${escapeHtml(action)}</button>` : '';
     return `<div class="sheet-row agent-family-row" data-agent-family="${escapeHtml(harness)}"${accounts ? ' data-choice' : ''}>
         <span class="signin-words"><b class="agent-family-name" data-i18n-skip>${escapeHtml(label)}</b>
@@ -399,7 +408,8 @@ function familyRowHtml({ harness, label, status, connected, press, waits = '', b
 }
 
 /** The helpers' rows. `omit`: the family that thinks, which stands above them; `nameOf(harness, label)`: its name in setup;
- *  `waiting`: the sign-in under way, `{ harness, words, busy }`; `here`: the page and the host are one computer. */
+ *  `waiting`: the sign-in under way, `{ harness, words, busy }`; `here`: the page and the host are one computer;
+ *  `trouble(harness)`: why a signed-in one is no helper now, in place of the tick. */
 export function familyListHtml(snapshot, {
     accountsKnown = true,
     accountsUnsupported = false,
@@ -408,13 +418,13 @@ export function familyListHtml(snapshot, {
     programMissing = () => null,
     others = '',  // the engine's other programs it lacks, each installed by its own press (model_program.js `others`)
     chosen = {},  // the account each family's row is standing on (§7), so a rebuild re-renders the same pick
-    omit = '', nameOf = (_harness, label) => label, waiting = null, here = true,
+    omit = '', nameOf = (_harness, label) => label, waiting = null, here = true, trouble = () => '',
 } = {}) {
     const signedIn = new Set(accountsKnown ? connectedHarnesses(snapshot) : []);
     return AGENT_FAMILIES.filter(({ harness }) => harness !== omit).map(({ harness }) => {
         const missing = programMissing(harness), connected = signedIn.has(harness);
         const press = familyPress(snapshot, harness, { accountsKnown, missing, connected, remembered: String(chosen?.[harness] || '') });
-        return familyRowHtml({ harness, connected, press, here, unsupported: accountsUnsupported,
+        return familyRowHtml({ harness, connected, press, here, trouble: trouble(harness), unsupported: accountsUnsupported,
             label: nameOf(harness, familyLabel(harness, snapshot, { catalogKnown })),
             status: familyStatusText(snapshot, harness, { accountsKnown, accountsUnsupported }),
             waits: waiting?.harness === harness ? waiting.words : '', busy: Boolean(waiting?.busy),
@@ -426,6 +436,9 @@ export function familyListHtml(snapshot, {
 // The controller.
 // ---------------------------------------------------------------------------
 
+/** Nothing left out: where every new way to think begins. */
+export const WITH_HELPERS = Object.freeze({ skip: false, leftOut: Object.freeze([]) });
+
 /**
  * @param {object} options
  * @param {Function} [options.doc]        `document`, or a getter for it
@@ -436,7 +449,6 @@ export function familyListHtml(snapshot, {
  * @param {Function} [options.previewPayload] current open provider/local draft
  * @param {Function} [options.previewTransport] injectable preview request
  * @param {Function} [options.heldPreview] (request, answer) → the request to ask instead for roster and limits, or null
- * @param {Function} [options.onSubagentsChange] receives the editable canonical list
  * @param {Function} [options.loginView]  (active, facts) → the sign-in as this host draws it, '' for the ordinary card
  * @param {Function} [options.onLogin]    called when the sign-in took another state, or its card is gone
  * @param {Function} [options.nameOf]     (harness, the engine's name) → the family's name on this page
@@ -452,7 +464,6 @@ export function createAgentsStep({
     previewPayload = () => ({}),
     previewTransport = (payload) => apiClient.previewOnboardingSubagents(payload),
     heldPreview = () => null,
-    onSubagentsChange = () => {},
     setupContract = {},
     onSetupPreview = () => {},
     onPreviewStatus = () => {},
@@ -464,14 +475,15 @@ export function createAgentsStep({
     const getDoc = typeof doc === 'function' ? doc : () => doc;
     const state = {
         connected: [],
+        subscriptions: [],  // of them, those that can give a helper; an unanswered poll does not cancel an earlier request to check
         models: [],
-        skipPresets: false,
+        without: WITH_HELPERS,  // what setup goes on without: every helper (`skip`) or the programs `leftOut`. Nobody else holds it
+        refused: null,  // the last refusal that named programs, of the preview or of Start, until a preview answers otherwise
         disposed: false,
         unsubscribe: null,
         pageHideBound: null,
         pageHideTarget: null,
         listHtml: null,
-        previewGeneration: 0,
         accountChoice: {},
         previewAppliedSignature: '',
         previewPending: false,
@@ -559,76 +571,82 @@ export function createAgentsStep({
         doc: getDoc,
         win: () => getDoc()?.defaultView,
         store,
-        onChange: onSubagentsChange,
         baseline: 'generated', nativeSessionAccountScope: setupContract.nativeSessionAccountScope,
     });
 
-    // A draft goes with the read of the saved agents it descends from: the server refuses once those moved.
+    // A list Start sends goes with the read of the saved agents it descends from: the server refuses once those moved.
     const assignmentGuard = () => (subagents.assignmentsRead ? { assignments_if_unchanged: subagents.assignmentsRead } : {});
 
-    // A roster sent goes with its confirmed empty pool, as Start sends it: the preview then picks no reviewer for it.
-    function previewRequest({ includeVisibleRoster = false } = {}) {
-        return {
-            ...(previewPayload() || {}),
-            ...(subagents.dirty || (includeVisibleRoster && subagents.loaded) ? { OUROBOROS_SUBAGENTS: subagents.setting, ...assignmentGuard(),
-                ...(subagents.allowEmptyReviewPool ? { [ALLOW_EMPTY_REVIEW_POOL]: true } : {}) } : {}),
-            ...subscriptionDeclaration({
-                connected: state.connected,
-                skipPresets: state.skipPresets,
-            }),
-        };
+    const declaration = () => subscriptionDeclaration({ connected: state.subscriptions, skipPresets: state.without.skip, leftOut: state.without.leftOut });
+    const failedPrograms = () => (state.without.skip ? [] : (state.refused?.programs || []).filter((row) => !state.without.leftOut.includes(row.harness)));
+
+    /** The one change of what setup goes on without, `{ skip, leftOut }`: the list is asked for anew at once, nothing is saved. */
+    function setWithout(change = {}) {
+        state.without = { ...state.without, ...change };
+        paint();
+        return refreshSubagentsPreview({ force: true });
     }
+
+    // The list itself is never sent here: setup has no editor of it, so the server makes it anew for every draft.
+    const previewRequest = () => ({ ...(previewPayload() || {}), ...declaration() });
 
     function currentPreviewSignature() {
         return JSON.stringify(previewRequest());
     }
 
-    async function refreshSubagentsPreview({ force = false, replaceReviewers = false } = {}) {
-        if (state.disposed) return false;
-        const payload = previewRequest({ includeVisibleRoster: replaceReviewers });
-        const signature = JSON.stringify(payload);
-        if (!force && signature === state.previewAppliedSignature && subagents.loaded) return true;
-        state.previewPending = true;
-        state.previewFailure = null;
-        const generation = ++state.previewGeneration;
+    let latest = null;  // the newest read, `{ signature, status, answer }`; null once the draft moved from under it
+    /** Ask for this draft's list. A press for the draft that is being read joins that read, unless the accounts moved since. */
+    function refreshSubagentsPreview({ force = false } = {}) {
+        if (state.disposed) return Promise.resolve(false);
+        const payload = previewRequest(), signature = JSON.stringify(payload), status = state.previewStatusSignature;
+        if (state.previewPending && latest.signature === signature && latest.status === status) return latest.answer;
+        if (!force && signature === state.previewAppliedSignature && subagents.loaded) return Promise.resolve(true);
+        const request = latest = { signature, status };
+        return request.answer = readPreview(payload, request);
+    }
+
+    async function readPreview(payload, request) {
+        const stale = () => state.disposed || latest !== request;
+        const newer = () => (!state.disposed && latest ? latest.answer : false);  // whoever waited hears of the newer draft
+        Object.assign(state, { previewPending: true, previewFailure: null });
         subagents.previewStarted();
         onPreviewStatus();
         try {
             let response = await previewTransport(payload);
-            if (state.disposed || generation !== state.previewGeneration) return false;
-            // A different compiled draft supplies proposals only. Ask once for the held draft, keeping the same
-            // generation, and adopt the original proposals only together with a roster and limits for that draft.
+            if (stale()) return newer();
+            // A different compiled draft supplies proposals only. Ask once for the held draft within the same read,
+            // and adopt the original proposals only together with a roster and limits for that draft.
             const held = heldPreview(payload, response);
             if (held) {
                 const final = await previewTransport(held);
-                if (state.disposed || generation !== state.previewGeneration) return false;
+                if (stale()) return newer();
                 if (Object.entries(final.model_settings || {}).some(([key, value]) => key in held && held[key] !== value)) {
                     throw new Error(tx('Setup suggestions no longer match the models shown. Try again.'));
                 }
                 response = { ...final, model_settings: response.model_settings };
             }
-            const result = replaceReviewers ? subagents.applyOwnerPreview(response)
-                : subagents.dirty ? { applied: true } : subagents.applyGeneratedPreview(response);
+            state.refused = null;
+            const result = subagents.applyGeneratedPreview(response);
             if (!result.applied) {
                 state.previewFailure = { detail: result.error || tx('Available subagents preview was not applied.') };
                 return false;
             }
-            state.previewAppliedSignature = signature;
-            onSubagentsChange(subagents.setting);
-            onSetupPreview(response, { replaceReviewers });
+            state.previewAppliedSignature = request.signature;
+            onSetupPreview(response);
             state.previewAppliedSignature = currentPreviewSignature();
             return true;
         } catch (error) {
-            if (state.disposed) return false;
+            if (stale()) return newer();  // it refused a draft that is not this one any more
             const failure = { code: error?.body?.code || '', canSkip: Boolean(error?.body?.can_skip),
-                detail: String(error?.body?.detail || error?.message || error) };
-            if (generation !== state.previewGeneration) return false;  // it refused a draft that is not this one any more
+                detail: String(error?.body?.detail || error?.message || error), ...namedPrograms(error?.body) };
             state.previewFailure = failure;
+            state.refused = failure.programs ? failure : null;
             subagents.setPreviewFailure(error);
             return false;
         } finally {
-            if (generation === state.previewGeneration) {
+            if (latest === request) {
                 state.previewPending = false;
+                paint();
                 if (!state.disposed) onPreviewStatus();
             }
         }
@@ -636,7 +654,7 @@ export function createAgentsStep({
 
     // Never adopt roster/limits calculated from the old draft; the next way forward asks for this one.
     function invalidateGeneratedPreview() {
-        state.previewGeneration += 1;
+        latest = null;
         state.previewAppliedSignature = '';
         state.previewPending = false;
         state.previewFailure = null;
@@ -673,6 +691,8 @@ export function createAgentsStep({
                 others: programs.others({ waitSaid: recovering }),
                 chosen: state.accountChoice,
                 omit: omit(), nameOf, here: here(), waiting: waitingRow(),
+                trouble: (harness) => (state.without.leftOut.includes(harness) ? 'Left out'
+                    : PROGRAM_TROUBLE[failedPrograms().find((row) => row.harness === harness)?.reason] || ''),
             });
             if (html !== state.listHtml) {
                 state.listHtml = html;
@@ -756,9 +776,10 @@ export function createAgentsStep({
     function adopt(view) {
         const read = view && view.reads && view.reads.accounts === 'ok';
         const next = read ? connectedHarnesses(store.snapshot) : [];
+        if (read) state.subscriptions = presetHarnesses(store.snapshot, view.reads.catalog);
         const models = read ? connectedHarnesses(store.snapshot, { models: true }) : [];
         const changed = [next, models].join('|') !== [state.connected, state.models].join('|');
-        const statusSignature = subagentPreviewStatusSignature(view, store.snapshot);
+        const statusSignature = subagentPreviewStatusSignature(view, store.snapshot, state.subscriptions);
         const statusChanged = statusSignature !== state.previewStatusSignature;
         state.previewStatusSignature = statusSignature;
         Object.assign(state, { connected: next, models });
@@ -893,10 +914,13 @@ export function createAgentsStep({
         },
         get availableSubagents() { return subagents.setting; },
         get assignmentGuard() { return assignmentGuard(); },  // Start sends it beside the draft
-        reloadSavedAgents() { subagents.discardDraft(); return refreshSubagentsPreview({ force: true }); },
-        get allowEmptyReviewPool() { return subagents.allowEmptyReviewPool; },
+        get without() { return state.without; },
+        setWithout, declaration,
+        /** The programs a refusal names that stand in Start's way, `{ programs, canExclude, canSkip, detail }`; null for none. */
+        get refusal() { const programs = failedPrograms(); return programs.length ? { ...state.refused, programs } : null; },
+        /** Start refused programs by name: they stand as those of a refused preview do. */
+        refusedAtStart(failure) { if (failure?.programs) { state.refused = failure; paint(); } },
         get generatedPreviewReady() {
-            if (subagents.dirty) return true;
             try {
                 return subagents.loaded && !state.previewPending && !state.previewFailure
                     && state.previewAppliedSignature === currentPreviewSignature();
@@ -910,17 +934,5 @@ export function createAgentsStep({
         get previewFailure() { return state.previewFailure; },
         refreshSubagentsPreview,
         invalidateGeneratedPreview,
-        setSkipPresets(value, { replaceReviewers = false } = {}) {
-            const next = Boolean(value);
-            let refreshed = Promise.resolve(true);
-            if (next !== state.skipPresets) {
-                state.skipPresets = next;
-                refreshed = refreshSubagentsPreview({ force: true, replaceReviewers });
-            } else if (replaceReviewers || (!subagents.dirty && !state.previewPending)) {
-                refreshed = refreshSubagentsPreview({ force: true, replaceReviewers });
-            }
-            paint();
-            return refreshed;
-        },
     };
 }

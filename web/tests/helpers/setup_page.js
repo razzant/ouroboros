@@ -2,6 +2,7 @@
 // server that answers the few requests of the core, and four plain step bodies which hand the test their `env`.
 import { readFileSync } from 'node:fs';
 
+import { WITH_HELPERS, subscriptionDeclaration } from '../../modules/onboarding_agents_step.js';
 import { startSetup } from '../../modules/onboarding_wizard.js';
 import { Element, installCardDom } from './card_dom.js';
 
@@ -19,7 +20,9 @@ export function agentsDouble(options, more = {}) {
     const agents = {
         asked: [], roster: { enabled: true, items: [] }, answer: {}, previewError: '', previewFailure: null, previewPending: false,
         generatedPreviewReady: true, accountsKnown: true, assignmentGuard: { assignments_if_unchanged: { read: 'now' } },
-        snapshot: null, catalogKnown: true, reads: {},
+        snapshot: null, catalogKnown: true, reads: {}, connected: [], without: WITH_HELPERS, refusal: null, refusedAtStart() {},
+        declaration: () => subscriptionDeclaration({ connected: agents.connected, skipPresets: agents.without.skip, leftOut: agents.without.leftOut }),
+        setWithout(change = {}) { agents.without = { ...agents.without, ...change }; return agents.refreshSubagentsPreview({ force: true }); },
         get availableSubagents() { return agents.roster; },
         async refreshSubagentsPreview() {
             const body = structuredClone(options.previewPayload());
@@ -31,9 +34,9 @@ export function agentsDouble(options, more = {}) {
             return true;
         },
         previewSettled: () => options.onPreviewStatus(),
-        connect: (harnesses, models = harnesses) => options.onChange(harnesses, models),
+        connect(harnesses, models = harnesses) { agents.connected = harnesses; options.onChange(harnesses, models); },
         invalidateGeneratedPreview() {}, adoptSources() {},
-        async setSkipPresets() { return true; }, async reloadSavedAgents() { return true; }, async disposeForCompletion() { agents.disposed = true; },
+        async disposeForCompletion() { agents.disposed = true; },
         ...more,
     };
     return agents;
@@ -77,7 +80,7 @@ export async function openSetup({ bootstrap = {}, state = {}, fresh = true, serv
         signin(given) { env = given; helpers = agentsDouble(given.agentsOptions, agents); return plain('accounts', { agents: helpers, ...bodies.signin?.(given) }); },
         limits: (given) => plain('budget', { summaryRows: () => [], ...bodies.limits?.(given) }),
         skills: (given) => ({ html: () => '<h2 class="step-title">skills</h2>', mount() {}, destroy() {}, payload: () => ({}), ...bodies.skills?.(given) }),
-        summary: (given) => ({ html: () => '<h2 class="step-title">summary</h2>', bind() {}, refresh() {}, ...bodies.summary?.(given) }),
+        summary: (given) => ({ html: () => '<h2 class="step-title">summary</h2>', bind() {}, refresh() {}, lead() {}, ...bodies.summary?.(given) }),
     };
     const full = { ...BOOTSTRAP, freshInstall: fresh, ...bootstrap, initialState: { ...BOOTSTRAP.initialState, ...state } };
     startSetup({ bootstrap: structuredClone(full), root, bodies: made });

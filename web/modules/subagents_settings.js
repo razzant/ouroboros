@@ -1283,16 +1283,13 @@ export function createAvailableSubagentsEditor({
         }
     }
 
-    // An answer that brings the very list shown keeps its rows as drawn.
-    const sameRows = (setting) => Boolean(setting) && state.loaded && sameSaved(setting, state.setting)
-        && setting.items.every((row, index) => row.route.engine === state.setting.items[index].route.engine);
-
     function applyGeneratedPreview(response) {
         const parsed = parseAvailableSubagentsSetting(response?.available_subagents);
         state.source = String(response?.source || state.source || 'onboarding_default');
         state.diagnostics = response?.diagnostics || [];
         const canApply = generatedPreviewCanReplace({ dirty: state.dirty || state.choice?.open, parsedSetting: parsed.setting });
-        const sameAssignment = sameRows(parsed.setting);
+        const sameAssignment = parsed.setting && state.loaded && sameSaved(parsed.setting, state.setting)
+            && parsed.setting.items.every((row, index) => row.route.engine === state.setting.items[index].route.engine);
         if (canApply) {
             adoptPreviewComparison(response);
             Object.assign(state, { loaded: true, parseError: '', saveAttempted: false, allowEmptyReviewPool: sameAssignment && state.allowEmptyReviewPool });
@@ -1405,16 +1402,6 @@ export function createAvailableSubagentsEditor({
         },
         refreshGeneratedPreview: maybeRefreshGeneratedPreview,
         applyGeneratedPreview,
-        applyOwnerPreview(response) {
-            const parsed = parseAvailableSubagentsSetting(response?.available_subagents);
-            if (!parsed.setting) return { applied: false, error: parsed.error };
-            const same = sameRows(parsed.setting), confirmed = state.allowEmptyReviewPool && sameSaved(parsed.setting, state.setting);  // the tick holds for the list it was given for
-            adoptPreviewComparison(response);
-            if (!same) load(parsed.setting, { source: 'configured_by_owner' });
-            Object.assign(state, { allowEmptyReviewPool: confirmed, diagnostics: response?.diagnostics || [] });
-            markDirty({ structural: true }); paint({ discoveryOnly: same });
-            return { applied: true, error: '' };
-        },
         /** Settings: the document just read. A never-saved roster shows the candidate the server proposes. */
         adopt(settings) {
             state.supportsScopes = settings?._meta?.setup_contract?.scopedModelCatalogs === true;
@@ -1449,7 +1436,6 @@ export function createAvailableSubagentsEditor({
         get allowEmptyReviewPool() { return ALLOW_EMPTY_REVIEW_POOL in availableSubagentsSavePayload(state); },
         get setting() { return buildAvailableSubagentsSetting(state.setting); },
         get assignmentsRead() { return state.assignmentsRead; },
-        discardDraft() { Object.assign(state, { dirty: false, signature: '', allowEmptyReviewPool: false }); },  // Reload drops the draft and its confirmation
         get loaded() { return state.loaded; }, get destroyed() { return state.destroyed; },
         get dirty() { return state.dirty; }, get parseError() { return state.parseError; },
         get unsavedChoice() { return Boolean(reviewers?.changed); },

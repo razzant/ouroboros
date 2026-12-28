@@ -203,11 +203,16 @@
 .review-row-value b { font-size: var(--type-body); line-height: 1.3; font-weight: 600; }
 .review-row-value small { color: var(--text-meta); font-size: var(--type-meta); line-height: 1.35; }
 .review-row .btn { color: var(--text-secondary); }
-.review-out { display: grid; gap: 10px; }
+.review-out { display: grid; gap: 10px; outline: none; }
 .review-out:empty { display: none; }
+.review-out:focus-visible { border-radius: 14px; outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 .review-answer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; border-radius: 14px; background: var(--surface-tray); font-size: var(--type-body); line-height: 1.4; }
 .review-answer > span { flex: 1 1 200px; }
 .review-answer > .ui-checkbox { flex: none; }
+/* What Start waits for and what it goes on without, each with its presses: one that names several programs grows a line. */
+.review-ways { --control-h: auto; --control-pad-y: 6px; --control-pad-x: var(--space-3); --button-font-size: var(--type-meta); }
+.review-ways > .btn { overflow-wrap: anywhere; white-space: normal; }
+.review-ways > .ui-disclosure { flex: 1 0 100%; }
 label.review-answer { flex-wrap: nowrap; cursor: pointer; }
 @container setup (max-width: 859px) { .review-row { grid-template-columns: 20px 104px minmax(0, 1fr) auto; } }
 @container setup (max-width: 719px) {
@@ -216,4 +221,5 @@ label.review-answer { flex-wrap: nowrap; cursor: pointer; }
     .review-row-title { grid-area: title; font-size: var(--type-meta); line-height: 1.3; }
     .review-row-value { grid-area: value; }
     .review-row .btn { --control-h: 44px; grid-area: change; }
+    .review-ways { --control-pad-y: 12px; }
 }
