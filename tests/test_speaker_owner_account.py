@@ -1,5 +1,6 @@
 """``speaker_owner_account``: a connector that can cut a person off learns that this account is my human's elsewhere."""
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -23,8 +24,6 @@ def _pair(root, text):
 
 
 def _turn(focus, provider="chat"):  # noqa: F811
-    from dataclasses import replace
-
     root, place, admission, event = focus
     return focus_metadata(admission, replace(event, provider=provider), "focus", 1, root)
 
@@ -64,12 +63,22 @@ def test_what_cannot_be_read_is_unknown_and_never_a_stranger(focus, monkeypatch)
     assert focus_metadata(admission, event, "focus", 1)["speaker_owner_account"] is None  # no data root to read
 
 
-def test_only_the_turn_itself_carries_it_and_nobody_reads_it_as_authority(focus):  # noqa: F811
-    _confirm(focus[0])
+def test_an_id_is_read_as_the_places_read_it(focus):  # noqa: F811
     root, place, admission, event = focus
-    metadata = _turn(focus)
-    assert "speaker_owner_account" not in consciousness_origin_metadata(metadata, started_root=True)
-    evidence = _build_check_prompt("read_file", {}, ctx=SimpleNamespace(task_metadata=metadata, drive_root=root, repo_dir=root))
-    task = task_for(focus)
-    task["metadata"].update(metadata)
-    assert "speaker_owner_account" not in evidence + frame_focus_content(task, "hello")
+    _confirm(root)
+    padded = replace(event, actor={**event.actor, "platform_actor_id": " person "})
+    assert focus_metadata(admission, padded, "focus", 1, root)["speaker_owner_account"] is True
+
+
+def test_only_the_turn_itself_carries_it_and_nobody_reads_it_as_authority(focus):  # noqa: F811
+    root = focus[0]
+    shown = []
+    for value in (True, False, None):
+        metadata = {**_turn(focus), "speaker_owner_account": value}
+        assert "speaker_owner_account" not in consciousness_origin_metadata(metadata, started_root=True)
+        ctx = SimpleNamespace(task_metadata=metadata, drive_root=root, repo_dir=root)
+        assert "speaker_owner_account" not in _build_check_prompt("read_file", {}, ctx=ctx)
+        task = task_for(focus)
+        task["metadata"].update(metadata)
+        shown.append(frame_focus_content(task, "hello"))
+    assert shown[0] == shown[1] == shown[2]

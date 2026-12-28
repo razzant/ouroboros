@@ -222,6 +222,7 @@ def owner_account_anywhere(root: Any, provider: str, actor_id: str) -> bool | No
     from ouroboros.places import PlaceError, place_rows
     from ouroboros.utils import read_json_strict
 
+    actor_id = actor_id.strip()  # as the places' own match reads it
     try:
         if any(row.provider == provider and any(account.platform_actor_id == actor_id for account in row.owner_accounts)
                for row in place_rows(root).values()):

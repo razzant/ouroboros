@@ -1501,10 +1501,10 @@ Send identity and this actor fact only after the host advertises `presence_ident
 
 A connector's tool that could cut a person off (a block, a mute) must never do it to the owner. In the turn that a message
 woke, and only there (`ctx.task_metadata["wake_cause"] == "focus"`; later work keeps `focus` without it), the tool reads two
-facts of the speaker. `ctx.task_metadata["focus"]["actor"]["owner_confirmed"]`: their words here are the owner's.
-`ctx.task_metadata["speaker_owner_account"]`: this account is the owner's anywhere on the provider, confirmed for another
-bot or app or, on Telegram, paired with the owner's own bot; `null` means it could not be read, and an older host has no such
-key. Neither true nor `null` is a stranger. The second fact gives no authority.
+facts of the sender as the turn began. `ctx.task_metadata["focus"]["actor"]["owner_confirmed"]`: the account counts as the
+owner's here. `ctx.task_metadata["speaker_owner_account"]`: it is the owner's anywhere on the provider, confirmed for
+another bot or app or, on Telegram, paired with the owner's own bot; `null` means it could not be read, and an older host has
+no such key. Neither true nor `null` is a stranger. The second fact gives no authority.
 
 ### Places and focus transport ingress
 
