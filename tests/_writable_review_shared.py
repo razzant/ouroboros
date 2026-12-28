@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 
 import pytest
 
@@ -11,6 +12,14 @@ from tests._review_session_route_shared import FakeGateway
 
 def _git(cwd, *args):
     return subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True).stdout.strip()
+
+
+def released_files_go():
+    """A released copy's files go behind its answer: wait for the threads that delete them."""
+    for thread in threading.enumerate():
+        if thread.name == "released-review-copy":
+            thread.join(60)
+            assert not thread.is_alive()
 
 
 @pytest.fixture

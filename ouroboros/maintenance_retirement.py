@@ -26,7 +26,7 @@ import sys
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ouroboros import maintenance_jobs, store
+from ouroboros import force_remove, maintenance_jobs, store
 from ouroboros.record_compression import WIRE_JOURNAL
 from ouroboros.retention import age_cutoff, get_gc_retention_days, time
 from ouroboros.unindexed import BYTECODE, LEGACY_BYTECODE
@@ -46,6 +46,7 @@ _ARTIFACTS = pathlib.Path("task_results") / "artifacts"
 _WIRE_HEADER = re.compile(rb'\{"at":\d+(?:\.\d+)?,"connection":\d+,"direction":"[a-z_]+","raw":"')
 _WIRE_FIRST_RECORD_BYTES = 4 * 1024 * 1024  # including LF; not a journal size limit
 _STAGING_DIR = pathlib.Path("state") / "custody_staging"
+RELEASED_COPY = "review-copy-"  # a released reviewer's copy, set aside there while its own process deletes it
 _TRASH_DIR = pathlib.Path("state") / "custody_trash"
 
 
@@ -867,9 +868,7 @@ def _remove_entry(entry: pathlib.Path) -> None:
     """A moved drive or a crashed settlement's staging goes whole: the removal grants owner write and
     list bits inside the tree (never through a link), so read-only folders do not strand it."""
     if entry.is_dir() and not entry.is_symlink():
-        from ouroboros.force_remove import force_rmtree as _force_rmtree
-
-        _force_rmtree(entry)
+        force_remove.force_rmtree(entry)
     else:
         entry.unlink(missing_ok=True)
 
@@ -878,16 +877,19 @@ def sweep_custody_leftovers(canonical_root: Any, *, min_age_sec: float = 3600.0)
     """Remove the staging a crashed settlement left behind (older than ``min_age_sec``, so a
     running settlement keeps its own); staging is a private copy, unserved and unreferenced. A release's
     entry ('+' in its name: a scratch record, the only one, or files the owner released, the only originals)
-    is never swept: the next release pass publishes it (``payload_release.recover``) instead."""
+    is never swept: the next release pass publishes it (``payload_release.recover``) instead. A reviewer's copy
+    (``RELEASED_COPY``, thousands of files) goes to the trash, which the maintenance child empties off the server."""
     root = pathlib.Path(canonical_root) / _STAGING_DIR
     if not root.is_dir() or root.is_symlink():
         return
     for entry in root.iterdir():
-        try:
+        with contextlib.suppress(OSError):
             if "+" not in entry.name and time.time() - entry.lstat().st_mtime >= min_age_sec:
-                _remove_entry(entry)
-        except OSError:
-            continue
+                if entry.name.startswith(RELEASED_COPY):
+                    (trash := pathlib.Path(canonical_root) / _TRASH_DIR).mkdir(parents=True, exist_ok=True)
+                    entry.rename(trash / entry.name)
+                else:
+                    _remove_entry(entry)
 
 
 def custody_trash_scan(canonical_root: Any) -> Tuple[List[Tuple[str, Optional[List[int]]]], bool]:
