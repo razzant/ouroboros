@@ -46,7 +46,7 @@ const inputHtml = (name, label, type, value, { placeholder = '', note = '', more
     ${note ? `<div id="signin-${name}-help" class="field-note ui-field-help">${note}</div>` : ''}</div>`;
 
 export function createSigninStep(env) {
-    const { bootstrap, contract, state, initial, saved, root } = env;
+    const { bootstrap, contract, state, initial, saved, root, harnessOf } = env;
     const FIELDS = contract.providerFields || [];
     const PRESETS = Object.entries(bootstrap.localPresets || {}).sort(([, a], [, b]) => (a.fileGb || 0) - (b.fileGb || 0));
     const el = (id) => document.getElementById(id);
@@ -116,7 +116,6 @@ export function createSigninStep(env) {
 
     // ---- Who thinks -----------------------------------------------------------------------------------------------
     const sources = () => env.facts().sources;
-    const harnessOf = (source) => sources().find((entry) => entry.id === source)?.credentialHarness || source;
     // ONE place says which program may think for Ouroboros himself: ChatGPT's, and any other whose models the engine offers
     // here (Claude Code's, once the owner turned that on in Settings). Every other signs in as a helper.
     const mayThink = (harness) => harness === 'codex' || sources().some((entry) => entry.credentialHarness === harness);

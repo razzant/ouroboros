@@ -176,7 +176,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const error = summarizeReadErrors(read?.errors);
         lists[source] = { rows: rows.length || !error ? rows : null, error };
     }
-    const harnessOf = (source) => (sourceRead.model_sources || []).find((entry) => entry.id === source)?.credentialHarness || source;
+    const harnessOf = (source) => (sourceRead.model_sources || []).find((entry) => entry.id === source)?.credentialHarness || source;  // the program a plan signs in through
     // Of that list, what an account that is signed in here and switched on offers: another account's models are not his.
     function offered(source) {
         const harness = harnessOf(source), accounts = accountRows(agents()?.snapshot).filter((row) => row.harness === harness);
@@ -344,7 +344,7 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
     // ---- The steps ------------------------------------------------------------------------------------------------
     const env = {
         bootstrap, contract, state, initial: INITIAL, fresh: FRESH, saved: opened, root, choicesOf, readSources, localSlot,
-        draft: draftSettings, edited, sync, think, thinking,
+        draft: draftSettings, edited, sync, think, thinking, harnessOf,
         repaint: (move = '') => show(move),
         go: (id) => press('step', id),
         failure: () => state.failure,
