@@ -920,7 +920,10 @@ def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any
     other words than the tree's can have the tree's very bytes, and the rule behind those words may be gone with the
     repository. A marker that does not say so, as none did before that fact, leaves the copy unread. The files are read by
     the tree's own attributes, for a checkout may write other line endings than the tree holds, but none converts more:
-    where the tree asks for it, a rule beside it had lifted that. What Git does not record is no change, as in ``git
+    where the tree asks for it, a rule beside it had lifted that. A lost rule can also have protected the line endings of
+    a file that the rules left call text, and to these an edit of them is no change. So Git is asked again for the line
+    ending rule of every path (``LINE_RULES``), and unless its answer is the checkout's, whose digest the marker keeps,
+    the copy stays, changed or not. What Git does not record is no change, as in ``git
     diff``: an execute bit for the group alone, or the line endings of a ``text`` file, for ``core.eol`` went with the
     repository and nothing else tells which its checkout wrote. Git only warns about what it leaves out (a folder it
     cannot open, a repository inside, a name it refuses), so any word of its listing or its reading leaves the copy
@@ -929,9 +932,11 @@ def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any
     save that fails after it waits for the next start."""
     from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME, _evidence_entries
     from ouroboros.review_checking import _IGNORED_EVIDENCE_DIRS
+    from ouroboros.review_copy_write import LINE_RULES
     from ouroboros.subagent_worktrees import payload_capture_git_env
 
-    if not (marker.get("git") or {}).get("unconverted") or str(area) in _COMPARED:
+    written = (marker.get("git") or {}).get("unconverted")
+    if not written or str(area) in _COMPARED:
         return {}
     _COMPARED.add(str(area))
     folders = (EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS)
@@ -950,8 +955,10 @@ def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any
         read = listed = _git(area, "ls-files", "--others", "-z", *(f"--exclude=/{folder}" for folder in apart), env=env)
         if listed.stdout:  # with no name to send it would wait on the server's own input
             read = _git(area, "update-index", "--add", "--info-only", "-z", "--stdin", env=env, input_bytes=listed.stdout)
+        ruled = _git(area, *LINE_RULES, env=env)
         tree = _git(area, "write-tree", "--missing-ok", env=env).stdout.decode("ascii", "replace").strip()
-    if (listed.stderr or read.stderr or tree != (marker.get("source") or {}).get("tree")
+    if (listed.stderr or read.stderr or ruled.stderr or tree != (marker.get("source") or {}).get("tree")
+            or hashlib.sha256(ruled.stdout).hexdigest() != written
             or not stat.S_ISREG(os.lstat(area / ".git").st_mode)):  # a reviewer made the copy a repository of its own
         return {}
 

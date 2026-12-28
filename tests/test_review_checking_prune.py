@@ -2196,9 +2196,10 @@ def test_an_unchanged_copy_whose_repository_is_gone_goes_with_its_evidence_saved
 @pytest.mark.parametrize("edited", [False, True], ids=["as_checked_out", "edited"])
 def test_line_endings_that_git_normalizes_hold_no_copy(tmp_path, monkeypatch, edited):
     """``git diff`` shows no change of a ``text`` file's line endings, and nothing tells which its checkout wrote: the
-    project's own config may have chosen another system's, and it went with the repository. So a copy goes with either."""
+    project's own config may have chosen another system's, and it went with the repository. So a copy goes with either. A
+    rule that went as well holds none where every file has the same line ending rule without it."""
     foreign = "lf" if os.linesep == "\r\n" else "crlf"
-    root, area = _orphaned(tmp_path, config=("core.eol", foreign))
+    root, area = _orphaned(tmp_path, config=("core.eol", foreign), rules="* -diff\nlines.native text\n")
     assert (b"\r" in (area / "lines.native").read_bytes()) is (foreign == "crlf")
     for name in ("lines.native", "run.cmd") if edited else ():
         _other_endings(area / name)
@@ -2404,6 +2405,35 @@ def test_a_file_git_converts_on_checkout_holds_the_copy(tmp_path, monkeypatch, w
     assert (report["released"], report["errors"], _held(report)) == (0, [], ["capture_unproven"])
     assert words.read_bytes() == edit and rc._receipt(root, TASK, "op-1") == {}
     assert not any("update-index" in done.args for done in calls)
+
+
+@pytest.mark.parametrize("where, lost, left", [
+    ("info", "sample.bin -text !ident\n", "sample.bin text ident"), ("home", "[attr]raw -text\n", "sample.bin text raw"),
+    ("config", "", "*.BIN text")], ids=["a_local_rule", "a_macro_at_home", "the_case_of_a_pattern"])
+def test_an_edit_of_line_endings_that_only_a_lost_rule_told_holds_the_copy(tmp_path, monkeypatch, where, lost, left):
+    """A checkout keeps a file's line endings by a rule that can go with the repository: one beside the tree, a macro of the
+    user's own, or its config's word on the case of names. The rules LEFT in the copy may call that file text. Then one more
+    CR is an edit that Git told of while the repository stood, and that they take for none. No list of files names every such
+    source, so the marker keeps the digest of what they all came to for each path, and a copy whose own rules come to
+    something else stays."""
+    if where == "home":
+        (tmp_path / "xdg" / "git").mkdir(parents=True)
+        (tmp_path / "xdg" / "git" / "attributes").write_text(lost, encoding="utf-8")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    def edited(copy):
+        assert (copy / "sample.bin").read_bytes() == b"\x00\n\xff"
+        (copy / "sample.bin").write_bytes(b"\x00\r\n\xff")
+        assert _git(copy, "diff", "--name-only") == "sample.bin"
+
+    root, area = _orphaned(tmp_path, edited, rules=lost if where == "info" else "",
+                           config=("core.ignorecase", "false") if where == "config" else (),
+                           files=((".gitattributes", f"*.cmd text eol=crlf\n{left}\n".encode()), ("sample.bin", b"\x00\n\xff")))
+    seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch)
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert (report["released"], report["errors"], _held(report)) == (0, [], ["capture_unproven"])
+    assert (area / "sample.bin").read_bytes() == b"\x00\r\n\xff" and rc._receipt(root, TASK, "op-1") == {}
 
 
 @pytest.mark.parametrize("silent", ["an_older_marker", "git_warned"])

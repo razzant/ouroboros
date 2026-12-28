@@ -754,7 +754,7 @@ def test_the_marker_tells_of_rules_the_copys_own_file_no_longer_says(author, tmp
         area = pathlib.Path(rc.prepare_seat_area(data, "task", operation, source))
         told.append(json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["git"].get("unconverted"))
         _git(author, "update-index", "--add", "--cacheinfo", f"100644,{rules},.gitattributes")
-    assert (area / ".gitattributes").read_bytes().startswith(".git".encode("utf-16-le")) and told == [True, None]
+    assert (area / ".gitattributes").read_bytes().startswith(".git".encode("utf-16-le")) and told[0] and told[1] is None
 
 
 @pytest.mark.parametrize("kind", ["git", "directory"])

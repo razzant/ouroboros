@@ -620,9 +620,10 @@ def _materialize(area: pathlib.Path, source: Mapping[str, Any], watch: Optional[
 def _materialize_git(area: pathlib.Path, source: Mapping[str, Any], watch: Optional[CopyWatch] = None) -> Dict[str, Any]:
     """A linked worktree of the source's repository: HEAD at the frozen parent (an unborn source gets
     one fixed root commit of the empty tree, never a branch), index and files at the frozen tree, so
-    ``git diff --cached`` is the subject, plus the frozen views. Returns where Git keeps it, and ``unconverted`` if that
-    is how Git wrote it (``wrote_unconverted``): the marker keeps the answer when the rules are gone. Only the write of
-    the files has no time limit of its own: ``watch`` ends it (``review_copy_write``)."""
+    ``git diff --cached`` is the subject, plus the frozen views. Returns where Git keeps it, and as ``unconverted`` the
+    digest of the line ending rules Git wrote it by, if it converted nothing else (``wrote_unconverted``): the marker
+    keeps it when the rules are gone. Only the write of the files has no time limit of its own: ``watch`` ends it
+    (``review_copy_write``)."""
     from ouroboros.subagent_worktrees import _SNAPSHOT_IDENTITY, isolated_git_env
 
     evidence_views = _frozen_evidence_views(source)
@@ -646,7 +647,7 @@ def _materialize_git(area: pathlib.Path, source: Mapping[str, Any], watch: Optio
         raise CheckingAreaUnavailable(
             f"checking copy tree {applied[:12]} is not the frozen tree {str(source['tree'])[:12]}")
     facts = {"common_dir": str(common), "git_dir": str(git_dir), "objects": str(common / "objects"),
-             **({"unconverted": True} if wrote_unconverted(git, area, watch, env=env) else {})}
+             **({"unconverted": rules} if (rules := wrote_unconverted(git, area, watch, env=env)) else {})}
     for name, view in evidence_views:
         _copy_folder(view, area / name, dirs_exist_ok=True)
     return facts
