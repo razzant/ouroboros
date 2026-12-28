@@ -293,8 +293,8 @@ def reconcile_orphaned_runs(
     it is re-asked immediately before each replay, so a stop that lands mid-pass defers
     the rest. ``None`` (the release and Restart surfaces) never replays: the rows stay
     durable and are reported ``invocation_retained`` unless recovered without replay.
-    ``observe_pending`` admits recovery before any replay, rechecked per row: an orphan's legacy start
-    is looked up or closed as never sent, its claim-mode start may be decided, and a live, reserved, paused
+    ``observe_pending`` admits recovery before any replay, rechecked per row: an orphan's start is looked
+    up, and the engine may decide its saved claim or, with its sender's proof, a legacy one; a live, reserved, paused
     or protected owner's start is only observed (``_observe_pending_invocation``). ``None`` admits neither lookup
     nor claim settlement; attach-only recovery can admit them without replay. The periodic sweep derives
     both predicates from one not-stopping check.
@@ -417,12 +417,15 @@ _LEAVES_UNKNOWN = frozenset({"accepted_start_not_found", "accepted_start_refused
                              "engine_claim_issue_refused"})
 
 
-def _engine_cannot_say(read: Dict[str, Any], store_id: str) -> bool:
-    """Whether READ is the serving engine's own answer that leaves a start unknown: one of the above, or an accepted claim
-    whose command it no longer keeps. A transport fault (beside whatever an earlier read had kept), a body unreadable now,
-    a binding that did not land or another store answering than the one greeted is no answer: the next pass asks again."""
-    unreachable = read["reason"] == "accepted_start_unbound" and bool(read.get("claim_resolution"))
-    return (read["reason"] in _LEAVES_UNKNOWN or unreachable) and read.get("store_id", store_id) == store_id
+def _engine_cannot_say(gateway: Any, serving: Dict[str, Any], read: Dict[str, Any]) -> bool:
+    """Whether READ is the SERVING engine's own answer that leaves a start unknown: an accepted claim whose command it no
+    longer keeps, or one of the above while GATEWAY still names the store and release that were greeted. A transport fault
+    (beside whatever an earlier read had kept), a refusal of the moment, a body unreadable now, a binding that did not land
+    or another store answering than the one greeted is no answer: the next pass asks again."""
+    accepted = read["reason"] == "accepted_start_unbound" and bool(read.get("claim_resolution"))
+    return read.get("store_id", serving["store_id"]) == serving["store_id"] and (accepted or (
+        read["reason"] in _LEAVES_UNKNOWN
+        and (gateway.store_identity, gateway.engine_version) == (serving["store_id"], serving["engine_version"])))
 
 
 def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], admitted: Callable[[], bool]) -> List[Dict[str, Any]]:
@@ -470,7 +473,7 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
                     read = _observe_pending_invocation(drive_root, gateway, record, settle=True, still=still)
                     if read["action"] != "invocation_retained":
                         outcomes.append(read)
-                    elif gateway.store_identity == serving["store_id"] and _engine_cannot_say(read, serving["store_id"]):
+                    elif _engine_cannot_say(gateway, serving, read):
                         held, _runs = snapshot(drive_root, [record["invocation_id"]])[record["invocation_id"]]  # no body
                         _custody().emit(drive_root, _custody().START_LOOKED_UP, {
                             "run_id": "", "invocation_id": record["invocation_id"], "task_id": task_id, **serving,
@@ -707,7 +710,8 @@ def _reconcile_engine(drive_root: Any, runs: List[RunCustody], gateway_factory: 
                 continue
             outcomes.append(_recover_pending_invocation(
                 drive_root, gateway, record, deliberate_terminal=deliberate_terminal, may_read=may_read,
-                may_replay=may_replay, replay_admitted=_replay_admitted, pause_check=pause_checks.get(record["invocation_id"]),
+                may_replay=may_replay, read_admitted=_read_admitted, replay_admitted=_replay_admitted,
+                pause_check=pause_checks.get(record["invocation_id"]),
             ))
         for record in watched:
             if not _read_admitted():  # a stop mid-pass defers the rest; the owner keeps the row either way
@@ -755,7 +759,7 @@ def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str,
     A watcher only reads; it can record an engine decision already made, never seal a new one. Only the lanes that
     know its owner gone, Reset's after the stop and ``look_up_ended_review_starts``, pass ``settle`` to permit a
     decision: for a saved claim, or for a start that has none (``delegate_accepted.decide_unclaimed``, which asks STILL,
-    the lane's proof, once more). About a start that was only reserved they ask nothing: it is given up, or kept for whoever
+    the lane's proof, again). About a start that was only reserved they ask nothing: it is given up, or kept for whoever
     may use it. A miss keeps the owner, retry token and Pause intact. No lane re-sends or cancels;
     the existing owners of an open run still own its fate.
     """
@@ -791,7 +795,7 @@ def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str,
 def _recover_pending_invocation(drive_root: Any, gateway: Any,
                                 record: Dict[str, Any], *,
                                 deliberate_terminal: str = "", may_read: bool = False,
-                                may_replay: bool = True,
+                                may_replay: bool = True, read_admitted: Optional[Callable[[], bool]] = None,
                                 replay_admitted: Optional[Callable[[], bool]] = None, pause_check=None) -> Dict[str, Any]:
     """Recover the run (if any) behind an orphaned pending invocation, idempotently.
 
@@ -799,8 +803,10 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     a found command, or a retained turn's run, is bound once and reconciled like any open run,
     with nothing re-sent; accepted work custody cannot bind now, an answer from a store this start
     is not for, or a typed refusal to read it keeps it pending with no replay (``NO_REPLAY``).
-    Nothing found, a start its ended sender was told never connected is closed by that answer
-    (``delegate_unsent_start``). Otherwise, only with ``may_replay``, the stored canonical body is
+    Nothing found, the engine is made to refuse a start whose ended sender was told that its create
+    never arrived whole (``delegate_unsent_start``), while ``read_admitted`` still holds; one it
+    cannot decide stays pending, never sent.
+    Otherwise, only with ``may_replay``, the stored canonical body is
     re-POSTed under the invocation's own wire key: the engine returns the ORIGINAL handle when
     the first POST was accepted, and starts fresh only when the daemon truly never saw it. Keys
     live per engine store, so the re-POST goes only to the store the start was submitted to
@@ -855,16 +861,18 @@ def _recover_pending_invocation(drive_root: Any, gateway: Any,
     from ouroboros.subagent_route_health import family_admission
 
     held, looked = recover(drive_root, gateway, record) if may_read else (None, {"reason": "", "lookup": "not_read"})
+    from ouroboros.delegate_unsent_start import settle_answered_start
+
+    if held is None and (decided := settle_answered_start(drive_root, gateway, record, looked, read_admitted)) is not None:
+        held, looked = decided
+        if held is None:
+            return looked
     if held is not None:
         if looked["action"] == "accepted_start_bound":
             _custody().emit(drive_root, _custody().RECONCILED, looked)
         return _custody()._reconcile_one(drive_root, gateway, held, deliberate_terminal=deliberate_terminal)
     if looked["reason"] in NO_REPLAY:
         return looked
-    from ouroboros.delegate_unsent_start import settle_answered_start
-
-    if (closed := settle_answered_start(drive_root, gateway, record, looked)) is not None:
-        return closed
     if record.get("resume_decisions") or "creditApproval" in body:
         return {**looked, "task_id": task_id, "invocation_id": invocation_id,
                 "action": "invocation_retained", "reason": LOOKUP_ONLY}
@@ -974,6 +982,8 @@ def recovered_custody(drive_root: Any, gateway: Any, record: Dict[str, Any], run
     """
     body = record["request"]
     invocation_id, task_id = str(record["invocation_id"]), str(record["task_id"])
+    # What an earlier answer about an ordinary start kept for the run it turns out to have (``delegate_unsent_start``).
+    kept = {} if _custody().review_owned_source(record.get("source")) else record.get("start_lookup") or {}
     execution = body.get("execution") if isinstance(body.get("execution"), dict) else {}
     scope = body.get("scope") if isinstance(body.get("scope"), dict) else {}
     from ouroboros.delegate_plan import plan_facts
@@ -994,7 +1004,8 @@ def recovered_custody(drive_root: Any, gateway: Any, record: Dict[str, Any], run
     custody = _custody().RunCustody(
         engine_ref=engine,
         run_id=run_id, task_id=task_id, daemon_store_id=str(daemon_store_id or ""),
-        window_started_at=str(record.get("requested_at") or ""),
+        window_started_at=str(record.get("requested_at") or kept.get("requested_at") or ""),
+        row_effort=record.get("row_effort", kept.get("row_effort")),
         max_seconds=int(record.get("max_seconds") or body.get("maxSeconds") or 0),
         **plan_facts(record),
         route_id=str(record["route"] or ("peer" if peer else body.get("primaryHarness") or "")),

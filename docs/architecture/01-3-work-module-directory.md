@@ -88,7 +88,7 @@ delegate_activity.py, delegate_feed.py, delegate_progress.py — show what a run
 delegate_supervision.py, delegate_supervision_state.py, delegate_cut_mail.py, delegate_hold.py, nanny_pacing.py — a helper supervising its run: sleep, wake, pace (§6.9)
 delegate_recovery.py, delegate_recovery_holders.py, delegate_restart_records.py — take over runs after a crash or a restart (PERSISTENCE)
 tools/delegate_integration.py, subagent_integration.py, subagent_integration_delegated.py, delegate_payload_patch.py, patch_verdict.py — what a run may change; apply or reject its patch (§6.3)
-subagent_worktrees.py, worktree_removal.py, workspace_copies.py, workspace_residual.py, private_copy_read.py, copy_environments.py, body_candidate.py, genesis_project.py — private Git copies and new projects for tasks (§6.4)
+subagent_worktrees.py, ready_copy.py, worktree_removal.py, workspace_copies.py, workspace_residual.py, private_copy_read.py, copy_environments.py, body_candidate.py, genesis_project.py — private Git copies and new projects for tasks (§6.4)
 owner_keep.py, ouroboros/tools/task_retention.py — my human's Keep on a task's files (PERSISTENCE)
 owner_stop_receipt.py — record what Wrap up saved of a work (§5.1)
 subagent_messages.py, helper_receipt.py, subagent_history.py, subagent_metrics.py, subagent_metric_events.py — receipts and measurements of helpers

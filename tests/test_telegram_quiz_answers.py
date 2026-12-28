@@ -244,6 +244,55 @@ def test_reply_to_the_card_is_the_owners_own_answer(tmp_path, monkeypatch, answe
     assert last.edits[0][2].endswith("\nAnswered: " + answer_text)
 
 
+@pytest.mark.parametrize(("quote", "part"), [
+    ({"text": "2. postgres", "position": 27, "is_manual": True}, "2. postgres"),
+    ({"text": "", "rich_texts": [["Which ", {"type": "bold", "text": "db"}], "?"], "position": 10, "is_manual": True}, "Which db\n?"),
+    ({"text": "2. postgres", "position": 27}, ""),
+    ({"text": " \n", "position": 9, "is_manual": True}, ""),
+    (None, ""),
+], ids=["selected", "selected in a rich message", "added by Telegram itself", "blank", "none"])
+def test_the_part_of_the_card_he_selects_goes_beside_his_words_and_only_then(tmp_path, monkeypatch, quote, part):
+    plugin = _load_plugin()
+    api = _send_card(plugin, tmp_path, monkeypatch)
+    Client.updates = [{"update_id": 9, "message": {
+        "message_id": 601, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "Not this one",
+        "reply_to_message": {"message_id": 555}, **({"quote": quote} if quote else {}),
+    }}]
+    posts = []
+    assert _run_poller(plugin, api, monkeypatch, posts, reply=(200, {"ok": True, "state": "answered", "comment": "Not this one"})) == []
+    assert posts == [("/chat/decision", {
+        "request_id": "tg:m:42:601", "decision_id": "quiz:task-1:q1", "comment": "Not this one",
+        **({"reply_excerpt": {"text": part, "start_utf16": None}} if part else {}),
+    })]
+
+
+@pytest.mark.parametrize("origin", [{"forward_origin": {"type": "hidden_user", "sender_user_name": "Quiet Writer"}}, {}],
+                         ids=["forwarded", "typed"])
+def test_a_forward_replying_to_a_card_answers_nothing_and_goes_on_with_its_reply(tmp_path, monkeypatch, origin):
+    """(#6637) Another writer's words are no answer of the owner's: the question stays open and the message goes on as a
+    turn that replies to its card. A secret request's card keeps every reply here first, whoever wrote it."""
+    plugin = _load_plugin()
+    api, card = _send_card(plugin, tmp_path, monkeypatch), "row:1@2026-10-16T12:00:00Z#123456789abc"
+    sys.modules["telegram_quiz_test.lib.telegram_state"]._remember_message(api, "", 42, 555, {"row_address": card, "kind": "message"})
+
+    def said(mid, target):
+        Client.updates = [{"update_id": mid, "message": {
+            "message_id": mid, "chat": {"id": 42, "type": "private"}, "from": {"id": 42},
+            "text": "Yes, do it", "reply_to_message": {"message_id": target}, **origin}}]
+        posts = []
+        turns = _run_poller(plugin, api, monkeypatch, posts, reply=(200, {"ok": True, "state": "answered", "comment": "Yes, do it"}))
+        return turns, [body["comment"] for _path, body in posts], _LAST_CLIENT[-1]
+
+    turns, answers, client = said(600, 555)
+    assert [(turn["text"], turn["reply_to"], turn["transport"]["message"]) for turn in turns] == (
+        [("Yes, do it", card, origin)] if origin else [])
+    assert (answers, bool(client.edits)) == (([], False) if origin else (["Yes, do it"], True))
+    asyncio.run(plugin._make_quiz(api)({**_EVENT, "quiz_id": "q2", "options": [], "secret_request": {
+        "plugin_name": "telegram", "fields": [{"id": "botToken", "setting_key": "TELEGRAM_BOT_TOKEN"}]}}))
+    turns, answers, client = said(601, 1)  # a card without options is a plain message: its number here is 1
+    assert (turns, answers, len(client.sent)) == ([], [], 1)
+
+
 @pytest.mark.parametrize("command", ["/menu", "/language", "/help"])
 def test_reply_to_quiz_keeps_existing_local_command_precedence(tmp_path, monkeypatch, command):
     plugin = _load_plugin()
@@ -909,6 +958,23 @@ def test_an_unconfirmed_answer_says_its_outcome_is_unknown_and_keeps_the_card_op
     assert (last.sent, last.toasts) == ([(42, line)], [] if path == "reply" else [("cb36", line)])
 
 
+@pytest.mark.parametrize("status", [409, 503])
+@pytest.mark.parametrize(("won", "tried", "same"), [("1. sqlite", "1. sqlite", True), ("1. sqlite", "2. postgres", False),
+                                                    ("1. sqlite", "", False), ("", "2. postgres", False)],
+                         ids=["the same part", "another part", "no part after one", "a part after none"])
+def test_the_same_words_about_another_part_of_the_card_are_another_answer(tmp_path, monkeypatch, status, won, tried, same):
+    """"Yes" about one part and "yes" about another: the first answer wins, and he is told that the second was not taken."""
+    plugin = _load_plugin()
+    payload = {"ok": False, "error": "quiz_closed", "state": "answered", "comment": "Yes, this one",
+               **({"reply_excerpt": {"text": won, "start_utf16": None}} if won else {}), "question_delivery": _delivery("delivered")}
+    update = _reply_update(38, "Yes, this one")
+    if tried:
+        update["message"]["quote"] = {"text": tried, "position": 11, "is_manual": True}
+    last = _answer(plugin, tmp_path, monkeypatch, lambda _token: update, (status, payload))
+    assert last.sent == ([] if same else [(42, _LOST.format(answer="Yes, this one"))])
+    assert last.edits == [(42, 555, _CARD + "\nAnswered: Yes, this one", [])]
+
+
 @pytest.mark.parametrize("path", ["reply", "tap"])
 def test_the_same_answer_sent_again_is_its_own_record_not_a_conflict(tmp_path, monkeypatch, path):
     """After an unconfirmed answer the owner sends the same answer again: the host refuses the
@@ -1008,7 +1074,8 @@ def _handle(plugin, api, monkeypatch, update, answers):
 def test_a_reply_with_a_photo_and_caption_is_one_answer_carrying_both(tmp_path, monkeypatch):
     plugin = _load_plugin()
     api = _send_card(plugin, tmp_path, monkeypatch)
-    _fetched, update = _media_reply(monkeypatch, {"caption": "this one", "photo": [{"file_id": "ph1"}]}, {"ph1": _SHOT})
+    _fetched, update = _media_reply(monkeypatch, {"caption": "this one", "photo": [{"file_id": "ph1"}],
+                                                  "quote": {"text": "postgres", "position": 30, "is_manual": True}}, {"ph1": _SHOT})
     shown = [{"name": "photo.jpg", "kind": "image", "size": len(_SHOT)}]
     posts, client = _handle(plugin, api, monkeypatch, update, [_NOT_RECORDED, (200, {
         "ok": True, "state": "answered", "comment": "this one", "attachments": shown})])
@@ -1016,6 +1083,7 @@ def test_a_reply_with_a_photo_and_caption_is_one_answer_carrying_both(tmp_path, 
     (rejoin_path, rejoin), (path, body) = posts
     assert (rejoin_path, rejoin) == ("/chat/decision", _REJOIN), "first: has this very update already answered?"
     assert path == "/chat/decision" and body["comment"] == "this one" and body["request_id"] == "tg:m:42:700"
+    assert body["reply_excerpt"] == {"text": "postgres", "start_utf16": None}, "what he selected goes with the answer"
     parked, = body["attachments"]
     assert (parked["name"], parked["mime"]) == ("photo.jpg", "image/jpeg")
     assert not Path(parked["path"]).exists(), "the parked copy is removed once the host answered"

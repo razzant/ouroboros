@@ -2476,7 +2476,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         "is_progress": True,
     }
     _store_rows(data_dir, "progress", rows)
-    # A helper is read one at a time under its root's map, so the tree no longer fills a wide feed by itself. The room
+    # A helper is read one at a time on its root's map, so the tree no longer fills a wide feed by itself. The room
     # holds what a room holds besides it, ordinary messages before the root, so the feed overflows at any width and the
     # jump control's hover, focus, reduced-motion and attachment-preview checks below have a feed to leave.
     _store_rows(data_dir, "chat", [{
@@ -2517,6 +2517,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 titleLines: lineHeight > 0 ? titleRect.height / lineHeight : 99,
                 titleTop: titleRect.top,
                 mainTop: cardMain.top,
+                mainBottom: cardMain.bottom,
                 summaryBottom: Math.max(cardMain.bottom, cardSide.bottom),
                 activityLines: activityLineHeight > 0 ? activityRect.height / activityLineHeight : 99,
                 activityTitle: activity.getAttribute('title'),
@@ -2551,7 +2552,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         assert len(rendered_ids) == 11, rendered_ids
         facts = page.evaluate(mobile_geometry)
         compact = [facts["cardFacts"][0]]
-        # A helper is read under its root's map (DESIGN §5 "The subagent map"). Walk all ten depths, picking each one
+        # A helper is read on its root's map (DESIGN §5 "The subagent map"). Walk all ten depths, picking each one
         # there and measuring its compact identity BEFORE its own Details opens; no depth is omitted.
         for depth in range(1, 11):
             cid = f"layout-child-{depth:02}"
@@ -2561,8 +2562,8 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
             page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
             if depth == 1:
                 # Measure its compact identity before Details also names the role among its facts: its own card names
-                # the role once (the map's token names it too, outside the card).
-                assert child.get_by_text(long_role, exact=True).count() == 1
+                # the role once, and so does its row on the map that stands in that card.
+                assert child.get_by_text(long_role, exact=True).count() == 2
             current = page.evaluate(mobile_geometry)
             compact.append(next(card for card in current["cardFacts"] if card["id"] == cid))
         facts["cardFacts"] = compact
@@ -2584,17 +2585,12 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         assert max(card["titleLines"] for card in facts["cardFacts"]) <= 2.2, facts
         assert max(card["activityLines"] for card in facts["cardFacts"]
                    if not card["collapsedChild"]) <= 3.2, facts
-        assert max(card["activityLines"] for card in facts["cardFacts"]
-                   if card["collapsedChild"]) <= 1.2, facts
-        # #623: a collapsed child keeps its identity row: title beside chip and controls, whole if short, wrapped
-        # if long (child-01). The summary is reading content, no button (#1998): the title holds the whole role
-        # as its text, however much shows.
+        # A helper read in its root's place has the root's form: its name whole on a line of its own under its status row.
+        # The summary is reading content, no button (#1998).
         for card in facts["cardFacts"]:
             if card["collapsedChild"]:
-                assert 0 < card["titleClient"] and card["titleScroll"] <= card["titleClient"] + 1 and (
-                    card["titleLines"] > 1.5) == (card["id"] == "layout-child-01"), card
-                assert abs(card["titleTop"] - card["mainTop"]) <= 4, card
-                assert card["summaryBottom"] - card["mainTop"] <= 2.2 * card["titleHeight"] + 8, card
+                assert 0 < card["titleClient"] and card["titleScroll"] <= card["titleClient"] + 1, card
+                assert card["titleTop"] >= card["mainBottom"] - 1, card
         assert all(card["activityTitle"] is None for card in facts["cardFacts"]), facts
         deepest = page.locator('.chat-live-card[data-task-id="layout-child-10"]')
         assert deepest.locator(':scope > .chat-live-summary-button [data-live-title]').inner_text() == "pty-tests"
@@ -2728,7 +2724,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 for cid, parent in [('layout-root', None), ('layout-child-01', 'layout-root'),
                                     ('layout-child-02', 'layout-child-01')]:
                     card = wide.locator(f'.chat-live-card[data-task-id="{cid}"]')
-                    if parent:  # a helper is read under its root's map once the reader picks it there
+                    if parent:  # a helper is read on its root's map once the reader picks it there
                         pick_on_map(wide, cid)
                     card.wait_for(state="visible")
                     wide.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
@@ -2742,7 +2738,6 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                             const main = summary.querySelector('.chat-live-summary-main').getBoundingClientRect();
                             const side = slot(summary.querySelector('.chat-live-summary-side'));
                             const rect = card.getBoundingClientRect();
-                            // A root's name stands on its own line under its status row, a child's in its identity row.
                             const title = card.querySelector(':scope > .chat-live-summary-button [data-live-title]').getBoundingClientRect();
                             return {
                                 id,
@@ -2760,20 +2755,19 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                         });
                     }""", cid
                     ))
-                # A helper stands inside its root, under the map, at one place whatever its depth: its ancestry is the
-                # map's trunk, no longer an indentation, so a deeper generation takes no step in and no width from it.
-                assert wide_facts[1]["left"] > wide_facts[0]["left"], wide_facts
+                # A helper read stands in its root's place whatever its depth: a deeper generation takes no step in and no
+                # width from it.
+                assert wide_facts[1]["left"] >= wide_facts[0]["left"], wide_facts
                 assert wide_facts[1]["left"] + wide_facts[1]["width"] <= wide_facts[0]["left"] + wide_facts[0]["width"] + 1, wide_facts
                 assert abs(wide_facts[2]["left"] - wide_facts[1]["left"]) <= 1, wide_facts
                 assert abs(wide_facts[2]["width"] - wide_facts[1]["width"]) <= 1, wide_facts
                 assert all(card["scroll"] <= card["client"] + 1 for card in wide_facts), wide_facts
                 for card in wide_facts[:2]:
                     assert abs(card["mainTop"] - card["sideTop"]) <= 2, wide_facts
-                # #623: the depth-2 collapsed child is in the 560px container regime
-                # yet keeps ONE identity row: chip, title, side controls.
+                # The depth-2 helper too: one status row with its controls, its name under it, as the root's.
                 deep = wide_facts[2]
-                assert abs(deep["titleTop"] - deep["mainTop"]) <= 4, wide_facts
-                assert abs(deep["mainTop"] - deep["sideTop"]) <= 1, wide_facts
+                assert deep["titleTop"] >= deep["mainBottom"] - 1, wide_facts
+                assert abs(deep["mainTop"] - deep["sideTop"]) <= 2, wide_facts
 
                 # The 620-700px column (laptop with the project panel open): the root
                 # card takes up to 620px there. The window is that column plus the sidebar with its outside rail.

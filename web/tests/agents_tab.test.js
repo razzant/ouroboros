@@ -39,7 +39,7 @@ import {
 } from '../modules/harness_accounts.js';
 import { profileOptionsFor } from '../modules/route_editor_primitives.js';
 import { loginCardHtml } from '../modules/harness_login_cards.js';
-import { agentsOutcomeText, familyStatusText } from '../modules/onboarding_agents_step.js';
+import { familyStatusText } from '../modules/onboarding_agents_step.js';
 
 const MULTI = JSON.parse(readFileSync(
     fileURLToPath(new URL('./fixtures/credential_profiles_multi.json', import.meta.url)), 'utf-8'));
@@ -100,10 +100,6 @@ test('Cursor auth and agent catalog access do not certify either execution surfa
     assert.match(html, /Signed in/);
     assert.doesNotMatch(html, />Connected<|Verified live|rotating/);
     assert.equal(familyStatusText(snapshot, 'cursor').text, 'Signed in');
-    for (const skipPresets of [false, true]) {
-        assert.match(agentsOutcomeText(['cursor'], { snapshot, skipPresets }),
-            /Sign-in does not verify main-chat support or agent execution/);
-    }
     for (const mode of ['full', 'compact']) {
         const login = loginCardHtml({ harness: 'cursor', profile: 'cursor-default',
             envelope: { job: { state: 'succeeded' } }, verdict: { kind: 'success' } }, 0, { mode });

@@ -198,6 +198,16 @@ TOAST = """async () => {
     return {toast: document.getElementById('toast-stack').getBoundingClientRect().top,
         headerBottom: document.querySelector('#page-chat .app-page-header').getBoundingClientRect().bottom};
 }"""
+# The frame setup runs in, where onboarding_overlay.js puts it.
+SETUP = """() => {
+    const overlay = document.createElement('div');
+    overlay.className = 'onboarding-overlay';
+    overlay.innerHTML = '<div class="onboarding-overlay-backdrop"></div><div class="onboarding-surface"><iframe class="onboarding-frame"></iframe></div>';
+    document.body.append(overlay);
+    const frame = overlay.querySelector('iframe').getBoundingClientRect();
+    overlay.remove();
+    return {top: frame.top, bottom: innerHeight - frame.bottom, width: frame.width};
+}"""
 DIALOG = """async () => {
     const {openConfirmDialog} = await import('/static/modules/confirm_dialog.js');
     openConfirmDialog({title: 'Rename the file', body: 'A new name for it.', input: true});
@@ -224,6 +234,7 @@ def test_overlays_at_the_top_clear_telegrams_fullscreen_band_and_stay_put_in_a_b
     if host == 'telegram':
         page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
     band, bottom = (93, 34) if host == 'telegram' else (0, 0)
+    assert page.evaluate(SETUP) == {'top': band, 'bottom': bottom, 'width': 390}
     name = f'fullscreen-overlays-{host}-{shell_ui["engine"]}'
     measured = {'reader': page.evaluate(READER, ['markdown', PNG])}
     shot(page, f'{name}-reader')
@@ -349,8 +360,8 @@ def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(she
 
 @pytest.mark.parametrize('host', ['telegram', 'browser'])
 def test_a_notice_leaves_files_filter_and_settings_search_their_taps_under_the_bar(shell_ui, host):
-    """On a phone Files' filter stands under the bar (in fullscreen Telegram over the list itself, the location being in the
-    bar), as Settings' search heads its list: a standing notice is below either, and a finger's tap reaches the field."""
+    """On a phone Files' filter stands under the bar, in Telegram's fullscreen too, as Settings' search heads its list: a
+    standing notice is below either, also after the host's row went and came, and a finger's tap reaches the field."""
     if host == 'telegram':
         page = telegram_page(seed_page, shell_ui, 390, 844, telegram_sdk(fullscreen='grant', insets={'top': 47, 'bottom': 34},
                                                               content={'top': 46}))
@@ -371,10 +382,9 @@ def test_a_notice_leaves_files_filter_and_settings_search_their_taps_under_the_b
         settle(page)
         rest(page)
         bar, at = page.locator(f'#page-{place} > .app-page-header').bounding_box(), notice.bounding_box()
-        # The lowest row it would cross: in a wide font, as on Linux, Files' switch has a row of its own under the filter.
-        rows = [one.bounding_box() for one in (row, *page.locator(f'#page-{place} .files-toolbar .ui-switch-field').all())]
-        crossed = [box for box in rows if box and box['x'] < at['x'] + at['width'] and at['x'] < box['x'] + box['width']]
-        seen[case] = {'bar': bar['y'] + bar['height'], 'row': max(crossed, key=lambda box: box['y'] + box['height']), 'notice': at}
+        box = row.bounding_box()
+        assert box['x'] < at['x'] + at['width'] and at['x'] < box['x'] + box['width'], ('the case: the notice would cross it', case)
+        seen[case] = {'bar': bar['y'] + bar['height'], 'row': box, 'notice': at}
         shot(page, f'notice-under-{case}-{host}-{shell_ui["engine"]}')
 
     for place, field in (('files', '#files-search'), ('settings', '#settings-search')):
@@ -386,24 +396,16 @@ def test_a_notice_leaves_files_filter_and_settings_search_their_taps_under_the_b
         assert page.evaluate('(field) => document.activeElement.matches(field)', field), (place, seen)
         page.evaluate('() => document.activeElement.blur()')
     if host == 'telegram':
-        # The filter's node moves between the list and the bar's strip after its registration, and the notice with it.
+        # The host's own row goes and comes, the sheet with its filter moves under it, and the notice with them.
         open_nav(page, 'files')
         row = page.locator('#page-files .ui-search')
         page.evaluate('window.__tg.exit()')
-        page.locator('#page-files .files-band .ui-search').wait_for()
+        page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen !== 'active'")
         under('left-fullscreen', 'files', row)
         page.evaluate('window.__tg.enter()')
-        page.locator('#page-files .files-toolbar .ui-search').wait_for()
+        page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
         under('back-in-fullscreen', 'files', row)
-        # A word too narrow to reach the filter still keeps off the switch beside it; a wide font needs a wider phone for that.
-        page.set_viewport_size({'width': 430, 'height': 844})
-        notice.locator('.toast-dismiss').click()
-        notice.wait_for(state='detached')
-        page.evaluate("async () => { const { showToast } = await import('/static/modules/toast.js'); showToast('Done', 'info', { ttl: 0 }); }")
-        notice.wait_for()
-        under('switch', 'files', page.locator('#page-files .files-toolbar .ui-switch-field'))
-        filter_box = row.bounding_box()
-        assert seen['switch']['notice']['x'] > filter_box['x'] + filter_box['width'], ('the case: clear of the filter', seen)
+        assert page.locator('#page-files .files-band .ui-search').count() == 1
     facts(f'notice-under-rows-{host}-{shell_ui["engine"]}', seen)
     for case, at in seen.items():
         assert at['row']['y'] >= at['bar'] - 1, ('the case: the row stands under the bar', case, seen)

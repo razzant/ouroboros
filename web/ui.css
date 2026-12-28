@@ -8,7 +8,6 @@
     --modal-rgb: 20, 21, 22;
     --menu-rgb: 17, 18, 19;
     --media-rgb: 9, 9, 10;
-    --wizard-panel-rgb: 21, 22, 23;
     --code-bg: #0b0b0c;
     --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
     /* The one code face: a file's text in the chat reader and in Files, the editor, code and raw records. A page cannot
@@ -402,7 +401,6 @@
     --modal-rgb: 255, 255, 255;
     --menu-rgb: 250, 251, 253;
     --media-rgb: 244, 245, 248;
-    --wizard-panel-rgb: 255, 255, 255;
     --code-bg: #f2f4f7;
     --bg-primary: #ffffff;
     --bg-secondary: #f5f6f8;

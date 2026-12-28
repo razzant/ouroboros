@@ -11,6 +11,7 @@ import re
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime
 from typing import Any
 
 VERSION = 1
@@ -251,22 +252,21 @@ def current_source(root: pathlib.Path, binding: dict, *, addressed: bool = True,
                 or (row.get("outcome_axes") or {}).get("execution", {}).get("status") != EXECUTION_OK
                 or recorded_stop_rationale(row) is not None):
             raise LateResultUnavailable("source did not finish normally")
-    if rows[root_id].get("status") == "running":
-        return root_id, rows
-    if any(row.get("status") != "completed" for row in rows.values()):
+    live = rows[root_id].get("status") == "running"
+    if not live and any(row.get("status") != "completed" for row in rows.values()):
         raise LateResultWaiting("source lineage is still open")
-    return "", rows
+    return (root_id if live else ""), rows
 
 
-def _deadline(row: dict) -> str:
+def _deadline(*rows: dict) -> datetime | None:
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
 
-    metadata = row.get("metadata") or {}
-    sources = row, metadata, row.get("task_contract") or {}, metadata.get("task_contract") or {}
+    parts = [part for row in rows for part in (row, row.get("metadata") or {})]
+    sources = parts + [part.get("task_contract") or {} for part in parts]
     deadlines = [parse_deadline_ts(str(raw)) for source in sources if (raw := source.get("deadline_at"))]
     if any(d is None or d <= utc_now() for d in deadlines):
         raise LateResultUnavailable("source deadline unavailable or expired")
-    return min(deadlines).isoformat() if deadlines else ""
+    return min(deadlines, default=None)
 
 
 def current_target(root: pathlib.Path, binding: dict) -> str:
@@ -274,18 +274,20 @@ def current_target(root: pathlib.Path, binding: dict) -> str:
 
 
 def letter_source_state(root: pathlib.Path, ref: str = "", task_id: str = "", *,
-                        distinguish_busy=False, room_matches=None) -> str:
-    """Return '' to grant, 'held' on a hold or read error ('busy' if requested), 'gone' to withdraw."""
+                        distinguish_busy=False, room_matches=None, with_deadline=False) -> str | tuple[str, datetime | None]:
+    """'' grants, 'held' waits ('busy' on request), 'gone' withdraws. Optionally return the earliest UTC deadline too."""
     from ouroboros.store import StoreBusy
+    state, deadline = "", None
     try:
         if ref or task_id:
             binding = binding_for_report(root, _report_id(ref)) if ref else {"task_id": task_id}
-            current_source(root, binding, addressed=bool(ref), verify=True, room_matches=room_matches)
+            _, rows = current_source(root, binding, addressed=bool(ref), verify=True, room_matches=room_matches)
+            deadline = _deadline(binding, *rows.values()) if with_deadline else None
     except StoreBusy:
-        return "busy" if distinguish_busy else "held"
+        state = "busy" if distinguish_busy else "held"
     except Exception as exc:  # noqa: BLE001 - unreadable controls keep the letter
-        return "gone" if isinstance(exc, LateResultUnavailable) else "held"
-    return ""
+        state = "gone" if isinstance(exc, LateResultUnavailable) else "held"
+    return (state, deadline) if with_deadline else state
 
 
 def letter_room(root: pathlib.Path, task_id: str, *, root_work=None) -> dict:
@@ -325,11 +327,9 @@ def return_turn_metadata(root: pathlib.Path, binding: dict, rows: dict[str, dict
     policies = _source_policies(rows)
     if not all(policy["supported"] for policy in policies.values()) or policies != binding.get("source_policies"):
         raise LateResultUnavailable("source restrictions cannot be carried to a local consideration turn")
-    deadlines = [deadline] if (deadline := _deadline(binding)) else []
+    deadline = _deadline(binding, *rows.values())
     windows = {}
     for tid, row in rows.items():
-        if deadline := _deadline(row):
-            deadlines.append(deadline)
         effective = resolve_task_execution_timeout_sec({**row, "_execution_owner": row.get("execution_owner")})
         limits = [x for x in (effective, (binding.get("execution_limits") or {}).get(tid)) if x is not None]
         if limits:
@@ -340,7 +340,7 @@ def return_turn_metadata(root: pathlib.Path, binding: dict, rows: dict[str, dict
                 raise LateResultUnavailable("source execution time unavailable or exhausted")
             windows[tid] = left
     return {"billing_group": relation["billing_group"],
-            **({"deadline_at": min(deadlines)} if deadlines else {}),
+            **({"deadline_at": deadline.isoformat()} if deadline else {}),
             **({"_late_result_time_scopes": windows} if windows else {}),
             "_late_result_route": route, "_late_result_can_finish": all(policy["finish"] for policy in policies.values()),
             "_late_result_constraints": "\n".join(f"Source work {tid}: {policy['constraints']}"
@@ -594,7 +594,7 @@ def mint(ctx: Any, descriptor: dict, *, await_tool_result: bool = False) -> str:
 
         binding["route"] = route
         binding["source_policies"] = _source_policies(rows)
-        binding["deadline_at"] = min((deadline for row in rows.values() if (deadline := _deadline(row))), default="")
+        binding["deadline_at"] = deadline.isoformat() if (deadline := _deadline(*rows.values())) else ""
         binding["execution_limits"] = {
             key: resolve_task_execution_timeout_sec({**row, "_execution_owner": row.get("execution_owner")})
             for key, row in rows.items()}

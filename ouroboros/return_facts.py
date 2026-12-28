@@ -140,9 +140,10 @@ def _quiz_id(row: Mapping[str, Any]) -> str:
 
 
 def word_to_me(row: Mapping[str, Any], accounts: Any = None) -> bool:
-    """My human's word to me: their row outside places and A2A traffic (Main, a room, a bound chat, a card answer)."""
+    """My human's word to me: their row outside places and A2A traffic (Main, a room, a bound chat, a card answer), a
+    message they forwarded there too."""
     return (row_provenance(row) != "place" and not is_a2a_chat_id(row.get("chat_id"))
-            and owner_speech(row, row_author(row, owner_accounts=accounts)))
+            and owner_speech(row, row_author(row, owner_accounts=accounts), forwards=True))
 
 
 def previous_word(root: Any, word: ds.Row, accounts: Any = None, skip: Any = ()) -> Optional[ds.Row]:
@@ -296,7 +297,7 @@ def _sort(found: Dict[str, Any], entry: ds.Row, transports: Mapping[int, Any], a
     """One row of the interval into its fact: my human's words, a place's line, a room's event, or nothing."""
     row, chat = entry.row, _chat(entry.row)
     author = row_author(row, owner_accounts=accounts)
-    if owner_speech(row, author) and not is_a2a_chat_id(chat):
+    if owner_speech(row, author, forwards=True) and not is_a2a_chat_id(chat):
         card = _quiz_id(row)
         if card and any(_quiz_id(seen.row) == card and (_late(seen.row) or _late(row)) for seen in found["mine"]):
             return  # a late click's two rows are one word (as ``previous_word``)
@@ -390,17 +391,21 @@ def _page_writes(root: pathlib.Path, begin: str, end: str, own: Own, labels: Roo
 
 
 def _said(row: Mapping[str, Any]) -> str:
-    """My human's word as they gave it: a card answer by its choice and words beside the card's own title (the
-    host's frame around it is not theirs), anything else whole."""
+    """My human's word as they gave it: a card answer by its choice, words and the part it quotes beside the card's own
+    title (the host's frame around it is not theirs), a forward under the line saying whose words it holds, anything else whole."""
+    from ouroboros.answer_facts import quoted_part
+    from ouroboros.presence_message_facts import forwarded_text
+
     quiz = row.get("quiz") if isinstance(row.get("quiz"), Mapping) else None
     if quiz is None or row.get("type") not in {"quiz_answer", "quiz_closed"}:
-        return f"«{str(row.get('text') or '').strip()}»"
+        return f"«{(forwarded_text(row) or str(row.get('text') or '')).strip()}»"
     options, index = quiz.get("options") if isinstance(quiz.get("options"), list) else [], quiz.get("answered_index")
     chosen = options[index] if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(options) else None
     label = _words(chosen.get("label") if isinstance(chosen, Mapping) else chosen)
     parts = ([f"chose «{label}»"] if label else []) + ([f"with the words «{str(quiz['comment']).strip()}»"]
                                                         if _words(quiz.get("comment")) else [])
-    return f"card answer: {'; '.join(parts) or 'closed it'}; the card: «{_title(quiz.get('question'))}»"
+    parts = (parts or ["with a file" if quiz.get("attachments") else "closed it"]) + list(filter(None, [quoted_part(quiz)]))
+    return f"card answer: {'; '.join(parts)}; the card: «{_title(quiz.get('question'))}»"
 
 
 def _utc(ts: Any) -> str:
@@ -620,7 +625,7 @@ def _line(root: pathlib.Path, task_id: str, found: Mapping[str, Any]) -> str:
 
 # My human's inputs this drain carried: their words, and their acts typed apart from words (a press without words,
 # a card submission no longer readable), which equally owe a reply after what happened since.
-_HEARD = frozenset({"direct_incoming", "owner_mailbox", "owner_quiz_answer", "owner_press", "owner_card_input"})
+_HEARD = frozenset({"direct_incoming", "owner_mailbox", "owner_quiz_answer", "owner_press", "owner_card_input", "owner_forward"})
 
 
 def _word_row(root: pathlib.Path, origin: Mapping[str, Any], chat: Optional[int], task_id: str = "") -> Optional[ds.Row]:

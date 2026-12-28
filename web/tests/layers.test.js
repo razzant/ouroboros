@@ -169,6 +169,21 @@ test('a page reloaded with a layer open owes no blank Back: its entry serves the
     }
 });
 
+test('at another interface size the entry a reload stands on is kept for the next layer: going back takes the page\'s scale away', async () => {
+    const w = world();
+    w.layers.destroy();
+    w.win.history.state = { ouroLayers: 1 };
+    w.doc.documentElement = { ...w.doc.documentElement, style: { getPropertyValue: (name) => (name === '--interface-scale' ? '0.799' : '') } };
+    const layers = createLayerStack({ win: w.win, doc: w.doc, history: w.win.history });
+    layers.batch(() => {});
+    await tick();
+    assert.deepEqual(w.win.history.calls, []);
+    layers.push({ id: 'place', focus: false });
+    await tick();
+    assert.deepEqual([w.win.history.calls, layers.historyArmed()], [[], true], 'the layer stands on it');
+    layers.destroy();
+});
+
 test('Escape closes the top layer unless something inside took the key or a native dialog is open', () => {
     const w = world();
     const closed = [];

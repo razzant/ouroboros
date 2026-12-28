@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests import test_ui_smoke_playwright as ui_smoke
+from tests._wizard_walk import sign_in_by_server
 from tests.settings_browser_helpers import commit_row, open_settings, setting_row, settings_page
 
 direct_server_with_data = ui_smoke.direct_server_with_data
@@ -91,17 +92,14 @@ def test_mobile_onboarding_keeps_all_four_access_choices_usable(direct_server_wi
         page = browser.new_page(viewport={"width": 390, "height": 844})
         try:
             page.goto(fixture["url"] + "/onboarding", wait_until="domcontentloaded")
-            page.locator("#next-btn").click()
-            for field in page.locator("[data-model-role-model]").all():
-                if not field.input_value():
-                    field.fill("mock-model")
-            page.locator("#next-btn").click()
+            page.locator('.wizard-step[data-step="budget"]:not([disabled])').click()
             choices = page.locator("[data-runtime-mode]")
             choices.last.wait_for(state="visible")
             assert choices.count() == 4
+            page.wait_for_function("""() => [...document.querySelectorAll('[data-runtime-mode]')].every((node) => {
+                const box = node.getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth; })""")  # the step slides in
             geometry = choices.evaluate_all("nodes => nodes.map(n => {const r=n.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width};})")
-            assert max(row["x"] for row in geometry) - min(row["x"] for row in geometry) < 2
-            assert all(row["w"] > 250 for row in geometry), geometry
+            assert all(row["x"] >= 0 and row["x"] + row["w"] <= 390 and row["w"] > 150 for row in geometry), geometry
             page.locator('[data-runtime-mode="cyber_pro"]').click()
             assert page.locator('[data-runtime-mode="cyber_pro"]').get_attribute("aria-pressed") == "true"
             assert page.locator("[data-review-mode]").count() == 0  # the step chooses Access only
@@ -352,7 +350,7 @@ def _the_successor_before_setup(page, url: str, root: pathlib.Path, own_time, ac
     assert first_state_pending(root) is True
     due = page.request.get(url + "/api/onboarding/bootstrap").json()["bootstrap"]
     assert (due["consciousnessOffer"]["offered"], due["consciousnessOffer"]["enabled"]) == (True, None)
-    assert "consciousness" in due["stepOrder"]
+    assert due["stepOrder"] == ["accounts", "skills", "budget", "summary"]  # the switch stands on the Limits step
     for observed, pending in ((("unreadable", None, ""), False),
                               (("ok", {"initialization_id": accepted["reset_id"]}, ""), False),
                               (("ok", {"initialization_id": earlier}, ""), True)):
@@ -369,12 +367,12 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
     iframe = "#onboarding-overlay iframe.onboarding-frame"
     page.locator(iframe).wait_for(state="visible", timeout=20_000)
     wizard = page.frame_locator(iframe)
-    wizard.locator('[data-collapse="api-access"] > summary').click(timeout=20_000)
-    wizard.locator('[data-provider-card="compatible"] [data-provider-toggle]').click()
-    wizard.locator("#s-openai-compatible-base-url").fill(mock_url)
-    wizard.locator("#next-btn").click()
-    wizard.locator('[data-model-role="main"] [data-model-role-model]').fill("openai-compatible::mock-model")
-    previews, completes, failures = [], [], []
+    sign_in_by_server(wizard, mock_url)
+    previews, answers, completes, failures = [], [], [], []
+
+    def answered(response):
+        if _path(response) == "/api/onboarding/subagents/preview":
+            answers.append((response.status, response.json()))
 
     def observed(request):
         endpoint = _path(request)
@@ -397,9 +395,10 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
         return f"preview POSTs={len(previews)}, Start POSTs={len(completes)}, failures={failures[-3:]}, wizard={message!r}"
 
     page.on("request", observed)
+    page.on("response", answered)
     page.on("requestfailed", failed)
     try:
-        steps_left = wizard.locator(".wizard-step").count() - 2
+        steps_left = wizard.locator(".wizard-step").count() - 1
         assert steps_left >= 1
         skills = wizard.locator('[data-starter-skills="step"]')
         offered = 0
@@ -418,18 +417,10 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
                 assert skills.locator('[data-starter-item]:checked').count() == 0
             wizard.locator("#next-btn").click()
         assert offered == 1, "the successor must actually show the Skills step once"
-        before_summary = tuple(previews)
-        # The last Continue starts a refresh for the actual current draft before painting Summary.
-        with page.expect_request_finished(
-            lambda r: r in previews and r not in before_summary, timeout=20_000
-        ) as preview:
-            wizard.locator("#next-btn").click()
-        preview_response = preview.value.response()
-        assert preview_response is not None and preview_response.ok, wizard_diagnostic()
-        assert preview.value == previews[-1], "A newer Setup preview was still pending"
-        assert preview_response.body()
-        wizard.locator(".summary-card").first.wait_for(timeout=10_000)
-        assert "None will install" in wizard.locator('[data-starter-skills="row"]').inner_text()
+        # The last Continue asks for the helpers of this draft, or joins a read of it still out from an earlier step.
+        wizard.locator("#next-btn").click()
+        wizard.locator(".review-row").first.wait_for(timeout=10_000)
+        assert "0 of" in wizard.locator('[data-starter-skills="row"]').inner_text()
         assert not completes, wizard_diagnostic()
         with page.expect_response(
             lambda r: r.request.method == "POST" and _path(r) == "/api/onboarding/complete", timeout=30_000
@@ -437,12 +428,20 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
             wizard.locator("#next-btn").click()
         assert configured.value.ok, f"Start HTTP {configured.value.status}; {wizard_diagnostic()}"
         assert len(completes) == 1, wizard_diagnostic()
+        # Start waited for that answer and sent it: the same rows, routes and reviewer marks, for the same Main.
+        status, shown = answers[-1]
+        assert (status, len(answers)) == (200, len(previews)), wizard_diagnostic()
+        sent, listed = completes[0].post_data_json, lambda items: [
+            (row["subagent_id"], row["route"]["target_id"], bool(row.get("review_eligible"))) for row in items]
+        assert listed(sent["OUROBOROS_SUBAGENTS"]["items"]) == listed(shown["available_subagents"]["items"])
+        assert previews[-1].post_data_json["OUROBOROS_MODEL"] in ("", sent["OUROBOROS_MODEL"]), "an empty Main asks for a proposal"
         assert completes[0].post_data_json.get("consciousness") is True, "Setup's Start did not send the switch on"
         assert completes[0].post_data_json["starter_skills"] == [], "Clear all is an explicit choice, not omission"
     except PlaywrightTimeout:
         pytest.fail(f"Setup did not complete: {wizard_diagnostic()}", pytrace=False)
     finally:
         page.remove_listener("request", observed)
+        page.remove_listener("response", answered)
         page.remove_listener("requestfailed", failed)
 
 
@@ -543,7 +542,7 @@ def test_reset_from_about_shows_the_successors_completed_receipt_in_the_same_tab
             with page.expect_response(
                 lambda r: r.ok and r.request.method == "POST" and _path(r) == "/api/reset/v1"
             ) as reply:
-                page.get_by_role("dialog").get_by_role("button", name="Delete and restart").click()
+                page.locator('[role="dialog"]:not(#place-window):visible').get_by_role("button", name="Delete and restart").click()
             accepted = reply.value.json()
             assert accepted["status"] == "requested" and accepted["restarting"] and accepted["reset_id"]
             page.wait_for_function(

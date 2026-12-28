@@ -114,7 +114,7 @@ On the server these saves end in `ouroboros/gateway/owner_settings.py`. Refuse a
 
 **Setup is one page and one transaction.** `GET /onboarding` serves every installation (`ouroboros/gateway/onboarding_host.py`, `web/modules/onboarding_overlay.js`). A client accepts the answer of `POST /api/onboarding/complete` only with `ok`, `runtime_mode` and `restart_required`. For the Main model setup never offers an account that can only run agents. "Without an API key" must not read as "free", because the subscription's limits still apply.
 
-**First agents and models** are worked out once, when setup ends, from what the connected accounts list (`ouroboros/subscription_install_presets.py`). An agent's missing model gives way only to a successor that the code names and the account lists too; otherwise setup says why and saves nothing.
+**First agents and models.** Use only listed preferences and successors from `ouroboros/subscription_install_presets.py`. Only a current account and program read can identify a failing program. Only the owner may leave it out. Exclude its suggestions by `credentialHarness` too. Preview changes the draft, Start saves it as shown (ARCHITECTURE §2, `tests/test_onboarding_left_out_programs.py`).
 
 #### Agents, models and accounts
 

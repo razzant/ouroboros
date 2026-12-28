@@ -302,7 +302,7 @@ _FACET_FIELDS = {"catalog": ("harnesses",), "accounts": ("profiles",),
                  "quota": ("quota", "quota_absences", "availability_scope")}
 
 
-def _status_payload(include_models: bool, *, join: bool = True) -> Dict[str, Any]:
+def _status_payload(include_models: bool, *, join: bool = True, prefer_newer: bool = False) -> Dict[str, Any]:
     """Join the same variant in flight unless the caller needs a post-event read.
     Every caller gets its own copy."""
     from ouroboros.claudexor_daemon import owned_config_dir
@@ -321,9 +321,11 @@ def _status_payload(include_models: bool, *, join: bool = True) -> Dict[str, Any
                 _STATUS_IN_FLIGHT[key] = shared
     if owner:
         try:
-            shared.set_result(_with_facet_memory(
+            newer: set[str] = set()
+            answer = _with_facet_memory(
                 _read_status_payload(include_models), include_models,
-                account_revision=revision, read_sequence=sequence))
+                account_revision=revision, read_sequence=sequence, newer=newer)
+            shared.set_result((answer, newer))
         except BaseException as exc:
             shared.set_exception(exc)
         finally:
@@ -332,7 +334,17 @@ def _status_payload(include_models: bool, *, join: bool = True) -> Dict[str, Any
                     del _STATUS_IN_FLIGHT[key]
     # A completed Future can still be waiting in another request's consumer.
     # Check after that wait too: PATCH/DELETE may have confirmed in the meantime.
-    return coherent_accounts(copy.deepcopy(shared.result()), revision)
+    answer, newer = shared.result()
+    payload = coherent_accounts(copy.deepcopy(answer), revision)
+    # Accounts reports what this call read. Setup can also use an overlapping
+    # successful read of the same revision, never an unanswered facet's cache.
+    if prefer_newer and revision == _ACCOUNTS_REVISION:
+        for facet in newer:
+            payload["reads"][facet] = READ_OK
+            payload["facets"][facet]["stale"] = False
+            if facet == "accounts":
+                payload["unified_accounts"] = True
+    return payload
 
 
 def account_read_revision() -> int:
@@ -414,6 +426,7 @@ def _login_seen(envelope: Dict[str, Any]) -> Dict[str, Any]:
 
 def _with_facet_memory(payload: Dict[str, Any], include_models: bool = False,
                        *, account_revision: int | None = None,
+                       newer: set[str] | None = None,
                        read_sequence: int | None = None) -> Dict[str, Any]:
     """Stamp ``facets`` and serve each unanswered facet's last answered value as stale.
 
@@ -462,12 +475,15 @@ def _with_facet_memory(payload: Dict[str, Any], include_models: bool = False,
             held = _FACET_MEMORY.get(key)
             if (payload["reads"][facet] == READ_OK and held
                     and held["sequence"] > read_sequence):
+                if (newer is not None and facet in ("accounts", "catalog") and not errors.get(facet)
+                        and held.get("revision") == account_revision == _ACCOUNTS_REVISION):
+                    newer.add(facet)
                 payload["reads"][facet] = READ_NOT_READ
                 if facet == "accounts":
                     payload["unified_accounts"] = False
             if payload["reads"][facet] == READ_OK:
                 _FACET_MEMORY[key] = held = {
-                    "sequence": read_sequence,
+                    "sequence": read_sequence, "revision": account_revision,
                     "observed_at": _engine_time(engine_dated.get(facet)) or completed.get(facet, now),
                     "value": copy.deepcopy({name: payload[name] for name in fields if name in payload})}
             else:

@@ -24,6 +24,7 @@ import pytest
 
 from ouroboros import platform_layer as _pl
 from ouroboros import process_scope as ps
+from tests._launch_stop_shared import marked_member
 
 pytestmark = [pytest.mark.skipif(os.name == "nt", reason="the environment census is POSIX-only")]
 
@@ -96,6 +97,7 @@ def test_the_census_excludes_the_server_its_launcher_and_pid_one(tmp_path, monke
     monkeypatch.setattr(ps, "census", lambda markers=(): dict(rows))
     monkeypatch.setattr(ps, "read_identities", lambda pids: {
         int(pid): ps._Identity(ps.IDENTITY_ALIVE, "Sat Oct 10 20:10:23 2026", int(pid)) for pid in pids if int(pid) in rows})
+    monkeypatch.setattr(ps, "shows_marker", lambda pid, names: names == {marker})
     monkeypatch.setattr(_pl, "deliver_signal", lambda pid, *, graceful: signalled.append((pid, graceful)) or _pl.SIGNAL_SENT)
     monkeypatch.setattr(ps, "_await_exit", lambda targets, deadline: ({}, {}))
     outcome = ps.panic_scope_census(tmp_path, exclude={4001, 4000, 1})
@@ -388,11 +390,12 @@ def test_a_journal_append_that_returns_false_keeps_the_pending_record_until_a_co
     it. A directory occupies the journal's path, so every real append attempt fails.
     Synthetic pid, mocked signals."""
     marker = ps.installation_marker(tmp_path)
-    birth, pid = "Sat Oct 10 20:10:23 2026", 4242
+    birth, pid = "Sat Oct 10 20:10:23 2026", 9_991_242
     rows = {pid: ps._Row(pid, 1, pid, birth, ps.birth_epoch(birth), markers={marker})}
     monkeypatch.setattr(ps, "census", lambda markers=(): dict(rows))
     monkeypatch.setattr(ps, "read_identities", lambda pids: {
         int(p): ps._Identity(ps.IDENTITY_ALIVE, birth, int(p)) for p in pids if int(p) in rows})
+    monkeypatch.setattr(ps, "shows_marker", lambda pid, names: names == {marker})
 
     def kill(p, *, graceful):
         rows.pop(p, None)  # the member dies of the signal
@@ -450,6 +453,7 @@ def test_completion_reads_the_saved_exclusions_and_adds_the_current_controller_a
     monkeypatch.setattr(ps, "census", lambda markers=(): dict(rows))
     monkeypatch.setattr(ps, "read_identities", lambda pids: {
         int(pid): ps._Identity(ps.IDENTITY_ALIVE, birth, int(pid)) for pid in pids if int(pid) in rows})
+    monkeypatch.setattr(ps, "shows_marker", lambda pid, names: names == {marker})
     monkeypatch.setattr(_pl, "deliver_signal", lambda pid, *, graceful: signalled.append(pid) or _pl.SIGNAL_SENT)
     monkeypatch.setattr(ps, "_await_exit", lambda targets, deadline: ({}, {}))
     outcome = ps.complete_pending_panic_sweep(tmp_path, installation=True)  # launcher completion, no explicit exclusions
@@ -661,8 +665,7 @@ def test_a_null_scope_start_falls_back_to_the_entrys_opened_at_as_the_members_ag
 
 
 def test_a_known_member_rides_the_pending_record_into_the_completion(tmp_path, monkeypatch):
-    """Astra delta 2 (Panic): a member whose identity could not be read at Panic is carried by
-    pid and birth; the completion reaches it once its marker is no longer visible."""
+    """A saved Linux carrier still shows the marker in its own environment even if the table hides it."""
     marker = ps.installation_marker(tmp_path)
     member = _sleeper({marker: "1"})
     try:
@@ -674,7 +677,7 @@ def test_a_known_member_rides_the_pending_record_into_the_completion(tmp_path, m
         assert outcome["unverified"] == [{"pid": member.pid, "birth": birth, "reason": ps.UNVERIFIED_IDENTITY}]
         assert outcome["pending_retired"] is False
         pending = json.loads(ps.panic_sweep_pending_path(tmp_path).read_text(encoding="utf-8"))
-        assert pending["known_members"] == [{"pid": member.pid, "birth": birth}]
+        assert pending["known_members"] == [marked_member(member.pid, birth, marker, live=True)]
         monkeypatch.setattr(ps, "read_identities", real_read)
         real_census = ps.census
 
@@ -682,7 +685,7 @@ def test_a_known_member_rides_the_pending_record_into_the_completion(tmp_path, m
             rows = real_census(markers)
             if rows and member.pid in rows:
                 row = rows[member.pid]
-                rows[member.pid] = ps._Row(row.pid, row.ppid, row.pgid, row.birth, row.epoch, row.state, set())
+                rows[member.pid] = ps._Row(row.pid, row.ppid, row.pgid, row.birth, row.epoch, row.state, set(), row.linux_birth)
             return rows
 
         monkeypatch.setattr(ps, "census", hidden)
@@ -697,7 +700,7 @@ def test_known_identities_survive_a_failed_census_on_the_pending_record(tmp_path
     a completion that cannot read the table keeps the saved identity; the next completion
     reads and ends it. Synthetic pid, mocked signals."""
     marker = ps.installation_marker(tmp_path)
-    birth, pid = "Sat Oct 10 20:10:23 2026", 4242
+    birth, pid = "Sat Oct 10 20:10:23 2026", 9_991_242
     signals = []
     monkeypatch.setattr(_pl, "deliver_signal", lambda p, *, graceful: signals.append(p) or _pl.SIGNAL_SENT)
     monkeypatch.setattr(ps, "_await_exit", lambda targets, deadline: ({}, {}))
@@ -708,14 +711,15 @@ def test_known_identities_survive_a_failed_census_on_the_pending_record(tmp_path
     first = ps.panic_scope_census(tmp_path, exclude={os.getpid(), 1})
     pending = ps.panic_sweep_pending_path(tmp_path)
     assert first["pending_retired"] is False
-    assert json.loads(pending.read_text(encoding="utf-8"))["known_members"] == [{"pid": pid, "birth": birth}]
+    assert json.loads(pending.read_text(encoding="utf-8"))["known_members"] == [marked_member(pid, birth, marker)]
     monkeypatch.setattr(ps, "census", lambda markers=(): None)  # the launcher's broad completion meets a stalled table
     failed = ps.complete_pending_panic_sweep(tmp_path, exclude={os.getpid(), 1}, installation=True)
     assert failed["census_failed"] is True and failed["pending_retired"] is False
     assert [item["reason"] for item in failed["unverified"]] == [ps.UNVERIFIED_CENSUS]
-    assert json.loads(pending.read_text(encoding="utf-8"))["known_members"] == [{"pid": pid, "birth": birth}], \
+    assert json.loads(pending.read_text(encoding="utf-8"))["known_members"] == [marked_member(pid, birth, marker)], \
         "a failed census keeps the known identity"
-    monkeypatch.setattr(ps, "census", lambda markers=(): row([]))  # no marker left to see
+    monkeypatch.setattr(ps, "census", lambda markers=(): row([]))  # absent in the table, still shown once held
+    monkeypatch.setattr(ps, "shows_marker", lambda target, names: target == pid and names == {marker})
     monkeypatch.setattr(ps, "read_identities", lambda pids: {int(p): ps._Identity(ps.IDENTITY_ALIVE, birth, int(p)) for p in pids})
     recovered = ps.complete_pending_panic_sweep(tmp_path, exclude={os.getpid(), 1})
     assert signals == [pid] and recovered["ended"] == [pid] and recovered["pending_retired"] is True
@@ -739,14 +743,14 @@ def test_panic_reads_the_known_members_task_cleanups_still_owe_and_carries_them_
         monkeypatch.setattr(ps, "read_identities", lambda pids: {
             **real_read(pids), **({child.pid: ps._Identity(ps.IDENTITY_UNREADABLE)} if child.pid in set(pids) else {})})
         assert ps.settle_task_scope(tmp_path, "t-owed")["settled"] is False
-        assert ps.task_scope_record(tmp_path, "t-owed")["known_members"] == [{"pid": child.pid, "birth": birth}]
+        assert ps.task_scope_record(tmp_path, "t-owed")["known_members"] == [marked_member(child.pid, birth, marker, live=True)]
         real_census = ps.census
 
         def hidden(markers=()):  # it exec'd a platform binary: no marker, same pid and birth
             rows = real_census(markers)
             if rows and child.pid in rows:
                 row = rows[child.pid]
-                rows[child.pid] = ps._Row(row.pid, row.ppid, row.pgid, row.birth, row.epoch, row.state, set())
+                rows[child.pid] = ps._Row(row.pid, row.ppid, row.pgid, row.birth, row.epoch, row.state, set(), row.linux_birth)
             return rows
 
         monkeypatch.setattr(ps, "census", hidden)
@@ -754,7 +758,7 @@ def test_panic_reads_the_known_members_task_cleanups_still_owe_and_carries_them_
         assert outcome["task_known"] == 1 and outcome["pending_retired"] is False and child.poll() is None
         assert [item["pid"] for item in outcome["unverified"]] == [child.pid], "owed and still unverified: Panic does not retire"
         pending = json.loads(ps.panic_sweep_pending_path(tmp_path).read_text(encoding="utf-8"))
-        assert pending["known_members"] == [{"pid": child.pid, "birth": birth}]
+        assert pending["known_members"] == [marked_member(child.pid, birth, marker, live=True)]
         monkeypatch.setattr(ps, "read_identities", real_read)
         completed = ps.complete_pending_panic_sweep(tmp_path, exclude={os.getpid(), 1})
         assert completed["ended"] == [child.pid] and _gone(child.pid) and completed["pending_retired"] is True
@@ -772,7 +776,7 @@ def test_a_stale_known_birth_confirmed_gone_never_retires_the_record_owing_the_c
     from ouroboros.task_results import write_task_result
 
     install = ps.installation_marker(tmp_path)
-    old, new, pid = "Sun Oct 11 12:00:00 2026", "Mon Oct 12 12:00:00 2026", 4242
+    old, new, pid = "Sun Oct 11 12:00:00 2026", "Mon Oct 12 12:00:00 2026", 9_991_242
     def row(birth, marker):
         return {pid: ps._Row(pid, 1, pid, birth, ps.birth_epoch(birth), markers={marker})}
     signals = []
@@ -784,8 +788,9 @@ def test_a_stale_known_birth_confirmed_gone_never_retires_the_record_owing_the_c
     monkeypatch.setattr(ps, "census", lambda markers=(): row(old, task_marker))
     monkeypatch.setattr(ps, "read_identities", lambda pids: {int(p): ps._Identity(ps.IDENTITY_UNREADABLE) for p in pids})
     assert ps.settle_task_scope(tmp_path, "t-stale")["settled"] is False
-    assert ps.task_scope_record(tmp_path, "t-stale")["known_members"] == [{"pid": pid, "birth": old}]
+    assert ps.task_scope_record(tmp_path, "t-stale")["known_members"] == [marked_member(pid, old, task_marker)]
     monkeypatch.setattr(ps, "census", lambda markers=(): row(new, install))  # A exited; B reused its pid
+    monkeypatch.setattr(ps, "shows_marker", lambda pid, names: names == {install})
     if failure == "unreadable":
         result, reason = _pl.SIGNAL_SENT, ps.UNVERIFIED_IDENTITY
     else:
@@ -797,7 +802,7 @@ def test_a_stale_known_birth_confirmed_gone_never_retires_the_record_owing_the_c
     assert panic["task_known"] == 1 and panic["captured_gone"] == [pid] and panic["ended"] == []
     assert panic["unverified"] == [{"pid": pid, "birth": new, "reason": reason}], "B's own evidence survives A's resolution"
     assert panic["settled"] is False and panic["pending_retired"] is False and pending.exists()
-    assert json.loads(pending.read_text(encoding="utf-8"))["known_members"] == [{"pid": pid, "birth": new}]
+    assert json.loads(pending.read_text(encoding="utf-8"))["known_members"] == [marked_member(pid, new, install)]
     monkeypatch.setattr(ps, "read_identities", lambda pids: {int(p): ps._Identity(ps.IDENTITY_ALIVE, new, int(p)) for p in pids})
     monkeypatch.setattr(_pl, "deliver_signal", lambda p, *, graceful: signals.append(p) or _pl.SIGNAL_SENT)
     completed = ps.complete_pending_panic_sweep(tmp_path, exclude={os.getpid(), 1})

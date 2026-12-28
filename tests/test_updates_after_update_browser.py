@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from tests import test_room_work_browser as rw
+from tests._shell_navigation import close_place, open_nav
 from tests.test_dark_voice_material_contrast_browser import COMPOSITE
 from tests.ui_chat_viewport_smoke import wait_drawer_closed
 
@@ -260,7 +261,7 @@ def test_failed_status_read_keeps_last_attempt_and_recovery_check(updates_ui):
     expect(restore).to_be_hidden()
     expect(page.locator("#updates-attempt-time")).to_contain_text("last known")
     restore.dispatch_event("click")
-    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(page.locator('[role="dialog"]:not(#place-window):visible')).to_have_count(0)
 
     current.update(fail_status=False, status=status(None, {}))
     refresh(page, transport, reads)
@@ -508,20 +509,18 @@ def test_samples_wait_for_their_attempt_and_never_join_another(updates_ui):
 
 
 def drawer(page, width, opened):
-    """A phone keeps the notice in the navigation drawer: open it to reach the notice, close it to read the panel.
-    On a section's page Back leads the header, and Ouroboros's picture, the drawer's door, leads it only at the
-    section's list (docs/DESIGN.md "The drawer"): so the helper goes Back to the Dashboard's list and opens the drawer
-    from its picture, and once the drawer closes, the Updates row (still the chosen one) brings the page back."""
-    if width >= 980:
-        return
+    """The notice stands in the sidebar, which an open place lies over: the Dashboard is closed by its × to reach it, on a
+    phone the drawer is opened too; and opened again it comes back on Updates."""
     if opened:
-        page.click("#page-dashboard [data-shell-back]")
-        page.locator("[data-mobile-nav-toggle]:visible").first.click()
-        page.wait_for_function("document.getElementById('content').inert === true")
+        close_place(page)
+        if width < 980:
+            page.locator("[data-mobile-nav-toggle]:visible").first.click()
+            page.wait_for_function("document.getElementById('content').inert === true")
     else:
-        page.keyboard.press("Escape")
-        wait_drawer_closed(page)
-        page.click('[data-dashboard-tab="updates"]')
+        if width < 980:
+            page.keyboard.press("Escape")
+            wait_drawer_closed(page)
+        open_nav(page, "dashboard")
         page.wait_for_selector("#dashboard-panel-updates", state="visible")
     page.evaluate("() => Promise.all(document.getAnimations().filter(a => a.effect?.getTiming().iterations !== Infinity)"
                   ".map(a => a.finished.catch(() => {})))")

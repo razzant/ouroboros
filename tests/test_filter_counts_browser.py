@@ -234,8 +234,8 @@ def test_a_tap_just_past_a_filter_toward_the_next_line_chooses_that_filter(ui, s
         expect(page.locator(AGENT_CHIPS)).to_have_count(4)
         _tap_across(page, AGENT_CHIPS, f"filter-wrap-agents-{engine}-320x640")
         return
-    page, _chips = _installed(ui, 1133, 744, touch=True, browse=True)
-    _tap_across(page, CHIPS, f"filter-wrap-installed-{engine}-1133x744")
+    page, _chips = _installed(ui, 800, 744, touch=True, browse=True)
+    _tap_across(page, CHIPS, f"filter-wrap-installed-{engine}-800x744")
     page.locator(f'{EXTENSIONS} [data-extensions-open="browse"]').click()
     page.locator(f'{EXTENSIONS} .marketplace-card[data-item="ouroboros/weather"]').wait_for()
     _tap_across(page, BROWSE_CHIPS, f"filter-wrap-browse-{engine}-1133x744")
@@ -393,7 +393,7 @@ def test_the_last_installed_filter_stays_in_reach_above_the_keyboard(ui, visible
     # Position the result, then send a real tap only if its summary owns the point in the same visible band.
     result = details.locator("summary").evaluate("""summary => {
         const list = summary.closest('.skills-scroll');
-        const room = summary.closest('#content');
+        const room = summary.closest('.place-window');
         summary.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
         const {left, width, top, height} = summary.getBoundingClientRect();
         const x = left + width / 2, y = top + height / 2;
@@ -407,13 +407,14 @@ def test_the_last_installed_filter_stays_in_reach_above_the_keyboard(ui, visible
     }""")
     x, y = result["point"]
     assert result["layoutHeight"] == layout_height and result["visible"] == visible and result["scrollY"] == 0, result
-    assert result["roomHeight"] == visible, ("the room uses the short height before the tap", result)
+    # The window of the place, with the air a low app leaves around it (style.css --place-air).
+    assert visible * 0.8 < result["roomHeight"] <= visible, ("the room uses the short height before the tap", result)
     assert result["overflow"] in {"auto", "scroll"} and result["listHeight"] >= 44 and result["listOffset"] > 0, result
     assert 0 < x < width and 0 < y < visible and result["hit"], ("the filtered result is in reach", result)
     page.touchscreen.tap(x, y)
     expect(details).to_have_js_property("open", True)
     tap_height = page.evaluate("() => window.__detailsTapRoomHeight")
-    assert tap_height == visible, ("the room still uses the short height at the Details click", tap_height, result)
+    assert tap_height == result["roomHeight"], ("the room still uses the short height at the Details click", tap_height, result)
     shot(page, f"filter-reach-installed-{ui['engine']}-{width}x{layout_height}-visible{visible}",
          {"x": 0, "y": 0, "width": width, "height": visible})
     page.close()

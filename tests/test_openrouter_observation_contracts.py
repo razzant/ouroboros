@@ -192,6 +192,7 @@ def test_a_cut_stream_stays_unresolved_however_it_was_priced(isolated, monkeypat
 
     seen = observe_route(isolated, monkeypatch, "openrouter::vendor/test-stream")
     assert (seen["calls"], seen["accepted_calls"], seen["failed_calls"], seen["unresolved_calls"]) == (4, 0, 2, 2)
+    assert (seen["unresolved_causes"]["connection_lost"], seen["unresolved_causes"]["unknown"]) == (1, 1)
     assert seen["settled_calls"] == 4 and seen["cost"] == pytest.approx(0.8)  # 3 x $0.25 in the stream, $0.05 later
     # the ledger fact behind it: only the rejected body ended whole; the provider's error carries its own status
     assert [ledger[name]["physical_failure"]["stream_rejected"] for name in wires] == [False, False, True, False]

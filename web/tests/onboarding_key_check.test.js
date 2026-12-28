@@ -1,6 +1,6 @@
 // What setup asks a provider about a key typed into it, when, and what the answer holds up (onboarding_key_check.js).
-// The fields are the setup contract's own, drawn by the module; the wizard's half (Continue, the badges, Summary) is in
-// onboarding_wizard_render.test.js, the real page over the real server in tests/test_onboarding_connections_browser.py.
+// The fields are the setup contract's own, drawn by the module; the key face of setup is in
+// onboarding_signin.test.js, the real page over the real server in tests/test_onboarding_connections_browser.py.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -20,14 +20,14 @@ const settle = async () => { for (let i = 0; i < 10; i += 1) await new Promise((
 /** The form of the Accounts step over the contract's fields. `saved`: what the install holds, by settings key; `answer`: what
  *  the provider test answers (a function of the request; one that returns a promise is held by the test; null leaves the
  *  page's own client); `elsewhere`: the kinds whose key goes to an address of the install's own. */
-function form(t, { saved = {}, answer = () => ({ ok: true }), elsewhere } = {}) {
+function form(t, { saved = {}, answer = () => ({ ok: true }), elsewhere, moved } = {}) {
     const dom = installCardDom();
     t.after(() => dom.restore());
     const root = dom.doc.createElement('div');
     dom.doc.body.append(root);
     const draft = { ...Object.fromEntries(FIELDS.map(({ settingKey }) => [settingKey, ''])), ...saved };
     const sent = [], pressed = [];
-    const checks = createKeyChecks({ root, providerFields: FIELDS, saved, draft: () => ({ ...draft }), changed: () => checks.paint(), elsewhere,
+    const checks = createKeyChecks({ root, providerFields: FIELDS, saved, draft: () => ({ ...draft }), changed: () => checks.paint(), elsewhere, moved,
         ...(answer && { test: async (body) => { sent.push(body); return answer(body); } }) });
     const draw = () => { root.innerHTML = FIELDS.map((field) => providerFieldHtml(field, { value: draft[field.settingKey] })).join(''); checks.paint(); };
     const input = (id) => root.querySelector(`[id="${id}"]`);
@@ -283,14 +283,14 @@ test('OpenAI\'s API chosen under the key asks again through it', async (t) => {
         { OPENAI_API_KEY: 'sk-fixture', OPENAI_API_SURFACE: 'chat_completions' }]);
 });
 
-test('a key the install sends to an address of its own is not tried unasked, and counts as entered', async (t) => {
+test('a key the install sends to an address of its own is not tried unasked, and nobody says that it works', async (t) => {
     const page = form(t, { elsewhere: ['openai', 'cloudru'], answer: () => no('Invalid key') });
     for (const [id, kind] of [['openai-key', 'openai'], ['cloudru-key', 'cloudru']]) {
         page.paste(id, 'fixture-key');
         page.leave(id);
         await settle();
         assert.deepEqual([page.sent, page.said(id), page.checks.refusal(), page.press()], [[], 'hidden', '', false], id);
-        assert.equal(page.checks.stands(kind), true);
+        assert.deepEqual(page.checks.about(kind), { state: '', text: '', silent: true }, 'nobody has said that it works');
     }
     page.paste('openrouter-key', KEY);
     assert.equal(page.sent.length, 1, 'the others are');
@@ -345,17 +345,16 @@ test('a press that waited and was refused leaves the person on that key, unless 
     assert.equal(page.doc.activeElement.id, 'deepseek-key', 'nobody is taken out of another field');
 });
 
-test('"Configured" stands for a key that answered or was saved, and Summary says what the others heard', async (t) => {
+test('"Key works" stands for a key that answered, and Review says what the others heard', async (t) => {
     const answers = { openrouter: { ok: true }, anthropic: no('No credits') };
     const page = form(t, { saved: { DEEPSEEK_API_KEY: MASK }, answer: ({ provider_id: id }) => answers[id] });
-    const { stands, said } = page.checks;
+    const { about, said } = page.checks, known = (kind) => about(kind)?.state ?? 'saved';
     for (const id of ['openrouter-key', 'anthropic-key', 'zai-key']) page.type(id, `${id}-fixture`);
-    assert.deepEqual(['openrouter', 'anthropic', 'deepseek'].map(stands), [false, false, true]);
+    assert.deepEqual(['openrouter', 'anthropic', 'deepseek'].map(known), ['', '', 'saved']);
     page.leave('openrouter-key');
     page.leave('anthropic-key');
     await settle();
-    assert.deepEqual(['openrouter', 'anthropic', 'zai', 'deepseek', 'openai-compatible', 'openai@work'].map(stands), [true, false, false, true, true, true],
-        'a server and a named key have a Test of their own and count as entered');
+    assert.deepEqual(['openrouter', 'anthropic', 'zai', 'deepseek'].map(known), ['works', 'unknown', '', 'saved'], 'a saved key is not asked about');
     assert.deepEqual(['openrouterKey', 'anthropicKey', 'zaiKey', 'deepseekKey', 'openaiKey'].map(said), ['', 'This key has no credits', 'not checked', '', '']);
 });
 
@@ -392,11 +391,30 @@ test('the sentences are asked for with the provider as a value, and none of its 
     const lines = [];
     for (const reason of ['Invalid key', 'Could not reach provider', 'No credits']) {
         const page = form(t, { answer: () => no(reason) });
-        page.paste('deepseek-key', KEY);
+        page.paste('deepseek-key', 'sk-fixture');
         await settle();
         lines.push(page.said('deepseek-key')[0]);
     }
     assert.deepEqual(lines, ['DeepSeek rejected this key. Copy it again or clear it.', 'Could not reach DeepSeek', 'This key has no credits']);
     const { asked } = overlaid(() => lines.map((words) => `<span>${words}</span>`).join(''));
     assert.deepEqual(asked, ['{provider} rejected this key. Copy it again or clear it.', 'Could not reach {provider}', 'This key has no credits']);
+});
+
+test('a key that begins as one other provider\'s example does is asked about nowhere until its owner says whose it is', async (t) => {
+    const moves = [], page = form(t, { moved: (...move) => moves.push(move) }), sentTo = () => page.sent.map((body) => body.provider_id);
+    page.paste('openai-key', 'sk-ant-fixture');
+    await settle();
+    assert.equal(page.said('openai-key')[0], 'This looks like an Anthropic key');
+    assert.deepEqual([sentTo(), page.checks.refusal(), page.checks.holds(() => {})], [[], 'Say whose key this is first.', false]);
+    page.line('openai-key').querySelector('[data-key-use]').click();
+    await settle();
+    assert.deepEqual([moves, sentTo()], [[['openai', 'anthropic', 'sk-ant-fixture']], []], 'the page moves it, once');
+    page.line('openai-key').querySelector('[data-key-keep]').click();
+    await settle();
+    assert.deepEqual([sentTo(), page.checks.refusal(), page.said('openai-key')[0]], [['openai'], '', 'Works']);
+    // `sk-` begins the keys of two providers: nothing is guessed from it, and a key of its own provider is none of another's.
+    page.paste('anthropic-key', 'sk-fixture');
+    page.paste('openrouter-key', KEY);
+    await settle();
+    assert.deepEqual(sentTo().slice(1), ['anthropic', 'openrouter']);
 });

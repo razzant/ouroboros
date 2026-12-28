@@ -357,7 +357,28 @@ def _running_folder(item: Any, roots: set[str]) -> str:
     return recorded_folder(task) if tree and tree in roots and not _reads_only(task) else ""
 
 
-def lane_holders(running: Iterable[Any], pending: Iterable[Any], *, reacquire: bool = True) -> Dict[tuple, Set[str]]:
+def _hold_writer(holders: Dict[tuple, Set[str]], item: Any, folder: str) -> None:
+    tree = _tree(item)
+    for lane in _lanes(item, folder):
+        holders.setdefault(lane, set()).add(tree)
+        holders.setdefault(lane + ("acting",), set()).add(tree)
+
+
+def add_chosen_root(holders: Dict[tuple, Set[str]], task: dict, rebuild_on: set[str]) -> bool:
+    """Extend this Q hold's projection after a leasable root was chosen. Its folder was free under every
+    alias, so no queued tree loses its turn. A writing child or a tree with other claims needs a fresh projection."""
+    if _reads_only(task):
+        return True  # neither holds a folder nor makes a sleeping tree a writer
+    tree = _tree(task)
+    if not _is_lane_occupant(task) or tree in rebuild_on:
+        return False
+    _hold_writer(holders, task, lane_folder(task))
+    rebuild_on.add(tree)
+    return True
+
+
+def lane_holders(running: Iterable[Any], pending: Iterable[Any], *, reacquire: bool = True,
+                 rebuild_on: set[str] | None = None) -> Dict[tuple, Set[str]]:
     """The trees (root ids) holding each folder's lane and its spelling or file ID aliases (``_lanes``); the
     caller holds the queue lock.
     Running roots and their in-place writers hold their actual folders. The separate ``"acting"`` key names
@@ -369,7 +390,8 @@ def lane_holders(running: Iterable[Any], pending: Iterable[Any], *, reacquire: b
     helpers write in place into each other's folders wait for each other until a wake, a Stop or a Resume of one of
     them (disclosed: reserving helpers' folders as well cost parked writers their wake sources). A read-only helper
     neither keeps nor takes back its tree's lane. ``reacquire=False`` reports only current holders; native waits can
-    find a live tree's held path without resolving aliases for the rest of the queue."""
+    find a live tree's held path without resolving aliases for the rest of the queue. For ``add_chosen_root``,
+    fill ``rebuild_on`` with trees whose selection can also affect a sleeper, a live writer or a moved turn."""
     running, pending = list(running or ()), [task for task in pending or () if isinstance(task, dict)]
     holders: Dict[tuple, Set[str]] = {}
     sleepers = _sleepers(pending)
@@ -377,14 +399,14 @@ def lane_holders(running: Iterable[Any], pending: Iterable[Any], *, reacquire: b
     moved = {_tree(item) for item in (*running, *pending) if moved_turn_room(item)}
     for item in running:
         folder, room = _running_folder(item, roots), moved_turn_room(item) if _at_work(item) else ""
-        for lane in _lanes(item, folder):
-            holders.setdefault(lane, set()).add(_tree(item))
-            holders.setdefault(lane + ("acting",), set()).add(_tree(item))
+        _hold_writer(holders, item, folder)
         for lane in _lanes(item, room):  # never ``"acting"``: the trees already there go on
             holders.setdefault(lane, set()).add(_tree(item))
         for lane in _lanes(item, room or folder) if _tree(item) in moved and _at_work(item) else ():
             holders.setdefault(lane + ("moved",), set()).add(_tree(item))
     acting = {_tree(item) for item in running if not _reads_only(item)}
+    if rebuild_on is not None:
+        rebuild_on.update(roots, acting, moved)
     queued, returning = {}, []  # returning: queued-only trees, in order
     for task in pending if sleepers and reacquire else ():
         if not _reads_only(task):
@@ -528,6 +550,7 @@ def mark_task_project(running: Any, pending: Any, tid: Any, pid: Any, *, authori
 
 
 __all__ = [
+    "add_chosen_root",
     "candidate_is_leasable",
     "folder_projects",
     "folder_spellings",

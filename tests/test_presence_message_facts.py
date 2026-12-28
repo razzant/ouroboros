@@ -198,6 +198,21 @@ def test_forwards_replies_albums_links_and_content_without_words_are_facts_besid
     assert frame.count(text) == 1
 
 
+@pytest.mark.parametrize("key", ["entities", "caption_entities"])
+def test_links_keep_the_address_but_quote_only_complete_utf16_spans(focus, key):
+    text = "A📦Б"  # UTF-16 boundaries at 0, 1, 3 and 4.
+    invalid = [(0, -1), (-1, 1), (1, 0), (3, 2), (5, 1), (0, 2), (2, 2), (False, 1), (3, True)]
+    links = [{"type": "text_link", "offset": start, "length": length, "url": f"https://example.org/{i}"}
+             for i, (start, length) in enumerate(invalid)]
+    links.append({"type": "text_link", "offset": 1, "length": 3, "url": "https://example.org/valid"})
+
+    _task, frame = _frame(focus, {key: links}, text=text)
+    assert _section(frame) == text
+    expected = [f'- Link (text unknown due to invalid UTF-16 range): "https://example.org/{i}".'
+                for i in range(len(invalid))]
+    assert _reported(frame).splitlines() == [HEADING, *expected, '- Link behind "📦Б": "https://example.org/valid".']
+
+
 @pytest.mark.parametrize("length", [4000, 4001])
 def test_a_description_renders_whole_up_to_4000_characters_and_shows_any_cut(focus, length):
     description = "d" * length

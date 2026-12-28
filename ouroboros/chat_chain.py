@@ -20,6 +20,7 @@ import re
 import threading
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager, suppress
 from contextvars import copy_context
 from functools import cache
 from itertools import islice, pairwise
@@ -46,7 +47,7 @@ _LINEAGE_FIELDS = ("task_id", "parent_task_id", "root_task_id")
 _PROBES = 200  # candidates one read takes (``dialogue_store.iter_probes``' batch)
 _STAMP_PAGE = 1600  # the most stamps one ordered read takes, doubled up from ``_PROBES``: a lease like the store's 500 bodies
 _WINDOW = 1 << 20  # coordinates of a ``whole_stream`` window: a row spans the bytes of its line as it was appended
-_AHEAD = 4  # windows read at once: outside memory a lone reader waits for one disk page after another
+_AHEAD = 4  # windows or pages read at once: outside memory a lone reader waits for one disk page after another
 _WINDOW_PAGE = 2000  # the most rows of a window decoded at once: short lines fill one with hundreds of thousands
 _STAMPS = ("SELECT json_group_array(json_array(seq, ts)) FROM dialogue WHERE stream=? AND seq IN "
            "(SELECT value FROM json_each(?))")
@@ -56,6 +57,8 @@ _AT_SLOTS = ("SELECT json_group_array(json_array(asked.key, d.seq)) FROM json_ea
 _ORDERED_STAMPS = ("SELECT json_group_array(json_array(seq, ts, chat_id)) FROM (SELECT seq, ts, chat_id FROM dialogue "
                    "WHERE stream=? AND seq>=? AND seq<? ORDER BY seq LIMIT ?)")
 _PAGE_END = "SELECT seq FROM dialogue WHERE stream='chat' AND seq>=? AND seq<? ORDER BY seq LIMIT 1 OFFSET ?"
+_TOUCHED = ("SELECT sum(length(CAST(body AS BLOB))) FROM dialogue "  # a body read whole, its size alone given back
+            "WHERE stream=? AND seq IN (SELECT value FROM json_each(?))")
 
 
 def retain_memory_source(context: Any, source_id: str, data: bytes, extension: str = "md") -> Dict[str, Any]:
@@ -395,8 +398,45 @@ def read_by_address(root: Any, addresses: Iterable[Any], *, stream: str = "chat"
                 found = conn.execute(_AT_SLOTS, (json.dumps([slot for slot, *_named in slots]), stream)).fetchone()[0]
                 for index, seq in json.loads(found):
                     at.setdefault(seq, []).append(slots[index][1:])
-            pages = ds._pages_at(conn, stream, sorted(at))
+            seqs = sorted(at)
+            with _fetched_ahead(root, conn, stream, seqs):
+                pages = ds._pages_at(conn, stream, seqs, _ADDRESS_PAGE)
     return _answers(root, stream, wanted, at, pages)
+
+
+@contextmanager
+def _fetched_ahead(root: Any, conn: Any, stream: str, seqs: list) -> Iterator[None]:
+    """While the caller reads the rows at ``seqs`` in order in ``conn``'s read, ``_AHEAD`` threads read the pages past
+    its first one and throw them away, so it finds them in the system's memory. Nothing they read or fail at reaches the
+    caller: its own read answers, and never waits for the store on their account. They run beside it, not before it, as a
+    machine short of memory drops a page it does not need yet. Where all of it is in memory already they cost it time.
+    None for a few pages, nor for a store without WAL, where a commit waits for every read under way.
+
+    Plain threads and not a pool: ``submit`` takes a lock that a fork may hold while it waits for the caller's read."""
+    later = iter(range(_ADDRESS_PAGE, len(seqs), _ADDRESS_PAGE))  # shared: each thread takes the next page
+    over, threads = threading.Event(), []
+
+    def fetch() -> None:
+        for start in later:
+            if over.is_set():
+                return
+            with suppress(Exception), ds.transaction(root, write=False, existing_only=True, wait_sec=0) as own:
+                own.execute(_TOUCHED, (stream, json.dumps(seqs[start:start + _ADDRESS_PAGE]))).fetchone()
+
+    try:
+        if len(seqs) > _AHEAD * _ADDRESS_PAGE and conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+            with suppress(RuntimeError):  # the system starts no more threads
+                for _ in range(_AHEAD):
+                    thread = threading.Thread(target=fetch, name="chat-ahead", daemon=True)
+                    thread.start()
+                    threads.append(thread)
+            if len(threads) < _AHEAD:
+                over.set()  # it gets the started ones back
+        yield
+    finally:
+        over.set()
+        for thread in threads:
+            thread.join()
 
 
 def _answers(root: Any, stream: str, wanted: Dict[str, list], at: Dict[int, list],

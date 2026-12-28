@@ -65,7 +65,7 @@ def test_activity_assigns_future_runs_only_after_separate_confirmation(direct_se
             row.get_by_role("button", name="Enable", exact=True).click()
             expect(row).to_contain_text("until Consciousness is on")
             take.click()
-            dialog = page.get_by_role("dialog")
+            dialog = page.locator('[role="dialog"]:not(#place-window):visible')
             expect(dialog).to_contain_text(f'Future runs of “{demo["name"]}” become your assignment.')
             expect(dialog).to_contain_text("no longer wait for Consciousness to be on or use its autonomy setting and daily allowance")
             expect(dialog).to_contain_text("Other holds, saved work limits and runs already admitted stay as they are.")

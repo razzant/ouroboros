@@ -12,7 +12,7 @@ In the desktop app `launcher.py` is the outer program: it shows the window, star
 
 **One server for one data folder,** because two would write to the same data. Every server holds `state/server.lock` for life. Holding it counts, not the file, which must not be deleted. A second server refuses: "another Ouroboros server serves this data directory". If the launcher cannot confirm the end of the server named in `state/server_process.json`, it starts none: look at that process before you delete the record.
 
-**Processes I start** are recorded in `state/process_ledger.jsonl`, except ordinary commands, which have records of their own. After a crash the next server ends those in the ledger whose owner is gone, but only where it can prove which process it is (§9 "Process custody").
+**Processes I start** enter `state/process_ledger.jsonl`, ordinary commands their own records. After a crash the next server ends orphaned ledger entries only by proven identity. Signal observations reuse the measured tree (§9).
 
 **Starting at sign-in** is my human's choice (§3.2) and is kept only in the system's own entry. Such a start lifts neither a Panic nor a saved Pause. The system is not told to restart me, because the launcher does that, and a second owner of restarts would undo a Quit. While work runs, the server asks the computer not to fall asleep; a closed lid still does it (§5.1 "Keeping the computer awake").
 
@@ -30,7 +30,7 @@ Code: `android/install.py`, `android/host/build.py`, `android/provision/runtime.
 
 **Locks.** Temporary locks expire by age or owner death. A Windows reader can prevent deletion. Early recovery while the owner lives needs its completed stamp and a fresh `LockFileEx` or `flock` on that file. Without kernel locks, only one process can create the name but the kernel does not protect the hold. Callers may refuse these name-only locks; the server must for its data folder. Never proceed on refusal or loss of a hold.
 
-**Processes.** Their numbers are reused, so a process is known by its birth, the time it was started. One whose identity cannot be settled is spared: its row stays, and nothing signals it. The few paths that still signal without this proof are defects, not examples (§9 "Process custody"). A command's result comes back when the command ends, even if some of its processes still run, unless one of them holds its output open; the host sees to their end later, for example when the task finishes, but on Windows it can stay unknown.
+**Processes.** Numbers are reused. Hold the process from launch or verify its birth, the time it started (§9 "Process custody"). A command's result comes back when it ends unless a descendant holds its output open. The host checks later for processes left running, for example at task end. On Windows their fate can stay unknown.
 
 Code: `platform_layer.py`, `platform_lock_stamp.py`, `process_identity.py`, `tools/shell_process.py`, `node_runtime.py` (the pinned Node).
 
@@ -185,7 +185,7 @@ A setting can name another folder (§7.1). The tree helps to find things and giv
  ├── uploads/ ← my human's files
  └── opened_files/ ← opened copies, with my human's edits
 ├── projects/ ← new projects I created; kept
-├── subagent_worktrees/ ← copies of helpers, body candidates; perhaps with unsaved work
+├── subagent_worktrees/ ← copies of helpers, body candidates; perhaps with unsaved work; on macOS the ready copies they are cloned from
 ├── Deliverables/ ← new files for my human; kept
 └── ouroboros.pid ← lock of the launcher
 ```

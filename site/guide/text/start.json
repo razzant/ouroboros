@@ -7,8 +7,8 @@
   ],
   "min": 5,
   "what": [
-    "Установка Ouroboros занимает около пяти минут. Сначала вы ставите программу на macOS, Windows или Linux. Затем мастер за семь шагов подключает языковую модель, задаёт уровень доступа и лимиты расходов.",
-    "Installing Ouroboros takes about five minutes. First you install the app on macOS, Windows or Linux. Then a seven-step setup wizard connects a language model and sets the access level and spending limits."
+    "Установка Ouroboros занимает около пяти минут. Сначала вы ставите программу на macOS, Windows или Linux. Затем мастер за четыре шага подключает модель, навыки и Telegram и показывает лимиты.",
+    "Installing Ouroboros takes about five minutes. First you install the app on macOS, Windows or Linux. Then a four-step setup wizard connects a model, skills and Telegram and shows the limits."
   ],
   "need": [
     [
@@ -16,8 +16,8 @@
       "macOS 12+ on Apple silicon, Windows x64 or Linux x86_64."
     ],
     [
-      "Аккаунт ChatGPT с доступом к Codex, API-ключ (например, OpenRouter или OpenAI) или файл локальной модели GGUF.",
-      "A ChatGPT account with Codex access, an API key (for example from OpenRouter or OpenAI) or a local GGUF model file."
+      "Подписка ChatGPT, API-ключ (например, OpenRouter или OpenAI) или место на диске для локальной модели.",
+      "A ChatGPT plan, an API key (for example from OpenRouter or OpenAI) or disk space for a local model."
     ]
   ],
   "when": [
@@ -72,62 +72,55 @@
     {
       "t": ["Скачайте и установите программу", "Download and install the app"],
       "p": [
-        "Скачайте установщик для вашей системы и поставьте программу по таблице выше. После первого запуска откроется мастер настройки из семи шагов.",
-        "Download the installer for your system and install Ouroboros using the table above. Opening the app launches a seven-step setup wizard."
+        "Скачайте установщик для вашей системы и поставьте программу по таблице выше. После первого запуска откроется мастер настройки из четырёх шагов.",
+        "Download the installer for your system and install Ouroboros using the table above. Opening the app launches a four-step setup wizard."
       ]
     },
     {
-      "t": ["Подключите аккаунт или ключ", "Connect an account or key"],
+      "t": ["Войдите в аккаунт", "Sign in"],
       "p": [
-        "На шаге `Accounts` проще всего войти в Codex (аккаунт ChatGPT с Codex). Без подписки откройте `API keys and local models`, вставьте API-ключ с сайта OpenRouter или OpenAI и нажмите `Continue`.",
-        "On `Accounts`, the easiest option is signing in to Codex (a ChatGPT account with Codex). Without a subscription, open `API keys and local models`, paste an API key from OpenRouter or OpenAI and click `Continue`."
+        "Нажмите `Continue with ChatGPT` и войдите на открывшейся странице: одной подписки достаточно. Без подписки нажмите `API key` и вставьте ключ OpenRouter или OpenAI. Когда появится `You’re in.`, нажмите `Continue`.",
+        "Click `Continue with ChatGPT` and sign in on the page that opens: one plan is enough. Without a plan, click `API key` and paste a key from OpenRouter or OpenAI. When you see `You’re in.`, click `Continue`."
       ]
     },
     {
-      "t": ["Проверьте основную модель", "Check the main model"],
+      "t": ["Выберите навыки и подключите Telegram", "Pick skills and connect Telegram"],
       "p": [
-        "На шаге `Models` проверьте поле `Main Model`: эта модель отвечает в чате. Остальные роли заполняются автоматически, можно сразу нажать `Continue`.",
-        "On `Models`, check `Main Model`, which answers in chat. The remaining roles are filled in automatically, so click `Continue`."
+        "На шаге `Skills` уже отмечены базовые навыки: снимите лишние. Чтобы писать Ouroboros с телефона, нажмите `Connect` в карточке `Phone via Telegram`. Подробности в уроке [[phone|«Ouroboros в телефоне»]].",
+        "On `Skills`, starter skills are already checked: untick what you do not need. To write to Ouroboros from your phone, click `Connect` on `Phone via Telegram`. [[phone|Ouroboros on your phone]] has the details."
       ]
     },
     {
-      "t": ["Выберите уровень доступа", "Choose the access level"],
+      "t": ["Посмотрите доступ и лимиты", "Look over access and limits"],
       "p": [
-        "На шаге `Access` (уровень доступа) заранее выбран `Advanced`. Подробнее об уровнях написано в уроке [[access|«Права доступа и проверки»]]. Выбор можно поменять позже в настройках, а пока нажмите `Continue`.",
-        "On `Access`, `Advanced` is preselected. Each level is explained in [[access|Access and safety checks]]. You can change this later in settings, so click `Continue`."
+        "На шаге `Limits` всё уже выбрано: доступ `Advanced`, фоновая работа `Consciousness` включена, для API-ключей стоит потолок $200 в месяц. Это ограничение, а не списание. Об уровнях доступа рассказано в уроке [[access|«Права доступа и проверки»]].",
+        "On `Limits`, everything is set: `Advanced` access, `Consciousness` on for background work and a cap of $200 a month for API keys. It is a cap, not a charge. The levels are explained in [[access|Access and safety checks]]."
       ]
     },
     {
-      "t": ["Настройте фоновую работу и навыки", "Set Consciousness and skills"],
+      "t": ["Проверьте выбор и запустите", "Check your choices and start"],
       "p": [
-        "На шаге `Consciousness` (фоновая работа) заранее выбрано `Also on its own`. На шаге `Skills` отмечены базовые навыки и есть карточка Telegram: оставьте нужное и идите дальше.",
-        "On `Consciousness`, `Also on its own` is preselected for background work. On `Skills`, starter skills are checked and the Telegram card appears here. Keep what you need and go on."
-      ]
-    },
-    {
-      "t": ["Проверьте лимиты и запустите", "Review limits and launch"],
-      "p": [
-        "На шаге `Limits` для API-ключей заданы потолки ($200 всего и $50 на задачу): это ограничение, а не списание, а подписки не учитываются. На `Review` можно выбрать язык интерфейса и нажать `Start Ouroboros`.",
-        "On `Limits`, defaults are $200 total and $50 per task: these are API spending caps, not charges, and subscriptions do not count. On `Review`, pick your display language and click `Start Ouroboros`."
+        "На шаге `Review` каждая строка меняется кнопкой `Change`. Язык интерфейса выбирается в правом верхнем углу и включится после запуска. Нажмите `Start Ouroboros`: откроется чат, и Ouroboros напишет первым.",
+        "On `Review`, every line has a `Change` button. The display language is in the top right corner and takes effect after the start. Click `Start Ouroboros`: the chat opens and Ouroboros writes first."
       ]
     },
     {
       "t": ["Подключите свою модель", "Use your own model"],
       "p": [
-        "Этот шаг необязателен. На `Accounts` откройте `API keys and local models`: свой сервер моделей задаётся в `Custom OpenAI-compatible servers`, а локальный файл GGUF — в `Local model settings`.",
-        "This step is optional. On `Accounts`, open `API keys and local models`: add a custom model server under `Custom OpenAI-compatible servers` or a GGUF file under `Local model settings`."
+        "Этот шаг необязателен. На первом шаге нажмите `Local model`: мастер скачает и запустит модель на вашем компьютере. Если у вас уже есть сервер моделей, выберите `I already run a model server` и введите адрес и имя модели.",
+        "This step is optional. On the first step, click `Local model`: the wizard downloads a model and runs it on your computer. If you already have a model server, choose `I already run a model server` and enter its address and the model’s name."
       ],
       "extra": true
     }
   ],
   "know": [
     [
-      "Подписки Claude Code, Cursor и Antigravity помечены в мастере `Agents`: при первом запуске они подходят для субагентов, но не для `Main Model`.",
-      "Claude Code, Cursor and Antigravity subscriptions are marked `Agents` in the wizard: at first launch they work for subagents, but not for `Main Model`."
+      "Подписки Claude Code, Cursor и Antigravity при первом запуске подходят для субагентов, но сам Ouroboros на них не думает. Их можно добавить на том же шаге после входа.",
+      "At first launch, Claude Code, Cursor and Antigravity plans work for subagents, but Ouroboros does not think with them. You can add them on the same step after signing in."
     ],
     [
-      "Если фоновая работа `Consciousness` включена в мастере, по умолчанию действуют потолок $15 за последние 24 часа по API-ключам и ограничение не больше двух своих задач одновременно.",
-      "When turned on in setup, `Consciousness` defaults to a $15 limit per rolling 24 hours for API calls and up to two own tasks at once."
+      "Если вы платите по API-ключу, фоновая работа `Consciousness` тратит не больше $15 за последние 24 часа и держит не больше двух своих задач одновременно. Сумму можно поменять на шаге `Limits`.",
+      "When you pay by API key, `Consciousness` spends up to $15 per rolling 24 hours and runs up to two of its own tasks at once. You can change the sum on `Limits`."
     ],
     [
       "Не запускайте программу из открытого образа DMG на macOS и из нераспакованного архива ZIP на Windows.",
@@ -136,6 +129,10 @@
     [
       "Данные и память хранятся в папке `~/Ouroboros`, поэтому переустановка программы их не удаляет.",
       "Your data and memory live in `~/Ouroboros`, so reinstalling the app does not delete them."
+    ],
+    [
+      "Модели по ролям, лимит на одну задачу и список субагентов задаются после запуска в `Settings`.",
+      "Models by role, the limit for one task and the list of subagents are set in `Settings` after the start."
     ]
   ],
   "fix": [
@@ -147,10 +144,13 @@
       ]
     },
     {
-      "q": ["Кнопка `Continue` на шаге `Accounts` не нажимается", "`Continue` on `Accounts` stays disabled"],
+      "q": [
+        "Мастер не пускает дальше первого шага",
+        "Setup does not go past the first step"
+      ],
       "a": [
-        "При первом запуске Claude Code и Cursor подходят только для субагентов и проверок. Для старта войдите в Codex или добавьте API-ключ в `API keys and local models`.",
-        "At first launch, Claude Code and Cursor work only for subagents and reviews. To continue, sign in to Codex or add an API key under `API keys and local models`."
+        "Сначала Ouroboros должен получить модель. Войдите через `Continue with ChatGPT`, вставьте API-ключ или скачайте локальную модель: одной подписки Claude Code или Cursor для этого мало.",
+        "Ouroboros needs a model first. Use `Continue with ChatGPT`, paste an API key or get a local model: a Claude Code or Cursor plan alone is not enough for this."
       ]
     },
     {
@@ -159,8 +159,8 @@
         "`Start Ouroboros` fails or does not finish"
       ],
       "a": [
-        "Если программа пишет, что результат сохранения неизвестен, нажмите `Check status`. Если не удалось подобрать субагентов, нажмите `Skip agent defaults` на шаге `Review` и настройте их позже.",
-        "If the save result is unknown, click `Check status`. If default subagents could not be set up, click `Skip agent defaults` on `Review` and configure them later."
+        "Если программа пишет, что результат сохранения неизвестен, нажмите `Check status`. Если какая-то подписка не дала субагентов, шаг `Review` назовёт её: попробуйте ещё раз или продолжайте без неё, добавить её можно позже.",
+        "If the save result is unknown, click `Check status`. If a plan gave no subagents, `Review` names it: try again or go on without it and add it later."
       ]
     }
   ],

@@ -140,7 +140,7 @@ def _show(page, width, height, scheme):
 
 def _dialog_fits(page, label):
     """The open dialog lies inside the window, and none of its words is cut by its own box."""
-    facts = page.get_by_role("dialog").evaluate("""dialog => {
+    facts = page.locator('[role="dialog"]:not(#place-window):visible').evaluate("""dialog => {
         const box = dialog.getBoundingClientRect();
         const cut = [...dialog.querySelectorAll('[data-confirm-body], dt, dd')]
             .filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.textContent.slice(0, 60));
@@ -234,7 +234,7 @@ def drive(page, url, stub, evidence, errors):
 
     picked = tray.locator('[data-i18n-fmt="storage.free.picked"]')
     go = tray.locator("[data-free-payload-go]")
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     body = dialog.locator("[data-confirm-body]")
     # The chosen total before any dialog, in the window on a phone: every on-disk reading known, then one missing.
     first.locator("[data-free-manual-pick]").check()
@@ -437,7 +437,7 @@ def test_owner_releases_one_saved_file_through_storage(direct_server_with_data, 
         expect(tray.locator('[data-i18n-fmt="storage.free.picked"]')).to_have_text(f"1 of 1 chosen · {sizes}")
         go = tray.locator("[data-free-payload-go]")
         go.click()
-        dialog = page.get_by_role("dialog")
+        dialog = page.locator('[role="dialog"]:not(#place-window):visible')
         expect(dialog.locator("[data-confirm-body]")).to_contain_text("This deletes the chosen file for good; it cannot be checked again.")
         expect(dialog.locator("[data-confirm-body]")).to_contain_text(f"{sizes}. {SHARED}")
         assert _goes(dialog) == [(f"1 file · {sizes}", [offered["name"], "The original rows cannot be examined again.",

@@ -32,7 +32,7 @@ from ouroboros.gateway.claudexor_contracts import (  # noqa: F401 -- public re-e
     ClaudexorStatusResponse, ClaudexorAccountCredit, ClaudexorAccountCredits, ClaudexorAccountCreditsPatchRequest,
 )
 from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-exports
-    ComputersFields, MainChatChoice, ProcessingTiers, RecipientConfirmation, TaskCancelRequest, WorkLeadFields,
+    ComputersFields, MainChatChoice, ProcessingTier, ProcessingTiers, RecipientConfirmation, TaskCancelRequest, WorkLeadFields,
     WorkStateFields, ModelRoutingResult, ModelRoutingResultFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
@@ -536,9 +536,7 @@ class ExtensionLifecycleOutbound(TypedDict):
 
 
 class ProjectsChangedOutbound(TypedDict):
-    """Outbound notice that the project registry changed server-side (e.g. the agent's ``promote_chat_to_task``
-    created/bound a project). The client refreshes its project nav + WS-fan-out ``projectChatIds`` on receipt;
-    ``chat_id`` lets it learn the new project thread immediately, before the /api/state round-trip."""
+    """Registry changed. Refresh navigation and projectChatIds. Use chat_id before /api/state returns."""
 
     type: Literal["projects_changed"]
     project_id: NotRequired[str]
@@ -608,8 +606,7 @@ class ProjectClosure(TypedDict):
 
 
 class ProjectEntry(TypedDict, total=False):
-    """Create/update: full row, ``created: false`` on repeat. List: compact, with ``has_thread_activity``.
-    ``provenance`` and ``clone_url`` record history; current Git facts come from ``.git``."""
+    """Full on create/update (repeat: created false), compact with has_thread_activity on lists."""
 
     id: str
     name: str
@@ -622,10 +619,12 @@ class ProjectEntry(TypedDict, total=False):
     cognition: ProjectCognition
     model_choice: ChatModelChoice  # the room's own model for new owner work: a new room starts with one
     model_choice_copied: bool  # true while that is the starting model, not an owner's choice in the room
-    processing_choice: Literal["", "standard", "fast", "economy", "ultrafast"]  # the room's own tier for new owner work; '' = Default
-    processing_choice_copied: bool  # true while that is Main's tier copied at creation, not a choice in the room
+    processing_choice: ProcessingTier  # new work, '' = Default
+    processing_choice_copied: bool  # an ordinary seed
+    processing_choice_cleared: bool  # explicit Default
+    choice_generation: int  # model or tier saves
     provenance: str  # attached|cloned|genesis|none
-    clone_url: str
+    clone_url: str  # historical like provenance, current facts come from .git
     trusted_at: str
     origin: str
     created_at: str
@@ -852,7 +851,7 @@ class StateResponse(WorkStateFields, ComputersFields):
 
 
 from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
-    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingSubagentsPreviewResponse, RetainedTier,
+    ChatModelChoice, ChatModelRoute, FileBrowserListResponse, OnboardingProgramFailure, OnboardingSubagentsPreviewResponse, RetainedTier,
     ServedUiState, SettingsNetworkMeta, SettingsPolicyAxis, SettingsPolicyState, SettingsReceipt, SettingsRestartState,
     SettingsTiming,
 )
@@ -1403,12 +1402,14 @@ class LogTailResponse(TypedDict, total=False):
     error: str
 
 
-class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding/subagents/preview accepts this same draft and declarations and returns an editable actor list without saving it.
-    """Setup draft and choices; subscriptionsConnected requests a live account read, and the server re-proves fresh install."""
+class OnboardingCompleteRequest(TypedDict, total=False):
+    """Setup draft shared with Preview. Start rechecks eligibility and any requested live subscriptions."""
     role_tiers_if_unchanged: str  # the bootstrap's tier token: Start refuses 409 tiers_changed_elsewhere once it moved; the role map is then sent only as a choice
     connections_if_unchanged: str  # with OUROBOROS_CONNECTIONS: bootstrap's read token, stale draft gets 409
-    subscriptionsConnected: bool
+    subscriptionsConnected: bool  # at least one subscription is expected after individual omissions
     skipSubscriptionPresets: bool
+    skipSubscriptionPresetsFor: List[str]  # distinct program ids from the refusal, leaving their accounts signed in
+    generatedSubagents: bool  # Start only, for a posted untouched proposal. Check its session targets again.
     OUROBOROS_SUBAGENTS: Dict[str, Any]
     allow_empty_review_pool: bool  # confirms saving agents that leave no review row
     starter_skills: List[str]  # catalog ids installed once after completion; absent: the default starter list
@@ -1472,15 +1473,16 @@ class SettingsPostCommitFailureResponse(SettingsReceipt):
 
 
 class OnboardingPresetFailureResponse(TypedDict):
-    """503: the connected agent accounts could not be verified, so
-    NOTHING was persisted. ``can_skip`` tells the wizard the secondary
-    "finish without agent defaults" action will succeed."""
+    """Preview or Start 503, nothing saved. Only a verified roster can identify individual program failures."""
 
     error: str
     code: str
     detail: str
     can_skip: bool
     saved: bool
+    programs: NotRequired[List[OnboardingProgramFailure]]
+    can_exclude: NotRequired[bool]  # remaining programs or the chosen Main can supply agents
+    diagnostics: NotRequired[List[Dict[str, Any]]]  # Preview
 
 
 # Human/test-visible contract index; routers own executable Route objects.
@@ -1540,7 +1542,7 @@ __all__ = [
     "OwnerSkillPresenceRuntimeRequest", "OwnerSkillPresenceRuntimeResponse",
     "OnboardingCompleteRequest", "OnboardingCompleteResponse", "OnboardingAttemptResponse",
     "OnboardingSubagentsPreviewResponse",
-    "OnboardingPresetFailureResponse",
+    "OnboardingPresetFailureResponse", "OnboardingProgramFailure",
     "OnboardingPresetProjection",
     "SettingsPostCommitFailureResponse",
     "SkillGrantResponse", "SkillDeleteResponse",

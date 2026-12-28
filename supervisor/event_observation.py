@@ -55,6 +55,7 @@ import time
 from bisect import bisect_left, bisect_right, insort
 from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import dataclass, replace
+from multiprocessing.context import SpawnContext, SpawnProcess
 from multiprocessing.managers import SyncManager
 from threading import Condition
 from typing import Any
@@ -892,8 +893,27 @@ class ObservedEventQueue(queue.Queue):
             return True
 
 
+class _QueueChild(SpawnProcess):
+    """Bind the direct child before Process.start publishes it to active_children.
+
+    Panic, the manager finalizer and ordinary teardown then share one reaper.
+    """
+
+    def __init__(self, *args, **kwargs):
+        from ouroboros.platform_layer import hold_child
+
+        super().__init__(*args, **kwargs)
+        hold_child(self, None, None)
+
+
 class EventQueueManager(SyncManager):
     """Same process-lifetime manager, with the supervisor's queue factory."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if isinstance(self._ctx, SpawnContext):
+            self._ctx = SpawnContext()  # never modify multiprocessing's shared context
+            self._ctx.Process = _QueueChild
 
 
 EventQueueManager.register("Queue", ObservedEventQueue)

@@ -273,27 +273,12 @@ def test_the_rosters_switch_names_what_it_stops(role_ui):
 
 
 @pytest.mark.parametrize("long_labels", [False, True])
-@pytest.mark.parametrize("consumer,width,tracks", [("settings", 360, 1), ("settings", 720, 1), ("settings", 1360, 3), ("wizard", 700, 3)])
-def test_narrow_consumers_lay_the_form_out_by_their_own_width(role_ui, long_labels, consumer, width, tracks, record_property):
+@pytest.mark.parametrize("width,tracks", [(360, 1), (720, 1), (1360, 3)])
+def test_the_form_lays_itself_out_by_its_own_width(role_ui, long_labels, width, tracks, record_property):
     ui = role_ui
-    rows = _roster(ui)
-    if consumer == "settings":
-        page = _open(ui, (width, 900))
-        card = settings_page(page, "agents/grok").locator("[data-subagent-row]")
-    else:
-        ui["fixture"]["preview"]["available_subagents"] = {"enabled": True, "items": rows}
-        page = ui["page"]
-        page.set_viewport_size({"width": width, "height": 900})
-        page.goto(ui["url"] + "/onboarding")
-        page.wait_for_selector("#quick-start-btn:not([hidden])")
-        page.click("#next-btn")
-        page.locator("details:has(#onboarding-available-subagents) > summary").click()
-        page.locator("[data-subagent-row]").first.wait_for()
-        page.evaluate("""async () => {
-            await document.fonts.ready;
-            for (let i = 0; i < 8; i++) await new Promise(requestAnimationFrame);
-        }""")
-        card = page.locator("[data-subagent-row]").first
+    _roster(ui)
+    page = _open(ui, (width, 900))
+    card = settings_page(page, "agents/grok").locator("[data-subagent-row]")
     if long_labels:
         card.locator(ROUTE_CAPTIONS).evaluate_all("""labels => {
             const words = {Source: 'Modellquelle auswählen', Model: 'Sprachmodell und Kontextfenster',
@@ -305,152 +290,36 @@ def test_narrow_consumers_lay_the_form_out_by_their_own_width(role_ui, long_labe
                 text.textContent = word + ' ';
             }
         }""")
-        if consumer == "wizard":
-            card.locator(".available-subagent-reviewer").evaluate("""label => {
-                [...label.childNodes].filter(n => n.nodeType === 3 && n.textContent.trim())
-                    .forEach(n => { n.textContent = ' Als Gutachter verwenden '; });
-            }""")
     card.evaluate("e => e.scrollIntoView({block: 'start'})")
-    shape = card.evaluate("""(card, consumer) => {
+    shape = card.evaluate("""(card) => {
         const route = card.querySelector('.available-subagent-route');
         const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
         const style = getComputedStyle(card);
         const width = card.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
         const bounds = route.getBoundingClientRect();
-        const expected = consumer === 'settings' ? (width <= 34 * rem ? 1 : 3)
-            : width <= 22 * rem ? 1 : width <= 34 * rem ? 2 : 3;
+        const expected = width <= 34 * rem ? 1 : 3;
         return {width, expected,
             tracks: getComputedStyle(route).gridTemplateColumns.split(' ').length,
             overflow: [...route.querySelectorAll('select, label')].some(e =>
                 e.getBoundingClientRect().right > bounds.right + 1),
             pageOverflow: document.documentElement.scrollWidth > innerWidth};
-    }""", consumer)
+    }""")
     record_property("card_columns", json.dumps(shape))
     # The form reads its own container: Settings keeps the full Auto wording on one field per line below 34rem,
-    # including a 720px window beside its sidebar. The setup card keeps its own one/two/three-column grid.
+    # including a 720px window beside its sidebar.
     assert shape["expected"] == tracks, shape
     assert shape["tracks"] == shape["expected"], shape
     assert not shape["overflow"] and not shape["pageOverflow"], shape
     box = card.locator('[data-subagent-field="review_eligible"]')
-    place = card.locator('.agent-use:has([data-subagent-field="review_eligible"]) .ui-switch') if consumer == "settings" else box
+    place = card.locator('.agent-use:has([data-subagent-field="review_eligible"]) .ui-switch')
     box.focus()
     start, card_top = _box(place), _box(card)
     page.keyboard.press("Space")
-    if consumer == "settings":
-        _settled(page, "review_eligible", True, focused=True)  # one write of the entry; the focus returns to the switch
+    _settled(page, "review_eligible", True, focused=True)  # one write of the entry; the focus returns to the switch
     assert box.is_checked() and _box(place) == start and _box(card) == card_top
     assert box.evaluate("e => e === document.activeElement")
-    if consumer == "wizard":
-        assert page.locator("[data-subagents-intent]").inner_text() == "Unsaved changes"
     assert card.locator('[data-subagent-field="recommended_use"]').input_value() == DESCRIPTION
-    roles.capture(page, f"quiet-{width}-{consumer}-{'long-labels' if long_labels else 'english'}")
-
-
-FORM_LOOK = """card => {
-    const look = (el) => { const s = el && getComputedStyle(el); return s ? [s.fontSize, s.lineHeight, s.fontWeight, s.color] : null; };
-    const route = card.querySelector('.available-subagent-route'), style = getComputedStyle(card);
-    return {fields: {route: getComputedStyle(route).gap, label: look(route.querySelector('.available-subagent-field')),
-                     source: route.querySelector('.ui-source-picker')?.getBoundingClientRect().height,
-                     purpose: look(card.querySelector('.available-subagent-purpose')),
-                     purposeGap: getComputedStyle(card.querySelector('.available-subagent-purpose')).gap},
-            card: [style.paddingTop, style.paddingInlineStart, style.rowGap],
-            heading: look(card.querySelector('.available-subagent-heading'))};
-}"""
-
-
-# The form's fields at one available width: each host's container (setup's card, Settings' agent page) is sized so the
-# route grid is `width` px wide, its container queries reading the same side, and each field both layouts give one
-# track is measured: its width and its control's box inside it (a grid row's tallest field sets the row's height, and
-# the rows differ by host); the description's text area by its side insets (its height and the label above it are the
-# host's: Settings' is taller and its card's title names it).
-FIELD_BOXES = """(root, width) => {
-    const route = root.querySelector('.available-subagent-route'), round = (value) => Math.round(value * 2) / 2;
-    root.style.inlineSize = `${root.getBoundingClientRect().width + width - route.getBoundingClientRect().width}px`;
-    const field = (name) => { const box = route.querySelector(`[data-subagent-field="${name}"]`).closest('.available-subagent-field');
-        const f = box.getBoundingClientRect(), c = box.querySelector('.ui-source-picker, select:not(.ui-source-backing)').getBoundingClientRect();
-        return [f.width, c.left - f.left, c.top - f.top, c.width, c.height].map(round); };  // a row's tallest field sets its height
-    const purpose = root.querySelector('.available-subagent-purpose'), p = purpose.getBoundingClientRect();
-    const t = purpose.querySelector('textarea').getBoundingClientRect();
-    return {route: round(route.getBoundingClientRect().width), source: field('route'), account: field('account'),
-            access: field('access'), purpose: [p.width, t.left - p.left, p.right - t.right].map(round)};
-}"""
-
-
-@pytest.mark.parametrize("scheme", ["light", "dark"])
-def test_setup_and_settings_draw_the_one_form_and_the_setup_card_its_chosen_rhythm(role_ui, scheme):
-    """#4374 item 2.1 (owner 27.11.2026): setup's card and an agent's page in Settings draw one form from one recipe, so
-    its fields look the same on both and, given the same width, have the same boxes, whatever the host lays out around
-    them; the setup card has one padding, one heading and the gap the owner chose between its parts."""
-    ui = role_ui
-    rows = _roster(ui)
-    page = _open(ui, (1095, 858), scheme)
-    form = settings_page(page, "agents/grok").locator("[data-subagent-row]")
-    settings, settings_boxes = form.evaluate(FORM_LOOK), form.evaluate(FIELD_BOXES, 640)
-    ui["fixture"]["preview"]["available_subagents"] = {"enabled": True, "items": rows}
-    page.goto(ui["url"] + "/onboarding")
-    page.wait_for_selector("#quick-start-btn:not([hidden])")
-    page.click("#next-btn")
-    page.locator("details:has(#onboarding-available-subagents) > summary").click()
-    card = page.locator("#onboarding-available-subagents [data-subagent-row]").first
-    card.wait_for()
-    setup, setup_boxes = card.evaluate(FORM_LOOK), card.evaluate(FIELD_BOXES, 640)
-    text = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--text-primary')")
-    assert setup["fields"] == settings["fields"], (setup, settings)
-    assert setup_boxes == settings_boxes and setup_boxes["route"] == 640, (setup_boxes, settings_boxes)
-    # A switched-off agent's card is never dimmed: the card and its switch stand at full strength.
-    off = page.locator('#onboarding-available-subagents [data-subagent-field="enabled"]:not(:checked)').first
-    assert off.evaluate("""box => [box.closest('[data-subagent-row]'), box.closest('.available-subagent-enable')]
-        .map((el) => getComputedStyle(el).opacity)""") == ["1", "1"]
-    assert setup["card"] == ["12px", "12px", "12px"], setup  # --space-3 inside and between the parts
-    assert (setup["heading"][0], setup["heading"][2]) == ("14px", "600"), setup
-    assert page.evaluate("color => { const probe = document.body.appendChild(document.createElement('i')); probe.style.color = color;"
-                         " const value = getComputedStyle(probe).color; probe.remove(); return value; }", text) == setup["heading"][3]
-    roles.capture(page, f"one-form-wizard-{scheme}")
-
-
-@pytest.mark.parametrize("direction", ["ltr", "rtl"])
-def test_setups_add_docks_at_the_end_of_the_roster_toolbar(role_ui, direction):
-    """Add subagent stands at the toolbar's end, past the counts and the intent, in either writing direction (the form's
-    recipe, docs/DESIGN.md §6; #4374 item 2.1, owner 27.11.2026): its hint's host is the toolbar's item that docks."""
-    ui = role_ui
-    ui["fixture"]["preview"]["available_subagents"] = {"enabled": True, "items": _roster(ui)}
-    page = ui["page"]
-    page.set_viewport_size({"width": 1230, "height": 838})
-    page.goto(ui["url"] + "/onboarding")
-    page.wait_for_selector("#quick-start-btn:not([hidden])")
-    page.evaluate("(direction) => { document.documentElement.dir = direction; }", direction)
-    page.click("#next-btn")
-    page.locator("details:has(#onboarding-available-subagents) > summary").click()
-    toolbar = page.locator("#onboarding-available-subagents .available-subagents-toolbar")
-    toolbar.wait_for()
-    gap = toolbar.evaluate("""bar => { const b = bar.getBoundingClientRect(), a = bar.querySelector('[data-subagent-add]').getBoundingClientRect();
-        return getComputedStyle(bar).direction === 'rtl' ? a.left - b.left : b.right - a.right; }""")
-    assert abs(gap) <= 1, (direction, gap)
-
-
-def test_wizard_consumer_keeps_the_reviewer_box_in_place(role_ui):
-    ui = role_ui
-    page = ui["page"]
-    page.set_viewport_size({"width": 1095, "height": 858})
-    page.goto(ui["url"] + "/onboarding")
-    page.wait_for_selector("#quick-start-btn:not([hidden])")
-    page.click("#next-btn")
-    page.locator("details:has(#onboarding-available-subagents) > summary").click()
-    card = page.locator("#onboarding-available-subagents [data-subagent-row]").first
-    box = card.locator('[data-subagent-field="review_eligible"]')
-    box.wait_for()
-    intent = page.locator("#onboarding-available-subagents [data-subagents-intent]")
-    assert intent.inner_text() == "Generated draft"
-    box.evaluate("e => { window.reviewerNode = e; }")
-    card.scroll_into_view_if_needed()
-    start = _box(box)
-    box.click()
-    assert _box(box) == start and intent.inner_text() == "Unsaved changes"
-    box.focus()
-    page.keyboard.press("Space")
-    assert _box(box) == start and page.evaluate("document.activeElement === window.reviewerNode")
-    assert card.locator("[data-subagent-details] > summary").inner_text() == "Details & history"
-    roles.capture(page, "quiet-wizard-1095")
+    roles.capture(page, f"quiet-{width}-{'long-labels' if long_labels else 'english'}")
 
 
 def test_the_list_says_automatic_for_the_reads_own_catalog_and_nothing_for_a_saved_one(subscription_ui, tmp_path,

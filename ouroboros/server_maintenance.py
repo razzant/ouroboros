@@ -843,21 +843,28 @@ def _retirer_threw(job: str, message: str, error: BaseException) -> None:
 
 
 def _prune_worktrees(stop_event: Any = None) -> None:
-    """Subagent working copies past the GC retention, on the copy-retirement pass: a plain copy goes only
-    when the supervisor's settlement probe proves its task not live (unknown keeps it); every copy kept
-    is a typed hold (the pass's own reason per copy). A generation closed (``stop_event``) ends it between copies."""
+    """Subagent working copies past the GC retention, on the copy-retirement pass, then the ready copies new ones start
+    from (``ready_copy``): a plain copy goes only when the supervisor's settlement probe proves its task not live (unknown
+    keeps it); every copy kept is a typed hold (the pass's own reason per copy). A generation closed (``stop_event``)
+    ends it between copies."""
     try:
-        from ouroboros import maintenance_jobs, subagent_worktrees
+        from functools import partial
+
+        from ouroboros import maintenance_jobs, ready_copy, subagent_worktrees
         from supervisor.queue import task_settlement_liveness
 
         reasons: Dict[str, str] = {}
-        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons,
-                                                  stop=lambda: _stop_requested(stop_event))
+        stop = partial(_stop_requested, stop_event)
+        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons, stop=stop)
+        ready_removed, ready_kept = ready_copy.retire_ready_copies(DATA_DIR, stop=stop)
         holds = maintenance_jobs.Holds()
-        for path, reason in sorted(reasons.items()):
+        for path, reason in sorted({**reasons, **ready_kept}.items()):
             holds.note(reason, path)
-        maintenance_jobs.record_pass(DATA_DIR, "copy_retirement", {**maintenance_jobs.pass_report(report.pop("removed"), holds),
-                                                                   **report}, event="subagent_worktree_prune")  # kept; partial or rested
+        report = {**maintenance_jobs.pass_report(report.pop("removed"), holds), **report}  # kept; partial or rested
+        report["released"] += ready_removed
+        if stop():  # it can have ended either walk: what that one did not reach is still held
+            report["partial" if report["released"] else "rested"] = True
+        maintenance_jobs.record_pass(DATA_DIR, "copy_retirement", report, event="subagent_worktree_prune")
     except Exception as exc:
         _retirer_threw("copy_retirement", "Subagent worktree prune failed", exc)
 

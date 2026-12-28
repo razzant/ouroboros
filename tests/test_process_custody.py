@@ -321,16 +321,16 @@ _STOPPERS = {
     },
     "pool worker": {
         "quit": ("teardown: kill_workers",),
-        "restart": ("teardown: kill_workers", "cleanup: kill_workers", "cleanup: force_kill_pid",
+        "restart": ("teardown: kill_workers", "cleanup: kill_workers", "cleanup: child.kill",
                     "owner restart: ctx.kill_workers"),
         "panic": ("panic: request_process_tree_kill",),
-        "fault": ("teardown: kill_workers", "cleanup: kill_workers", "cleanup: force_kill_pid"),
+        "fault": ("teardown: kill_workers", "cleanup: kill_workers", "cleanup: child.kill"),
     },
     "event bus": {
         "quit": ("teardown: _shutdown_supervisor_event_bus",),
-        "restart": ("teardown: _shutdown_supervisor_event_bus", "cleanup: force_kill_pid"),
+        "restart": ("teardown: _shutdown_supervisor_event_bus", "cleanup: child.kill"),
         "panic": ("panic: request_process_tree_kill",),  # each multiprocessing child, this manager among them
-        "fault": ("teardown: _shutdown_supervisor_event_bus", "cleanup: force_kill_pid"),
+        "fault": ("teardown: _shutdown_supervisor_event_bus", "cleanup: child.kill"),
     },
     "task service": {
         "quit": ("teardown: stop_owned_work", "owned stop: kill_all_services"),
@@ -373,7 +373,7 @@ _STOPPERS = {
                  "next start: a preflight scan the server leaves behind is a session row the next start reaps"),
         "restart": ("waited: as at Quit", "cleanup: stop_owned_work", "cleanup: kill_workers",
                     "next start: as at Quit"),
-        "panic": ("launcher panic: _pl.kill_process_tree",
+        "panic": ("launcher panic: _pl.kill_process_tree", "launcher panic: stop_linux_server",
                   "exits: the worker request misses a scan's own session or group; detect ends at its own --timeout, "
                   "a capture at its natural end",
                   "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
@@ -397,7 +397,8 @@ _STOPPERS = {
     "server generation": {
         "quit": ("launcher close: stop_agent",),
         "restart": ("exits: it exits 42 and the launcher starts the next generation",),
-        "panic": ("exits: it exits 99 from execute_panic_stop", "launcher panic: _pl.kill_process_tree"),
+        "panic": ("exits: it exits 99 from execute_panic_stop", "launcher panic: _pl.kill_process_tree",
+                  "launcher panic: stop_linux_server"),
         "fault": ("exits: it exits 1 and the launcher starts it again",),
     },
     "bootstrap command": {

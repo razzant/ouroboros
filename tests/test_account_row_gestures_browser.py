@@ -166,7 +166,7 @@ def test_family_add_does_not_retarget_on_release(resources_ui, transition):
     expect(button).to_be_focused()
 
     release()
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     page.evaluate(SETTLED)
     if transition != "named-to-named":
         print(f"held gesture {transition}: dialogs={dialog.count()}, login requests={len(logins)}")

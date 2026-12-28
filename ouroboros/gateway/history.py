@@ -256,7 +256,8 @@ def _origin_fallback_rows(data_dir, thread_id: int, human_tail: list, receipts=N
             **({"chat_annotation": annotation} if annotation is not None else {}),
             "task_id": "",
             "origin_projected": True,
-            "origin_id": row["origin_id"], **projection,
+            "origin_id": row["origin_id"],
+            **({"forwarded_from": ""} if (row.get("source_input") or {}).get("source") == "owner_forward" else {}), **projection,
             **({"source_row_address": address} if address else {}),
             **({"attachments": attachment_views(row["attachments"], data_dir)} if row.get("attachments") else {}),
             **({"text_placeholder": True} if row.get("text_placeholder") is True else {}),
@@ -299,7 +300,7 @@ def _recent_entries(root: pathlib.Path, stream: str, want: int, counts) -> list:
 def _history_identity(entry, *, progress=False):
     from ouroboros.chat_references import projection_fields
     return {**({"row_address": entry["row_address"]} if entry.get("row_address") else projection_fields(entry, progress=progress)),
-            **{key: entry[key] for key in ("history_id", "history_position", "reply_to", "relay", "reply_to_relay", "room_revisions", "reply_excerpt_disabled", "reply_author_label", "reply_author_default") if key in entry}}
+            **{key: entry[key] for key in ("history_id", "history_position", "reply_to", "relay", "reply_to_relay", "room_revisions", "reply_excerpt_disabled", "reply_author_label", "reply_author_default", "forwarded_from") if key in entry}}
 
 
 _READS = ("task_reads",)  # the request's batch reader inside its result cache (never a task id)

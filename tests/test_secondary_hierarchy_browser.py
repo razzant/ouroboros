@@ -265,7 +265,7 @@ def _storage():
         "pool": {"count": 0, "bytes": 0, "bytes_complete": True, "kinds": {}, "excluded": []}}}
 
 
-@pytest.mark.parametrize("width,theme", [(390, "light"), (1100, "dark"), (1500, "dark")],
+@pytest.mark.parametrize("width,theme", [(390, "light"), (904, "dark"), (1500, "dark")],
                          ids=["phone-light", "window-dark", "wide-window-dark"])
 def test_temporary_space_keeps_a_groups_name_its_room_on_a_narrow_card(ui, width, theme):
     page = _open(ui, width=width, theme=theme, place="dashboard", tab="storage",
@@ -274,7 +274,7 @@ def test_temporary_space_keeps_a_groups_name_its_room_on_a_narrow_card(ui, width
     page.locator("[data-free-saved]").click()
     page.wait_for_selector("[data-free-group]")
     # The size drops under the name by the Dashboard's own container width (style.css `@container dashboard`), not the
-    # window's: the sidebar takes part of it (498 px of a 1100 px window).
+    # app's: the window of the place takes part of it.
     content = page.evaluate("""() => {
         let node = document.querySelector('.storage-free-group');
         while (node && getComputedStyle(node).containerName !== 'dashboard') node = node.parentElement;

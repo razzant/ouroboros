@@ -428,8 +428,11 @@ def test_the_way_back_from_a_project_finds_the_row_he_pressed_where_it_was(room_
     assert door != A or A not in _lines(page), "the message he read stands open as he left it"
 
 
-def test_on_his_return_to_main_what_grew_old_meanwhile_is_a_line_at_once(room_ui):
-    page, transport = _open(room_ui, [NEWEST], viewport=DESK)
+@pytest.mark.parametrize("viewport", [DESK, PHONE], ids=["window", "sheet"])
+def test_on_his_return_to_main_what_grew_old_meanwhile_is_a_line_at_once(room_ui, viewport):
+    """Main rests under a phone's sheet, and its return shows what grew old meanwhile as a line. Under a window it lived on:
+    closed, it stands as it was, and the message folds once it is out of his sight, as in a Main he never left."""
+    page, transport = _open(room_ui, [NEWEST], viewport=viewport)
     _to(page, LAST)
     _nav(page, "settings")
     transport.send(_live(_word(213, 7, "page", "The film page is live on the main address.", **PAGE)))
@@ -442,7 +445,7 @@ def test_on_his_return_to_main_what_grew_old_meanwhile_is_a_line_at_once(room_ui
     _nav(page, "chat")
     _rest(page)
     frames = page.evaluate("() => { const shown = window.__back; window.__back = null; return shown; }")
-    assert frames and all(frames), "no frame of Main on his return shows it whole"
+    assert frames and (all(frames) if viewport == PHONE else not any(frames)), "every frame of Main on his return is of one kind"
     # The one he was reading as he left stands open where he read it, until an ordinary press outside.
     _to(page, E)
     _line(page, E).click()

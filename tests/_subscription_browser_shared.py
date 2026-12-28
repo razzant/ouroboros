@@ -249,7 +249,14 @@ def subscription_ui():
                         body["model_settings"] = {key: value for key, value in body["model_settings"].items()
                                                   if key in payload.get("propose_models", [key])
                                                   and (not payload.get(key) or payload[key] == SETTINGS_DEFAULTS.get(key))}
-                if not payload.get('subscriptionsConnected'):
+                if payload.get("skipSubscriptionPresets"):
+                    from ouroboros.gateway.onboarding import recovery_reviewers, with_factory_review_rows
+
+                    body["model_settings"] = {}
+                    catalog = payload.get("OUROBOROS_SUBAGENTS")
+                    body["available_subagents"] = recovery_reviewers(catalog, payload) if catalog else (
+                        with_factory_review_rows({"enabled": True, "items": []}, payload, recovery=True))
+                elif not payload.get('subscriptionsConnected'):
                     body['model_settings'] = {key: payload.get(key, '') for key in body['model_settings']}
                     main = payload.get('OUROBOROS_MODEL')
                     # The endpoint mints the factory reviewer row of an API-only draft.
@@ -257,21 +264,10 @@ def subscription_ui():
                         'subagent_id': 'review-1', 'recommended_use': 'Independent review.', 'effort': 'high',
                         'route': {'kind': 'api_model', 'target_id': main},
                         'review_eligible': True, 'minted_from': 'factory_default'}] if main else []}
-                if payload.get("skipSubscriptionPresets"):
-                    body["model_settings"] = {key: payload.get(key, '') for key in body["model_settings"]}
-                    catalog = payload.get("OUROBOROS_SUBAGENTS") or body["available_subagents"]
-                    pin = payload.get("OUROBOROS_MODEL_ACCOUNTS", {}).get("main")
-                    # Like ``review_rows_on_main``: every marked row moves onto Main; the rest stay.
-                    catalog["items"] = [{
-                        **{key: row[key] for key in ("subagent_id", "recommended_use", "effort", "review_eligible",
-                                                     "minted_from", "enabled") if key in row},
-                        "route": {"kind": "api_model", "target_id": payload["OUROBOROS_MODEL"],
-                                  **({"credential_profile_id": pin} if pin else {})},
-                    } if row.get("review_eligible") is True else row for row in catalog["items"]]
-                    body["available_subagents"] = catalog
             elif path == "/api/onboarding/complete":
                 assert "OUROBOROS_REVIEWER_SLOTS" not in payload, "the wizard never authors review lanes"
-                assert isinstance(payload["OUROBOROS_SUBAGENTS"], dict)
+                if bootstrap["freshInstall"]:  # a used install names its list only where this run changed it
+                    assert isinstance(payload["OUROBOROS_SUBAGENTS"], dict)
                 if backend.get("client"):
                     result = backend["client"].post(path, json=payload)
                     route.fulfill(status=result.status_code, content_type="application/json", body=result.text)

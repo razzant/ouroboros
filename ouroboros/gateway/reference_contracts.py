@@ -8,9 +8,10 @@ except ImportError:  # Python 3.10
 
 
 class ReplyExcerpt(TypedDict):
-    """Sender-reported rendered words and their zero-based UTF-16 position within the addressed body."""
+    """Sender-reported rendered words and their zero-based UTF-16 position within the addressed body; ``None``: a chat
+    reported the passage and not where it stands."""
     text: str
-    start_utf16: int
+    start_utf16: Union[int, None]  # not ``int | None``: the published schema types only this spelling
 
 
 PeerLetterReplyPart = Literal["letter", "question", "answered", "answer"]
@@ -118,6 +119,7 @@ class ChatReferenceFields(TypedDict, total=False):
     row_client_message_id: str  # a row's own saved name (outgoing or host-fact ingress); never the owner's submission id
     reply_author_label: str  # whom a Reply to this row names: You, Ouroboros, System or the recorded speaker
     reply_author_default: Literal[True]  # host-derived role label; an equal supplied name is literal
+    forwarded_from: str  # an inbound row that forwards a message: the writer its connector names, "" when it names none
     reply_to: ChatReplyReference
     relay: dict[str, Any]
     reply_to_relay: str

@@ -2,12 +2,13 @@
 
 Tests give a worker a made-up process number, and a replacement that misses one caller lets the product's real stop
 signal it. The number can be anyone's: another program on a developer's machine, the runner itself in CI. So while
-pytest runs, ``os.kill``, ``os.killpg`` and ``taskkill`` answer for a process older than this one as the system does
-when nobody has the number. Whatever a test starts is younger, and the real signal ends it.
+pytest runs, ``os.kill``, ``os.killpg``, ``taskkill`` and Linux's ``pidfd_open``, whose descriptor takes a signal too,
+answer for a process older than this one as the system does when nobody has the number. Whatever a test starts is
+younger, and the real signal ends it.
 
-Not held back: a stranger born during the run, a group whose leader has ended, a kill through a handle opened by number
-(``pidfd_open``, ``OpenProcess``), what a child process of a test signals by itself, and ``taskkill`` in a run against
-live data, where conftest wraps no child. Held back by mistake: the signal to a child born after macOS or Windows set its
+Not held back: a stranger born during the run, a group whose leader has ended, a kill through a Windows handle opened by
+number (``OpenProcess``), what a child process of a test signals by itself, and ``taskkill`` in a run against live data,
+where conftest wraps no child. Held back by mistake: the signal to a child born after macOS or Windows set its
 clock back by more than this process had lived. Such a child stays, and the test that ends it turns red.
 """
 import errno
@@ -18,7 +19,7 @@ import sys
 import types
 
 _WINDOWS = os.name == "nt"
-_REAL = {name: getattr(os, name) for name in ("kill", "killpg") if hasattr(os, name)}
+_REAL = {(os, name): getattr(os, name) for name in ("kill", "killpg", "pidfd_open") if hasattr(os, name)}
 _open, _get, _close = os.open, os.read, os.close  # taken now: a test that replaces one keeps no signal from its own child
 _group = getattr(os, "getpgrp", lambda: 4)  # Windows has none: 0 is a whole console there, and process 4, the system's, answers
 _own_pid, _own_start, _read = os.getpid(), None, None
@@ -59,7 +60,7 @@ def _start_of(pid):
     if start := _read(pid):
         return start if isinstance(start, int) else start[0] * 10**6 + start[1]  # Linux ticks; macOS seconds and microseconds
     try:
-        _REAL["kill"](pid, 0)
+        _REAL[os, "kill"](pid, 0)
     except ProcessLookupError:
         return None
     except OSError:
@@ -92,6 +93,28 @@ def _only_to_ours(real):
     return send
 
 
+def _only_ours_opened(real):
+    @functools.wraps(real)
+    def opened(pid, flags=0):
+        if isinstance(pid, int) and not _ours(pid):
+            raise _nobody()
+        return real(pid, flags)
+    return opened
+
+
+def _only_ours_called(real):
+    """The product's door to a system call by its number: 434 is ``pidfd_open``, for a Python that has none."""
+    @functools.wraps(real)
+    def call(number, *args):
+        if number == 434 and not _ours(args[0]):
+            raise _nobody()
+        return real(number, *args)
+    return call
+
+
+_GUARDS = {"pidfd_open": _only_ours_opened, "_call": _only_ours_called}
+
+
 def command(argv):
     """``argv``, or for a ``taskkill`` of a stranger a command that ends as taskkill does when nobody has the number."""
     if _WINDOWS and isinstance(argv, (list, tuple)) and argv and pathlib.PurePath(str(argv[0])).stem.lower() == "taskkill":
@@ -109,14 +132,17 @@ def install():
         # The product's reader over a copy of its module: a test that plays another system there blinds nobody here.
         _read = types.FunctionType(darwin.kernel_birth.__code__, dict(vars(darwin)))
     elif not _WINDOWS:
+        from ouroboros import platform_linux_abi as linux
+
         _read = _linux_start
+        _REAL.setdefault((linux, "_call"), linux._call)
     _own_start = _start_of(_own_pid)
-    for name, real in _REAL.items():
-        setattr(os, name, _only_to_ours(real))
+    for (module, name), real in _REAL.items():
+        setattr(module, name, _GUARDS.get(name, _only_to_ours)(real))
 
 
 def remove():
     global _own_start
     _own_start = None
-    for name, real in _REAL.items():
-        setattr(os, name, real)
+    for (module, name), real in _REAL.items():
+        setattr(module, name, real)

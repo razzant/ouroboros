@@ -223,10 +223,11 @@ def test_main_keeps_the_reload_notice_until_its_first_visible_return(room_ui, aw
         page.wait_for_timeout(50)
     assert transport.sockets, "the page never opened its socket"
     settle(page)
-    assert page.locator(NOTICE).count() == 0, "Main is away: no hidden rendering"
     if away == "hidden":
+        assert page.locator(NOTICE).count() == 0, "Main is away: no hidden rendering"
         page.evaluate("window.showTestDocument()")
-    else:
+    else:  # Main lives under the window of Settings and draws the notice there, where it still stands once uncovered
+        assert page.locator("#toast-stack .toast").count() == 0, "nothing of it over the place"
         close_place(page)
     page.locator(f"{MAIN} {NOTICE}").wait_for()
     settle(page)

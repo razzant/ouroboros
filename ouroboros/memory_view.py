@@ -50,7 +50,7 @@ from ouroboros.memory_view_account import (account_entries, account_lines, accou
                                          told_here, told_here_line, told_lines, told_map)
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status_runs, retold_runs
 from ouroboros.memory_view_marks import (_capture_marks, _late_reviews_text, _marks_text, _portable_ref, journal_alone,
-                                         source_reader, unread)
+                                         marks_alone, name_alone, source_reader, unread)
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
 from ouroboros.memory_view_parts import beside_text, standing_story, story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_rows import bound_numbers, printed, room_name, row_facts, row_name, row_time, rows_legend, rows_upto, run_ids
@@ -118,6 +118,10 @@ class ViewSpec:
     knowledge: bool = True  # overview, knowledge index, project journal (rendered by the context)
     work_room_levels: int = 1
     owner_words: bool = False  # the owner's words that caused a helper's work (owner_words.py)
+
+    @property
+    def draws_room(self) -> bool:  # a view drawing nothing of its room (a declared request's) prints no ``## This room``
+        return self.room_page or self.room_lanes or self.origin_words
 
 
 ROLE_DEFAULTS: Mapping[str, ViewSpec] = MappingProxyType({
@@ -606,6 +610,7 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     ``render_memory_row``'s (``memory_view_conversations._write_lines`` alone sets these two). ``person``: ``recorded_person``."""
     from ouroboros.dialogue_provenance import owner_speech, reaction_target_excerpt, recorded_person, wordless_reaction
     from ouroboros.memory_view_work import speech_facts, spoken_chars
+    from ouroboros.presence_message_facts import forwarded_by
     from ouroboros.tools.plan_dialogue import late_act
 
     row = texts.get(entry[0]["row_sha256"])
@@ -619,8 +624,11 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     head = memory_row_header(entry[0], entry[1], author=heading, named=named)
     line = (f"{head} (row unreadable by its address)" if row is None else render_memory_row(entry[0], late_act(row), author=heading,
             indent=INDENT, model_reply=True, reaction_excerpt=reaction_excerpt, root=root, named=named))
-    owner_side = owner_speech(entry[1], author)
-    return {**facts, "owner_side": owner_side, "person": recorded_person(author), **({"mark": "; ".join(named) or chat_chain.format_address(entry[0])} if owner_side else {}),
+    owner_side = owner_speech(entry[1], author, forwards=True)
+    # The shortest form drops the head: a forward keeps there whose words follow.
+    writer = f"{lead}my human; " if owner_side and (lead := forwarded_by(entry[1])) else ""
+    return {**facts, "owner_side": owner_side, "person": recorded_person(author),
+            **({"mark": writer + ("; ".join(named) or chat_chain.format_address(entry[0]))} if owner_side else {}),
             "ref": f"chat {entry[0]['chat_id']} / {entry[1].get('client_message_id') or ''}",
             "text_sha256": sha256_text(str(row.get("text") or "")) if row else "",
             "line": line, "head": head, "kind": author.get("kind"),
@@ -904,6 +912,8 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     from ouroboros import memory_view_conversations as conversations
 
     lineage = row_lineage(root)
+    if (alone := marks_alone(store, root, spec, label, lineage)) is not None:
+        return alone
     integrating = spec.role not in DELEGATED_FOCUS_ROLES
     notes = (_notes_by_room(store) if integrating or spec.other_conversations else
              _notes_by_room(store, spec.room_id) if spec.room_id is not None else {})
@@ -916,7 +926,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
             projects = list_projects(root, strict=True, oldest_first=True)
         by_room = memory_inventory.open_rows_by_room(root, gaps=gaps, quiet=quiet, sealed=sealed, ordered_seals=ordered_seals,
                                                       sealed_rooms=memory_inventory.conversation_seal_rooms(notes, projects))
-    elif spec.room_id is not None:  # the room's facts are counted from its open rows whatever the view prints of them
+    elif spec.room_id is not None:  # the room's facts are counted from its open rows, its lanes drawn or not
         by_room = {spec.room_id: memory_inventory.open_room_rows(root, spec.room_id, gaps=gaps.setdefault(spec.room_id, set()))}
     grouped()  # widening is complete; the remaining readers can reuse accepted room answers
     # The authors of rows written before the lineage epoch, read at once for every room (not one task at a time).
@@ -966,7 +976,7 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
         return MemoryViewSnapshot(spec=spec, store_status=status, frontier={}, room=bare, owner_words=words(), owner_words_sources=word_sources)
     def read(candidate, label):
         store, pending, story, story_status, refusals = ChronicleViewReader(root), [], None, {}, []
-        args = memory_inventory.view_capture_args(spec, heads=candidate and activate)
+        args = memory_inventory.view_capture_args(spec, heads=candidate and activate, name_alone=name_alone(spec, label))
         with capture(root, **args) as derived:
             frontier, sequence = legacy_frontier(store), store.newest_sequence()  # the marks below read this state
             try:
@@ -1515,8 +1525,7 @@ def _room_parts(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
     from ouroboros import memory_view_conversations as conversations
 
     parts = [piece(("owner_words",), lambda: snapshot.owner_words)]
-    spec = snapshot.spec  # a view drawing nothing of its room (a declared request's) prints no ``## This room``
-    room = snapshot.room if spec.room_page or spec.room_lanes or spec.origin_words else None
+    room = snapshot.room if snapshot.spec.draws_room else None
     if room and not snapshot.holds("room"):
         parts.append(piece(("inactive_room",), lambda: (
             f"## This room ({room_name(room)})\n\nOpen conversation unavailable {'now' if unread(snapshot) else 'until my memory is activated'} "

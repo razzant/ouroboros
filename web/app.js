@@ -209,7 +209,7 @@ let activitySocketDisconnected = false;
 const navToggleNames = new WeakMap();  // each ☰'s last written name (paintNavToggles)
 const MAIN_ROW_TITLE = pageById('chat').hint;  // the card's own tooltip (pages.js), under what its dot adds
 let mainRowTitle = MAIN_ROW_TITLE;  // the tooltip last written on Ouroboros's card (paintMainRow)
-let shownProjectId = null;  // the Project the last navigation sync showed, so a close is told from no change
+let shownProjectId = null, syncs = 0;  // the Project the last navigation sync showed, so a close is told from no change
 let focusedProjectRow = null;
 document.addEventListener('focusin', (event) => {
     focusedProjectRow = event.target.closest?.('[data-nav-project-id]') ? event.target : null;
@@ -244,7 +244,7 @@ function commitPage(pageName, options = {}, turn = () => {}) {
     const changingPage = state.activePage !== pageName;
     if (changingPage) {
         // What a room opened over the whole app closes under a place; the field in use in a place lets go while it shows.
-        if (state.activePage === 'chat') for (const room of roomsOnScreen()) room.closeOver?.(); else placeWindow.letGo();
+        if (state.activePage === 'chat') { revisionUnder = state.mainVisibleRevision; for (const room of roomsOnScreen()) room.closeOver?.(); } else placeWindow.letGo();
         restorePlaces.take();  // the scrolls of the page going, still waiting for their frame (page_places.js)
         state.activePage = pageName;
         // Before the window takes the focus, which ends a selection in WebKit; and both measure before a page is shown for them.
@@ -334,7 +334,7 @@ function updateUnreadBadge() {
 
 // Main's first known snapshot seeds a never-set cursor; arrivals after it still need a covering paint.
 let mainBaselineRevision = null, mainSeedWrite = null;
-let mainOpening = true;  // the app's start opens Main once, unless the reader moved it first (DESIGN "Unread")
+let mainOpening = true, revisionUnder = null;  // the app's start opens Main once, unless the reader moved it first (DESIGN "Unread"); its revision as a place opened
 function observeMainRevision(revision, reconcile = true) {
     if (Number.isSafeInteger(revision)) state.mainVisibleRevision = revision;
     if (!Number.isSafeInteger(state.mainVisibleRevision)) return;
@@ -446,7 +446,7 @@ function syncSidebarInert() {
 
 function syncNavigationState(resample = false) {
     const focused = document.activeElement; // before a closing layer hides or restores its focus
-    const activeProjectId = navState.activeProjectId;
+    const activeProjectId = navState.activeProjectId, turn = ++syncs;
     syncMainLifetime();
     syncProjectLifetime();
     coverRooms();
@@ -530,16 +530,16 @@ function syncNavigationState(resample = false) {
             }, focus: focusProjectRoom });
     }, { inertAfter: placeOpen ? placeWindow.arrived() : leaving || uncovering ? Promise.all([settled, exit, uncovering])
         : isStackLayout() ? settled : covers ? arrived : null });
-    // The layer's inert release is registered first. A delayed read behind the drawer keeps its notice pending.
+    // The inert release is registered first, the last sync's (layers.js): it alone uncovers. A read behind the drawer keeps its notice.
     Promise.all([settled, exit, uncovering]).then(() => {
-        if (navState.mobileDrawerOpen || placeWindow.covers()) return;
+        if (turn !== syncs || navState.mobileDrawerOpen || placeWindow.covers()) return;
         syncSidebarInert();
         coverRooms();
         const room = shownRoom(), selected = room?.keptRanges || roomCoversMain() ? room : mainChat;
         const closed = placeWindow.giveBack(Boolean(selected?.keptRanges));
         rooms.restoreSelection(selected);
         // What came to a Main that went on living under the window is met now, as on any return; a jump lands by itself.
-        if (closed && room === mainChat && !placeWindow.asSheet() && mainUnreadCount() > 0) enterMain(mainOpening ? 'land' : 'return');
+        if (closed && room === mainChat && !placeWindow.asSheet() && mainUnreadCount() > 0 && (mainOpening || state.mainVisibleRevision !== revisionUnder)) enterMain(mainOpening ? 'land' : 'return');
         else if (closed === false) mainOpening = false;
         room?.showHistoryNotice?.();
     });
@@ -746,7 +746,7 @@ contributions.attach({ ws }); modelCatalog.attach({ ws });  // and another windo
 const visibleDraft = placeWindow.closingDraft(draftPort(() => projectInstances.get(navState.activeProjectId) || mainChat));
 bridgeContributedActions({ store: contributions, draft: visibleDraft });
 registerMessageShare();
-startVoice({ hosts: startHostModules({ store: contributions, draft: visibleDraft }) });
+startVoice({ hosts: startHostModules({ store: contributions, draft: visibleDraft, ws }) });
 startConversations({ hosts: startHostModules(), openSettings, roomOptions: projectRoomOptions({ rows: () => lastProjectRows, nav: navState, state, title: projectPanelTitle, freshProjectRow, openProjectPanel, showPage, putAway: (pid) => rooms.putAway(pid) }) });
 // The starts the previous page did not outlive are named in the chat that owns each item (holds.js, POST /api/ui/holds).
 reportFoundHolds(getHolds(), (payload) => apiClient.reportUiHolds(payload));

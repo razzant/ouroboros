@@ -2,7 +2,8 @@
 
 # Bind these modules' platform names BEFORE any test patches ``platform_layer``: a module first
 # imported under a patch would keep the fake for every later test in this process.
-from ouroboros import platform_layer, process_containment, process_custody, process_identity  # noqa: F401
+from ouroboros import (  # noqa: F401
+    local_custody_repair, platform_layer, process_containment, process_custody, process_identity)
 from ouroboros.task_results import load_task_result, write_task_result
 
 
@@ -29,6 +30,7 @@ def _retired(root, holder):
 
 def _platform(monkeypatch, *, gone=(), kernel=None, lstart="Tue Oct 27 23:28:21 2026"):
     monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: pid in set(gone))
-    monkeypatch.setattr(process_containment, "pid_is_zombie", lambda _pid: False)
+    for reader in (process_containment, local_custody_repair):  # the latter has its own name for it
+        monkeypatch.setattr(reader, "pid_is_zombie", lambda _pid: False)
     monkeypatch.setattr(process_identity, "process_kernel_birth", lambda pid: (kernel or {}).get(pid))
     monkeypatch.setattr(platform_layer, "process_start_time", lambda _pid: lstart)

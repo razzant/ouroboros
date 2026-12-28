@@ -285,22 +285,6 @@ export function withConnectionCatalogs(catalog = {}, connectionCatalogs = {}) {
     ] };
 }
 
-/** One read of the catalog an unsaved setup draft's access gives (POST /api/onboarding/model-catalog; the server
- * knows a typed key only from the draft), bounded like every catalog read: `{ promise, abort }`. The promise answers
- * a catalog to merge; a transport failure or a timeout is one too (`read_state: 'transport'`), never a rejection. */
-export function readDraftCatalog(draft) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), MODEL_CATALOG_TIMEOUT_MS);
-    const promise = fetchJson('/api/onboarding/model-catalog', { method: 'POST', cache: 'no-store', signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft) }).then((catalog) => {
-        if (!catalog || typeof catalog !== 'object') throw new Error('Model catalog response is unreadable.');
-        return catalog;
-    }).catch((error) => ({ read_state: 'transport',
-        errors: [{ error: error.name === 'AbortError' ? 'Model catalog request timed out.' : error.message }] }))
-        .finally(() => clearTimeout(timer));
-    return { promise, abort: () => controller.abort() };
-}
-
 /** Keep last-known native choices only for account reads that did not succeed. */
 export function mergeHarnessModelCatalog(previous, current) {
     return { ...current, models: mergeModelCatalog({ items: previous?.models || [] }, {

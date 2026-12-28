@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -259,22 +260,30 @@ def test_off_ends_the_helpers_own_server_and_names_what_else_it_had_set_apart(he
         if root != "runs":
             _until(lambda: supervisor._runtimes["skill:bridge"].lingers, "the child's work was not seen to go on")
         runtime = supervisor._runtimes["skill:bridge"]
-        stop = threading.Thread(target=supervisor.stop, args=("skill", "bridge", 2 if door == "off" else 90), daemon=True)
+        can_signal = not platform_layer.IS_LINUX or platform_layer.can_hold_children()
+        grace = 2 if door == "off" or not can_signal else 90
+        stop = threading.Thread(target=supervisor.stop, args=("skill", "bridge", grace), daemon=True)
         stop.start()
         if door != "off" and _NAMES_LISTENERS:
             _until(lambda: runtime.exited, "the root never ended")
             assert not _gone(server)
-            if door == "start":  # settings changed twice, or Off and On at once: never refused over its own server
+            if door == "start":
                 again = helper.descriptor()
                 again.command = [sys.executable, "-c", "import time; time.sleep(300)"]
-                assert supervisor.start(again)
+                if can_signal:
+                    assert supervisor.start(again)
+                else:
+                    with pytest.raises(CompanionRefused):
+                        supervisor.start(again)
             else:
                 supervisor.panic_kill_all(request_only=door == "panic_request")
         stop.join(60)  # well inside the grace of a door that forces it
         if door == "start":
             supervisor.stop("skill", "bridge", timeout_sec=2)
         assert not stop.is_alive() and supervisor.snapshot() == {} and not _gone(browser)
-        if _NAMES_LISTENERS:
+        if _NAMES_LISTENERS and not can_signal:
+            assert not _gone(server) and set(supervisor.left_running("skill")) == {str(browser), str(server)}
+        elif _NAMES_LISTENERS:
             assert _gone(server) or door != "off", "the stop did not see the helper's own server end"
             _until(lambda: _gone(server), "the helper's own server outlived it")
             [(named, program)] = supervisor.left_running("skill").items()
@@ -284,6 +293,66 @@ def test_off_ends_the_helpers_own_server_and_names_what_else_it_had_set_apart(he
             platform_layer.force_kill_pid(pid)
     _until(lambda: supervisor.left_running("skill") == {}, "an ended program stayed on the card")
     assert supervisor._left_apart["skill"] == {}, "an ended program is asked about forever"
+
+
+@pytest.mark.parametrize("failure", ["open", "send"])
+def test_separate_listener_is_disclosed_after_root_exit_without_descriptor_delivery(tmp_path, monkeypatch, failure):
+    from ouroboros import platform_linux_abi
+
+    service = CompanionSupervisor(tmp_path)
+    descriptor = CompanionDescriptor("skill", "bridge", [], tmp_path, {}, ports=[8800])
+    proc = SimpleNamespace(pid=765430, returncode=None, poll=lambda: proc.returncode)
+    runtime = extension_companion.CompanionRuntime(descriptor, proc)
+    service._runtimes["skill:bridge"] = runtime
+    pid, birth = 765431, "4422.boot"
+    current, opens, sends = {pid: birth}, [], []
+
+    def hold(number):
+        opens.append(number)
+        if failure == "open":
+            raise OSError(errno.ENOSYS, failure)
+        return os.open(os.devnull, os.O_RDONLY)
+
+    def send(fd, sig):
+        os.fstat(fd)
+        sends.append(sig)
+        raise OSError(errno.EPERM, failure)
+
+    def forbidden(*_a, **_kw):
+        pytest.fail("unexpected native request or wait")
+
+    clock = iter(range(100))
+    for name, value in {
+        "IS_WINDOWS": False, "set_apart": lambda root: dict(current), "port_listeners": lambda port, among: {pid: "server"},
+        "terminate_process_tree": lambda root: setattr(root, "returncode", 0), "retire_tracked": lambda *a, **kw: True,
+        "_tree_remains": lambda *a, **kw: False, "process_name": lambda number: "server",
+        "seen_ended": lambda number, expected: bool(current.get(number)) and current[number] != expected,
+        "request_process_tree_kill": lambda root: {"pid": root.pid, "requested": True},
+        "_force_tree": forbidden, "time": SimpleNamespace(monotonic=clock.__next__, sleep=forbidden),
+    }.items():
+        monkeypatch.setattr(extension_companion, name, value)
+    for owner, name, value in (
+            (platform_layer, "IS_WINDOWS", False), (platform_layer, "IS_LINUX", True),
+            (platform_layer, "process_start_time", current.get), (platform_linux_abi, "_call", forbidden),
+            (os, "kill", forbidden), (os, "killpg", forbidden), (os, "pidfd_open", hold),
+            (signal, "SIGKILL", 9), (signal, "pidfd_send_signal", send)):
+        monkeypatch.setattr(owner, name, value, raising=False)
+    service.stop("skill", "bridge", timeout_sec=0)
+    assert not service.snapshot() and service.left_running("skill") == {str(pid): "server"}
+    assert opens == [pid, pid] and len(sends) == (2 if failure == "send" else 0)
+    current[pid] = ""  # a missed observation neither names the program nor retires the identity
+    pending = {}
+    assert not service.left_running("skill", pending) and pending == {"bridge": "stop_unconfirmed"}
+    current[pid] = birth
+    pending = {}
+    assert service.left_running("skill", pending) == {str(pid): "server"} and not pending
+    service._runtimes["skill:bridge"] = runtime
+    monkeypatch.setattr(extension_companion, "time", SimpleNamespace(monotonic=forbidden, sleep=forbidden))
+    root, listener = service.panic_kill_all(request_only=True)
+    assert root["requested"] and listener["pid"] == pid and not listener["requested"]
+    assert listener["confirmation"] == "unconfirmed"
+    current[pid] = "4423.boot"
+    assert not service.left_running("skill", pending) and not pending and not service._left_serving["skill"]
 
 
 def test_a_slow_look_at_who_listens_is_not_taken_from_the_helpers_grace(helper, monkeypatch):

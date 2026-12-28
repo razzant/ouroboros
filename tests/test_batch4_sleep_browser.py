@@ -58,6 +58,7 @@ def snapshot(root):
 
 def open_activity_fresh(page):
     # Re-enter a real consumer surface; clicking the already active tab does not refresh.
+    close_place(page)
     page.locator('[data-nav-page="dashboard"]').click()
     page.locator('[data-dashboard-tab="logs"]').click()
     page.locator('[data-dashboard-tab="activity"]').click()

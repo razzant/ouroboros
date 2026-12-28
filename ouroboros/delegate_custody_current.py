@@ -80,17 +80,17 @@ def _decode(raw):
 
 def collection_pending(entry, root=None) -> bool:
     """Collection debt, never retry eligibility. Only custody facts, even with a root."""
-    from ouroboros.delegate_capture_attempt import capture_required, named_required
+    from ouroboros.delegate_capture_attempt import capture_required, named_required, output_owed
     from ouroboros.delegate_registration_policy import evidence_only
 
     if entry is None or entry.review_owned:
         return False
-    return bool(entry.terminal_source and (not entry.ledger_recorded or not entry.settled
-        or not entry.output_source or not entry.output_complete
-        or entry.output_terminal_sha != entry.terminal_source.get("sha256")
+    if not entry.terminal_source:
+        return entry.terminal_read_owed is True
+    return bool(not entry.ledger_recorded or not entry.settled or output_owed(entry)
         or (capture_required(entry) and (not entry.patch_captured or entry.capture_job.get("state") == "ready"
             or (entry.resource_ref.get("workspace_kind") == "directory" and evidence_only(entry))))
-        or (named_required(entry) and entry.named_evidence.get("status") != "retained")))
+        or (named_required(entry) and entry.named_evidence.get("status") != "retained"))
 
 
 def _held(entry) -> bool:
@@ -99,6 +99,19 @@ def _held(entry) -> bool:
             or (entry.mode != "plan" and (entry.snapshot_id or (entry.resource_ref.get("workspace_kind") == "directory"
                                       and entry.resource_ref.get("strategy") == "copy"))
                 and not entry.patch_disposed))
+
+
+def terminal_read_due(entry) -> bool:
+    """On a held or requested run an old bill still gets a chance to recover a missing reply.
+    This check never prolongs a registration or copy, nor replaces a full legacy artifact."""
+    from ouroboros.delegate_custody import TERMINAL_STATES
+
+    if not entry.settled or entry.terminal_source or entry.review_owned or entry.source == "deep_self_review":
+        return False
+    if entry.terminal_read_owed is not None:
+        return entry.terminal_read_owed is True
+    return (entry.terminal_state in TERMINAL_STATES and not entry.closed_absent_store_id
+            and not (entry.output_artifact and entry.output_complete))
 
 
 def _decode_all(rows: Dict[str, Dict[str, Any]]):
@@ -1067,6 +1080,22 @@ def defer_outbox():
                 log.warning("Custody archive drain failed under %s; its outbox stays owed", root, exc_info=True)
 
 
+def _observation_current(entry, event) -> bool:
+    """An observation may have lost to another writer since its last check, even at the same sequence."""
+    from ouroboros import delegate_custody as c
+    from ouroboros.execution_domain import engine_key
+
+    kind = event["type"]
+    if kind == c.TERMINAL_READ_ABSENT:
+        return bool(entry and terminal_read_due(entry)
+                    and event.get("task_id") == entry.task_id and event.get("invocation_id") == entry.invocation_id
+                    and (not entry.daemon_store_id or event.get("daemon_store_id") == entry.daemon_store_id)
+                    and engine_key(event) == engine_key(entry))
+    if kind == c.CLOSED_ABSENT or (kind == c.CONTAINMENT_FAULT and event.get("reason") in c.OBSERVATION_FAULTS):
+        return not (entry and (entry.settled or entry.terminal_source))
+    return not (kind == c.TERMINAL_OBSERVED and event.get("content_withheld") and entry and entry.terminal_source)
+
+
 def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
             on_unwritten: Callable[[], None] | None = None) -> bool:
     """Returns whether custody + outbox COMMITTED; append failure does not undo custody.
@@ -1116,6 +1145,10 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
                         event = {**event, "custody_ordinal": int(txn.meta(inv.ORDINAL) or 0) + 1}
                         loaded = _loaded(txn, event)
                         entry = loaded.get(event.get("run_id"))
+                        if not _observation_current(entry, event):
+                            return False
+                        if event["type"] == SETTLED and entry and entry.terminal_source:
+                            event.pop("terminal_read_owed", None)  # A saved source already answers this question.
                         if (event["type"] == STARTED and event.get("window_started_at") is not None and entry
                                 and (admitting_store := event.get("daemon_store_id"))
                                 and entry.daemon_store_id not in ("", admitting_store)):
@@ -1340,8 +1373,8 @@ def fold(rows) -> Dict[str, Any]:
         if kind == c.START_REQUESTED:
             key = inv.operation_key(str(row.get("operation_id") or ""), str(row.get("slot_id") or ""))
             operations.setdefault(key, {"invocation_id": iid, "request_ordinal": ordinal})
-        if iid and kind in (c.START_REQUESTED, c.STARTED, c.START_UNSENT, c.START_FAILED, c.START_RISK_ACCEPTED, c.START_HANDOFF,
-                            c.ENGINE_CLAIM, c.ENGINE_CLAIM_OBSERVED, c.ENGINE_CLAIM_RETURNED):
+        if iid and (kind in (c.START_REQUESTED, c.STARTED, c.START_UNSENT, c.START_FAILED, c.START_RISK_ACCEPTED, c.START_HANDOFF,
+                             c.ENGINE_CLAIM, c.ENGINE_CLAIM_OBSERVED, c.ENGINE_CLAIM_RETURNED) or inv.replay_outcome(row)):
             invocations[iid] = inv.advance(invocations.get(iid), row, ordinal)
         if kind == c.START_REQUESTED and iid and iid not in requests:
             requests[iid] = row
@@ -1406,8 +1439,11 @@ def fold(rows) -> Dict[str, Any]:
 
 
 def _merge_claim_import(txn, inv, identity, row, held, incoming):
-    """Join exact pending claims without replacing a fresher slot, receipt or unrelated open row."""
+    """Join exact pending claims without replacing a fresher slot, receipt or unrelated open row. A start once marked as
+    sent again or accepted stays marked: the journal may have lost the row that told of it."""
     prior = txn.get_row(inv.INVOCATIONS, identity)
+    if (prior or {}).get(inv.REPLAYED):
+        row = {**row, inv.REPLAYED: True}
     if not (row.get("request") or {}).get(inv.MODE) or not incoming or not prior:
         return row, {}
     if prior.get("state") != "pending":

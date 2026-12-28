@@ -146,7 +146,7 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
                 action = page.locator("#updates-letter-action")
                 rewrite = page.locator("#updates-letter-rewrite")
                 primary, check = page.locator("#btn-update-primary"), page.locator("#btn-update-check")
-                dialog = page.get_by_role("dialog")
+                dialog = page.locator('[role="dialog"]:not(#place-window):visible')
                 expect(body).to_have_text(old["text"])
                 expect(date).to_be_visible()
                 assert not posts and not checks

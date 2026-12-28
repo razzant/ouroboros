@@ -9,7 +9,7 @@ Before every change I ask what a reader that does not know about it, such as an 
 **Clients** rely on all types of the gateway, in `gateway/contracts.py` and other files, also those without a line here ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md)):
 
 - tasks, helpers and cost: `TaskCreateRequest`, `cancelable` and `cascade`, `POST /api/tasks/{task_id}/hurry`, `requested_executor_route`, `ChatOutbound.executor_observation`, `ChatOutbound.delegated_activity`, `execution_evidence`, `ChatOutbound.cost_presentation`, `cost_custody`, `TaskCostBreakdown`
-- rooms and messages: `StateResponse.works`, `StateResponse.active_chat_activities`, `ChatOutbound.card_row`, `project_completion_summary`, `ChatOutbound.initiator`, `project_thread`, `reply_to`, `LinkAction`, `attachment_access`, `QuizOption`, `ChatModelChoice`, `client_surface`
+- rooms and messages: `StateResponse.works`, `StateResponse.active_chat_activities`, `ChatOutbound.card_row`, `project_completion_summary`, `ChatOutbound.initiator`, `project_thread`, `reply_to`, `LinkAction`, `attachment_access`, `QuizOption`, `ChatModelChoice`, `OwnerChatProcessingBatchRequest`, `client_surface`
 - setup, reviews and updates: `ProviderTestRequest`, `ClaudexorLoginJobResponse`, `OwnerSkillPresenceRuntimeRequest` (retired), `UpdateMergePlan`, `ChatOutbound.review_projection`, `review_gate`
 
 **My tool modules and extensions** rely on `__all__`, `ToolContextProtocol`, `ToolEntryProtocol`, `PluginAPI`, `register_model_router`, `RealtimeInput` and `LiveSession`; **skills** on `SkillManifest` and `skill_payload_policy`; **saved tasks and messages** on `task_contract`, `TaskConstraint` and `chat_id_policy`; **programs that read my records** on `record_contract` and `schema_versions`.

@@ -58,6 +58,50 @@ def test_new_root_is_durable_and_held_while_child_and_mail_work(runtime, monkeyp
     assert new["id"] in {task["id"] for task in runtime.queue.PENDING}
 
 
+@pytest.mark.parametrize("kind", ["child", "resume", "unsent", "started"])
+def test_a_restart_held_prefix_leaves_the_slot_for_existing_work(runtime, monkeypatch, kind):
+    from supervisor import dispatch_choice, worker_assignment, workspace_preparation
+    from tests._budget_pause_exact_helpers import _parked
+
+    accept(runtime)
+    slot, delivered = worker(runtime, monkeypatch)
+    held = [enqueue(runtime, f"later-{i}") for i in range(5)]
+    if kind == "child":
+        row = enqueue(runtime, "existing", parent_task_id="requester", root_task_id="requester",
+                      delegation_role="subagent", depth=1)
+    elif kind == "resume":
+        row, _ = _parked(runtime.root, monkeypatch, task_id="existing")
+        assert runtime.queue.resume_budget_paused_task(row["id"])["ok"]
+    else:
+        row = enqueue(runtime, "existing")
+        if kind == "started":
+            with runtime.queue._queue_lock:
+                runtime.restart.note_started_restart_work(row)
+        else:
+            row["admitted_dispatch"] = "possible"
+            witness = {"row": row, "attempt": row.get("_attempt"), "projections": [], "unsubmitted": None}
+            monkeypatch.setattr(worker_assignment, "_COMMITTED_UNSENT", {row["id"]: witness})
+
+    checked, jobs = [], []
+    holds = runtime.restart.agent_restart_holds
+
+    def check(task):
+        checked.append((task["id"], runtime.queue._queue_lock._is_owned()))
+        return holds(task)
+
+    monkeypatch.setattr(runtime.restart, "agent_restart_holds", check)
+    generation = workspace_preparation.PreparationGeneration()
+    monkeypatch.setattr(generation, "submit", lambda job, lane: jobs.append(job) or True)
+    monkeypatch.setattr(workspace_preparation, "_CURRENT", [generation])
+    chosen = dispatch_choice.choose(runtime.queue, 10)
+    runtime.workers.assign_tasks()
+    assert slot.busy_task_id == row["id"] and chosen == [row] and len(jobs) == 1
+    jobs.pop()()
+    assert [item["id"] for item in delivered] == [row["id"]]
+    assert runtime.queue.PENDING == held
+    assert checked == ([] if kind == "unsent" else [(row["id"], False)] * 3)
+
+
 def test_owner_turn_admitted_while_awaiting_keeps_its_child_through_the_ack(runtime, monkeypatch):
     """A turn the owner door admits before the ACK may finish before it: the ACK merges, never replaces, the
     request's started work, so that turn's queued subagent still passes while an unrelated root waits."""

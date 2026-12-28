@@ -44,7 +44,9 @@ Code: `launcher_background.py`, `launcher_pre_main.py` (a Quit during the start)
 
 ### How the server is told to stop
 
-The launcher writes `quit` into a private pipe. After ten seconds (`LAUNCHER_STOP_GRACE_SEC`) it kills the process tree, without the shared engine. If the exit is still not confirmed, it starts no new server. The server first writes down the cause and every stop now owed. Then it ends the workers and records what became of each task; the rest follows as far as its seven seconds allow. A stop by a signal alone has no timer: whoever sent it has to watch the server and, if it hangs, end exactly that process by force.
+The launcher writes `quit` to a private pipe. After ten seconds (`LAUNCHER_STOP_GRACE_SEC`) it forces the tree to stop, sparing the shared engine. It reaps the server before handoff or restart. The server records the cause and stops owed, ends workers and records each task's fate, then does what its seven seconds allow. A signal alone has no timer. Its sender must watch for exit and force a hung server to stop.
+
+On Linux the launcher can signal its child until reap. At startup it skips group TERM and sends KILL through pidfds only, after rechecking the recorded server and each descendant's parentage. Unconfirmed server exit keeps the record and blocks startup.
 
 | Exit code | The server ended | What the launcher does |
 |---|---|---|
@@ -99,11 +101,11 @@ Code: `gateway/control.py`, `maintenance.py`, `drive_pass.py`, `supervisor/worke
 
 Panic is my human's emergency stop. Nothing may delay it: no agent, no queue, no lock and no slow disk (BIBLE "Emergency Stop Invariant"). From an outside chat it needs a skill allowed to deliver messages and the sender and chat bound to my human (§12). While nobody is bound yet, any private sender may stop me without becoming my human. If the host never could tell whether anybody is bound, it refuses.
 
-**What happens.** The press is saved in `state/panic_stop.flag`, so that it outlives a killed server, and beside that everything I own is asked to stop at once, the engine and kept services included. Containers that a deployment policy names as mine are killed (DEPLOYMENT). On macOS and Linux the host also searches for every process with the mark of this installation. It waits a few seconds at most, switches off Consciousness and Evolution and exits with code 99; no failed step holds back the exit. While the saved press stands, only a start by my human goes on (§2). If it could not be saved, an automatic start can bring me back.
+**What happens.** The host saves `state/panic_stop.flag` across server death and immediately stops owned work, including the engine, kept services and containers named by deployment policy (DEPLOYMENT). On macOS and Linux it also searches by installation mark. Within seconds it switches off Consciousness and Evolution and exits with code 99 even on failure. The saved flag requires a manual start (§2); if saving failed I may restart automatically.
 
-**From the interface** the page sends Panic once, without a question, and outside the desktop window only over an open socket with nothing left to send. It never repeats it or falls back to HTTP, because a late press could stop a server my human has just started. Only `persisted: true` in the answer proves that the press was taken and saved, and it does not prove that I have exited. Without it the page sends my human to the computer itself, although the press can still arrive late. **From the desktop** the tray or the menu bar needs no server and works when it hangs; the button in the window needs the page. The Android app saves the press first, so that it also works without a server.
+**From the interface** the page sends Panic once, without a question, and outside the desktop window only over an open socket with nothing left to send. It never repeats it or falls back to HTTP, because a late press could stop a server my human has just started. Only `persisted: true` in the answer proves that the press was taken and saved, not that I have exited. Without it the page sends my human to the computer itself, although the press can still arrive late. **From the desktop** the tray or the menu bar needs no server and works when it hangs; the button in the window needs the page. The Android app saves the press first, so that it also works without a server.
 
-**What stays unconfirmed.** Exit code 99 does not prove that every process has ended. Windows has no search by mark, and none sees into a container the server has started. Work on another computer may go on, and only its engine can say that it ended (§6.9). `panic_scope_census` and `process_stop_unconfirmed` in `logs/supervisor.jsonl` report what could not be proved. The next start by my human ends only processes named in `state/panic_sweep_pending.json`, because a new search would find new work too.
+**What stays unconfirmed.** Exit 99 proves no other exit. Marks can be hidden ("Work scopes"). Linux may spare unproven descendants (`launcher.log`). Only the remote engine can confirm its work ended (§6.9). See `panic_scope_census` and `process_stop_unconfirmed` in `logs/supervisor.jsonl`. Manual starts retry only `known_members` in `state/panic_sweep_pending.json`.
 
 Code: `server_control.py`, `installation_stop.py`, `panic_source.py`, `launcher_server_reaper.py`.
 
@@ -123,23 +125,25 @@ Code: `claudexor_daemon.py`, `claudexor_served_runtime.py`, `claudexor_startup_f
 
 ### Work scopes
 
-Each process I start inherits a **mark** in its environment, by which the host finds it even when it has left its parent's tree: the mark of the installation, and for a task's commands, skills and those services that end with it also the mark of that task. When a task really ends, the host ends whatever still carries its mark; a Pause, a handover or an `interrupted` result is no such end. A completed task with `service_teardown=keep` leaves its services and, on macOS and Linux, what its commands left running; of a task that failed or was stopped only the kept services stay.
+An inherited environment **mark** identifies this installation's processes even outside their parent's tree. Commands, skills and task-bound services also inherit a task mark. The host ends processes bearing it at task end, never on Pause, handover or `interrupted`. A completed task with `service_teardown=keep` leaves its services and, on macOS and Linux, what its commands left running; of a task that failed or was stopped only the kept services stay.
 
-Windows has no such search, and its answer `unsupported` does not mean that nobody is there. Elsewhere containers and programs that hide their environment can stay invisible.
+Windows reports `unsupported`. Containers can escape discovery. Linux rechecks required marks, ticks and any saved boot ID under a pidfd. A hidden mark needs a live link to a recorded root (`marker_unconfirmed` otherwise). Recheck links without ticks. Panic binds coarse records to first measured ticks through launcher retry. After a lost result they need independent proof. Without pidfd signalling (`signal_failed`), a retained leader can prove its group. Separate sessions may survive. Skill cards list surviving listeners or show unconfirmed exit.
 
 Code: `process_scope.py`.
 
 ### Process custody
 
-I keep hold of each process I start until its end is measured, because a forgotten one goes on writing, spending or keeping a folder in use. Before the host signals a process by its recorded number, or holds back task recovery while an earlier server's worker may still write, it compares the measured birth with the record (§1 "Platform substrate"). A port, a number read from a file or a group whose first process is gone helps to find a process and never by itself allows its stop. What cannot be identified gets no signal and stays recorded; such a worker holds recovery back. Before it stops a service the host writes down which processes that could leave behind; if it cannot, only a Panic sends a signal. Rules for a change: DEVELOPMENT "Process Custody Rule".
+Until proven exit, processes may write, spend or hold folders. Compare recorded births before signalling or delaying recovery (§1). Linux can reuse a PID before reporting exit. A forkserver worker waits for proof its descriptor accepts signals, otherwise the server starts a direct child (`spawn`). Unidentified workers get no signal and hold recovery. Before stopping a service, record what might survive it. Only Panic proceeds if that fails.
 
-**The records** are `state/process_ledger.jsonl`, `state/workspace_executor_processes/` for commands, and `state/owned_processes.json`, the index of all of them, with changes waiting in `state/owned_processes.pending/`. After a crash the next start leaves alone a command that nobody had asked to stop: it may go on until its task ends or this server exits.
+**Records:** `state/process_ledger.jsonl`, `state/workspace_executor_processes/` for commands, their index `state/owned_processes.json` and pending changes `state/owned_processes.pending/`. After a crash a command nobody asked to stop can run until its task ends or the next server exits.
+
+**Interrupted requests (§6.2).** Outside Panic, `worker_health.py` matches signals and exits to active calls or a Vision child's unique open send by birth. An update must also reach Restart. Missing proof leaves the cause unknown.
 
 **Kept services** are stopped at every exit of this server, after a crash by the next start, and nothing starts them again. The page Activity stops one, and so can a root task that does not act for an outside chat, once the task that started the service has finished. Their declared outputs are saved then; if that failed or the server ended, Save outputs in Activity still can.
 
-**Outside my own processes.** The end of the `docker` client is not the end of the program in the container, so the host reads the program's end inside the container. The SSH client of a linked Ouroboros (§12.1) ends with the server. Until its end is proved, its sockets stay and the link stays down; the server tries again by itself, so nobody should delete them.
+**Outside my own processes.** The end of the `docker` client is not the end of the program in the container, so the host reads that inside the container. The SSH client of a linked Ouroboros (§12.1) ends with the server. Until its end is proved, its sockets stay and the link stays down; the server tries again by itself, so nobody should delete them.
 
-**Test runs** through `safe_test` and `run_tests.py` hold their processes together and get folders of their own. A bare `pytest` does not hold its processes, and nothing guarantees its cleanup.
+**Test runs** through `safe_test` and `run_tests.py` hold their processes together and get folders of their own. After a bare `pytest` nothing guarantees the cleanup.
 
 **Who may still write to a folder.** Before Continue starts a new attempt, a task gives up its worker to sleep or a folder is removed, the host asks which processes of the earlier work still live. Until it knows, Continue waits, the worker stays, and the folder is kept (`process_custody_unreadable`, `process_exit_unconfirmed`).
 

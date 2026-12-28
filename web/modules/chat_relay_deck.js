@@ -932,7 +932,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         // A drawn map (its rows, its list, its way back) and a Team door only navigate: their presses fold no group.
         const other = beside();
         const folds = (heads.size || other)
-            && !event.target.closest?.(`.project-panel-backdrop, .nav-drawer-backdrop, .chat-find, .chat-quote--composer, .task-map, [data-team], ${JUMPS}`);
+            && !event.target.closest?.(`.project-panel-backdrop, .nav-drawer-backdrop, .chat-find, .chat-quote--composer, .task-map, [data-team], [data-back], ${JUMPS}`);
         const members = !folds ? [] : openGroups().filter((head) => !holds(head, event.target) && !head.__deckRun.some(protects))
             .flatMap((head) => head.__deckRun);
         const lone = folds && other && !other.row.contains(event.target) ? other.row : null;

@@ -1432,7 +1432,7 @@ def test_files_opens_on_the_folders_own_entries_with_its_hidden_ones_after_them(
 
 
 # The filter's row: whether Hidden files wrapped under the filter, the field's height against the touch minimum, the
-# switch's reach (its input) against the filter's box, a point just inside the filter's bottom edge above the switch,
+# switch's reach (its input) against the filter's box, a point just inside the straight part of the filter's bottom edge,
 # the words' centre, the switch's state, and whether the filter's example fits its field whole (measured in its font).
 TOOLBAR_REACH = """() => {
     const filter = document.querySelector('#files-search'), input = document.querySelector('#files-hidden');
@@ -1443,7 +1443,7 @@ TOOLBAR_REACH = """() => {
     return {coarse: matchMedia('(pointer: coarse)').matches, wrapped: l.top >= f.bottom, field: l.height,
             whole: pen.measureText(filter.placeholder).width <= filter.clientWidth,
             minimum: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')),
-            reachTop: r.top, filterBottom: f.bottom, filterEdge: [r.left + r.width / 2, f.bottom - 2],
+            reachTop: r.top, filterBottom: f.bottom, filterEdge: [Math.max(r.left + r.width / 2, f.left + f.height / 2), f.bottom - 2],
             words: [words.left + words.width / 2, words.top + words.height / 2], on: input.checked,
             focus: document.activeElement?.id || null};
 }"""
@@ -1544,7 +1544,7 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     location and the filter share the band under it, and the first folder starts right under those two rows. Where the
     row's controls do not fit it scrolls sideways (the owner's accepted cost), so Paste (a copy waiting), Refresh and the
     switch are each reached in it and take a press there; a turned phone keeps the filter's node, words and focus;
-    Telegram's fullscreen row keeps its own placement; a file shown alone has no filter over it."""
+    under Telegram's own row the sheet keeps the same two rows; a file shown alone has no filter over it."""
     ui, engine = files_ui, files_ui["engine"]
     page = ui["new_page"](viewport={"width": 390, "height": 844}, has_touch=True)
     _files_gateway(page)
@@ -1622,9 +1622,8 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
         seen = page.evaluate(PHONE_ROWS)
         assert (seen["places"]["filter"], seen["focus"], seen["words"], seen["same"]) == (place, "files-search", "sam", True), seen
 
-    # Telegram's fullscreen row keeps its own placement: the location in the row, the filter and the switch at the
-    # list's head; leaving it gives the two rows back.
-    for mode, places in (("active", {**phone, "files-breadcrumb": "lead", "filter": "list", "switch": "list"}), ("expanded", phone)):
+    # Under Telegram's own row, whose fullscreen the sheet shares with nobody, the two rows stay as they are.
+    for mode, places in (("active", phone), ("expanded", phone)):
         page.evaluate("mode => { document.documentElement.dataset.telegramFullscreen = mode; window.dispatchEvent(new Event('ouro:host-chrome')); }", mode)
         page.evaluate(FRAMES)
         assert page.evaluate(PHONE_ROWS)["places"] == places, mode

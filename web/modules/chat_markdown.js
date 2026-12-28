@@ -3,7 +3,7 @@
 import { safeExternalHrefAttr, safeExternalUrl } from './utils.js';
 import { copyTextToClipboard } from './ui_helpers.js';
 import { tr, tx } from './i18n.js';
-import { isRestoringFocus, measureEdges, revealPastFade, syncFoldTabIndex } from './scroll_fade.js';
+import { isRestoringFocus, measureEdges, restoreFocusWithoutReveal, revealPastFade, syncFoldTabIndex } from './scroll_fade.js';
 import { applyChartTheme, onThemeChange } from './theme_palette.js';
 import { writeUnselected } from './selection_lifecycle.js';
 import { measure } from './layout_batch.js';
@@ -452,27 +452,47 @@ function hardenMermaidLinks(node) {
     });
 }
 
-function initializeMermaid(api) {
-    const theme = typeof document !== 'undefined' ? document.documentElement.dataset.theme || 'dark' : 'dark';
-    if (mermaidInitialized === theme) return;
+/** Mermaid's theme variables from the page's diagram tokens, each colour as `colour(value, fallback)` writes it. */
+function diagramVariables(colour = (value) => value) {
     const rootStyle = typeof getComputedStyle === 'function' && typeof document !== 'undefined'
         ? getComputedStyle(document.documentElement)
         : null;
     const diagramToken = (name, fallback) => rootStyle?.getPropertyValue(name).trim() || fallback;
-    api.initialize({
-        ...MERMAID_CONFIG,
-        themeVariables: {
-            fontFamily: diagramToken('--diagram-font', 'Inter, system-ui, sans-serif'),
-            background: diagramToken('--diagram-bg', '#131415'),
-            primaryColor: diagramToken('--diagram-primary', '#212223'),
-            primaryTextColor: diagramToken('--diagram-primary-text', '#efeff2'),
-            primaryBorderColor: diagramToken('--diagram-border', '#717171'),
-            lineColor: diagramToken('--diagram-line', '#989898'),
-            secondaryColor: diagramToken('--diagram-secondary', '#28292a'),
-            tertiaryColor: diagramToken('--diagram-tertiary', '#151617'),
-        },
-    });
-    mermaidInitialized = theme;
+    const diagramColour = (name, fallback) => colour(diagramToken(name, fallback), fallback);
+    return {
+        fontFamily: diagramToken('--diagram-font', 'Inter, system-ui, sans-serif'),
+        background: diagramColour('--diagram-bg', '#131415'),
+        primaryColor: diagramColour('--diagram-primary', '#212223'),
+        primaryTextColor: diagramColour('--diagram-primary-text', '#efeff2'),
+        primaryBorderColor: diagramColour('--diagram-border', '#717171'),
+        lineColor: diagramColour('--diagram-line', '#989898'),
+        secondaryColor: diagramColour('--diagram-secondary', '#28292a'),
+        tertiaryColor: diagramColour('--diagram-tertiary', '#151617'),
+    };
+}
+
+// The colours themselves, not the theme's name: a skill's stylesheet moves them within one theme.
+const diagramInk = () => JSON.stringify(diagramVariables());
+
+// Mermaid reads hex, rgb(), hsl() and names. Any other colour a skill's stylesheet may name (oklch(), color-mix()) the
+// browser paints as one pixel; one it cannot read either stays the shipped dark value.
+function pixelColour(value, fallback) {
+    const pixel = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    for (const colour of [fallback, value]) pixel.fillStyle = colour;
+    pixel.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = pixel.getImageData(0, 0, 1, 1).data;
+    return `rgba(${r}, ${g}, ${b}, ${a / 255})`;
+}
+
+/** Set the library up in the page's diagram colours; answers which (`diagramInk`), throws when it takes none. */
+function initializeMermaid(api) {
+    const ink = diagramInk();
+    if (mermaidInitialized === ink) return ink;
+    mermaidInitialized = false;  // until the library took them
+    const set = (themeVariables) => api.initialize({ ...MERMAID_CONFIG, themeVariables });
+    try { set(diagramVariables()); } catch { set(diagramVariables(pixelColour)); }
+    mermaidInitialized = ink;
+    return ink;
 }
 
 const diagramFailureWords = reason => reason === 'library'
@@ -545,7 +565,13 @@ async function renderMermaidNodes(root, state, onDomWrite, repaint = false) {
         return;
     }
     if (stale()) return;
-    initializeMermaid(api);
+    try {
+        state.diagramInk = initializeMermaid(api);
+    } catch {
+        // A drawing already on the page stays as it is; the rest reads as its source.
+        for (const node of nodes) if (!node.classList.contains('is-rendered')) fail(node, mermaidSourceOf(node), 'render');
+        return;
+    }
     for (const node of nodes) {
         if (stale()) return;
         if (node.isConnected === false) continue;
@@ -588,7 +614,12 @@ async function renderMermaidNodes(root, state, onDomWrite, repaint = false) {
                 rendered.replaceChildren(scroll);
             }
             writeUnselected(node, state, onDomWrite, () => {
-                node.replaceWith(rendered);
+                const [held, drawn] = [node, rendered].map((el) => el.querySelector('.md-mermaid-scroll'));
+                if (!held || !drawn) { node.replaceWith(rendered); return true; }
+                // A redraw changes the ink alone: the reader keeps the place in the scroller and the keyboard's.
+                const link = [...held.querySelectorAll('a')].indexOf(document.activeElement);
+                held.replaceChildren(...drawn.childNodes);
+                restoreFocusWithoutReveal(held.querySelectorAll('a')[link]);
                 return true;
             }, stale);
         } catch {
@@ -805,6 +836,7 @@ export function enhanceChatMarkdown(rootEl, { onDomWrite = writeDirectly, onThem
         // Bumped by every repaint so a diagram render still awaiting mermaid from
         // the previous palette discards its result instead of racing this one in.
         epoch: 0, unsubscribeTheme: null, disposeScrollers: null, keptSelection,
+        diagramInk: null,  // the colours its diagrams are drawn in; none without a diagram
     };
     state.clickHandler = async (event) => {
         const button = event.target?.closest?.('[data-code-copy]');
@@ -841,6 +873,8 @@ export function enhanceChatMarkdown(rootEl, { onDomWrite = writeDirectly, onThem
     state.unsubscribeTheme = onThemeChange(() => {
         if (state.destroyed || rootEl.isConnected === false) return;
         for (const chart of state.charts) applyChartTheme(chart, CHART_THEMED.get(chart) || {});
+        // A repaint that moved no colour of a diagram (a skill's stylesheet with others) leaves the drawings as they are.
+        if (!state.diagramInk || state.diagramInk === diagramInk()) return;
         state.epoch += 1;
         void renderMermaidNodes(rootEl, state, onThemeDomWrite, true);
     });

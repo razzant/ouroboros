@@ -75,7 +75,7 @@ Code: `server_web.py`, `state.py`, `onboarding.py`, `onboarding_host.py`, `onboa
 
 ### Routes: settings and my human's choices
 
-One writer saves settings (§7.1). Where a page names what it showed, a change since then gets 409; elsewhere the last save wins. After an error `saved: null` means that the save may still land. Where an `/api/owner/` route takes `project_id`, the choice is that Project's, without it Main's; for Main, the two `chat-` routes also want `scope: "main_chat"`.
+Settings share one writer (§7.1). Stale conditions usually get 409. Without conditions the last save wins. Room batches list conflicts at 200. `saved: null` may still land. Omit optional `project_id` for Main. Its chat needs `scope:"main_chat"`.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -96,6 +96,7 @@ One writer saves settings (§7.1). Where a page names what it showed, a change s
 | POST | `/api/owner/subagents-mode` | Helpers: `off`, `auto` or `swarm` |
 | POST | `/api/owner/chat-model` | Model for new work in a room |
 | POST | `/api/owner/chat-processing` | Its speed class |
+| POST | `/api/owner/chat-processing/batch` | Read, set or restore Project tiers (§7.1) |
 | POST | `/api/owner/safety-mode` | Safety level, for my human's work or my own |
 | POST | `/api/owner/safety-model` | Its model |
 | POST | `/api/owner/safety-rules` | My human's rules for it |

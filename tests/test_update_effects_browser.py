@@ -94,7 +94,7 @@ def test_apply_discloses_before_post_and_applied_card_restores_locally(engine, w
                     if strategy == "replace":
                         page.locator(".updates-recovery summary").click()
                     page.locator(button).click()
-                    dialog = page.get_by_role("dialog")
+                    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
                     dialog.wait_for()
                     text = dialog.inner_text()
                     assert dialog.locator("[data-confirm-alternative]").count() == 0
@@ -134,7 +134,7 @@ def test_apply_discloses_before_post_and_applied_card_restores_locally(engine, w
                     "operation_id": "applied", "active": False, "outcome": "applied", "base_sha": base})
                 page.goto(url)
                 page.locator("#updates-attempt-restore").click()
-                dialog = page.get_by_role("dialog")
+                dialog = page.locator('[role="dialog"]:not(#place-window):visible')
                 text = dialog.inner_text()
                 assert "Nothing will be pushed" in text and "Engine data cannot be downgraded" not in text
                 assert f"Claudexor on this computer after this change\n{engine_said[0]}\n{engine_said[1]}" in text, \
@@ -208,7 +208,7 @@ def _conflict_choices(page, url, status, preflight, calls, engine, width, output
         const {createLayerStack} = await import('/static/modules/layers.js');
         window.layers = createLayerStack({shell: true});
     }""")
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     primary = page.locator("#btn-update-primary")
     recovery = page.locator("#btn-update-replace")
     alternate = dialog.locator("[data-confirm-alternative]")

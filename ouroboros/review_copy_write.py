@@ -4,12 +4,14 @@
 machine is doing, and a fixed limit ended healthy writes and left the reviewer without the code (#5070). The writer
 polls its ``CopyWatch`` instead: the write ends early when its work was stopped or the time given to it is over, and
 then the whole Git process tree ends before the caller goes on. What a caller does with an unfinished copy is its own
-contract (``tools/review_checkout``, ``review_checking``); nothing here removes files.
+contract (``tools/review_checkout``, ``review_checking``); nothing here removes files but those of a clone that did not
+end well (``ready_copy``).
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import os
 import pathlib
@@ -18,6 +20,7 @@ import time
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence
 
 from ouroboros.platform_layer import IS_MACOS
+from ouroboros.ready_copy import start_from_ready
 from ouroboros.work_domain_commands import command_owner
 
 log = logging.getLogger(__name__)
@@ -31,6 +34,10 @@ TIME_WORDS = {"deadline": "the task deadline expired", "execution_deadline": "th
 _SAY_AFTER_SEC = 60.0
 _REASON_CHARS = 4000  # Git can name every file it did not write; the whole message goes with the caller's refusal
 _LOOKUP_SEC = 60  # Git's own answers beside the write: a setting, a list of names
+_HOMES = ("HOME", "XDG_CONFIG_HOME", "USERPROFILE", "APPDATA")  # lead Git to the user's attributes; the last two on Windows
+# Asks Git for the line ending rule of every path that nothing else converts, as it follows from all that Git goes by:
+# attribute files, their macros, its settings. None of the files it names is read. A Git before 2.38 does not answer.
+LINE_RULES = ("ls-files", "-z", "--format=%(eolattr)%x09%(path)", "--", ":(attr:!filter !ident !working-tree-encoding)")
 # macOS, for a copy written alone: 3.5 to 4 times faster than one process (#5070). Reviewers' copies are written
 # side by side: with eight processes each, three of them took nearly twice as long on a calm disk.
 _WORKERS = 8
@@ -51,8 +58,9 @@ class CopyWatch:
         self.ended = self.cause = ""  # what ended the write early (STOPPED or TIME_OVER) and the control's own word for it
         self.files: Optional[int] = None
         self.workers: Optional[int] = None  # as asked of Git here; None leaves Git's own setting
-        self._began: Optional[float] = None  # while ``read-tree`` runs
-        self.write_seconds: Optional[float] = None  # ``read-tree`` alone; None: it never started
+        self.cloned = False  # the copy started from a ready one (``ready_copy``)
+        self._began: Optional[float] = None  # while the files are written
+        self.write_seconds: Optional[float] = None  # from the first look for a ready copy to ``read-tree``'s end; None: nothing was written
 
     def __call__(self) -> bool:
         """The process wait's stop reader: True ends Git."""
@@ -107,7 +115,7 @@ class CopyWatch:
                 **({"reason": truncate_for_log(reason, _REASON_CHARS)} if reason else {}),
                 **({"reason_chars": len(reason)} if len(reason) > _REASON_CHARS else {}),  # its middle was cut out
                 "seconds": round(time.monotonic() - began, 1), "write_seconds": self.write_seconds,
-                "files": self.files, "workers": self.workers, "load": load})
+                "files": self.files, "cloned": self.cloned, "workers": self.workers, "load": load})
         except Exception:  # a record of the copy never decides the copy
             log.debug("A reviewer copy's outcome was not recorded", exc_info=True)
 
@@ -163,10 +171,11 @@ def _stop_after(cmd: Sequence[str], measured: Any) -> Exception:
 
 
 def write_files(git: Callable[..., subprocess.CompletedProcess], tree: str, watch: CopyWatch, *,
-                env: Dict[str, str], parallel: bool = False) -> subprocess.CompletedProcess:
+                env: Dict[str, str], checkout: Any = None, parallel: bool = False) -> subprocess.CompletedProcess:
     """Fill the copy ``git(args, env=, timeout=, stop=)`` works in with ``tree``, index and files. Submodules are
-    never entered: their folders belong to the author's repository. ``parallel``: macOS may write it with several
-    processes."""
+    never entered: their folders belong to the author's repository. ``checkout``: the copy's new folder, which macOS
+    first fills from a ready copy; ``read-tree`` then writes what that left. ``parallel``: macOS may write it with
+    several processes."""
     if parallel:
         env, watch.workers = _parallel(git, env, watch)
     listed = _looked_up(git, ["ls-tree", "-r", "-z", "--name-only", tree], env, watch)
@@ -174,16 +183,40 @@ def write_files(git: Callable[..., subprocess.CompletedProcess], tree: str, watc
         watch.files = (listed.stdout or b"").count(b"\0")
     began = watch._began = time.monotonic()
     try:
+        watch.cloned = checkout is not None and start_from_ready(checkout, git, env, tree=tree, stop=watch)
         return git(["read-tree", "--reset", "-u", "--no-recurse-submodules", "--no-sparse-checkout", tree],
                    env=env, timeout=None, stop=watch)
     except BaseException as exc:
-        if getattr(exc, "process_not_started", None) is True:
+        if getattr(exc, "process_not_started", None) is True and not watch.cloned:
             began = None
         raise
     finally:
         watch._began = None
         if began is not None:
             watch.write_seconds = round(time.monotonic() - began, 1)
+
+
+def wrote_unconverted(git: Callable[..., subprocess.CompletedProcess], copy: pathlib.Path, watch: CopyWatch, *,
+                      env: Dict[str, str]) -> str:
+    """The digest of Git's answer to ``LINE_RULES``, if ``write_files`` filled ``copy`` with the tree's own words, line
+    endings apart, else ``""``: no rule Git went by (the tree's, the repository's ``info/attributes``, the user's
+    default file) gives one of its paths a ``filter``, ``ident`` or ``working-tree-encoding``. One look at the index and
+    those rules, which reads none of the copy's files and runs no filter. It is asked beside the copy, where Git finds
+    no ``.gitattributes`` and so takes the index's, as the write did: on disk that file can itself be converted. A
+    relative path leads elsewhere from there than it led the write, so a home that is not absolute is no, and so is any
+    ``core.attributesFile``, whatever it names. Anything but a whole and silent answer is no."""
+    quiet = {**env, **{key: "0" for key in os.environ if key.startswith("GIT_TRACE")}}
+    quiet.pop("GIT_CONFIG", None)  # of Git's commands only ``config`` obeys it
+    if any(quiet.get(key) and not pathlib.PurePath(quiet[key]).is_absolute() for key in _HOMES):
+        return ""
+    named = _looked_up(git, ["config", "--get", "core.attributesFile"], quiet, watch)
+    if named is None or named.returncode != 1 or named.stdout or named.stderr:  # 1 and silent: none is configured
+        return ""
+    ruled = _looked_up(git, ["-C", str(copy.parent), f"--git-dir={copy / '.git'}", "--work-tree=.", *LINE_RULES],
+                       quiet, watch)
+    if ruled is None or ruled.returncode or ruled.stderr or (ruled.stdout or b"").count(b"\0") != watch.files:
+        return ""
+    return hashlib.sha256(ruled.stdout or b"").hexdigest()
 
 
 def _looked_up(git: Callable[..., subprocess.CompletedProcess], args: Sequence[str], env: Dict[str, str],

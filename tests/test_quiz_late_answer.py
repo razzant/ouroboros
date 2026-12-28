@@ -391,14 +391,14 @@ def test_a_retry_of_a_late_answer_accepted_with_the_old_frame_text_rejoins(tmp_p
     assert len(_accepted_rows(tmp_path, "quiz_late_answer:task-1:q1")) == 1
 
 
-def _answered_late(tmp_path, *, option_index, comment=""):
+def _answered_late(tmp_path, *, option_index, comment="", reply_excerpt=None):
     from ouroboros.owner_quiz import record_answered
 
     record_asked(tmp_path, "task-1", quiz_id="q1", question="Which db for the pilot?",
                  options=["sqlite", "postgres"], assumption="sqlite meanwhile", chat_id=1)
     reconcile_terminal(tmp_path, "task-1")
     outcome = record_answered(tmp_path, "task-1", quiz_id="q1", option_index=option_index,
-                              request_id="r1", comment=comment, allow_expired=True)
+                              request_id="r1", comment=comment, reply_excerpt=reply_excerpt, allow_expired=True)
     assert outcome["ok"] is True
     return outcome["block"]
 
@@ -413,7 +413,8 @@ def test_the_drained_late_answer_gives_the_model_the_rebuilt_frame_while_the_row
     from ouroboros.loop_round_limits import _drain_incoming_messages
     from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
 
-    block = _answered_late(tmp_path, option_index=None, comment="neither -- use duckdb")
+    block = _answered_late(tmp_path, option_index=None, comment="neither -- use duckdb",
+                           reply_excerpt={"text": "for the pilot", "start_utf16": None})
     assert write_owner_message(
         tmp_path, "neither -- use duckdb", "live-root", msg_id="quiz_late_answer:task-1:q1:live-root",
         client_message_id="quiz_late_answer:task-1:q1",
@@ -430,7 +431,8 @@ def test_the_drained_late_answer_gives_the_model_the_rebuilt_frame_while_the_row
     delivered = str(messages[-1]["content"])
     assert f"{LATE_HEAD.format('task-1')}\n[Owner quiz answer] quiz q1" in delivered
     assert f"asked {block['asked_at']}" in delivered and f"answered {block['answered_at']}" in delivered
-    assert "Question was: Which db for the pilot?" in delivered
+    assert ("Question was: Which db for the pilot?\n(host record: the owner's Reply quotes this part of the card, as their client "
+            'reports it: "for the pilot")\n') in delivered
     assert ("The owner answered in their own words without choosing an offered option. "
             "Verbatim: neither -- use duckdb") in delivered
     assert delivered.count(LATE_ANSWER_ROUTE_FACT) == 1  # at delivery the host states its own route
@@ -438,6 +440,18 @@ def test_the_drained_late_answer_gives_the_model_the_rebuilt_frame_while_the_row
     assert directive["content"] == "neither -- use duckdb"
     # The steer relay's delivery fact stays the owner's own message.
     assert ctx.last_owner_delivery["text"] == "neither -- use duckdb"
+
+
+def test_the_namer_of_a_late_answers_work_reads_the_part_it_quotes_between_the_question_and_the_words(tmp_path):
+    from ouroboros.project_naming import late_input_names
+
+    quoting = _answered_late(tmp_path, option_index=None, comment="this one, today", reply_excerpt={"text": "for the pilot", "start_utf16": None})
+    plain = {key: value for key, value in quoting.items() if key != "reply_excerpt"}
+    for quiz, between in ((quoting, ["for the pilot"]), (plain, [])):
+        late = {"late_answer": {"task_id": "task-1", "quiz_id": "q1", "answer_snapshot": {"task_id": "task-1", "quiz": quiz}}}
+        name, naming = late_input_names(tmp_path, late, "this one, today")
+        assert naming.split("\n") == ["Which db for the pilot?", *between, "this one, today"]
+        assert "for the pilot" not in name.removeprefix("Which db for the pilot?"), "the admission name stays the question's"
 
 
 def test_an_ordinary_mailbox_message_is_not_reframed(tmp_path):

@@ -12,7 +12,8 @@ import pathlib
 
 import pytest
 
-from tests.settings_browser_helpers import go_back, open_settings, setting_row
+from tests._shell_navigation import open_nav
+from tests.settings_browser_helpers import open_settings, setting_row
 from tests.test_design_system_gate_browser import MEASURE as GATE_MEASURE
 from tests.test_evolution_browser import history as evolution_history
 
@@ -136,12 +137,7 @@ _EVO_PAIR = """() => {
 
 
 def _go(page, place: str) -> None:
-    toggle = page.locator("[data-mobile-nav-toggle]:visible")
-    while not toggle.count() and page.locator("#page-settings.active .app-page-header [data-shell-back]").is_visible():
-        go_back(page)
-    if toggle.count():
-        toggle.first.click()
-    page.locator(f'[data-nav-page="{place}"]').click()
+    open_nav(page, place)
 
 
 def _open(page, url: str) -> None:

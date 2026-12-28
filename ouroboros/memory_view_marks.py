@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from ouroboros import chat_chain
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES, ChronicleStore, is_late_review_mark
@@ -98,12 +98,10 @@ def mark_sources(root: Any, marks: Iterable[Mapping[str, Any]], lineage: Mapping
     except Exception:
         log.warning("the rows my marks stand on could not be read", exc_info=True)
         return found
+    places = _row_places(root, rows, targets, lineage)
     for digest, row in rows.items():
         try:
-            try:
-                author = row_author(row, pos=None, **lineage)
-            except TypeError:  # an outgoing row from before the lineage epoch needs its place in the stream
-                author = row_author(row, pos=chat_chain.stream_position_of(root, targets[digest]), **lineage)
+            author = row_author(row, pos=places.get(digest), **lineage)
             human = owner_speech(row, author)
             route = transport_facts(_mapping(row.get("transport")))  # its ids are the address's to tell, not the name's
             label = label_under_route(row, author, route) if route else str(author.get("label") or "")
@@ -132,6 +130,27 @@ def _target_rows(root: Any, targets: Mapping[str, Mapping[str, Any]]) -> Dict[st
             if row is not None:
                 rows[digest] = row
         return rows
+
+
+def _row_places(root: Any, rows: Mapping[str, Mapping[str, Any]], targets: Mapping[str, Mapping[str, Any]],
+                lineage: Mapping[str, Any]) -> Dict[str, Optional[int]]:
+    """The stream positions of the rows whose place says whose they are (``named_by_place``), with the results of the
+    tasks behind those from before the lineage epoch read at once (``warm_lineage``). A place that cannot be read costs
+    only its own row its name; a result that breaks the common read leaves each task to its own."""
+    from ouroboros.dialogue_provenance import named_by_place, warm_lineage
+
+    places: Dict[str, Optional[int]] = {}
+    for digest, row in rows.items():
+        try:
+            if lineage.get("lineage_epoch") is not None and named_by_place(row):
+                places[digest] = chat_chain.stream_position_of(root, targets[digest])
+        except Exception:
+            log.warning("the place of a mark's row could not be read", exc_info=True)
+    try:
+        warm_lineage(lineage, ((rows[digest], pos) for digest, pos in places.items()))
+    except Exception:
+        log.warning("the tasks behind the rows of my marks could not be read together", exc_info=True)
+    return places
 
 
 def _my_human(label: str, row: Mapping[str, Any]) -> str:
@@ -205,6 +224,40 @@ def journal_alone(store: ChronicleStore, spec: ViewSpec, label: Callable[..., st
     waiting = ({} if spec.role in DELEGATED_FOCUS_ROLES else measure(acting, notes(store), None, store.waiting_drafts()))
     return None, [], _capture_marks(store, spec, label, acting, sources={}), waiting, acting, unread_dialogue(
         exc, "marks", *(["story"] if story is not None else []))
+
+
+def name_alone(spec: ViewSpec, label: Callable[..., str]) -> str:
+    """The name that is all a helper's view holds of its room, where it draws neither that room nor my other
+    conversations (a declared request's). "" for every other view, and where no inbound row names the room: then only
+    its own rows can, and its marks print that name."""
+    if spec.role not in DELEGATED_FOCUS_ROLES or spec.other_conversations or spec.draws_room or spec.room_id is None:
+        return ""
+    name = label(spec.room_id)
+    return "" if name.startswith("Unknown room") else name
+
+
+def marks_alone(store: ChronicleStore, root: Any, spec: ViewSpec, label: Callable[..., str],
+                lineage: Mapping[str, Any]) -> Optional[tuple]:
+    """``memory_view._capture_live``'s answer for a helper's view that holds its room by ``name_alone``: its marks, and the
+    room by id and name. No row, note or count of that room is read for it (a Project's rows are read for my human's words
+    alone, ``owner_words``), nor which rows are closed there (``memory_inventory.view_capture_args``), and where that room
+    names a chat, a dialogue that cannot be read still says so (``StoreError``). ``None`` for every other view."""
+    if not (name := name_alone(spec, label)):
+        return None
+    from ouroboros import dialogue_store
+    from ouroboros.chronicle_import import legacy_frontier
+    from ouroboros.dialogue_positions import position_window
+
+    # Check exactly the suffix open_room_rows would read. An older unimported segment may precede it.
+    start = legacy_frontier(store).get("pos")
+    if type(start) is not int:
+        return None
+    if str(spec.room_id).lstrip("-").isdigit():  # a room that names no chat has no rows (``_room_entries``)
+        lower, upper = position_window(root, start)
+        dialogue_store.require_imported(root, "chat", lower=lower, upper=upper)
+    acting = store.active_marks(None) if spec.marks != "none" else None
+    return ({"room_id": str(spec.room_id), "label": name, "lane1": []}, [],
+            _capture_marks(store, spec, label, acting, lineage), {}, acting, {})
 
 
 def _capture_marks(store: ChronicleStore, spec: ViewSpec, label: Callable[..., str], marks=None, lineage=None,

@@ -161,6 +161,15 @@ def test_the_starter_item_carries_the_card_and_drops_the_code_from_its_prerequis
     assert "connection" not in items["other"] and items["other"]["needs_keys"] == ["DEMO_CODE"]
     assert groups["catalog_more"] is None, "no source read: no count"
 
+    # Finish takes no card's values from the Telegram Mini App, so the step offers none there.
+    from ouroboros.gateway import skill_sources as gateway
+
+    monkeypatch.setattr("ouroboros.skill_sources.load_sources", lambda *_a, **_k: rows)
+    client = _client(Route("/starter", endpoint=gateway.api_onboarding_starter_skills), drive_root=tmp_path)
+    for headers, carried in (({}, True), ({cards.MINIAPP_HEADER: "1"}, False)):
+        [demo, _other] = client.get("/starter", headers=headers).json()["groups"][0]["items"]
+        assert (demo["name"], "connection" in demo) == ("demo", carried)
+
 
 def _client(*routes: Route, drive_root: pathlib.Path | None = None) -> TestClient:
     app = Starlette(routes=list(routes))

@@ -43,6 +43,7 @@ def press_nav(page, name: str) -> None:
 def open_extensions(page, *, timeout: float = 10_000):
     """Open Extensions as the owner does: Settings from the rail (in the drawer where the shell is one column), the
     list back in view where one column shows a page, then Settings' door to Extensions. Returns its page."""
+    close_place(page)
     toggle = page.locator('[data-mobile-nav-toggle]:visible').first
     if toggle.count() and toggle.get_attribute('aria-expanded') != 'true':
         toggle.click()

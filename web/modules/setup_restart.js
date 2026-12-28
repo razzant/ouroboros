@@ -22,8 +22,9 @@ const read = (path, method = 'GET') => withinRequestLifetime(async (signal) => {
     return { status: response.status, body: await response.json().catch(() => null) };
 }, { lifetimeMs: READ_LIFETIME_MS });
 
-/** The person goes on with the Access that runs: no page offers the restart again. */
-export const passRestartBy = () => read(DOOR, 'DELETE');
+/** The person goes on with the Access that runs: true once no page offers the restart again. A page signed out in the
+ *  meantime opens anew too, to sign in. */
+export const passRestartBy = () => read(DOOR, 'DELETE').then(({ status }) => status === 204 || status === 401);
 
 /**
  * Ask for the restart once and wait for another boot. `show(state)` draws `asking`, `refused` (the same server still

@@ -12,7 +12,7 @@ import { ENGINE_AWAITED, parseModelSource, composeModelSource, catalogEntryIdent
     processingSelectHtml, processingIntentLabel, catalogModelOptions, catalogRouteModelOption, routeCatalogPick,
     modelPriceWords, withoutPrice, tierPriced, KEY_PROBLEM_WORDS, PRICE_UNKNOWN,
     isSubscriptionSource, subscriptionDraftBinding, refusedModelPin, engineModelSources, remoteCatalogItems, remoteProfileOptions, remoteProfiles } from './route_editor_primitives.js';
-import { buildModelIndex, describeRoute, modelContextNote, routeNoteInto, routeWords, windowWords } from './chat_model_routes.js';
+import { buildModelIndex, describeRoute, modelContextNote, routeNoteInto, routeWords, smallMainWindow, windowWords } from './chat_model_routes.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { CLAUDE_SOURCE_ID, CLAUDE_SOURCE_KEY, claudeMainStep } from './claude_model_source.js';
 import { rowById } from './settings_rows.js';
@@ -59,8 +59,6 @@ export function modelRolesHost(id) {
 
 /** Settings shows this under Main, before Save: what a new Main does to work already running (owner, 2026-11-03),
  *  in one sentence (owner 04.11, 1A: work with its own model is the work's own fact). */
-// ouroboros/context_budget.py MAIN_WINDOW_STARTS and MAIN_WINDOW_PROMISED (tests/test_model_window_words.py holds them equal).
-const MAIN_WINDOW = { starts: 45000, works: 80000 };
 export const MAIN_FOLLOW_NOTE = 'Running work that follows Main switches at its next call.';
 
 /** Settings also says this under Main, before Save, while Main's source is Claude Code on this computer (not a key,
@@ -655,11 +653,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             // host's own reading; what its list or its Context Length says of this very model still stands.
             // An accepted size (`accepted`) proves the listing too low and names no limit: nothing to warn of.
             const measured = hold ? null : row.windowPreview?.window, known = Number(measured?.tokens || catalogWindow) || 0;
-            const short = (row.slot.role || row.slot.slot) === 'main' && sizable && measured?.source !== 'accepted' && known > 0 && known < MAIN_WINDOW.works;
-            const sizes = { window: windowWords(known), starts: windowWords(MAIN_WINDOW.starts), works: windowWords(MAIN_WINDOW.works) };
-            const small = !short ? '' : known < MAIN_WINDOW.starts
-                ? fmt('Too small for Ouroboros: its context window is {window}, it needs about {starts} to start and {works} to work.', sizes)
-                : fmt('Its context window is {window}. Ouroboros works best from about {works}.', sizes);
+            const short = (row.slot.role || row.slot.slot) === 'main' && sizable && measured?.source !== 'accepted';
+            const small = short ? smallMainWindow(known) : '';
             const sized = size && !small && fmt('{window} window', { window: size });
             const sameLaneInherit = !row.model && row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot);
             const inheritedSize = windowWords(row.windowPreview?.window?.tokens ?? (!hasAccount(row) && context.window));

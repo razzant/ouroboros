@@ -161,7 +161,11 @@ def answer_unread(entry) -> bool:
     no attempt was made for this very final, or the output's own read failed for a passing reason. Even a short final may
     have an earlier part only that read returns. An attempt that never got to the output, its saved final gone, is no
     reason to wait. A reviewer's run and a deep self-review are ``delegate_registration_policy.review_use``'s to say."""
-    if entry.review_owned or entry.source == "deep_self_review" or not (entry.terminal_source and output_owed(entry)):
+    if entry.review_owned or entry.source == "deep_self_review":
+        return False
+    if not entry.terminal_source:
+        return entry.terminal_read_owed is True
+    if not output_owed(entry):
         return False
     attempt = entry.collection_attempt
     read = attempt.get("output") or {}
@@ -169,10 +173,13 @@ def answer_unread(entry) -> bool:
             or read.get("retry") == "transient" and read.get("terminal_sha") == entry.terminal_source.get("sha256"))
 
 
-def record_attempt(root, entry, *, generation=GENERATION, retry="", errors=(), output=None, fact_snapshot=None):
+def record_attempt(root, entry, *, terminal_sha=None, generation=GENERATION, retry="", errors=(), output=None,
+                   fact_snapshot=None):
     from ouroboros import delegate_custody as custody
 
     outcome = {"inputs": inputs(entry), "generation": generation, "retry": retry, "errors": list(errors)}
+    if terminal_sha is not None:  # This pass's read, even if another final arrived before its effects were saved.
+        outcome["inputs"]["terminal_sha"] = terminal_sha
     output = entry.collection_attempt.get("output") if output is None else output
     if output:
         outcome["output"] = output

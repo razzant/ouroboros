@@ -482,7 +482,8 @@ def test_nested_cards_show_their_own_current_work(subscription_ui, tmp_path, mon
             expect(cause).to_have_text("Sleeping until its external run finishes · 1 external run still working")
             expect(cause).to_be_in_viewport()
         if member == queued:
-            expect(head).not_to_contain_text("external run")
+            # Its own status row: the map beside its words names its sibling with that run.
+            expect(head.locator(":scope > .chat-live-summary")).not_to_contain_text("external run")
     out = producer_evidence_dir(tmp_path, "room-work", env="OUROBOROS_UI_EVIDENCE_DIR")
     page.screenshot(path=str(out / f"nested-members-{width}.png"), animations="disabled")
 

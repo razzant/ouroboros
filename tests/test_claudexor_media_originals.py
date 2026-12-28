@@ -46,7 +46,7 @@ def ask(setup, tmp_path, monkeypatch):
     monkeypatch.setattr(safety, "check_safety", lambda *_a, **_kw: (True, ""))
     monkeypatch.setattr(vision, "_allowed_file_roots", lambda *_a, **_kw: [folder])
 
-    def in_process(*, child_timeout, subscription, **kw):
+    def in_process(*, child_timeout, subscription, child_end_ts=None, **kw):
         assert subscription
         return client.vision_query(**json.loads(json.dumps(kw)))  # what crosses to the child is plain JSON
 
@@ -233,7 +233,7 @@ def test_recipient_witnesses_resolve_each_displayed_binding_once(monkeypatch):
     assert len(set(view.values())) == 2
 
 
-def test_a_file_waits_on_the_task_s_cap_only_for_a_claudexor_vision(setup, monkeypatch):
+def test_a_file_and_an_image_share_the_task_window_even_when_their_models_differ(setup, monkeypatch):
     from ouroboros import vision_routing
 
     for key, value in {"OUROBOROS_MODEL_VISION": "", "OUROBOROS_MODEL": MODEL, "USE_LOCAL_MAIN": "false",
@@ -243,12 +243,13 @@ def test_a_file_waits_on_the_task_s_cap_only_for_a_claudexor_vision(setup, monke
     monkeypatch.setattr(vision_routing, "_image_input_verdict", lambda m, **kw: True if m == GEMINI else None)
     monkeypatch.setattr(vision, "_vision_execution_window", lambda: 900)
     assert vision._resolve_vlm_model(None, ctx=ctx) == GEMINI  # an image follows the image chain
-    assert vision._vision_tool_timeout(ctx, {"file_path": "voice.mp3"}) == 0  # no Vision chosen: nothing of ours waits
+    window = 900 + 2 * vision.NESTED_SETTLEMENT_MARGIN_SEC
+    assert vision._vision_tool_timeout(ctx, {"file_path": "voice.mp3"}) == window
     monkeypatch.setenv("OUROBOROS_MODEL_VISION", MODEL)
     monkeypatch.setattr(vision, "_resolve_vlm_model", lambda *_a, **_kw: GEMINI)
     monkeypatch.setattr(vision, "_get_llm_client", lambda: None)
-    assert vision._vision_tool_timeout(ctx, {}) == 0
-    assert vision._vision_tool_timeout(ctx, {"file_path": "voice.mp3"}) == 900 + 2 * vision.NESTED_SETTLEMENT_MARGIN_SEC
+    assert vision._vision_tool_timeout(ctx, {}) == window
+    assert vision._vision_tool_timeout(ctx, {"file_path": "voice.mp3"}) == window
     monkeypatch.setattr(vision, "_vision_execution_window", lambda: None)
     assert vision._vision_tool_timeout(ctx, {"file_path": "voice.mp3"}) is None
 
@@ -448,12 +449,14 @@ def test_preparing_originals_stops_before_the_next_read_or_publishing_the_projec
 @pytest.mark.parametrize("phase", ["between-catalog-reads", "at-cutoff-after-catalog-timeout", "busy-catalog-control"])
 def test_inline_catalog_reads_hear_pause_without_the_main_loop(live_wait, monkeypatch, phase):
     from datetime import datetime, timezone
-    from ouroboros import deadline_utils
+    from ouroboros import deadline_utils, queue_observation
     from ouroboros.store import StoreBusy
 
     root, gateway, *_ = live_wait
     serve(gateway)
     expires = phase == "at-cutoff-after-catalog-timeout"
+    waits = []
+    monkeypatch.setattr(queue_observation, "_sleep", waits.append)
     answer, now = gateway._request, [100.0]
     clock = SimpleNamespace(monotonic=lambda: now[0])
     for module in (transport, inputs):
@@ -463,7 +466,7 @@ def test_inline_catalog_reads_hear_pause_without_the_main_loop(live_wait, monkey
     def fence():
         if now[0] == 100:
             return {}
-        if phase == "busy-catalog-control":
+        if phase == "busy-catalog-control" and len(waits) < 2:  # another writer holds the store: waited out, then Pause is read
             raise StoreBusy("control lookup failed after reading the source catalog", reason="contention")
         return {"state": "requested"}
 
@@ -485,7 +488,7 @@ def test_inline_catalog_reads_hear_pause_without_the_main_loop(live_wait, monkey
             deadline_utils.caller_calendar_scope(105, dispatch_only=True):
         with pytest.raises(transport.ClaudexorModelNotDispatched) as ended:
             transport.observe_inline_inputs(route)
-    assert ended.value.control_reason == ("owner_launch_authority_unavailable" if phase == "busy-catalog-control" else "owner_pause")
+    assert ended.value.control_reason == "owner_pause" and len(waits) == (2 if phase == "busy-catalog-control" else 0)
     assert gateway.queries == ([S, M] if expires else [S])
     assert not gateway.uploads and not gateway.creates and ledger_rows(root) == []
 
@@ -522,7 +525,9 @@ def test_a_reprepared_send_checks_pause_before_its_soft_cutoff(live_wait, monkey
 
 
 @pytest.mark.parametrize("stage", ["media-catalog", "before-upload"])
-def test_busy_control_read_while_waiting_for_the_media_engine_is_unsent(live_wait, monkeypatch, stage):
+@pytest.mark.parametrize("cause", ["contention", "uninspectable"])
+def test_busy_control_read_while_waiting_for_the_media_engine_is_unsent(live_wait, monkeypatch, stage, cause):
+    """Another writer's hold passes with the engine's own start: the call goes out once. Any other cause refuses it."""
     from ouroboros import owner_pause
     from ouroboros.llm_attempt import _PhysicalSendNotStarted
     from ouroboros.model_wait import ModelWaitInterrupted
@@ -533,7 +538,7 @@ def test_busy_control_read_while_waiting_for_the_media_engine_is_unsent(live_wai
     opens, hits = [], []
     fail_at = 1 if stage == "media-catalog" else 2
     read_fence = owner_pause.read_fence
-    busy = StoreBusy("synthetic control read during engine startup", reason="contention")
+    busy = StoreBusy("synthetic control read during engine startup", reason=cause)
 
     def open_gateway(**_kw):
         opens.append(len(opens) + 1)
@@ -551,6 +556,11 @@ def test_busy_control_read_while_waiting_for_the_media_engine_is_unsent(live_wai
     monkeypatch.setattr(transport, "ensure_owned_gateway", open_gateway)
     monkeypatch.setattr(owner_pause, "read_fence", fence)
     part = vision_media.pin_required_original(vision_media.media_part(_wav(), "audio/wav", "audio", "tone.wav"), MODEL)
+    if cause == "contention":
+        client.vision_query("When does the tone start?", [], MODEL, media=[part])
+        assert hits == [fail_at] and len(gateway.uploads) == len(gateway.creates) == 1
+        assert [row["state"] for row in ledger_rows(root)][-1:] == ["settled"]
+        return
     with pytest.raises(ModelWaitInterrupted) as ended:
         client.vision_query("When does the tone start?", [], MODEL, media=[part])
     assert ended.value.control_reason == "owner_launch_authority_unavailable"

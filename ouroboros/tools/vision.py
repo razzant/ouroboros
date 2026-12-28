@@ -9,10 +9,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.config import (
     NESTED_SETTLEMENT_MARGIN_SEC,
-    get_vision_caption_timeout_sec,
     resolve_effort,
 )
-from ouroboros.deadline_utils import owner_deadline_exhausted, transport_timeout_with_deadline
+from ouroboros.deadline_utils import main_transport_timeout_sec, task_execution_window_sec
 from ouroboros.image_preparation import EXPLICIT_IMAGE_MAX_BYTES as _VLM_MAX_PROVIDER_BYTES
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
@@ -23,41 +22,17 @@ from ouroboros.observability import new_call_id
 log = logging.getLogger(__name__)
 
 
-def _vision_timeout_for_context(ctx: Any) -> float:
-    metadata = getattr(ctx, "task_metadata", {})
-    deadline_at = metadata.get("deadline_at") if isinstance(metadata, dict) else None
-    deadline_ts = getattr(ctx, "deadline_ts", None)
-    try:
-        from ouroboros.task_pacing import effective_finalization_reserve_sec
-
-        reserve = effective_finalization_reserve_sec(ctx)
-    except Exception:
-        reserve = 0
-    # Admission consumes the whole provider/child/finalization reserve. The
-    # transport helper repeats the same bound for an already-admitted call.
-    transport_reserve = reserve + (2 * NESTED_SETTLEMENT_MARGIN_SEC)
-    if owner_deadline_exhausted(
-        deadline_at=deadline_at, deadline_ts=deadline_ts, reserve_sec=transport_reserve,
-    ):
-        raise TimeoutError(
-            "insufficient owner-deadline window for VLM provider and settlement custody"
-        )
-    timeout = transport_timeout_with_deadline(
-        get_vision_caption_timeout_sec(),
-        deadline_at=deadline_at,
-        deadline_ts=deadline_ts,
-        reserve_sec=transport_reserve,
-    )
-    return timeout
-
-
 def _vision_deadline_kwargs(ctx: Any) -> dict:
     from ouroboros.task_pacing import effective_finalization_reserve_sec
+    from ouroboros.tools.shell_process import turn_stop_reader
 
+    # Only the parent holds the task. Read its pause-adjusted execution clock again after a wait or Switch.
     metadata = getattr(ctx, "task_metadata", {})
     return {"_deadline_at": metadata.get("deadline_at") if isinstance(metadata, dict) else None,
             "_deadline_ts": getattr(ctx, "deadline_ts", None),
-            "_finalization_reserve": effective_finalization_reserve_sec(ctx)}
+            "_finalization_reserve": effective_finalization_reserve_sec(ctx),
+            "_execution_ctx": ctx,
+            "_turn_stop": turn_stop_reader(ctx)}
 
 
 def _get_llm_client():
@@ -99,7 +74,7 @@ def _send_vision_query(ctx: ToolContext, client: Any, operation_id: str, *, mode
     """Send a prepared query with the shared bounds, then record completion and usage."""
     text, usage = _vision_query_with_timeout(
         client, prompt=prompt, images=images, model=model, **options,
-        reasoning_effort=resolve_effort("task"), timeout=_vision_timeout_for_context(ctx),
+        reasoning_effort=resolve_effort("task"),
         **_vision_deadline_kwargs(ctx),
     )
     _vision_phase(ctx, operation_id, "finished")
@@ -180,60 +155,79 @@ def _vision_query_attempt(client: Any, *, model_role: str = "vision",
                           processing_preference: Optional[str] = None, **kwargs: Any) -> tuple[str, dict]:
     """Run one Vision send in a tracked child, subject to the parent's clocks."""
     from ouroboros.provider_models import provider_for_model
-    from ouroboros.deadline_utils import dispatch_window_end_ts, dispatch_window_remaining_sec
+    from ouroboros.deadline_utils import dispatch_window_end_ts, dispatch_window_remaining_sec, utc_now
     from ouroboros.tools.vision_media import MediaRecipientChanged
     from ouroboros.tools.vision_process import run_vision_child
     from ouroboros.vision_image_limits import own_lane_without_media
 
-    if kwargs.get("media") and (lane := own_lane_without_media(kwargs.get("model", ""), bool(kwargs.get("use_local")))):
+    model, local = kwargs.get("model", ""), bool(kwargs.get("use_local"))
+    if kwargs.get("media") and (lane := own_lane_without_media(model, local)):
         raise MediaRecipientChanged(f"VLM_NO_MEDIA_ROUTE: our {lane} lane carries no video, audio or PDF original; nothing was sent")
-    subscription = provider_for_model(kwargs.get("model", ""), use_local=bool(kwargs.get("use_local"))) == "claudexor"
-    provider_timeout = float(kwargs.get("timeout") or get_vision_caption_timeout_sec())
-    # The deadline less both margins and the reserve, as an instant: the parent's remaining time and the child's
-    # send window both come from it, so time spent here cannot extend the window (#572).
+    subscription = provider_for_model(model, use_local=local) == "claudexor"
+    stop = kwargs.pop("_turn_stop", None)
+    if not subscription and stop is not None:
+        kwargs["stop"] = stop
+
+    # The outer tool wait reserves finalization from both explicit task bounds. End the send two margins
+    # earlier, at the same instant in the child, even after start-up, admission or a repair (#572).
     reserve = 2 * NESTED_SETTLEMENT_MARGIN_SEC + float(kwargs.pop("_finalization_reserve", 0) or 0)
     end = dispatch_window_end_ts(deadline_at=kwargs.pop("_deadline_at", None),
                                  deadline_ts=kwargs.pop("_deadline_ts", None), reserve_sec=reserve)
-    remaining = None if end is None else dispatch_window_remaining_sec(deadline_ts=end)
-    # A subscription call waits on its task's clocks only; ``None`` = none exists, and the
-    # child then has no timeout (its control watcher still ends it on Stop).
-    operation_timeout = _vision_execution_window() if subscription else provider_timeout
-    if remaining is not None:
-        operation_timeout = remaining if operation_timeout is None else min(operation_timeout, remaining)
-    if operation_timeout is not None and operation_timeout <= 0:
-        raise TimeoutError("VLM task execution window exhausted before child dispatch")
+    window, cutoff = _execution_bounds(kwargs.pop("_execution_ctx", None), utc_now().timestamp(), reserve)
+    if cutoff is not None:
+        # A subscription checks the send cutoff only up to its first create, never on rejoin or poll.
+        end = cutoff if end is None else min(end, cutoff)
+
+    # Only a task clock or an explicit bound on a direct call ends the process. The ordinary transport
+    # timeout belongs to each socket operation on the selected route, never to the whole viewing.
     if end is not None:
-        # ``vision_query``'s send window: the child's sends re-check it after its start-up, image preparation and
-        # recording, reserve already taken.
+        remaining = dispatch_window_remaining_sec(deadline_ts=end)
+        window = remaining if window is None else min(window, remaining)
         kwargs["caller_dispatch_deadline_ts"] = end
-    child_timeout = None if operation_timeout is None else operation_timeout + NESTED_SETTLEMENT_MARGIN_SEC
-    return run_vision_child(child_timeout=child_timeout, subscription=subscription,
+    explicit = kwargs.get("timeout")
+    if explicit is None:
+        kwargs["timeout"] = main_transport_timeout_sec(model, end, use_local=local)
+    elif not subscription:
+        window = float(explicit) if window is None else min(window, float(explicit))
+    if window is not None and window <= 0:
+        raise TimeoutError("VLM task execution window exhausted before child dispatch")
+    child_timeout = None if window is None else window + NESTED_SETTLEMENT_MARGIN_SEC
+    child_end = None if end is None else end + NESTED_SETTLEMENT_MARGIN_SEC
+    return run_vision_child(child_timeout=child_timeout, child_end_ts=child_end, subscription=subscription,
                             model_role=model_role, processing_preference=processing_preference, **kwargs)
 
 
-def _vision_execution_window() -> Optional[float]:
-    from ouroboros.deadline_utils import task_execution_window_sec
+def _execution_bounds(ctx: Any, opened: float, reserve: float) -> tuple[Optional[float], Optional[float]]:
+    """Count system sleep from the task's original start, retaining the frame's pause credits.
+    Only an explicit task budget also reserves finalization and settlement from execution time."""
+    from ouroboros.config import explicit_execution_timeout_sec
+    from ouroboros.deadline_utils import execution_window_bounds
+    from ouroboros.model_wait import explicit_execution_window_remaining
 
-    return task_execution_window_sec()
+    owner = getattr(ctx, "model_wait_context", None) or current_model_wait()
+    if (owner is not None and owner.owner_control is None
+            and (ctx is None or owner.task_id == str(getattr(ctx, "task_id", "") or ""))):
+        left, end = execution_window_bounds(owner, opened)
+        if left is None:
+            return None, None  # includes conversation turns exempt from the project ceiling
+        metadata = getattr(ctx, "task_metadata", None)
+        if isinstance(metadata, dict) and explicit_execution_timeout_sec(metadata) is not None:
+            return left - reserve, end - reserve
+        return left, end
+    left = explicit_execution_window_remaining(ctx)
+    window = _vision_execution_window() if left is None else left - reserve
+    return window, None if window is None else opened + window
+
+
+def _vision_execution_window() -> Optional[float]:
+    # A conversation lane can be exempt from the project ceiling. Only an unowned call or a custom
+    # controller with no task clock uses the installation's fallback.
+    owner = current_model_wait()
+    return owner.execution_window_remaining() if owner is not None and owner.owner_control is None else task_execution_window_sec()
 
 
 def _vision_tool_timeout(ctx: Any, tool_args: dict | None) -> Optional[float]:
-    """Only a subscription call adopts the task's existing execution cap (``None`` = none). A file_path may be an
-    original, which goes only to the owner's Vision route (``vision_media.media_route``), whatever the image chain
-    prefers."""
-    from ouroboros.provider_models import provider_for_model
-    from ouroboros.route_choice import model_role_slot_override
-
-    context = current_model_wait()
-    override = context.overrides.get("vision", {}) if context else {}
-    if override.get("use_local"):
-        return 0.0
-    args = tool_args or {}
-    model = override.get("model") or _resolve_vlm_model(_get_llm_client(), str(args.get("model") or ""), ctx=ctx)
-    slot = (override.get("model"), False) if override.get("model") else model_role_slot_override({"model_role": "vision"})
-    vision = slot[0] if args.get("file_path") and slot and not slot[1] else ""
-    if "claudexor" not in {provider_for_model(name, use_local=False) for name in (model, vision) if name}:
-        return 0.0
+    """All routes share the task's clocks, even if the owner switches routes during this call."""
     window = _vision_execution_window()
     return None if window is None else window + (2 * NESTED_SETTLEMENT_MARGIN_SEC)
 
@@ -882,9 +876,7 @@ def get_tools() -> List[ToolEntry]:
                 },
             },
             handler=_analyze_screenshot,
-            timeout_sec=(
-                get_vision_caption_timeout_sec() + (2 * NESTED_SETTLEMENT_MARGIN_SEC)
-            ),
+            timeout_sec=2 * NESTED_SETTLEMENT_MARGIN_SEC,  # _vision_tool_timeout supplies the task window
         ),
         ToolEntry(
             name="vlm_query",
@@ -930,9 +922,7 @@ def get_tools() -> List[ToolEntry]:
                 },
             },
             handler=_vlm_query,
-            timeout_sec=(
-                get_vision_caption_timeout_sec() + (2 * NESTED_SETTLEMENT_MARGIN_SEC)
-            ),
+            timeout_sec=2 * NESTED_SETTLEMENT_MARGIN_SEC,  # _vision_tool_timeout supplies the task window
         ),
         ToolEntry(
             name="view_image",

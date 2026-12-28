@@ -153,7 +153,9 @@ def _quiz_answer_frame(
 
 
 def _send_quiz_state(quiz_id: str, task_id: str, state: str, **fields: Any) -> None:
-    """Best-effort live card update; the durable projection is the truth."""
+    """Best-effort live card update; the durable projection is the truth. The app's card does not show the part of it
+    that an answer quotes (``quiz_state`` has no such field): the receipts alone name it."""
+    fields.pop("reply_excerpt", None)
     try:
         from supervisor.message_bus import get_bridge
 
@@ -170,12 +172,12 @@ def _refused(message: str, status: int, **extra: Any) -> Tuple[int, Dict[str, An
 
 
 def _answer_fields(block: Dict[str, Any]) -> Dict[str, Any]:
-    """The recorded winner as every receipt and card frame names it: option, words, and the files a Telegram
-    Reply carried (``chat_uploads.answer_files``: no stored id), each only when recorded."""
+    """The recorded winner as every receipt and card frame names it: option, words, the part of the card it quotes, and
+    the files a Telegram Reply carried (``chat_uploads.answer_files``: no stored id), each only when recorded."""
     from ouroboros.chat_uploads import answer_files
 
     return {**({"answered_index": block["answered_index"]} if isinstance(block.get("answered_index"), int) else {}),
-            **({"comment": str(block["comment"])} if str(block.get("comment") or "") else {}),
+            **{key: block[key] for key in ("comment", "reply_excerpt") if block.get(key)},
             **({"attachments": answer_files(block["attachments"])} if block.get("attachments") else {})}
 
 
@@ -584,7 +586,7 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
     action = body.get("action", "answer")
     if action not in {"answer", "close", "dismiss"}:
         return _refused("action must be answer, close or dismiss", 400, reason_code="action_invalid")
-    allowed = {"request_id", "decision_id", "option_index", "comment", "action", "reason"}
+    allowed = {"request_id", "decision_id", "option_index", "comment", "reply_excerpt", "action", "reason"}
     if "surface" in body:
         from ouroboros.chat_references import TELEGRAM_SOURCE, bundled_bridge
 
@@ -592,7 +594,7 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
             allowed.add("surface")
     if body.keys() - allowed:
         return _refused(
-            "decision accepts only {request_id, decision_id, option_index?, comment?, action?, reason?}",
+            "decision accepts only {request_id, decision_id, option_index?, comment?, reply_excerpt?, action?, reason?}",
             400, reason_code="unexpected_fields",
         )
     family, task_id, quiz_id = _parse_quiz_decision_id(decision_id)
@@ -611,6 +613,16 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
         )
     if attachments and (family != "quiz" or action != "answer"):
         return _refused("a file answers a quiz only", 400, reason_code="attachments_invalid")
+    excerpt = None
+    if "reply_excerpt" in body:  # the part of the card the answer quotes: what "this" in it points at
+        from ouroboros.chat_references import sender_excerpt
+
+        try:
+            if family != "quiz" or action != "answer":
+                raise ValueError("reply_excerpt belongs to a quiz answer")
+            excerpt = sender_excerpt(body["reply_excerpt"])
+        except ValueError as exc:
+            return _refused(str(exc), 400, reason_code="reply_excerpt_invalid")
     if action == "close":
         if family != "quiz":
             return _refused("closure addresses a quiz", 400, reason_code="close_payload_invalid")
@@ -694,7 +706,8 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
         outcome = record_answered(
             drive_root, task_id,
             quiz_id=quiz_id, option_index=raw_index,
-            request_id=request_id, comment=comment, attachments=attachments, attachment_route=attachment_route,
+            request_id=request_id, comment=comment, reply_excerpt=excerpt,
+            attachments=attachments, attachment_route=attachment_route,
             # The late answer is accepted (В17a=A); with the task alive the
             # expired state would be a contradiction, so the flag is not set.
             allow_expired=task is None,

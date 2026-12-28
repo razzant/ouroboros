@@ -112,10 +112,10 @@ storage.py, storage_deleted.py, storage_removers.py — the count of what lies o
 storage_free.py, storage_free_view.py, storage_free_receipts.py, payload_release.py, ouroboros/tools/control_storage.py — freeing disk space (CLIENT_CONTRACT §15)
 ```
 
-**Safety, guards and runtime mode.** Before a handler runs, `ouroboros/tools/registry_guards.py` and then `ouroboros/safety.py` judge the call. One tool's check is set in `TOOL_POLICY` of `safety.py`, protected files in `ouroboros/runtime_mode_policy.py`.
+**Safety, guards and runtime mode.** Before a handler runs, `tools/registry_guards.py` checks rights, then `safety.py` applies the tool's `TOOL_POLICY`.
 
 ```
-safety.py, safety_gates.py, safety_evidence.py, safety_records.py — the Safety check of a tool call and its verdicts (§6.1)
+safety.py, safety_gates.py, safety_evidence.py, safety_wake.py, safety_records.py — checking calls, fitting wake evidence and keeping verdicts (§6.1)
 tools/registry_guards.py, registry_guard_process.py — refusal of a call or command before it runs (§6.1)
 runtime_mode_policy.py, credential_shapes.py — protected files of my body and places of credentials (§6.1)
 shell_parse.py, git_shell_policy.py, ouroboros/tools/shell_guards.py, deliverables_shell.py, write_shape.py — reading shell commands for the guards (§6.1, §6.14)

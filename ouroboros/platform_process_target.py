@@ -3,20 +3,44 @@
 Capture pins an authorized process for later requests. A tracked POSIX child
 also retains its waitable status so its group number cannot be recycled. A
 retiring Windows Job's members, and a Windows tree that is being ended, stay
-held until each process has signalled.
-Signal operations stay in platform_layer; these witnesses own their lifetime.
+held until each process has signalled. A pool worker on Linux is held from its
+launch (``hold_child``).
+Signals by number stay in platform_layer; these witnesses own their lifetime.
 """
 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import os
 import re
+import signal
+import socket
 import subprocess
 import threading
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
+
+from ouroboros.platform_linux_abi import HeldPid, _ready, _signalled, open_pidfd, signal_process
+
+
+_TREE_SIGNALS = contextvars.ContextVar("tree_signals", default=None)
+
+
+@contextlib.contextmanager
+def capture_tree_signals(roots):
+    """Which measured processes actually took this caller's force signal, by tree root and birth.
+
+    A stop's outstanding targets include processes it never asked. Keep delivery separate, in memory
+    only for the requested roots. The caller must still prove exit.
+    """
+    signals = {pid: {} for pid in roots}
+    token = _TREE_SIGNALS.set(signals)
+    try:
+        yield signals
+    finally:
+        _TREE_SIGNALS.reset(token)
 
 
 def linux_process_stat(pid: int) -> tuple[int, list[bytes]]:
@@ -265,6 +289,8 @@ class _WindowsTree:
             _winapi.TerminateProcess(self.held[pid][0], 1)
         except OSError:
             return not self.runs(pid)
+        if (signals := _TREE_SIGNALS.get()) and self.pid in signals:
+            signals[self.pid][pid] = f"win-filetime:{self.held[pid][1]}"
         return True
 
     def cleared(self) -> bool:
@@ -408,6 +434,256 @@ def end_held_now(proc) -> bool:
     return True
 
 
+def _has_open(pid: int, link: str) -> bool:
+    """Whether a Linux process has the file of this ``/proc/<pid>/fd`` link open."""
+    for name in os.listdir(f"/proc/{pid}/fd"):
+        with contextlib.suppress(OSError):  # closed meanwhile
+            if os.readlink(f"/proc/{pid}/fd/{name}") == link:
+                return True
+    return False
+
+
+def can_hold_children() -> bool:
+    """Whether this Linux lets a forkserver's child be stopped by its own descriptor (``HeldChild``), tried on this very
+    process. It is asked before the launch, while a child that needs none can still be started instead."""
+    try:
+        with HeldPid(os.getpid()) as own:
+            own.ask(0)
+    except OSError:
+        return False
+    return bool(proc_start_ticks(os.getpid()))
+
+
+class HeldChild:
+    """Hold a Linux worker across a late exit report or the loss of its forkserver.
+    A forkserver frees the number before reporting exit, so only a proven descriptor can stop its worker.
+    A direct child's number stays reserved until we reap. Each sender registers before checking for exit.
+    A reaper marks the exit before checking for senders. Neither waits for the other."""
+
+    held: int | None = None  # the child's own descriptor (pidfd), open for as long as anybody keeps this object
+    began = 0  # its start ticks, read while the number was surely its own; 0: nothing proved that
+    over = False  # its end was seen, and nobody signals its number from then on; never taken back
+    sending: list  # the signals to its number that are on their way
+    channel: Any = None  # our end of the child's private channel: a child that finds it shut ends itself
+    refused = 0.0  # when it was last asked that way, because no signal could go
+
+    def hold(self, link: str, channel: Any) -> None:
+        """Still private. Drop a forkserver descriptor unless this very child holds the witness."""
+        from multiprocessing import util
+        from ouroboros import platform_layer
+
+        self.platform, self.deliver = platform_layer, platform_layer.deliver_signal  # bind before Panic
+        self.channel, self.sending = channel, []
+        with contextlib.suppress(OSError):  # an old kernel, or a container that refuses it
+            self.held = open_pidfd(self.pid)
+        if self.method != "forkserver":
+            self.began = proc_start_ticks(self.pid)
+        else:
+            self.began = self._proven_start(link)
+            if not self.began and self.held is not None:
+                os.close(self.held)
+                self.held = None
+        if self.held is not None:
+            util.Finalize(self, os.close, (self.held,))
+
+    def _proven_start(self, link: str) -> int:
+        """The start ticks of whoever has the number, once seen to be the child of this launch: started by the
+        forkserver, with the private channel ``link`` open, and there from before that look until after it; else 0."""
+        from multiprocessing import forkserver
+
+        self.reader = [forkserver.read_signed]  # only one poller consumes the status
+        try:
+            began, fields = linux_process_stat(self.pid)
+            ours = int(fields[1]) == forkserver._forkserver._forkserver_pid and _has_open(self.pid, link)
+            stayed = proc_start_ticks(self.pid) == began if self.held is None else _ready(self.held) is False
+        except (OSError, ValueError, IndexError, AttributeError):  # the last: another Python's private name
+            return 0
+        return began if ours and stayed else 0
+
+    def runs(self) -> bool | None:
+        """Whether the child itself still runs, its exit told or not. None: nothing here can tell. ``/proc`` can hide a
+        process that runs (hidepid), so its silence is no end."""
+        if self.returncode is not None or self.over:
+            return False
+        if self.held is not None:
+            return _ready(self.held) is False
+        if self.method != "forkserver":
+            self.poll()
+            return not self.over
+        if told := _ready(self.sentinel):
+            return False
+        try:
+            ticks, fields = linux_process_stat(self.pid)
+            # a first thread that ended alone (Z) leaves the others running
+            ended = ticks != self.began or fields[0] == b"Z" and int(fields[17]) <= 1 if self.began else None
+        except (OSError, ValueError, IndexError):
+            ended = told is None and self.platform.pid_provably_gone(self.pid) or None
+        if ended:
+            self.over = True
+        return None if ended is None else not ended
+
+    def poll(self, flag: int = getattr(os, "WNOHANG", 1)) -> int | None:
+        """Panic lists every child here. Never wait on another reader or import a module.
+        Forkserver EOF says 255 only once the child itself is known to have ended."""
+        if self.returncode is not None:
+            return self.returncode
+        if self.method == "forkserver":
+            told = _ready(self.sentinel)
+            if told is False or told is None and self.runs() is not False:
+                return None
+            try:
+                read = self.reader.pop()
+            except IndexError:  # another reader is storing the answer
+                return self.returncode
+            try:
+                self.returncode = read(self.sentinel)
+            except (EOFError, OSError):
+                self.returncode = 255
+            return self.returncode
+        try:
+            if not self.over and os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT | flag) is not None:
+                self.over = True
+        except ChildProcessError:
+            self.over = True
+        except (AttributeError, OSError, NotImplementedError):  # no waitid: wait for the pidfd or private exit pipe
+            fd = self.sentinel if self.held is None else self.held
+            while not self.over and _ready(fd, 0 if flag else 60) is False:
+                if flag:
+                    return None
+            self.over = True
+        return super().poll(flag) if self.over and not self.sending else None
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        """Bound multiprocessing's final join after refusal. A lost broker's pipe can no longer tell the exit."""
+        if timeout is None and self.refused:
+            timeout = max(0.0, self.refused + 5.0 - monotonic())
+        if self.method != "forkserver":
+            return super().wait(timeout)
+        deadline = float("inf") if timeout is None else monotonic() + timeout
+        while (code := self.poll()) is None and (left := deadline - monotonic()) > 0:
+            if _ready(self.sentinel, left) is None:
+                if self.held is not None:
+                    _ready(self.held, left)
+                elif self.runs() is not False:
+                    sleep(min(left, 0.02))
+        return code
+
+    def launch_birth(self, platform) -> str:
+        boot = platform._proc_boot_id() if self.began else ""
+        return f"{self.began}.{boot}" if boot else ""
+
+    def _send_signal(self, sig: int) -> None:
+        """No wait or lookup even in Panic. Only an unreaped direct child can be reached by number."""
+        if self.returncode is not None or self.held is not None and _signalled(self.held, sig):
+            return
+        if self.method != "forkserver":
+            self.sending.append(sig)  # before the look at ``over``: whoever reads the status looks the other way round
+            try:
+                capture = _TREE_SIGNALS.get()
+                delivered = capture.get(self.pid) if capture and sig == getattr(signal, "SIGKILL", 9) else None
+                birth = self.launch_birth(self.platform) if delivered is not None and not self.over else ""
+                live = birth and _live_target(self.pid, birth)
+                if not self.over:
+                    result = self.deliver(self.pid, graceful=sig == getattr(signal, "SIGTERM", 15))
+                    if live and result == self.platform.SIGNAL_SENT:
+                        delivered[self.pid] = birth
+                    if result == self.platform.SIGNAL_DENIED:
+                        raise PermissionError(f"signal to child {self.pid} denied")
+                    if result not in (self.platform.SIGNAL_SENT, self.platform.SIGNAL_ABSENT):
+                        raise OSError(f"signal to child {self.pid} failed")
+            finally:
+                self.sending.pop()
+            return
+        if _ready(self.sentinel if self.held is None else self.held):
+            return
+        self.refused = monotonic()
+        with contextlib.suppress(OSError):  # shut already
+            self.channel.shutdown(socket.SHUT_WR)  # unlike a close, it reaches the child whoever inherited this end
+        raise OSError(f"no descriptor takes a signal to process {self.pid}: it was only asked, on its channel, to end")
+
+    def admit(self) -> bool:
+        """Prove the actual child's descriptor takes signals before releasing its entry point."""
+        if self.method != "forkserver":
+            return True
+        try:
+            if self.held is not None:
+                signal_process(self.held, 0)
+                return self.channel.send(b"+") == 1
+        except OSError:
+            pass
+        return False
+
+    def terminate(self) -> None:
+        """multiprocessing asks its children so when this process exits, one after another: one refusal must not keep
+        it from the next. Whoever has to know calls ``kill``."""
+        with contextlib.suppress(OSError):
+            super().terminate()
+
+
+def _admitted(channel, target, *args, **kwargs):
+    """A refused launch sees EOF. It never registers, publishes readiness or takes work from the shared queue."""
+    if channel.recv(1) == b"+":
+        target(*args, **kwargs)
+
+
+def hold_child(process: Any, witness: Any, channel: Any) -> None:
+    """Pin the Linux child at launch. Its private channel proves a forkserver child before admission."""
+    from multiprocessing import get_start_method
+    from multiprocessing.process import BaseProcess
+    from ouroboros import platform_layer as platform
+
+    if not platform.IS_LINUX or not isinstance(process, BaseProcess):
+        return
+    if (process._start_method or get_start_method()) == "forkserver":
+        from functools import partial
+
+        process._target = partial(_admitted, witness, process._target)
+    native, link = process._Popen, ""
+    if witness is not None:  # the directly spawned queue manager needs no channel
+        with contextlib.suppress(OSError):
+            link = os.readlink(f"/proc/self/fd/{witness.fileno()}")
+
+    def launch(starting):
+        del starting._Popen  # the child is sent this whole object, and a function of this process cannot go with it
+        popen = native(starting)
+        popen.__class__ = type("Popen", (HeldChild, type(popen)), {})
+        popen.hold(link, channel)
+        return popen
+
+    process._Popen = launch
+
+
+def held_child(process: Any) -> HeldChild | None:
+    """The launch witness, absent outside Linux or for a Process started without ``hold_child``."""
+    popen = getattr(process, "_popen", None)
+    return popen if isinstance(popen, HeldChild) else None
+
+
+def child_runs(process: Any) -> bool | None:
+    """The hold or exit sentinel sees death even before a concurrent poller stores its status."""
+    from multiprocessing.connection import wait
+    from multiprocessing.process import BaseProcess
+
+    if (child := held_child(process)) is not None:
+        return child.runs()
+    return process.is_alive() and not (isinstance(process, BaseProcess) and wait([process.sentinel], 0))
+
+
+def child_births(process: Any) -> tuple[str, str]:
+    """The birth and the kernel birth of a child of this process; both empty where nothing shows them to be its own.
+    A held child's come from its launch, never from a later look at its number. Of another they are read between two
+    answers that it runs (``child_runs``), and never of a forkserver's: that one frees the number before it tells."""
+    from ouroboros import platform_layer as platform
+    from ouroboros.process_identity import process_kernel_birth
+
+    if (child := held_child(process)) is not None:
+        return (child.launch_birth(platform),) * 2
+    if getattr(getattr(process, "_popen", None), "method", "") == "forkserver" or not child_runs(process):
+        return "", ""
+    births = platform.process_start_time(process.pid), process_kernel_birth(process.pid) or ""
+    return births if child_runs(process) else ("", "")
+
+
 def _ps(pid: int, field: str, env: dict | None = None) -> str:
     try:
         out = subprocess.run(["ps", "-o", field, "-p", str(pid)], capture_output=True, text=True, timeout=5, env=env)
@@ -443,12 +719,19 @@ def still_running(births: dict[int, str]) -> dict[int, str]:
     return {pid: birth for pid, birth in births.items() if platform.process_start_time(pid) == birth}
 
 
-def end_measured(births: dict[int, str], *, force: bool = False) -> None:
-    """Ask, or ``force``, the end of each process that still bears its birth."""
+def end_measured(births: dict[int, str], *, force: bool = False) -> list[dict]:
+    """Report the request for each measured process. Only a subsequent observation can confirm exit."""
     from ouroboros import platform_layer as platform
 
-    for pid, birth in still_running(births).items():
-        platform.deliver_signal(pid, graceful=not force, birth=birth)
+    receipts = []
+    for pid, birth in births.items():
+        with HeldPid(pid) as target:
+            result = "identity_unconfirmed"
+            if birth and platform.process_start_time(pid) == birth:
+                result = platform.deliver_signal(target, graceful=not force, birth=birth)
+            receipts.append({"pid": pid, "requested": result == platform.SIGNAL_SENT,
+                             "confirmation": "unconfirmed", "result": result})
+    return receipts
 
 
 def seen_ended(pid: int, birth: str) -> bool:
@@ -463,12 +746,12 @@ def seen_ended(pid: int, birth: str) -> bool:
 
 
 def kill_measured_tree(pid: int, birth: str, exclude_pids: Any = None, *, group: bool = False,
-                       left: dict[int, str] | None = None, force: bool = True) -> bool:
-    """Force the end of the POSIX process that bears ``birth`` and of all below it, each asked by its own birth, the
-    group it leads first where ``group`` says so and no spared process is in it. True: that process, or its group, took
-    the signal; False: it is not proven there (nobody was asked then), it is spared, no signal reached it, or a doubt
-    kept it. A birth read alike after two looks that both show its bearer below the root is that process's own; it is
-    compared again as each is asked.
+                       left: dict[int, str] | None = None, force: bool = True, child: HeldChild | None = None) -> bool:
+    """Stop a matching root and its descendants, the root last. A listed group may go first if nobody is spared in
+    it. True means the root or its group took the signal. Linux workers have a launch hold (``child``) or, on
+    recovery, a descriptor opened before rechecking the recorded birth. Open descendants before the last look
+    and require their descriptors and the root's still to be live. Without a root descriptor only the caller's
+    direct-child backstop can signal.
 
     ``left`` gains, with the birth last read, whoever was seen below the root, asked or not and shown by the last look or
     not: a signal is no end, nor is leaving the tree, since an exited starter gives up its children even while its number
@@ -478,40 +761,83 @@ def kill_measured_tree(pid: int, birth: str, exclude_pids: Any = None, *, group:
     nobody new, a second at most; without it there are two, and births are read after the first only. Without ``force``
     nobody is asked while somebody below the root is unproven or the table unread, and a refusal stops the pass, so the
     root runs on as the proof of what it started."""
+    held: dict[int, int] = {}
+    try:
+        return _kill_measured_tree(pid, birth, exclude_pids, group, left, force, child, held)
+    finally:
+        for descriptor in held.values():
+            os.close(descriptor)
+
+
+def _kill_measured_tree(pid: int, birth: str, exclude_pids: Any, group: bool, left: dict[int, str] | None, force: bool,
+                        child: HeldChild | HeldPid | None, held: dict[int, int]) -> bool:
     from ouroboros import platform_layer as platform
 
+    if platform.IS_LINUX and child is None and not group:
+        child = HeldPid(pid).acquire()  # the ledger's root, held through both looks just like its descendants
+        if child.held is not None:
+            held[pid] = child.held
     lost, births, deadline = {}, {}, monotonic() + (0.0 if left is None else 1.0)
     while True:
         seen, unread = births, None if left is None else []
+        for target in () if child is None else seen.keys() - held.keys() - {pid}:
+            with contextlib.suppress(OSError):  # whoever stays without one is not asked
+                held[target] = open_pidfd(target)
         targets, spared = platform._tree_kill_targets(pid, exclude_pids, unread)
         births = {target: seen.get(target, "") if seen and left is None else platform.process_start_time(target)
                   for target in targets}
         lost.update({target: born for target, born in seen.items() if target not in births})
         if births.get(pid) != birth or births.items() <= seen.items() or seen and monotonic() >= deadline:
             break
-    rooted = bool(birth) and births.get(pid) == birth == platform.process_start_time(pid)
-    proven = {target for target, born in births.items() if rooted and born and seen.get(target) == born}
+    rooted = (bool(birth) and births.get(pid) == birth == platform.process_start_time(pid)
+              and (child is None or child.runs() is True))
+    proven = {target for target, born in births.items() if rooted and born and seen.get(target) == born and (
+        child is None or target == pid or target in held and _ready(held[target]) is False)}
     if left is not None:
         left.update({target: born for target, born in {**lost, **births}.items() if target != pid})
         if unread:
             left.setdefault(pid, birth)
         elif rooted and left.get(pid) == birth:
             del left[pid]
-    if not rooted or not force and (unread or any(
+    if not rooted or child is not None and child.held is None or not force and (unread or any(
             not seen_ended(target, born) for target, born in births.items() if target not in proven)):
         return False
-    asked = bool(group and platform.process_group_id(pid) == pid != platform.current_process_group_id()
+    asked = bool(group and child is None
+                 and platform.process_group_id(pid) == pid != platform.current_process_group_id()
                  and not any(platform.process_group_id(kept) == pid for kept in spared)
                  and platform.kill_process_group_id(pid))
+    delivered = (_TREE_SIGNALS.get() or {}).get(pid)
     for target in targets:  # the root last
         if target not in proven:  # seen to end meanwhile or not: whoever bears that number now is not asked
             continue
-        sent = platform.process_start_time(target) == births[target] and platform.force_kill_pid(target)
+        # Delivery and exit are separate: even a zombie may accept a POSIX signal.
+        live = delivered is not None and _live_target(target, births[target])
+        if child is not None:
+            try:
+                signal_process(child.held if target == pid else held[target], getattr(signal, "SIGKILL", 9))
+                sent = True
+            except ProcessLookupError:
+                sent = None  # already gone; not a delivery by this caller
+            except OSError:
+                sent = False
+        else:
+            sent = platform.process_start_time(target) == births[target] and platform.force_kill_pid(target)
+        if live and sent is True:
+            delivered[target] = births[target]
         if target == pid:
             asked = asked or sent is not False
         elif sent is False and not force and not seen_ended(target, births[target]):
             return False
     return asked
+
+
+def _live_target(pid, birth):
+    try:
+        from ouroboros.process_identity import observe_process
+
+        return observe_process(pid) == (birth, True)
+    except Exception:
+        return False  # a missing observation never changes whom the stop asks
 
 
 def port_listeners(port: int, among: Any = ()) -> dict[int, str]:
@@ -599,7 +925,7 @@ def capture_process_stop_target(pid: int) -> dict:
             raise ProcessLookupError("the target has no readable start")
     else:
         import io
-        handle = io.FileIO(os.pidfd_open(pid), mode="rb", closefd=True)
+        handle = io.FileIO(open_pidfd(pid), mode="rb", closefd=True)
     return {"pid": pid, "handle": handle, "pgid": platform.process_group_id(pid), "birth": birth}
 
 

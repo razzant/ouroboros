@@ -489,7 +489,7 @@ def test_a_live_line_keeps_its_node_through_history_adoption_and_reopens_from_it
             if parent.get_attribute('data-expanded') != '1':
                 parent.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
             owner = page.locator(f'{feed} .chat-live-card[data-task-id="{row["task_id"]}"]')
-            if line_kind == 'full-result':  # the line is a helper's: read under its root's map once picked there
+            if line_kind == 'full-result':  # the line is a helper's: read on its root's map once picked there
                 pick_on_map(page, 'adopt-child', within=feed)
             if owner.get_attribute('data-expanded') != '1':
                 owner.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
@@ -788,7 +788,7 @@ def test_a_wheel_inside_a_box_supersedes_a_landing_still_reading_and_its_late_an
             child = page.locator(f'{feed} .chat-live-card[data-task-id="nested-child"]')
             for card in (page.locator(f'{feed} .chat-live-card[data-task-id="nested-parent"]'), child):
                 card.wait_for(state='attached')
-                if card is child:  # a helper is read under its root's map once picked there
+                if card is child:  # a helper is read on its root's map once picked there
                     pick_on_map(page, 'nested-child', within=feed)
                 if card.get_attribute('data-expanded') != '1':
                     card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()

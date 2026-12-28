@@ -74,7 +74,9 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
             : document.querySelector?.('.page.active');
         const bar = place?.querySelector?.('.chat-page-header, .project-panel-bar, .app-page-header');
         const field = focused || (shown ? page.querySelector?.('.chat-field textarea') : null);
-        const box = place?.closest?.('.place-window'), air = box ? box.parentElement.clientHeight - box.offsetHeight : 0;
+        // The air is a share of a low app's height (style.css --place-air): less of it stands over a keyboard.
+        const box = place?.closest?.('.place-window'), app = box?.parentElement.clientHeight;
+        const air = box ? (app - box.offsetHeight) * Math.min(1, h / app) : 0;
         return h - air >= (bar?.getBoundingClientRect?.().height || 0) + lineOf(field);
     }
 

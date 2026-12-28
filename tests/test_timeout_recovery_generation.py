@@ -169,6 +169,7 @@ def test_captured_timeout_job_closes_only_its_dead_local_invocation(timed_out, m
             task_reaper.reap_timed_out_task(t.job)
         from ouroboros import custody_owed
         assert load_task_result(t.root, "old-task")["launch_handoffs"] == {"op": claim}, "the locked door only owes"
+        monkeypatch.setattr("ouroboros.platform_layer.pid_provably_gone", lambda pid: pid == 880001)
         assert custody_owed.drain() == 0
         row = load_task_result(t.root, "old-task")
         assert not row.get("launch_handoffs", {}), row

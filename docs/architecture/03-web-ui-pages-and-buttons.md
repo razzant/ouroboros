@@ -28,7 +28,7 @@ Works, questions and cards (§3.1)
   chat_decision.js, question_presentation.js, main_waiting.js — questions and what waits
   secret_hitl.js, panic_recovery.js, task_phase_chip.js — a secret's form; works held by a Panic; the phase
   work_portal.js, task_episodes.js, project_handoff.js, project_answer.js — a Project's work in Main
-  task_map*.js, child_lineage.js, helper_words.js — the map of a tree, its teams and what each helper said last
+  task_map*.js, child_lineage.js, helper_words.js, tool_steps.js, helper_facts.js — the map of a tree, its teams, what each helper said and did last, its time, tokens and price
   chat_cards.js, card_components.js, card_frames.js — living cards and their apps
   project_reference.js, task_reference.js — links to a Project or a task
   project_activity.js, work_status.js, status_mark.js, room_work.js — marks and lists of works
@@ -54,7 +54,8 @@ Settings and accounts (§3.2)
   subagents_settings.js, agent_reasoning_facets.js, subagent_status_primitives.js, route_editor_primitives.js — Agents
   harness_account*.js, account_resources.js, account_credits.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js, claude_model_source.js — accounts of outside agents
 First start (§2)
-  onboarding_agents_step.js, onboarding_key_check.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js, onboarding_overlay.js, setup_restart.js — steps of setup, a typed key tried, the connection card, the frame, its restart
+  onboarding_sheet.js, onboarding_way.js, onboarding_language_chip.js, onboarding_overlay.js, setup_restart.js — the sheet of setup, who thinks, the frame, its restart
+  onboarding_signin.js, onboarding_agents_step.js, onboarding_key_check.js, onboarding_local_model.js, onboarding_starter_skills.js, onboarding_connection_card.js, qr_svg.js, onboarding_limits.js, onboarding_summary.js — its steps
 Shared
   page_header.js, ui_interactions.js, scroll_fade.js, utils.js, ui_primitives.js — headers, dialogs, menus, helpers
   i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translation of the interface
@@ -91,11 +92,13 @@ Code: `pages.js`, `projects_nav.js`, `panel_widths.js`, `layout.js`, `web/style.
 
 ### Theme, frames and alerts
 
-My human chooses Light, Dark or System, and only that choice decides the palette. As a rule a cookie named after the installation keeps the choice, so it survives a change of port. A skill's frame gets neither my design tokens nor this choice unasked, only a light or dark colour scheme.
+My human chooses Light, Dark or System, and only that choice decides the base theme. As a rule a cookie named after the installation keeps the choice, so it survives a change of port. A skill's frame gets neither my design tokens nor this choice unasked, only a light or dark colour scheme.
+
+Adding or removing a module's stylesheet repaints charts, diagrams and app cards. The page saves URLs only on exit to leave room for edits. The next load waits up to a second before paint, skipping held modules (`?hold=all` skips all).
 
 One subscription for the whole page raises the alerts. It hears only live messages, so neither history nor a reconnect raises one. The desktop app offers each alert to the system first; if the system certainly did not take it, the page shows it. An accepted alert does not prove that it was shown, because macOS can accept one that it hides.
 
-Code: `web/theme.js`, `theme_palette.js`, `notifications.js`, `web/app.js`.
+Code: `web/theme.js`, `web/early_looks.js`, `theme_palette.js`, `host_modules.js`, `notifications.js`, `web/app.js`.
 
 ### Files
 

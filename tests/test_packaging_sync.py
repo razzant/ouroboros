@@ -203,8 +203,8 @@ def test_readme_prioritizes_macos_dmg_install_and_model_access():
     assert "Ouroboros-<version>.dmg" in readme
     assert "drag `Ouroboros.app` onto the **Applications** shortcut" in readme
     assert 'src="assets/install-macos.png"' in readme
-    assert "Codex account as the Main model source" in readme
-    assert "supported remote provider API key, or use a local GGUF model" in readme
+    assert "sign in with a ChatGPT plan (Codex)" in readme
+    assert "add an API key of a supported provider, or run a local model" in readme
     assert "https://ouroboros-agent.ai/install/#linux" in readme
     assert (
         "badges%2Fdownloads.json)](https://ouroboros-agent.ai/install/)"
@@ -249,8 +249,8 @@ def test_install_page_matches_macos_quick_start_and_model_prerequisite():
     assert macos_section.count("<li>") == 3
     assert "Applications</strong> shortcut" in install_page
     assert 'src="/assets/install-macos.png?v=' in install_page
-    assert "Codex account as the Main model source" in install_page
-    assert "supported remote provider API key, or use a local GGUF model" in install_page
+    assert "sign in with a ChatGPT plan (Codex)" in install_page
+    assert "add an API key of a supported provider, or run a local model" in install_page
     assert "Normal installation does not require cloning the repository, Python, or uv" in install_page
     assert "verification evidence, not additional installers" in install_page
     assert install_page.index("platform-downloads") < install_page.index(
@@ -329,6 +329,14 @@ def test_safety_prompt_protected_path_list_mirrors_runtime_policy():
     listed = set(re.findall(r"`([^`]+)`", sentence + "`"))
     expected = set(PROTECTED_RUNTIME_PATHS) | set(PROTECTED_RUNTIME_PATH_PREFIXES)
     assert listed == expected, listed ^ expected
+
+
+def test_safety_prompt_names_the_key_of_the_owners_passive_words():
+    """A wake's observation (``ouroboros/safety_wake.py``) gives the Supervisor the owner's words from other
+    conversations under one key, and only the rule that names it keeps them from reading as consent. Renamed on one
+    side alone, an answer on another work's card would pass as an answer to this call."""
+    safety_md = (REPO / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
+    assert "`occasion.wake_observation.passive_owner`" in safety_md
 
 
 # Siblings of a protected module family that stay editable in Advanced, each with its reason. Every other

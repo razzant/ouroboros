@@ -257,11 +257,12 @@ def test_every_page_and_settings_tab_meets_shell_contract(gate_ui, tmp_path, wid
         for name in pages:
             open_nav(page, name)
             root = f'#page-{name}'
-            # The whole window with its own ×, which stands outside the page.
-            assert page.locator('.place-close').is_visible() != (page.locator('html').get_attribute('data-telegram-back') == 'back')
-            facts[f'{name}/window'] = page.evaluate(MEASURE, '#place-window')
-            if any(facts[f'{name}/window'].values()):
-                failures[f'{name}/window'] = facts[f'{name}/window']
+            assert (page.locator('html').get_attribute('data-place-open') or 'chat') == name
+            if name != 'chat':  # the whole window of a place with its own ×, which stands outside the page
+                assert page.locator('.place-close').is_visible() != (page.locator('html').get_attribute('data-telegram-back') == 'back')
+                facts[f'{name}/window'] = page.evaluate(MEASURE, '#place-window')
+                if any(facts[f'{name}/window'].values()):
+                    failures[f'{name}/window'] = facts[f'{name}/window']
             if name == 'settings':
                 def measure_settings(view):
                     # A page that moved to Extensions (MCP servers, a skill's form, the skill sources) is walked by its

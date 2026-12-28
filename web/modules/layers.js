@@ -86,8 +86,12 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
     const listeners = new Set();
     const inerted = new Set();
     // A page reloaded with a layer open starts on the entry that layer had: it serves the next one, or is given up by the
-    // first commit that leaves the stack empty (app.js makes one at the start), or Back would first do nothing.
-    const hist = { armed: history?.state?.ouroLayers === LAYER_STATE.ouroLayers, skip: 0, queued: false };
+    // first commit that leaves the stack empty (app.js makes one at the start), or Back would first do nothing. A phone's
+    // interface size other than 100 % (theme.js) is the page's own scale, which going back takes to the earlier entry's:
+    // there the entry only waits for the next layer.
+    const onLeftEntry = () => history?.state?.ouroLayers === LAYER_STATE.ouroLayers;
+    const scale = Number(doc?.documentElement?.style?.getPropertyValue?.('--interface-scale') || 1);
+    const hist = { armed: onLeftEntry() && scale === 1, skip: 0, queued: false };
     let disposed = false;
     let depth = 0;        // nested batches settle once, at the outermost end
     let change = null;    // that batch's layers: newly pushed ids, removed layers
@@ -153,7 +157,7 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
             if (hist.skip) return; // finish consuming the old sentinel before arming a newly opened layer
             try {
                 if (stack.length && !hist.armed) {
-                    history.pushState(LAYER_STATE, '');
+                    if (!onLeftEntry()) history.pushState(LAYER_STATE, '');
                     hist.armed = true;
                 } else if (!stack.length && hist.armed) {
                     hist.armed = false;

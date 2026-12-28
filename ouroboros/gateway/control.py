@@ -375,7 +375,10 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         except Exception:
             log.warning("rollback restart request failed", exc_info=True)
             restarting = False
-        if not restarting:
+        if restarting:
+            from supervisor.worker_health import record_update_restart
+            record_update_restart()
+        else:
             handoff.resume_inline()
         return 200, {"status": "ok" if restarting else "restart_required", "message": msg,
                      "restarting": restarting, "switch_deferred": deferred}
@@ -674,17 +677,13 @@ def _quiesce_repo_writers(reason: str) -> list[str]:
 def _stop_repo_writers(reason: str) -> list[str]:
     """Close new writers, drain in-process turns, settle the server's own maintenance, then prove the pool stopped."""
     from supervisor.git_ops import DRIVE_ROOT
-    from supervisor.workers import (
-        close_repo_writer_admission,
-        drain_repo_writers,
-        kill_workers_for_update,
-        open_repo_writer_admission,
-        repo_writer_gate_held,
-    )
+    from supervisor import restart_retention as returns, workers as worker_state
+    from supervisor.worker_health import observe_stopping_calls
+    from supervisor.workers import drain_repo_writers, open_repo_writer_admission
 
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
-    held = repo_writer_gate_held()  # an earlier refused stop still holds work: this one opens nothing it did not close
-    close_repo_writer_admission(f"managed_update:{reason}", restart_transaction_id)
+    held = worker_state.repo_writer_gate_held()  # this stop opens nothing it did not close
+    worker_state.close_repo_writer_admission(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
     blocked = [f"active:{label}" for label in drain_repo_writers()]
     if not blocked:  # the server's own maintenance yields before any author is interrupted; its lanes read this gate
@@ -695,8 +694,6 @@ def _stop_repo_writers(reason: str) -> list[str]:
     if blocked:
         open_repo_writer_admission()
         return blocked
-    from supervisor import restart_retention as returns, workers as worker_state
-
     try:
         with worker_state._queue_lock:
             update_returns = returns.capture_update_returns(DRIVE_ROOT, worker_state.RUNNING, worker_state.WORKERS,
@@ -737,11 +734,10 @@ def _stop_repo_writers(reason: str) -> list[str]:
         for task_id, captured in update_returns["rows"].items():
             captured["returning"] = task_id in return_ids
     update_progress.advance("stopping_workers")
-    survivors = kill_workers_for_update(
-        result_reason="Task interrupted by an owner-requested managed update.",
-        terminal_status="interrupted",
-        preserve_running_task_ids=preserve_running_task_ids,
-    )
+    with observe_stopping_calls(DRIVE_ROOT, worker_state.RUNNING) as interrupted:
+        survivors = worker_state.kill_workers_for_update(
+            result_reason="Task interrupted by an owner-requested managed update.",
+            terminal_status="interrupted", preserve_running_task_ids=preserve_running_task_ids)
     if survivors:
         if not held and survivors[0].startswith("services: "):
             open_repo_writer_admission()  # refused before any work was asked to end: the gate stays as this stop found it
@@ -769,8 +765,10 @@ def _stop_repo_writers(reason: str) -> list[str]:
     except Exception as exc:
         custody_blockers = [f"custody_ledger:{type(exc).__name__}: {exc}"]
     blockers = [f"service:{label}" for label in failed] + custody_blockers
-    if not blockers and restart_transaction_id:  # a helper started after the returns were named (#3192);
-        returns.name_late_returns(DRIVE_ROOT, restart_transaction_id)  # a stop that did not quiesce adds no names
+    if not blockers:
+        if restart_transaction_id:  # a helper started after the returns were named (#3192)
+            returns.name_late_returns(DRIVE_ROOT, restart_transaction_id)
+        update_returns["interrupted_calls"] = (restart_transaction_id, interrupted)
     return blockers
 
 
@@ -922,6 +920,8 @@ def _restart_response(request: Request, *, strategy: str, plan: dict, keep_branc
         restarting = False
         restart_error = f"{type(exc).__name__}: {exc}"
     if restarting:
+        from supervisor.worker_health import record_update_restart
+        record_update_restart()
         update_progress.advance("restart_requested")
         return UTF8JSONResponse({"status": "ok", "restarting": True, **details})
     if handoff is not None:

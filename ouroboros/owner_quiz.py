@@ -748,7 +748,7 @@ def record_answered(
     drive_root: Any, task_id: str, *,
     quiz_id: str, option_index: Optional[int], request_id: str, comment: str = "",
     allow_expired: bool = False, attachments: Optional[List[Dict[str, Any]]] = None,
-    attachment_route: Optional[Dict[str, Any]] = None,
+    attachment_route: Optional[Dict[str, Any]] = None, reply_excerpt: Optional[Dict[str, Any]] = None,
     answer_source: str = "web", answer_surface: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Ingress-side answer write — request-id idempotent, first answer wins (``answer_surface``: the Telegram bot and
@@ -761,7 +761,8 @@ def record_answered(
     file the bundled bridge's Reply carried (``chat_uploads``), stored with this winner only;
     a file alone is an answer without words. ``attachment_route``: the native recipient that
     acceptance confirmed for it (``vision_media_recipient``), host-only and kept beside it: every
-    delivery and retry restores this one and none resolves another.
+    delivery and retry restores this one and none resolves another. ``reply_excerpt``: the part of the
+    card their Reply quotes (``answer_facts.quoted_part``); alone it answers nothing.
 
     ``allow_expired`` admits the LATE answer (В17a=A): a structurally expired
     card of a finished task is still answerable, and the accepted block carries
@@ -833,6 +834,7 @@ def record_answered(
             # No index key at all for an own answer — see the docstring.
             **({"answered_index": int(option_index)} if option_index is not None else {}),
             **({"comment": str(comment)} if str(comment or "").strip() else {}),
+            **({"reply_excerpt": dict(reply_excerpt)} if reply_excerpt else {}),
             **({"attachments": [dict(ref) for ref in attachments]} if attachments else {}),
             **({"_attachment_route": dict(attachment_route)} if attachments and attachment_route else {}),
         })
@@ -982,9 +984,10 @@ def quiz_answer_frame(
         f"answered {block.get('answered_at')}.",
         f"Question was: {block.get('question')}",
     ]
+    from ouroboros.answer_facts import option_answer, quoted_part
+
     route, source_context = quiz_answer_route(block)
-    if route:
-        lines.append(route)
+    lines += filter(None, (quoted_part(block), route))
     above = words_above and bool(str(comment or "").strip())
     if option_index is None and not comment and block.get("attachments"):
         lines.append("The owner answered with an attachment and no words, without choosing an offered option.")
@@ -994,8 +997,6 @@ def quiz_answer_frame(
             + (f"option. {ANSWER_WORDS_ABOVE}" if above else f"option. Verbatim: {comment}")
         )
     else:
-        from ouroboros.answer_facts import option_answer
-
         lines.append(option_answer(block, option_index, comment, asker=asker, reader=reader, model_input=model_input,
                                    words_reference=ANSWER_WORDS_ABOVE if above else ""))
     from ouroboros.chat_uploads import retained_attachments_note  # the host names the files, never in owner words

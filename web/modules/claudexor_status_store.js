@@ -68,7 +68,7 @@
 
 import { apiFetch, createAccountReset, getAccountReset, refreshAccountResources, withinRequestLifetime } from './api_client.js';
 import { harnessPresentation } from './harness_presentation.js';
-import { createObservationReads, lifecycleVerdict, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
+import { createObservationReads, isSubscriptionKind, lifecycleVerdict, resourceCapabilitiesRead } from './claudexor_observation_reads.js';
 import { fmt, tx } from './i18n.js';
 import { isLeaving } from './layout.js';
 
@@ -289,11 +289,6 @@ export function enginePhase(status) {
     if (verdict !== 'down') return verdict;
     return daemon?.self_started || daemon?.silent ? 'silent' : STOPPED.has(String(daemon?.state || '')) ? 'stopped' : '';
 }
-
-// The typed refusals of a preview the engine did not answer (`ouroboros/gateway/onboarding.py`
-// resolve_install_preset), read here beside the daemon states so no consumer spells that vocabulary itself.
-const ENGINE_UNANSWERED = new Set(['daemon_unavailable', 'daemon_timeout']);
-export const engineUnanswered = (code) => ENGINE_UNANSWERED.has(code);
 
 export function facetReadState(payload, facet, { transportError = '' } = {}) {
     // The ONE place that decides what an empty collection MEANS, for ONE facet.
@@ -583,7 +578,7 @@ export function statusPayloadValid(payload) {
         && Array.isArray(payload.quota);
 }
 
-export function accountRows(payload) {
+export function accountRows(payload, { subscriptionSeats = false } = {}) {
     // Consume the REAL ControlCredentialProfilesResponse shape (Claudexor
     // packages/schema/src/credential-profile.ts): `profiles` is an ARRAY of
     // wrapper objects `{profile, status, identity}` with snake_case fields —
@@ -600,6 +595,10 @@ export function accountRows(payload) {
     const profiles = payload?.profiles?.profiles || [];
     for (const wrapper of Array.isArray(profiles) ? profiles : []) {
         const profile = wrapper?.profile || {};
+        // Setup's _profile_seat_verdict requires explicit enablement even on an older roster.
+        const status = wrapper?.status || {};
+        if (subscriptionSeats && (!profile.enabled || !isSubscriptionKind(profile.credential_kind)
+            || status.verification !== 'passed' || (status.availability && status.availability !== 'available'))) continue;
         rows.push({
             harness: String(profile.harness_id || ''),
             profile_id: String(profile.profile_id || ''),
@@ -612,7 +611,7 @@ export function accountRows(payload) {
             // Absent reads as enabled (fail-open): an older payload without
             // the field must not paint every account excluded from rotation.
             enabled: profile.enabled !== false,
-            status: wrapper?.status || {},
+            status,
             location_refusal: locationRefusal(profile, wrapper?.status),
         });
     }

@@ -435,11 +435,16 @@ async def api_skill_uninstall(request: Request) -> JSONResponse:
 
 
 async def api_onboarding_starter_skills(request: Request) -> JSONResponse:
+    from ouroboros.onboarding_connections import MINIAPP_HEADER
     from ouroboros.skill_starter import starter_groups
 
     try:
-        return JSONResponse(await asyncio.to_thread(starter_groups, request_drive_root(request),
-                                                    repo_dir=request_repo_dir(request)))
+        offer = await asyncio.to_thread(starter_groups, request_drive_root(request), repo_dir=request_repo_dir(request))
+        if request.headers.get(MINIAPP_HEADER, "").strip():  # Finish refuses a card's values from there: none is offered
+            for group in offer["groups"]:
+                for item in group["items"]:
+                    item.pop("connection", None)
+        return JSONResponse(offer)
     except Exception as exc:
         return json_exception(exc, context="starter skills read failed")
 

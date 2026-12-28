@@ -66,6 +66,58 @@ def capture_child(monkeypatch):
     assert not errors
 
 
+def terminal(rid="run-one", text="complete answer", seq=4):
+    return {"summary": {"runId": rid, "state": "succeeded", "spendUsd": 0.25,
+        "spendEstimated": False, "effectiveAccess": "readonly"}, "lastSeq": seq,
+        "primaryOutput": {"text": text, "bytes": len(text.encode()), "truncated": False}}
+
+
+@pytest.fixture
+def driven_runtime(tmp_path, monkeypatch, capture_child):
+    """Keep the real driver parked while exercising its real tick and physical jobs on a controlled clock."""
+    from ouroboros import delegate_collection as body
+
+    entered = threading.Event()
+    tick = body.BodyRuntime.tick
+
+    def park(runtime):
+        entered.set()
+        assert runtime.stop.wait(60)
+
+    monkeypatch.setattr(body.BodyRuntime, "tick", park)
+    clock = [0.0]
+    monkeypatch.setattr(body, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    class Gateway:
+        def get_run(self, rid, **kwargs):
+            return terminal(rid)
+
+        def close(self):
+            pass
+
+    runtime = body.start_body_runtime(tmp_path, gateway_factory=Gateway)
+
+    def step():
+        tick(runtime)
+        with runtime.lock:
+            jobs = list(runtime.collections.values()) + list(runtime.reads.values())
+        for job in jobs:
+            job.result(timeout=30)
+        if capture_child.drain(tmp_path):
+            tick(runtime)  # server publishes the child's result under its fresh owner check
+            for future in list(runtime.collections.values()):
+                future.result(timeout=30)
+
+    try:
+        assert entered.wait(3)
+        runtime._compact_wait = False  # past the first look: this engine is known to have no shared wait
+        yield runtime, clock, step
+    finally:
+        runtime.close()
+        runtime.thread.join(30)
+        assert not runtime.thread.is_alive()
+
+
 @pytest.fixture
 def idle_maintenance_child(monkeypatch):
     """A stopped maintenance dispatcher, for a test that runs other duties through the real periodic tick.

@@ -113,15 +113,15 @@ def _prune_cancellation_fences(*, protected: set[str]) -> None:
         CANCELLED_ROOT_FENCES.pop(stale, None)
 
 
-def root_cancellation_fenced(task: Dict[str, Any], root_task_id: str = "") -> bool:
+def root_cancellation_fenced(task: Dict[str, Any], root_task_id: str = "", ancestry: Optional[dict] = None) -> bool:
     """Whether this task descends from ANY task whose cancellation has begun.
 
     The full ANCESTRY is walked (not just root/immediate parent): `/api/tasks/{id}/
     cancel` accepts any live id, so a mid-tree cascade must also refuse a grandchild
     that a still-live deeper descendant schedules afterwards — its root is the
     original root and its parent is not the cancelled node. Callers hold the queue
-    lock, so the live maps are a consistent view; the walk is depth-bounded exactly
-    like the cascade snapshot's.
+    lock. A scan may share an initially empty ``ancestry`` only within one unchanged
+    hold of that lock. Always consult the current fences, even on a repeated path.
     """
     if not CANCELLED_ROOT_FENCES:
         return False
@@ -135,20 +135,19 @@ def root_cancellation_fenced(task: Dict[str, Any], root_task_id: str = "") -> bo
             return True
     if not parent:  # a root has no ancestry to walk: never build the live map for it
         return False
-    q = _queue_module()
-    live: Dict[str, Dict[str, Any]] = {
-        str(item.get("id") or ""): item for item in q.PENDING if isinstance(item, dict)
-    }
-    live.update({
-        str(rid): meta["task"] for rid, meta in q.RUNNING.items()
-        if isinstance(meta, dict) and isinstance(meta.get("task"), dict)
-    })
+    if ancestry is None:
+        ancestry = {}
+    if not ancestry:
+        q = _queue_module()
+        ancestry.update((str(item.get("id") or ""), item) for item in q.PENDING if isinstance(item, dict))
+        ancestry.update((str(rid), meta["task"]) for rid, meta in q.RUNNING.items()
+                        if isinstance(meta, dict) and isinstance(meta.get("task"), dict))
     seen: set[str] = set()
     while parent and parent not in seen and len(seen) < 100:
         if parent in CANCELLED_ROOT_FENCES:
             return True
         seen.add(parent)
-        ancestor = live.get(parent)
+        ancestor = ancestry.get(parent)
         parent = str(ancestor.get("parent_task_id") or "").strip() if isinstance(ancestor, dict) else ""
     return False
 
@@ -1165,6 +1164,7 @@ def _finish_captured_running(
     """
     q = _queue_module()
     from supervisor.worker_pool_lifecycle import kill_worker_tree, remember_launch_groups
+    from supervisor.worker_health import observe_stopping_calls, retire_confirmed_worker_consumers
     from ouroboros.task_results import STATUS_CANCELLED, load_task_result, write_task_result
 
     task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
@@ -1175,16 +1175,17 @@ def _finish_captured_running(
     # worker outside RUNNING, where `task_subtree_is_live` cannot see it and the
     # cascade would report a settled tree.
     try:
-        if worker.proc.is_alive():
-            if worker.proc.pid:
-                remember_launch_groups([worker])  # only a live worker still proves the group of a leader that exited
+        with observe_stopping_calls(q.DRIVE_ROOT, {task_id: meta}, process=worker.proc) as interrupted:
+            if worker.proc.is_alive():
+                if worker.proc.pid:
+                    remember_launch_groups([worker])  # only a live worker still proves the group of a leader that exited
+                    kill_worker_tree(worker.proc.pid, proc=worker.proc, keep_services=True)
+                else:
+                    worker.proc.terminate()
+            worker.proc.join(timeout=5)
+            if worker.proc.is_alive() and worker.proc.pid:
                 kill_worker_tree(worker.proc.pid, proc=worker.proc, keep_services=True)
-            else:
-                worker.proc.terminate()
-        worker.proc.join(timeout=5)
-        if worker.proc.is_alive() and worker.proc.pid:
-            kill_worker_tree(worker.proc.pid, proc=worker.proc, keep_services=True)
-            worker.proc.join(timeout=2)
+                worker.proc.join(timeout=2)
     except Exception:
         log.error("Worker teardown for %s raised; cancellation refused", task_id, exc_info=True)
         _restore_custody(task_id, worker=worker)
@@ -1218,9 +1219,9 @@ def _finish_captured_running(
         _release_intent_claim(q, task_id, intent=intent, waiting_for=wait, error=error)
         return CANCEL_FAILED
 
+    interrupted("app_restart" if (intent or {}).get("source") == "owner_restart" else "cancelled")
     _reconcile_dead_review_owner(q.DRIVE_ROOT, int(getattr(worker.proc, "pid", 0) or 0))
     with q._queue_lock:
-        from supervisor.worker_health import retire_confirmed_worker_consumers
         retire_confirmed_worker_consumers(worker, captured_running)
 
     # A terminal checkpoint can precede split-drive adoption and artifact capture.

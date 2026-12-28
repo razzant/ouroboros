@@ -153,13 +153,15 @@ types match its encoding. No network work runs in the transaction.
   can point to work-cap control; a reached independent fence (including a request maximum)
   keeps its remedy even if another observed margin is smaller. An exhausted original cap with
   an unverified exported decision calls for verifying that record, not another raise.
-- `Txn.record_evidence` CAS-writes physical failure, its transport fact, account-credit
-  selection and opaque provider bindings in `extra`, without changing money. If a caller leaves or
-  retention, pricing or settlement fails, `Txn.keep_model_response` can still record a known
-  Claudexor outcome on the open bill; `unknown` never replaces it. Before retry, private CAS
-  retains the failure source, including HTTP-200 errors. Administrative closure,
-  answer completeness and final money are separate. Only bound host timings
-  (`physical_timing_fields`) supply `duration_ms`/`ttft_ms`; late receipts keep them.
+- `Txn.record_evidence` checks the revision and saves failure, transport, credit
+  selection and opaque provider bindings in `extra` without changing money. On a
+  `dispatched` row, `interruption_cause` records a witnessed cancellation, Restart
+  or host timeout. A late bill retains `unresolved_reason`. Closure proves no cause,
+  reply or bill. If the caller leaves or
+  retention, pricing or settlement fails,
+  `Txn.keep_model_response` preserves a known Claudexor outcome over unknown.
+  Private CAS keeps failures (even HTTP 200) before retry. Late receipts keep
+  `duration_ms`/`ttft_ms` from bound host timings alone (`physical_timing_fields`).
 - **Send facts** (`net_transport.send_facts_scope`) say how far the attempt's last HTTP
   request got, as this computer saw it. Any end writes them, a release and a late one too;
   a process that died first leaves none. They change no wait, retry, state or price and hold
@@ -413,8 +415,11 @@ file. `store.py` supplies connection, tier, identity and transaction mechanics.
 A busy usage lease entry confirms non-entry (`UsageLockUnavailable`). A handoff
 refusal after COMMIT never confirms rollback; failed writes keep their error.
 
-Per-thread leases (`store_connections`) open with full durability and roll back
-on return. On a published store, a cold usage hold shares one allowance across
+Per-thread cached leases (`store_connections`) open with full durability, a
+512 KiB page cache (`SHARED_CACHE_SIZE_KIB`) with a 500-page spill threshold
+(`SHARED_CACHE_SPILL_PAGES`), and roll back on return; a nested lease opens its
+own connection with SQLite's defaults. On a published store,
+a cold usage hold shares one allowance across
 readiness (process lock and metadata), any name sidecar, inode close, setup and
 transaction entry. Warm leases get their own requested allowance. Name-tier
 SQLite waits zero; enforced writers keep a separate COMMIT allowance.

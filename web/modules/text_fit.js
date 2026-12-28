@@ -102,7 +102,8 @@ export function fitText(el, text, lines, onFit = null) {
     if (!lines || lines === Infinity) {
         fits.delete(el);
         observer?.unobserve?.(el);
-        el.textContent = value;
+        // The same words keep their node, and what the reader selected in them.
+        if (el.textContent !== value || el.firstElementChild) el.textContent = value;
         return el;
     }
     fits.set(el, { text: value, lines, width: 0, onFit });

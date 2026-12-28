@@ -288,6 +288,7 @@ def test_a_copy_its_receipt_already_stands_for_is_not_reused(tmp_path, monkeypat
     root, source = _frozen(tmp_path)
     area = _seat(root, source, "op-1")
     with monkeypatch.context() as patch:
+        patch.setattr(rc, "_set_aside", lambda *_args: None)  # the move is refused
         patch.setattr(sw, "_force_rmtree", lambda _path: None)
         first = rc.capture_seat_evidence(root, TASK, "op-1")
     assert first["cleanup_error"] and area.is_dir()  # the release left the copy behind
