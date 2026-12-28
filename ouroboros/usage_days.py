@@ -271,8 +271,8 @@ def recount(drive_root: Any, zone: str = "") -> bool:
     nothing (False) when ``days_meta`` is no longer what was opened: another count owns the rows.
 
     The window starts at the first of the previous month, or at the month of the newest stored day where an older
-    version, which moves no days, wrote for longer than that; a first count that never landed is owed whole. ``since``
-    never moves forward: older days stay as they are.
+    version, which moves no days, wrote for longer than that; ``since`` never moves forward, and older days stay as they
+    are. A first count that never landed is owed whole, and so are days cut in another zone: every midnight of theirs moved.
 
     The caller holds no settings lock. The store's own errors leave through here and change nothing that was counted.
     """
@@ -286,7 +286,7 @@ def recount(drive_root: Any, zone: str = "") -> bool:
         if counted and days == wanted and agree(txn):
             return False
         newest = max(txn.keys(DAY_SCOPE), default="")[:7]
-        window = min(previous, newest or previous) if counted else wanted["since"]
+        window = min(previous, newest or previous) if counted and days["zone"] == zone else wanted["since"]
         if days != wanted:
             days = {**wanted, "counted": None}
             txn.set_meta(DAYS_META, days)

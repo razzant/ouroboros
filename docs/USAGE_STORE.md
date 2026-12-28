@@ -861,7 +861,8 @@ and pre-ledger history, rows without a readable time. All `day` rows together eq
   wrote for longer than that, it begins with the month of the newest stored day. One
   short write adds to each day what the calls say minus what was stored, and gives the
   empty key the rest of `global`. So a writer in between loses nothing and is counted
-  once, and of two counts at a time only one lands. Older days stay as they are, and
+  once, and of two counts at a time only one lands. Older days stay as they are unless the
+  zone changes: then every kept month is read, for each of its midnights has moved.
   `since` never moves forward. A count that fails or is cut short changes nothing that
   was counted and is owed to the save of a first monthly sum or to the next start. The
   page says "Counting" only while one runs in the server's process (`count_runs`).

@@ -516,14 +516,22 @@ def test_a_return_after_months_counts_from_the_last_day_this_version_wrote(uncou
     assert days_of(root)["since"] == "2026-11"
 
 
-def test_a_new_zone_cuts_the_last_two_months_anew_and_keeps_the_older_days(uncounted, clock):
+def test_a_new_zone_cuts_every_kept_month_anew(uncounted, clock):
+    """The first sum is set abroad after months of days cut elsewhere: no kept day may differ from its own calls."""
     root = uncounted
     assert usage_days.recount(root) is True
-    clock[0] = instant("2027-03-10T10:00:00+03:00")
-    write_call(root, "february", "2027-02-28T22:00:00+00:00", 4)
-    assert spent(root)["2027-03|01"] == 4
+    clock[0] = instant("2027-01-10T10:00:00+03:00")
+    # Each side of the edges of November, December and January, in Moscow and in New York.
+    for name, moment in (("eve", "2026-10-31T22:00:00"), ("first", "2026-11-01T04:30:00"), ("leaves", "2026-11-30T22:00:00"), ("stays", "2026-12-01T04:59:59"),
+                         ("enters", "2026-12-01T05:00:00"), ("year", "2026-12-31T22:00:00"), ("january", "2027-01-01T05:00:00")):
+        write_call(root, name, f"{moment}+00:00", 1)
+    assert spent(root) == {**BEFORE, "2026-11|01": 2, "2026-12|01": 3, "2027-01|01": 2}
     assert usage_days.recount(root, "America/New_York") is True
-    assert spent(root) == {**BEFORE, "2027-02|28": 4}
+    # What October in New York reserved leaves the days with the money from before them.
+    days = {"2026-11|01": 1, "2026-11|20": 4, "2026-11|30": 2, "2026-12|01": 1, "2026-12|08": 14, "2026-12|31": 1, "2027-01|01": 1}
+    assert spent(root) == {"": 100, **days}
+    with usage_store.read(root) as txn:
+        assert {key: day.cash[0] for key, day in usage_days.fold(txn, "America/New_York", "2026-11").items()} == days
     assert {**days_of(root), "counted": None} == {"zone": "America/New_York", "since": "2026-11", "counted": None}
 
 
