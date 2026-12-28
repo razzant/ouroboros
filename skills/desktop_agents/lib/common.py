@@ -38,7 +38,7 @@ HELD_BY_RECIPIENT = "held_by_recipient"  # the chat keeps what it was given unti
 SESSION_BUSY = "session_busy"  # the chat works on a turn now; nothing sent
 CURRENT_TURN_UNAVAILABLE = "current_turn_unavailable"  # a letter only for the turn running now: no road ensures it
 CURRENT_TURN = ("this chat has no proven way to accept the letter into its running turn without starting or "
-                "interrupting a turn; nothing was queued or sent. Report the undelivered correction now")
+                "interrupting a turn; nothing was queued or sent")
 SESSION_CLOSED = "session_closed"
 SESSION_NOT_RUNNING = "session_not_running"
 SESSION_NOT_STARTED = "session_not_started"
@@ -53,6 +53,8 @@ REPLY_AMBIGUOUS = "reply_ambiguous"  # the answer could not be tied to our lette
 SENT_UNCONFIRMED = "sent_unconfirmed"  # the letter may have arrived, with no receipt: watched, never resent
 FAILED = "failed"
 WAITING_STATES = frozenset({DELIVERED_WAITING, QUEUED_NEXT_TURN})
+# The transport took the letter or may have; any other answer of an adapter is its refusal before anything left.
+_LAUNCHED = WAITING_STATES | {QUEUED_HELD, DELIVERED_STEERED, SENT_UNCONFIRMED}
 STOPPED = "the task was stopped before sending; nothing was sent"  # the detail of a ``failed`` that proves no effect
 QUEUE_DELIVERY = "AGENT_HOST_SEND_DELIVERY_QUEUE"  # the Cursor receipt that can identify an ordinary turn
 INTERRUPTED_DELIVERY = "AGENT_HOST_SEND_DELIVERY_INTERRUPTED"  # the previous turn, not this letter's answer
@@ -205,7 +207,10 @@ def signed_text(message: str, *, room: str, corr_id: str, hop: int, program: str
         how = (f"run: {shlex.join(command)} chat send --from-agent {_quote(label)}{where} --origin-program {program} "
                f"--origin-session {_quote(session_id)} --correlation-id {corr_id} --origin-hop {origin_hop} "
                '-- "<message>"')
-    return f"{opening}; to start a new message to Ouroboros later, {how})\n\n{message}"
+    # An answer mixed into work already under way cannot be proven to be this letter's, so it would not come back.
+    return (f"{opening}. If this reached you during work already in progress and needs its own answer, send that "
+            "answer once by the command here and do not repeat it in the chat. For that, or to start a new message to "
+            f"Ouroboros later, {how})\n\n{message}")
 
 
 _PLAIN = re.compile(r"[A-Za-z0-9._:-]{1,256}")  # a word no shell (bash, PowerShell, cmd.exe) reads anything into
@@ -323,8 +328,33 @@ def letter_taken(record: dict, mark: Optional[dict] = None) -> bool:
         for position in (mark, record.get("pre_send_watermark"), record.get("queue_observation")))
 
 
+NOT_SENT, UNCONFIRMED, TAKEN, WATCH_ENDED, NOT_DELIVERED = (
+    "not_sent", "unconfirmed", "taken", "watch_ended", "not_delivered")
+_PLACED = {OFFERED_CURRENT_TURN: "offered", QUEUED_NEXT_TURN: "queued", QUEUED_HELD: "held"}
+
+
+def letter_fate(record: dict, mark: Optional[dict] = None, *, observed: str = "") -> str:
+    """What became of the letter itself, in one word, apart from its timing (``missed_now``) and its answer
+    (``reply_status``). A transport's acceptance is ``unconfirmed``, never a take. A watch that ran out without one
+    (``watch_ended``) proves no failure either; ``not_sent`` and ``not_delivered`` are known: refused before anything
+    left, or accepted here and never handed to the chat."""
+    state, status, sent = record.get("state"), record.get("status"), record.get("transport_status")
+    # A proven miss of the offered turn, or a letter that needed the watcher's grant and never got one.
+    withheld = status == CURRENT_TURN_UNAVAILABLE or (
+        record.get("authority_epoch") and not record.get("granted_at") and not record.get("codex_offer"))
+    if letter_taken(record, mark) or observed == "replied" or state in ("reply_to_post", "replied"):
+        return TAKEN
+    if state in ("pending_send", "waiting_reply") and not (observed == "lost" and withheld):
+        # A look that saw no place, or failed, leaves no old queue position as if it were known now.
+        return _PLACED.get(OBSERVED_STATUS.get(observed, SENT_UNCONFIRMED) if observed else status, UNCONFIRMED)
+    if state == "failed" and sent and sent not in _LAUNCHED:
+        return NOT_SENT
+    return NOT_DELIVERED if withheld else WATCH_ENDED
+
+
 def turn_facts(record: dict, mark: Optional[dict] = None, *, observed: str = "") -> dict:
-    """One projection of turn effect and separate reply, from the send record and an optional passive look.
+    """One projection of the letter's fate, turn effect and separate reply, from the send record and an optional
+    passive look.
 
     A provider's queue delivery mode is not its current placement. An interruption of the prior turn says
     nothing about whether this letter's turn ran. An observed steer needs a take and never implies a reply.
@@ -352,14 +382,19 @@ def turn_facts(record: dict, mark: Optional[dict] = None, *, observed: str = "")
         reply = "withheld"
     elif observed in ("interrupted", "lost") or record.get("state") in ("failed", "expired"):
         reply = "unavailable"
-    elif record.get("state") in ("pending_send", "waiting_reply"):
+    elif took and record.get("state") in ("pending_send", "waiting_reply"):
         reply = "pending"
-    else:
+    else:  # nothing is owed by a chat that may never have seen the letter
         reply = "unknown"
     turn = (mark.get("steer_turn_id") or mark.get("sent_turn_id")) if steered else None
     offer_status = ("taken" if steered else "pending" if status == OFFERED_CURRENT_TURN else
                     "not_taken" if status in (CURRENT_TURN_UNAVAILABLE, FAILED) else "unknown")
-    return {"turn_effect": effect, "reply_status": reply, **({"letter_taken": True} if took else {}),
+    fate = letter_fate(record, mark, observed=observed)
+    hint = (record.get("program") == "claude_code" and fate in (UNCONFIRMED, WATCH_ENDED)
+            and mark.get("bypass_seen_before_send") is True)
+    return {"letter_fate": fate, **({"bypass_seen_before_send": True} if hint else {}),
+            "turn_effect": effect, "reply_status": reply,
+            **({"letter_taken": True} if took else {}),
             **({"offer_status": offer_status} if offer else {}),
             **({"turn_id": turn} if turn else {})}
 

@@ -52,6 +52,7 @@ AUTHORITY_FILE = fence.AUTHORITY_FILE  # the live port and per-epoch secret; onl
 _CONNECT_ACTIONS = ("status", "verify", "enable", "disable")
 _SUPERSEDED = "withdrawn: the connection it waited for was disabled"
 _SOURCE_GONE = "withdrawn: the work that wrote it stopped or ended before the chat took it"
+_NO_EPOCH = "The watcher did not confirm readiness. Its check can time out even while the skill is on"
 _BACKOFF = (1, 2, 5, 15, 30)  # seconds between the watcher's looks at one letter that still waits
 
 
@@ -80,6 +81,7 @@ class _Window:
     def check(self, stage: str, now: Optional[float] = None) -> None:
         now = time.monotonic() if now is None else now
         if now >= self.reply_by:
+            self.steps.append(("unwind", now))  # rollback and releasing locks are not time spent in the last check
             raise TimeoutError
         self.stage = stage
         self.steps.append((stage, now))
@@ -498,6 +500,8 @@ class Authority:
                         answer = await asyncio.wait_for(
                             server.run(window.deadline, self._grant, request, secret, window),
                             max(0, until - time.monotonic()))
+                        if not answer.get("ok"):
+                            window.steps.append(("refusal", time.monotonic()))  # end of the worker-to-loop return
                         if answer.get("ok") and (refusal := await self._last_look(server, secret, window)):
                             outcome, answer = refusal, {"ok": False}
                         else:
@@ -770,13 +774,16 @@ class Authority:
             connect.sidecar_registered(self.state_dir) else ""
         epoch = "" if why else self._live_epoch()
         if not epoch:
-            why = why or "the skill's watcher does not grant now (stopped, Panic or off)"
+            why = why or _NO_EPOCH
             return {**base, "status": c.FAILED, "conversation": unasked, "error": f"{why}; nothing was asked"}
         found = antigravity.verify_chat(session_id, self.state_dir, epoch, may_act=self._may_act)
         if found["visible"]:
             return {**base, "status": "ok", "conversation": found}
         why = f"{self._halt()}; nothing was asked" if found["code"] == "not_asked" else found.get("note") or \
             "the sidecar did not confirm this chat"
+        if found["code"] == "refused":
+            why = ("The sidecar refused before asking for chat metadata. The grant check may have timed out. "
+                   "Check the watcher and verify again.")
         return {**base, "status": c.FAILED, "conversation": found, "error": why}
 
     # -- the roads that need a connection and this watcher's grant ----------------------------------------
@@ -841,8 +848,7 @@ class Authority:
             return None, *self._hook_unavailable(socket_reason or "the Cursor socket is available")
         epoch = self._live_epoch()
         if not epoch:
-            return None, c.ADAPTER_NOT_CONNECTED, (f"{reason}; the skill's watcher in the running Ouroboros does not "
-                                                   "grant hook letters now, so no hook may act")
+            return None, c.ADAPTER_NOT_CONNECTED, f"{reason}. {_NO_EPOCH}. No hook may act."
         if self._chat_holds_letter(session_id):
             return None, c.FAILED, "an earlier Ouroboros message to this chat still waits for its next turn"
         meta = cursor._meta(session_id)
@@ -933,8 +939,7 @@ class Authority:
                                                    "(Antigravity restarted it); verify the chat again; nothing sent")
         epoch = self._live_epoch()
         if not epoch:
-            return None, c.ADAPTER_NOT_CONNECTED, ("the skill's watcher in the running Ouroboros does not grant "
-                                                   "sends now (stopped, Panic or off); nothing sent")
+            return None, c.ADAPTER_NOT_CONNECTED, f"{_NO_EPOCH}. Nothing sent."
         return {**row, "authority_epoch": epoch}, "", ""
 
     def _disable(self, program: str) -> dict:

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from ouroboros import peer_roster
 from ouroboros.context_sections import runtime_host_section
-from ouroboros.live_works import WORKS_LINES_HEADING, live_works_present, work_entry, work_line, works_lines
+from ouroboros.live_works import WORKS_LINES_HEADING, listed_works, live_works_present, work_entry, work_line, works_lines
 from ouroboros.memory_floor import view_tokens
 from tests import _live_works_fixture as fixture
 
@@ -26,6 +26,16 @@ def _parse(line):
         assert key not in pairs and (end == len(rest) or rest[end] == " ")
         pairs[key], at = value, end + 1
     return task_id, pairs
+
+
+def _read(lines):
+    """The lines under the legend: each work's pairs, a number of a Pause standing for the line that says it."""
+    said = {number: json.loads(text) for number, text in (line[6:].split(": ", 1) for line in lines if line.startswith("Pause "))}
+    works = dict(_parse(line) for line in lines if not line.startswith("Pause "))
+    for pairs in works.values():
+        if isinstance(pairs.get("pause"), int):
+            pairs["pause"] = said[str(pairs["pause"])]
+    return works
 
 
 def _rebuild(line):
@@ -52,12 +62,24 @@ def _rebuild(line):
             focus["source_handle"] = {"kind": "task_source", "root": "artifact_store",
                                       "sha256": focus.pop("sha256"), "size": focus.pop("size")}
         work["focus"] = focus
+    if "pause" in work:  # one Pause, which the row states as its stop, as what it waits for and as its release
+        said, since = work.pop("pause"), work.pop("pause_since")
+        both = {"release": said["release"], "state": said["state"]}
+        work["stop"] = {**both, "cause": "pause", "scope": said["scope"], "by": {**said["by"], "at": since},
+                        "paused_at": work.pop("paused_at")}
+        work["waiting"] = [{**both, "kind": "owner_pause", "reason": said["reason"], "since": since,
+                            "by": f"{said['by']['actor']}: {said['by']['text']}"}]
+        work.update(release=said["release"], refusal={})
     return work
 
 
-def _without_handle_path(work):
+def _as_its_line_has_it(work):
+    """The row without what its line leaves to a reader: the retained source's path, a Pause's ids and card labels."""
     shown = copy.deepcopy(work)
     shown.get("focus", {}).get("source_handle", {}).pop("path", None)
+    for record in (shown["stop"], *shown["waiting"]) if shown.get("stop", {}).get("cause") == "pause" else ():
+        for key in ("fence_id", "generation", "request_id", "requested_at", "text", "ui_code"):
+            record.pop(key, None)
     return shown
 
 
@@ -76,18 +98,94 @@ def _unknown_tail_row():
 def test_every_fact_of_a_row_comes_back_from_its_line(tmp_path):
     """Every kind of row the roster lists (an open owner question, the owner's Pause with its author and words, a
     held Continue, a sleep, a model wait, a project room, a dated focus with its retained source) and an unknown tail
-    on an unread record: the legend rebuilds each entry; only the retained source's path leaves, behind its reader."""
+    on an unread record: the legend rebuilds each entry; only the retained source's path and a Pause's ids and labels
+    leave, behind their readers."""
     fixture.build(tmp_path)
     present = live_works_present(tmp_path)
     works = present["works"] + [_unknown_tail_row()]
     assert {work["task_id"][3:6] for work in works} >= {"que", "pau", "hel", "sle", "mod", "pro", "unk"}
     for work in works:
         line = work_line(work)
-        assert "\n" not in line and _rebuild(line) == _without_handle_path(work)
+        assert "\n" not in line and _rebuild(line) == _as_its_line_has_it(work)
     paused = next(work for work in works if "stop" in work)
     assert "wait until I answer about the budget" in work_line(paused)  # the owner's words, in his Pause
     asked = next(work for work in works if work["open_questions"])
     assert json.dumps(asked["open_questions"][0]["question"], ensure_ascii=False) in work_line(asked)
+
+
+def _former_line(work):
+    """A work's line as versions before December 29, 2026 wrote it: its Pause whole in each of four facts."""
+    held = {key: work[key] for key in ("waiting", "stop", "release", "refusal") if work.get(key, []) != []}
+    return work_line({key: value for key, value in work.items() if key not in held}) + "".join(
+        f" {key}={json.dumps(value, ensure_ascii=False, separators=(',', ':'))}" for key, value in held.items())
+
+
+def test_a_pause_of_several_works_is_said_once_and_each_of_them_still_has_it_whole(tmp_path):
+    """One word stopped three works: the list says it once, and their lines hold its number and their own two times. Read
+    back, each work has the same Pause as from its line alone, and as from the line an earlier version wrote."""
+    fixture.build(tmp_path, kinds=("together",) * 3 + ("paused",) * 2 + ("held", "focused"))
+    works = live_works_present(tmp_path)["works"]
+    text = works_lines(works)
+    lines = text.strip().split("\n")
+    assert [line.startswith("Pause ") for line in lines[1:]] == [True] + [False] * 7
+    assert text.count(fixture.TOGETHER) == 1 and text.count(" pause=1 ") == 3
+    alone = {task_id: facts for work in works for task_id, facts in listed_works(works_lines([work]))[0].items()}
+    assert listed_works(text)[0] == alone == _read(lines[1:])
+    former = f"\n\n{WORKS_LINES_HEADING}:\n" + "\n".join(map(_former_line, works))
+    assert listed_works(former)[0] == alone and former.count(fixture.TOGETHER) == 6
+    for work in works:
+        facts, stop = alone[work["task_id"]], work.get("stop", {})
+        if stop.get("cause") == "pause":
+            assert (facts["pause"]["by"]["text"], facts["pause_since"], facts["paused_at"]) == (
+                stop["by"]["text"], stop["by"]["at"], stop["paused_at"])
+        assert ("pause" in facts) == (stop.get("cause") == "pause")
+    assert "Pause <n>" in text and "Pause <n>" not in works_lines([work for work in works if "stop" not in work])
+
+
+def test_a_pause_keeps_everybody_who_pressed_it(tmp_path):
+    """A mind lifts its own Pause, so a line never makes one its own: a press that named nobody, marked where it placed the
+    Pause, and one with other words or at another time stand beside the author. An exact repeat and a press of an earlier
+    Pause say nothing."""
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    fixture.build(tmp_path, kinds=("paused",) * 3)
+
+    def pressed(task_id, requests, **fields):  # by their request ids, as the fence keeps them; the row's own id placed the Pause
+        fence = load_task_result(tmp_path, task_id)["owner_pause"]
+        write_task_result(tmp_path, task_id, "running", owner_pause={**fence, **fields, "requests": {
+            key: {"fence_id": fence["fence_id"], "generation": 1, **press} for key, press in requests.items()}})
+
+    by = load_task_result(tmp_path, "w00pau")["owner_pause"]["by"]
+    other, again = {**by, "actor": "ouroboros", "text": "and for the release"}, {**by, "at": "2026-11-27T10:00:00Z"}
+    earlier = {"by": {**by, "text": "wait for the deploy"}, "fence_id": "f-earlier", "generation": 0}
+    pressed("w00pau", {"r-0": earlier, "r0": {}, "r-1": {"by": other}, "r-2": {"by": again}, "r-3": {"by": by}})
+    pressed("w01pau", {"r1": {"by": load_task_result(tmp_path, "w01pau")["owner_pause"]["by"]}, "r-4": {}})
+    pressed("w02pau", {"r2": {}}, by=None)
+    late, own, nobody = (_parse(work_line(work))[1]["pause"] for work in live_works_present(tmp_path)["works"])
+    assert late["by"]["actor"] == "owner"
+    assert late["other_presses"] == [{"by": None, "first": True}, {"by": other}, {"by": again}]
+    assert own["other_presses"] == [{"by": None}]  # the author placed this one
+    assert "by" not in nobody and nobody["reason"] == "paused_unattributed"
+
+
+def test_what_is_not_one_plain_pause_stays_in_the_line(tmp_path):
+    """A run that still works while the Pause waits for it, and another wait of the same work, stay beside the Pause; a
+    refused resume and records that do not agree keep the row whole."""
+    fixture.build(tmp_path, kinds=("paused",))
+    [work] = live_works_present(tmp_path)["works"]
+    [wait], stop = work["waiting"], work["stop"]
+    assert " pause=" in work_line(work) and " stop=" not in work_line(work)
+    for changed in ({"refusal": {"reason": "restore_failed"}}, {"waiting": [{**wait, "state": "requested"}]}, {"waiting": []}):
+        row = {**work, **changed}
+        assert _rebuild(work_line(row)) == {**row, "focus": _as_its_line_has_it(work)["focus"]}, changed
+    sleep = {"kind": "sleep", "since": "2026-11-26T08:00:00Z"}
+    for settlement, state, times in (("external_writers_running", "requested", 1), ("settled", "paused", 2)):
+        row = {**work, "stop": {**stop, "state": state}, "waiting": [sleep, {**wait, "state": state, "settlement": settlement}]}
+        if times == 1:
+            del row["stop"]["paused_at"]
+        facts = _parse(work_line(row))[1]
+        assert facts["waiting"] == [sleep] and ("paused_at" in facts) == (times == 2)
+        assert facts["pause"].get("settlement") == (settlement if times == 1 else None)  # once it stopped, its time says so
 
 
 def test_the_retained_focus_source_is_read_back_from_what_its_line_names(tmp_path):
@@ -135,7 +233,7 @@ def test_a_route_that_holds_the_rows_keeps_their_bytes_and_a_tight_one_reads_one
     assert shown["incomplete"] is True and shown["note"] == present["note"] and shown["works"] != present["works"]
     lines = body[end:].split("\n\n")[1].split("\n")
     assert lines[0].startswith(WORKS_LINES_HEADING) and body.count(WORKS_LINES_HEADING) == 1
-    assert [_rebuild(line) for line in lines[1:]] == [_without_handle_path(work) for work in present["works"]]
+    assert [_rebuild(line) for line in lines[1:]] == [_as_its_line_has_it(work) for work in present["works"]]
     assert body.endswith("## Task-tree coordination ledger\n\nledger")
     rows = json.dumps(present["works"], ensure_ascii=False, separators=(",", ":"))
     print(f"\nK5 measure: {len(present['works'])} works; rows {view_tokens(rows)} est. tokens, "
@@ -157,7 +255,7 @@ def _ctx():
 def test_after_an_unchanged_head_nothing_is_said_twice_however_many_run(tmp_path):
     """Both forms of the head, waits, questions, holds and more than forty works among them: a root it states as the
     roster says it now is not repeated, so no note is appended at all."""
-    fixture.build(tmp_path, kinds=(*fixture.KINDS, *("focused",) * 45))
+    fixture.build(tmp_path, kinds=(*fixture.KINDS, *("together",) * 3, *("focused",) * 45))
     assert len(live_works_present(tmp_path, exclude="observer")["works"]) > 45
     for shorter in (False, True):
         messages = [_head(tmp_path, shorter=shorter)]
@@ -247,7 +345,9 @@ def test_a_pasted_runtime_fragment_is_never_read_as_the_head(tmp_path):
     shape, neither raises while the send is prepared nor replaces the head: the outcome is the head's own."""
     fixture.build(tmp_path, kinds=("focused",) * 2)
     for fragment in ('{"live_works_present": "x"}', '{"live_works_present": {"works": [1], "incomplete": false}}',
-                     '{"live_works_present": {"works": [], "incomplete": "no"}}', "{not json"):
+                     '{"live_works_present": {"works": [], "incomplete": "no"}}', "{not json",
+                     '{"live_works_present": {"works": "lines", "incomplete": false}}\n\n' + WORKS_LINES_HEADING
+                     + ':\n- w1 waiting=[{"kind":"owner_pause"}] stop={"cause":"pause","other_presses":5}'):
         messages = [{"role": "tool", "content": f"pasted: ## Runtime context\n\n{fragment}"}, _head(tmp_path)]
         assert not peer_roster.maybe_append_roster_note(_ctx(), messages, tmp_path) and len(messages) == 2, fragment
     # No head, and a pasted note is no note of the host's: the complete first note.
