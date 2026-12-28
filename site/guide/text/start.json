@@ -159,8 +159,8 @@
         "`Start Ouroboros` fails or does not finish"
       ],
       "a": [
-        "Если программа пишет, что результат сохранения неизвестен, нажмите `Check status`. Если какая-то подписка не дала субагентов, шаг `Review` назовёт её: попробуйте ещё раз или продолжайте без неё. Кнопка `Go on without helpers` запускает Ouroboros совсем без субагентов, их можно настроить позже.",
-        "If the save result is unknown, click `Check status`. If a plan gave no subagents, `Review` names it: try again or go on without it. `Go on without helpers` starts Ouroboros with no subagents at all; you can set them up later."
+        "Если программа пишет, что результат сохранения неизвестен, нажмите `Check status`. Если какая-то подписка не дала субагентов, шаг `Review` назовёт её: попробуйте ещё раз или продолжайте без неё, добавить её можно позже.",
+        "If the save result is unknown, click `Check status`. If a plan gave no subagents, `Review` names it: try again or go on without it and add it later."
       ]
     }
   ],

@@ -583,7 +583,7 @@ def test_a_read_failing_after_the_guard_never_shows_the_saved_reviewers_as_defau
         onboarding, monkeypatch):
     """Reopened setup with subscriptions connected and an API Main (#3404); every read of the file after the one the
     guard takes fails, as a file cut short does. The guard, the install's own roster and where each agent runs are
-    that one read: the first preview shows the saved reviewers, not the factory ones; Go on without helpers keeps
+    that one read: the first preview shows the saved reviewers, not the factory ones; going on without programs keeps
     them apart instead of moving both onto Main for Keep one to take as copies; Start saves both on their computers."""
     from ouroboros.gateway import owner_settings
 
@@ -615,7 +615,7 @@ def test_a_read_failing_after_the_guard_never_shows_the_saved_reviewers_as_defau
     saved = {"here": ("agent_session", "codex=gpt-5.6-sol"), "there": ("agent_session", "codex=gpt-5.6-sol")}
     assert routes == saved, "the install's own reviewers stay as saved: neither is moved onto Main"
     assert use_main["computers"]["agents"] == {"there": "test-box"}, "Keep one compares them where they run: no copy"
-    assert onboarding.calls["snapshot"] == 1, "the first preview read the engine, Go on without helpers none"
+    assert onboarding.calls["snapshot"] == 1, "the first preview read the engine, the one without programs none"
 
     done = _start(onboarding, {**use_main, _GUARD: first[_GUARD]}, skipSubscriptionPresets=True, **_CONNECTED)
 
@@ -742,7 +742,7 @@ def _through_the_real_client(onboarding, draft, *, steps=None):
 
 def test_going_on_without_helpers_leaves_a_saved_list_then_keep_one_through_the_real_client_and_endpoint(onboarding):
     # An old-format remote row (lab, with its pin) beside a local row of the same pin, and a genuine duplicate pair. The
-    # list is saved, so going on without helpers leaves its reviewers alone, and the page never sends it back.
+    # list is saved, so going on without programs leaves its reviewers alone, and the page never sends it back.
     _install(onboarding, [_row("kept", True, engine="test-box"), _row("twin", True, engine="test-box"),
                           _row("old", True, "remote-a", engine="lab"), _row("mac", True, "remote-a")])
     done, requests, responses = _through_the_real_client(onboarding, _SETUP)

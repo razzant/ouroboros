@@ -368,7 +368,11 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
     page.locator(iframe).wait_for(state="visible", timeout=20_000)
     wizard = page.frame_locator(iframe)
     sign_in_by_server(wizard, mock_url)
-    previews, completes, failures = [], [], []
+    previews, answers, completes, failures = [], [], [], []
+
+    def answered(response):
+        if _path(response) == "/api/onboarding/subagents/preview":
+            answers.append((response.status, response.json()))
 
     def observed(request):
         endpoint = _path(request)
@@ -391,6 +395,7 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
         return f"preview POSTs={len(previews)}, Start POSTs={len(completes)}, failures={failures[-3:]}, wizard={message!r}"
 
     page.on("request", observed)
+    page.on("response", answered)
     page.on("requestfailed", failed)
     try:
         steps_left = wizard.locator(".wizard-step").count() - 1
@@ -412,16 +417,8 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
                 assert skills.locator('[data-starter-item]:checked').count() == 0
             wizard.locator("#next-btn").click()
         assert offered == 1, "the successor must actually show the Skills step once"
-        before_summary = tuple(previews)
-        # The last Continue starts a refresh for the actual current draft before painting Summary.
-        with page.expect_request_finished(
-            lambda r: r in previews and r not in before_summary, timeout=20_000
-        ) as preview:
-            wizard.locator("#next-btn").click()
-        preview_response = preview.value.response()
-        assert preview_response is not None and preview_response.ok, wizard_diagnostic()
-        assert preview.value == previews[-1], "A newer Setup preview was still pending"
-        assert preview_response.body()
+        # The last Continue asks for the helpers of this draft, or joins a read of it still out from an earlier step.
+        wizard.locator("#next-btn").click()
         wizard.locator(".review-row").first.wait_for(timeout=10_000)
         assert "0 of" in wizard.locator('[data-starter-skills="row"]').inner_text()
         assert not completes, wizard_diagnostic()
@@ -431,12 +428,20 @@ def _setup_through_the_wizard(page, mock_url: str, evidence: pathlib.Path, root:
             wizard.locator("#next-btn").click()
         assert configured.value.ok, f"Start HTTP {configured.value.status}; {wizard_diagnostic()}"
         assert len(completes) == 1, wizard_diagnostic()
+        # Start waited for that answer and sent it: the same rows, routes and reviewer marks, for the same Main.
+        status, shown = answers[-1]
+        assert (status, len(answers)) == (200, len(previews)), wizard_diagnostic()
+        sent, listed = completes[0].post_data_json, lambda items: [
+            (row["subagent_id"], row["route"]["target_id"], bool(row.get("review_eligible"))) for row in items]
+        assert listed(sent["OUROBOROS_SUBAGENTS"]["items"]) == listed(shown["available_subagents"]["items"])
+        assert previews[-1].post_data_json["OUROBOROS_MODEL"] in ("", sent["OUROBOROS_MODEL"]), "an empty Main asks for a proposal"
         assert completes[0].post_data_json.get("consciousness") is True, "Setup's Start did not send the switch on"
         assert completes[0].post_data_json["starter_skills"] == [], "Clear all is an explicit choice, not omission"
     except PlaywrightTimeout:
         pytest.fail(f"Setup did not complete: {wizard_diagnostic()}", pytrace=False)
     finally:
         page.remove_listener("request", observed)
+        page.remove_listener("response", answered)
         page.remove_listener("requestfailed", failed)
 
 

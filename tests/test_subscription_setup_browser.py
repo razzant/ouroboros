@@ -134,10 +134,19 @@ def starts(ui):
     return [body for path, body in ui['posts'] if path == '/api/onboarding/complete']
 
 
+def checked_by(words, rows):
+    """Review names exactly the models of the rows that check the work in the list Start sends."""
+    models = list(dict.fromkeys(row['route']['target_id'].rpartition('/')[2].rpartition('=')[2] for row in rows if row.get('review_eligible')))
+    return models and words.endswith(f"My work is checked by {' and '.join([', '.join(models[:-1]), models[-1]] if models[1:] else models)}.")
+
+
+FOOT = ['Back', 'Start Ouroboros']  # whatever Review asks, its foot stays as it is
+
+
 @pytest.mark.parametrize('ends', ['without-it', 'with-it-after-all'])
 def test_setup_goes_on_without_a_program_that_lists_no_models_only_when_told_to(subscription_ui, onboarding, ends):
-    """ChatGPT thinks and Cursor lists nothing. Review names Cursor and Start waits for a word; going on without it stands
-    until Start, can be taken back, and Start saves the list that answered. Nothing is saved before."""
+    """ChatGPT thinks and Cursor lists nothing. Review asks about Cursor over its rows and Start waits for a word; going on
+    without it stands until Start, can be taken back, and Start saves the list that answered. Nothing is saved before."""
     from playwright.sync_api import expect
 
     ui, page = subscription_ui, subscription_ui['page']
@@ -147,22 +156,28 @@ def test_setup_goes_on_without_a_program_that_lists_no_models_only_when_told_to(
     expect(page.locator('.step-title:visible')).to_have_text('You\u2019re in.')
     expect(page.locator('[data-agent-family="cursor"] .signin-ready')).to_have_text('No models listed')
     skip_to_review(page)
-    refused, left = page.locator('[data-review-refused]'), page.locator('[data-review-left]')
-    expect(refused.locator('> span')).to_have_text('Cursor listed no models.')
-    assert refused.locator('.btn').all_inner_texts() == ['Try again', 'Go on without Cursor']
+    question, left, foot = page.locator('[data-review-question]'), page.locator('[data-review-left]'), page.locator('.wizard-footer .btn:visible')
+    expect(question.locator('> span')).to_have_text('Cursor listed no models.')
+    assert (question.locator('.btn').all_inner_texts(), foot.all_inner_texts()) == (['Try again', 'Go on without Cursor'], FOOT)
+    copy, first = (page.locator(selector).first.bounding_box()['y'] for selector in ('.step-copy', '.review-row'))
+    assert copy < question.bounding_box()['y'] < first, 'what waits for the person comes before what is settled'
     page.click('#next-btn')
     expect(page.locator('.wizard-error')).to_have_text('Choose above how to go on.')
-    assert page.evaluate("() => document.activeElement.dataset.reviewPart") == 'out'
+    assert page.evaluate("() => document.activeElement.dataset.reviewPart") == 'ask'
     page.click('[data-review-without]')
-    expect(left.locator('> span')).to_have_text('I start without Cursor. It stays signed in; you can add it later in Settings \u203a Agents.')
-    expect(refused).to_have_count(0)
+    said = 'I start without Cursor. It stays signed in; you can add it later in Settings \u203a Agents. My work is checked by '
+    expect(left.locator('> span')).to_contain_text(said)
+    without = left.locator('> span').inner_text()
+    expect(question).to_have_count(0)
+    assert foot.all_inner_texts() == FOOT
     capture(page, f'left-out-program-{ends}')
     if ends == 'with-it-after-all':
         page.click('[data-review-back]')
-        expect(refused).to_be_visible()
+        expect(question).to_be_visible()
+        assert page.evaluate("() => document.activeElement.dataset.reviewPart") == 'ask', 'the focus waited there for the question'
         listed(['grok-4.7-high', 'grok-4.7-medium'])
         page.click('[data-review-again]')
-        expect(refused).to_have_count(0)
+        expect(question).to_have_count(0)
     assert not onboarding.settings_path.exists() and not starts(ui), 'only Start saves'
     page.click('#next-btn')
     page.wait_for_url(ui['url'] + '/')
@@ -171,20 +186,25 @@ def test_setup_goes_on_without_a_program_that_lists_no_models_only_when_told_to(
     asked = [body for path, body in ui['posts'] if path == '/api/onboarding/subagents/preview'][-1]
     words = ('subscriptionsConnected', 'skipSubscriptionPresets', 'skipSubscriptionPresetsFor')
     assert [asked.get(word) for word in words] == [sent.get(word) for word in words] == [True, False, ['cursor'] if ends == 'without-it' else None]
+    assert ends != 'without-it' or checked_by(without, sent['OUROBOROS_SUBAGENTS']['items']), without
     saved = json.loads(onboarding.saved()['OUROBOROS_SUBAGENTS'])
     assert [row['subagent_id'] for row in saved['items']] == [row['subagent_id'] for row in sent['OUROBOROS_SUBAGENTS']['items']]
     assert {row['route']['target_id'].partition('=')[0] for row in saved['items'] if row['route']['kind'] == 'agent_session'} == (
         {'codex'} if ends == 'without-it' else {'codex', 'cursor'})
 
 
-@pytest.mark.parametrize('thinks,checkers', [('codex', ['claudexor::codex=gpt-test']),
-                                             ('openrouter', ['google/gemini-4-hydrogen', 'openai/gpt-6.1-sol', 'anthropic/claude-opus-5.5'])])
-def test_going_on_without_helpers_names_those_who_check_the_work_and_saves_them(subscription_ui, onboarding, thinks, checkers):
-    """Main at OpenRouter keeps its panel of three, any other Main checks its own work; Review names them before Start."""
+@pytest.mark.parametrize('thinks,left_out,checkers', [
+    ('codex', 'ChatGPT as a helper and Cursor', ['claudexor::codex=gpt-test']),
+    ('openrouter', 'Cursor', ['google/gemini-4-hydrogen', 'openai/gpt-6.1-sol', 'anthropic/claude-opus-5.5'])])
+def test_going_on_without_all_programs_names_those_who_check_the_work_and_saves_them(subscription_ui, onboarding, thinks, left_out, checkers):
+    """No signed-in program gives a helper, so one press leaves all of them out, by their names. Main at OpenRouter keeps its
+    panel of three, any other Main checks its own work; Review names them before Start."""
     from playwright.sync_api import expect
 
     ui, page = subscription_ui, subscription_ui['page']
     cursor_beside_it(ui, onboarding, *(['codex'] if thinks == 'codex' else []))
+    for row in onboarding.calls['snapshot_payload']['harnesses']:
+        row['models'] = []
     page.route('**/api/providers/test', lambda route: route.fulfill(json={'ok': True}))
     page.goto(ui['url'] + '/onboarding')
     if thinks == 'codex':
@@ -195,18 +215,19 @@ def test_going_on_without_helpers_names_those_who_check_the_work_and_saves_them(
         page.click('[data-use="key"]')
     expect(page.locator('.step-title:visible')).to_have_text('You\u2019re in.')
     skip_to_review(page)
-    expect(page.locator('[data-review-refused]')).to_be_visible()
-    page.click('#skip-presets-btn')
-    left = page.locator('[data-review-left]')
-    names = ', '.join(checker.rpartition('/')[2].rpartition('=')[2] for checker in checkers)
-    expect(left.locator('> span')).to_have_text(f'I start without helpers. My work is checked by {names}. Start Ouroboros saves this.')
-    assert page.locator('#skip-presets-btn').is_hidden() and page.locator('[data-review-back]').is_visible()
+    question, left, foot = page.locator('[data-review-question]'), page.locator('[data-review-left]'), page.locator('.wizard-footer .btn:visible')
+    expect(question).to_be_visible()
+    assert question.locator('.btn').all_inner_texts() == ['Try again', f'Go on without {left_out}']
+    page.click('[data-review-without]')
+    expect(left.locator('> span')).to_contain_text('My work is checked by ')
+    said = left.locator('> span').inner_text()
+    assert said.startswith(f'I start without {left_out}. ') and foot.all_inner_texts() == FOOT
     assert not onboarding.settings_path.exists() and not starts(ui)
     page.click('#next-btn')
     page.wait_for_url(ui['url'] + '/')
     assert starts(ui)[0]['skipSubscriptionPresets'] is True
     saved = json.loads(onboarding.saved()['OUROBOROS_SUBAGENTS'])['items']
-    assert [row['route']['target_id'] for row in saved if row.get('review_eligible')] == checkers
+    assert [row['route']['target_id'] for row in saved if row.get('review_eligible')] == checkers and checked_by(said, saved)
     assert {row['route']['kind'] for row in saved} == {'api_model'}, 'no signed-in program runs one'
 
 

@@ -56,9 +56,9 @@ Code: `gateway/onboarding.py`, `gateway/onboarding_host.py`, `gateway/secret_row
 
 Finish applies a **preset** only without prior settings or access. Each enabled program with an enabled, verified subscription offers one unpinned helper, even with quota spent. Its first preference listed by such an account or in a flat list wins. Agent-only accounts cannot supply Main.
 
-After reading accounts, Preview and Finish name the programs whose list is empty, unreadable or incompatible. On the Review step my human can retry, go on without them if the rest preview successfully, or go on without helpers, and take either back until Start. Sign-ins, chosen models, edited helpers and saved or operator lists stay.
+After reading accounts, Preview and Finish name the programs whose list is empty, unreadable or incompatible. On the Review step my human can retry, go on without them if another program still gives a helper, else without all of them, and take that back until Start. Sign-ins and chosen models stay. A saved or operator list stays too, and its programs are not asked: the engine then only proposes models. A Main on a plan nobody is signed in to any more is refused first, whatever is left out.
 
-Finish saves the list shown, even empty, and checks generated lists after omissions. Without helpers a first setup saves Main's OpenRouter panel or one Main reviewer and needs no posted list, engine read or marker. With no reviewers Main reviews alone.
+Finish saves the list shown, even empty, and checks generated lists after omissions. With all programs left out a first setup saves Main's OpenRouter panel, beside the helpers its key runs, or one Main reviewer; it needs no posted list or marker, and reads the engine only for a Main on a plan. With no reviewers Main reviews alone.
 
 Code: `subscription_install_presets.py`, `gateway/onboarding.py`.
 

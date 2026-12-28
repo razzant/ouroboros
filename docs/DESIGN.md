@@ -3556,14 +3556,15 @@ At zero a day it says that it will not wake on its own. The switch is drawn only
 Dashboard › Consciousness has it and setup changes nothing of it, so clicking through lifts no Stop.
 
 **Review** is one quiet row for each choice with Change, which leads to the step it was made on, then Start. Somebody who
-came by Skip to review has seen no step, so it also says what Consciousness does and, on a new install, who writes first. Under
-the rows stands a way out only when a Start was refused and needs it: no reviewers on purpose, the default speed, saved agents
-read again. A signed-in program without a usable model is named there with its cause, in sight as Review opens: Try again
-first, then the way on without it by name when the others make a set. Its own row on the first step says it quietly; Start
-leads to Review's and saves nothing. Going on without it, or without every helper, keeps the sign-ins, stands until Start
-and is taken back by one press; without helpers the reviewers of the list Start will save are named. After a save whose
-answer was lost Check status comes first; a language whose write found the settings busy is tried again by itself, never the
-save.
+came by Skip to review has seen no step, so it also says what Consciousness does and, on a new install, who writes first. The
+Sign-in row names the helpers of the list Start would save, or that the accounts are not checked. What waits for the person
+stands over the rows, right under the step's sentence: programs that give no helper, with their cause, Try again first and
+one way on where the host allows it, always by name: without those programs while another one gives a helper, else without all
+that are signed in. The foot keeps Back and Start; a pressed Start leads to the question and saves nothing. What is left out
+keeps its sign-in, stands until Start, says who checks the work and is taken back by one press. A Main without access leads
+to the first step. Under the rows stands a way out only when a Start was refused and needs it: no reviewers on purpose, the
+default speed, saved agents read again. The outcome of a save comes before any question, and after a lost answer Check status
+comes first; a language whose write found the settings busy is tried again by itself, never the save.
 
 Every way forward, Continue, Skip to review, a step in the rail and Start, asks the same questions; one that cannot go
 on leads to the step that answers and says why there. One press of Start is enough: it waits for a key being tried, for the
