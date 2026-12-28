@@ -72,3 +72,68 @@ def test_released_money_store_admits_a_chat_turn_however_long_it_waited(tmp_path
         assert _retry(probe, check=check) is False
         assert probes == [100.0, 3700.0]
         assert not holder.in_transaction and waits == [_usage_wait.ACQUISITION_SLICE_SEC]
+
+
+def _busy_reads(times, *, reason="contention", then=""):
+    """A task's control read that finds its store held ``times`` in a row, then answers ``then``."""
+    left = [times]
+
+    def control_reason(*, strict_current=False):
+        if strict_current and left[0]:
+            left[0] -= 1
+            raise store.StoreBusy("held by another writer", reason=reason)
+        return then
+    return control_reason
+
+
+def test_a_call_not_yet_sent_waits_for_a_busy_store_instead_of_ending_its_work(monkeypatch, clock):
+    """A refusal here ended a turn in an outside chat for good: nobody there heard back, and nothing asked again."""
+    _now, owner = clock
+    waits = []
+    _sleep(monkeypatch, waits.append)
+    owner.control_reason = _busy_reads(3)
+    assert _usage_wait.awaited_control_reason(owner) is None
+    assert waits == [_usage_wait.ACQUISITION_SLICE_SEC] * 3
+    # Whatever may end the work is heard meanwhile.
+    owner.control_reason = _busy_reads(3, then="cancelled")
+    assert _usage_wait.awaited_control_reason(owner) == "cancelled" and len(waits) == 3
+    # Only another writer's hold is waited out: any other cause keeps its typed refusal, at once.
+    owner.control_reason = _busy_reads(1, reason="unknown")
+    assert _usage_wait.awaited_control_reason(owner) == "owner_launch_authority_unavailable" and len(waits) == 3
+
+
+def test_a_model_call_goes_out_once_after_the_busy_store_is_free(tmp_path, monkeypatch):
+    """The call a tool makes (the Safety check of a message) stays the same call through the wait."""
+    waits, sent = [], []
+    _sleep(monkeypatch, waits.append)
+
+    class Client:
+        @model_wait.model_waitable
+        def chat(self, messages, model, model_role="", model_poll_control=None):
+            sent.append(messages)
+            return {"role": "assistant", "content": "SAFE"}, {}
+
+    task = {"id": "turn", "_attempt": 1}
+    with model_wait.task_model_wait_scope(task=task, drive_root=tmp_path, event_queue=None, worker_slot_held=False) as owner:
+        monkeypatch.setattr(owner, "control_reason", _busy_reads(2))
+        message, _usage = Client().chat(["may this message go?"], "any-model", model_role="safety")
+    assert message["content"] == "SAFE" and sent == [["may this message go?"]] and len(waits) == 2
+
+
+def test_a_claudexor_call_waits_before_its_create_but_never_inside_a_review_stamp(tmp_path, monkeypatch):
+    from ouroboros import llm_claudexor
+
+    waits = []
+    _sleep(monkeypatch, waits.append)
+    call = SimpleNamespace(create_attempted=False, invocation_id="i", poll_control=None, posted=False, role="safety",
+                           operation_id="", detail={}, capture=None, bind_credit_error=lambda error: error)
+    check = llm_claudexor._ModelInvocation.check_control
+    with model_wait.task_model_wait_scope(task={"id": "turn", "_attempt": 1}, drive_root=tmp_path, event_queue=None,
+                                          worker_slot_held=False) as owner:
+        monkeypatch.setattr(owner, "control_reason", _busy_reads(2))
+        check(call)
+        assert len(waits) == 2
+        monkeypatch.setattr(owner, "control_reason", _busy_reads(1))
+        with pytest.raises(llm_claudexor.ClaudexorModelNotDispatched) as refused:
+            check(call, before_create=True)  # the review's ledger is locked here
+        assert refused.value.control_reason == "owner_launch_authority_unavailable" and len(waits) == 2

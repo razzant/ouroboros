@@ -156,6 +156,23 @@ def _retry_presend(function, episode, defer_wait_close=None):
             episode.close(episode.admitted_at)
 
 
+def awaited_control_reason(owner, *, poll=None):
+    """``model_wait.pre_dispatch_control_reason`` where nothing was sent and no lock is held: a store another writer
+    holds this second is waited out here, and Stop, Pause and deadlines end the wait. A refusal would end the call, and a
+    call made inside a tool (the Safety check of a message) ends its turn with it: a turn in an outside chat has no pause
+    to come back from, so the person there would never hear back."""
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.model_wait import pre_dispatch_control_reason
+    from ouroboros.store import StoreBusy
+
+    try:
+        return retry_presend(lambda: pre_dispatch_control_reason(owner, poll=poll, raise_busy=True), check=False)
+    except PhysicalDispatchInterrupted as ended:
+        return ended.control_reason
+    except StoreBusy:  # not another writer's hold, or no owner to wait for it
+        return "owner_launch_authority_unavailable"
+
+
 def _check() -> None:
     from ouroboros.llm_attempt import require_physical_dispatch_window
 

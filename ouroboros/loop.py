@@ -369,8 +369,8 @@ def _dispatch_tool_batch(limit: _RoundLimitContext, tools: ToolRegistry, tool_ca
             working_checkpoint.save_or_log(limit, "post_batch")
         if not pause or not isinstance(error, ModelWaitInterrupted):
             raise
-        # Call IDs are closed. Save this batch on the selected rail, never retry
-        # a tool's work as if Main were still before its own model send.
+        # Call IDs are closed. Save this batch on the selected rail or wait out a busy
+        # store, never retry a tool's work as if Main were still before its own model send.
         _handle_model_wait_control(limit, error, transport_episode=transport_wait, post_batch=True)
 
 

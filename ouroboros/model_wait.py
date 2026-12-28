@@ -1544,6 +1544,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
     def waitable(*args, **kwargs):
         receiver, values = bind(args, kwargs)
         if (context := current_model_wait()) is None: return function(**{client_parameter: receiver, **values})
+        from ouroboros._usage_wait import awaited_control_reason
         attempts, kept, quota_ids, preparation = [], {}, (), prepare(context, values)
         while True:
             waited, route, origin = WAITED_CALL.set(kept), None, None
@@ -1551,7 +1552,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                 with prepared_call_scope(preparation) as values:
                     values = with_control(context, values)
                     values, route, origin = route_projection(context, values)
-                    if control := (pre_dispatch_control_reason(context, poll=values["model_poll_control"]) or ("deadline" if dispatch_deadline_remaining_sec() == 0.0 else None)):
+                    if control := (awaited_control_reason(context, poll=values["model_poll_control"]) or ("deadline" if dispatch_deadline_remaining_sec() == 0.0 else None)):
                         from ouroboros.llm_attempt import _PhysicalSendNotStarted
                         raise ModelWaitInterrupted(control, role=values["model_role"], cause=_PhysicalSendNotStarted(control))
                     result = function(**{client_parameter: receiver, **values})

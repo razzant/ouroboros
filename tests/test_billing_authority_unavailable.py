@@ -405,7 +405,8 @@ def test_review_wave_discloses_unknown_without_a_new_gate_and_names_the_authorit
     assert events[0]["error"] == "OSError"
 
 
-def test_a_non_contention_launch_fault_surfaces_once_and_contention_still_waits(monkeypatch):
+@pytest.mark.parametrize("post_batch", [False, True], ids=["before-a-send", "inside-a-tool-batch"])
+def test_a_non_contention_launch_fault_surfaces_once_and_contention_still_waits(monkeypatch, post_batch):
     from ouroboros import budget_pause, loop_round_limits, owner_pause
     from ouroboros.model_wait import ModelWaitInterrupted
 
@@ -423,12 +424,13 @@ def test_a_non_contention_launch_fault_surfaces_once_and_contention_still_waits(
     unsent = ModelWaitInterrupted("owner_launch_authority_unavailable", role="main")
     probes[:] = ["permission"]
     with pytest.raises(ModelWaitInterrupted) as raised:
-        loop_round_limits._handle_model_wait_control(SimpleNamespace(), unsent)
+        loop_round_limits._handle_model_wait_control(SimpleNamespace(), unsent, post_batch=post_batch)
     assert raised.value.control_reason == "owner_launch_authority_unavailable:permission"
     assert raised.value.previous_error is unsent and probes == []  # probed once, never looped
     probes[:] = ["contention", "contention", ""]
+    # A turn in an outside chat has no pause to come back from: the batch's closed results go on to the next round.
     assert loop_round_limits._handle_model_wait_control(
-        SimpleNamespace(), ModelWaitInterrupted("owner_launch_authority_unavailable")) is None
+        SimpleNamespace(), ModelWaitInterrupted("owner_launch_authority_unavailable"), post_batch=post_batch) is None
     assert probes == []
 
 

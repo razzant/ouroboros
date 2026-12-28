@@ -49,6 +49,7 @@ from ouroboros.llm_substitution import (
     CONTINUATION_ENGINE_KEY, AccountRotation, CapabilityRetry, SubstitutionBudget,
     _redo_allowed as _redo_allowed, binds_continuations, capability_refusal_text, clear_avoided_profiles, first_refusal_stands,
     sought_continuation, substitution_fact)
+from ouroboros._usage_wait import awaited_control_reason
 from ouroboros.model_wait import (CALLER_BOUNDS, ModelWaitInterrupted, PreparedModelCall, accepted_operation_scope, current_model_wait,
                                   dispatch_deadline_remaining_sec, model_wait_reason, pre_dispatch_control_reason,
                                   prepared_call_scope, propagate_model_control)
@@ -688,7 +689,9 @@ class _ModelInvocation:
         """The caller supplies deadline/cancel policy; this seam transports it. Once a create may have been
         accepted, a helper's send window no longer applies: only the caller's own deadlines and controls end it."""
         if not self.create_attempted and not model_handed_off(self.invocation_id):
-            reason = pre_dispatch_control_reason(current_model_wait(), poll=self.poll_control)
+            # The paid review stamp asks ``before_create`` while it holds its ledger's lock, where nothing may wait.
+            ask = pre_dispatch_control_reason if before_create else awaited_control_reason
+            reason = ask(current_model_wait(), poll=self.poll_control)
         else:
             with accepted_operation_scope():
                 reason = self.poll_control() if self.poll_control else None
