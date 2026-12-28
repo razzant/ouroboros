@@ -73,6 +73,8 @@ def _open_costs(ui, *, width, theme, answers, height=844, **context):
         status, answer = answers.pop(0)
         if status < 400:
             ui["settings"].update({key: value for key, value in body.items() if key != "if_unchanged"})
+            ui["settings"]["_meta"]["tokens"] = {**ui["settings"]["_meta"].get("tokens", {}),
+                                                 **{key: change["token"] for key, change in answer.get("changes", {}).items()}}
         route.fulfill(status=status, content_type="application/json", body=json.dumps(answer))
 
     page.route("**/api/settings", settings)
@@ -266,7 +268,7 @@ def test_a_limit_for_each_month_is_set_and_removed_where_it_stands(costs_ui, the
     _shot(page, costs_ui, f"month-{width}-{theme}")
     remove.click()
     _says(page, MONTH, "Saved · was 40000 · Undo", "ok")
-    assert saves[-1] == {MONTH: "unlimited"}, saves
+    assert saves[-1] == {MONTH: "unlimited", "if_unchanged": {MONTH: "m@1"}}, saves  # over the sum its row showed
     page.wait_for_function(said, arg=["costs-meter-total", "Total budget"])
     assert [page.input_value(f"#setting-{MONTH}"), remove.is_visible(), page.locator("#cost-when").is_visible()] == ["", False, False]
     assert _fits(page) == {"page": True, "card": True, "inside": True}
