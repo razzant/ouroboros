@@ -145,7 +145,7 @@ def test_a_row_says_one_fact_and_every_row_whose_name_fits_is_one_line_of_one_he
             heights = sorted({round(row["height"]) for row in seen.values()})
             assert long["height"] > heights[0] + 10, ("a name that leaves its fact no room has it underneath", width, seen, long)
             # Narrow columns hold no name with its state beside it: the state stands under the name, which stays whole.
-            assert len(heights) == (2 if width == 580 else 1), (width, seen)
+            assert heights[-1] - heights[0] <= (20 if width == 580 else 0), (width, seen)
     finally:
         if skills:
             skills.close(browser)
