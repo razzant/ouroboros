@@ -635,6 +635,13 @@ def _record_prompt(mark: dict, prompt: Optional[str]) -> None:
         mark["turn_effect"] = "unknown" if prompt is None and mark.get("prior_prompt") else "separate"
 
 
+def _after_result(row: dict, sid: Optional[str], answer: dict) -> Optional[dict]:
+    calls = answer.get("calls") or {}
+    if call := _matched_result(row, sid, calls):
+        return {**answer, "calls": {key: value for key, value in calls.items() if key != call}}
+    return None
+
+
 def _earlier(mark: dict, row: dict, incoming: str) -> None:
     """Read the turn before the letter, on either side of the send. A new input after the send needs
     its own end. A prompt already there can veto a match, but its id alone cannot identify a later queue."""
@@ -666,12 +673,19 @@ def _earlier(mark: dict, row: dict, incoming: str) -> None:
         elif (pending and block and block["id"] and parent == pending[0] and _node(row, sid)
               and (prompt is None or block["id"] != final.get("id"))):
             key, prompt = "peer_rival", pending[1]
-        if (block and chain[0] and parent == chain[0] and _node(row, sid) and (questions := _calls(row, _ASK))):
-            block["questions"] = questions
+        if block and chain[0] and parent == chain[0] and _node(row, sid):
+            # A question may hang on the result of an earlier call in this turn.
+            previous = final if block["id"] and block["id"] == final.get("id") else {}
+            if calls := {**previous.get("calls", {}), **_calls(row)}:
+                block["calls"] = calls
+            if questions := _calls(row, _ASK):
+                block["questions"] = questions
         mark[key] = _prompt_id(row, prompt)
         mark.update(rival_answer=block, rival_leaf=None, rival_chain=[(block or {}).get("leaf"), None])
     elif _result_of(row):
         mark[key] = _prompt_id(row, prompt)
+        if mark[key] != "" and (linked := _after_result(row, sid, final)):
+            mark.update(rival_answer=linked, rival_chain=[row["uuid"], None])
     else:
         if _closes(row, sid, final, prompt, False, chain[0]):
             mark["rival_answer"] = {**final, "stopped": True}
@@ -685,9 +699,8 @@ def _follow(mark: dict, row: dict) -> None:
     if not (chain := mark.get("chain")):
         return
     sid, prompt, answer = mark.get("session_id"), mark.get("prompt_id"), mark.get("answer") or {}
-    calls = answer.get("calls") or {}
-    if prompt and row.get("promptId") == prompt and (call := _matched_result(row, sid, calls)):
-        mark["answer"] = {**answer, "calls": {key: value for key, value in calls.items() if key != call}}
+    if prompt and row.get("promptId") == prompt and (linked := _after_result(row, sid, answer)):
+        mark["answer"] = linked
         mark["chain"] = [row["uuid"], None]
     else:
         if answer:
@@ -753,6 +766,10 @@ def _look_back(handle, end: int, mark: dict) -> bool:
     if not mark.get("seen"):
         if not _has_rival(mark):
             mark.update(prior)
+        elif "peer_rival" in prior:
+            # The old watcher could keep one prompt's id and a later queue's leaf. Keep its
+            # link, but the replayed rival can also veto separation, even if its id was lost.
+            mark["gap_prompt"] = _gap(prior)["gap_prompt"] if prior["peer_rival"] else ""
         elif "gap_prompt" in prior:
             mark["gap_prompt"] = prior["gap_prompt"]
         return True
@@ -780,7 +797,7 @@ def _look_back(handle, end: int, mark: dict) -> bool:
                     return False
             else:
                 _follow(check, part)
-        if "answer" not in check or check["answer"]["leaf"] != mark["answer"].get("leaf"):
+        if not (last := check.get("answer")) or last["leaf"] != mark["answer"].get("leaf") or last.get("calls"):
             return False
         _record_prompt(mark, check["prompt_id"])
         mark["answer"] = {**mark["answer"], "full": False}

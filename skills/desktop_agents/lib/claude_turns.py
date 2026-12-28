@@ -158,18 +158,22 @@ def _after_note(row: dict, sid: Optional[str], final: dict, prompt: Optional[str
                  and all(row.get(key) == [] for key in (
                      "hookErrors", "failedHookErrorIndexes", "hookAdditionalContext")))
         return {**final, "stopped": final.get("stopped", tip == leaf) and quiet}
-    if (final.get("stopped") and prompt and row.get("type") == "user" and _note(row, sid, tip)
-            and (incoming := _prompt_id(row)) and incoming != prompt):
-        return {**final, "program": [row["uuid"], incoming]}
+    if final.get("stopped") and prompt and (node := _note(row, sid, tip)):
+        if row.get("type") == "user" and (incoming := _prompt_id(row)) and incoming != prompt:
+            # The next message can point to the note itself or to the last linked record after it.
+            return {**final, "program": [incoming, node, node]}
+        note = final.get("program")
+        if note and tip == note[2] and _prompt_id(row, note[0]):
+            return {**final, "program": [note[0], note[1], node]}
     return final
 
 
 def _program_prompt(row: dict, sid: Optional[str], final: dict) -> Optional[str]:
     """Only a distinct message descending from the program's note proves it began another turn."""
     note = final.get("program")
-    if (note and final.get("stopped") and row.get("parentUuid") == note[0] and _node(row, sid)
+    if (note and final.get("stopped") and row.get("parentUuid") in note[1:] and _node(row, sid)
             and not _engine_error(row) and (block := _block(row, final)) and block["id"] != final["id"]):
-        return _prompt_id(row, note[1]) or None
+        return _prompt_id(row, note[0]) or None
     return None
 
 
@@ -275,18 +279,18 @@ def _assistant_groups(rows: list[dict], left_whole: bool, caught_up: bool) -> It
                     del calls[call]
                     prompt = _prompt_id(row, prompt)
                     chain = [row["uuid"], None]
-                elif pending and (result := _result_of(row)):
-                    # An unverified result cannot borrow a queued input's prompt, even if its call
-                    # lies before the window. Keep the queue available for its own direct child.
+                elif pending:
+                    # An unmatched result, even a card mixed with text, cannot borrow the queue's
+                    # prompt. Keep the queue available for its own direct child.
                     parent = row.get("parentUuid")
-                    sources = (row.get("sourceToolAssistantUUID"), calls.get(result))
+                    sources = (row.get("sourceToolAssistantUUID"), calls.get(_result_of(row)))
                     prompt = _prompt_id(row) if all(s in (None, parent) for s in sources) else ""
                     chain = [row.get("uuid"), None]
                     if not pending[1][0]:
                         pending = None  # no direct child can prove it belongs to an unidentified queue
                 else:
                     prompt = _prompt_id(row, prompt)
-                    pending = (_prompt_id(row, pending[0]) if pending else prompt), [row.get("uuid"), None]
+                    pending = prompt, [row.get("uuid"), None]
             elif pending:
                 # The first block can hang off a summary, before the group has a chain of its own.
                 pid, links = pending
