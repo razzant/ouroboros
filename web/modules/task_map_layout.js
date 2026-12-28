@@ -68,8 +68,8 @@ export function mapTree(list, rootName = 'Root', teamOf = () => []) {
             && path(n).some((q) => q.id === id))) };
 }
 
-/** The team whose fork is read for `sel`: its own when it leads one, else its parent's. */
-export const teamOwner = (T, sel) => (T.kids(sel.id).length ? sel : T.up(sel) || T.root);
+/** The team whose fork `sel` is read in: the one it stands in, for the root its own. */
+export const teamOwner = (T, sel) => T.up(sel) || T.root;
 
 const frontWeight = (T, n, chosen) => (n.id === chosen ? 1000 : 0) + (n.view?.hue === 'owner' ? 100 : 0)
     + T.busy(n.id) * 10 + (T.kids(n.id).length ? 5 : 0);

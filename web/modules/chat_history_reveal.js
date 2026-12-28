@@ -117,8 +117,11 @@ export function protectedHistoryRows(feed, records, stamps = historyStamps(feed)
         }
         return historyNodeIsProtected(node, timelines.get(box), selection);
     };
+    // While a helper is read, the line its task's Details stood at and the words selected in it wait for its return (task_map_face.js).
+    const waiting = [...records.values()].filter(({ root, left }) => left && root?.dataset?.readingHelper && protectedNode(root))
+        .flatMap(({ left: { place, words } }) => [place?.child, words?.[0], words?.[2]]).filter(Boolean);
     for (const [id, node] of stamps) {
-        if (!protectedNode(node)) continue;
+        if (!protectedNode(node) && !waiting.some(held => node.contains(held))) continue;
         result.add(id);
         const key = node.dataset?.liveLineKey, record = key && records.get(contentTaskOf(node));
         if (!record) continue;
@@ -137,7 +140,8 @@ export function protectedHistoryRows(feed, records, stamps = historyStamps(feed)
             for (const source of record.historyIds || []) result.add(source);
         }
         const read = record.modelEl?.querySelector?.('[aria-expanded="true"]')
-            || reviewsProtected || [record.summaryButtonEl, record.footEl, record.episodeDisclosure].some(protectedNode);
+            || reviewsProtected || [record.summaryButtonEl, record.footEl, record.episodeDisclosure].some(protectedNode)
+            || record.root?.dataset?.readingHelper && protectedNode(record.root);  // its own words wait behind its helper's
         const source = read && retainedCardSource(record, holdsSource);
         if (source) result.add(source);
         if (!reviewsProtected || !historyNodeInRoom(reviews)) continue;
@@ -203,6 +207,13 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         return Boolean(box && card) && card !== member && (box.contains(card) || card.dataset?.taskId === box.dataset.subagentsFor);
     };
 
+    // What a root says itself, put away while a helper is read in its card (task_map_face.js): its map's surface brings
+    // the root's words back, so a landing among them is asked whether it shows only then.
+    const showOwn = (node) => {
+        const card = node?.closest?.('[data-reading-helper]');
+        if (card && ![...card.children].some((box) => box.matches('.chat-subagents') && box.contains(node))) surface(node);
+    };
+
     // A deck owns its rows' visibility (including nested lines inside a tucked card), and a team's map the visibility of
     // its members, placed or not yet: their surface opens them before landing.
     const visible = (node) => node?.isConnected && !node.closest?.('[hidden]')
@@ -232,6 +243,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
 
     function reveal(target, opened = new Map()) {
         if (!target?.isConnected || target.closest?.('[hidden]') || elsewhere(target)) return null;
+        showOwn(target);
         const member = memberOf(target);
         for (let node = target.parentElement; node && node !== feed; node = node.parentElement) {
             if (node.matches?.('details')) node.open = true;
@@ -408,6 +420,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             }
             const line = anchor.lineKey ? timelineItemForAnchor(record, anchor) : null;
             if (anchor.lineKey && !line) return false;
+            if (body !== record.root) showOwn(body);
             if (record.episodeDisclosure?.contains(body)) {
                 const holder = records.get(body.closest('.chat-live-card')?.dataset.taskId);
                 if (holder) expand(holder);

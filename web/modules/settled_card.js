@@ -16,8 +16,10 @@ import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
 import { awaitsNamedWait, noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
 import { childCauseFacts, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskFellShort, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
+import { noteEnd } from './helper_facts.js';
 import { endWords, settleWords } from './helper_words.js';
 import { taskReasonPhrase } from './task_reason_words.js';
+import { onFace } from './tool_steps.js';
 import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { noteOrigin } from './task_origin.js';
@@ -103,6 +105,7 @@ function cardDetailGet(record, after = 0, signal = null) {
             if (answered() || !speaksNow(detail)) return undefined;
             record.answeredEpoch = get.epoch;
             if (detail && typeof detail === 'object') detail[READ_EPOCH] = get.epoch;
+            if (noteEnd(record, detail) && onFace(record)) (record.write || (write => write()))(() => { record.paintMeta?.(); return true; });
             return detail;
         }, error => { if (answered() || retired()) return undefined; throw error; })
         .finally(() => { signal?.removeEventListener('abort', cancel); if (record.detailGet === get) delete record.detailGet; });
@@ -227,10 +230,15 @@ export function hydrateRevealedCard(record, wasOpen, hydrate, ready) {
         && record.finished && detailsOpen(record) && !hasSettledCardDetail(record));
 }
 
-// CSS owns child visibility, including running descendants. Read it with this mutation's other layout reads.
-export function hydrateOpenSettledChild(record, hydrate) {
-    if (!record?.finished || record.root.dataset.expanded !== '1') return;
-    const needed = () => record.root.isConnected && record.root.dataset.expanded === '1'
+// A helper its task's map shows reads its result with Details closed too, for the time, tokens and price its card says, and once
+// more after a later bill (`billed`), when it shows; until that answers what was read stands. CSS owns child visibility, including
+// running descendants. Read it with this mutation's other layout reads.
+export function hydrateOpenSettledChild(record, hydrate, billed = false) {
+    const read = () => record.root.dataset.expanded === '1' || onFace(record), end = record?.helperEnd;
+    if (billed && end) end.stale = true;
+    if (!record?.finished || !read()) return;
+    if (end?.stale && onFace(record)) readCardDetail(record, { fresh: true }).catch(() => {});
+    const needed = () => record.root.isConnected && read()
         && !hasSettledCardDetail(record) && record.root.getClientRects().length > 0;
     measure(needed, visible => { if (visible) hydrate(record.groupId, null, needed); });
 }
@@ -610,7 +618,7 @@ export function newerSince(record, grants, activity) {
 
 /** Take back the Cancelling… a press put on an open card: `prior` is the phase to restore. Another mark since (the next
  *  attempt's own press, or a cancellation its record proved) is not this press's to take (`stopMark`). */
-export function releaseStop(record, btn, mark, prior = captureLiveCardPhaseState(record)) {
+export function releaseStop(record, btn, mark, prior = { ...captureLiveCardPhaseState(record), cancelPendingPolicy: '' }) {
     if (record.finished || record.stopMark !== mark) return false;
     if (btn) btn.disabled = false;
     const view = restoreLiveCardPhaseState(record, prior);
