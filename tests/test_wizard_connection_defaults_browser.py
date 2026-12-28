@@ -302,7 +302,7 @@ def test_a_settings_file_before_the_first_setup_gets_the_helpers_setup_shows(sub
     page = _open(ui, onboarding, monkeypatch, document, ran=False)
     _titled(page, IN)
     _start(ui, page)
-    assert _changed(document, onboarding) == {"OUROBOROS_SUBAGENTS"}
+    assert _changed(document, onboarding) == {"OUROBOROS_SUBAGENTS", "OUROBOROS_SUBAGENT_PRESET_RECEIPT"}  # the list goes with its receipt
     assert _reviewers(ui) == [row["route"]["target_id"] for row in json.loads(onboarding.saved()["OUROBOROS_SUBAGENTS"])["items"]
                               if row.get("review_eligible")]
 
