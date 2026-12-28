@@ -143,9 +143,9 @@ Code: `mcp_client.py`, `mcp_discovery.py` and `mcp_catalog.py` (the listing), `m
 
 #### My own browser
 
-`browse_page` and `browser_action` drive a browser of mine without a window, not my human's Chrome with its sign-ins. A task keeps one page between calls, also while I wait for my human's answer. The page and the sign-ins made in it are lost when the task's loop ends, so also at a Pause that unloads the task, a cold sleep, a move to the background and a restart, and when the browser breaks down or a call hits the outer time limit (`OUROBOROS_TOOL_TIMEOUT_SEC`) or asks for another engine or device. A click may have taken effect before a timeout, so I look at the page before I repeat it.
+`browse_page` and `browser_action` share one headless page per task, separate from my human's browser. It survives a wait for an answer. The page and its sign-ins are lost on a crash, timeout (`OUROBOROS_TOOL_TIMEOUT_SEC`), engine or device change, or loop exit (unloading Pause, cold sleep, backgrounding, restart). I check before repeating a timed-out click.
 
-The browser is as a rule Chromium in one pinned build, in its sandbox unless an administrator sets `OUROBOROS_CHROMIUM_SANDBOX=off`.
+Pinned Chromium is the default, sandboxed unless an administrator sets `OUROBOROS_CHROMIUM_SANDBOX=off`. Launch flags mute it. In each frame `tools/browser_quiet.js` blocks speech and, in WebKit, mutes media and sets Web Audio speaker gain to zero. Page scripts cannot mute the device.
 
 **What a page may reach outside Cyber Pro:**
 

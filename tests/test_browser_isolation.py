@@ -87,6 +87,7 @@ class TestBrowserModuleState:
         def _new_context(**kwargs):
             context = types.SimpleNamespace(
                 kwargs=kwargs,
+                add_init_script=coro(lambda script: None),
                 route=coro(lambda pattern, handler: routes.append((pattern, handler))),
                 new_page=coro(lambda: fake_page),
                 close=coro(lambda: None),
