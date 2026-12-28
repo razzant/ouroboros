@@ -672,7 +672,8 @@ export function startSetup({ bootstrap, root, bodies = BODIES }) {
         const { kind, source } = thinking() || {}, plan = kind === 'subscription' ? source : '';
         trying = true;
         say('');
-        await Promise.allSettled([agents()?.refreshStatus(), readSources(), plan && readList(plan)]);
+        await Promise.allSettled([agents()?.refreshStatus()]);  // first: a change it brings asks for the sources by itself
+        await Promise.allSettled([readSources(), plan && readList(plan)]);
         if (plan && lists[plan]?.rows) reopenLost(plan);
         if (!disposed) await agents()?.refreshSubagentsPreview({ force: true });
         const waited = owed;
