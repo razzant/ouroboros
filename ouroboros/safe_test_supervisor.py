@@ -177,7 +177,7 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         if signum is not None:
             previous[signum] = signal.signal(signum, request_stop)
     try:
-        test_scratch_custody.record_owner(root)
+        test_scratch_custody.answer_for(root)
         if keep:  # before the command: a test's folder goes at its end unless its root is held
             retain_tree(root, "debug retention")
         shared = test_scratch_custody.temp_parents()  # beside a nested run's folder lies its owner's scratch only
