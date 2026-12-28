@@ -1068,13 +1068,11 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
 export function outcomeLine(row, outcome) {
     if (!outcome || outcome.state === 'unchanged') return null;
     const say = (text, tone, more = {}) => ({ text, tone, undo: false, note: '', details: '', ...more });
+    // A sum said in the text (`blankKeeps`) is written there as an amount, and no field on screen shows what was sent.
+    const sum = (value) => (row.control?.blankKeeps && Number.isFinite(value) ? formatLimitUsd(value, value, 'limit') : '');
     if (outcome.removed) return say(outcome.lost ? 'No value is saved · the reply was lost' : 'No value is saved', 'warn', { note: outcome.message });
     if (outcome.state === 'refused') return say(fmt('Not saved. {message}', { message: outcome.message }), 'danger', { details: outcome.details || '' });
-    if (outcome.state === 'unknown') {
-        // A sum said in the text (`blankKeeps`) has no field on screen that shows what was sent: the line names it.
-        const sent = row.control?.blankKeeps && Number.isFinite(outcome.sent) ? formatLimitUsd(outcome.sent, outcome.sent, 'limit') : '';
-        return say(sent ? fmt('{amount} is not confirmed yet', { amount: sent }) : 'Not confirmed yet', 'warn');
-    }
+    if (outcome.state === 'unknown') return say(sum(outcome.sent) ? fmt('{amount} is not confirmed yet', { amount: sum(outcome.sent) }) : 'Not confirmed yet', 'warn');
     if (outcome.state === 'observed') return say('Current choice confirmed. The Save reply was lost.', 'neutral');
     if (outcome.state === 'changed_elsewhere') return say(outcome.code === 'settings_undo_unavailable' ? outcome.message
         : 'Changed on another device. This is the current value.', 'warn');
@@ -1092,7 +1090,7 @@ export function outcomeLine(row, outcome) {
     // A switch has one other value and a restart row says both values in its meta: neither repeats it here. Never spell a secret.
     const named = known && !['switch', 'secret'].includes(controlOf(row).kind) && outcome.effect !== 'restart';
     const raw = named ? rawValueWords(row, outcome.old) : null;
-    if (named && raw === null) parts.push(`was ${valueWords(row, outcome.old)}`);
+    if (named && raw === null) parts.push(`was ${sum(outcome.old) || valueWords(row, outcome.old)}`);
     // Details is a pre the overlay never walks. Undo reads the original receipt, not the displayed value.
     return say(parts.join(' · '), tone, { undo, note: outcome.message || '', details: raw === null ? '' : [outcome.details, raw].filter(Boolean).join('\n') });
 }

@@ -8214,18 +8214,22 @@ html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .s
 .costs-month-turns { display: flex; grid-area: 1 / 2; align-items: center; gap: var(--space-2); justify-self: end; }
 .costs-month-turn { --control-pad-x: 0; width: var(--control-h); }
 .costs-month-name { min-width: 5.75rem; color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-weight: 600; text-align: center; }
-.costs-month-line { display: flex; grid-area: 2 / 1; flex-wrap: wrap; align-items: center; gap: 0 var(--space-3); min-height: 2rem; min-width: 0; color: var(--text-meta); font-size: var(--type-section); line-height: var(--line-title); }
-.costs-month-line > .ui-status { font-size: inherit; line-height: inherit; }
-.costs-month-side { justify-self: end; color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); font-variant-numeric: tabular-nums; }
-.costs-month-side:empty { display: none; }
+/* Its lines keep their room from the start: a receipt, a refusal or a longer sentence moves nothing under them. In the markup Remove
+   comes first, for the keyboard finds it right after the field, then the answer, which can stand for the forecast behind it. */
+.costs-month-line { display: grid; grid-area: 2 / 1 / auto / -1; grid-template-columns: auto 1fr auto; align-content: start; align-items: baseline;
+    min-height: calc(var(--type-section) * var(--line-title) + var(--type-body) * var(--line-body) + 1px); color: var(--text-meta); font-size: var(--type-section); line-height: var(--line-title); }  /* the pixel: two sizes on one baseline */
+.costs-month-line > .ui-status { grid-area: 1 / 1 / auto / 3; font-size: inherit; line-height: inherit; }
+.costs-month-side { grid-area: 1 / 3; padding-inline-start: var(--space-4); font-size: var(--type-body); line-height: var(--line-body); font-variant-numeric: tabular-nums; }
+.costs-month-line > .costs-number-result { grid-area: 2 / 1 / auto / -1; }
+[data-editing] > .costs-month-line > .costs-number-result { grid-column-end: 2; padding-inline-end: var(--space-3); }
+.costs-month-line > [data-costs-lift] { grid-area: 2 / 2 / auto / -1; font-size: var(--type-body); line-height: var(--line-body); white-space: nowrap; }
 /* A limit in the text: the capsule of its number, and the field in the same place and of the same height. */
 .costs-number { display: inline-flex; }
 .costs-number-now { --control-h: 38px; --control-pad-x: var(--space-4); --button-font-size: var(--sum-words); font-variant-numeric: tabular-nums; }
 .costs-number-field { display: inline-flex; align-items: center; gap: 1px; box-sizing: border-box; height: 38px; padding-inline: var(--space-4) var(--space-3); border-radius: var(--pill-radius); background: var(--surface-capsule);
     box-shadow: 0 0 0 1px var(--focus-accent-border), 0 0 0 4px var(--focus-accent-ring); color: var(--text-primary); font-size: var(--sum-words); font-weight: 600; }
 .costs-number-field > input { width: 5.5em; min-width: 0; padding: 0; border: 0; outline: 0; background: none; color: inherit; font: inherit; font-variant-numeric: tabular-nums; }
-.costs-number-result, .costs-month-line > [data-costs-lift] { font-size: var(--type-body); line-height: var(--line-body); }
-.costs-month-line > [data-costs-lift] { order: 1; }  /* the keyboard finds it right after the field, the eye after the line */
+.costs-number-result { font-size: var(--type-body); line-height: var(--line-body); }
 .costs-number-result:empty { display: none; }
 .costs-mind { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; column-gap: var(--space-3); row-gap: 2px; align-items: center; padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
     border-radius: var(--radius-object); background: var(--surface-tray); }
@@ -8294,7 +8298,8 @@ button.costs-day:active { filter: var(--press); }
 .costs-day-sheet { overflow-y: auto; }
 .costs-day-sheet[data-sheet] { padding-inline: var(--space-4); padding-bottom: var(--space-4); }
 .costs-day-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-title); font-variant-numeric: tabular-nums; }
-.costs-day-head:focus { outline: none; }
+.costs-day-head:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 4px; border-radius: var(--radius-inner); }
+.costs-day-sheet[data-pointer-focus], [data-pointer-focus] > .costs-day-head { outline: none; }
 .costs-day-head > h3 { margin: 0; font-size: inherit; font-weight: 600; }
 .costs-day-head > b { font-weight: 600; }
 .costs-day-rows { margin: 0; padding: 0; list-style: none; }
@@ -8315,8 +8320,8 @@ button.costs-day-row { cursor: pointer; }
 @media (pointer: coarse) {
     .costs-full, button.costs-day-row { min-height: var(--touch-target-min); }
     .costs-month-turn { --control-h: var(--touch-target-min); }
-    /* Its reach is its own: a finger on the line beside it never lifts the limit. */
-    .costs-month-line > [data-costs-lift] { display: inline-flex; align-items: center; min-height: var(--touch-target-min); }
+    /* Its reach is its own, its line and the free room under it: a finger on the words beside it never lifts the limit. */
+    .costs-month .costs-month-line > [data-costs-lift] > button { display: inline-flex; z-index: 1; align-items: flex-start; min-height: var(--touch-target-min); margin-bottom: calc(1lh - var(--touch-target-min)); }
 }
 @container dashboard (max-width: 38rem) {
     .costs-month { --sum-words: calc(var(--sum-size) * 17 / 48); }
@@ -8336,8 +8341,15 @@ button.costs-day-row { cursor: pointer; }
     .costs-month-head > * { grid-area: auto; }
     .costs-month-turns { order: -1; justify-self: stretch; justify-content: space-between; margin-bottom: var(--space-1); }
     .costs-month-name { font-size: var(--type-page); }
-    .costs-month-line { min-height: 0; line-height: var(--line-body); }
-    .costs-month-side { justify-self: start; }
+    .costs-month-line { min-height: calc(3 * var(--type-body) * var(--line-body) + var(--space-1)); line-height: var(--line-body); }
+    .costs-month[data-elsewhere="past"] .costs-month-line { min-height: 0; }  /* a month that is over says nothing of a limit */
+    .costs-month-line > .ui-status { grid-column: 1 / -1; padding-bottom: var(--space-1); }
+    .costs-month-side { grid-area: 2 / 1 / auto / 3; padding-inline: 0 var(--space-3); }
+    .costs-month-line > [data-costs-lift] { grid-area: 2 / 3; }
+    .costs-month-line > .costs-number-result { grid-area: 3 / 1 / auto / -1; }
+    /* While the field is open its answer stands in the forecast's place: the two lines under it are Remove's, for a finger. */
+    [data-editing] > .costs-month-line > .costs-number-result { grid-area: 1 / 1 / auto / -1; padding: 0; }
+    [data-editing] > .costs-month-line > .costs-number-result:not(:empty) ~ .ui-status { visibility: hidden; }
     .costs-mind { grid-template-columns: 20px minmax(0, 1fr); row-gap: 6px; padding-block: 14px; }
     .costs-mind-glyph { grid-row: 1; align-self: start; }
     .costs-mind-sum { flex-wrap: wrap; grid-column: 2; grid-row: 2; }

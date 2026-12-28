@@ -135,7 +135,7 @@ test('a press on the number turns it into its field; leaving it saves through th
     await page.leaveField(MONTH);
     assert.deepEqual(page.server.posts, [{ [MONTH]: 50000, OUROBOROS_BUDGET_TIMEZONE: 'Europe/Moscow' }]);
     assert.deepEqual([page.now(MONTH).hidden, page.now(MONTH).textContent, page.text('[data-costs-figure]'), page.at('[data-costs-lift]').hidden], [false, '$50,000', '$22,200', true]);
-    assert.equal(page.said(MONTH), 'Saved · was 40000 · Undo');
+    assert.equal(page.said(MONTH), 'Saved · was $40,000 · Undo', 'written as every sum of this page is');
     await page.press(page.node(MONTH).querySelector('[data-setting-undo]'));
     assert.deepEqual([page.server.posts[1][MONTH], page.now(MONTH).textContent], [40000, '$40,000']);
     await page.type(MIND, '500');
@@ -296,6 +296,17 @@ test('a pressed day\'s answer is its cell too: a late price never leaves two sum
     await page.press(page.day(3));
     assert.deepEqual([page.words(3), page.text('[data-costs-figure]')], ['$5,500', '$5,500']);
     assert.match(page.text('[data-costs-note]'), /^1 call without a price\./);
+});
+
+test('a day pressed with a finger or a mouse opens a sheet without the keyboard\'s ring; pressed with Enter it has one', async (t) => {
+    const page = await costsPage(t), open = async (detail) => { await page.calendar.fire('click', { target: page.day(8), detail }); await settle(); return page.sheet(); };
+    const pressed = await open(1);
+    assert.equal(pressed.dataset.pointerFocus, '', 'said by the press itself: WebKit hands on the ring of whatever had the focus before');
+    await pressed.fire('keydown', { target: pressed, key: 'Tab' });
+    assert.equal(pressed.dataset.pointerFocus, undefined, 'the first key brings the ring back');
+    await page.calendar.fire('click', { target: page.day(8), detail: 1 });
+    assert.equal(page.sheet(), null);
+    assert.equal((await open(0)).dataset.pointerFocus, undefined, 'a click made by a key counts none');
 });
 
 test('an open sheet follows the unit of its month: a first day of a hundred dollars turns both to whole dollars', async (t) => {
@@ -532,12 +543,13 @@ test('Full breakdown closes the sheet and the editor and nothing else: the recei
         await page.leaveField(key);
         page.handle.showLevel('breakdown');
         await settle();
-        assert.deepEqual([twin(key), page.said(key)], [`Saved · was ${was} · Undo`, `Saved · was ${was} · Undo`]);
+        const words = `$${was.toLocaleString('en-US')}`;
+        assert.deepEqual([twin(key), page.said(key)], [`Saved · was ${was} · Undo`, `Saved · was ${words} · Undo`], 'one receipt, each level in its own writing');
         await undo(card, key);
-        assert.deepEqual([page.server.posts.at(-1)[key], page.now(key).textContent], [was, `$${was.toLocaleString('en-US')}`], 'the Undo beside those words is no dead button');
+        assert.deepEqual([page.server.posts.at(-1)[key], page.now(key).textContent], [was, words], 'the Undo beside those words is no dead button');
         page.handle.showLevel('month');
         await settle();
-        assert.equal(page.said(key), twin(key));
+        assert.deepEqual([twin(key), page.said(key)], [`Saved · was ${sum} · Undo`, `Saved · was $${Number(sum).toLocaleString('en-US')} · Undo`]);
     }
     // A sum refused on Full breakdown is said on the month too, beside the limit in force and never as it.
     const field = card.querySelector(`#setting-${MONTH}`);
@@ -679,7 +691,7 @@ test('the number beside the balance is the limit that balance was reckoned with,
     assert.deepEqual([page.now(MONTH).hidden, ...pair(), page.said(MONTH)], [false, '$12,200', '$40,000', ''], 'the save is out');
     answer();
     await settle();
-    assert.deepEqual([...pair(), page.said(MONTH)], ['$2,200', '$30,000', 'Saved · was 40000 · Undo']);
+    assert.deepEqual([...pair(), page.said(MONTH)], ['$2,200', '$30,000', 'Saved · was $40,000 · Undo']);
     page.server.answer = () => { throw new TypeError('Failed to fetch'); };
     await page.type(MONTH, '50000');
     await page.leaveField(MONTH);

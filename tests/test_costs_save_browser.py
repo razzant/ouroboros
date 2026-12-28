@@ -47,7 +47,7 @@ def _december(limit):
     return {"key": "2026-12", "zone": "Europe/Moscow", "limit_usd": limit if ruled else None, "counting": False,
             "spent_usd": 27799.996, "left_usd": limit - 27799.996 if ruled else None, "unpriced": 2,
             "lasts_until": "2026-12-31T02:24:00+00:00" if ruled else None, "starts_at": "2026-11-30T21:00:00+00:00",
-            "resets_at": "2026-12-31T21:00:00+00:00", "since": "2026-11"}
+            "resets_at": "2026-12-31T21:00:00+00:00", "since": "2026-11", "waiting": int(ruled and limit < 27799.996)}
 
 
 def _open_costs(ui, *, width, theme, answers, height=844, **context):
@@ -272,3 +272,79 @@ def test_a_limit_for_each_month_is_set_and_removed_where_it_stands(costs_ui, the
     page.wait_for_function(said, arg=["costs-meter-total", "Total budget"])
     assert [page.input_value(f"#setting-{MONTH}"), remove.is_visible(), page.locator("#cost-when").is_visible()] == ["", False, False]
     assert _fits(page) == {"page": True, "card": True, "inside": True}
+
+
+HEAD = '[data-costs-view="month"] .costs-month-head'
+DAY = '[data-costs-view="month"] .costs-day[data-day="2026-12-08"]'
+# How far under the lead's own top the row of Consciousness and the calendar stand, in whole pixels.
+UNDER = """() => { const [head, ...under] = ['.costs-month-head', '.costs-mind', '.costs-calendar']
+    .map((name) => document.querySelector(`[data-costs-view="month"] ${name}`).getBoundingClientRect().top); return under.map((top) => Math.round(top - head)); }"""
+# Whether the focus is in the day's sheet, and whether it draws a ring there.
+RING = """() => { const at = document.activeElement; return [Boolean(at.closest('.costs-day-sheet')), getComputedStyle(at).outlineStyle !== 'none']; }"""
+
+
+def _on_the_month(ui, width, *, limit=40000, answers=()):
+    """Costs as it opens under a monthly limit, over canned days: the eighth of December can be pressed whenever this runs."""
+    ui["settings"][MONTH] = limit
+    day = {"day": "2026-12-08", "spent_usd": 3530.0, "unpriced": 0, "pending_usd": 0}
+    work = {"task_id": "w1", "name": "One work", "chat_id": 1, "spent_usd": 3530.0, "unpriced": 0}
+    views = {"month": {"cost_month": {"available": True, "month": "2026-12", "today": "2026-12-22", "now": _december(limit), "spent_usd": 27799.996,
+                                      "unpriced": 2, "days": [day], "no_days": None, "earlier_usd": 0}},
+             "day": {"cost_day": {**day, "available": True, "zone": "Europe/Moscow", "works": [work], "consciousness": None, "outside": None, "more": None}}}
+
+    def with_days(**context):
+        page = ui["new_page"](**context)
+        page.route("**/api/cost-breakdown?view=*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+            views["day" if "view=day" in route.request.url else "month"])))
+        return page
+
+    page, saves = _open_costs({**ui, "new_page": with_days}, width=width, theme="light", answers=list(answers), has_touch=width < 720)
+    page.locator(DAY).wait_for()
+    return page, saves
+
+
+@pytest.mark.parametrize("width", [1100, 390])
+def test_what_the_months_lead_says_moves_nothing_under_it(costs_ui, monkeypatch, width):
+    """It keeps the room of its lines from the start: a refusal, a receipt, a sum nobody confirmed and the longer sentence of a
+    passed limit stand in it, and so does the act beside an open field."""
+    monkeypatch.setitem(EFFECTS, MONTH, "next_task")  # the longest receipt of this row
+    receipt = {"status": "saved", "changes": {MONTH: {"old": 40000, "new": 50000, "token": "m@1"}}}
+    page, saves = _on_the_month(costs_ui, width, answers=[(200, receipt), (502, {"error": "The reply was lost.", "saved": None})])
+    rest = page.evaluate(UNDER)
+
+    def typed(text, words):
+        (page.tap if width < 720 else page.click)(f"{HEAD} [data-costs-number]")
+        assert page.evaluate(UNDER) == rest, f"the open field before {text!r}, with Remove beside it"
+        page.keyboard.type(text)
+        page.keyboard.press("Enter")
+        page.wait_for_function("([where, words]) => document.querySelector(where).textContent === words", arg=[f"{HEAD} [data-setting-result]", words])
+        assert page.evaluate(UNDER) == rest, words
+
+    typed("40k", "Not saved. Enter a number, 0.01 or more.")
+    page.keyboard.press("Escape")
+    typed("50000", "Saved · applies to new tasks · was $40,000 · Undo")
+    typed("60000", "$60,000 is not confirmed yet")
+    assert [save[MONTH] for save in saves] == [50000, 60000]
+    over, _ = _on_the_month(costs_ui, width, limit=27799)
+    over.wait_for_function("(where) => document.querySelector(where).textContent.startsWith('Over the limit by less than $1.')",
+                           arg=f"{HEAD} [data-costs-line]")
+    assert over.evaluate(UNDER)[0] == rest[0], "the longest sentence of a passed limit"
+
+
+@pytest.mark.parametrize("width", [1100, 390])
+def test_a_day_pressed_by_hand_opens_a_sheet_without_the_keyboards_ring(costs_ui, width):
+    """WebKit gives a pressed button no focus and hands the sheet the ring of what held it: here the level around the day, where the
+    app puts the focus as it lands on one (cost_levels.js `stand`), after a key was the last to move it."""
+    page, _ = _on_the_month(costs_ui, width)
+    press = page.tap if width < 720 else page.click
+    press(f"{HEAD} [data-costs-number]")
+    page.keyboard.press("Escape")
+    page.evaluate("""() => { const level = document.querySelector('[data-costs-view="month"]'); level.tabIndex = -1; level.focus({ preventScroll: true }); }""")
+    press(DAY)
+    page.locator(".costs-day-sheet .costs-day-rows").wait_for()
+    assert page.evaluate(RING) == [True, False], "a finger or a mouse"
+    page.keyboard.press("Escape")
+    page.locator(".costs-day-sheet").wait_for(state="detached")
+    page.keyboard.press("Enter")  # the focus is on the day again
+    page.locator(".costs-day-sheet .costs-day-rows").wait_for()
+    assert page.evaluate(RING) == [True, True], "a key"

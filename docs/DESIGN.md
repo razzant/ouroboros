@@ -3314,17 +3314,17 @@ the product, `of` the limit; how long it lasts and when it starts over; what is 
 the state the host has it in, its day and what a full month of such days could take; every day with its sum. Both limits are
 numbers in the text, each the one its amounts are reckoned with: a press turns the number into its field in place, leaving it
 or Enter saves, Escape gives the old number back and only the next one closes the window, an emptied field changes nothing;
-`Undo`, or the sum that is not confirmed yet, stands where the change was made. A day is filled from below by its share of the
-month's dearest day; today is the crimson, the day the money runs out the amber, days to come are white and empty. On a phone
-a day keeps its number and fill, and the last seven stand under the calendar with their sums. A pressed day opens a sheet: its
-four largest works, Consciousness as one row and the rest as one, adding up in the words shown to the day, whose cell takes
-the sheet's sum; a work with a place in the chat is a door to it. Weeks begin on Monday. The zone is named here only where the
-month turns at another midnight than the reader's device, a year only where it is not the running one. A past month says what
-was spent and never of what limit, the month to come only its two sums, not to be pressed there; calls without a price, days
-not yet counted or not read, a day still being counted and where the counting begins are each said in one quiet line. Without
-a monthly limit Costs is the cards alone, with `Set a limit for each month` leading to that limit's row. On either level what
-stands keeps its place and height while it is read again; the word of reading stands where it moves nothing, in a card's head
-or over the calendar.
+`Undo`, or the sum that is not confirmed yet, stands where the change was made: the month's lead keeps room for it, so nothing
+under it moves. A day is filled from below by its share of the month's dearest day; today is the crimson, the day the money
+runs out the amber, days to come are white and empty. On a phone a day keeps its number and fill, and the last seven stand
+under the calendar with their sums. A pressed day opens a sheet: its four largest works, Consciousness as one row and the rest
+as one, adding up in the words shown to the day, whose cell takes the sheet's sum; a work with a place in the chat is a door
+to it. Weeks begin on Monday. The zone is named here only where the month turns at another midnight than the reader's device,
+a year only where it is not the running one. A past month says what was spent and never of what limit, the month to come only
+its two sums, not to be pressed there; calls without a price, days not yet counted or not read, a day still being counted and
+where the counting begins are each said in one quiet line. Without a monthly limit Costs is the cards alone, with `Set a limit
+for each month` leading to that limit's row. On either level what stands keeps its place and height while it is read again;
+the word of reading stands where it moves nothing, in a card's head or over the calendar.
 
 ## 6. Account group / row anatomy
 

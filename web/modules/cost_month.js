@@ -185,9 +185,11 @@ const turnHtml = (step, label) => `<button type="button" class="btn btn-default 
 const PAGE = `
         <header class="costs-month-head" data-setting-row="${MONTH_KEY}">
             <p class="costs-month-sum"><b class="costs-month-figure" data-costs-figure data-i18n-fmt=""></b> <span class="costs-month-of" data-costs-of data-i18n-fmt=""></span> ${numberHtml(MONTH_KEY, 'Change the monthly limit', 'Limit for each month')}</p>
-            <div class="costs-month-line"><span data-costs-lift hidden><button type="button" class="consciousness-inline-link ui-hit-area" data-setting-no-limit>Remove the monthly limit</button></span><p class="ui-status" data-costs-line data-i18n-fmt=""></p>${resultHtml(MONTH_KEY)}</div>
+            <div class="costs-month-line">
+                <span data-costs-lift hidden><button type="button" class="consciousness-inline-link ui-hit-area" data-setting-no-limit>Remove the monthly limit</button></span>${resultHtml(MONTH_KEY)}
+                <p class="ui-status" data-costs-line data-i18n-fmt=""></p><p class="costs-month-side" data-costs-side data-i18n-fmt=""></p>
+            </div>
             <div class="costs-month-turns">${turnHtml(-1, 'Previous month')}<h3 class="costs-month-name" data-costs-name data-i18n-fmt="" aria-live="polite"></h3>${turnHtml(1, 'Next month')}</div>
-            <p class="costs-month-side" data-costs-side data-i18n-fmt=""></p>
         </header>
         <section class="costs-mind" data-setting-row="${MIND_KEY}" aria-label="Consciousness, limit for a day">
             <span class="costs-mind-glyph" aria-hidden="true">${BRAIN}</span>
@@ -312,7 +314,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         const sum = (days) => money(together(days.map(({ value }) => value)), cells[0].unit);
         const tone = (node, value) => { if (value) node.dataset.tone = value; else delete node.dataset.tone; };
         host.dataset.lead = lead.state;
-        host.toggleAttribute('data-elsewhere', !here);
+        if (here) host.removeAttribute('data-elsewhere'); else host.setAttribute('data-elsewhere', past ? 'past' : 'ahead');
         mindNode.hidden = past;
         [monthNode, mindNode].forEach(sayNumber);
         writeText(parts.name, name && tx(name.own));
@@ -399,7 +401,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         const held = known.get(day.slice(0, 7)), row = { day, spent_usd, unpriced, pending_usd, pressed: true };
         if (held?.view?.days) held.view = { ...held.view, days: [...held.view.days.filter((each) => each.day !== day), row] };
     }
-    function openDay(day, anchor) {
+    function openDay(day, anchor, pointer) {
         if (sheet?.anchor === anchor) { sheet.close({ focus: true }); return; }
         const [head, body] = ['costs-day-head', 'costs-day-body'].map((name) => Object.assign(document.createElement('div'), { className: name }));
         const control = new AbortController();
@@ -428,6 +430,10 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
                 host.toggleAttribute('data-day-open', false);
             } });
         Object.assign(mine, { day, follow: paintDay });
+        if (pointer) {  // WebKit gives the sheet the ring of whatever held the focus before the press; a key brings it back
+            mine.el.dataset.pointerFocus = '';
+            mine.el.addEventListener('keydown', () => { delete mine.el.dataset.pointerFocus; }, { once: true });
+        }
         anchor.setAttribute('aria-expanded', 'true');
         host.toggleAttribute('data-day-open', true);
         body.addEventListener('click', (event) => {
@@ -451,7 +457,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         else if (hit('[data-setting-no-limit]')) { lifting = true; closeField(monthNode); }
         else if (hit('[data-costs-turn]')) turn(Number(hit('[data-costs-turn]').dataset.costsTurn));
         else if (hit('[data-costs-again]')) { onAgain(); if (known.get(shown())?.failed) void ask(); }
-        else if (hit('[data-day]')) openDay(hit('[data-day]').dataset.day, hit('[data-day]'));
+        else if (hit('[data-day]')) openDay(hit('[data-day]').dataset.day, hit('[data-day]'), event.detail > 0);  // a key's click counts none
         else if (hit('[data-costs-full]')) onFull(hit('[data-costs-full]'));
     });
 
