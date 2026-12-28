@@ -11,7 +11,7 @@ bounded adopt-first recovery of a finished child's drive.
 
 from __future__ import annotations
 
-import contextlib, errno, hashlib, json, logging, os, pathlib, re, sqlite3, stat, subprocess, tempfile, time, uuid
+import contextlib, errno, hashlib, json, logging, os, pathlib, re, sqlite3, stat, subprocess, tempfile, time, unicodedata, uuid
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 from ouroboros import utils
@@ -917,30 +917,53 @@ def _frozen_work(area: pathlib.Path, marker: Mapping[str, Any]) -> Dict[str, Any
     copy still is the tree its review froze, every file of it and none beside it but the two evidence folders, which are
     saved whole; else ``{}``. Git names a tree by its content, so the copy's own files answer without one object of that
     repository. They are read as Git reads them, by the tree's own attributes, for a checkout may write other line endings
-    than the tree holds; the attributes that would hide words (``$Id$``, another encoding) are switched off. Git only
-    warns about what it leaves out (a folder it cannot open, a repository inside, a name it refuses), so any word of its
-    listing or its reading leaves the copy unproven. That reads the whole copy, so a process does it once, however it
-    ends: neither the copy nor the tree moves any more, and a save that fails after it waits for the next start."""
-    from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME
+    than the tree holds. Where it may write other words (``filter``, ``ident``, ``working-tree-encoding``) the copy stays
+    unproven, for an edit can then have the very bytes of the tree. What Git does not record is no change, as in ``git
+    diff``: an execute bit for the group alone, or the line endings of a ``text`` file, for ``core.eol`` went with the
+    repository and nothing else tells which its checkout wrote. Git only warns about what it leaves out (a folder it
+    cannot open, a repository inside, a name it refuses), so any word of its listing or its reading leaves the copy
+    unproven, and it leaves out a ``.git`` that is no repository without a word, so a walk must find the same names. That
+    reads the whole copy, so a process does it once, however it ends: neither the copy nor the tree moves any more, and a
+    save that fails after it waits for the next start."""
+    from ouroboros.delegate_named_evidence import EVIDENCE_DIRNAME, _evidence_entries
     from ouroboros.review_checking import _IGNORED_EVIDENCE_DIRS
     from ouroboros.subagent_worktrees import payload_capture_git_env
 
     if str(area) in _COMPARED:
         return {}
     _COMPARED.add(str(area))
-    apart = [f"--exclude=/{name}/" for name in (EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS)]
-    with payload_capture_git_env(area) as env:
-        rules = pathlib.Path(env["GIT_DIR"], "info", "attributes")  # over the tree's own
-        rules.parent.mkdir(exist_ok=True)
-        rules.write_text("* -ident !working-tree-encoding\n", encoding="utf-8")
+    folders = (EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS)
+
+    def respelled(name):  # a disk that ignores case opens one folder by either name; inode 0 tells no two entries apart
+        seen, exact = os.lstat(area / name), area / name.lower()
+        return bool(seen.st_ino) and os.path.lexists(exact) and os.path.samestat(seen, os.lstat(exact))
+
+    apart = tuple(f"{name}/" for name in os.listdir(area) if name in folders or name.lower() in folders and respelled(name))
+    with payload_capture_git_env(area, borrow=False) as env:
         env.update({key: "0" for key in os.environ if key.startswith("GIT_TRACE")})  # its words are no warning
         _git(area, "read-tree", "--empty", env=env)
-        listed = _git(area, "ls-files", "--others", "-z", *apart, env=env)
-        read = listed if not listed.stdout else _git(  # with nothing to send it would wait on the server's own input
-            area, "update-index", "--add", "--info-only", "-z", "--stdin", env=env, input_bytes=listed.stdout)
+        listed = _git(area, "ls-files", "--others", "-z", *(f"--exclude=/{folder}" for folder in apart), env=env)
+
+        def told(*command):  # of every listed name: with none to send it would wait on the server's own input
+            return _git(area, *command, "-z", "--stdin", env=env, input_bytes=listed.stdout) if listed.stdout else listed
+
+        rules = told("check-attr", "--all")  # asked for by name, a driver called "unspecified" would read as none
+        fields = rules.stdout.split(b"\0")  # a listed name, an attribute, its value, the next name
+        if (rules.stderr or fields.pop() or len(fields) % 3 or not set(fields[::3]) <= set(listed.stdout.split(b"\0"))
+                or {b"filter", b"ident", b"working-tree-encoding"} & set(fields[1::3])):
+            return {}
+        read = told("update-index", "--add", "--info-only")
         tree = _git(area, "write-tree", "--missing-ok", env=env).stdout.decode("ascii", "replace").strip()
     if (listed.stderr or read.stderr or tree != (marker.get("source") or {}).get("tree")
             or not stat.S_ISREG(os.lstat(area / ".git").st_mode)):  # a reviewer made the copy a repository of its own
+        return {}
+
+    def spelled(names):  # one way: on macOS Git lists composed what the disk may keep decomposed
+        return sorted(unicodedata.normalize("NFC", name) for name in names)
+
+    there = (name for name, kind in _evidence_entries(area, area, work=False)  # it opens no file and enters no link
+             if kind in ("file", "link") and name != ".git" and not name.startswith(apart))
+    if spelled(there) != spelled(set(os.fsdecode(listed.stdout).split("\0")[:-1])):  # a name Git lists twice is two files
         return {}
     return {"tracked": [], "untracked": [], "ignored": [], "tip": tree}
 

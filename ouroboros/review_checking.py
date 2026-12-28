@@ -737,10 +737,16 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
     from ouroboros.workspace_patch_rules import (
         _ANY_SEGMENT_EXCLUDE_DIRS, _TOP_LEVEL_EXCLUDE_DIRS, standing_environments, store_folder_reason,
     )
+    from ouroboros.worktree_removal import _worktree_field
 
     # A linked worktree's objects are where its marker recorded them; its own ``.git`` file is never read.
     if not git and (refusal := payload_git_metadata_refusal(area)):
         raise CheckingAreaUnavailable(refusal)
+    # Git knows the empty tree without a repository: a patch against it would pass over the commits that are gone. A
+    # repository made again at the same address has objects of its own, but no entry that names this copy's folder.
+    if git and (not pathlib.Path(str(git["objects"])).is_dir() or source["tree"] == _EMPTY_TREE
+                and area.parent.name not in _worktree_field(pathlib.Path(git["git_dir"], "gitdir"))):
+        raise CheckingAreaUnavailable("the checking copy's repository is gone")
     excluded = (EVIDENCE_DIRNAME, *_IGNORED_EVIDENCE_DIRS)
     patch = evidence / "delta.patch"
     # The reviewer owns its config and index. Borrow immutable objects through host-owned

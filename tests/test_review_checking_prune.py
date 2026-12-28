@@ -14,8 +14,10 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -1242,11 +1244,13 @@ def _lay_subject(folder):
 
 
 def _candidate(tmp_path, files=()):
-    """``(data root, what a review freezes)`` of an author's staged candidate: ``FILES`` (name, bytes) join it."""
+    """``(data root, what a review freezes)`` of an author's staged candidate: ``FILES`` join it, each a name and its bytes
+    or, for a link, the text of its target."""
     root, repo = tmp_path / "data", tmp_path / "author"
     _worlds.clone_repository(_worlds.world("review-copy-subject", _lay_subject) / "author", repo)
     for name, content in (("candidate.txt", b"the author's staged candidate\n"), *files):
-        (repo / name).write_bytes(content)
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).symlink_to(content) if isinstance(content, str) else (repo / name).write_bytes(content)
         _git(repo, "add", "-f", name)
     return root, rc.freeze_checking_source(repo, data_root=root, subject=rc.SUBJECT_INDEX)
 
@@ -2093,23 +2097,48 @@ def test_an_unfinished_copy_stays_while_somebody_can_be_in_it(tmp_path, monkeypa
     assert rp.prune_review_checkouts(root, {TASK})["released"] == 1 and not area.exists()
 
 
-# What a repository can hold that its raw bytes alone would misread: a file Git writes with another line ending, one it
-# tracks although it ignores the name, a name outside ASCII.
-AWKWARD = ((".gitattributes", b"*.cmd text eol=crlf\n"), ("run.cmd", b"@echo off\r\n"), ("tracked.log", b"kept\n"),
+# What a repository can hold that its raw bytes alone would misread: files Git writes with another line ending, by a rule
+# of their own or as its config says, beside one whose endings are its content, a file it tracks although it ignores the
+# name, a name outside ASCII.
+AWKWARD = ((".gitattributes", b"*.cmd text eol=crlf\n*.native text\n"), ("run.cmd", b"@echo off\r\n"),
+           ("lines.native", b"first\nsecond\n"), ("mixed.txt", b"first\r\nsecond\n"), ("tracked.log", b"kept\n"),
            ("\u0437\u0430\u043c\u0435\u0442\u043a\u0430.txt", b"note\n"))
 
 
-def _orphaned(tmp_path, first=lambda copy: None, files=()):
+def _orphaned(tmp_path, first=lambda copy: None, files=(), config=()):
     """``(root, copy)``: the author's project, and with it the repository the copy was cut from, was deleted meanwhile, after
-    what FIRST did in the copy. FILES join the project's."""
+    what FIRST did in the copy. FILES join the project's, CONFIG (a key and its value) its Git config."""
     from ouroboros.subagent_worktrees import _force_rmtree
 
     root, source = _candidate(tmp_path, (*AWKWARD, *files))
+    if config:
+        _git(tmp_path / "author", "config", *config)
     area = Path(rc.prepare_seat_area(root, TASK, "op-1", source))
     assert (area / "run.cmd").read_bytes() == b"@echo off\r\n"
     first(area)
     _force_rmtree(tmp_path / "author")
     return root, area
+
+
+def _other_endings(path):
+    """Write a file again with the line endings it does not have."""
+    lines = path.read_bytes()
+    path.write_bytes(lines.replace(b"\r\n", b"\n") if b"\r" in lines else lines.replace(b"\n", b"\r\n"))
+
+
+def _compared(monkeypatch):
+    """The Git calls that compare a copy with the tree its review froze, each as it ended."""
+    from ouroboros import workspace_residual as wr
+
+    calls, git = [], wr._git
+
+    def sent(copy, *args, **kwargs):
+        assert "--stdin" not in args or kwargs["input_bytes"], "with nothing to read it waits on the server's own input"
+        calls.append(git(copy, *args, **kwargs))
+        return calls[-1]
+
+    monkeypatch.setattr(wr, "_git", sent)
+    return calls
 
 
 @pytest.mark.parametrize("proof", ["ended_task", "own_run"])
@@ -2118,60 +2147,225 @@ def test_an_unchanged_copy_whose_repository_is_gone_goes_with_its_evidence_saved
     """Git cannot compare a copy with a repository that no longer exists. The copy's own files still name the frozen tree when
     nobody changed them: nothing of theirs is left to save. Its receipt keeps the two evidence folders whole, for nothing
     tells a reviewer's note among the frozen inputs from them, and names what went with the repository, the reviewer's own
-    commits. A removal that stops half way goes on that receipt. A trace Git is asked for elsewhere is no warning."""
+    commits. A removal that stops half way goes on that receipt. Git is silent in every command of the comparison: told of an
+    object store that is gone, some versions warn early, which holds the copy, and others only in the last command. A trace
+    Git is asked for elsewhere is no warning. A link to a folder is one entry, and a pipe holds nothing to save."""
     monkeypatch.setenv("GIT_TRACE", "1")
-    root, area = _orphaned(tmp_path)
-    for folder in evidence:
-        (area / folder).mkdir()
-        (area / folder / "finding.txt").write_bytes(FINDING)
+    linked = (("inputs/first.txt", b"first\n"), ("inputs/second.txt", b"second\n"), ("linked", "inputs"))
+    root, area = _orphaned(tmp_path, files=() if os.name == "nt" else linked)  # Windows writes a plain file for a link
+    kept = [f"{folder}/{name}" for folder in evidence for name in ("case/.git/config", "finding.txt")]
+    for name in kept:
+        (area / name).parent.mkdir(parents=True, exist_ok=True)
+        (area / name).write_bytes(FINDING)
+    if evidence and os.name != "nt":
+        os.mkfifo(area / "pipe")
     if proof == "own_run":
         _custody(monkeypatch, settled=[area])
     else:
         seed_result(root, TASK, {"status": "completed"})
         _custody(monkeypatch)
+    calls = _compared(monkeypatch)
     with monkeypatch.context() as stopped:
         _half_removed(stopped, area, gone=("f.txt",))
         report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+        assert {done.stderr for done in calls} == {b""}
         assert _held(report) == ["removal_failed"] and area.is_dir()
     receipt = rc._receipt(root, TASK, "op-1")
     assert (receipt["status"], receipt["gaps"]) == ("partial", [{"path": ".git", "reason": "repository_gone"}])
     assert "residual_capture" not in receipt
-    assert [(Path(receipt["evidence_dir"]) / "files" / row["path"]).read_bytes()
-            for row in receipt["named_evidence"]] == [FINDING] * len(evidence)
+    assert {row["path"]: (Path(receipt["evidence_dir"]) / "files" / row["path"]).read_bytes()
+            for row in receipt["named_evidence"]} == dict.fromkeys(kept, FINDING)
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
 
 
-@pytest.mark.parametrize("left", ["changed", "changed_in_a_keyword", "added", "removed", "all_removed", "ignored_output",
-                                  "own_repository", "own_repository_on_top", "refused_name", "unlistable",
-                                  "link_among_the_inputs"])
+@pytest.mark.parametrize("edited", [False, True], ids=["as_checked_out", "edited"])
+def test_line_endings_that_git_normalizes_hold_no_copy(tmp_path, monkeypatch, edited):
+    """``git diff`` shows no change of a ``text`` file's line endings, and nothing tells which its checkout wrote: the
+    project's own config may have chosen another system's, and it went with the repository. So a copy goes with either."""
+    foreign = "lf" if os.linesep == "\r\n" else "crlf"
+    root, area = _orphaned(tmp_path, config=("core.eol", foreign))
+    assert (b"\r" in (area / "lines.native").read_bytes()) is (foreign == "crlf")
+    for name in ("lines.native", "run.cmd") if edited else ():
+        _other_endings(area / name)
+    seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch)
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert (report["released"], report["errors"], _held(report)) == (1, [], []) and not area.exists()
+
+
+def test_a_name_git_treats_in_its_own_way_does_not_hold_an_unchanged_copy(tmp_path, monkeypatch):
+    """Git leaves out the evidence FOLDER alone, so a tracked file of that name is on its list, and on macOS it lists composed
+    a name the disk keeps decomposed. Both are files of the frozen tree like any other, so the copy goes."""
+    composed = "\u0439.txt"
+    root, area = _orphaned(tmp_path, files=((rc.EVIDENCE_DIRNAME, b"tracked regular file\n"), (composed, b"note\n")))
+    if sys.platform == "darwin":
+        (area / composed).rename(area / unicodedata.normalize("NFD", composed))
+        assert composed not in os.listdir(area)
+    seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch)
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert (report["released"], report["errors"], _held(report)) == (1, [], []) and not area.exists()
+    assert rc._receipt(root, TASK, "op-1")["gaps"] == [{"path": ".git", "reason": "repository_gone"},
+                                                       {"path": rc.EVIDENCE_DIRNAME, "reason": "evidence_root_not_directory"}]
+
+
+@pytest.mark.parametrize("spelled", [".Review-Drive", ".REVIEW-EVIDENCE"])
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside_the_evidence_folder"])
+def test_evidence_under_another_spelling_goes_only_where_the_disk_takes_it_for_the_evidence_folder(tmp_path, monkeypatch, beside,
+                                                                                                   spelled):
+    """A disk that ignores case opens ``.Review-Drive`` as ``.review-drive``: the receipt saves it and the copy goes. On any
+    other disk it is a folder of the reviewer's own that nothing would save, so the copy stays, a real ``.review-drive``
+    beside it or not."""
+    root, area = _orphaned(tmp_path)
+    (area / spelled).mkdir()
+    (area / spelled / "finding.txt").write_bytes(FINDING)
+    one_folder = (area / spelled.lower()).exists()
+    if beside:
+        (area / spelled.lower()).mkdir(exist_ok=True)
+    seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch)
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert (report["released"], report["errors"], area.exists()) == (int(one_folder), [], not one_folder)
+    receipt = rc._receipt(root, TASK, "op-1")
+    assert [(Path(receipt["evidence_dir"]) / "files" / row["path"]).read_bytes()
+            for row in receipt.get("named_evidence", ())] == [FINDING] * one_folder
+
+
+@pytest.mark.parametrize("folders", [(".review-drive",), (".review-drive", "case"), (".Review-Drive",)], ids="+".join)
+def test_a_disk_that_numbers_no_entry_makes_no_other_folder_the_evidence_folder(tmp_path, monkeypatch, folders):
+    """Where a disk answers 0 for every inode, any two of its folders look like one. The evidence folder is known by its exact
+    name, and nothing else passes for it: the copy with a folder of the reviewer's own stays, and so does one whose folder
+    only another spelling names."""
+    root, area = _orphaned(tmp_path)
+    for name in folders:
+        (area / name).mkdir()
+        (area / name / "finding.txt").write_bytes(FINDING)
+    lstat = os.lstat
+
+    def unnumbered(path, **kwargs):
+        seen = lstat(path, **kwargs)
+        if Path(os.fsdecode(path)).parent != area:
+            return seen
+        kind, (fields, more) = seen.__reduce__()
+        return kind((fields[0], 0, *fields[2:]), more)
+
+    monkeypatch.setattr(os, "lstat", unnumbered)
+    seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch)
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    exact = folders == (".review-drive",)
+    assert (report["released"], report["errors"], area.exists()) == (int(exact), [], not exact)
+    assert [row["path"] for row in rc._receipt(root, TASK, "op-1").get("named_evidence", ())] == [".review-drive/finding.txt"] * exact
+
+
+@pytest.mark.parametrize("proof", ["ended_task", "own_run"])
+@pytest.mark.parametrize("left", ["nothing", "work", "half_a_repository", "another_repository", "another_review",
+                                  "its_repository", "its_unborn_repository"])
+def test_an_empty_frozen_tree_does_not_pass_by_the_comparison(tmp_path, monkeypatch, proof, left):
+    """Git knows the empty tree without its repository, so the seat's own capture could still write a patch, and its receipt
+    let the copy go without a word of the commits that went with the repository. Such a copy is judged like any other, and
+    it stays while its repository lacks the objects alone: that one was not deleted. It stays as well once another repository
+    was made at the same address, which has objects but never knew the copy, even if a review of that one was registered where
+    this copy had been: a patch would name neither those commits nor the ``.git`` folder Git leaves out. While its own
+    repository stands, born or not, the work is saved and the copy goes."""
+    from ouroboros import task_source_store as tss
+    from ouroboros.subagent_worktrees import _force_rmtree
+
+    root, _source = _candidate(tmp_path)
+    author = tmp_path / "author"
+    _git(author, "rm", "-rqf", ".")
+    if left == "its_unborn_repository":
+        _git(author, "update-ref", "-d", "HEAD")
+    source = rc.freeze_checking_source(author, data_root=root, subject=rc.SUBJECT_INDEX)
+    assert (source["tree"], source["parent"] == "") == (rc._EMPTY_TREE, left == "its_unborn_repository")
+    area = Path(rc.prepare_seat_area(root, TASK, "op-1", source))
+    if left.startswith("another_"):
+        (area / "case" / ".git").mkdir(parents=True)
+        (area / "case" / ".git" / "config").write_bytes(b"work\n")
+    elif left not in ("nothing", "half_a_repository"):
+        (area / "new.txt").write_bytes(b"work\n")
+    if not left.startswith("its_"):
+        _force_rmtree(author / ".git" / "objects" if left == "half_a_repository" else author)
+    if left.startswith("another_"):
+        author.mkdir()
+        _git(author, "init", "-q")
+    if left == "another_review":
+        _git(author, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "--allow-empty", "-m", "other")
+        _git(author, "worktree", "add", "-q", "--detach", str(tmp_path / "other" / "area.noindex"))
+        recorded = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["git"]["git_dir"]
+        (author / ".git" / "worktrees" / "area.noindex").rename(recorded)
+    seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch, settled=[area] if proof == "own_run" else [])
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    receipt = rc._receipt(root, TASK, "op-1")
+    if left == "nothing":
+        assert (report["released"], _held(report), area.exists()) == (1, [], False)
+        assert (receipt["status"], receipt["gaps"]) == ("partial", [{"path": ".git", "reason": "repository_gone"}])
+    elif left.startswith("its_"):
+        assert (report["released"], _held(report), area.exists()) == (1, [], False)
+        assert (receipt["status"], receipt["gaps"]) == ("retained", [])
+        saved = receipt["changed"] if proof == "own_run" else json.loads(tss.get_source_bytes(
+            root, TASK, receipt["residual_capture"]["manifest"]))["files"]
+        assert ("A\tnew.txt" if proof == "own_run" else "new.txt") in saved
+    else:
+        assert (report["released"], _held(report), area.exists()) == (0, ["capture_unproven"], True)
+        assert receipt.get("status") == ("capture_failed" if proof == "own_run" else None)
+
+
+@pytest.mark.parametrize("rule, authored, written, edit", [
+    ("working-tree-encoding=UTF-16LE", b"N\0O\0", b"N\0O\0", "\u4f4e".encode("utf-16-le")),
+    ("filter=unspecified", b"no\n", b"NO\n", b"no\n"), ("ident", b"$Id$\n", b"$Id: ", b"$Id$\n"),
+    ("ident", b"$Id$\n", b"$Id: ", b"$Id: a trial build $\n")], ids=["encoding", "filter", "keyword", "words_in_a_keyword"])
+def test_a_file_git_converts_on_checkout_holds_the_copy(tmp_path, monkeypatch, rule, authored, written, edit):
+    """By a rule of the tree's own a checkout can write other words than the tree holds. Then a reviewer's edit can have the
+    very bytes of the tree, as one letter in UTF-16 reads ``NO``, or bytes that Git takes back to them, as it drops what
+    stands in a keyword; what a filter did went with the repository's config, and its driver may bear Git's own word for
+    none. So such a file proves nothing and the copy stays, without being read."""
+    root, area = _orphaned(tmp_path, files=((".gitattributes", f"*.cmd text eol=crlf\nwords.txt {rule}\n".encode()),
+                                            ("words.txt", authored)), config=("filter.unspecified.smudge", "tr a-z A-Z"))
+    words = area / "words.txt"
+    assert words.read_bytes().startswith(written) and words.read_bytes() != edit
+    words.write_bytes(edit)
+    seed_result(root, TASK, {"status": "completed"})
+    _custody(monkeypatch)
+    calls = _compared(monkeypatch)
+    report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
+    assert (report["released"], report["errors"], _held(report)) == (0, [], ["capture_unproven"])
+    assert words.read_bytes() == edit and rc._receipt(root, TASK, "op-1") == {}
+    assert calls and not any("update-index" in done.args for done in calls)
+
+
+TREE_TELLS = ("changed", "changed_in_line_endings", "added", "removed", "all_removed", "ignored_output")
+
+
+@pytest.mark.parametrize("left", [*TREE_TELLS, "own_repository", "own_repository_on_top", "refused_name", "unlistable",
+                                  "link_among_the_inputs", "git_folder", "git_file", "git_link", "git_in_capitals",
+                                  "git_folder_beside_evidence_file"])
 def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path, monkeypatch, left):
     """What a reviewer left in such a copy cannot be told from the frozen files any more, so it stays with its typed reason,
     whatever its age. Reading it whole again would give the same answer, so the process does that once, and not at all
-    while the task lives."""
-    from ouroboros import subagent_worktrees as sw
-    from ouroboros import workspace_residual as wr
-
+    while the task lives. A changed file names another tree, by its line endings too where no rule lets Git normalize them.
+    What Git leaves out names the frozen one: it warns of that, except of a ``.git`` that is no repository, for which no
+    other file makes up, not even a tracked one with the evidence folder's name."""
     if left == "unlistable" and (os.name == "nt" or os.geteuid() == 0):
         pytest.skip("this user lists every folder")
-    keyword = ((".gitattributes", b"*.cmd text eol=crlf\n*.c ident\n"), ("stamp.c", b"// $Id$\n"))
-    root, area = _orphaned(tmp_path, files=keyword if left == "changed_in_a_keyword" else ())
+    beside = ((rc.EVIDENCE_DIRNAME, b"tracked regular file\n"),) if left == "git_folder_beside_evidence_file" else ()
+    root, area = _orphaned(tmp_path, files=beside)
     if left == "removed":
         (area / "f.txt").unlink()
     elif left == "all_removed":
         for path in area.iterdir():
             if path.name != ".git":
                 path.unlink()
-    elif left == "changed_in_a_keyword":
-        assert b"$Id: " in (area / "stamp.c").read_bytes()
-        (area / "stamp.c").write_bytes(b"// $Id: a trial build $\n")
     elif left == "own_repository":
         (area / "inner").mkdir()
         _git(area / "inner", "init", "-q")
         (area / "inner" / "work.txt").write_bytes(b"work\n")
-    elif left == "link_among_the_inputs":
-        (area / ".review-drive").mkdir()
+    elif left in ("link_among_the_inputs", "git_link"):
+        link = area / {"link_among_the_inputs": ".review-drive/failing", "git_link": "case/.git"}[left]
+        link.parent.mkdir()
         try:
-            (area / ".review-drive" / "failing").symlink_to("run-b.txt")
+            link.symlink_to("run-b.txt")
         except OSError:  # Windows without the privilege
             pytest.skip("this user makes no links")
     elif left == "own_repository_on_top":
@@ -2181,28 +2375,29 @@ def test_a_changed_copy_whose_repository_is_gone_stays_and_is_read_once(tmp_path
         (area / "closed").mkdir()
         (area / "closed" / "work.txt").write_bytes(b"work\n")
         (area / "closed").chmod(0)
+    elif left == "changed_in_line_endings":
+        _other_endings(area / "mixed.txt")
     else:
-        name = {"changed": "candidate.txt", "added": "new.txt", "ignored_output": "run.log", "refused_name": "GIT~1"}[left]
+        name = {"changed": "candidate.txt", "added": "new.txt", "ignored_output": "run.log", "refused_name": "notes/GIT~1",
+                "git_folder": "case/.git/config", "git_file": "case/.git", "git_in_capitals": "case/.GIT/config",
+                "git_folder_beside_evidence_file": "case/.git/config"}[left]
+        (area / name).parent.mkdir(parents=True, exist_ok=True)  # beside ``.git``, Windows can take GIT~1 for ``.git`` itself
         (area / name).write_bytes(b"work\n")
     seed_result(root, TASK, {"status": "completed"})
     _custody(monkeypatch)
-    reads, control, git = [], sw.payload_capture_git_env, wr._git
-
-    def sent(copy, *args, **kwargs):
-        assert args[0] != "update-index" or kwargs["input_bytes"], "with nothing to read it waits on the server's own input"
-        return git(copy, *args, **kwargs)
-
-    monkeypatch.setattr(wr, "_git", sent)
-    monkeypatch.setattr(sw, "payload_capture_git_env", lambda copy, **kw: (reads.append(copy), control(copy, **kw))[1])
+    calls = _compared(monkeypatch)
     try:
-        assert _held(rp.prune_review_checkouts(root, {TASK}, now=time.time() + LATER)) == ["capture_unproven"] and not reads
+        assert _held(rp.prune_review_checkouts(root, {TASK}, now=time.time() + LATER)) == ["capture_unproven"] and not calls
         for _pass in range(2):
             report = rp.prune_review_checkouts(root, set(), now=time.time() + LATER)
             assert (report["released"], report["errors"], _held(report)) == (0, [], ["capture_unproven"])
-        assert reads == [area] and (area / ".git").exists() and rc._receipt(root, TASK, "op-1") == {}
+        assert (area / ".git").exists() and rc._receipt(root, TASK, "op-1") == {}
     finally:
         if left == "unlistable":
             (area / "closed").chmod(0o700)
+    trees = [done.stdout.decode().strip() for done in calls if "write-tree" in done.args]
+    frozen = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))["source"]["tree"]
+    assert len(trees) == 1 and (trees[0] != frozen) is (left in TREE_TELLS)
 
 
 def test_a_copy_without_a_repository_goes_on_the_receipt_it_has_unread(tmp_path, monkeypatch):

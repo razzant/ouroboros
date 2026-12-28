@@ -1075,7 +1075,7 @@ def stage_raw_payload_inventory(
 
 
 @contextlib.contextmanager
-def payload_capture_git_env(exec_root: Path, *, objects: Optional[Path] = None):
+def payload_capture_git_env(exec_root: Path, *, objects: Optional[Path] = None, borrow: bool = True):
     """A PARENT-OWNED throwaway Git control dir over the child-writable snapshot.
 
     Yields a git env whose GIT_DIR, config, hooks template and GIT_INDEX_FILE
@@ -1089,22 +1089,22 @@ def payload_capture_git_env(exec_root: Path, *, objects: Optional[Path] = None):
     ``.git/config`` are never read and never written: an index-only blob forged
     by the child simply does not exist for this environment, and no
     child-controlled diff driver / filter / hook can execute in the parent.
+    ``borrow=False`` attaches no store: the snapshot's is gone, and Git may warn of it.
     """
     resolved = Path(exec_root).resolve()
     control = Path(tempfile.mkdtemp(prefix="obo-payload-capture-"))
     try:
         env = isolated_git_env()
         _git(control, "init", "--template=", env=env)
-        alternates = control / ".git" / "objects" / "info" / "alternates"
-        alternates.parent.mkdir(parents=True, exist_ok=True)
-        # Byte-exact: text mode would emit CRLF on Windows -> git seeks "objects\r".
-        source_objects = Path(objects).resolve() if objects else resolved / ".git" / "objects"
-        alternates.write_bytes((str(source_objects) + "\n").encode("utf-8"))
+        if borrow:
+            alternates = control / ".git" / "objects" / "info" / "alternates"
+            alternates.parent.mkdir(parents=True, exist_ok=True)
+            # Byte-exact: text mode would emit CRLF on Windows -> git seeks "objects\r".
+            source_objects = Path(objects).resolve() if objects else resolved / ".git" / "objects"
+            alternates.write_bytes((str(source_objects) + "\n").encode("utf-8"))
         index = control / "index"
         os.close(os.open(index, os.O_CREAT | os.O_WRONLY, 0o600))
-        env["GIT_DIR"] = str(control / ".git")
-        env["GIT_WORK_TREE"] = str(resolved)
-        env["GIT_INDEX_FILE"] = str(index)
+        env.update(GIT_DIR=str(control / ".git"), GIT_WORK_TREE=str(resolved), GIT_INDEX_FILE=str(index))
         yield env
     finally:
         _force_rmtree(control)  # the capture's git objects are read-only; a plain rmtree leaves them on Windows
