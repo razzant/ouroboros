@@ -457,9 +457,8 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     // that only one of the two shows.
     let level = 'month';
     let decided = !stateSnapshots;
-    let levelRead = '';  // the level whose own facts were asked for since it came on screen
     // '' away; 'coming' while a showing is still being told, for a door names its level and a return its month beside the list that
-    // announces the page, before it or after; then 'here'.
+    // announces the page, before it or after; then 'here', and the level whose own facts were asked for since it came on screen.
     let visit = '';
     let levelSaid = null;  // the last `${hasLevels}:${level}` told
     let lastMonth = null;  // the last month a state brought: what was spent stands while a new sum waits for its own word
@@ -768,9 +767,9 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     }
     /** What the level on screen alone shows is read once, when it is known which it is and where the person goes. */
     function readLevel() {
-        const on = decided && visit === 'here' && pageDrawn() ? (fullShown() ? 'breakdown' : 'month') : '';
-        if (!on || on === levelRead) return;
-        levelRead = on;
+        const on = fullShown() ? 'breakdown' : 'month';
+        if (['', 'coming', on].includes(visit) || !decided || !pageDrawn()) return;
+        visit = on;
         if (on === 'month') { calendar.show(); return; }
         for (const [kind, load] of [['totals', loadCosts], ['allowance', loadAllowance], ['subscriptions', loadSubscriptions]]) if (!reads.has(kind)) load();
         loadPeriod({ ifIdle: true });
@@ -924,7 +923,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         reads.clear();
         out.forEach((control) => control.abort());
         leaveFull();
-        visit = levelRead = '';
+        visit = '';
     };
     // A showing: the page is drawn anew (opened under either list, the window widened, its list returned to), so it reads each
     // of its facts, none of which is out already. What the last showing painted stays until the new answers come. One
@@ -937,7 +936,6 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         if (!told) queueMicrotask(() => {
             if (visit !== 'coming') return;  // left again meanwhile
             visit = 'here';
-            levelRead = '';
             if (!reads.has('limits')) loadLimits();
             readLevel();
         });

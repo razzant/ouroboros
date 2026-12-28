@@ -220,6 +220,17 @@ test('Remove is the next stop after the field, and the editor stays open between
     assert.deepEqual([page.server.posts.length, page.server.posts.at(-1)[MONTH], page.server.limit], [2, 'unlimited', null]);
 });
 
+test('a Remove the server refuses says so and leaves an editor that closes as any other', async (t) => {
+    const page = await costsPage(t);
+    page.server.answer = () => response({ error: 'The disk is full.', saved: false }, 500);
+    await page.press(page.now(MONTH));
+    await page.press(page.at('[data-setting-no-limit]'));
+    assert.deepEqual([page.now(MONTH).textContent, page.said(MONTH), page.now(MONTH).hidden], ['$40,000', 'Not saved. The disk is full.', false]);
+    await page.press(page.now(MONTH));
+    await page.key(page.field(MONTH), 'Escape');
+    assert.equal(page.now(MONTH).hidden, false);
+});
+
 test('without a monthly limit, and beside a server that knows none, the page is today\'s and never asks for the month', async (t) => {
     const none = await costsPage(t, { limit: null });
     assert.deepEqual([none.handle.hasLevels(), none.full.hidden, none.calendar.hidden, none.mount.querySelector('[data-costs-set-month]').hidden], [false, false, true, false]);

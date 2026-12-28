@@ -274,9 +274,8 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
     } });
     host.addEventListener('input', () => { lifting = false; });
     function closeField(node) {
-        const { now } = pieces(node);
-        now.hidden = false;
-        now.focus({ preventScroll: true });
+        pieces(node).now.hidden = false;
+        pieces(node).now.focus({ preventScroll: true });
         turnField(node, false);
     }
     // After settings_controls.js, which takes an unsaved text back at Escape in its field: that press is spent on the number.
@@ -359,10 +358,9 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
 
     /** Read the days of the month on screen. What stands stays until the answer, and past a read that fails: it was spent. */
     async function ask() {
-        const key = shown(), mine = new AbortController();
+        const key = shown(), day = clock() || (key && `${key}-01`), mine = new AbortController();
         out?.abort();
         out = mine;
-        const on = clock() || (key && `${key}-01`);
         paint();
         let view = null;
         try { view = (await read(`view=month${chosen ? `&month=${encodeURIComponent(chosen)}` : ''}`, mine.signal))?.cost_month || null; } catch { view = null; }
@@ -370,9 +368,9 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         out = null;
         if (view?.available === true) {
             newest = view;
-            known.set(view.month, { view, failed: false, on: later(view.today, on) });
+            known.set(view.month, { view, failed: false, on: later(view.today, day) });
             if (sheet?.said) take(sheet.said);
-        } else known.set(key, { view: known.get(key)?.view || null, failed: true, on });
+        } else known.set(key, { view: known.get(key)?.view || null, failed: true, on: day });
         paint();
     }
     /** The page is shown: its month is read anew, another one when it is turned to. A month to come has nothing to ask for. */
@@ -405,9 +403,10 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
         [head, body].forEach((node) => node.setAttribute('data-i18n-fmt', ''));
         const say = (words) => `<p class="costs-day-note" role="status">${esc(words)}</p>`;
         let answer;
+        const date = dayName(day, running().slice(0, 4));
         const paintDay = () => {
             const view = answer?.available === true ? answer : null, { value, unit } = cells.find((each) => each.day === day);
-            head.innerHTML = `<h3>${esc(`${tx(sayDay(instant(day), { weekday: 'long' }))}, ${tx(dayName(day, running().slice(0, 4)))}`)}</h3><b>${esc(money(view ? optionalFiniteNumber(view.spent_usd) : value, unit))}</b>`;
+            head.innerHTML = `<h3>${esc(`${tx(sayDay(instant(day), { weekday: 'long' }))}, ${tx(date)}`)}</h3><b>${esc(money(view ? optionalFiniteNumber(view.spent_usd) : value, unit))}</b>`;
             if (!view) { body.innerHTML = say(tx(answer === undefined ? 'Reading this day…' : DAY_REFUSED[answer?.error_code] || 'This day could not be read.')); return; }
             const unpriced = Math.trunc(view.unpriced || 0), pending = optionalFiniteNumber(view.pending_usd) || 0;
             const notes = sentence(unpriced > 0 && plural(unpriced, '{n} call without a price.', '{count} calls without a price.'),
@@ -415,7 +414,7 @@ export function mountCostMonth(host, { onFull = () => {}, onAgain = () => {}, re
             const listed = dayRows(view, unit);
             body.innerHTML = (listed.length ? `<ul class="costs-day-rows">${listed.map(dayRowHtml).join('')}</ul>` : notes ? '' : say(tx('Nothing was spent.'))) + (notes ? say(notes) : '');
         };
-        const mine = sheet = openSheet({ anchor, label: dayName(day), name: 'costs-day-sheet', parts: [head, body], returnFocus: anchor, paint: paintDay,
+        const mine = sheet = openSheet({ anchor, label: date, name: 'costs-day-sheet', parts: [head, body], returnFocus: anchor, paint: paintDay,
             start: () => head, stack: isStackLayout, coarse: isCoarsePointer, place: (el, by) => bindPopoverPosition(el, { anchor: by }),
             onClose() {
                 control.abort();
