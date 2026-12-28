@@ -1428,7 +1428,7 @@ def admitted_again(*, create: bool = False, before_admission: Optional[Callable[
 
 @contextmanager
 def call_end_reader(source: Any, reader: Any):
-    """Bind a live call's End/drained-Stop ``reader`` to the work its batch starts from this context.
+    """Bind a live call's end or a script's closure to the work started from this context.
 
     Each invocation of the batch takes its caller context and its worker context as copies of this
     one, and so do their nested runners: the reader lives exactly as long as that work, so a worker
@@ -1460,6 +1460,7 @@ def require_tool_dispatch(source: Any) -> None:
     reason = (recorded() if recorded is not None else None) or (
         owner.control_reason(strict_current=True) if owner is not None else None)
     remaining = dispatch_deadline_remaining_sec()
+    reason = reason or (recorded() if recorded is not None else None)  # End during the store read
     if reason or remaining is not None and remaining <= 0:
         raise _start_phase(PhysicalDispatchInterrupted(reason or "deadline"), source)
 

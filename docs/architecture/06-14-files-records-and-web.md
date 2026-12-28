@@ -42,6 +42,8 @@ Code: `tools/shell_audit.py` (undeclared files), `workspace_executor_paths.py` a
 
 **SQL** runs one read-only statement in a process of its own, for 1 second by default and 10 at most. Writers of tasks wait 10 seconds for the lock such a read holds, so a direct read of the task store for more than 5 is refused; a longer one needs `snapshot=true`, which queries a temporary copy.
 
+For `verification_receipts`, `source.gaps.older_matching_rows_left_out` counts rows displaced by `tail` across the requested ids, before `select`. `tail=0` asks for the whole matching history on this drive, subject to the input limit. Unlike `get_task_result(view="evidence")`, this is not a union of replicas. Check `cut`, `source.scan_truncated` and `source.gaps` before inferring absence.
+
 Code: `tools/query_data.py`, `query_data_sql.py`.
 
 ### How my view is built

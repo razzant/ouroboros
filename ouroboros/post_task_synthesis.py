@@ -56,7 +56,12 @@ def task_tool_metrics(llm_trace: dict) -> dict:
     ``wait_ended_invocation_ids`` (empty if all counted errors were of another kind). A card retires that error once its
     invocation succeeds, never rewriting the count (DESIGN "Conversation activity block")."""
     unavailable = bool(llm_trace.get("loop_evidence_unavailable"))
-    rows = llm_trace.get("tool_calls") or []
+    # Each script read has its own journal invocation, but is not a model turn or a child handoff.
+    rows = []
+    for call in llm_trace.get("tool_calls") or []:
+        rows.append(call)
+        if isinstance(call, dict) and call.get('tool') == 'run_script' and isinstance(call.get('trace_ref'), dict):
+            rows.extend(call['trace_ref'].get('script_invocations', ()))
     calls = [call for call in rows if _counts_as_execution(call)]
     # A host refusal or a control's interruption is no failed tool.
     errors = [call for call in rows if isinstance(call, dict) and call.get("is_error")
@@ -183,7 +188,15 @@ def build_trace_summary(llm_trace: dict) -> str:
         _breakdown_bits.append(f"{len(_ignored) - _interrupted} ignored")
 
     executions = sum(map(_counts_as_execution, tool_calls))
-    lines: list[str] = [f"## Tool trace ({executions} calls, {', '.join(_breakdown_bits)})"]
+    from collections import Counter
+    reads = Counter()
+    for tc in tool_calls:
+        if tc.get('tool') == 'run_script' and isinstance(tc.get('script_tools'), dict):
+            reads.update(tc['script_tools'])
+    label = 'outer calls' if reads else 'calls'
+    lines: list[str] = [f"## Tool trace ({executions} {label}, {', '.join(_breakdown_bits)})"]
+    if reads:
+        lines.append('Nested script reads: ' + ', '.join(f'{k}={v}' for k, v in reads.items()))
 
     if not tool_calls:
         lines.append("No tool calls.")

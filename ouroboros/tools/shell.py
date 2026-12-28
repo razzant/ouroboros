@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib  # noqa: F401
 from hashlib import sha256  # noqa: F401
 import json
@@ -47,6 +48,7 @@ from ouroboros.tools.registry import (
 from ouroboros.tools import shell_audit as _shell_audit
 from ouroboros.tools.deliverables_shell import lexical_user_files_block_reason  # noqa: F401
 from ouroboros.tools.shell_guards import interpreter_family
+from ouroboros.tools.script_tools import READERS, ScriptTools, script_tools_refusal
 from ouroboros.tools.shell_audit import (
     _disclose_output_audit_failure,
     _masked_green_disclosure,
@@ -365,18 +367,22 @@ def _run_one_command(
     res = None
     stop = turn_stop_reader(ctx)
     try:
-        if output_context is not None or _executor_can_run_cwd(ctx, pathlib.Path(work_dir)):
-            res = executor_execute(ctx, cmd, pathlib.Path(work_dir), timeout_sec, stop=stop, memory=True,
-                                   env_overlay=interpreter_path_overlay(node_resolution),
-                                   **({"executor": output_context.executor} if output_context else {}),
-                                   **({"target_env": selected_env} if selected_env else {}))
-        else:
-            res = _tracked_subprocess_run(
-                cmd, cwd=str(work_dir),
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, timeout=timeout_sec, stop=stop, memory=True,
-                **({"env": run_env} if run_env is not None else {}),
-            )
+        bridge = kwargs.get('_script_tools')
+        with (bridge.open(timeout_sec, stop) if bridge else contextlib.nullcontext()) as channel_env:
+            if output_context is not None or _executor_can_run_cwd(ctx, pathlib.Path(work_dir)):
+                res = executor_execute(ctx, cmd, pathlib.Path(work_dir), timeout_sec, stop=stop, memory=True,
+                                       env_overlay=interpreter_path_overlay(node_resolution),
+                                       **({"executor": output_context.executor} if output_context else {}),
+                                       **({"target_env": channel_env or selected_env} if channel_env or selected_env else {}))
+            else:
+                if channel_env:
+                    run_env = overlay_env(run_env, channel_env)
+                res = _tracked_subprocess_run(
+                    cmd, cwd=str(work_dir),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, timeout=timeout_sec, stop=stop, memory=True,
+                    **({"env": run_env} if run_env is not None else {}),
+                )
         process_meta = {"operation_outcome": getattr(res, "operation_outcome", "completed")}
         _lived_ms = _publish_finished_process_facts(ctx, res, _command_start_ts)
         # Post-run hashes exclude scratch only while its exact bytes still match.
@@ -563,6 +569,12 @@ def _run_script(
             ctx, f"⚠️ TOOL_ARG_ERROR (run_script): module_format must be 'esm' or 'commonjs' (got {module_format!r}).",
             tool="run_script"))
     family = interpreter_family(interp)
+    bridge = None
+    if 'tools' in kwargs:
+        reason = script_tools_refusal(ctx, kwargs['tools'], family, executor_ref_from_ctx(ctx))
+        if reason:
+            return script_refusal_with_source(ctx, _pre_spawn_refusal(
+                ctx, f'⚠️ RUN_SCRIPT_BLOCKED: {reason}', tool='run_script'))
     if module_format and family != "node":
         return script_refusal_with_source(ctx, _pre_spawn_refusal(
             ctx, f"⚠️ TOOL_ARG_ERROR (run_script): module_format chooses the Node module format of the staged "
@@ -624,7 +636,7 @@ def _run_script(
     shell_entered = False
     try:
         root.mkdir(parents=True, exist_ok=True)
-        if active_workspace_script:
+        if active_workspace_script or 'tools' in kwargs:
             run_dir = pathlib.Path(tempfile.mkdtemp(prefix="script_", dir=root))
             # Ignore only this invocation's files, not neighbouring user work.
             (run_dir / ".gitignore").write_text("*\n", encoding="utf-8")
@@ -643,13 +655,17 @@ def _run_script(
                 except Exception as exc:
                     return script_refusal_with_source(ctx, _pre_spawn_refusal(ctx, f"⚠️ RUN_SCRIPT_BLOCKED: executor-backed run_script could not map temp script path: {type(exc).__name__}: {exc}", tool="run_script"))
         argv = [interp, script_arg, *[str(item) for item in (args or [])]]
+        audit_cmd = [interp, '-c', body, *argv[2:]]
+        if 'tools' in kwargs:
+            bridge = ScriptTools(kwargs['tools'], run_dir)
+            argv.insert(1, bridge.launcher())
         shell_entered = True
         runner = _run_shell_impl if _run_shell is _RUN_SHELL_WRAPPED else _run_shell
         result = runner(
             ctx, argv, cwd=cwd, outputs=outputs, scratch=scratch,
             _resolved_binding=binding, timeout_sec=timeout_sec, timeout=timeout,
             env_from_settings=kwargs.get("env_from_settings"), _tool="run_script",
-            _audit_cmd=[interp, "-c", body, *argv[2:]],  # the body, then the arguments the argv audit read before
+            _audit_cmd=audit_cmd, **({'_script_tools': bridge} if bridge else {}),
         )
     except (OSError, ValueError) as exc:
         if shell_entered:
@@ -750,20 +766,20 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("run_script", {
             "name": "run_script",
             "description": (
-                "Run a declared interpreter on a temporary inline script in a private directory of the mapped "
-                "workspace or task drive. Python does not add cwd to imports. Node's staged .js follows its package "
-                "for format/imports, regardless of an outside cwd (use module_format to override format when the "
-                "project's own rules would reject the script). "
-                "Keep reusable scripts in a skill payload and invoke those files with run_command. "
-                "The underlying command result echoes the resolved cwd."
+                "Run inline code staged privately in workspace or task drive. Python doesn't add cwd to imports. "
+                "Keep reusable scripts in a skill; run files with run_command. Reports cwd; shared fields as run_command."
             ),
             "parameters": {"type": "object", "properties": {
                 "script": {"type": "string"},
-	                "interpreter": {"type": "string", "default": "python3", "description": "Installed executable name or path that accepts a script filename, such as python3, node, perl, zsh or lua. Receives the temporary script path followed by args. Use run_command for compiler or launcher subcommands."},
+                "tools": {"type": "array", "items": {"type": "string", "enum": list(READERS)}, "minItems": 1,
+                          "description": "Local Python, no Settings secrets. from ouroboros_tools import call, ToolError; "
+                          "call(name, **args) -> dict. Explicit view answer/summary/evidence or task_result JSON/verification_receipts JSONL without save_as. "
+                          "Check omissions. Logged reads aren't yours. Not a sandbox."},
+	                "interpreter": {"type": "string", "default": "python3", "description": "Executable name/path taking script filename then args (python3, node, perl...). Use run_command for subcommands."},
 	                "args": {"type": "array", "items": {"type": "string"}, "default": []},
-                "module_format": {"type": "string", "enum": ["esm", "commonjs"], "description": "Node only: 'esm' stages the script as an ES module (.mjs), 'commonjs' as CommonJS (.cjs). Omit to keep the project's own rules — a staged .js follows the nearest package.json, and the package scope with its '#imports' is unchanged either way."},
-	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. Docker backend aliases inside active_workspace are accepted."},
-	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Same semantics as run_command.env_from_settings."},
+                "module_format": {"type": "string", "enum": ["esm", "commonjs"], "description": "Node: .js follows package.json at staging, not cwd. Force .mjs (esm) or .cjs (commonjs); #imports stay."},
+	                "cwd": {"type": "string", "default": "", "description": "As run_command; default active_workspace."},
+	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "As run_command.env_from_settings."},
 	                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
 	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Same as run_command.bucket."},
 	                "skill_name": {"type": "string", "description": "Same as run_command.skill_name."},
@@ -771,17 +787,17 @@ def get_tools() -> List[ToolEntry]:
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
-	                    "description": "Same semantics as run_command.outputs.",
+	                    "description": "As run_command.outputs.",
 	                },
 	                "scratch": {
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
-	                    "description": "Same semantics as run_command.scratch.",
+	                    "description": "As run_command.scratch.",
 	                },
 	                "timeout_sec": {
 	                    "type": "integer",
-	                    "description": "Same semantics as run_command.timeout_sec.",
+	                    "description": "As run_command.timeout_sec.",
 	                },
 	                **RESULT_VIEW_PARAMS,
 	            }, "required": ["script"]},

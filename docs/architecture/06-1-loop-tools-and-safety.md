@@ -106,6 +106,35 @@ Code: `loop_forced_finalization.py`.
 
 Code: `tool_capabilities.py` (the lists), `tool_policy.py`, `tool_connections.py` (the map), `loop_tool_execution.py`, `late_tool_results.py`, `tools/arg_feedback.py`.
 
+### Programmatic reads in run_script
+
+In a text turn I can name `tools=["get_task_result", "query_data"]` or either alone. Without this option nothing listens. It requires local Python, without Settings secrets, outside managed and remote executors. It does not give a reader shell access or confine the program's own access to files or networks. An ordinary export or HTTP request can also filter many records; only the tool path checks and records each read as a call of this task.
+
+```python
+from ouroboros_tools import call, ToolError
+
+try:
+    result = call('get_task_result', task_id=tid, view='evidence')
+except ToolError as error:
+    print(tid, error.status, error.code)
+else:
+    if result.get('verification_receipts_omitted') or result.get('verification_receipts_gaps'):
+        print(tid, 'check the full receipts')
+    for row in result.get('verification_receipts', []):
+        if row.get('outstanding') == 'unreconciled_failed':
+            print(tid, row)
+```
+
+`call` returns the reader's JSON object. Use `task_id`, an explicit `view` of `answer`, `summary` or `evidence` and, where required, `presence_scope`. For `query_data` use `op="json", kind="task_result"` or `op="jsonl", kind="verification_receipts"` (§6.14); only `ids`, `select`, `filter`, `tail`, `max_bytes` and `child_task_id` may accompany them. No `save_as`. `incomplete` counts replies with structured gaps or cuts, including omitted paths in whole ledger rows. It cannot detect shortening marked only in prose, or tell whether selected fields, the drive or an answer suffice. A failed task can be read successfully. A failed tool in its history isn't necessarily a failed check.
+
+`tools/script_channel.py` stages the client with the script and uses a one-use loopback connection for the command's lifetime. `tools/script_tools.py` narrows the request before `loop_tool_execution.py` runs it with the task's registry, controls and remaining time. Calls are serial. In `tools.jsonl`, filter `parent_invocation_id` on the id in the host summary. A request outside the list or modes is logged as `script_tool_refusal`. A wait can end before a read settles. Only the script's output and host notes go back to the model. The program cannot acknowledge reading a helper's answer for me, even by printing it.
+
+The wire limit is 64 KiB per JSON request and 16 MiB per reply. `client_errors` counts argument errors reported before dispatch; `delivery_errors` counts oversized replies replaced by an error. `ok` counts successful reads, not receipt by Python. The client retires a broken exchange before another request can take its answer. The channel worker holds the invocation even while preparing the next read. An expired or closed session cannot enter a new reader.
+
+If Python exits mid-read or catches a wait timeout, the host does not retry. The outer summary can still say `unconfirmed` when the nested invocation later settles. Nested waits do not trigger their own automatic notice to the model. Match the start and settlement by `invocation_id` under that parent in `tools.jsonl`. A start alone is not a result. This journal shows status and a preview: a result after the script snapshot without its own wait timeout is not a published `get_task_result` source. Check any other effects of the script separately before repeating it.
+
+Host counts (`script_tools` beside producer metadata) survive a full producer budget. Terminal metrics count nested invocations by name only as far as the script snapshot reached; the journal can show more after a late settlement. The trace summary and ledger report script reads separately, not as model turns, command failures or verification receipts. Wrap up preserves the summary and earlier references beside the interruption warning. An outer timeout records only the prefix known at wait end (`at_wait_end`). A script deadline does not end the task.
+
 ### What the result of a call proves
 
 **Status and code.** Every call ends as `ok`, `blocked`, `unavailable`, `timeout` or `error`, with a code chosen by the tool or the host. `blocked` is a refusal, not a failure. Code that adds a line to the text of a built-in's result must use `append_published_text`, or the code and its facts are lost.

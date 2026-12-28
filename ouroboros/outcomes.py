@@ -1279,9 +1279,9 @@ def collect_trace_refs(usage: Dict[str, Any], llm_trace: Dict[str, Any]) -> Dict
     for item in llm_trace.get("tool_calls") or []:
         if isinstance(item, dict) and item.get("trace_ref"):
             trace = item.get("trace_ref") if isinstance(item.get("trace_ref"), dict) else {}
-            tool_refs.append({key: trace.get(key) for key in (
-                "call_id", "manifest_ref", "redacted_projection_ref", "redaction",
-            )})
+            for ref in (trace, *trace.get('script_refs', ())):
+                tool_refs.append({key: ref.get(key) for key in (
+                    "call_id", "manifest_ref", "redacted_projection_ref", "redaction")})
     if tool_refs:
         refs["tool_call_refs"] = tool_refs
     return refs
@@ -1451,11 +1451,13 @@ def build_verification_ledger(
     for idx, call in enumerate(llm_trace.get("tool_calls") or [], start=1):
         if not isinstance(call, dict):
             continue
+        if call.get('tool') == 'run_script' and (counts := call.get('script_tools')):
+            # Keep failures caught by the program distinct from a failed command or check.
+            failed = any(counts.get(k) for k in ('errors', 'client_errors', 'delivery_errors', 'channel_error', 'audit_gaps'))
+            entries.append(dict(kind='script_reads', index=idx, status='error' if failed else 'observed', counts=counts))
         status = str(call.get("status") or ("error" if call.get("is_error") else "ok"))
         if call.get("is_error") or status not in {"ok", ""}:
-            # A2: an ignored read-only access-policy block is recorded transparently but as
-            # status="ignored" (its real status kept in blocked_status) so it is NOT counted
-            # in summary.has_failures — same classification the execution axis applies.
+            # A2: retain a read-only block but don't count it as failure, as on the execution axis.
             ignored = _is_ignored_readonly_block(str(call.get("tool") or ""), status)
             entry = {
                 "kind": "tool_call",
@@ -1486,10 +1488,7 @@ def build_verification_ledger(
     for event in llm_trace.get("verification_events") or []:
         if isinstance(event, dict):
             entries.append({"kind": "runtime_event", **event})
-    # FR3: host-attested verify_and_record receipts (injected into the trace by
-    # _store_task_result before this build) become first-class ledger entries.
-    # The row shape is the FIXED projection in `_outcome_receipts` (a new receipt key
-    # is silently dropped unless added there).
+    # FR3: _store_task_result injects host receipts. Only fields in the fixed projection survive.
     for receipt in llm_trace.get("verification_receipts") or []:
         if isinstance(receipt, dict):
             entries.append(_outcome_receipts.verification_receipt_ledger_row(receipt))

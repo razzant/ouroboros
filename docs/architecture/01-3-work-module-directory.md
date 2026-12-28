@@ -11,6 +11,7 @@ tools/core.py, core_file_tools.py, core_secret_paths.py, edit_ops.py — read, w
 tools/query_code.py, ouroboros/code_search_rg.py, code_intelligence.py, code_navigation.py, code_occurrences.py, code_import_candidates.py — code search and questions about source code (code-navigation)
 code_intelligence_architecture.py, code_intelligence_module_map.py, code_shape_facts.py, ouroboros/tools/health.py — module owners, shape and size of code (§6.4)
 tools/shell.py, shell_process.py, ouroboros/process_interpreters.py, ouroboros/tools/shell_outputs.py, shell_effects.py, shell_audit.py — run commands, keep outputs, notice changes (§9)
+tools/script_tools.py, script_channel.py — let a local Python script request and filter task records (§6.1)
 tools/services.py, service_stop.py, kept_service_outputs.py — background services and what they leave behind (§9)
 tools/verify.py — run a declared check and record its receipt (§6.7)
 artifacts.py, artifact_directories.py, artifact_storage.py, previous_versions.py — stored results of tasks and earlier versions of files (§6.1, §6.14)

@@ -419,6 +419,9 @@ def settings_reference_refusal(ctx, name, arguments):
         return _settings_refusal("error", "TOOL_ARG_ERROR", f"TOOL_ARG_ERROR ({name}): env_from_settings: {exc}")
     if not refs and not file_refs:
         return None
+    if name == 'run_script' and 'tools' in arguments:
+        return _settings_refusal('blocked', 'RUN_SCRIPT_BLOCKED',
+                                 'Run scripts with Settings secrets separately from tools.')
     if not settings_environment_allowed(ctx):
         return _settings_refusal("blocked", "ACCESS_BLOCKED", (
             "SERVICE_ENV_REFERENCE_BLOCKED: this task cannot select settings-backed service environment. A root task "

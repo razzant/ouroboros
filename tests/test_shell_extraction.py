@@ -177,8 +177,9 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable(tmp_path):
     # say facts instead of orders, timeout_sec names the limit when omitted; 0 structure drift (b8004568... before).
     # Rolled for run_command.cmd and .scratch: three clauses that decided nothing left, to pay for a fact that came back to
     # write_file (3cc6ae80... before).
+    # Optional Python readers and shorter run_script help. The earlier reference has neither selector.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "4ba6599e3d6a4e1290ff0042233db73d07f7178c44bf216f20b135d2d1722857"
+        "9964332daafdd9826ca9ba2cc6b31b0101961b115c8a3268b08bd549c9526827"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -189,6 +190,9 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable(tmp_path):
         )
     # That optional Node selector did not exist in the reference schema reconstructed here.
     del original[1]["parameters"]["properties"]["module_format"]
+    readers = original[1]["parameters"]["properties"].pop("tools")
+    assert readers["items"]["enum"] == ["get_task_result", "query_data"]
+    assert original[1]["parameters"]["required"] == ["script"]
     original[1]["description"] = (
         "Run a short task-scoped temporary script with a declared interpreter. "
         "Use for multi-line diagnostics or harness helpers; generated script files live under the task drive. "
@@ -199,7 +203,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable(tmp_path):
     # derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "84dc3f089277322253bd704424284f40bb86ad258a1318dd7e26f12c30a5b9e7"
+        "c6f4115f4cd3086eaffa6780777efb34fae42b76a839f35fc06769565fb12737"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

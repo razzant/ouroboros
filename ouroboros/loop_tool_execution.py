@@ -43,6 +43,7 @@ from ouroboros.tool_result_delivery import (
 )
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record
 from ouroboros.tools.registry import ToolRegistry
+from ouroboros.tools.script_tools import interrupted_script, script_dispatch_scope, script_snapshot
 from ouroboros.tools.shell_process import COMMAND_TIMEOUT_TOOLS, command_timeout_for_call
 from ouroboros.tools.tool_resolution import _normalize_tool_call_args
 from ouroboros.tools.tool_result import (
@@ -117,6 +118,7 @@ def _publish_settlement(tools, drive_logs, row):
         row["routing_action"] = action
     outcome = _append_tool_log(tools, drive_logs, dict(row))
     _emit_live_log(tools, {**row, **({"settlement_log": outcome} if append_failed(outcome) else {})})
+    return outcome
 
 
 def _result_preview(result: str, failed: bool, limit: int) -> str:
@@ -138,7 +140,7 @@ def _settle_host_error(tools, drive_logs, live, invocation, outcome):
             "elapsed_ms": elapsed_ms(invocation),
             "result_preview": f"{type(exc).__name__}: {mask_for_log(str(exc))[:500]}",
             **({"invocation_not_started": True} if getattr(exc, "invocation_not_started", None) is True
-               and getattr(getattr(tools, "_ctx", None), "_live_tool_step", None) else {}),
+               and ('_script_refusal' in invocation or getattr(getattr(tools, "_ctx", None), "_live_tool_step", None)) else {}),
             **start_log_field(invocation),
         })
 
@@ -381,11 +383,7 @@ def _deliver_tool_results(
 
 def _typed_execution_failure(tool_ok: bool, tool_result: ToolResult | None) -> bool:
     """Whether the call failed, read from the published code instead of its text."""
-    if not tool_ok:
-        return True
-    if not isinstance(tool_result, ToolResult):
-        return False
-    return TOOL_CODE_SPECS[tool_result.code].status != "ok"
+    return not tool_ok or (isinstance(tool_result, ToolResult) and tool_result.status != 'ok')
 
 
 def _extract_result_metadata(
@@ -544,7 +542,7 @@ def _execute_single_tool(
     trace_identity = {"tool": fn_name, "tool_call_id": tool_call_id, **({"via": tc["via"]} if tc.get("via") else {}),
                       "parent_call_id": correlation.get("llm_call_id"),
                       "execution_id": correlation.get("execution_id"), "round_id": correlation.get("round_id"),
-                      **{key: invocation[key] for key in ("invocation_id", "task_attempt") if key in invocation}}
+                      **{key: invocation[key] for key in ("invocation_id", "task_attempt", "parent_invocation_id") if key in invocation}}
     settlement = {"type": CALL_SETTLED, "tool": fn_name, "task_id": task_id, **invocation_fields(invocation),
                   **start_log_field(invocation), **({"via": tc["via"]} if tc.get("via") else {})}
     from ouroboros.owner_citation import OWNER_EVIDENCE, evidence_refusal
@@ -610,7 +608,10 @@ def _execute_single_tool(
     try:
         from ouroboros.delegate_output import staged_read_delivery_scope
 
-        with staged_read_delivery_scope():
+        with staged_read_delivery_scope(), (script_dispatch_scope(tools, drive_logs, task_id, invocation,
+                _get_tool_timeout, _execute_with_timeout) if fn_name == "run_script" else contextlib.nullcontext()):
+            if check := invocation.get('_script_refusal'):
+                host_refusal = host_refusal or check()
             host_refusal = host_refusal or evidence_refusal(getattr(tools, "_ctx", None), tc.get(OWNER_EVIDENCE))
             tool_result = host_refusal if host_refusal is not None else tools.execute_result(
                 fn_name, args, **({"check_types": True} if invocation.get("_check_types") else {}))
@@ -634,23 +635,18 @@ def _execute_single_tool(
             "ts": utc_now_iso(), "type": "tool_error", "task_id": task_id,
             "tool": fn_name, "args": args_for_log, "error": mask_for_log(f"{type(e).__name__}: {e}"),
         }, correlation, tool_call_id=tool_call_id))
-    # `status`/`is_error` are READ from the published code, never re-derived from
-    # the text; process exit, signal and artifact-registration facts come from
-    # typed meta, so producer-controlled stdout can forge none of them (ABI-6(b):
-    # the loop holds the dispatcher's typed result and reads it directly).
-    is_error = _typed_execution_failure(tool_ok, tool_result)
+    tool_result, script, nested, control = script_snapshot(invocation, tool_result)
+    result = tool_result.text
+    # Read the typed outcome, never the program's stdout (ABI-6(b)).
+    is_error = control is not None or _typed_execution_failure(tool_ok, tool_result)
     result_meta = _typed_result_metadata(fn_name, result, is_error, tool_result)
+    interruption = host_settlement(control) if control is not None else {}
+    result_meta.update(interruption, **script)  # A caught socket error can leave exit 0 alongside an interrupted call.
     from ouroboros.tool_effects import RETAINED_DECLARATION, retained_declaration
     if (kept := retained_declaration(ran_with)) is not None:  # readers after the call judge what it ran with
         result_meta[RETAINED_DECLARATION] = kept
-    # R5 (node-runtime sprint): merge the handler's TYPED process facts into
-    # the call's result_meta. When a typed publication exists it owns the WHOLE
-    # fact family — including the ABSENCE of a member (a typed publication
-    # without ``signal`` means the child was not signal-killed). It carries the
-    # members the ToolResult meta does not (duration_ms, resolved_runtime,
-    # timed_out, killed_by_host, pre_exec_failure) and takes precedence over the
-    # producer-meta copy of the shared ones; records with no typed publication
-    # keep the ToolResult-meta facts from _typed_result_metadata unchanged.
+    # A process publication owns the entire family, including absent members (no signal means no signal kill).
+    # Without one the ToolResult facts stand.
     from ouroboros.tools.process_facts import PROCESS_FACT_KEYS
 
     process_facts = consume_last_process_facts()
@@ -705,10 +701,15 @@ def _execute_single_tool(
         # ToolResult contract: <=32 keys, <=8KB, JSON-safe) so durable
         # provenance facts — the ABI-9 extension_generation digest included —
         # survive even when persist_call fails.
-        "tool_result_meta": result_meta.get("tool_result_meta") or {},
+        "tool_result_meta": result_meta.get("tool_result_meta") or {}, **interruption, **script,
         "result_ref": trace_ref.get("manifest_ref") if trace_ref else None,
     }, correlation, tool_call_id=tool_call_id)
-    _publish_settlement(tools, drive_logs, settled_row)
+    invocation["settlement_log"] = _publish_settlement(tools, drive_logs, settled_row)
+    if nested:
+        trace_ref = {**(trace_ref or {}), **nested}
+    if control is not None:
+        invocation['script_interrupted'] = (tool_result.host_annotations[-1], script['script_tools'], trace_ref)
+        raise control
 
     return {
         "tool_call_id": tool_call_id,
@@ -830,7 +831,8 @@ def _make_timeout_result(
         text=wait_text + hint,
         meta={"timeout_sec": timeout_sec},
     )
-    result_meta = _typed_result_metadata(fn_name, tool_result.text, True, tool_result)
+    tool_result, script, nested, _ = script_snapshot(invocation, tool_result, waiting=True)
+    result_meta = {**_typed_result_metadata(fn_name, tool_result.text, True, tool_result), **script}
     trace_ref = {}
     corr = dict(correlation or {})
     shared = {  # what both saved records say about the call
@@ -840,7 +842,7 @@ def _make_timeout_result(
         "tool_call_id": tool_call_id,
         "tool": fn_name,
         "timeout_sec": timeout_sec,
-        **{key: invocation[key] for key in ("invocation_id", "task_attempt") if invocation and key in invocation},
+        **{key: invocation[key] for key in ("invocation_id", "task_attempt", "parent_invocation_id") if invocation and key in invocation},
     }
     sent = str(tc["raw_tool"] if tc.get("raw_tool") is not None else (tc.get("function") or {}).get("name", fn_name) or "")
     try:
@@ -869,7 +871,8 @@ def _make_timeout_result(
 
     result_ref = trace_ref.get("manifest_ref") if trace_ref else None
     if hint and not result_ref:  # no saved wait-end record, so no later result can be paired: name no address
-        tool_result = replace(tool_result, text=wait_text)
+        tool_result = replace(tool_result, text=tool_result.text.replace(wait_text + hint, wait_text, 1),
+                              producer_text=wait_text if script else None)
     append_jsonl(drive_logs / "events.jsonl", _with_correlation({
         "ts": utc_now_iso(), "type": "tool_timeout",
         "task_id": task_id,
@@ -883,9 +886,11 @@ def _make_timeout_result(
         **(live or {}), "ts": utc_now_iso(), "type": CALL_WAIT_ENDED, "tool": fn_name, "task_id": task_id,
         "args": args_for_log, "timeout_sec": timeout_sec, "waited_ms": elapsed_ms(invocation),
         "result_preview": tool_result.text, "result_ref": result_ref, **invocation_fields(invocation),
-        **start_log_field(invocation), **{k: v for k, v in position.items() if k != "worker_stack"},
+        **start_log_field(invocation), **script, **{k: v for k, v in position.items() if k != "worker_stack"},
     }, corr, tool_call_id=tool_call_id)
     wait_log = _append_tool_log(tools, drive_logs, dict(row))
+    if invocation is not None:
+        invocation['wait_log'] = wait_log
     if live is not None:  # the live frame also names a failed append of this very row
         _emit_live_log(tools, {**row, **({"wait_log": wait_log} if append_failed(wait_log) else {})})
 
@@ -896,7 +901,7 @@ def _make_timeout_result(
         "is_error": True,
         "args_for_log": args_for_log,
         "is_code_tool": is_code_tool,
-        "trace_ref": trace_ref, "round_id": corr.get("round_id"),
+        "trace_ref": {**(trace_ref or {}), **nested} if nested else trace_ref, "round_id": corr.get("round_id"),
         **invocation_fields(invocation),
         "wait_ended": True,  # independent of saving the manifest; a handler timeout sets no such flag
         "result_meta": result_meta,
@@ -935,6 +940,7 @@ def _execute_with_timeout(
     task_id: str = "",
     stateful_executor: Optional[StatefulToolExecutor] = None,
     slot: Optional[Dict[str, Any]] = None,  # receives the invocation once issued, for a batch settling a raise
+    *, script_call=None,  # host only, never from the provider's tool-call envelope
 ) -> Dict[str, Any]:
     """Execute one tool call with timeout handling (``None``: a long-lived handler that
     observes the owner's controls itself, waited for without a host timeout).
@@ -952,9 +958,13 @@ def _execute_with_timeout(
     terminal_wait = is_reviewed_mutative or fn_name in FOREGROUND_MUTATIVE_TOOLS
     use_stateful = stateful_executor and fn_name in STATEFUL_BROWSER_TOOLS
     started_at = time.perf_counter()
-    correlation = _tool_correlation(tools)
+    correlation = script_call[0] if script_call else _tool_correlation(tools)
     tool_ctx = getattr(tools, "_ctx", None)
-    invocation = new_invocation(tool_call_id, correlation, getattr(tool_ctx, "task_attempt", None))
+    attempt = correlation.get('task_attempt') if script_call else getattr(tool_ctx, 'task_attempt', None)
+    invocation = new_invocation(tool_call_id, correlation, attempt)
+    if script_call is not None:
+        parent, refusal = script_call
+        invocation.update(parent_invocation_id=parent['invocation_id'], _check_types=True, _script_refusal=refusal)
     if slot is not None:
         slot["invocation"] = invocation
     issued = getattr(tool_ctx, "_issued_views", None) or {}
@@ -1295,8 +1305,9 @@ def execute_tool_batch(tool_calls: List[Dict[str, Any]], tools: ToolRegistry, dr
             results.append(_left_by_control(tools, tc, control, started=False, skipped=True))
         elif isinstance(value, ending):  # an attempt: its own settlement, under the invocation its start row named
             started = getattr(value, "invocation_not_started", None) is not True
-            results.append({**_left_by_control(tools, tc, value, started=started),
-                            **invocation_fields(issued.get(idx, {}).get("invocation"))})
+            invocation = issued.get(idx, {}).get('invocation')
+            row = _left_by_control(tools, tc, value, started=started)
+            results.append({**interrupted_script(row, invocation), **invocation_fields(invocation)})
         else:
             results.append(_unexpected_batch_error(tools, tc, value))
     return results, control

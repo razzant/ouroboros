@@ -216,7 +216,13 @@ def _subtask_outcome_summary(data: Dict[str, Any], receipts: list | None = None,
                 row["outstanding"] = outstanding
             if "matched" in receipt:
                 row["matched"] = receipt.get("matched")
-            row.update(receipt_identity_projection(receipt, check_cap=200))
+            def bound(value, limit):
+                text = truncate_review_artifact(value, limit)
+                if text != value:
+                    row['identity_truncated'] = True
+                return text
+
+            row.update(receipt_identity_projection(receipt, check_cap=200, bound=bound))
             return row
 
         summary.update(disclosed_list_projection(
@@ -488,19 +494,8 @@ def _get_task_result(
     status = data.get("status", "unknown")
     result = data.get("result", "")
     trace = data.get("trace_summary", "")
-    try:
-        from ouroboros.outcomes import read_verification_receipts_from_roots
-        from ouroboros.task_status import _child_drive_candidates
-
-        # During the pre-copy-back window ordinary verification lives on the
-        # isolated child drive while a zero-run lifecycle receipt is already on
-        # the canonical root. Merge both replicas; a non-empty canonical file is
-        # not evidence that the local one contains nothing new.
-        receipts = read_verification_receipts_from_roots(
-            [*_child_drive_candidates(data), status_drive_root], task_id,
-        )
-    except Exception:
-        receipts = []
+    from ouroboros.tools.task_result_views import receipts_for_view
+    receipts, gaps = receipts_for_view(data, task_id, status_drive_root, selected_view)
     reader = str(getattr(ctx, "task_id", "") or "")
     dispatch = reader_dispatch(ctx)
     outcome_summary = _subtask_outcome_summary(data, receipts=receipts, reader=reader, task_id=str(task_id), dispatch=dispatch)
@@ -526,7 +521,7 @@ def _get_task_result(
             outcome_summary=outcome_summary,
             capability_delta=disclosable_capability_delta(data),
             effort=disclosable_effort_fact(data), presence_scope=str(presence_scope or ""),
-            holds=holds_for_reader(data, reader, reader_dispatch=dispatch), selection=selection,
+            holds=holds_for_reader(data, reader, reader_dispatch=dispatch), selection=selection, receipt_gaps=gaps,
         )
         if physical_child and selected_view == "answer":
             return _publish_whole_child(ctx, text, physical_child, child_result_sha256)

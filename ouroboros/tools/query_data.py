@@ -333,7 +333,7 @@ def _child_root(ctx, canonical, child):
     return roots[0]
 
 
-def _jsonl(path, where, tail, cap, subject):
+def _jsonl(path, where, tail, cap, subject, *, gaps=None):
     rows, consumed, partial = deque(maxlen=tail or None), 0, False
     whole = bytearray() if not where and not tail else None
     with path.open("rb") as stream:
@@ -358,6 +358,8 @@ def _jsonl(path, where, tail, cap, subject):
             value = json.loads(line)
             if where and not _matches(value, where):
                 continue
+            if gaps is not None and tail and len(rows) == tail:
+                gaps["older_matching_rows_left_out"] = gaps.get("older_matching_rows_left_out", 0) + 1
             rows.append((line, value))
     raw = bytes(whole) if whole is not None else b"".join(row[0] for row in rows)
     return raw, [row[1] for row in rows], partial, consumed, (live.st_dev, live.st_ino)
@@ -562,7 +564,7 @@ def _record(ctx, root, kind, identity, child, state_file, op, where, tail, cap, 
         raw, value, partial, consumed = _knowledge_history(path, where, tail, gaps)
         return raw, value, True, partial, consumed, False
     if op == "jsonl":
-        raw, value, partial, consumed, live = _jsonl(path, where, tail, cap, subject)
+        raw, value, partial, consumed, live = _jsonl(path, where, tail, cap, subject, gaps=gaps)
         if rotation is not None and not partial and (not tail or len(value) < tail):
             older, spent, clipped, facts = _older_segments(path, live, where, tail - len(value) if tail else 0,
                                                            cap - consumed, admit)
@@ -797,7 +799,7 @@ def _query_data(ctx: ToolContext, *, op: str, db="current", query="", kind="", i
             local = caller if plane == owner else root  # a file off this drive needs the actor's read admission
             values, remaining, retained = {}, sql.MAX_BYTES, 0
             rotation = {} if kind.endswith("_log") else None
-            gaps = {} if kind == "knowledge_history" else None
+            gaps = {} if kind in {"knowledge_history", "verification_receipts"} else None
             for identity in identities:
                 raw, value, rebuilt, clipped, consumed, owned = _record(
                     ctx, root, kind, identity, _name(child_task_id or ctx.task_id) if kind == "run" else "",
@@ -826,7 +828,7 @@ def _query_data(ctx: ToolContext, *, op: str, db="current", query="", kind="", i
             source.update(kind=kind, ids=identities, state_file=state_file if kind == "skill_state" else None)
             if rotation:  # the log's rotated archive: segments read, oldest first, those left unopened, gaps
                 source["rotation"] = rotation
-            if gaps:  # knowledge history lines that are not JSON: how many, and where the first one starts
+            if gaps:  # unreadable history lines or receipts displaced by the requested tail
                 source["gaps"] = gaps
         if not result or result["status"] == "ok":
             if select:

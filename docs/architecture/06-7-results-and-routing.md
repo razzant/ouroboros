@@ -68,6 +68,8 @@ If saving the receipt cannot be confirmed, the call is an error (`receipt_custod
 
 Code: `tools/verify.py`; the receipts are in `task_results/artifacts/<task_id>/verification_receipts.jsonl`.
 
+`get_task_result(view="evidence")` reads the effective task's receipts. `verification_receipts_gaps` reports read errors and a history shorter than the inline ledger's receipt count, separately from `verification_receipts_omitted` (known rows outside the ten shown). `identity_truncated` means a shortened string. A matching count cannot prove completeness. Programmatic reads (§6.1) leave references in `trace_refs.tool_call_refs`, not additional model turns.
+
 ### Result review
 
 `review_change(subject="result")` asks reviewers one question about what a task produced: does it do what was asked? They judge the method only where my human's own words or choice fixed one. Their rules are in `docs/CHECKLISTS.md` "Result Review Checklist"; how a review runs is in §6.10.

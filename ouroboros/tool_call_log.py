@@ -57,7 +57,8 @@ _HANDLED_TOOL_REFUSALS = frozenset({"git_error", "review_blocked"})
 # ``tool_result.launch_refusal_result`` reads the same words as an authority it could not read.
 _HOST_FAILURE_WORDS = frozenset({"owner_pause_authority_unreadable", "model_sleep_authority_unreadable",
                                  "owner_launch_authority_unavailable"})
-_FROZEN_KEYS = ("invocation_id", "tool_call_id", "task_attempt", "execution_id", "round_id", "llm_call_id", "args_source_ref", "args_source_status", "chronicle_lead_rule")
+_FROZEN_KEYS = ("invocation_id", "tool_call_id", "task_attempt", "execution_id", "round_id", "llm_call_id",
+                "args_source_ref", "args_source_status", "chronicle_lead_rule", "parent_invocation_id")
 _ACTIVE_CALL = ContextVar("active_tool_call", default=None)
 
 

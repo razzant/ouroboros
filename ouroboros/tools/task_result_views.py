@@ -324,11 +324,71 @@ def _add_evidence_facts(payload: Dict[str, Any], summary: Mapping[str, Any]) -> 
         payload["artifact_facts"] = artifact_facts
 
 
+def receipts_for_view(data, task_id, root, view):
+    """Before copy-back, the isolated child and canonical drive may each have unique receipts."""
+    gaps = set()
+    if view in ('answer', 'summary'):
+        return [], gaps
+    from ouroboros.outcomes import read_verification_receipts_from_roots
+    from ouroboros.task_status import _child_drive_candidates
+
+    try:
+        receipts = read_verification_receipts_from_roots(
+            [*_child_drive_candidates(data), root], str(data.get('task_id') or task_id),
+            **({'gap_reasons': gaps} if view == 'evidence' else {}))
+    except Exception:
+        return [], {'verification_receipts_unreadable'}
+    # The inline ledger can witness missing rows, never substitute for the original receipts.
+    ledger = data.get('verification_ledger')
+    entries = ledger.get('entries') if isinstance(ledger, dict) else None
+    if view == 'evidence' and isinstance(entries, list):
+        if sum(isinstance(e, dict) and e.get('kind') == 'verification_receipt' for e in entries) > len(receipts):
+            gaps.add('fewer_receipts_than_in_ledger')
+    return receipts, gaps
+
+
+def ledger_incomplete(ledger, *, selection='verification_ledger'):
+    """Count typed omissions on whole host records, ledgers or rows, never authored fields."""
+    import re
+
+    if not selection:
+        ledger = ledger.get('verification_ledger')
+    elif re.fullmatch(r'verification_ledger\.entries(?:\[(?:\d+|\*)\])?', selection):
+        ledger = {'entries': ledger if isinstance(ledger, list) else [ledger]}
+    elif selection != 'verification_ledger':
+        return False
+    if not isinstance(ledger, dict):
+        return False
+    if ledger.get('omitted_to_artifact'):
+        return True
+    for row in ledger.get('entries') or ():
+        if not isinstance(row, dict):
+            continue
+        if row.get('kind') == 'review' and row.get('omitted'):
+            return True
+        if row.get('kind') == 'verification_receipt' and any(v for k, v in row.items() if k.endswith('_omitted')):
+            return True
+    return False
+
+
+def result_view_incomplete(data):
+    """Disclosed cuts and read gaps in a short view, not omissions inherent in the chosen view."""
+    custody = data.get('delegated_custody', {})
+    return bool(data.get('verification_receipts_omitted') or data.get('verification_receipts_gaps')
+                or data.get('test_evidence_gap') or ledger_incomplete(data.get('verification_ledger'))
+                or data.get('artifact_facts', {}).get('artifacts_omitted')
+                or any(row.get('paths_omitted') or row.get('identity_truncated')
+                       for row in data.get('verification_receipts', []))
+                or data.get('released_payloads', {}).get('omitted')
+                or custody.get('audit_status') in ('failed', 'unknown') or custody.get('owner_stop_children', {}).get('gap')
+                or any(v for k, v in custody.items() if k.endswith('_omitted')))
+
+
 def render_result_view(
     data: Mapping[str, Any], *, task_id: str, view: str, known_result_sha256: Any,
     child_result_sha256: str, outcome_summary: str, capability_delta: Mapping[str, Any],
     effort: Mapping[str, str], presence_scope: str = "", holds: Mapping[str, Any] | None = None,
-    selection: Mapping[str, Any] | None = None,
+    selection: Mapping[str, Any] | None = None, receipt_gaps: set[str] | None = None,
 ) -> str:
     """Render a short view without projecting the stored envelope itself; ``selection`` is the exact
     ``authority_fields`` reading asked for in the same call, carried last as ``authority_selection``.
@@ -438,6 +498,8 @@ def render_result_view(
     # within the get_task_result authority already exercised by this call. They
     # promise a current projection, never immutable bytes or EOF completeness.
     _add_evidence_facts(payload, summary)
+    if receipt_gaps:
+        payload['verification_receipts_gaps'] = sorted(receipt_gaps)
     payload["projection_refs"] = [
         current_answer,
         {
