@@ -164,6 +164,7 @@ test('an edited list goes with the change, takes the answer in view and has its 
     assert.deepEqual(ids({ OUROBOROS_SUBAGENTS: step.availableSubagents }), ['cursor_agent', 'own_key*'], 'the agent stays and no longer reviews');
     assert.match(rows()[0], WITHOUT_CURSOR);
     assert.match(rows()[0], unmarked('Cursor'));
+    assert.doesNotMatch(rows()[0], /model access/);
     assert.deepEqual(rows().slice(1), ['Include Cursor']);
     assert.equal(step.generatedPreviewReady, true);
 
@@ -179,6 +180,7 @@ test('an edited list goes with the change, takes the answer in view and has its 
     await step.setSkipPresets(true);
     const said = rows();
     assert.match(said[0], unmarked('Cursor'));
+    assert.doesNotMatch(said[0], /model access/);
     edit('Later words.');
     step.paint();
     assert.deepEqual(rows(), said);
@@ -188,14 +190,15 @@ test('an edited list goes with the change, takes the answer in view and has its 
     assert.equal(step.availableSubagents.items[0].recommended_use, 'Later words.');
 });
 
-test('a reviewer that lost its key remains visible as a helper and the wizard explains the change', async (t) => {
+test('Skip keeps the edited subagent and explains why it lost its Reviewer mark', async (t) => {
     const missing = { ...factory, subagent_id: 'gone', route: { kind: 'api_model', target_id: 'anthropic@away::model' } };
     const { step, answers, edit, rows } = await setupOf(t, ['cursor'], list(missing));
     edit('Keep my text');
     answers.next = list({ ...missing, review_eligible: false, recommended_use: 'Keep my text' }, factory);
     assert.equal(await step.setSkipPresets(true), true);
+    assert.deepEqual(listed(step), ['gone', 'review-1*']);
     assert.equal(step.availableSubagents.items[0].recommended_use, 'Keep my text');
-    assert.match(rows()[0], /Reviewers without a configured key or local model are now helpers only/);
+    assert.match(rows()[0], unmarked('enabled .*model access'));
 });
 
 // The reviewers setup chose on Skip suit the access of that moment: here the three of OpenRouter, or a direct Main's own.
@@ -476,12 +479,13 @@ test('the models row beneath does not repeat a refusal that names programs, and 
 
 test('the page\'s sentences are translated around the programs\' names, which nobody is asked to translate', () => {
     const { page, asked } = overlaid(() => [programFailureWords([program('cursor'), program('agy', 'unreadable'), program('cursor', 'incompatible')], labels, { alone: true }),
-        leftOutWords(['cursor'], labels, { unmarked: ['cursor'] }), leftOutWords([], labels, { skipPresets: true })].map((said) => `<p>${said}</p>`).join(''));
+        leftOutWords(['cursor'], labels, { unmarked: ['cursor'] }), leftOutWords([], labels, { skipPresets: true, missingAccess: true })]
+        .map((said) => `<p>${said}</p>`).join(''));
     assert.deepEqual(asked.filter((key) => /Cursor|Antigravity/.test(key)), []);
     // Three causes, a program left out and one whose agents lost their mark: each is one sentence around the names. The
-    // four sentences that name nobody are asked for too, and none is asked for joined to its neighbour.
+    // five sentences that name nobody are asked for too, and none is asked for joined to its neighbour.
     const around = asked.filter((key) => key.includes('{names}'));
-    assert.deepEqual([around.length, asked.length - around.length], [5, 4]);
+    assert.deepEqual([around.length, asked.length - around.length], [5, 5]);
     assert.deepEqual(asked.filter((key) => /[.] \S/.test(key)), []);
     assert.match(page.textContent, /Cursor listed no models.*Antigravity/);
 });
