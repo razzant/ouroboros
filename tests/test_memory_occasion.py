@@ -168,15 +168,12 @@ def _facts(room, *, asked=0, mode="max", role="integrator", room_id="1"):
             "max_room": {"allowance": room, "parts": [["core", 9], ["assignment", asked]]}}
 
 
-def _plan(snapshot, facts=None, *, model_role="main"):
-    return SimpleNamespace(initial_mode="max", model_role=model_role, window_evidence=("", ""),
-                           projection=lambda _mode: SimpleNamespace(memory_facts=facts), core=SimpleNamespace(memory_view=snapshot))
-
-
-def _start(root, snapshot, facts, *, role="main", metadata=None):
-    """What the tool context of a work carries when its loop begins; the work runs in a fork of my data, ``root`` pays."""
-    return SimpleNamespace(drive_root=root / "fork", budget_drive_root=str(root), task_metadata=metadata or {},
-                           memory_view_facts=facts, context_fit_plan=_plan(snapshot, model_role=role))
+def _start(root, snapshot, facts, *, role="main", metadata=None, fork=False):
+    """What the tool context of a work carries when its loop begins: on my own data, which names no payer, or in a fork of
+    it, for which ``root`` pays."""
+    return SimpleNamespace(drive_root=root / "fork" if fork else root, budget_drive_root=str(root) if fork else "",
+                           task_metadata=metadata or {}, memory_view_facts=facts,
+                           context_fit_plan=SimpleNamespace(model_role=role, core=SimpleNamespace(memory_view=snapshot)))
 
 
 @pytest.mark.parametrize("facts,room", [
@@ -213,7 +210,7 @@ def test_only_what_outgrew_the_room_of_an_integrating_start_is_an_occasion(tmp_p
     work = replace(snapshot, spec=replace(snapshot.spec, work_room_levels=2))
     unread = replace(snapshot, store_status={"state": "dialogue_unreadable"})
     assert [left(_facts(tokens - 1), given) for given in (work, unread)] == [None, None]
-    assert left(_facts(tokens - 1, role="child")) is None
+    assert left(_facts(tokens - 1, role="child")) is left(_facts(tokens - 1, mode="nano")) is None  # nor does Nano
     table = tmp_path / "state" / "scheduled_tasks.json"
     table.parent.mkdir(exist_ok=True)
     middle = sorted(row["pos"] for row in snapshot.room["lane1"])[2]
@@ -221,7 +218,8 @@ def test_only_what_outgrew_the_room_of_an_integrating_start_is_an_occasion(tmp_p
                                                      "before": tokens - new, "room": 1}),
                                (newest, lambda _new: None)):  # whatever stands from before was looked at
         table.write_text(json.dumps({"tasks": [], occasion.LOOK: {"pos": position, "at": "then"}}), encoding="utf-8")
-        assert left(_facts(1)) == expected(occasion.new_talk(snapshot, position)[0])
+        assert (left(_facts(1)) == occasion.outgrown(_start(tmp_path, snapshot, _facts(1), fork=True))
+                == expected(occasion.new_talk(snapshot, position)[0]))
     table.write_text("no table", encoding="utf-8")
     assert left(_facts(1)) is None  # unread: nothing opens and no start fails
 
