@@ -276,14 +276,19 @@ def presence_turn_ownership(row: Any, task_id: str, *, drive_root: Path) -> bool
     return presence_execution_witness(task_id, drive_root=drive_root) if live_presence_row(row) else False
 
 
-def _configured_gate(drive_root: Path | None = None) -> PresenceTurnGate:
+def presence_max_active() -> int:
+    """The owner's number of turns in outside chats at once, read now (``OUROBOROS_PRESENCE_MAX_ACTIVE``)."""
     from ouroboros.config import SETTINGS_DEFAULTS, _bounded_positive_int_setting
 
-    limit = _bounded_positive_int_setting(
+    return _bounded_positive_int_setting(
         "OUROBOROS_PRESENCE_MAX_ACTIVE",
         default=int(SETTINGS_DEFAULTS["OUROBOROS_PRESENCE_MAX_ACTIVE"]),
         hard_max=20,
     )
+
+
+def _configured_gate(drive_root: Path | None = None) -> PresenceTurnGate:
+    limit = presence_max_active()
     state_root = Path(drive_root).resolve(strict=False) / "state" if drive_root is not None else None
     key = (str(state_root or ""), limit)
     with _GATES_LOCK:
@@ -301,9 +306,9 @@ async def admit_configured_gate(drive_root: Path, conversation_key: str, *, wait
         return await gate.admit(conversation_key)
     lease, busy = gate.try_admit(conversation_key)
     if lease is None:
-        error = PresenceTurnError("presence_capacity_full", busy, disposition="retry")
-        error.retry_after = 1 if busy == "conversation" else 5
-        raise error
+        from ouroboros.presence_carrier import capacity_full
+
+        raise capacity_full(busy)
     return lease
 
 
