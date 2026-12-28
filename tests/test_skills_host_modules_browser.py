@@ -166,7 +166,7 @@ def test_skills_is_real_owner_surface_for_page_module_fault_and_hold(skills_brow
                 page.keyboard.press("Enter")
                 page.wait_for_function(f"() => !!document.activeElement?.closest({DEMO_CARD!r})", timeout=5_000)
                 assert card.is_visible()
-                assert page.locator('#skills-installed-search').input_value() == "demo"
+                assert page.locator('#skills-installed-search').input_value() == "", "the search that hid it is over"
                 assert skills.requests[reads:] == [], "the card was on the page: nothing is fetched for it"
             else:
                 start = card.locator('[data-skill-action="start_host_module"]')

@@ -250,7 +250,8 @@ def test_browse_open_installed_returns_to_its_origin(subscription_ui, door):
     else:
         opener = card.locator('[data-browse-action="installed"]')
         opener.click()
-    expect(page.locator("#skills-installed-search")).to_have_value("gate_skill")
+    expect(page.locator('.skills-installed-card[data-skill="gate_skill"]:not([data-folded]) .skills-card-name'), "its card, open").to_be_focused()
+    expect(page.locator("#skills-installed-search"), "and nothing looked for in its name").to_have_value("")
     expect(header_back(page)).to_have_attribute("aria-label", "Back to Browse")
     item["description"] += "A changed catalog description."
     header_back(page).click()

@@ -584,7 +584,7 @@ def test_virtual_install_becomes_operable_without_reload(skills_browser, browser
         card.locator('label.ui-switch').click()
         skills.wait_for_count(('POST', '/api/skills/calendar/toggle'), 1)
         page.wait_for_function("document.querySelector('.skills-card[data-skill=calendar] .skills-toggle').checked && !document.querySelector('.skills-card[data-skill=calendar] .skills-toggle').disabled")
-        assert skills.posted('/api/skills/calendar/toggle') == [{"enabled": True}]
+        assert skills.posted('/api/skills/calendar/toggle') == [{"enabled": True, "expected_content_hash": "a" * 64}]
         assert field.input_value() == "27"
         assert no_overflow(page)
         capture(page, browser_name, 1100, "installed-controls-operable")

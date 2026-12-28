@@ -216,6 +216,12 @@ def test_the_sheet_stands_in_two_columns_where_they_fit_and_in_one_where_they_do
     assert (seen["cut"], seen["wide"], seen["missed"]) == ([], 0, []), seen
     assert service.locator("[data-chat-switch]:checked").count() == 9 and service.locator(".connection-lead-words").inner_text() == "Talks in 9 chats"
     assert host.did == [], "nothing was asked or changed because the pages opened"
+    # The last row of the work leads to every server at once, whichever service each is of.
+    page.evaluate("() => window.__ouroSettings.open('extensions', { map: true })")
+    servers = settings_page(page, "extensions").locator('[data-group="work"] .connections-row').last
+    assert servers.inner_text().split() == ["All", "MCP", "servers", str(len(host.servers))]
+    servers.get_by_role("button").click()
+    settings_page(page, "tools").locator('[data-setting-row="MCP_ENABLED"]').wait_for(state="visible")
     page.close()
 
 
@@ -345,8 +351,20 @@ def test_a_refused_sign_in_stays_in_its_row_with_the_rest_of_the_sheet_in_use(bo
     step.locator('[data-sign-in-act="open"]').click()
     page.wait_for_function("() => document.querySelector('[data-connection-step] [data-sign-in-result=\"editor\"]')?.dataset.tone === 'danger'")
     assert host.did == [["sign-in", "mail", "google"], ["ask", "slack"], ["sign-in", "mail", "google"]]
-    step.locator("[data-step-close]").click()
-    assert step.count() == 0 and page.evaluate("() => document.activeElement.dataset.connect") == "extensions/skill/mail"
+    # Its ×, its Cancel, Escape and the browser's Back close it alone: Settings and the sheet stay, no second head is left,
+    # and the keyboard is back on what opened it.
+    connect = sheet.locator('[data-connect="extensions/skill/mail"]')
+    bars = page.locator("#page-settings [data-shell-back]").count()
+    for close in (lambda: step.locator("[data-step-close]").click(), lambda: step.locator('[data-sign-in-act="close"]').click(),
+                  lambda: page.keyboard.press("Escape"), lambda: page.evaluate("() => history.back()")):
+        if not step.count():
+            connect.click()
+            step.locator('[data-sign-in-act="open"]').wait_for()
+        assert page.locator("#page-settings [data-shell-back]").count() == bars, "no Back of its own in the band where the page has none"
+        close()
+        step.wait_for(state="detached")
+        page.wait_for_function("() => document.activeElement?.dataset.connect === 'extensions/skill/mail'")
+        assert top_path(page) == "extensions" and sheet.is_visible() and page.locator(SETTINGS).is_visible()
     page.close()
 
 
@@ -365,6 +383,11 @@ def test_a_chat_is_switched_off_in_one_press_and_put_back_as_it_was(both_engines
     row.locator(".connection-fact", has_text="silent").wait_for()
     assert switch.is_checked() and switch.evaluate("node => node === document.activeElement")
     assert host.did == [["place", "t1", "paused", 1], ["place", "t1", "silent", 2]]
+    # Off by the keyboard, and the notice put away by it: the keyboard stands on the switch again, not nowhere.
+    page.keyboard.press("Space")
+    page.locator(".toast:not(.is-hiding) .toast-dismiss").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => document.activeElement?.dataset.chatSwitch === 't1'")
     # The row beside the switch is the door to the chat's own sheet, where every choice of it stands.
     row.click()
     page.locator("dialog.place-sheet").wait_for()

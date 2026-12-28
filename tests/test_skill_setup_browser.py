@@ -103,7 +103,7 @@ def test_old_native_bridge_keeps_confirmation_and_server_owned_enable(skills_bro
         page.wait_for_function('(text) => document.body.textContent.includes(text)', arg=text)
         assert page.evaluate('window.__legacyGrants') == [['setup_demo', ['inject_chat']]]
         assert facts.posted('/api/skills/setup_demo/grants') == []
-        assert facts.posted('/api/skills/setup_demo/toggle') == ([{'enabled': True}] if confirmed else [])
+        assert facts.posted('/api/skills/setup_demo/toggle') == ([{'enabled': True, 'expected_content_hash': 'a' * 64}] if confirmed else [])
     finally:
         browser.close()
 

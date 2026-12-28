@@ -223,6 +223,7 @@ def test_the_keyboard_alone_opens_switches_folds_removes_and_brings_back_a_skill
         page.keyboard.press("Enter")
         skills.wait_for_count(("POST", "/api/skills/notes/uninstall"), 1)
         expect(page.locator('[data-skill="weather"] .skills-card-name'), "the row now in its place takes the keyboard").to_be_focused()
+        assert skills.posted("/api/skills/notes/uninstall") == [{"expected_content_hash": "a" * 64}], "and names the copy that was removed"
         page.wait_for_timeout(300)
         assert skills.requests.count(("POST", "/api/skills/notes/uninstall")) == 1 and _names(page, "on") == ["weather"]
     finally:

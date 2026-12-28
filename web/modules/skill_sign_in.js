@@ -81,9 +81,9 @@ const act = (action, label, { account, client, tone = 'default', attrs = '' } = 
 const resultHtml = (key, result = null, row = false) => `<span class="ui-result${row ? ' settings-row-result' : ''}" data-sign-in-result="${escapeHtml(key)}" role="status" aria-live="polite"${
     result?.tone ? ` data-tone="${escapeHtml(result.tone)}"` : ''}>${escapeHtml(result?.text || '')}</span>`;
 
-/** Read a status snapshot; the mounted Skills view publishes it to its cards and sheet. */
+/** Read a status snapshot; the mounted Skills view publishes it to every page. A host without this read has no sign-ins. */
 export async function readSignInStatus({ signal } = {}) {
-    const data = await fetchJson('/api/sign-in/status', signal ? { signal } : {});
+    const data = await fetchJson('/api/sign-in/status', signal ? { signal } : {}).catch((error) => { if (error.status === 404) return { ok: true, services: [] }; throw error; });
     if (data?.ok !== true || !Array.isArray(data.services)) throw new Error('The sign-in status is unavailable.');
     return data;
 }
