@@ -683,34 +683,3 @@ def test_guidance_of_several_lines_stands_under_its_empty_field(size_ui):
             page.wait_for_function("() => !document.querySelector('dialog[open]')")
     finally:
         page.close()
-    # Setup's card on phones (a finger's page: the field is never under the control's reach) and on a desk, swept as the
-    # note is; the narrow phone also with a long translation right to left.
-    for width, touch in ((320, True), (390, True), (1280, False)):
-        page = size_ui['new_page'](viewport={'width': width, 'height': 844}, has_touch=touch)
-        try:
-            page.goto(size_ui['url'] + '/onboarding')
-            page.wait_for_selector('#quick-start-btn:not([hidden])')
-            page.click('#next-btn')
-            page.locator('details:has(#onboarding-available-subagents) > summary').click()
-            page.locator('#onboarding-available-subagents [data-subagent-add]').click()
-            field = page.locator('#onboarding-available-subagents [data-subagent-row]').last.locator('[data-subagent-field="recommended_use"]')
-            field.wait_for(state='visible')
-            assert field.evaluate(GUIDED)['reach'] >= 0, field.evaluate(GUIDED)
-            _sweep(page, field, (size_ui['engine'], 'description', width), [(width, zoom) for zoom in ('1', '1.25', '1.75')])
-            _at(page, width, '1')
-            empty = field.evaluate(GUIDED)
-            assert empty['example'] == '' and empty['help'] == ASK, empty
-            if width == 320:
-                typed = _translated(page, field, (size_ui['engine'], 'description'), LONG_ASK)
-            else:
-                field.fill('x')
-                typed = field.evaluate(GUIDED)
-                _quiet(typed, (size_ui['engine'], 'description-typed', width))
-            _at(page, width, '1')
-            typed = field.evaluate(GUIDED)
-            field.fill('\n'.join(['a use of this agent'] * 12))  # grows to its cap of four lines, then scrolls
-            filled = field.evaluate(GUIDED)
-            assert filled['height'] > typed['height'] * 2 and filled['taller'] > 0 and filled['scrolls'], (typed, filled)
-            assert filled['help'], filled
-        finally:
-            page.close()

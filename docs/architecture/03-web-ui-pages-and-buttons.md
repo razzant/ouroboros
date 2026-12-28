@@ -54,7 +54,8 @@ Settings and accounts (§3.2)
   subagents_settings.js, agent_reasoning_facets.js, subagent_status_primitives.js, route_editor_primitives.js — Agents
   harness_account*.js, account_resources.js, account_credits.js, harness_login_{cards,facts,observed,steps}.js, harness_profile_names.js, claudexor_status_store.js, claude_model_source.js — accounts of outside agents
 First start (§2)
-  onboarding_agents_step.js, onboarding_key_check.js, onboarding_starter_skills.js, onboarding_summary.js, onboarding_connection_card.js, qr_svg.js, onboarding_overlay.js, setup_restart.js — steps of setup, a typed key tried, the connection card, the frame, its restart
+  onboarding_sheet.js, onboarding_way.js, onboarding_language_chip.js, onboarding_overlay.js, setup_restart.js — the sheet of setup, who thinks, the frame, its restart
+  onboarding_signin.js, onboarding_agents_step.js, onboarding_key_check.js, onboarding_local_model.js, onboarding_starter_skills.js, onboarding_connection_card.js, qr_svg.js, onboarding_limits.js, onboarding_summary.js — its steps
 Shared
   page_header.js, ui_interactions.js, scroll_fade.js, utils.js, ui_primitives.js — headers, dialogs, menus, helpers
   i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translation of the interface

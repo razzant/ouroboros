@@ -1,6 +1,5 @@
 """Processing intent through Settings › Models and onboarding, with no model calls."""
 import pytest
-from tests._wizard_walk import walk
 from tests import test_subscription_role_routes_browser as roles
 from tests.settings_browser_helpers import open_settings, press_editor_save
 
@@ -149,32 +148,6 @@ def test_processing_settings_light_shows_its_draft_tier_and_only_saves_a_pick(ro
     save({light: own_model, key: {'light': ''}})
     assert ui['settings'][key] == {'main': 'standard', 'light': ''}
     assert meta['role_options_saved'][key] == ['light']
-
-
-def test_onboarding_processing_draft_returns_and_reaches_finish(subscription_ui):
-    ui, page = subscription_ui, subscription_ui['page']
-    page.goto(ui['url'] + '/onboarding')
-    page.wait_for_selector('#quick-start-btn:not([hidden])')
-    page.locator('#next-btn').click()
-    page.wait_for_selector('[data-model-role="main"]')
-    assert page.locator('[data-global-processing]').count() == 0
-    main = page.locator('[data-model-role="main"]')
-    main.locator('summary').click()
-    main.locator('[data-model-role-processing]').select_option('standard')
-    page.locator('#next-btn').click()
-    page.wait_for_selector('[data-reviewers-note]')
-    page.locator('#back-btn').click()
-    page.wait_for_selector('[data-model-role="main"]')
-    assert page.locator('[data-model-role="main"] [data-model-role-processing]').input_value() == 'standard'
-    walk(page, "models", "summary")
-    page.wait_for_selector('.summary-card')
-    assert 'Processing: Standard' in page.locator('.summary-card').text_content()
-    roles.capture(page, 'processing-onboarding-summary')
-    with page.expect_response('**/api/onboarding/complete'):
-        page.locator('#next-btn').click()
-    saved = [body for path, body in ui['posts'] if path == '/api/onboarding/complete'][-1]
-    assert 'OUROBOROS_PROCESSING_PREFERENCE' not in saved
-    assert saved['OUROBOROS_MODEL_PROCESSING_PREFERENCES']['main'] == 'standard'
 
 
 def test_agent_processing_save_reopen_and_catalog_refresh(role_ui):

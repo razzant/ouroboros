@@ -418,7 +418,6 @@ def test_start_saves_the_draft_route_with_only_its_applicable_pin(onboarding, st
     assert requests[1][_GUARD] == responses[0][_GUARD]
     expected = {"kind": "api_model", "target_id": target, **({"credential_profile_id": "mac-pin"} if pinned else {})}
     assert requests[1][SUBAGENTS_SETTING]["items"][0]["route"] == expected
-    assert done["seat"] == ({"engine": "", "pin": "mac-pin"} if pinned else None)
     saved = json.loads(onboarding.saved()[SUBAGENTS_SETTING])["items"][0]["route"]
     assert saved["target_id"] == expected["target_id"]
     assert saved.get("credential_profile_id", "") == expected.get("credential_profile_id", "")
@@ -584,7 +583,7 @@ def test_a_read_failing_after_the_guard_never_shows_the_saved_reviewers_as_defau
         onboarding, monkeypatch):
     """Reopened setup with subscriptions connected and an API Main (#3404); every read of the file after the one the
     guard takes fails, as a file cut short does. The guard, the install's own roster and where each agent runs are
-    that one read: the first preview shows the saved reviewers, not the factory ones; Skip agent defaults keeps
+    that one read: the first preview shows the saved reviewers, not the factory ones; going on without programs keeps
     them apart instead of moving both onto Main for Keep one to take as copies; Start saves both on their computers."""
     from ouroboros.gateway import owner_settings
 
@@ -616,7 +615,7 @@ def test_a_read_failing_after_the_guard_never_shows_the_saved_reviewers_as_defau
     saved = {"here": ("agent_session", "codex=gpt-5.6-sol"), "there": ("agent_session", "codex=gpt-5.6-sol")}
     assert routes == saved, "the install's own reviewers stay as saved: neither is moved onto Main"
     assert use_main["computers"]["agents"] == {"there": "test-box"}, "Keep one compares them where they run: no copy"
-    assert onboarding.calls["snapshot"] == 1, "the first preview read the engine, Skip agent defaults none"
+    assert onboarding.calls["snapshot"] == 1, "the first preview read the engine, the one without programs none"
 
     done = _start(onboarding, {**use_main, _GUARD: first[_GUARD]}, skipSubscriptionPresets=True, **_CONNECTED)
 
@@ -680,8 +679,7 @@ const step = createAgentsStep({ doc: editorOnly, previewPayload: () => draft, pr
 const done = { first: await step.refreshSubagentsPreview() };
 if (!steps) {
     const ids = () => step.availableSubagents.items.map((row) => row.subagent_id);
-    dom.row(0).querySelector('[data-subagent-field="recommended_use"]').emit('input', 'Edited by hand.');
-    done.skip = await step.setSkipPresets(true);
+    done.skip = await step.setWithout({ skip: true });
     done.again = await step.refreshSubagentsPreview({ force: true });
     done.before = ids();
     done.copies = dom.pool['copies-text'].textContent;
@@ -694,7 +692,6 @@ if (!steps) {
         dom.row(0).querySelector('[data-subagent-field="model"]').emit('input', value,
             { ...(selectionValue ? { detail: { selectionValue } } : {}), ...(inputType ? { inputType } : {}) });
     }
-    done.seat = step.seats.get('reviewer');
     const payload = { ...draft, OUROBOROS_SUBAGENTS: step.availableSubagents, ...step.assignmentGuard };
     done.start = await postCompletion('/api/onboarding/complete', payload, async (path, { body, headers }) => {
         const { status, response } = await exchange(path, body, headers);
@@ -743,24 +740,21 @@ def _through_the_real_client(onboarding, draft, *, steps=None):
             raise
 
 
-def test_skip_over_an_edited_saved_list_then_keep_one_through_the_real_client_and_endpoint(onboarding):
+def test_going_on_without_helpers_leaves_a_saved_list_then_keep_one_through_the_real_client_and_endpoint(onboarding):
     # An old-format remote row (lab, with its pin) beside a local row of the same pin, and a genuine duplicate pair. The
-    # list is saved, so Skip agent defaults leaves its reviewers alone; edited, it goes with each preview.
+    # list is saved, so going on without programs leaves its reviewers alone, and the page never sends it back.
     _install(onboarding, [_row("kept", True, engine="test-box"), _row("twin", True, engine="test-box"),
                           _row("old", True, "remote-a", engine="lab"), _row("mac", True, "remote-a")])
     done, requests, responses = _through_the_real_client(onboarding, _SETUP)
 
     assert (done["first"], done["skip"], done["again"]) == (True, True, True)
-    assert len(requests) == 3 and "OUROBOROS_SUBAGENTS" not in requests[0]
-    assert (requests[0]["skipSubscriptionPresets"], requests[1]["skipSubscriptionPresets"]) == (False, True)
-    for request in requests[1:]:
-        posted = request["OUROBOROS_SUBAGENTS"]["items"]
-        assert [(row["subagent_id"], row["review_eligible"]) for row in posted] == [
-            ("kept", True), ("twin", True), ("old", True), ("mac", True)]
-        assert posted[0]["recommended_use"] == "Edited by hand."
-        assert all("engine" not in row["route"] for row in posted), "the client never sends a place"
-        assert request[_GUARD] == responses[0][_GUARD], "a draft stays on the read it came from"
-    returned = {row["subagent_id"]: row["route"] for row in responses[1]["available_subagents"]["items"]}
+    assert [request["skipSubscriptionPresets"] for request in requests] == [False, True, True]
+    assert not any("OUROBOROS_SUBAGENTS" in request or _GUARD in request for request in requests)
+    shown = responses[1]["available_subagents"]["items"]
+    assert [(row["subagent_id"], row["review_eligible"]) for row in shown] == [
+        ("kept", True), ("twin", True), ("old", True), ("mac", True)]
+    assert responses[1][_GUARD] == responses[0][_GUARD], "Start sends the read the list came from"
+    returned = {row["subagent_id"]: row["route"] for row in shown}
     assert (returned["old"]["engine"], returned["old"]["credential_profile_id"]) == ("lab", "remote-a")
     assert "engine" not in returned["mac"] and "engine" not in returned["kept"]
     assert responses[1]["computers"]["agents"] == {"kept": "test-box", "twin": "test-box", "old": "lab"}
@@ -922,7 +916,7 @@ def test_daemon_unavailable_persists_nothing_and_keeps_the_wizard_open(onboardin
     assert body["code"] == "daemon_unavailable"
     assert body["can_skip"] is True
     assert body["saved"] is False
-    assert "could not be applied" in body["error"]
+    assert "could not set up my helpers" in body["error"]
     # NOTHING was written: no settings file, no supervisor, no env projection.
     assert not onboarding.settings_path.exists()
     assert onboarding.calls["supervisor"] == 0
@@ -2541,10 +2535,9 @@ def test_start_stores_its_form_but_not_operator_rows_and_unshown_values(onboardi
     assert saved["OUROBOROS_MODEL_LIGHT"] == "" and daily not in saved
     assert saved[mcp] == [local_mcp] and saved[list_layer_key(mcp)] == layer
     assert saved.get(api, []) == ([local_api] if choice == "add_and_label" else [])
-    # Start also writes its own empty local chat format and skills path. Keep the unrelated saved blank.
-    blanks = sorted([objective, "LOCAL_MODEL_CHAT_FORMAT", "OUROBOROS_SKILLS_REPO_PATH"])
-    assert saved[EXPLICIT_BLANKS_KEY] == blanks
-    assert all(saved[key] == "" for key in blanks) and config.load_settings()[objective] == ""
+    # Only the saved blank is one: Start makes no choice of the local model or the skills folder, which it was not sent.
+    assert saved[EXPLICIT_BLANKS_KEY] == [objective] and saved[objective] == config.load_settings()[objective] == ""
+    assert not {"LOCAL_MODEL_SOURCE", "LOCAL_MODEL_CHAT_FORMAT", "OUROBOROS_SKILLS_REPO_PATH"} & saved.keys()
     projected = onboarding.calls["env"][-1]
     assert projected[api] == _setup_read()[0][api] and projected[mcp] == [local_mcp, launch_mcp]
     monkeypatch.setenv(daily, "31")
@@ -2662,11 +2655,11 @@ def test_start_keeps_a_built_in_key_the_page_never_showed(onboarding, sent, key)
     assert {**older, "OPENAI_COMPATIBLE_API_KEY": ""}.items() <= onboarding.saved().items()
 
 
-@pytest.mark.parametrize("limit,kept", [(5.0, 5.0), (0, 200.0)], ids=["lowered", "none-shown-as-the-default"])
-def test_start_keeps_the_access_and_the_limits_chosen_in_another_window(onboarding, limit, kept):
+@pytest.mark.parametrize("limit", [5.0, 0], ids=["lowered", "none"])
+def test_start_keeps_the_access_and_the_limits_chosen_in_another_window(onboarding, limit):
     """The page opened with Advanced and other limits. Chosen since in another window, they are money and rights, so a
-    page that did not change them does not name them (``ownChanges``) and Start leaves them; a limit cleared there is an
-    answer. The page cannot show "no limit" (0) and shows the default: Start saves the ceiling the person saw."""
+    page that did not change them does not name them (``ownChanges``) and Start leaves them, "no limit" (0) too; a limit
+    cleared there is an answer."""
     from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 
     lowered = {"OUROBOROS_RUNTIME_MODE": "light", "TOTAL_BUDGET": limit, "OUROBOROS_PER_TASK_COST_USD": 2.0,
@@ -2675,7 +2668,7 @@ def test_start_keeps_the_access_and_the_limits_chosen_in_another_window(onboardi
     body = {key: value for key, value in WIZARD_PAYLOAD.items() if key not in lowered}
     response = onboarding.client.post("/api/onboarding/complete", json=body)
     assert response.status_code == 200, response.text
-    assert {**lowered, "TOTAL_BUDGET": kept}.items() <= onboarding.saved().items()
+    assert lowered.items() <= onboarding.saved().items()
     assert onboarding.client.post("/api/onboarding/complete", json={**body, "TOTAL_BUDGET": ""}).status_code == 200
     assert {**lowered, "TOTAL_BUDGET": SETTINGS_DEFAULTS["TOTAL_BUDGET"]}.items() <= onboarding.saved().items()
 

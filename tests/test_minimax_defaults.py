@@ -77,7 +77,7 @@ def test_minimax_saved_slots_options_and_factory_minted_catalog_stay_authored(in
 def test_minimax_wizard_and_colab_propose_flash_without_rewriting_explicit_choices(install):
     from ouroboros import config
     from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     setup = build_setup_bootstrap({"MINIMAX_API_KEY": "fixture-minimax-key"}, fresh_install=True)
     assert setup["initialState"]["mainModel"] == MAIN

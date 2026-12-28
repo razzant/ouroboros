@@ -194,8 +194,7 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > :nth-child(n + 3 of 
 .settings-needs:not([data-all], [data-count="3"]) > .settings-needs-more,
 html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more { display: inline-flex; }
 
-/* The section (settings_controls.js settingsSection; DESIGN.md principle 7): a .ui-card holding the title row, one
-   lead in owner words, the controls, and the former copy behind one Details disclosure. The section is the size
+/* The section (DESIGN.md principle 7): a .ui-card holding the title row and the controls. It is the size
    container its segmented rows measure against (the tray below is one too, for the rows it holds). */
 .settings-shell .form-section {
     display: flex;
@@ -221,7 +220,6 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
 }
 .settings-section-head > h3 { flex: 1 1 12rem; min-width: 0; }
 
-.settings-section-lead,
 .settings-section-copy {
     margin: 0;
     color: var(--text-meta);

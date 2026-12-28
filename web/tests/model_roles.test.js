@@ -540,22 +540,6 @@ test('setup waits for the selected source before reading, applying or clearing a
     assert.deepEqual(s.writes, [[s.b, `fp-${s.b}`, 12288]]);
 });
 
-test('a newly selected connection holds the typed maximum while the model name is empty', async t => {
-    const { setupCapabilityHold } = await import('../modules/onboarding_catalog.js');
-    const draft = { OUROBOROS_CONNECTIONS: [{ kind: 'openai', name: 'lab', api_key: '***set***' }] };
-    const s = await maximumProposalScene(t, null, (binding, settings) => setupCapabilityHold(binding, settings, {}, ''), draft);
-    const main = s.role('main');
-    await main.type('8192');
-    const select = main.part('[data-model-role-source]');
-    select.value = sourceChoice('openai@lab');
-    await select.fire('change', { target: select }); await s.settle();
-    const blank = s.role('main');
-    assert.deepEqual([blank.field.value, blank.field.disabled, blank.part('[data-response-apply]').disabled], ['8192', true, true]);
-    assert.match(blank.note(), /Your entry is kept here.*After Start/);
-    await blank.apply();
-    assert.deepEqual(s.writes, []);
-});
-
 test('a late Apply cannot clear the held edit or paint its earlier route', async t => {
     let hold = '';
     const s = await maximumProposalScene(t, null, () => hold);
@@ -1078,15 +1062,10 @@ test('a window a refusal set says how its number was known, and claims no basis 
     }
 });
 
-test('the same role sheets are loaded by both actual UI hosts', () => {
-    for (const file of ['index.html', 'onboarding_template.html']) {
-        const html = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
-        // The wizard loads the core's own tree whatever main interface is selected.
-        const sheet = `${file === 'index.html' ? '' : '/onboarding'}/static/model_roles.css`;
-        assert.ok(html.includes(`href="${sheet}"`), `${file} loads ${sheet}`);
-        // The review lanes editor is retired: reviewers are rows of the subagent catalog.
-        assert.ok(!html.includes('reviewer_slots.css'), `${file} still loads the retired review lanes sheet`);
-    }
+test('the role sheet is loaded where roles are edited, and nowhere the retired review lanes sheet', () => {
+    const [index, setup] = ['index.html', 'onboarding_template.html'].map((file) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8'));
+    assert.ok(index.includes('href="/static/model_roles.css"'));
+    for (const html of [index, setup]) assert.ok(!html.includes('reviewer_slots.css'));
 });
 
 test('role disclosures wear the one shared disclosure look on their own line', () => {

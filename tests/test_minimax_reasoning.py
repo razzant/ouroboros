@@ -441,7 +441,7 @@ def test_both_regional_endpoints_share_the_exact_model_rule(isolated, make_clien
 
 
 def test_fresh_minimax_proposals_reach_the_sdk_with_their_own_tier(isolated, make_client):
-    from ouroboros.settings_setup_contract import build_setup_bootstrap
+    from ouroboros.setup_bootstrap import build_setup_bootstrap
 
     initial = build_setup_bootstrap({"MINIMAX_API_KEY": "fixture-not-live"}, "web")["initialState"]
     client, sent = make_client([_done(), _done()])
