@@ -16,6 +16,7 @@ import pytest
 from ouroboros import dialogue_store as ds
 from ouroboros.chat_references import reference_from_row
 from tests import test_room_work_browser as room_work
+from tests._shell_navigation import close_place
 from tests._store_shared import seed_result
 from tests._task_map_shared import pick_on_map
 from tests.test_room_work_browser import Transport, activity, open_app, quiz_detail, settle_frames, trigger, waited
@@ -186,6 +187,9 @@ def _open(ui, pages, *, wakes=(), viewport=None, theme="dark"):
 
 
 def _nav(page, name: str) -> None:
+    if name == "chat":  # Main lies under the open place: its own × is the way back
+        close_place(page)
+        return
     page.locator(f'#primary-sidebar [data-nav-page="{name}"]').click()
     page.locator(f"#page-{name}.active").wait_for(state="attached")
 

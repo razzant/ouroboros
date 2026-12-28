@@ -12,7 +12,7 @@ import pytest
 from tests import test_subscription_setup_browser as setup_browser
 from tests._notice_churn import CHURN_WATCH
 from tests._phone_room_shared import VIEWPORT, history
-from tests._shell_navigation import CROWD, NEED, open_drawer, open_nav, open_project
+from tests._shell_navigation import CROWD, NEED, close_place, open_drawer, open_nav, open_project
 from tests.settings_browser_helpers import open_settings
 from tests.test_design_system_gate_browser import PROJECTS, rest, save_evidence, seed_page, settle
 from tests.test_update_toast_delivery_browser import RECORD, WRITE_RECORD
@@ -4293,13 +4293,11 @@ def test_one_standing_notice_follows_the_bar_in_front_and_covers_none_of_its_con
         actions = '#page-files .files-preview-actions'
         stands('file', bar('files'), *([] if phone else [actions]))
         facts['file']['actions'] = page.evaluate(UNDER_BARS, [actions])
+        close_place(page)
         if phone:  # over the drawer the notice lies across the middle of Main's card, clear of its picture
-            open_nav(page, 'widgets')
             open_drawer(page)
             page.locator('#primary-sidebar .nav-row-main .nav-ouro-ava').click()
-            page.locator('#page-chat.active').wait_for()
-        else:
-            open_nav(page, 'chat')
+            page.wait_for_function("() => window.__ouroLayers.top() !== 'drawer'")
         stands('back-in-main', bar('chat'))
     finally:
         save_evidence(tmp_path, name, facts)

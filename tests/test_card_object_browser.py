@@ -21,6 +21,7 @@ import pytest
 
 from tests._card_model_stand import _launch
 from tests._real_chat_browser import _evidence_dir, _open_chat
+from tests._shell_navigation import close_place
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 
 pytestmark = [pytest.mark.ui_browser]
@@ -223,7 +224,7 @@ def test_a_classic_card_keeps_its_own_exhibit_through_its_life(direct_server_wit
             expect(board.frame_locator("iframe").get_by_role("button", name="Tide clock")).to_be_visible()
             board.scroll_into_view_if_needed()
             page.screenshot(path=str(evidence / f"card-object-{engine}-widgets.png"), animations="disabled")
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             room.go_to(astrolabe)
             room.says(astrolabe, "Brass astrolabe, version 3")
             room.says(clock, "Tide clock, version 1")
