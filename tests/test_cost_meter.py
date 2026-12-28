@@ -370,6 +370,31 @@ def test_a_broken_measurement_is_not_a_performance_assertion(tmp_path, monkeypat
         pass
 
 
+def test_registration_stand_keeps_completed_samples_after_driver_failure(tmp_path, monkeypatch, capsys):
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from tests import _registration_stand, group_run
+
+    manifest, sample = {"size": 64, "axis": "open"}, {"operation": "state", "phase": "cold"}
+
+    def child(argv, *, timeout, **_kwargs):
+        spec_path = Path(argv[-2])
+        spec = json.loads(spec_path.read_bytes())
+        assert spec["plan"] == "registrations" and spec["driver_timeout"] == timeout == 2000
+        (spec_path.parent / "samples.jsonl").write_bytes(
+            f"{json.dumps(manifest)}\n{json.dumps(sample)}\n{{".encode())
+        return SimpleNamespace(returncode=124, stdout="", stderr="controlled diagnostic timeout")
+
+    monkeypatch.setattr(group_run, "run_in_group", child)
+    monkeypatch.setenv("OUROBOROS_TEST_TEMP_ROOT", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["probe", "--sizes", "64", "--axis", "open", "--driver-timeout", "2000"])
+    with pytest.raises(RuntimeError, match="controlled diagnostic timeout"):
+        _registration_stand.main()
+    assert json.loads(capsys.readouterr().out) == dict(partial=True, manifest=manifest, samples=[sample])
+
+
 def _stand_build(built):
     def build(home, k, journal=""):
         built.append((k, journal))

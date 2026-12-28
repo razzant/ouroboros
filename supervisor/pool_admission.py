@@ -65,6 +65,9 @@ class Reading:
     unmeasured: str
     at: str
     measurement: Optional[Dict[str, Any]] = field(default=None, compare=False)
+    # Under Q, a process keeps its largest reservation until the next machine reading.
+    reservations: Dict[int, int] = field(default_factory=dict, compare=False)
+    initial_starts: Optional[int] = None
 
 
 PROBE = Reading(None, "", "")  # before the pass reads: whether a start could be admitted at all
@@ -210,7 +213,7 @@ def note_beat(slot: Any, report: Dict[str, Any]) -> None:
         slot.resident_rss = report
 
 
-def loaded_load(slots: Iterable[Any], running: Dict[str, Any]) -> Tuple[Optional[int], str, list]:
+def loaded_load(slots: Iterable[Any], running: Dict[str, Any]) -> Tuple[Optional[int], str, dict]:
     """macOS (#3397), under Q, asking each worker process once whether it lives: ``T`` and its basis, the mean loaded
     size of the live workers of both lanes (``LOADED``: a peak basis when any winning figure is a peak), else
     ``typical_size``'s answer marked a lower bound; and, for each live worker acting on a task without a loaded size,
@@ -222,7 +225,7 @@ def loaded_load(slots: Iterable[Any], running: Dict[str, Any]) -> Tuple[Optional
     from supervisor.worker_pool_lifecycle import is_worker_slot
 
     now, live = time.time(), [slot for slot in slots if is_worker_slot(slot) and slot.proc.is_alive()]
-    sizes, residents = [], []
+    sizes, residents = [], {}
     for slot in live:
         if report := _loaded(slot):
             sizes.append(report)
@@ -236,7 +239,7 @@ def loaded_load(slots: Iterable[Any], running: Dict[str, Any]) -> Tuple[Optional
         held = (beat and beat.get("pid") == slot.proc.pid and beat["rss_measure"] in RESIDENT
                 and beat.get("task_id") == tid and isinstance(row, dict)
                 and beat.get("phase_generation") == str(row.get("phase_generation") or ""))
-        residents.append(beat["rss_bytes"] if held else 0)
+        residents[id(slot.proc)] = beat["rss_bytes"] if held else 0
     if sizes:
         peak = any(report["rss_measure"] not in RESIDENT for report in sizes)
         return sum(report["rss_bytes"] for report in sizes) // len(sizes), LOADED[peak], residents
@@ -265,7 +268,8 @@ def admit(reading: Optional[Reading], counts: Dict[str, Any], slots: Iterable[An
     if reading is PROBE:
         return 1
     floor = int(acting == 0 and booting == 0)
-    starting = sum(1 for slot in slots if getattr(slot, "booting", False))
+    boots = {id(slot.proc) for slot in slots if getattr(slot, "booting", False)}
+    starting = len(boots)
     memory, residents, charge = reading.memory, None, None  # macOS: acting processes not sized loaded, their growth
     if memory is not None and memory.vm is not None:
         typical, basis, residents = loaded_load(slots, workers.RUNNING)
@@ -283,10 +287,18 @@ def admit(reading: Optional[Reading], counts: Dict[str, Any], slots: Iterable[An
     else:
         # A start is its worker once loaded and, while it loads, the job that reads its view: a new start is charged
         # both, and so is each acting process not yet sized loaded (its job may still be reading).
-        charge = sum(max(0, typical + job - size) for size in residents or ())
-        fits = max(0, memory.admission_room_bytes - charge) // (typical + job) - starting
+        size = typical + job
+        growth = {key: max(0, size - held) for key, held in (residents or {}).items()}
+        charge = sum(growth.values())
+        # Readiness or a loaded report does not replenish an earlier sample. A process moving
+        # from booting to unsized spends one reservation, a different boot spends another.
+        for key, cost in (growth | dict.fromkeys(boots, size)).items():
+            reading.reservations[key] = max(cost, reading.reservations.get(key, 0))
+        fits = (memory.admission_room_bytes - sum(reading.reservations.values())) // size
         starts, why = max(floor, fits), "memory_room" if fits > 0 else "memory_full"
     starts = starts if room is None else min(starts, room)
+    if reading.initial_starts is not None:
+        starts = min(starts, reading.initial_starts)
     _FACTS.clear()
     _FACTS.update({
         "read_at": reading.at, "status": "unknown" if memory is None else "measured",

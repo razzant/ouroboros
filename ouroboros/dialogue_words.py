@@ -177,12 +177,14 @@ class Field(NamedTuple):
 
     ``name``: ``text`` (the row's own message), ``question``, ``option <n>`` (1-based, the label and its
     detail when one is recorded), ``press`` (the option my human pressed, ``(<n>) <label>``), ``comment``
-    (the words my human typed on the card), ``pressed option`` (a separate late bubble's selected label),
+    (the words my human typed on the card), ``quoted part`` (the part of the card that answer quotes, in the
+    host's line), ``pressed option`` (a separate late bubble's selected label),
     ``closure`` (why a card closed unanswered) or ``receipt`` (a secret request's non-value record).
     ``speaker``: ``author`` (the row's own author), ``asker`` (the card's asking work, including the one named
     in a distinct late answer's bound receipt), ``owner`` (my human on the card),
     ``closer`` (the work that closed it) or ``host`` (including a host-written question and options).
-    ``words`` is False for a press: an act of choosing a recorded label, not another source to index.
+    ``words`` is False for a press, an act of choosing a recorded label, and for a quoted part, the card's own
+    words again: neither is another source to index.
     """
     name: str
     text: str
@@ -216,7 +218,7 @@ def _receipt(quiz: Mapping[str, Any]) -> str:
 
 
 def _card_fields(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> List[Field]:
-    from ouroboros.answer_facts import host_written_card
+    from ouroboros.answer_facts import host_written_card, quoted_part
     from ouroboros.quiz_input_facts import closing_words
 
     kind = row.get("type")
@@ -232,6 +234,8 @@ def _card_fields(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> List[Field]
             fields.append(Field("press", f"({index + 1}) {labels[index]}", "owner", words=False))
         if str(quiz.get("comment") or "").strip():
             fields.append(Field("comment", str(quiz["comment"]), "owner"))
+        if part := quoted_part(quiz):
+            fields.append(Field("quoted part", part, "host", words=False))
     elif kind == "quiz_closed" and str(quiz.get("closed_reason") or "").strip():
         said = closing_words(row)
         fields.append(Field("closure", str(quiz["closed_reason"]), "owner" if said else "closer" if said is None else "host"))

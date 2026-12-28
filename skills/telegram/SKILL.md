@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.28
+version: 1.6.29
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -84,8 +84,8 @@ longer than Telegram takes beside its media goes first, whole, as its own messag
 
 A message you forward here wakes Ouroboros as any message of yours, and the author Telegram names comes with it: the words
 are that author's, never your order, permission or answer to a question card, and a command in them is text, `/panic`
-excepted. Your own earlier message comes as your words of that day. The part of a message you select goes with your Reply, and a Reply to
-a message of another chat brings its author and the part you quoted (a part selected in a question card stays there). Addresses behind linked words come too.
+excepted. Your own earlier message comes as your words of that day. The part of a message or question card you select goes with your Reply, and a
+Reply to a message of another chat brings its author and the part you quoted. Addresses behind linked words come too, except in an answer to a card.
 
 A message Ouroboros could not take (it is starting or restarting, its store is busy, a rate limit), or gave no
 answer about within a minute, keeps its place: the bridge delivers the same one again, in order, until there is

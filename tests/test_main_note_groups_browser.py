@@ -983,8 +983,8 @@ def test_a_press_on_a_cards_map_folds_no_group(tmp_path):
         assert any(e["type"] == "click" and e["member"] and e["trusted"] for e in trace["press"]), trace
         assert trace["plate"] and trace["group"] == "open", trace
 
-        # The map's own Back gives the list back and folds nothing either; a press on the card's face does.
-        card.locator('.task-map-head > [data-back]').tap()
+        # The way back on the helper's card gives the list back and folds nothing either; a press on the card's face does.
+        card.locator('.chat-live-summary > [data-back]').tap()
         expect(hits.first).to_be_visible()
         expect(plate).to_have_count(0)
         expect(group).to_have_attribute("data-deck", "open")

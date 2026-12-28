@@ -13,6 +13,9 @@ from tests._usage_store_testing import ledger_rows, root as root
 from tests.test_route_interruptions import _ask, _live_wait
 
 
+_FORCED_EXIT = 1 if platform.IS_WINDOWS else -9
+
+
 class Observed(Exception):
     """End a synthetic stop before any further lifecycle work."""
 
@@ -52,6 +55,7 @@ def _send(root, monkeypatch, pid=202, *, task="child", birth=None, vision=True):
         else:
             dispatch()
     row = next(row for row in ledger_rows(root) if row["attempt_id"] == attempt.attempt_id)
+    assert (row["state"], row.get("local_answer_owner_pid")) == ("dispatched", pid)
     assert bool(row["local_answer_owner_proof"].get("vision_child")) == vision
     return attempt
 
@@ -64,10 +68,10 @@ def pool(root, monkeypatch):
     proc.join = lambda **_: None
     host.proc, host.meta = proc, meta
     host.targets, host.denied, host.asked = [202, proc.pid], set(), []
-    host.exitcode = -9
+    host.exitcode = _FORCED_EXIT
     monkeypatch.setattr(workers, "RUNNING", host.RUNNING)
     monkeypatch.setattr(workers, "PENDING", host.PENDING)
-    monkeypatch.setattr(platform, "IS_WINDOWS", False)
+    # Simulate the tree and signals, leaving real dispatch locks on the host OS.
     monkeypatch.setattr(platform, "_tree_kill_targets", lambda *_: (host.targets, set()))
     monkeypatch.setattr(platform, "process_start_time", _birth)
     monkeypatch.setattr(process_identity, "observe_process", lambda pid: (_birth(pid), True))
@@ -103,7 +107,10 @@ def _causes(root):
     return {r["attempt_id"]: r["interruption_cause"] for r in ledger_rows(root) if "interruption_cause" in r}
 
 
-@pytest.mark.parametrize("exitcode,delivered", [(-11, True), (-15, True), (0, True), (255, True), (-9, False)])
+@pytest.mark.parametrize("exitcode,delivered", [
+    (-11, True), (-15, True), (0, True), (255, True),
+    pytest.param(_FORCED_EXIT, False, id="-9-False"),  # keep the existing CI recheck ID on both hosts
+])
 def test_deadline_needs_its_own_signal_and_matching_exit(root, pool, exitcode, delivered):
     pool.meta.update(pool.main)
     pool.exitcode = exitcode
@@ -200,7 +207,7 @@ def test_only_the_owned_vision_send_is_interrupted(root, monkeypatch, pool, door
     reads = []
 
     def read(txn, where, params, *, index):
-        assert not queue._queue_lock._is_owned() and pool.proc.exitcode == -9
+        assert not queue._queue_lock._is_owned() and pool.proc.exitcode == _FORCED_EXIT
         plan = txn.conn.execute(f"EXPLAIN QUERY PLAN SELECT seq FROM attempts INDEXED BY {index} WHERE {where}", params)
         reads.append([r[3] for r in plan])
         return original(txn, where, params, index=index)

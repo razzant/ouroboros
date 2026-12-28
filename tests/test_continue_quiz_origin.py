@@ -1168,7 +1168,8 @@ def test_continue_keeps_an_ordinary_late_comment_started_without_source_selectio
     workers.RUNNING.pop(asker)
     write_task_result(tmp_path, asker, "completed", result="Legend choices ready.")
     reconcile_terminal(tmp_path, asker)
-    _answer(tmp_path, asker, qid, "late-legend-answer", option_index=0, comment=words)
+    _answer(tmp_path, asker, qid, "late-legend-answer", option_index=0, comment=words,
+            reply_excerpt={"text": "the table legend", "start_utf16": None})
 
     opened = []
     sup = _supervisor_ctx(tmp_path, workers)
@@ -1194,6 +1195,7 @@ def test_continue_keeps_an_ordinary_late_comment_started_without_source_selectio
     assert first["source"] == "initial_user" and first["content"] == words
     reply = first["reply_to"]
     assert reply["author"] == f"Ouroboros, task {asker}" and detail in reply["text"]
+    assert 'quotes this part of the card, as their client reports it: "the table legend")' in reply["text"]
     assert _start_task(turn, "Check the table legend", title="Check legend", workspace="none").startswith("Queued to start: separate task")
     [root] = workers.PENDING
     assert root["origin_message_ref"] == ref

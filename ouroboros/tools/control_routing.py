@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import presence_root_carrier, presence_root_relation
 from ouroboros.promotion_intent import refusal_words
 from ouroboros.tools.control_events import RETURN_PROMISE, _promotion_pool_disabled_from_snapshot, send_act
@@ -291,11 +292,19 @@ def _source_note(ctx: ToolContext, evt: Dict[str, Any], selected: str) -> str:
 
 
 def _inherited_project_scope(ctx: ToolContext) -> str:
-    """Only the caller's own room supplies a default for separate new work."""
-    from ouroboros.projects_registry import project_id_for_task
+    """The Project separate new work starts in when its start names none; ``""`` when the caller has none to give.
 
-    return str(project_id_for_task(canonical_data_root(ctx), str(getattr(ctx, "task_id", "") or ""), strict=True)
-               or getattr(ctx, "project_id", "") or "")
+    The nearest binding names it (the caller's own, its parent's or its root's), else the id the caller runs with, where
+    a Project has that id. An id that none has, taken from a folder or named through the task API, only scopes memory:
+    passed on, it would register a Project nobody asked for, with the folder of the new work. A bound Project that the
+    registry lost raises; one being deleted is left to admission."""
+    from ouroboros.project_admission import lineage_project, project_admission_view
+
+    root, metadata = canonical_data_root(ctx), getattr(ctx, "task_metadata", None)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    bound = lineage_project(root, [getattr(ctx, "task_id", ""), metadata.get("parent_task_id"), metadata.get("root_task_id")])
+    pid = bound or str(getattr(ctx, "project_id", "") or "")
+    return pid if pid and project_admission_view(root, pid, allow_unregistered=not bound)["project"] else ""
 
 
 def _attach_client_surface(ctx: ToolContext, evt: Dict[str, Any]) -> None:
@@ -515,18 +524,14 @@ def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: A
                 "filesystem-clean; use lowercase alphanumeric/_/-/. (<=64 chars)"
             )
         pid = sanitize_project_id(project_id)
-    elif display_name:
-        # Pin the same id for model choice and the durable intent, before source preparation.
+    else:
         try:
-            pid = named_project_view(canonical_data_root(ctx), display_name)["project_id"]
+            # Pin the id a name chooses for model choice and the durable intent, before source preparation. Without a
+            # name a private owner start begins in Main, never in the Presence room, any other in the caller's Project.
+            pid = (named_project_view(canonical_data_root(ctx), display_name)["project_id"] if display_name
+                   else "" if private else _inherited_project_scope(ctx))
         except (OSError, RuntimeError, ValueError) as exc:  # a busy store is a RuntimeError
             return "", "", f"⚠️ PROMOTE_REJECTED: project lookup failed ({type(exc).__name__}: {exc}). Nothing was scheduled."
-    elif private:
-        # A private owner start without a selection starts in Main, never in the Presence room.
-        pid = ""
-    else:
-        # The caller's own room supplies the default, never a sibling's origin.
-        pid = sanitize_project_id(_inherited_project_scope(ctx))
     target, wanted = pid, str(source or "").strip()
     if not pid and wanted:  # the source names the room its admission will register (``resolve_promote_source``)
         from ouroboros.project_sources import valid_git_url
@@ -660,6 +665,8 @@ def _start_task(
         current_chat_id = int(getattr(ctx, "current_chat_id", None) or 0)
     except (TypeError, ValueError):
         current_chat_id = 0
+    if current_chat_id == HIDDEN_CHAT_ID and getattr(ctx, "project_id", "") and not room_id:
+        current_chat_id = WEB_UI_CHAT_ID  # a hidden task with only a folder's id: Main reads its start, no messenger does
     requested_root = str(workspace_root or "").strip()
     workspace_sentinel = str(workspace or "").strip().lower()
     repo_root_note = ""
@@ -692,6 +699,8 @@ def _start_task(
                 " (workspace_root named the Ouroboros repository itself; an "
                 "ordinary task over it — no separate workspace)"
             )
+    elif not (room_id or workspace_sentinel) and getattr(ctx, "workspace_root", None):
+        repo_root_note = " (no folder was named: as from Main, it starts on Ouroboros's own repository, not in this work's folder)"
     tid = new_task_id()
     routing_token = uuid.uuid4().hex
     disabled_reason = _promotion_pool_disabled_from_snapshot(ctx)

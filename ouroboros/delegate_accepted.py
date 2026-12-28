@@ -370,6 +370,9 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
 
         grant_found(gateway, receipt["invocation_id"], held.run_id)
     if held is None or not (bound.durable or bound.adopted):
+        from ouroboros.delegate_unsent_start import keep_acceptance
+
+        keep_acceptance(drive_root, gateway, entry, located.outcome)
         return None, {**receipt, "action": "invocation_retained", "reason": "accepted_start_unbound"}
     if not bound.adopted:
         _mark_root_cost(drive_root, held)
@@ -389,18 +392,26 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
                   **({} if bound.durable else {"reason": "start_state_not_recorded"})}
 
 
+def _refuses_request(exc: Any) -> bool:
+    """Whether an engine's refusal is of this very request, for what it says or names, and so would be given again. One of
+    the caller or of the moment (401, 403, 408, 429 and any other), or one the engine calls retryable, is not."""
+    return exc.status_code in (400, 404, 409, 410, 413, 422) and (
+        (getattr(exc, "problem", None) or {}).get("retryable") is not True)
+
+
 def decide_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], read: Dict[str, Any],
-                     still: Optional[Callable[[], bool]] = None) -> Tuple[Any, Dict[str, Any]]:
+                     still: Optional[Callable[[], bool]] = None, **proof: Any) -> Tuple[Any, Dict[str, Any]]:
     """Have the engine decide an UNCLAIMED start its lookup (READ) left unknown, for a caller that proved nobody is left to
     send it (#5843): ``(custody, receipt)``, READ's own where nothing can be decided here.
 
     "Not found" is true only now: the request may still be on its way. So the claim that plain create never had is issued
     from its own body and key, which starts nothing, and settled at once. Refused, this store holds no work of the start
-    and refuses that request too, should it still arrive (it keeps a refusal for weeks). That closes the start, and nobody
-    here sends it again; its cost stays unknown, for the store may have forgotten a run that ended. Accepted after all, the
-    claim names the run. The controls, and STILL, the caller's own proof, are asked right before the decision, which cannot
-    be taken back. Only the store the start was recorded for can say so, and only of a thread's turn or a run in a scope of
-    its own: a registered folder is looked up by its path, which another project may have taken since.
+    and refuses that request too, should it still arrive while the refusal is kept (30 days unless configured). That closes
+    the start, and nobody here sends it again; its cost stays unknown, for the store may have forgotten a run that ended.
+    Accepted after all, the claim names the run. The controls, and STILL, the caller's own proof, are asked before the claim
+    and again right before the decision, which cannot be taken back; PROOF, the facts of it, goes on the closing row. Only
+    the store the start was recorded for can say so, and only of a thread's turn or a run in a scope of its own: a registered
+    folder is looked up by its path, which another project may have taken since.
 
     A request over ``ENGINE_POST_BODY_BYTES`` that the engine refuses to read was never accepted: each release has had that
     one bound, for a create and a lookup alike. Neither rule holds for a remote engine, which was sent a staged copy, not
@@ -421,25 +432,35 @@ def decide_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], read
     if (read["reason"] != "accepted_start_not_found" or not store or read.get("store_id") != store
             or not (thread or scope.get("kind") != "project" or scope.get("ephemeral") is True) or not wire.served(gateway)):
         return None, read
-    key = str(record["invocation_id"])
+    key, held = str(record["invocation_id"]), (None, {**read, "reason": "engine_claim_control_held"})
+
+    def permitted() -> bool:
+        return claims._may_seal(drive_root, record, None) and (still is None or still())
+
+    if not permitted():
+        return held
     try:
         issued = wire.issue(gateway, wire.TURN if thread else wire.RUN, thread or None, body, key)
     except ClaudexorUnavailable as exc:
         return None, {**read, "lookup_detail": f"{exc.code}: {exc}"[:500],
-                      "reason": "engine_claim_issue_refused" if 400 <= exc.status_code < 500 else "engine_claim_unsettled"}
+                      "reason": "engine_claim_issue_refused" if _refuses_request(exc) else "engine_claim_unsettled"}
     claim = {name: issued[name] for name in claims._TUPLE}
-    if not claims._may_seal(drive_root, record, None) or (still is not None and not still()):
-        return None, {**read, "reason": "engine_claim_control_held"}
+    if not permitted():
+        return held
     decision = claims._decided(gateway, claim, key) if claim["store_id"] == store else None
     receipt = {**claim, **(decision or {})}
     if receipt.get("status") in claims._CLOSED:
         return None, close_unclaimed(drive_root, gateway, record, f"engine_claim_{receipt['status']}", receipt,
-                                     basis="a claim issued for this start after the engine did not know it")
+                                     basis="a claim issued for this start after the engine did not know it", **proof)
     if receipt.get("status") in claims._NO_HANDLE:
         return None, {**read, "reason": "accepted_start_unbound", "claim_resolution": claims.resolution(receipt)}
-    if receipt.get("status") == "accepted" and (looked := claims._looked(gateway, claim, decision)).bindable:
+    if receipt.get("status") != "accepted":
+        return None, {**read, "reason": "engine_claim_unsettled"}
+    if (looked := claims._looked(gateway, claim, decision)).bindable:
         return recover(drive_root, gateway, record, located=looked)
-    return None, {**read, "reason": "engine_claim_unsettled"}
+    # The store took the start, and such a handle binds nothing: the caller is told of that acceptance alone.
+    return None, {**read, "reason": "engine_claim_malformed_handle", "lookup_detail": looked.detail,
+                  "claim_resolution": {"status": "accepted", "decided_at": receipt["decided_at"], "cost_kind": "unknown"}}
 
 
 def close_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], reason: str, receipt: Optional[Dict[str, Any]] = None,
