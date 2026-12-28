@@ -1025,7 +1025,7 @@ _LAUNCHER_FIRST_IMPORTED = pytest.StashKey()  # this test imported launcher firs
 @pytest.fixture(autouse=True)
 def _isolate_restart_generation(monkeypatch, request):
     """Panic and parent observation belong to one process generation, not later tests;
-    so do a returning stop's named queue, the launch/schedule process memory, the WAL checkpoint
+    so do a returning stop's named queue, cancellation fences, launch/schedule memory, the WAL checkpoint
     looks' memory, a launcher's Quit, the server generation a launcher start published (#5189)
     and the boot's one reading of its serving checkout (unread: not in place)."""
     from ouroboros import (
@@ -1038,7 +1038,7 @@ def _isolate_restart_generation(monkeypatch, request):
         server_control,
         store_checkpoint,
     )
-    from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, worker_assignment
+    from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, task_lifecycle, worker_assignment
 
     monkeypatch.setattr(server_control, "_restart_successors", [])
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
@@ -1062,6 +1062,9 @@ def _isolate_restart_generation(monkeypatch, request):
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
     monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's
     monkeypatch.setattr(queue, "WITHDRAWING", {})
+    # Even an unrelated fence makes the dispatcher index the queue for child ancestry.
+    monkeypatch.setattr(task_lifecycle, "CANCELLED_ROOT_FENCES", {})
+    monkeypatch.setattr(task_lifecycle, "_ACTIVE_CASCADE_FENCES", {})
     monkeypatch.setattr(schedule_occurrence, "_DEFERRED", {})
     monkeypatch.setattr(worker_assignment, "_COMMITTED_UNSENT", {})
     monkeypatch.setattr(dispatch_choice, "_ADMITTED", {})
