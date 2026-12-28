@@ -160,10 +160,11 @@ def test_a_newcomer_sends_what_the_seven_steps_sent_and_a_month(subscription_ui,
                             if "codex" in json.dumps(item)]
     else:
         catalog.update(items=[], model_sources=[])
-    ui["fixture"]["status"]["profiles"]["profiles"] = [
+    ui["fixture"]["status"]["profiles"].update(profiles=[
         {"profile": {"profile_id": f"{family}-default", "harness_id": family, "enabled": True, "credential_kind": "config_dir_login"},
          "status": {"verification": "passed", "verification_source": "vendor", "availability": "available"},
-         "identity": {"label": f"{family} account"}} for family in families]
+         "identity": {"label": f"{family} account"}} for family in families],
+        accountPools=[{"harness_id": family, "next_up": {"kind": "profile", "profileId": f"{family}-default"}} for family in families])
     snapshot = {**copy.deepcopy(home.LIVE_SNAPSHOT), "profiles": home._routed(*families),
                 "harnesses": [row for row in home.LIVE_SNAPSHOT["harnesses"] if row["id"] in families]}
     monkeypatch.setattr(home, "LIVE_SNAPSHOT", snapshot)
