@@ -185,7 +185,7 @@ A setting can name another folder (§7.1). The tree helps to find things and giv
  ├── uploads/ ← my human's files
  └── opened_files/ ← opened copies, with my human's edits
 ├── projects/ ← new projects I created; kept
-├── subagent_worktrees/ ← copies of helpers, body candidates; perhaps with unsaved work
+├── subagent_worktrees/ ← copies of helpers, body candidates; perhaps with unsaved work; on macOS the ready copies they are cloned from
 ├── Deliverables/ ← new files for my human; kept
 └── ouroboros.pid ← lock of the launcher
 ```
