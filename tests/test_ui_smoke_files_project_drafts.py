@@ -1432,7 +1432,7 @@ def test_files_opens_on_the_folders_own_entries_with_its_hidden_ones_after_them(
 
 
 # The filter's row: whether Hidden files wrapped under the filter, the field's height against the touch minimum, the
-# switch's reach (its input) against the filter's box, a point just inside the filter's bottom edge above the switch,
+# switch's reach (its input) against the filter's box, a point just inside the straight part of the filter's bottom edge,
 # the words' centre, the switch's state, and whether the filter's example fits its field whole (measured in its font).
 TOOLBAR_REACH = """() => {
     const filter = document.querySelector('#files-search'), input = document.querySelector('#files-hidden');
@@ -1443,7 +1443,7 @@ TOOLBAR_REACH = """() => {
     return {coarse: matchMedia('(pointer: coarse)').matches, wrapped: l.top >= f.bottom, field: l.height,
             whole: pen.measureText(filter.placeholder).width <= filter.clientWidth,
             minimum: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')),
-            reachTop: r.top, filterBottom: f.bottom, filterEdge: [r.left + r.width / 2, f.bottom - 2],
+            reachTop: r.top, filterBottom: f.bottom, filterEdge: [Math.max(r.left + r.width / 2, f.left + f.height / 2), f.bottom - 2],
             words: [words.left + words.width / 2, words.top + words.height / 2], on: input.checked,
             focus: document.activeElement?.id || null};
 }"""
@@ -1542,7 +1542,7 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     """Files on a phone (owner decision 27.11.2026, #4371 item 3: two rows above the list instead of three): + File,
     + Folder and Refresh stand in the header's row beside the name Files with the Hidden files switch after them, the
     location and the filter share the band under it, and the first folder starts right under those two rows. Where the
-    row's controls do not fit it scrolls sideways (the owner's accepted cost), so Paste (a copy waiting), Refresh and the
+    row's controls do not fit (360 px, beside the window's ×) it scrolls sideways (the owner's accepted cost), so Paste (a copy waiting), Refresh and the
     switch are each reached in it and take a press there; a turned phone keeps the filter's node, words and focus;
     Telegram's fullscreen row keeps its own placement; a file shown alone has no filter over it."""
     ui, engine = files_ui, files_ui["engine"]
@@ -1554,6 +1554,10 @@ def test_files_on_a_phone_stands_two_rows_above_its_list(files_ui):
     page.wait_for_selector("#page-files.active .files-entry")
     page.wait_for_function("() => parseFloat(document.querySelector('#page-files').style.getPropertyValue('--files-band-h')) > 0")
     page.evaluate("() => { window.__filter = document.querySelector('#files-search'); }")
+    page.evaluate(FRAMES)
+    seen = page.evaluate(PHONE_ROWS)
+    assert not seen["scrolls"] and seen["fade"] == [], ("the whole row stands beside the window's × at 390 px", seen)
+    page.set_viewport_size({"width": 360, "height": 844})
     page.evaluate(FRAMES)
     seen = page.evaluate(PHONE_ROWS)
     print(f"PHONE_ROWS {engine} open {json.dumps(seen)}")
