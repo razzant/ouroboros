@@ -769,8 +769,8 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             month = body.accounting?.month || null;
             if (month) lastMonth = month;
             unresolved = optionalFiniteNumber(body.accounting?.unresolved_upper_bound_usd) || 0;
+            const day = mind?.dailyUsd, sum = month?.limit_usd ?? null;
             mind = normalizeConsciousness(body.bg_consciousness_state || {}, { enabled: body.bg_consciousness_enabled });
-            const sum = month?.limit_usd ?? null;
             // A sum set, raised or removed, in this window or another: its row and the server's note of how the limits count,
             // the totals and the held wake's sentence are read again. The total budget never leads with money read before it ruled.
             const readFor = monthlySum === undefined ? savedSum() : monthlySum;
@@ -778,7 +778,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             if (readFor !== undefined && sum !== readFor) {
                 if (sum === null) allTime = { state: 'loading' };
                 loadLimits(); loadCosts(); loadAllowance();
-            }
+            } else if (savedDaily() !== null && mind.dailyUsd !== day && mind.dailyUsd !== savedDaily()) loadLimits();  // the day's sum moved elsewhere
         }
         if (livePageShown('costs')) paintMonth();
     }
@@ -827,7 +827,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             await readSettings({ signal: read.signal });  // an accepted read paints the rows and the notes; an ended or overtaken read rejects
             limitsOwed = false;
         } catch { limitsOwed = true; }  // the rows keep the last values they read
-        if (read.current()) limits.paint();
+        if (read.current()) { limits.paint(); calendar.paint(); }
         read.end();
     }
 

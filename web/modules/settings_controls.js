@@ -9,6 +9,7 @@ import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitiv
 import { installedPackage, removalWords } from './settings_policy.js';
 import { fmt, tx } from './i18n.js';
 import { failureSentence } from './harness_presentation.js';
+import { formatLimitUsd } from './storage_format.js';
 
 /** Read the complete custom-key draft, including blank and removed rows. No paint. */
 export function readCustomSecretDraft(root) {
@@ -266,6 +267,8 @@ export function keyInDoubt(id) {
 export const keyUnread = (id) => ROW_STATES.get(id)?.outcome?.code === 'settings_unread';
 /** Whether `text` is what the row's write that is landing now sent: its event (`ouro:settings-updated`) carries no value. */
 export const landedText = (id, text) => ROW_STATES.get(id)?.job?.value === text;
+/** No settings were ever read and the last read of them failed: the rows cannot be used until one lands. */
+export const settingsFailed = () => readFailed && !lastSettings;
 /** Keep a failed confirmation read actionable even when a previous document still supplies the visible settings. */
 export const settingsReadMessage = (needsRead = false, pendingWrite = false) => {
     if (readFailed && (!lastSettings || needsRead || pendingWrite)) return 'Could not be read';
@@ -826,6 +829,7 @@ async function drain(state, first) {
         let outcome;
         try { outcome = job.local || await writeOnce(state, job); }
         catch (error) { outcome = refusal(row, failureSentence(error)); }  // e.g. a codec refused before the request
+        if (outcome.state === 'unknown') outcome.sent = job.value;
         const saved = landed(outcome);
         if ((saved && !outcome.observed) || (row.launchOrigin && outcome.state === 'unchanged')) {
             if (row.writeProjection) {
@@ -1057,7 +1061,11 @@ export function outcomeLine(row, outcome) {
     const say = (text, tone, more = {}) => ({ text, tone, undo: false, note: '', details: '', ...more });
     if (outcome.removed) return say(outcome.lost ? 'No value is saved · the reply was lost' : 'No value is saved', 'warn', { note: outcome.message });
     if (outcome.state === 'refused') return say(fmt('Not saved. {message}', { message: outcome.message }), 'danger', { details: outcome.details || '' });
-    if (outcome.state === 'unknown') return say('Not confirmed yet', 'warn');
+    if (outcome.state === 'unknown') {
+        // A sum said in the text (`blankKeeps`) has no field on screen that shows what was sent: the line names it.
+        const sent = row.control?.blankKeeps && Number.isFinite(outcome.sent) ? formatLimitUsd(outcome.sent, outcome.sent, 'limit') : '';
+        return say(sent ? fmt('{amount} is not confirmed yet', { amount: sent }) : 'Not confirmed yet', 'warn');
+    }
     if (outcome.state === 'observed') return say('Current choice confirmed. The Save reply was lost.', 'neutral');
     if (outcome.state === 'changed_elsewhere') return say(outcome.code === 'settings_undo_unavailable' ? outcome.message
         : 'Changed on another device. This is the current value.', 'warn');

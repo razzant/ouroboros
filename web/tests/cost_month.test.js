@@ -2,10 +2,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { dayRows, mindRow, monthDays, monthLead, mountCostMonth, roundedParts } from '../modules/cost_month.js';
-import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
+import { dayRows, mindRow, monthDays, monthLead, roundedParts } from '../modules/cost_month.js';
 import { homeAnswers } from '../modules/settings_home.js';
-import { setup } from './dashboard_dom_fixture.js';
 import { MIND, MONTH, costsPage, december, plain, response, settle } from './helpers/costs_page.js';
 import { inZone } from './helpers/time_zone.js';
 
@@ -425,16 +423,57 @@ test('the calendar\'s sentences go through the page\'s dictionary: a language ch
     }
 });
 
-test('a number is not to be pressed before the settings say it', async (t) => {
-    inZone(t, 'Europe/Moscow');
-    forgetSettingRows();
-    const env = setup(t), host = env.document.createElement('div');
-    env.routes.set('/api/settings', response({ [MONTH]: 40000, [MIND]: 300, _meta: {} }));
-    const page = mountCostMonth(host, { read: async () => null });
-    const number = host.querySelector('[data-costs-number]');
-    assert.deepEqual([number.textContent, number.disabled], ['—', true]);
-    await readSettings();
-    page.paintLimits();
-    assert.deepEqual([number.textContent, number.disabled], ['$40,000', false]);
-    page.destroy();
+test('the number beside the balance is the limit that balance was reckoned with, whatever was typed: while a save is out, after a lost answer', async (t) => {
+    const page = await costsPage(t), pair = () => [page.text('[data-costs-figure]'), page.now(MONTH).textContent];
+    let answer;
+    page.server.answer = (body, save) => new Promise((resolve) => { answer = () => resolve(response({ status: 'saved', changes: save(body) })); });
+    await page.type(MONTH, '30000');
+    await page.leaveField(MONTH);
+    assert.deepEqual([page.now(MONTH).hidden, ...pair(), page.said(MONTH)], [false, '$12,200', '$40,000', ''], 'the save is out');
+    answer();
+    await settle();
+    assert.deepEqual([...pair(), page.said(MONTH)], ['$2,200', '$30,000', 'Saved · was 40000 · Undo']);
+    page.server.answer = () => { throw new TypeError('Failed to fetch'); };
+    await page.type(MONTH, '50000');
+    await page.leaveField(MONTH);
+    assert.deepEqual([...pair(), page.said(MONTH)], ['$2,200', '$30,000', '$50,000 is not confirmed yet']);
+    await page.poll();
+    assert.deepEqual(pair(), ['$2,200', '$30,000']);
+    await page.press(page.now(MONTH));
+    assert.equal(page.field(MONTH).value, '50000', 'the text waits in its editor');
+    // The day's number, by the same word as what it has spent and what it has left.
+    const day = () => [page.text('[data-costs-mind]'), page.now(MIND).textContent, page.text('[data-costs-mind-share]')];
+    const before = day();
+    await page.type(MIND, '500');
+    await page.leaveField(MIND);
+    assert.deepEqual([...day(), page.said(MIND)], [...before, '$500 is not confirmed yet']);
+    assert.deepEqual(before, ['Awake, $177 left now', '$300', 'At most $9,300 of the $30,000 in a full month']);
+});
+
+test('settings that could not be read leave the known limits in the text, not to be pressed, and Try again beside the reason', async (t) => {
+    const page = await costsPage(t, { down: new Set(['settings']) });
+    const numbers = () => [MONTH, MIND].map((key) => [page.now(key).textContent, page.now(key).disabled]);
+    assert.deepEqual(numbers(), [['$40,000', true], ['$300', true]]);
+    assert.deepEqual([page.text('[data-costs-status]'), page.at('[data-costs-again]').hidden], ['Settings could not be read.', false]);
+    page.server.down.clear();
+    const asked = page.asked().length;
+    await page.press(page.at('[data-costs-again]'));
+    assert.deepEqual([numbers(), page.at('.costs-month-status').hidden, page.asked().length], [[['$40,000', false], ['$300', false]], true, asked]);
+});
+
+test('beside the month to come no number is to be pressed: what would change is today', async (t) => {
+    const page = await costsPage(t);
+    await page.press(page.turns[1]);
+    assert.deepEqual([page.now(MIND).textContent, page.now(MIND).disabled, page.now(MONTH).disabled], ['$300', true, true]);
+    assert.deepEqual(['[data-costs-mind]', '[data-costs-mind-spent]', '[data-costs-mind-share]'].map(page.text), ['', '', 'At most $9,300 of the $40,000 in a full month']);
+    await page.press(page.turns[0]);
+    assert.deepEqual([page.now(MIND).disabled, page.text('[data-costs-mind-spent]')], [false, '$123 of']);
+});
+
+test('a day\'s sum another window set is in the field too, before anything is typed over it', async (t) => {
+    const page = await costsPage(t);
+    page.server.other({ [MIND]: 120 });
+    await page.poll();
+    await page.press(page.now(MIND));
+    assert.deepEqual([page.now(MIND).textContent, page.field(MIND).value, page.text('[data-costs-mind]')], ['$120', '120', 'Resting: its 24 hours are spent']);
 });
