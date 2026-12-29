@@ -205,7 +205,6 @@ def _names(ctx: Any, root: Any, read: Dict[str, Any]) -> Tuple[str, ...]:
     bound to changes."""
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
     from ouroboros.mark_anchors import _room_key
-    from ouroboros.memory_inventory import membership_facts
     from ouroboros.memory_view import view_role, view_room_id
     from ouroboros.memory_view_events import carried_names, situation_names
 
@@ -217,8 +216,7 @@ def _names(ctx: Any, root: Any, read: Dict[str, Any]) -> Tuple[str, ...]:
     if role in DELEGATED_FOCUS_ROLES:
         names = tuple(carried_names(task) or ())
     else:
-        room = view_room_id(task, ctx, root, project_chat_ids=membership_facts(root).project_chat_ids,
-                            presence=role == "presence")
+        room = view_room_id(task, ctx, root, presence=role == "presence")
         names = situation_names(task, room)
     read.update(names_key=key, names=names)
     return names

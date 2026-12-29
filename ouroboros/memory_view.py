@@ -62,6 +62,7 @@ from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
 log = logging.getLogger(__name__)
 
 MAIN_ROOM = str(WEB_UI_CHAT_ID)
+_READ_RESERVATIONS = object()
 ROLES = ("integrator", "consciousness", "presence", "child", "nanny")
 MARKS = ("all", "room_and_global", "none")
 LEGACY_FILE = "memory/dialogue_blocks.json"
@@ -196,16 +197,17 @@ def _task_ctx(task: Mapping[str, Any]) -> SimpleNamespace:
                            current_chat_id=task.get("chat_id"))
 
 
-def view_room_id(task: Mapping[str, Any], ctx: Any, drive_root: Any, *, project_chat_ids: Any,
+def view_room_id(task: Mapping[str, Any], ctx: Any, drive_root: Any, *, project_chat_ids: Any = _READ_RESERVATIONS,
                  presence: bool = False) -> str:
-    """The task's own room (``own_room_chat``): the internal Project it lives in, then a Presence
-    focus's own conversation, then any other own room; a helper reads the room its carried names name.
+    """A helper reads its carried room. Otherwise the task's own Project (``own_room_chat``) takes
+    precedence over a focus carried by value. Outside Projects, Presence keeps its conversation
+    or its own chat. Other tasks read Main, even with a hidden, external or missing address.
 
-    A result outside the Projects and Main, or none (the hidden partition, another
-    transport chat, a task without a chat), is Main, as the old focused view was; a
-    Presence turn keeps its own conversation. Work a focus started carries that focus by
-    value, and its Project is still its room: the stored focus never outranks it.
+    Explicit reservations, even None or empty, are the caller's answer.
     """
+    if project_chat_ids is _READ_RESERVATIONS:
+        project_chat_ids = memory_view_events.view_project_chat_ids(drive_root)
+
     from ouroboros.dialogue_evidence import own_room_chat  # D03->D06 is lazy-only
 
     if (carried := memory_view_events.carried_room(task)) is not None:
@@ -214,8 +216,7 @@ def view_room_id(task: Mapping[str, Any], ctx: Any, drive_root: Any, *, project_
         own = own_room_chat(ctx if ctx is not None else _task_ctx(task), drive_root)
     except (TypeError, ValueError, OSError):
         own = None
-    projects = set(project_chat_ids or ())
-    if own is not None and int(own) in projects:
+    if own is not None and int(own) in (project_chat_ids or ()):
         return str(own)
     focus = _mapping(_mapping(task.get("metadata")).get("focus") or task.get("focus"))
     if presence and focus.get("room_chat_id") is not None:
@@ -245,9 +246,7 @@ def view_spec_for_task(task: Mapping[str, Any], drive_root: Any, *, ctx: Any = N
             spec = dataclasses.replace(spec, **dict(explicit))
     if spec.room_id is not None:
         return dataclasses.replace(spec, room_id=str(spec.room_id))
-    projects = memory_inventory.membership_facts(drive_root).project_chat_ids
-    return dataclasses.replace(spec, room_id=view_room_id(task, ctx, drive_root, project_chat_ids=projects,
-                                                          presence=spec.role == "presence"))
+    return dataclasses.replace(spec, room_id=view_room_id(task, ctx, drive_root, presence=spec.role == "presence"))
 
 
 # --- the captured facts ----------------------------------------------------------------------------
@@ -923,7 +922,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         from ouroboros.projects_registry import list_projects
 
         with conversations.named_in(lost, "project_registry"):  # it makes no readable room history unavailable
-            projects = list_projects(root, strict=True, oldest_first=True)
+            projects = list_projects(root, strict=True, oldest_first=True, dialogue_facts=False)
         by_room = memory_inventory.open_rows_by_room(root, gaps=gaps, quiet=quiet, sealed=sealed, ordered_seals=ordered_seals,
                                                       sealed_rooms=memory_inventory.conversation_seal_rooms(notes, projects))
     elif spec.room_id is not None:  # the room's facts are counted from its open rows, its lanes drawn or not

@@ -1505,8 +1505,8 @@ class RoomLabelResolver:
         wanted = set()
         for value in chat_ids:
             chat_id, _unresolved = self._chat_id({"chat_id": value})
-            if chat_id is not None and chat_id not in self._named and chat_id not in self._inbound and chat_id not in (
-                    HIDDEN_CHAT_ID, WEB_UI_CHAT_ID) and chat_id not in self.project_chat_ids:
+            if (chat_id not in (None, HIDDEN_CHAT_ID, WEB_UI_CHAT_ID) and chat_id not in self._named
+                    and chat_id not in self._inbound and chat_id not in self._by_chat and chat_id not in self._ambiguous):
                 wanted.add(chat_id)
         if not wanted or self._root is None:
             return
