@@ -154,6 +154,6 @@ Code: `memory_forms.py` (the stages and, in `by_turns`, the sharing), `memory_vi
 
 When a start shows a shorter form or runs in a lower mode than my human chose, a note under the heading `### Physical floor` ends my memory. It counts the shorter forms by what stands in their place: a telling of mine, a fact of the host, or an emergency form. For Low it also names the part of the start that is the cause, if this was measured.
 
-`compact_context(inspect=true)` tells what holds the space: my memory by room and, in each room, what I have not told by the day it began. It is measured at my shortest tellings and not as I see it now, and says what is there, not what a telling would free. The first facts row of a start names the three heaviest rooms and, for the first, its three heaviest days.
+`compact_context(inspect=true)` tells what holds the space: my memory by room and, for this room, the rows and works that no telling holds, by the day each began. It is measured at my shortest tellings and not as I see it now, and says what is there, not what a telling would free. The first facts row of such a start names the three heaviest rooms and, if this room is one of them, its three heaviest days.
 
 Code: `memory_floor.py` (the note), `memory_form_facts.py`, `context_view_facts.py` (the ledger).
