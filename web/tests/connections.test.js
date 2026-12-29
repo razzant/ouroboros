@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { normalizePlacesResponse } from '../modules/consciousness_api.js';
-import { breakLines, findConnections, rowOf, rowWords, serviceNamed, serviceRows, servicesDeclared, skillCounts, stateWords, statusPairs } from '../modules/connections.js';
+import { breakLines, findConnections, needsOwner, rowOf, rowWords, serviceNamed, serviceRows, servicesDeclared, skillCounts, stateWords, statusPairs } from '../modules/connections.js';
 import { seenOf } from '../modules/mcp_mend.js';
 
 const skill = (name, more = {}) => ({ name, title: more.title ?? name, enabled: true, permissions: [], connects: [], mcp_servers: [], ...more });
@@ -263,7 +263,7 @@ test('one quiet cause of all the chats, and the skill that needs the owner, are 
     assert.equal(stateWords(serviceRows({ ...facts, status: status(listed('slack')) })[0]), 'Talks in 2 chats · The allowance is spent');
     assert.equal(stateWords(serviceRows({ ...facts, status: status(stopped('slack')) })[0]), 'On · The allowance is spent', 'also where a server stopped');
     const needs = serviceRows({ ...facts, status: status(listed('slack')), look: () => ({ needs: true }) })[0];
-    assert.deepEqual([stateWords(needs), rowWords(needs)], ['On · The allowance is spent · Team bot needs you', { text: 'Needs you', owner: true }]);
+    assert.deepEqual([stateWords(needs), needsOwner(needs).title, rowWords(needs)], ['On · The allowance is spent', 'Team bot', { text: 'Needs you', owner: true }]);
 });
 
 test('the warning of the owner\'s own bot is a row\'s word where a chat goes through it, and none of its business while it only could be', () => {

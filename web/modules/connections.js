@@ -194,8 +194,7 @@ export function quietWords(row) {
 }
 
 /** What a service does now, for the head of its page: that it is off or partly off, where it talks, or the fact its row says;
- *  then why all of its chats are quiet, and the first of its skills that needs the owner. What stopped stands in lines of its
- *  own there. */
+ *  then why all of its chats are quiet. What stopped stands in lines of its own there. */
 export function stateWords(row) {
     if (!row.on) return tx('Switched off');
     const does = () => {
@@ -206,10 +205,9 @@ export function stateWords(row) {
         if (!unpaused(row).length || text !== chatsLabel(row)) return text || tx('On');
         return fmt(talks(row) ? 'Talks in {chats}' : 'Works in {chats}', { chats: text });
     };
-    const needing = needsOwner(row);
-    return [does(), quietWords(row), needing && fmt('{name} needs you', { name: needing.title })].filter(Boolean).join(' · ');
+    return [does(), quietWords(row)].filter(Boolean).join(' · ');
 }
-/** The first skill of a service that waits for the owner: its card says what for. */
+/** The first skill of a service that waits for the owner, for the same head: its card says what for. */
 export const needsOwner = (row) => row.moves.find(({ kind }) => kind === 'needs')?.part;
 
 const WAITS = { stopped: 'Stopped', ended: 'Sign-in ended', access: 'Needs more access', needs: 'Needs you', first: 'Needs sign-in' };

@@ -97,7 +97,8 @@ function leadHtml(row, turning) {
     const on = row.on, busy = row.parts.some((part) => part.busy), can = partsToTurn(row.parts.map((part) => ({ ...part, busy: '' })), !on).length > 0;
     const needing = on && needsOwner(row);
     return `<div class="settings-page-lead connection-lead" data-row-key="lead"><div data-row-key="glyph">${serviceGlyph(row.icon)}</div>`
-        + `<p class="connection-lead-words" data-row-key="words"${needing ? ' data-owner' : ''} data-i18n-fmt="connections.lead">${escapeHtml(stateWords(row))}</p>`
+        + `<p class="connection-lead-words" data-row-key="words" data-i18n-fmt="connections.lead">${escapeHtml(stateWords(row))}${
+            needing ? ` · <span data-owner>${escapeHtml(fmt('{name} needs you', { name: needing.title }))}</span>` : ''}</p>`
         + `${needing ? pillHtml('needs', `data-skill="${escapeHtml(needing.name)}"`, tx('Open'), fmt('Open {name}', { name: needing.title })) : ''}`
         + `${row.connect?.act === 'place' ? pillHtml('connect', 'data-service-connect', tr('places.choose.where', 'Choose where')) : ''}${can ? pillHtml('switch', `data-service-switch="${on ? 'off' : 'on'}"`, tx(on ? 'Switch off' : 'Switch on'), fmt(on ? 'Switch off {name}' : 'Switch on {name}', { name: row.name }), turning?.running || busy) : ''}</div>`;
 }
