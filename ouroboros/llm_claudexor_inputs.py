@@ -123,6 +123,21 @@ def request_route(payload: dict, target: dict) -> InputRoute:
     return InputRoute(str(target.get("connection") or ""), str(payload["source"]), str(payload["model"]), pin)
 
 
+def repair_admitted_account(target: dict, parameters: dict) -> dict:
+    """Keep the first send's admitted inline-input account on a Standard tier repair unless explicitly excluded."""
+    binding = target.get(INPUT_BINDING_KEY)
+    if not isinstance(binding, ModelInputBinding):
+        return parameters
+    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
+    from ouroboros.route_choice import ROUTE_MOVED_WAKE
+    role = str(parameters.get("model_role") or "")
+    if (waiter := current_model_wait()) is not None and (ctx := getattr(waiter, "tool_context", None)) is not None:
+        from ouroboros.compatible_profiles import carried_ignored_slot, pin_is_excluded
+        if pin_is_excluded(role, (str(target.get("usage_model") or ""), False), binding.route.account, carried_ignored_slot(ctx, role)):
+            raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
+    return {**parameters, "model_account_override": binding.route.account}
+
+
 def request_account(target: dict, messages: list, parameters: dict, *, work=None) -> dict:
     """Use the policy that admitted these originals, and keep it in the call's ``parameters``: a repair then prepares
     and seals its next request for that pin or Auto, even when the originals did not survive into it. Ordinary sends
@@ -138,13 +153,22 @@ def request_account(target: dict, messages: list, parameters: dict, *, work=None
 
     binding, orig = target.get(INPUT_BINDING_KEY), parameters.get("model_account_override")
     if isinstance(binding, ModelInputBinding):
-        if orig is None and current_model_wait() is None:
+        role = str(parameters.get("model_role") or "")
+        waiter = current_model_wait()
+        if orig is None and waiter is None:
+            parameters["model_account_override"] = binding.route.account
+            return send_account(target, messages, parameters, work=work, consume=not parameters.get("prospective"))[0]
+        if parameters.get("_processing_submission") == "standard":
+            if waiter is not None and (ctx := getattr(waiter, "tool_context", None)) is not None:
+                from ouroboros.compatible_profiles import carried_ignored_slot, pin_is_excluded
+                if pin_is_excluded(role, (str(target.get("usage_model") or ""), False), binding.route.account, carried_ignored_slot(ctx, role)):
+                    raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
             parameters["model_account_override"] = binding.route.account
             return send_account(target, messages, parameters, work=work, consume=not parameters.get("prospective"))[0]
         account = send_account(target, messages, parameters, work=work, consume=not parameters.get("prospective"))[0]
         resolved = str(account.get("profileId") or "") if account.get("mode") == "pin" else ""
         if resolved != binding.route.account:
-            raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=str(parameters.get("model_role") or ""))
+            raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role)
         return account
     return send_account(target, messages, parameters, work=work, consume=not parameters.get("prospective"))[0]
 
@@ -762,10 +786,10 @@ def round_rebind_account_kwargs(ctx: Any, plan: Any, model: str, use_local: bool
             if _same_route_dest(hd[1], route) and not pin_is_excluded(r_hd, route, hd[2], carried_ignored_slot(ctx, r_hd, reconcile=False)) and not _pin_retry_after_held(ctx, route, hd[2]): pin = hd[2]
         return {"model_role": role, "model_route": {}, "credential_profile_id": pin} if role else {"model_role": switched, "credential_profile_id": pin}
     if (model, use_local) != previous or ctx is None or plan is None or use_local: return None
-    from ouroboros.compatible_profiles import (_effective_followed_role, _has_unsettled_wait, _plan_pin_matches, _same_route_dest, adopted_fallback_pin,
+    from ouroboros.compatible_profiles import (_effective_followed_role, _has_unsettled_wait, _plan_pin_bound, _plan_pin_matches, _same_route_dest, adopted_fallback_pin,
                                                is_adopted_fallback, live_slot_unusable, standing_carried_pin)
     from ouroboros.provider_models import provider_for_model
-    if (not hasattr(plan, "account_pin") or plan.account_pin is None
+    if (not hasattr(plan, "account_pin") or plan.account_pin is None or not _plan_pin_bound(plan)
             or (getattr(plan, "model", "") and not _same_route_dest((plan.model, False), route))
             or (str(getattr(plan, "provider", "") or "") != "claudexor" and (getattr(plan, "provider", "") or provider_for_model(route[0], use_local=False) != "claudexor"))):
         return None

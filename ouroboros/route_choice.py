@@ -856,11 +856,12 @@ def _helper_role_follows_settings(waiter: Any, role: str) -> bool:
 
 
 def _fallback_watch_state() -> tuple:
-    from ouroboros.model_slots import kept_route_binding, parse_fallback_chain
+    from ouroboros import config
+    from ouroboros.model_slots import kept_route_binding
 
     local = _local_flag("USE_LOCAL_FALLBACK")
-    return tuple((kept_route_binding(model, local, f"fallback:{i}"), api_connection_watch_state(model, local))
-                 for i, model in enumerate(parse_fallback_chain()))
+    return tuple((kept_route_binding(t.model_id, local, f"fallback:{i}"), api_connection_watch_state(t.model_id, local))
+                 for i, t in enumerate(config.fallback_candidate_targets(preserve_slots=True)))
 
 
 local_flag = _local_flag

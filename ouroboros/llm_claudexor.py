@@ -37,7 +37,7 @@ from ouroboros.gateways.claudexor import ClaudexorUnavailable, engine_at_least, 
 from ouroboros.gateways import claudexor_metadata
 from ouroboros.gateways.claudexor_metadata import model_gateway, remembered_engine
 from ouroboros.llm_claudexor_inputs import (
-    InputRoute, ModelInputRefused, accepted_recipient, admit_inline_originals, bind_rebuilt, observe_route, request_account,
+    InputRoute, ModelInputRefused, accepted_recipient, admit_inline_originals, bind_rebuilt, observe_route, repair_admitted_account, request_account,
     refused_input, require_model_inputs, revalidate_input_account, with_input_requirements)
 from ouroboros.llm_attempt import (
     _PhysicalSendNotStarted, _attempt_request, _candidate_before_dispatch, effort_request_facts, physical_attempt_headroom)
@@ -1424,7 +1424,7 @@ def _processing_repair(target: dict, payload: dict, parameters: dict, invocation
         return None
     repaired.add("processing")
     updated = {**payload, "options": {**options, "processingPreference": "standard"}}
-    parameters = {**parameters, "_processing_submission": "standard"}
+    parameters = repair_admitted_account(target, {**parameters, "_processing_submission": "standard"})
     prepared = _retry_preparation(target, updated, parameters, error)
     return (updated, parameters, prepared) if prepared is not None else None
 
