@@ -158,7 +158,8 @@ def _manifest_at(roots: Iterable[pathlib.Path], task_id: str, call_id: str,
         if isinstance(manifest, dict) and manifest.get("task_id") == task_id and manifest.get("call_id") == call_id:
             return manifest, {"path": str(path), "call_id": call_id, "sha256": hashlib.sha256(raw).hexdigest()}
     if unreadable is not None:
-        raise OSError(f"call manifest {call_id} is unreadable now: {type(unreadable).__name__}") from unreadable
+        cause = type(unreadable.__cause__ or unreadable).__name__
+        raise OSError(f"call manifest {call_id} is unreadable now: {cause}") from unreadable
     return None
 
 
