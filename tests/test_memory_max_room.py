@@ -698,6 +698,39 @@ def test_a_room_with_a_part_over_its_pages_keeps_both_and_names_the_heaviest_rec
         "tool": "memory_read", "arguments": {"node_id": "part-0", "revision": "part-0@2"}}
 
 
+def test_this_room_says_what_stands_untold_in_it_by_day_and_in_words_its_heaviest_days_first():
+    """Where the weight of this room's talk lies in time: its rows, and a finished work once, with a reply here or without, by
+    the UTC day it began, as the renderer drew them. A note, a Project's opening and words a page already sealed are dated
+    too and are not untold."""
+    from ouroboros.context_view_facts import heaviest_rooms, kind_chars
+
+    def on(day, i, kind, text, at="T23:59:00+00:00", **facts):
+        return {**syn.said(i, kind, text, **facts), "ts": f"2026-12-{day}{at}"}
+    work = {"work_id": "w1", "gist": {"summary": "The count is ready.", "address": "row:1@g", "room_id": "1", "ts": ""}}
+    lane = [on(25, 0, "ouroboros", "Kept."), on(26, 1, "ouroboros", "Counting. " * 90, **work), on(27, 2, "ouroboros", "Long. " * 900),
+            on(27, 3, "ouroboros", "Counted. " * 90, **work), on(28, 4, "human", "Go on.", owner_side=True),
+            on(29, 5, "ouroboros", "More. " * 300, at="T01:00:00+03:00"), on(29, 6, "ouroboros", "Undated.", at=" ?")]
+    here = syn.room("1", lane1=lane, origins=1, notes=1)
+    here["notes"][0]["ts"] = "2026-12-24T10:00:00+00:00"
+    here["lane2"] = [{**syn.task_line(0), "ts": "2026-12-22T09:00:00+00:00", "gist": {**work["gist"], "summary": "Elsewhere it ended."}}]
+    here["project_words"] = [{**on(23, 7, "human", "Sealed already. " * 50, owner_side=True), "short": "an address"}]
+    snap = syn.snapshot(room_facts=here, story=syn.placed_pages(2, 900), mark_count=2, conversations=[syn.conversation(1, words=2, owner=True)])
+    rooms = _rooms(snap)
+    days = rooms["1"]["untold_by_day"]
+    assert list(days) == ["2026-12-28", "2026-12-27", "2026-12-26", "2026-12-25", "2026-12-22"]  # the newest first
+    for day, drawn in (("2026-12-28", [lane[4], lane[5]]), ("2026-12-27", [lane[2]]), ("2026-12-25", [lane[0]])):
+        assert abs(days[day] - mf.tokens_of(sum(mv.json_chars(row["line"]) + 2 for row in drawn))) <= 1  # and its line break
+    assert mf.tokens_of(mv.json_chars(lane[1]["line"])) > days["2026-12-26"] > 0  # the work stands once, by its gist
+    said = heaviest_rooms(kind_chars(snap)[2])
+    assert (f"; untold {sum(days.values()):,}, most on 2026-12-27 {days['2026-12-27']:,}, 2026-12-28 {days['2026-12-28']:,}, "
+            f"2026-12-22 {days['2026-12-22']:,}; ") in said and "2026-12-26" not in said
+    assert not any("untold_by_day" in row for room, row in rooms.items() if room != "1")  # a far room's parts are not all dated
+    assert "untold" not in heaviest_rooms(kind_chars(syn.snapshot(room_facts=syn.room("1", notes=1), story=syn.placed_pages(2, 900)))[2])
+    away = syn.room("777", label="Harbor", lane1=[on(28, 0, "ouroboros", "Done.")])  # not the heaviest room, and it says its own days
+    said = heaviest_rooms(kind_chars(syn.snapshot(room_facts=away, story=syn.placed_pages(40, 900)))[2])
+    assert re.fullmatch(r"Main .+, Harbor \[chat_id=777\] \d+ \(untold \d+, most on 2026-12-28 \d+\)", said)
+
+
 def test_threads_of_one_place_keep_their_own_rows_and_share_the_lines_that_name_both():
     """Two rooms of one conversation, and a thread beside the very thread this focus sits in."""
     both = _shared_place(syn.conversation(1, words=2, owner=True), syn.conversation(2, words=1, owner=True))
