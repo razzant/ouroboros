@@ -15,12 +15,12 @@ import time
 from typing import NamedTuple, Optional, Sequence
 
 from ouroboros import preflight_packages, preflight_whose as whose
-from ouroboros.preflight_lanes import Lanes, Stopped, record_lane, settled_block
+from ouroboros.preflight_lanes import Lanes, Stopped, beside_earlier_reds, record_lane, settled_block
 from ouroboros.preflight_diagnosis import (
     _PYTEST_EXIT_NO_TESTS as _PYTEST_EXIT_NO_TESTS,
     _TIMEOUT_CALLBACK_LINE, _WORKER_CRASH_PATTERNS, _classify_pass_result as _render_pass_result,
-    _containment_failed, _diagnosis as _diagnosis, _plugin_missing_remediation,
-    _strip_decoration, _with_timeout_excerpt as _with_timeout_excerpt, gate_command_timeout,
+    _diagnosis as _diagnosis, _plugin_missing_remediation, _strip_decoration,
+    _with_timeout_excerpt as _with_timeout_excerpt, gate_command_timeout, lane_block,
 )
 from ouroboros.preflight_probe import (  # the gate's plugin in the candidate run and the admission beside it: its public contract
     MIN_PREFLIGHT_WORKERS, WORKER_PROBE_MODULE, allocated_worker_count, install_worker_probe, observed_worker_ids,
@@ -692,28 +692,30 @@ def _controller_diagnostics(output_root) -> str:
     return "\n".join(found.values()) + ("\n" if found else "")
 
 
-def _execute_lane(argv: Sequence[str], worktree: pathlib.Path, temp_root: pathlib.Path,
-                  timeout: Optional[float], lane: str, node: Optional[str] = None):
-    """Run ONE contained lane of the gate (a pytest pass, the bytecode warm) in the prepared worktree.
+def _execute_lane(argv: Sequence[str], worktree: pathlib.Path, temp_root: pathlib.Path, timeout: Optional[float],
+                  lane: str, node: Optional[str] = None, *, env: Optional[dict] = None, cwd: Optional[pathlib.Path] = None):
+    """Run ONE contained lane of the gate (a pytest pass, the bytecode warm, the web tests) in the prepared worktree,
+    or in ``cwd`` under it with the lane's own ``env``.
 
     ``timeout`` is the caller's exact remaining share of the TOTAL budget and stays a float — rounding it up
     would let the last lane outlive the total; None when the run has no total budget.
 
     Returns a ``CapturedPass``: ``(returncode, combined_output, containment_error)`` plus the lane's own
-    diagnostic errors and container token. ``returncode is None`` means the lane exhausted its slice of the
-    budget and its whole process tree was reaped; its output is whatever the child had flushed before the
-    kill, the only evidence of WHICH test was running.
+    diagnostic errors, container token, peak memory and memory stop. ``returncode is None`` means the lane
+    exhausted its slice of the budget and its whole process tree was reaped; its output is whatever the child
+    had flushed before the kill, the only evidence of WHICH test was running.
 
     A NON-EMPTY ``containment_error`` is a hard block the caller must not accept as green, whatever the return
     code says: the container's post-lane SCAN found a process the lane spawned still alive, or could not
     determine whether one is (which counts the same), so a green lane may be sitting on top of a live tree
     that survives into the next lane and past teardown. The reap therefore happens before the return rather
     than in the `finally` below, which cannot alter an already-computed tuple; only the handle release stays
-    unconditional. The lane's tree asks for background priority (``background=True``).
+    unconditional. A memory stop (``overload_stop``) blocks as hard and is said apart: it alone leaves nothing
+    alive to keep the tree for. The lane's tree asks for background priority (``background=True``).
     """
     from ouroboros.process_containment import ProcessContainer
 
-    from ouroboros.preflight_inventory import note_lane_process
+    from ouroboros.preflight_inventory import lane_teardown, note_lane_process
     from ouroboros.test_evidence import CapturedPass, FileOutput
 
     argv = list(argv)
@@ -721,8 +723,8 @@ def _execute_lane(argv: Sequence[str], worktree: pathlib.Path, temp_root: pathli
     output = FileOutput(temp_root, lane)
     proc = None
     try:
-        env = _preflight_env(temp_root, worktree, node=node)
-        proc = container.spawn(argv, background=True, cwd=str(worktree), env=env,
+        env = _preflight_env(temp_root, worktree, node=node) if env is None else env
+        proc = container.spawn(argv, background=True, cwd=str(cwd or worktree), env=env,
                                stdout=output.stdout, stderr=output.stderr)
         try:
             returncode: Optional[int] = proc.wait(timeout=timeout)
@@ -732,22 +734,19 @@ def _execute_lane(argv: Sequence[str], worktree: pathlib.Path, temp_root: pathli
         # Regular files do not wait for a detached child's pipe EOF. Reap even
         # after green, before reading or releasing anything the lane wrote.
         reap_error = container.reap()
-        if proc.poll() is None:
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                reap_error = reap_error or f"direct {lane} process did not exit after reap"
-        preview = output.finish(returncode=returncode, containment_error=reap_error, argv=argv)
+        unproven, stop = lane_teardown(container, proc, reap_error, lane)
+        preview = output.finish(returncode=returncode, containment_error=unproven, argv=argv,
+                                **({"overload_stop": str(stop)} if stop else {}))
         if lane == "pytest":
             try:
                 preview = _controller_diagnostics(output.root) + preview
             except OSError as exc:
                 output.failed("controller diagnostics", exc)
-        return CapturedPass(returncode, preview, reap_error, output.errors, container.token, container.peak_rss_bytes)
+        return CapturedPass(returncode, preview, unproven, output.errors, container.token, container.peak_rss_bytes, stop)
     except BaseException as exc:
         if proc is not None and proc.poll() is None:
             _terminate_preflight_tree(proc, temp_root)
-        note_lane_process(exc, container, proc)
+        note_lane_process(exc, container, proc, lane)
         raise
     finally:
         if proc is not None and proc.poll() is None:
@@ -875,12 +874,12 @@ def _with_retention_notice(verdict: str, unproven: str, worktree: pathlib.Path, 
     return "\n".join(part for part in (header, notice, rest) if part)[:max_output]
 
 
-def _warm_bytecode(agent_python, worktree, temp_root, evidence, timeout, files=()) -> str:
+def _warm_bytecode(agent_python, worktree, temp_root, evidence, timeout, files=()):
     """The gate's warm before its passes (ouroboros/test_bytecode.py): one contained root compiles the candidate
     and collects its tests, or a selection's modules, in as many shards as the gate admitted workers; its facts
-    join the run's lanes. Returns a hard-block diagnosis only when the warm's tree outlived it (containment),
-    never for a warm that failed or ran out of ``timeout`` (what the run's budget still held, None for none;
-    the passes are charged nothing for it): those leave the passes cold, recorded as such."""
+    join the run's lanes. Returns its ``CapturedPass``, for ``Lanes.warm`` to say what blocks: never a warm that
+    failed or ran out of ``timeout`` (what the run's budget still held, None for none; the passes are charged
+    nothing for it), which leaves the passes cold, recorded as such."""
     from ouroboros.test_bytecode import command
 
     files_from = None
@@ -889,20 +888,12 @@ def _warm_bytecode(agent_python, worktree, temp_root, evidence, timeout, files=(
         files_from.write_text("\n".join(files) + "\n", encoding="utf-8")
     argv = command(agent_python, worktree, workers=allocated_worker_count(temp_root), files_from=files_from)
     started = time.monotonic()
-    returncode, preview, reap_error = result = _execute_lane(argv, worktree, temp_root, timeout, "warm")
+    returncode, preview, unproven = result = _execute_lane(argv, worktree, temp_root, timeout, "warm")
     facts = next((line.removeprefix("WARM_BYTECODE ").strip() for line in preview.splitlines()
                   if line.startswith("WARM_BYTECODE ")), "")
-    record_lane(evidence, "warm", {"evidence_errors": result.evidence_errors, "peak_rss_bytes": result.peak_rss_bytes}, returncode=returncode,
-                containment_error=reap_error, seconds=round(time.monotonic() - started, 1),
-                facts=json.loads(facts) if facts else None)
-    if reap_error:
-        return _diagnosis(
-            "⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_CONTAINMENT_FAILED (hard block): the warm ran, but processes it "
-            "spawned were still alive afterwards (or could not be determined to be gone)",
-            "The bytecode warm collects the candidate's test tree once; a tree it leaves alive survives into the "
-            "passes and past teardown, so its verdict is not accepted. Find what the candidate's collection starts "
-            "and does not wait for.", reap_error, 8000)
-    return ""
+    record_lane(evidence, "warm", result, returncode=returncode, containment_error=unproven,
+                seconds=round(time.monotonic() - started, 1), facts=json.loads(facts) if facts else None)
+    return result
 
 
 def _durations_target(ctx) -> Optional[pathlib.Path]:
@@ -1108,9 +1099,10 @@ def _parallelism_lost(spec, probe_module, temp_root, max_output) -> Optional[str
 def _pass_block(spec, result, elapsed, remaining, timeout, inventory_error, in_flight,
                 recorded, collected, probe_module, temp_root, agent_python, max_output):
     """The runner's order of blockers. ``pytest_exit`` is the one a red test explains (``whose.red_session``)."""
-    returncode, output, reap_error = result
-    if reap_error:
-        return "containment", _containment_failed(spec.label, reap_error, max_output)
+    returncode, output, unproven = result
+    cause, refusal = lane_block(f"the {spec.label} pass", unproven, getattr(result, "overload_stop", None), max_output)
+    if refusal:
+        return cause, refusal
     if returncode is None:
         running = ", ".join(map(whose.label, in_flight[:5]))
         return "timeout", _with_timeout_excerpt(
@@ -1351,13 +1343,13 @@ def _run_hermetic_pytest(
             run_git=lambda args: _run_git(worktree, args, timeout=None))
         node_result = lanes.web(getattr(selection, "node_tests", None)) or {}
         owed = None if subject is None else subject.workload[4][1] if subject.workload[4] else ()  # web tests bound
-        red, said, lost = [], [], None  # red lanes are asked about before anything is decided
+        red, said, lost = [], evidence.setdefault("said", []), None  # red lanes are asked about before anything is decided
         scope_error = node_scope_error(node_result, owed)
         if node_error := node_result.get("error") or scope_error:
-            web = None if lanes.unproven or scope_error else whose.red_session(
+            web = None if lanes.unproven or node_result.get("overload_stop") or scope_error else whose.red_session(
                 node_result.get("returncode"), node_result.get("journal"))
             if web is None:
-                evidence["block_cause"] = "node"
+                evidence["block_cause"] = "memory_stop" if node_result.get("overload_stop") else "node"
                 return _with_retention_notice(node_error, lanes.unproven, worktree, max_output)
             red.append((None, web))
             said.append(node_error)
@@ -1511,10 +1503,10 @@ def run_hermetic_pytest(repo_dir, *, timeout=None, pytest_args=None,
     print(f"PREFLIGHT_EVIDENCE {evidence['path']}", file=sys.stderr, flush=True)
     verdict = "preflight interrupted before a verdict"
     try:
-        verdict = _run_hermetic_pytest(repo, timeout=timeout, pytest_args=pytest_args,
-                                       max_output=max_output, phase=phase, ctx=ctx, evidence=evidence,
-                                       selected=selected, base=base, extra_tests=extra_tests,
-                                       full_tests=full_tests, test_reason=test_reason)
+        verdict = beside_earlier_reds(_run_hermetic_pytest(
+            repo, timeout=timeout, pytest_args=pytest_args, max_output=max_output, phase=phase, ctx=ctx, evidence=evidence,
+            selected=selected, base=base, extra_tests=extra_tests, full_tests=full_tests, test_reason=test_reason),
+            evidence, max_output)
         return verdict
     finally:
         finish_gate(evidence, verdict, phase, _release_hermetic_tree, ctx=ctx)

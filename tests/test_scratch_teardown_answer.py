@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -21,10 +22,10 @@ from ouroboros import preflight_runner as pr, process_containment, process_lifel
 from ouroboros import session_scratch, test_environment, test_evidence
 from ouroboros.process_containment import ProcessContainer
 from ouroboros.process_lifeline import ProcessLifeline
-from ouroboros.process_overload import OverloadWatch
+from ouroboros.process_overload import MemberMemory, OverloadStop, OverloadWatch
 from ouroboros.test_environment import RETENTION_MARKER
 from tests._shared import retire_synthetic_gate_hold, retire_synthetic_retention
-from tests.test_preflight_receipts import _ctx, _tiny_repo, gate_env, receipt_python  # noqa: F401 -- the gate's fixtures
+from tests._preflight_gate import _ctx, _receipt_files, _tiny_repo, gate_env, receipt_python  # noqa: F401 -- the gate's fixtures
 from tests.test_preflight_runner import _make_repo
 from ouroboros import preflight_node
 from tests.test_preflight_runner import _pin_preflight_root
@@ -32,6 +33,8 @@ from tests.test_preflight_runner import _pin_preflight_root
 REPO = pathlib.Path(__file__).resolve().parents[1]
 UNCONFIRMED = "pid 4242 was still alive after the reap"
 GUARDIAN_UNSETTLED = "process lifeline did not exit after pipe closure"
+STOPPED = OverloadStop("machine under its reserve and tree past its admitted size", tree_bytes=9 << 30, floor_bytes=6 << 30,
+                       available_bytes=1 << 29, reserve_bytes=2 << 30, largest=MemberMemory(7, 5 << 30, "runaway"))
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX guardian and token custody")
 
 
@@ -58,6 +61,10 @@ def _first_reap_unconfirmed(monkeypatch, reason=UNCONFIRMED):
         return answers.pop() if answers else answer
 
     monkeypatch.setattr(ProcessContainer, "_reap", reap)
+
+
+def _never_exits(timeout=None):
+    raise subprocess.TimeoutExpired("the process", timeout)
 
 
 def _guardian_unsettled(monkeypatch):
@@ -204,11 +211,22 @@ def test_a_guardian_that_never_came_up_answers_through_the_owners_reap(monkeypat
         assert readiness == [True], "the protocol failed after readiness, not the timeout"
 
 
-def test_a_root_created_without_a_returned_handle_is_stopped_and_answered(monkeypatch):
+@pytest.mark.parametrize("stays", [False, True])
+def test_a_root_created_without_a_returned_handle_is_stopped_and_answered(monkeypatch, stays):
     started = []
     _popen_refusing(monkeypatch, "never-refused", started=started)
+    if stays:
+        _first_reap_unconfirmed(monkeypatch)
 
     def refused(_watch):
+        if stays:
+            ended = started[0].wait
+
+            def unseen(timeout=None):
+                ended(timeout=60)  # it does end (on Windows its Job ends it a moment later): only the answer is imitated
+                _never_exits(timeout)
+
+            monkeypatch.setattr(started[0], "wait", unseen)
         raise RuntimeError("can't start new thread")
 
     monkeypatch.setattr(OverloadWatch, "start", refused)
@@ -216,7 +234,8 @@ def test_a_root_created_without_a_returned_handle_is_stopped_and_answered(monkey
     with pytest.raises(RuntimeError):
         container.spawn([sys.executable, "-c", "import time; time.sleep(600)"])
     [root] = started
-    assert container.root_created is True and root.poll() is not None and container.reap() == ""
+    assert container.root_created is True and root.poll() is not None
+    assert container.reap() == (f"{UNCONFIRMED}; the root did not exit after its reap" if stays else "")
 
 
 def _gate(tmp_path, monkeypatch, lane="pytest"):
@@ -305,9 +324,151 @@ def test_every_real_reason_still_holds_a_refused_lanes_tree(tmp_path, monkeypatc
             terminal = json.loads((pathlib.Path(ctx._preflight_test_evidence) / "result.json").read_text(encoding="utf-8"))
             assert terminal["cleanup"] == "retained" and reason in terminal["retention_reason"]
             assert terminal["kept"] == [{"path": str(temp_root), "reasons": [terminal["retention_reason"].split("\n")[0]]}]
-            assert [token.split("_")[:3] for token in terminal["containment_tokens"]] == [["OURO", "PROC", "CONTAINER"]]
+            # A kept tree names every lane that ran in it: before a refused pass the warm had run and returned.
+            ran = 2 if (hold, lane) == ("explicit_keep", "pytest") else 1
+            assert [token.split("_")[:3] for token in terminal["containment_tokens"]] == [["OURO", "PROC", "CONTAINER"]] * ran
     finally:
         retire_synthetic_gate_hold(repo, temp_root, reason)
+
+
+def _stopped_lane(monkeypatch, at, *, late=False, left="", raises=None) -> list:
+    """The watch of the run's ``at``-th lane ends its tree as a real stop does, or, ``late``, answers once the lane has
+    ended by itself; no memory is taken. ``left``: what that lane's scan could not prove gone."""
+    watches = []
+
+    def run(watch):
+        watches.append(watch)
+        if len(watches) != at:
+            return
+        if late:
+            watch._done.wait()
+        if left:
+            scan = watch._container._reap
+            watch._container._reap = lambda: scan() or left
+        if raises:
+            def failing(_output, **_facts):
+                raise raises
+            monkeypatch.setattr(test_evidence.FileOutput, "finish", failing)
+        watch.stopped, watch.peak_bytes = STOPPED, STOPPED.tree_bytes + 1  # the peak need not be the last sample
+        watch._container.stop_tree()
+
+    monkeypatch.setattr(OverloadWatch, "_run", run)
+    return watches
+
+
+@posix_only
+@pytest.mark.parametrize("lane,at,left,raises", [
+    ("node", 1, "", None), ("warm", 1, "", None),
+    ("parallel", 1, "", None),  # it had ended green by itself: exit 0 is no answer either
+    ("parallel", 1, UNCONFIRMED, None),
+    ("again-1", 3, "", None),  # a red test asked once more, after both passes
+    ("node", 1, "", OSError(errno.ENOMEM, "no memory to read it")),
+    ("warm", 1, UNCONFIRMED, OSError(errno.ENOMEM, "no memory to read it")),
+    ("warm", 1, UNCONFIRMED, KeyboardInterrupt()),
+], ids=["node", "warm", "pass-green", "pass-left", "red-asked-again", "node-raised", "warm-raised-left", "warm-interrupted"])
+def test_a_memory_stop_says_so_and_holds_the_tree_only_for_what_was_not_proven_gone(
+        tmp_path, monkeypatch, lane, at, left, raises):
+    repo, temp_root, ctx = _gate(tmp_path, monkeypatch, lane)
+    again, green = lane == "again-1", lane == "parallel" and not left
+    if lane in ("parallel", "again-1"):  # these are about the passes: the warm is not run
+        monkeypatch.setattr(pr, "_warm_bytecode", lambda *_args: None)
+    if again:
+        with (repo / "tests" / "test_parallel.py").open("a", encoding="utf-8") as red:
+            red.write("\n\ndef test_red():\n    assert not 'red before the stop'\n")
+    watches = _stopped_lane(monkeypatch, at, late=green, left=left, raises=raises)
+    try:
+        if isinstance(raises, KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt) as interrupted:
+                pr.run_hermetic_pytest(repo, ctx=ctx)
+            assert interrupted.value is raises
+        else:
+            verdict = pr.run_hermetic_pytest(repo, ctx=ctx)
+            first = verdict.splitlines()[0]  # what was stopped, what it held, what was free and what helps
+            assert all(fact in first for fact in ("PREFLIGHT_MEMORY_STOP", lane, "9.0 GiB", "0.5 GiB", "OUROBOROS_PREFLIGHT_TEST_WORKERS"))
+            # The stop names the largest process of its own moment, whose pid may be another program's by now: the leak's
+            # advice beside it asks to check who a live process is before stopping it.
+            assert all((fact in verdict) is bool(left) for fact in ("PREFLIGHT_CONTAINMENT_FAILED", UNCONFIRMED, "RETAINED"))
+            if left:
+                assert all(term in verdict.lower() for term in ("pid", "start time", "command line"))
+            assert str(STOPPED) in verdict and (not raises or str(raises) in verdict)
+            assert ("red before the stop" in verdict) is again
+            assert "BROKEN" not in verdict and len(verdict) <= 8000
+        terminal = json.loads((pathlib.Path(ctx._preflight_test_evidence) / "result.json").read_text(encoding="utf-8"))
+        assert terminal.get("block_cause") == (None if isinstance(raises, KeyboardInterrupt) else "memory_stop")
+        assert (terminal["cleanup"], terminal["retention_reason"]) == ("retained" if left else "released", left)
+        stopped = terminal if raises else terminal["lanes"][-1]  # a lane that raised has no row of its own
+        assert (stopped["overload_stop"], stopped["containment_error"]) == (str(STOPPED), left)
+        attempt = ctx._preflight_test_disclosure
+        if raises:
+            assert not terminal["lanes"] and not attempt["lanes"]
+            assert (attempt["overload_stop"], attempt["lane_teardown"]) == (str(STOPPED), left)
+        else:
+            assert (stopped["returncode"] == 0) is green
+            assert stopped["peak_rss_bytes"] == attempt["lanes"][-1]["peak_rss_bytes"] == watches[-1].peak_bytes
+        # No lane is asked after it and nothing is proven. The run is red only where a pass had exited red before it.
+        assert len(watches) == at and attempt["outcome"] == ("failed" if again else "interrupted")
+        assert not ctx._preflight_test_proof and not _receipt_files(tmp_path / "canonical")
+        assert temp_root.exists() is _registered(repo, temp_root) is bool(left)
+        assert terminal["containment_tokens"] == ([watch._container.token for watch in watches] if left else [])
+    finally:
+        retired = retire_synthetic_gate_hold(repo, temp_root, left or UNCONFIRMED)
+    assert retired, "the hold said more than what was not proven gone"
+
+
+@pytest.mark.parametrize("stop", [None, STOPPED], ids=["ended", "stopped"])
+@pytest.mark.parametrize("left", ["", UNCONFIRMED], ids=["gone", "left"])
+@pytest.mark.parametrize("lane", ["pytest", "node"])
+def test_a_direct_process_that_did_not_exit_is_said_beside_every_other_answer(tmp_path, monkeypatch, lane, left, stop):
+    answer = "; ".join(filter(None, (str(stop or ""), left)))
+    process = SimpleNamespace(poll=lambda: None, wait=_never_exits)  # no pid: nothing of this test can be signalled
+    container = SimpleNamespace(token="synthetic-lane", peak_rss_bytes=0, root_created=True, overload_stop=stop, unproven=left,
+                                spawn=lambda *_a, **_k: process, reap=lambda: answer, close=lambda: None)
+    monkeypatch.setattr(process_containment, "ProcessContainer", lambda **_k: container)
+    monkeypatch.setattr(pr, "_terminate_preflight_tree", lambda *_a: None)  # there is no process to signal
+    worktree, temp_root = tmp_path / "repo", tmp_path / "scratch"
+    (worktree / "web" / "tests").mkdir(parents=True)
+    (worktree / "web" / "tests" / "one.test.js").write_text("", encoding="utf-8")
+    temp_root.mkdir()
+    if lane == "node":
+        monkeypatch.setattr(preflight_node, "resolve_node", lambda: sys.executable)
+        monkeypatch.setattr(preflight_node, "probe_node_version", lambda _node: "99.0.0")
+        result = preflight_node.run_node_tests(worktree, temp_root, 5, 8000)
+        unproven, said = result["unproven"], result["overload_stop"]
+        assert result["reap_error"] == "; ".join(filter(None, (str(stop or ""), unproven))) and unproven in result["error"]
+        assert "PREFLIGHT_CONTAINMENT_FAILED" in result["error"] and ("PREFLIGHT_MEMORY_STOP" in result["error"]) is bool(stop)
+    else:
+        result = pr._execute_pytest_pass(sys.executable, worktree, temp_root, ["tests/"], 5)
+        unproven, said = result[2], result.overload_stop
+    stuck = f"direct {lane} process did not exit after reap"
+    assert unproven == "; ".join(filter(None, (left, stuck))) and said is stop
+
+
+def test_the_warms_refusal_says_its_own_answer_within_the_callers_limit(tmp_path):
+    from ouroboros.preflight_lanes import Lanes
+
+    pressed = replace(STOPPED, available_bytes=4 << 30)  # above the reserve: the kernel's own word decided
+    for stop, left, cause in ((STOPPED, "", "memory_stop"), (pressed, "", "memory_stop"), (None, UNCONFIRMED, "warm_containment"),
+                              (STOPPED, UNCONFIRMED, "memory_stop")):
+        for limit in (300, 8000):
+            evidence = {"path": tmp_path}
+            lanes = Lanes(evidence, tmp_path / "repo", tmp_path, None, limit, run_pytest=None, run_web=None, run_git=None)
+            refusal = lanes.warm(lambda _left, _files: test_evidence.CapturedPass(0, "", left, (), "token", 0, stop), ())
+            assert 0 < len(refusal) <= limit and (lanes.unproven, evidence["block_cause"]) == (left, cause)
+        assert [said in refusal for said in ("PREFLIGHT_MEMORY_STOP", "pressure", "PREFLIGHT_CONTAINMENT_FAILED",
+                                             UNCONFIRMED)] == [bool(stop), stop is pressed, bool(left), bool(left)]
+
+
+def test_a_memory_stop_with_unconfirmed_exit_omits_lane_specific_leak_advice():
+    from ouroboros.preflight_diagnosis import lane_block
+
+    hint = "lane-specific leak advice"
+    for stop, cause in ((None, "containment"), (STOPPED, "memory_stop")):
+        reason, message = lane_block("node", UNCONFIRMED, stop, 8000, leak=hint)
+        assert reason == cause and (hint in message) is (stop is None)
+        assert "PREFLIGHT_CONTAINMENT_FAILED" in message and UNCONFIRMED in message
+        if stop:
+            assert all(term in message.lower() for term in ("pid", "start time", "command line"))
+            assert "flake" not in message.lower()
 
 
 @pytest.mark.parametrize("in_worktree", [False, True], ids=["test-folder", "worktree"])

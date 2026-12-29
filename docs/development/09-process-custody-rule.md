@@ -97,11 +97,13 @@ Code: `extension_process_runner.py`, `extension_route_stream.py`.
 
 ### Test runs
 
-`scripts/run_tests.py` and the lanes of the commit gate run each pass in a `ProcessContainer(lifeline=True, overload=True)`, and so should any new runner of whole passes.
+Give each pass a `ProcessContainer(lifeline=True, overload=True)`, as `scripts/run_tests.py` and the hermetic commit gate do.
 
-**The lifeline** ends the tree when its runner dies; on macOS and Linux a detached child can escape. Release the run's folder only if the first `reap` came back clean.
+**The lifeline** ends the tree when its runner dies. Detached children can escape on macOS and Linux.
 
-**The memory watch** ends a run and turns it red (`overload_stop: …`) only if its tree has outgrown the memory it was admitted with and the computer is short as well.
+**The memory watch** stops a tree over its allowance (`overload_stop`) only when the host is short on memory. It blames no test.
+
+A nonempty first `reap` blocks the gate even at bytecode warmup. Only `unproven` (uncertain exit) holds the folder. `run_tests.py` reports a failed or stopped warmup and runs cold.
 
 Code: `scripts/safe_test.py` (lifeline alone), `config.py` (the `TEST_*` budgets), `test_parallelism.py`, `process_containment.py`, `process_lifeline.py`, `process_overload.py`; `tests/test_process_owner.py`.
 

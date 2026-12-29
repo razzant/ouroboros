@@ -441,11 +441,8 @@ def _typed_result_metadata(
         ):
             meta["plan_effect"] = effect
             meta.update(counts)
-    if facts.get("post_commit_tests") == "failed":
-        # A preserved commit whose post-commit tests failed is a SUCCESS that
-        # still holds a failure the trace keeps as a typed fact. The producer
-        # states it; nothing here reads the result body for the word.
-        meta["post_commit_tests"] = "failed"
+    if (checks := facts.get("post_commit_tests")) in ("failed", "memory_stop"):
+        meta["post_commit_tests"] = checks  # The commit itself succeeded.
     if fn_name in _PROCESS_RESULT_TOOLS:
         exit_code = facts.get("exit_code")
         if isinstance(exit_code, int) and not isinstance(exit_code, bool):

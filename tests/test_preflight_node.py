@@ -162,6 +162,24 @@ def test_unprobeable_node_is_a_typed_hard_block(tmp_path, monkeypatch, pin):
     assert asked == ([None] if pin == "planned" else [])
 
 
+@pytest.mark.parametrize("repeat", [False, True])
+def test_a_failed_node_probe_neither_starts_a_run_nor_erases_an_earlier_failure(tmp_path, monkeypatch, repeat):
+    from ouroboros.preflight_inventory import attempt_outcome
+    from ouroboros.preflight_lanes import Lanes
+
+    tree = _worktree(tmp_path, {"web/tests/x.test.js": _FAILING_TEST})
+    monkeypatch.setattr(pn, "resolve_node", lambda: "/fake/node")
+    monkeypatch.setattr(pn, "probe_node_version", lambda _node: "")
+    monkeypatch.setattr(pn, "pinned_node_wait", lambda: (False, ""))
+    evidence = {"execution": "executed", "lanes": [{"lane": "node", "returncode": 1}]} if repeat else {}
+    lanes = Lanes(evidence, tree, tmp_path, None, 8000, run_pytest=None, run_git=None,
+                  run_web=lambda left, files, **kw: pn.run_node_tests(tree, tmp_path, left, 8000, files, **kw))
+    assert lanes.web(["tests/x.test.js"], alone=repeat)["execution"] == "not_run"
+    assert (evidence["execution"], attempt_outcome(evidence)) == (
+        ("executed", "failed") if repeat else ("not_run", "not_started"))
+    assert [lane["returncode"] for lane in evidence.get("lanes", [])] == ([1] if repeat else [])
+
+
 def test_a_node_that_runs_never_asks_for_the_pins_preparation(tmp_path, monkeypatch):
     """The falsifying control: a lane Node that answers `--version` (here too old, so nothing runs) asks for nothing."""
     from ouroboros import server_boot

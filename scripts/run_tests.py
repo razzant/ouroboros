@@ -178,9 +178,10 @@ def battery_commands() -> list[tuple[str, list[str]]]:
     return [("parallel", [*base, *lane_pass_args("parallel")]), ("serial", [*base, *lane_pass_args("exclusive")])]
 
 
-def _run(label: str, argv, cwd: pathlib.Path, node: str = "") -> int:
+def _run(label: str, argv, cwd: pathlib.Path, node: str = "", memory_stop: dict | None = None) -> int:
     """``argv``: the pass's command, or a function of the ``Admission`` its one reservation took (after any wait for
-    memory) that returns it: a pass sized by its workers or recording its admission reads nothing earlier."""
+    memory) that returns it: a pass sized by its workers or recording its admission reads nothing earlier.
+    ``--whose`` takes the two facts of a memory stop for its CapturedPass, apart from the exit code."""
     from ouroboros.preflight_node import node_environment
     from ouroboros.process_containment import ProcessContainer
     from ouroboros.test_parallelism import NESTED_WORKERS_ENV, bounded_test_command, reserve
@@ -222,17 +223,22 @@ def _run(label: str, argv, cwd: pathlib.Path, node: str = "") -> int:
     finally:
         try:
             diagnostic = container.reap()
+            stop = getattr(container, "overload_stop", None) if memory_stop is not None else None
+            if stop:
+                diagnostic = container.unproven  # the combined answer includes a private process sample
             if proc is not None:
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     diagnostic = "; ".join(filter(None, [diagnostic, "test root did not exit after reap"]))
-            if diagnostic:
+            if stop:
+                memory_stop.update(overload_stop=stop, containment_error=diagnostic)
+            elif diagnostic:
                 print(f"=== {label}: {diagnostic}", file=sys.stderr, flush=True)
         finally:
             container.close()
             lease.close()
-    if diagnostic and code in (0, 1, _PYTEST_EXIT_NO_TESTS):
+    if (diagnostic or stop) and code in (0, 1, _PYTEST_EXIT_NO_TESTS):
         # Exit 1 alone means a test failed. Pytest also records its own exit; Node does not.
         code = 2 if code == 1 or label == "node" else 1
     print(f"=== {label}: exit {code} in {time.monotonic() - started:.0f}s", flush=True)
@@ -636,11 +642,12 @@ def _whose(args, evidence, named) -> int:
     answer and a run that did not finish fail.
     """
     from ouroboros import preflight_whose as whose
+    from ouroboros.preflight_diagnosis import lane_block
     from ouroboros.preflight_inventory import inventory_problem, launch_args, read_inventory
     from ouroboros.preflight_lanes import Lanes, Stopped
     from ouroboros.preflight_node import run_node_tests
     from ouroboros.preflight_probe import probe_dir, record_admission
-    from ouroboros.test_evidence import EVIDENCE_POINTER, TEST_DURATIONS_ENV
+    from ouroboros.test_evidence import CapturedPass, EVIDENCE_POINTER, TEST_DURATIONS_ENV
     from ouroboros.test_parallelism import reserve
     from ouroboros.test_selection import NOT_CHOSEN, _release_versions, _version_only_change
 
@@ -660,9 +667,13 @@ def _whose(args, evidence, named) -> int:
     scratch, unfinished = pathlib.Path(tempfile.mkdtemp(prefix="whose-")), []
     (scratch / EVIDENCE_POINTER).write_text(str(root), encoding="utf-8")
 
-    def run_pytest(spec, _left, *node):
+    python_stop = {}  # A stop ends the run. Only Node prints its own diagnosis.
+
+    def run_pytest(spec, _left, node=""):
         command = [sys.executable, "-m", "pytest", *launch_args(spec.args), "--ci-evidence-dir", str(root / spec.label)]
-        code = _run(spec.label, lambda admitted: record_admission(root, admitted) or command, lanes.worktree, *node)
+        code = _run(spec.label, lambda admitted: record_admission(root, admitted) or command, lanes.worktree, node, python_stop)
+        if python_stop:
+            return CapturedPass(code, "", **python_stop)  # Lanes._again also checks this before reading the journal
         if code not in (0, 1, _PYTEST_EXIT_NO_TESTS):  # a repeat too: it was cut, or left a process behind
             unfinished.append(f"{spec.label} ended with {code}")
         return code, "", ""
@@ -701,51 +712,74 @@ def _whose(args, evidence, named) -> int:
         if web:
             node = lanes.web(web)
             lanes.node = [node["node"]] if node.get("node") else []  # the passes run the Node the lane ran
-            if node.get("returncode") != 0 or node.get("reap_error"):
-                found = None if node.get("reap_error") else whose.red_session(node.get("returncode"), node.get("journal"))
+            if node.get("overload_stop") or node.get("reap_error"):
+                # Only the diagnosis header belongs in whose.json and the job summary. The body names processes.
+                diagnosis = node.get("error") or f"the Node lane ended with {node.get('returncode')}"
+                raise Stopped(diagnosis, "memory_stop" if node.get("overload_stop") else "containment")
+            elif node.get("returncode") != 0:
+                found = whose.red_session(node.get("returncode"), node.get("journal"))
                 if found:
                     red.append((None, found))
                 else:
-                    unfinished.append(f"the Node lane ended with {node.get('returncode')} and its record does not say why"
-                                      + (f"; {node['reap_error']}" if node.get("reap_error") else ""))
+                    unfinished.append(f"the Node lane ended with {node.get('returncode')} and its record does not say why")
         for spec in passes:
-            code = lanes.pytest(spec)[0]
+            result = lanes.pytest(spec)
+            code = result[0]
             journal = root / f"inventory-{spec.label}.jsonl"
             session, (inventory[spec.label], problem) = whose.read_session(journal, code), read_inventory(root, spec.label)
             ran, skipped = ran + len(session.finished - session.skipped), skipped + len(session.skipped)
             met |= session.expected | session.skipped | session.failures.keys()
+            if stop := getattr(result, "overload_stop", None):
+                if session.failures:
+                    red.append((spec, session))
+                cause, refusal = lane_block(f"the {spec.label} pass", result[2], stop, lanes.max_output)
+                raise Stopped(refusal, cause)
             if code == 1 and session.whole:
                 red.append((spec, session))
             elif (problem or not session.whole) and code in (0, 1, _PYTEST_EXIT_NO_TESTS):
                 unfinished.append(f"{spec.label} ended with {code}: {problem or 'its record says otherwise'}")
+        notes += [f"{name}: this job has no such test" for name in named if not name.startswith("web/") and not (
+            {name, name.split("::", 1)[0]} & met or any(node.startswith((name + "::", name + "[")) for node in met))]
         if red:
             record = lanes.without_change(lanes.with_change(red), [selection.base])
         if not named and not args.screens and (problem := inventory_problem(selection, inventory, record)):
             unfinished.append(problem)
     except Stopped as stopped:
-        unfinished.append(str(stopped))
+        message = str(stopped)
+        header, _, detail = message.partition("\n")
+        if python_stop:
+            print(detail, file=sys.stderr, flush=True)
+        unfinished.append(header if stopped.cause in ("memory_stop", "containment") else message)
+        if red:  # A stopped comparison answers for none of the first failures, even in an earlier lane.
+            record = whose.together([
+                whose.judge({node: [("red", failures)] for node, failures in session.failures.items()},
+                            session.unrun() if session.whole else (), [])
+                for _, session in red])
+            for row in record["unsettled"]:
+                row["why"] = "the comparison did not finish"
     finally:
         for key, value in outer.items():
             os.environ.pop(key, None) if value is None else os.environ.update({key: value})
         subprocess.run(["git", "worktree", "remove", "--force", str(scratch / "base")], cwd=str(REPO), capture_output=True)
         shutil.rmtree(scratch, ignore_errors=True)  # else the run's own root is kept for what this left in it
-    if not ran and not node.get("ran") and not record:
+    if not (ran or node.get("ran") or record or unfinished):
         unfinished.append("no test ran")
-    notes += [f"{name}: this job has no such test" for name in named if not name.startswith("web/") and not (
-        {name, name.split("::", 1)[0]} & met or any(node.startswith((name + "::", name + "[")) for node in met))]
     notes += [f"{name} by itself: a web test runs with its whole file" for name in named if web and name.startswith("web/") and "::" in name]
     count = {key: len((record or {}).get(key, ())) for key in ("broken", "before", "flaky", "unsettled")}
     among = ("only the named ones" if named else "only the screens that name a changed file and the sentinels" if args.screens else
              f"from {len(selection.files):,} of {selection.available:,} test modules"
              + ("" if selection.tier == "full" else f"; {NOT_CHOSEN}"))
-    text = "\n".join([*([whose.render(record, 200_000)] if record else []), *(f"DID NOT FINISH: {why}" for why in unfinished),
+    text = "\n".join([*(f"DID NOT FINISH: {why}" for why in unfinished), *([whose.render(record, 200_000)] if record else []),
                       *(f"NOT RUN HERE: {note}" for note in notes),
                       f"Against {selection.base[:12]}: {count['broken']} broken by this change, {count['before']} red before it, "
                       f"{count['flaky']} red once, {count['unsettled']} not established; {ran:,} Python tests ran"
                       + (f", {skipped:,} skipped (they check nothing here)" if skipped else "") + f", {among}."])
     (root / "whose.json").write_text(json.dumps({"base": selection.base, "ran": ran, "skipped": skipped, "unfinished": unfinished,
                                                  "not_run": notes, "reds": record}, indent=1) + "\n", encoding="utf-8")
-    print(f"\n=== whose\n{text}", flush=True)
+    print("\n=== whose")
+    if node.get("reap_error") and not node.get("error"):  # no diagnosis printed the raw detail above
+        print(node["reap_error"])
+    print(text, flush=True)
     if destination := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(destination, "a", encoding="utf-8") as stream:
             stream.write(f"```text\n{text[:60_000]}\n```\n")

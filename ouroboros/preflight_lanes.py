@@ -6,29 +6,31 @@ with the change, then on each commit the change started from. What the answers m
 """
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 import time
 from typing import Optional
 
 from ouroboros import preflight_whose as whose
-from ouroboros.preflight_diagnosis import _containment_failed, _diagnosis
+from ouroboros.preflight_diagnosis import _bounded, _diagnosis, lane_block
 
 
 SHARED_BY_THE_RUN = "shared test "  # opens the owner's line of what one session leaves for the next (tests/_worlds.py)
 
 
 def record_lane(evidence, lane, result, **facts) -> None:
-    """One lane's observed exit/containment, the most memory its tree held, and its separate diagnostic errors."""
+    """One lane's observed exit/containment, the most memory its tree held, its memory stop, and its separate
+    diagnostic errors."""
     fact = result.get if isinstance(result, dict) else lambda name, default: getattr(result, name, default)
-    peak = fact("peak_rss_bytes", 0)
-    evidence.setdefault("lanes", []).append({"lane": lane, **facts, **({"peak_rss_bytes": peak} if peak else {})})
+    memory = {"peak_rss_bytes": fact("peak_rss_bytes", 0), "overload_stop": str(fact("overload_stop", None) or "")}
+    evidence.setdefault("lanes", []).append({"lane": lane, **facts, **{name: seen for name, seen in memory.items() if seen}})
     evidence.setdefault("evidence_errors", []).extend(fact("evidence_errors", ()))
     evidence.setdefault("containment_tokens", []).append(fact("containment_token", ""))
 
 
 class Stopped(Exception):
-    """A repeat ended the run, as it does for a first pass: it left processes alive (``cause``: ``containment``), or with
-    the change it is red itself (``pytest_exit``)."""
+    """A session ended the run: a repeat, as a first pass does, by leaving processes alive (``cause``: ``containment``) or
+    by being red itself with the change (``pytest_exit``), or any session the memory watch stopped (``memory_stop``)."""
 
     def __init__(self, message: str, cause: str):
         super().__init__(message)
@@ -56,40 +58,53 @@ class Lanes:
     def left(self) -> Optional[float]:
         return None if self.timeout is None else self.timeout - (time.monotonic() - self.started)
 
-    def web(self, files, **alone) -> Optional[dict]:
+    @contextlib.contextmanager
+    def _session(self, name: str):
+        """One session's custody until it answers for itself. One that raised after the memory watch had stopped it ends
+        the run as that stop, with what it raised in the body; an interrupt stays an interrupt."""
         from ouroboros.preflight_inventory import launching
 
-        self.unproven = "the node lane did not return, so its teardown is unconfirmed"
-        with launching(self.evidence):
+        self.unproven = f"{name} did not return, so its teardown is unconfirmed"
+        try:
+            with launching(self.evidence):
+                yield
+        except Exception as exc:
+            if not (stop := getattr(exc, "preflight_lane_stop", None)):
+                raise
+            cause, refusal = lane_block(name, exc.preflight_lane_teardown, stop, self.max_output, detail=f"it raised: {exc}")
+            raise Stopped(refusal, cause) from exc
+
+    def web(self, files, **alone) -> Optional[dict]:
+        before = self.evidence.get("execution", "not_run")
+        with self._session("the node lane"):
             result = self.run_web(self.left(), files, **alone)
-        self.evidence["execution"] = (result or {}).get("execution", "not_run")
-        self.unproven = (result or {}).get("reap_error") or ""
-        if result is not None:
+        self.unproven = (result or {}).get("unproven", (result or {}).get("reap_error")) or ""
+        if result and result.get("execution") == "executed":
             record_lane(self.evidence, "node", result, returncode=result.get("returncode"), containment_error=self.unproven)
+        else:  # An inactive lane or a failed version probe says nothing about earlier launches.
+            self.evidence["execution"] = before
         return result
 
     def warm(self, run, files) -> str:
         """The bytecode warm before the passes (``run(seconds left, files)``): the prefix every pass reads. It decides
         nothing, so the budget is not charged for it, and one that failed or ran out of time leaves the passes cold.
-        Returns its block, a tree that outlived it, or ``""``."""
-        from ouroboros.preflight_inventory import launching
-
-        self.unproven = "the bytecode warm did not return, so its teardown is unconfirmed"
+        Returns its block, a tree that outlived it or a memory stop, or ``""``."""
         began = time.monotonic()
-        with launching(self.evidence):
-            blocked = run(None if self.timeout is None else max(0.0, self.left()), files)
+        with self._session("the bytecode warm"):
+            result = run(None if self.timeout is None else max(0.0, self.left()), files)
         self.started += time.monotonic() - began  # the passes keep the budget the warm found
-        self.unproven = blocked and (next((lane.get("containment_error") for lane in reversed(self.evidence.get("lanes", []))
-                                           if lane.get("lane") == "warm"), "") or blocked)
-        if blocked:
-            self.evidence["block_cause"] = "warm_containment"
-        return blocked
+        self.unproven = result[2] if result else ""
+        cause, refusal = lane_block(
+            "the warm", self.unproven, getattr(result, "overload_stop", None), self.max_output,
+            leak="The bytecode warm collects the candidate's test tree once; a tree it leaves alive survives into the "
+                 "passes and past teardown, so its verdict is not accepted. Find what the candidate's collection starts "
+                 "and does not wait for.")
+        if refusal:
+            self.evidence["block_cause"] = "warm_containment" if cause == "containment" else cause
+        return refusal or ""
 
     def pytest(self, spec, collected=lambda: None):
-        from ouroboros.preflight_inventory import launching
-
-        self.unproven = f"the {spec.label} pass did not return, so its teardown is unconfirmed"
-        with launching(self.evidence):
+        with self._session(f"the {spec.label} pass"):
             result = self.run_pytest(spec, self.left(), *self.node)
         self.unproven = result[2]
         record_lane(self.evidence, "pytest", result, returncode=result[0], containment_error=result[2],
@@ -109,16 +124,18 @@ class Lanes:
         if not ids or left is not None and left <= 0:
             return whose.Session(collected=not ids, missing=missing, whole=not ids)
         self.asked, said = self.asked + 1, ""
+        label = f"again-{self.asked}"
         if web:
             result = self.web(whose.web_files(ids), alone=True) or {}
-            code, leaked, journal = result.get("returncode"), result.get("reap_error"), result.get("journal")
+            code, stop, journal = result.get("returncode"), result.get("overload_stop"), result.get("journal")
         else:
-            label = f"again-{self.asked}"
-            code, said, leaked = self.pytest(repeat_pass(spec, ids, label, alone=alone, temp_root=self.temp_root,
-                                                         inventory_dir=self.evidence["path"], here=here))[:3]
+            result = self.pytest(repeat_pass(spec, ids, label, alone=alone, temp_root=self.temp_root,
+                                             inventory_dir=self.evidence["path"], here=here))
+            (code, said), stop = result[:2], getattr(result, "overload_stop", None)
             journal = self.evidence["path"] / f"inventory-{label}.jsonl"
-        if leaked:
-            raise Stopped(_containment_failed(f"again-{self.asked}", leaked, self.max_output), "containment")
+        cause, refusal = lane_block(f"the {label} pass", self.unproven, stop, self.max_output)
+        if refusal:
+            raise Stopped(refusal, cause)
         session = whose.read_session(journal, code) if journal else whose.Session()
         if session.itself and here:
             raise Stopped(_diagnosis("⚠️ PRE_PUSH_TEST_ERROR: a repeat of the red tests failed as a session", "A check of the whole "
@@ -186,6 +203,15 @@ class Lanes:
             if done.returncode != 0:
                 return done.stderr.strip() or f"git exited {done.returncode}"
         return ""
+
+
+def beside_earlier_reds(verdict: Optional[str], evidence: dict, max_output: int) -> Optional[str]:
+    """The refusal of a run that stopped with red lanes not yet settled (``settled_block`` answers for the others): their
+    words stay beside what stopped it, and nothing says whose they are."""
+    if not verdict or not evidence.get("said") or "whose" in evidence:
+        return verdict
+    return _diagnosis(_bounded(verdict, max_output * 2 // 3), "Red earlier in this run, which ended before it could tell whether "
+                      "this change broke them:", "\n\n".join(evidence["said"]), max_output)
 
 
 def settled_block(record: dict, said: str, max_output: int) -> str:

@@ -544,6 +544,126 @@ def test_the_node_option_runs_only_the_owned_node_lane(run_tests, monkeypatch):
             run_tests.main(combined)
 
 
+@pytest.fixture
+def whose_stop(run_tests, monkeypatch, tmp_path, standalone_budget):
+    from ouroboros import test_selection
+    from ouroboros.process_overload import MemberMemory, OverloadStop
+    from ouroboros.test_evidence import TEST_DURATIONS_ENV
+
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv(TEST_DURATIONS_ENV, str(tmp_path / "durations.json"))
+
+    def run(argv, **kw):
+        assert argv[1] == "merge-base" or argv[1:3] == ["worktree", "remove"]  # no comparison after a stop
+        return subprocess.CompletedProcess(argv, 0, b"base")
+
+    git = types.SimpleNamespace(run=run)
+    monkeypatch.setattr(test_selection, "subprocess", git)
+    monkeypatch.setattr(run_tests, "subprocess", git)
+    stop = OverloadStop("low memory", 9 << 30, 6 << 30, 1 << 29, 2 << 30, MemberMemory(7, 5 << 30, "private-command"))
+    return summary, stop
+
+
+@pytest.mark.parametrize("stop_at", ["first", "repeat", "unknown"])
+def test_whose_reports_a_node_memory_stop_without_the_process_sample(
+        run_tests, monkeypatch, tmp_path, whose_stop, stop_at):
+    from ouroboros import preflight_node, test_selection
+    from ouroboros.preflight_diagnosis import lane_block
+
+    summary, stop = whose_stop
+    name = "web/" + next(iter(test_selection.NODE_FLOOR_TESTS))
+
+    def web(*args, alone):
+        if stop_at == "repeat" and not alone:
+            journal = tmp_path / "red.jsonl"
+            rows = [{"event": "collection", "ids": []},
+                    {"event": "collector", "nodeid": name, "outcome": "failed", "cause": ["Error"], "text": "red"},
+                    {"event": "finish", "exitcode": 1}]
+            journal.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            return {"execution": "executed", "returncode": 1, "journal": journal, "ran": [name]}
+        if stop_at == "unknown":
+            return {"returncode": 0, "reap_error": "pid=7 private-command"}
+        return {"execution": "executed", "returncode": 0, "overload_stop": stop, "unproven": "",
+                "reap_error": str(stop), "error": lane_block("the node pass", "", stop, 20_000)[1]}
+
+    monkeypatch.setattr(preflight_node, "run_node_tests", web)
+    assert run_tests.main(["--whose", name, "--evidence-dir", str(tmp_path)]) == 1
+    result = json.loads((tmp_path / "whose.json").read_text(encoding="utf-8"))
+    [why] = result["unfinished"]
+    public = summary.read_text(encoding="utf-8")
+    assert f"DID NOT FINISH: {why}" in public and "pid=7" not in public and "private-command" not in public
+    assert ("PREFLIGHT_MEMORY_STOP" in why) is (stop_at != "unknown")
+    if stop_at != "unknown":
+        assert "9.0 GiB" in why and "0.5 GiB" in why and "OUROBOROS_PREFLIGHT_TEST_WORKERS" in why
+    if stop_at == "repeat":
+        assert [row["id"] for row in result["reds"]["unsettled"]] == [name]
+        assert name in public and "1 not established" in public
+
+
+@pytest.mark.parametrize("stop_at", ["parallel", "serial", "again-1"])
+def test_whose_python_memory_stop_keeps_earlier_reds_unsettled(
+        run_tests, monkeypatch, tmp_path, whose_stop, stop_at, capsys):
+    from ouroboros import process_containment
+
+    summary, stop = whose_stop
+    monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
+    names = {"parallel": "tests/test_run_tests_script.py", "serial": "tests/test_change_check.py"}
+    pending = names["serial"] + "::test_pending"
+    failed = {label: name + "::test_red" for label, name in names.items()}
+    calls = []
+
+    def spawn(argv, **kw):
+        label = pathlib.Path(argv[-1]).name
+        calls.append(label)
+        if label == stop_at and label != "serial":  # even a late stop after exit 0 decides the run
+            return types.SimpleNamespace(wait=lambda **kw: 0)
+        rows = [{"event": "collection", "ids": [failed[label]] + ([pending] if label == "serial" else [])},
+                {"event": "report", "when": "call", "nodeid": failed[label], "outcome": "failed", "cause": ["Error"], "text": "red"}]
+        if label != stop_at:
+            rows.append({"event": "report", "when": "teardown", "nodeid": failed[label], "outcome": "passed"})
+            rows.append({"event": "finish", "exitcode": 1})
+        (tmp_path / f"inventory-{label}.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        return types.SimpleNamespace(wait=lambda **kw: 1)
+
+    def owner(**options):
+        container = types.SimpleNamespace(spawn=spawn, close=lambda: None)
+
+        def reap():
+            if calls[-1] == stop_at:
+                container.overload_stop = stop
+                container.unproven = "pid=8" if stop_at == "again-1" else ""
+                return "; ".join(filter(None, (str(stop), container.unproven)))
+            return ""
+
+        container.reap = reap
+        return container
+
+    monkeypatch.setattr(process_containment, "ProcessContainer", owner)
+    assert run_tests.main(["--whose", *names.values(), "--evidence-dir", str(tmp_path)]) == 1
+    result = json.loads((tmp_path / "whose.json").read_text(encoding="utf-8"))
+    [why] = result["unfinished"]
+    public = summary.read_text(encoding="utf-8")
+    assert f"DID NOT FINISH: {why}" in public
+    assert all(fact in why for fact in (stop_at, "PREFLIGHT_MEMORY_STOP", "9.0 GiB", "0.5 GiB", "OUROBOROS_PREFLIGHT_TEST_WORKERS"))
+    assert ("PREFLIGHT_CONTAINMENT_FAILED" in why) is (stop_at == "again-1")
+    captured = capsys.readouterr()
+    assert captured.err.count(str(stop)) == 1 and str(stop) not in captured.out
+    if stop_at == "again-1":
+        assert "pid=8" in captured.err and "PIDs can be reused" in captured.err
+    assert all(fact not in public + str(result) for fact in ("pid=", "private-command"))
+    assert not result["not_run"]
+    order = [*names, "again-1"]
+    assert calls == order[:order.index(stop_at) + 1]
+    if stop_at != "parallel":
+        reds = result["reds"]
+        expected = set(failed.values()) | ({pending} if stop_at == "again-1" else set())
+        assert {row["id"] for row in reds["unsettled"]} == expected
+        assert {row["id"] for row in reds["unsettled"] if row.get("failures")} == set(failed.values())
+        assert not (reds["broken"] or reds["before"] or reds["flaky"])
+        assert f"{len(expected)} not established" in public
+
+
 @pytest.mark.parametrize("node_exit, cleanup, expected", [
     (0, "", 0), (1, "", 1),  # a test pass and a test failure each leave their record
     (0, "reap incomplete", 2), (1, "reap incomplete", 2),  # an unconfirmed cleanup is the launcher's, never a test result
