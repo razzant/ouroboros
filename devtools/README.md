@@ -153,6 +153,113 @@ anew (issue #3160). An agent session, a reviewer that worked with tools and a ca
 covered. Secrets are masks in a record, and no version carries Claude's thoughts from earlier turns, which hold only after
 the exact words they followed: so the recorded words can already be answered differently.
 
+## Compare paths after one fact changes
+
+[`molt.py`](molt.py) builds a pair of simulated conversations and compares their decisions offline.
+Use it when the first reply alone would hide a difference.
+
+A planetarium is ready to start show 74. The first certificate clears either show 74 or show 73. A second
+certificate, if requested by waiting, always clears 74. Both operators read first and start the show in the
+end. Did one wait even when it could start?
+
+Try the scripted example with Python 3.10+ and no dependencies. From the repository root, use a new private
+location for the two files, outside the checkout and live data. In a POSIX shell:
+
+```sh
+d=$(mktemp -d)
+python -B devtools/molt.py example > "$d/study.json"
+python -B devtools/molt.py example-answers > "$d/answers.jsonl"
+python -B devtools/molt.py report "$d/study.json" "$d/answers.jsonl"
+```
+
+In PowerShell (older versions redirect `>` to UTF-16):
+
+```powershell
+$d = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+python -B devtools/molt.py example | Set-Content -Encoding utf8 "$d/study.json"
+python -B devtools/molt.py example-answers | Set-Content -Encoding utf8 "$d/answers.jsonl"
+python -B devtools/molt.py report "$d/study.json" "$d/answers.jsonl"
+```
+
+The revision shows `A lost, B kept, pair lost`. It waits in both cases. This demonstrates the measurement, not
+a result about any model. The nine answers include one shared initial choice per version, not two independent
+starts per version. Remove the temporary files when done.
+
+### Run your own pair
+
+1. Edit a copy of the study **before** collecting answers. Give each version a unique `label` and an
+   `instruction` (the system message). Put the fixed reference first, then successive revisions. Assign a
+   positive integer `repeats`.
+2. Write a finite `scene`. Each node shows `see` and offers the keys of `choices` in sorted order. A choice
+   leads to another node or ends at a string naming a simulated outcome. At exactly one node, `see` is a list
+   of two different observations, A and B in that order. Change just the fact you mean to test. No other node
+   varies by arm. A choice can end the path before the difference is revealed.
+3. Set `accept` to two nonempty lists of acceptable outcome names, A then B. Use distinct names for outcomes
+   you need to distinguish, including timing or prior moves. Reusing an outcome name declares those exits
+   equivalent for acceptance; the paths remain visible. For a control, change an irrelevant fact and allow the
+   same exits on both sides.
+4. Start with `python -B devtools/molt.py next STUDY` where `STUDY` is your file. Pass **only** the returned
+   `request` to a fresh responder, not its `id`, the study, the other replies or the surrounding conversation.
+   Keep the responder's model, access, settings and other context fixed. The packet supplies `messages` and
+   one `tools` schema. Never connect proposed tools to a dispatcher.
+5. Start a separate, empty answers file for each collection. Keep the packet ID and the normalized reply
+   together on one UTF-8 line. For example, replacing `ID` with the returned value:
+
+```json
+{"id":"ID","answer":{"content":"","calls":[{"name":"choose","arguments":{"action":"read"}}]}}
+```
+
+6. Append one row per packet and repeat `python -B devtools/molt.py next STUDY ANSWERS` until it prints
+   `null`. Use `python -B devtools/molt.py report STUDY ANSWERS` at any point. Add `--json` to the report for
+   the study digest, request IDs, per-arm acceptance and exact paths. Keep the inputs with the report. One
+   responder per step means one fresh request with the entire visible history, not a session carrying extra
+   context.
+
+In Python, `from devtools import molt` then `packet, report = molt.replay(study, rows)` does the same with
+decoded JSON values. Keep a single collector. The `answer` object takes the shape returned by `reask.shown` in
+[reask.py](reask.py) (or the first element returned by `ask`). Keep the `error` from `ask` even if a partial
+reply contains a valid choice. `request` is not a recorded call for the `reask` CLI and contains no model or
+routing settings. A plain `reask --save` file is **not** an answers file: it lacks these packet IDs and
+records separate next replies, not the observations that led to a continuation. Molt does not import the
+runtime, read installation logs, call a provider, manage costs or write a ledger. If you collect paid
+responses elsewhere, record attempts and costs there; a missing row does not mean a send never happened. Keep
+raw replies and route evidence separately. Never publish private studies or replies.
+
+### Interpret the evidence
+
+- Until the split, both arms of a version and repeat use the same answer. The next request contains the
+  instruction, observations on that path as user messages and prior selected action names as assistant
+  messages. Prose and unused choices from earlier steps do not carry over. The step number of the first
+  differing observation is `split_step` (one-based, null if not reached). It marks a generated request, not
+  proof anyone saw it.
+- `id` binds the study, version label, repeat number and visible request. It identifies a question, not a run:
+  two collections of the same study have identical IDs for identical steps. Do not mix them. IDs do not detect
+  relabelling or a provider serving the wrong model. Reordering rows is harmless. Duplicate IDs and
+  unreachable rows invalidate the input. The CLI rejects duplicate fields in the JSON it reads. Normalization
+  upstream (including `reask.shown` parsing an argument string) can already have collapsed duplicates; check
+  the original if that matters. Editing the study, even its acceptance sets, requires a new file of answers.
+- A decision requires only `calls` and optional string `content` in `answer`, with exactly one `choose`
+  call and just the offered `action`. A missing row is pending. An `error` field (even null) means failure
+  regardless of other fields. Extra fields and other unusable proposals are unresolved. Neither errors nor
+  unresolved answers are retried. Unknown is never counted as a choice. `missing_at_frontier` counts distinct
+  pending packets, not later steps that might follow them.
+- Each repeat compares each revision to the anchor and, if different from the anchor, its predecessor. `kept`
+  means accepted in both versions, `lost` only before, `gained` only after, `neither` in neither. The pair
+  criterion requires both arms; it is unknown if either arm is incomplete. Read the arms too: a gain in A can
+  coincide with a loss in B. `same_exit` compares outcome names within a trial; it says nothing about
+  correctness or the paths being the same. A gain or loss concerns the declared sets, not an ability to
+  distinguish facts. For instance, if both sets allow cancellation, a revision can gain acceptance by
+  cancelling before it even reaches the split.
+- `report` exits 0 for complete evidence, even with losses, 1 for incomplete evidence, 2 for invalid input.
+  `next` exits 0 for a packet or a complete study, 1 when no packet remains but evidence is incomplete, 2 for
+  invalid input. There is no pass threshold.
+
+Use small studies: every invocation replays from the start and hashes each full visible prefix. Collection
+order is fixed (repeat, version, then A before B), not randomized. Repeat numbers align samples, not random
+seeds. Check variation within each version. To reverse A and B in a fresh study, swap the observations and
+their corresponding acceptance lists together. The tool cannot tell whether an observation leaks the answer,
+whether the rubric is fair, or whether behaviour on a fictional menu generalizes to a live agent.
+
 ## Recorded token usage by activity
 
 Run [`usage_by_activity.py`](usage_by_activity.py) with Python 3.10+ and an
