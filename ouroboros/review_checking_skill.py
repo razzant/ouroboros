@@ -77,7 +77,7 @@ class SkillCopies:
 
     def __init__(self, root):
         self.root = Path(root)
-        self.hold_reason = ""
+        self.hold_reason = self.legacy_tip = ""
 
     @cached_property
     def _attempts(self) -> tuple:
@@ -160,6 +160,7 @@ class SkillCopies:
                 return False
             [seat] = (row for row in record["rows"] if row["seat_id"] == slot)
             rid, op = record["record_id"], seat["operation_id"]
+            legacy_tip = ""
             if "legacy_run_id" in marker or len(by_op) != len(runs):
                 # Automatic continuations shared an operation. The tip owns the save, the first run the clock.
                 if "legacy_run_id" in marker:
@@ -172,7 +173,7 @@ class SkillCopies:
                             or self.receipt(area, marker, op).get("status") in _RECEIPTED):
                         return False
                     usage = (seat.get("outcome") or {}).get("usage_ref") or seat["usage_ref"]
-                    tip = usage["delegated_run_id"]
+                    tip = legacy_tip = usage["delegated_run_id"]
                 chain = {r.run_id: r for r in runs if r.request_event["operation_id"] == original}
                 first = by_op[original] = chain.pop(tip)
                 if not chain or len(by_op) + len(chain) != len(runs):
@@ -211,7 +212,10 @@ class SkillCopies:
             if not run and not _no_run(self.root, choice, seat, holder, matches):
                 return False
             tokens = {row.invocation_id for row in runs} | {c["invocation_id"] for c in seat.get("continuations", [])}
-            return not _outstanding(snapshot, wave, slot, named, tokens)
+            if _outstanding(snapshot, wave, slot, named, tokens):
+                return False
+            self.legacy_tip = legacy_tip  # Bind only if the Keep gate admits this copy's first save.
+            return True
         except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError):
             return False  # a read gap, a malformed record or ambiguous seats prove nothing
 
@@ -253,13 +257,13 @@ class SkillCopies:
         stop = details.get("resumable", {})
         released = target.registration_outcome in continuation.RELEASED_REGISTRATIONS
         if pending:
-            # A recorded choice can still send after registration release, until its original window ends.
+            # Only an unrun choice can still send after its predecessor's registration was released.
             self.hold_reason = "continuation_pending" if choice else "seat_open"
             if status != "pending" or state not in ledger._OPEN_SEAT_STATES or stop != {}:
                 return False
             if not ran:
                 return not code and window_spent()
-            return target.terminal_state == "succeeded" or (not choice and released) or window_spent()
+            return target.terminal_state == "succeeded" or released or window_spent()
         if ran:
             if state not in {"settled", "late_settled"}:
                 return False

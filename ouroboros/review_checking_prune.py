@@ -59,6 +59,7 @@ from ouroboros.tools.review_checkout import _checkout_marker
 from ouroboros.review_checking import (
     VIEWS_LOCK_NAME,
     _RECEIPTED,
+    _bind_legacy_capture_locked,
     _capture_locked,
     _checking_area_present,
     _clear_kept_summary,
@@ -783,8 +784,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             """Under the seat lock: True keeps the copy (and the views it names)."""
             marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
             # A copy handed to an explicit successor is that holder's: its receipt and capture decide.
-            task_id = str(marker.get("task_id") or "")
-            operation = str(marker.get("holder_operation_id") or marker.get("operation_id") or "")
+            task_id, operation = str(marker.get("task_id") or ""), _holder(marker, "own")
             thread = str(marker.get("thread_seat") or "")
             thread_home = bool(thread) and seat_dir(data_root, task_id, f"thread:{thread}").resolve() == home
 
@@ -795,13 +795,11 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
 
             unmade = bool(marker.get("materializing"))
             basis, local = marker.get("source") or {}, not marker.get("remote")
-            skill = task_id == "api_skill_review" and local and basis.get("kind") == "directory" and not (thread or unmade)
-            snapshot_at = deadline_utils.utc_now() if skill else None
+            candidate = task_id == "api_skill_review" and local and basis.get("kind") == "directory" and not (thread or unmade)
+            snapshot_at = deadline_utils.utc_now() if candidate else None
             snapshot = current.task_snapshot(data_root, task_id)
-            if skill:
-                starts, runs = _working_in(snapshot, area)
-                skill = skills.tracks(marker, runs)
-            if skill:
+            starts, runs = _working_in(snapshot, area) if candidate else ((), ())
+            if skill := candidate and skills.tracks(marker, runs):
                 if (hold := _custody_hold(starts, runs))[0]:
                     return stays(*hold)
                 own, over = _generation(marker, runs)
@@ -843,6 +841,8 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     if held:
                         return stays(held)
                     if not saved:  # the copy goes on its only save alone
+                        if skill and skills.legacy_tip:
+                            _bind_legacy_capture_locked(home / "checking.json", marker, skills.legacy_tip)
                         receipt, why = _save_unreceipted(data_root, home, area, marker, operation)
                         if why:
                             return stays(why)

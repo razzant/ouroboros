@@ -158,8 +158,9 @@ def test_automatic_successor_owns_the_last_capture_of_the_same_operation(tmp_pat
     assert previous.read_bytes() == EDIT
 
 
-@pytest.mark.parametrize("earlier_save", [False, True])
-def test_unmarked_automatic_chain_must_save_the_answering_run_afresh(tmp_path, monkeypatch, earlier_save):
+@pytest.mark.parametrize("case", ["unbound", "capture", "sync"])
+def test_unmarked_automatic_chain_must_save_the_answering_run_afresh(tmp_path, monkeypatch, case):
+    earlier_save = case == "unbound"
     root, source = _frozen(tmp_path)
     key = "review:weather"
     area, request, record = _stop(root, source, capture=earlier_save, review_wave_id=key)
@@ -169,16 +170,36 @@ def test_unmarked_automatic_chain_must_save_the_answering_run_afresh(tmp_path, m
     token = custody.idempotency_key("review_continue", "token-wave", "wave")
     _run(root, request, op, token, "head", "succeeded", continuation_of="wave", idempotency_key=token)
     (area / "check.py").write_bytes(b"later")
+    marker = area.parent / "checking.json"
+    before = marker.read_bytes()
     path.write_text(json.dumps(dict(record, rows=[_published_seat("responded", "wave")])))
     assert not _pass(root)["released"] and area.exists()
+    assert marker.read_bytes() == before
     path.write_text(json.dumps(dict(record, rows=[_published_seat("responded", "head")])))
     if earlier_save:
         assert not _pass(root)["released"] and area.exists()
-    else:
+        assert marker.read_bytes() == before
+    elif case == "capture":
         with monkeypatch.context() as failed:
             failed.setattr(copies, "_directory_delta", _boom)
             assert _pass(root)["capture_failed"] == 1 and area.exists()
         assert _pass(root)["released"] == 1 and not area.exists()
+    else:
+        with monkeypatch.context() as keep:
+            keep.setattr(owner_keep, "is_kept", lambda *_: True)
+            assert not _pass(root)["released"] and marker.read_bytes() == before
+        with monkeypatch.context() as failed:
+            failed.setattr("ouroboros.utils.fsync_folder", _boom)
+            assert _pass(root)["capture_failed"] == 1 and (area / "check.py").read_bytes() == b"later"
+        bound = json.loads(marker.read_text())
+        receipt = copies._receipt(root, TASK, op)
+        evidence = Path(receipt["evidence_dir"])
+        assert bound["legacy_run_id"] == "head" and evidence == area.parent / f"evidence-{bound['capture_id']}"
+        assert receipt["status"] == "retained"
+        files = {p: p.read_bytes() for p in evidence.rglob("*") if p.is_file()}
+        monkeypatch.setattr(prune, "_capture_locked", _boom)
+        assert _pass(root)["released"] == 1 and not area.exists()
+        assert copies._receipt(root, TASK, op) == receipt and all(p.read_bytes() == data for p, data in files.items())
     saved = Path(copies._receipt(root, TASK, op)["evidence_dir"]) / "files" / "check.py"
     assert saved.read_bytes() == (EDIT if earlier_save else b"later")
 
@@ -567,13 +588,13 @@ def test_terminal_before_capture_and_missing_hold_flag_wait_for_an_exact_close(t
     assert _pass(root)["released"] == 1 and not area.exists()
 
 
-@pytest.mark.parametrize("published", [False, True])
-def test_only_the_current_target_and_original_window_decide_a_second_stop(tmp_path, monkeypatch, published):
+@pytest.mark.parametrize("published,retired", [(False, False), (False, True), (True, True)])
+def test_only_the_current_target_and_original_window_decide_a_second_stop(tmp_path, monkeypatch, published, retired):
     from ouroboros import deadline_utils
 
     root, source = _frozen(tmp_path)
     area, request, record = _stop(root, source)
-    choice = _decision(record, end="2999-01-01T00:00:00+00:00")
+    choice = _decision(record, end="" if retired and not published else "2999-01-01T00:00:00+00:00")
     op = choice["operation_id"]
     cont.transfer_checking_copy(root, TASK, "first-wave", op)
     start = _start_choice(root, request, choice, max_seconds=1)
@@ -589,7 +610,7 @@ def test_only_the_current_target_and_original_window_decide_a_second_stop(tmp_pa
     ledger.record_path(root, "wave").write_text(json.dumps(record))
     assert custody.emit(root, custody.PROJECT_RETIRED, dict(task_id=TASK, run_id="wave", removal_outcome="removed"))
     assert not _pass(root)["released"] and area.exists()
-    if published:
+    if retired:
         assert custody.emit(root, custody.PROJECT_RETIRED, dict(task_id=TASK, run_id="next", removal_outcome="removed"))
     else:
         end = deadline_utils.parse_deadline_ts(choice["window_end"])
