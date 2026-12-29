@@ -368,6 +368,7 @@ def test_a_parent_sees_what_its_writer_waits_for_and_what_its_copy_took(env):
     tells which files Git does not track went into the project's store with it (#6854)."""
     from ouroboros.tools.control import _wait_for_task
     from ouroboros.tools.control_task_results import _subtask_outcome_summary
+    from ouroboros.workspace_copies import untracked_facts
 
     def projection(tid):
         text = _wait_for_task(SimpleNamespace(drive_root=env.data), tid, timeout_sec=0)
@@ -402,11 +403,9 @@ def test_a_parent_sees_what_its_writer_waits_for_and_what_its_copy_took(env):
     row, [record] = env.row("first"), [entry for entry in trees.list_worktrees() if entry["task_id"] == "first"]
     assert row["status"] == STATUS_SCHEDULED and own_folder_wait(row) == {}
     assert row["workspace_copy"]["provisioning_sec"] == record["provisioning_sec"] > 0
-    told = projection("first")["own_copy"]
-    assert told["untracked_files"] == record["untracked_files"] == {
-        "count": 1, "bytes": size, "largest": [{"path": "clip.mov", "bytes": size}]}
-    assert "own Git store" in told["untracked_files_note"]
-    assert json.loads(_subtask_outcome_summary(row))["own_copy"] == told  # the full handoff says the same
+    assert record["untracked_files"] == {"count": 1, "bytes": size, "largest": [{"path": "clip.mov", "bytes": size}]}
+    told = untracked_facts(record["untracked_files"])  # the full handoff says the same
+    assert projection("first")["own_copy"] == json.loads(_subtask_outcome_summary(row))["own_copy"] == told
     assert "own_copy" not in projection("existing")
 
 

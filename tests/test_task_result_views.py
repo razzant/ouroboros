@@ -192,9 +192,10 @@ def test_settled_wait_task_returns_requested_short_view(tmp_path):
 @pytest.mark.parametrize("view", ["answer", "summary", "evidence"])
 @pytest.mark.parametrize("unchanged", [False, True])
 def test_every_short_view_keeps_current_handoff_disclosures(tmp_path, view, unchanged):
+    taken = {"count": 1, "bytes": 6291456, "largest": [{"path": "clip.mov", "bytes": 6291456}]}
     _write(tmp_path, cancel_origin={"actor": "owner"}, retired_tool_invocations=[{"tool": "send_file"}],
            unread_mailbox={"rows": [json.dumps({"text": "owner correction"})], "read_complete": True},
-           effort_requested="high", effort_level="low", effort_source="pin")
+           effort_requested="high", effort_level="low", effort_source="pin", workspace_copy={"untracked_files": taken})
     ctx = _ctx(tmp_path)
     identity = json.loads(results._get_task_result(ctx, "child", view="answer"))["child_result_sha256"]
     value = json.loads(results._get_task_result(ctx, "child", view=view,
@@ -204,6 +205,7 @@ def test_every_short_view_keeps_current_handoff_disclosures(tmp_path, view, unch
     assert value["interrupted_tool_calls"]["invocations"] == [{"tool": "send_file"}]
     assert "owner correction" in value["unread_mail_notice"]
     assert value["effort"] == {"requested": "high", "level": "low", "source": "pin"}
+    assert value["own_copy"]["untracked_files"] == taken and value["own_copy"]["untracked_files_note"]
     if view == "answer" and unchanged:
         assert value["result_unchanged"] and "answer" not in value
     answer_hash = value["answer_sha256"]

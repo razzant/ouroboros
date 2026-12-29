@@ -150,23 +150,32 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
 
 _LARGEST_NAMED = 5
 _UNTRACKED_NOTE = (
-    "Git neither tracks nor ignores these files, so the copy took them into the repository's own Git store, where they "
-    "stay when it goes. A line in .gitignore or .git/info/exclude keeps out one that no helper needs; a helper then "
-    "neither gets such a file nor returns a new one by patch.")
+    "Git neither tracks nor ignores these files (paths from the repository root), so the copy has them. The repository's "
+    "own Git store keeps each version a copy took, once, also after the copies are gone. A Git ignore rule keeps out a "
+    "file that no helper needs; a helper then neither gets such a file nor returns a new one with its result.")
 
 
-def weigh_untracked(sizes: Mapping[str, int]) -> dict:
+def weigh_untracked(sizes: Mapping[str, int], manifest: bytes) -> dict:
     """The files a copy took along that Git does not track, as its record keeps them: how many and their bytes, with the
-    largest named where one is over what a helper's patch carries of a single new file (``workspace_patch_rules``)."""
-    large = sorted((-size, path) for path, size in sizes.items() if size > _PATCH_MAX_UNTRACKED_FILE_BYTES)
-    named = [{"path": path, "bytes": -size} for size, path in large[:_LARGEST_NAMED]]
-    return {"count": len(sizes), "bytes": sum(sizes.values()), **({"largest": named} if named else {})} if sizes else {}
+    largest named where one is over what a helper's patch carries of a single new file (``workspace_patch_rules``).
+    ``manifest``, the snapshot's ``ls-tree -r -z``, leaves out a file that went before it was staged. A size is the
+    file's own as the snapshot read it: a filter such as Git LFS puts the bytes elsewhere in the same ``.git``."""
+    held = {row.partition(b"\t")[2] for row in manifest.split(b"\0")}
+    taken = [(size, name) for path, size in sizes.items() if (name := path.encode("utf-8", "surrogateescape")) in held]
+    large = sorted((row for row in taken if row[0] > _PATCH_MAX_UNTRACKED_FILE_BYTES), reverse=True)
+    weighed: dict = {"count": len(taken), "bytes": sum(size for size, _ in taken)} if taken else {}
+    if large:  # a name that is no UTF-8 is spelled with escapes: every reader has to be able to keep it
+        weighed["largest"] = [{"path": name.decode("utf-8", "backslashreplace"), "bytes": size}
+                              for size, name in large[:_LARGEST_NAMED]]
+    if len(large) > _LARGEST_NAMED:
+        weighed["largest_omitted"] = len(large) - _LARGEST_NAMED
+    return weighed
 
 
 def untracked_facts(weighed: Any) -> dict:
     """``weigh_untracked``'s record as whoever ordered the copy reads it, on a run's start receipt and beside a helper's
-    result: the measure always, and for a named file what became of it and what an ignore rule would do. Small new files
-    are mostly the work itself, and Git's own upkeep, which counts files and not bytes, clears those (#6854)."""
+    result: the measure whenever there is one, and for a named file what became of it and what an ignore rule would do.
+    Small new files are mostly the work itself, which such a rule would hide from the next helper (#6854)."""
     return {"untracked_files": weighed,
             **({"untracked_files_note": _UNTRACKED_NOTE} if weighed.get("largest") else {})} if weighed else {}
 

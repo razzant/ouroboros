@@ -341,16 +341,24 @@ def test_a_copy_records_the_files_git_does_not_track_that_it_put_into_the_source
     captured = sw.capture_result_commit("snap2", tmp_path / "result.patch", data_dir=tmp_path / "data")
     assert git(source, "diff", "--name-only", later.baseline_sha, captured["result_sha"]).stdout.split() == ["made.txt"]
 
-    # The measure is always told; only large files are named, at most five, and only they bring the advice: an ignore
-    # rule for a small new source file would hide the work itself from the next helper.
+    # The measure is told whenever there is one; only large files are named, at most five, and only they bring the
+    # advice: an ignore rule for a small new source file would hide the work itself from the next helper.
+    def told(sizes, gone=()):
+        return untracked_facts(weigh_untracked(sizes, b"".join(
+            b"100644 blob 0\t" + os.fsencode(name) + b"\0" for name in ("tracked.txt", *sizes) if name not in gone)))
+
     small = {f"src/{n}.py": 1000 for n in range(20)}
-    assert untracked_facts(weigh_untracked(small)) == {"untracked_files": {"count": 20, "bytes": 20000}}
-    assert "largest" not in weigh_untracked({"at-the-limit.mov": 5 * 1024 * 1024})
-    many = untracked_facts(weigh_untracked({**small, **{f"v{n}.mov": SIX_MIB + n for n in range(7)}}))
+    assert told(small) == {"untracked_files": {"count": 20, "bytes": 20000}}
+    assert "largest" not in told({"at-the-limit.mov": 5 * 1024 * 1024})["untracked_files"]
+    many = told({**small, **{f"v{n}.mov": SIX_MIB + n for n in range(7)}})
     assert [row["path"] for row in many["untracked_files"]["largest"]] == [f"v{n}.mov" for n in (6, 5, 4, 3, 2)]
-    note = many["untracked_files_note"]
-    assert "stay when it goes" in note and ".gitignore" in note and "neither gets such a file nor returns a new one" in note
-    assert untracked_facts(weigh_untracked({})) == untracked_facts(None) == {}  # nothing taken; a record older than the fact
+    assert many["untracked_files"]["largest_omitted"] == 2 and "largest_omitted" not in told({"v.mov": SIX_MIB})["untracked_files"]
+    assert many["untracked_files_note"]
+    # A file that went before it was staged is no part of the copy, and a name that is no UTF-8 stays text to keep.
+    assert told({"gone.mov": SIX_MIB, "a.py": 1}, gone=("gone.mov",)) == {"untracked_files": {"count": 1, "bytes": 1}}
+    [odd] = told({"clip-\udcff.mov": SIX_MIB})["untracked_files"]["largest"]
+    assert odd["path"].encode("utf-8") == b"clip-\\xff.mov"
+    assert told({}) == untracked_facts(None) == {}  # nothing taken; a record older than the fact
 
 
 def test_a_linked_worktree_source_is_copied_from_its_own_files(tmp_path):

@@ -17,9 +17,9 @@ a record is locked only while that one copy changes, and git serializes its own
 metadata (``worktree add`` marks a new worktree "initializing" against ``prune``).
 The legacy whole-file registry ``state/subagent_worktrees.json`` is imported at startup.
 
-Snapshot blobs live in the source's object database and outlive the pins: only the repository's own ``git gc``
-removes them, Git starts it by their number and never by their size, and in the app's own checkout no term ends
-them (``body_git_store``). So a copy's record names what it took along that Git does not track (``workspace_copies``).
+Snapshot blobs live in the source's object database and outlive the pins: they are left to that repository's own
+``git gc``, which Git starts by the number of objects, never by their size, and by a term the app's own checkout does
+not have (``body_git_store``). So a copy's record says what it took along that Git does not track (``workspace_copies``).
 """
 
 from __future__ import annotations
@@ -599,7 +599,7 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
     named evidence is retained beside the capture, never hashed into the source's
     object database. ``plan_reading`` keeps recorded gitlinks (stage 2 for unmerged links, naming their stages);
     ``keep_out`` leaves out untracked paths for its caller to name. ``source_preimages`` receives native
-    file-return observations, ``untracked`` the size of every untracked file the commit holds. ``run`` replaces
+    file-return observations, ``untracked`` the size of every untracked file as it was read here. ``run`` replaces
     ``work_domain.run``. Returns ``(commit, tree, head, excluded)``."""
     head_proc = _git(source, "rev-parse", "--verify", "HEAD", check=False, run=run)
     head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
@@ -608,7 +608,6 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
     index = private / "index"
     env = _host_env(GIT_INDEX_FILE=str(index))
     excluded: List[Dict[str, Any]] = []
-    untracked = {} if untracked is None else untracked
     try:
         if work_domain.is_file(real_index):  # a work repository's index, scratch and files are the work domain's
             # The index's own time stays: Git re-reads an entry written in that same tick
@@ -671,7 +670,8 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
                 excluded.append({"path": rel, "reason": "sqlite_wal_index"})
             elif not held(rel):
                 stage.append(rel)
-                untracked[rel] = info.st_size
+                if untracked is not None:
+                    untracked[rel] = info.st_size
         if prefix:
             excluded.append({"path": prefix.rstrip("/"), "reason": "named_evidence"})
         if dropped:
@@ -761,8 +761,8 @@ def _provision_git_copy(
     baseline_sha, tree_sha, target_head, excluded = snapshot_commit(
         target, message=f"ouroboros: delegated-run baseline {snap}",
         source_preimages=observations if task_copy else None, untracked=untracked)
-    untracked_files = workspace_copies.weigh_untracked(untracked)
     manifest_raw = _git_env(target, "ls-tree", "-r", "-z", tree_sha, env=_host_env()).stdout
+    untracked_files = workspace_copies.weigh_untracked(untracked, manifest_raw)
     at_head, source_index_clean = git_observation.dispatch_basis(target, target_head, tree_sha, manifest_raw, _git)
     if task_copy and target_head and at_head:
         baseline_sha = target_head

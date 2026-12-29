@@ -74,9 +74,9 @@ def disclosable_effort_fact(data: Dict[str, Any]) -> Dict[str, str]:
 
 
 def _handoff_disclosures(data: Dict[str, Any]) -> Dict[str, Any]:
-    """The SEMANTIC handoff facts that decide how far to trust a child's answer, for both parent surfaces
-    (``[SUBTASK_OUTCOME]`` and the compact batch row a fan-out parent absorbs its children through), so the
-    batch and the singleton cannot disagree: a capability reduction, a moved effort request and the receipt's
+    """The SEMANTIC handoff facts that decide how far to trust a child's answer, for every parent surface
+    (``[SUBTASK_OUTCOME]``, the compact batch row a fan-out parent absorbs its children through, the short views), so
+    that no two can disagree: a capability reduction, a moved effort request and the receipt's
     repeat of what differed from the request (``helper_receipt.task_result_line``). Beside them, what the child's own
     copy put into the project's Git store: the copy is made after scheduling, so that answer could not tell the parent."""
     from ouroboros.helper_receipt import task_result_line
@@ -528,8 +528,7 @@ def _get_task_result(
             known_result_sha256=known_result_sha256,
             child_result_sha256=child_result_sha256,
             outcome_summary=outcome_summary,
-            capability_delta=disclosable_capability_delta(data),
-            effort=disclosable_effort_fact(data), presence_scope=str(presence_scope or ""),
+            disclosures=_handoff_disclosures(data), presence_scope=str(presence_scope or ""),
             holds=holds_for_reader(data, reader, reader_dispatch=dispatch), selection=selection,
         )
         if physical_child and selected_view == "answer":
