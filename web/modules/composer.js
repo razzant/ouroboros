@@ -327,7 +327,8 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         attachments.stage(files);
     });
 
-    const releaseFileTargets = bindComposerFileTargets({ page, inputArea: byId('input-area'), input,
+    let pasting = false;
+    const releaseFileTargets = bindComposerFileTargets({ onPasting: active => { pasting = active; }, page, inputArea: byId('input-area'), input,
         hint: page.querySelector('.chat-drop-hint'), isMain, stagePendingFiles: attachments.stage });
 
     const inputHistory = loadChatInputHistory(sessionStorage, CHAT_INPUT_HISTORY_KEY);
@@ -407,6 +408,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             return;
         }
         if (sendBtn.disabled) return;  // guard against Enter re-entry during async upload
+        if (pasting) return showToast(tr('chat.pasting', 'Wait for the image preview before sending.'), 'info');
         clearFailure();  // this attempt's own result says what happened now
         const generation = panicGeneration, stopped = () => destroyed || generation !== panicGeneration;
         // Submit owns one draft, even if the next draft is made during a save or upload.
@@ -646,7 +648,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
          *  cannot says nothing. */
         prepareNewMessage(words, ref, { quiet = false } = {}) {
             // A delivery doubt never borrows a draft's quote or files, or appends typed words under its own quote.
-            if (sendBtn.disabled || attachments.count || replies.echoRow() || ((ref || quiet) && input.value)) {
+            if (sendBtn.disabled || pasting || attachments.count || replies.echoRow() || ((ref || quiet) && input.value)) {
                 if (!quiet) showToast(tr('chat.send_as_new_draft', 'Finish or clear the current draft before using Send as new.'), 'info');
                 return false;
             }
@@ -716,8 +718,8 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         /** Stage files as Attach file does: shown as the draft's badges, uploaded on Send (a window's crop,
          *  window_preview.js). */
         stageFiles: (files) => attachments.stage(Array.from(files || [])),
-        // Unsendable client-side state: staged File objects or an upload in flight.
-        hasPendingWork: () => attachments.count > 0 || attachments.busy,
+        // Unsendable client-side state: an image paste, staged files or an upload in flight.
+        hasPendingWork: () => pasting || attachments.count > 0 || attachments.busy,
         destroy() {
             destroyed = true;
             clearFailure();

@@ -83,6 +83,8 @@ Under Model, **By my rules** lets my human's rules choose the model of each new 
 
 **Files** are held without a limit on number or size and uploaded on Send, which needs an open connection. A document that I send is as a rule kept as an unchangeable copy, and a large one travels only as its address. If a photo or video could not be saved, it shows live, but the history keeps only its caption or label.
 
+`composer_paste.js` lets WebKitGTK complete an otherwise empty native paste in a temporary rich editor, reading only its local PNG blob into the originating composer. No clipboard bridge or polling. While reading, draft recovery stays separate and ordinary Send asks for a fresh press after staging; Panic remains immediate.
+
 **Voice.** Dictation, calls and the microphone test in one page never listen at the same time. The browser's built-in speech recognition is used only if my human chose it.
 
 Code: `composer.js`, `composer_model.js`, `capsule.js`, `processing_choice.js`, `composer_fold.js`, `context_observation.js`, `window_file_drop.js`, `chat_uploads.py`, `chat_media.js`.

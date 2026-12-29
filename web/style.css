@@ -6704,6 +6704,16 @@ textarea:not(:placeholder-shown) + .chat-drop-hint,
 /* "+N" is the narrowest capsule, so it still fits the room a 320 px phone's capsules leave. */
 .chat-chip-more { padding: 0 var(--space-2); }
 
+.composer-native-paste {
+    position: fixed;
+    inset: 0 auto auto 0;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+}
+
 .chat-attachment-preview {
     display: none;
     padding: 4px 8px 2px;

@@ -330,7 +330,7 @@ function deferredSaveRoom({ savedReply = null, uploads = null, status = 'sent', 
         if (String(url) === '/api/owner/effort-range') return new Promise((resolve) => pending.push(resolve));
         if (uploads && String(url).startsWith('/api/chat/upload')) {
             if (options?.method === 'DELETE') { deleted.push(JSON.parse(options.body).filename); return { ok: true, json: async () => ({}) }; }
-            const data = await uploads();
+            const data = await uploads(options.body.get('file'));
             return { ok: data.ok !== false, json: async () => data };
         }
         return { ok: true, json: async () => ({ active_chat_activities: [], active_chat_activities_complete: true, supervisor_ready: true }) };
@@ -395,6 +395,66 @@ function deferredSaveRoom({ savedReply = null, uploads = null, status = 'sent', 
         close() { instance.destroy(); restoreDom(env.prior); },
     };
 }
+
+test('a deferred GTK paste holds the draft and Send, but not typed Panic', async () => {
+    const stored = `${'0'.repeat(32)}_clipboard.png`;
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0voAAAAASUVORK5CYII=', 'base64');
+    const uploads = [];
+    const f = deferredSaveRoom({ uploads(file) {
+        uploads.push(file);
+        return { ok: true, filename: stored, display_name: file.name, mime: 'image/png',
+            view: { name: file.name, kind: 'image', available: true, size: file.size, url: `/api/files/download?upload=${stored}` } };
+    } });
+    const origin = 'http://local', src = `blob:${origin}/clipboard`;
+    const globals = ['navigator', 'location'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+    let read = false;
+    const clipboard = Promise.withResolvers();
+    try {
+        Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { platform: 'Linux' } });
+        Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin } });
+        window.pywebview = {};
+        const fetch = globalThis.fetch;
+        globalThis.fetch = (url, options) => {
+            if (url !== src) return fetch(url, options);
+            read = true;
+            return clipboard.promise;
+        };
+        f.input.focus();
+        for (const fn of f.input.listeners.get('paste')) fn({ isTrusted: true, clipboardData: { items: [], types: [] } });
+        const img = document.createElement('img');
+        img.src = src;
+        document.activeElement.append(img);  // the native WebKit edit after the gesture
+        await f.settle();
+        assert.equal(read, true, 'the clipboard read is still pending');
+        assert.equal(f.instance.composer.prepareNewMessage('refused words', null, { quiet: true }), false);
+        assert.equal(f.input.value, '', 'the empty field does not take unrelated words');
+        f.type('See the screenshot');
+        document.byId.get('chat-send').click();
+        f.press();
+        await f.settle();
+        assert.deepEqual([f.frames.length, uploads.length, f.input.value], [0, 0, 'See the screenshot']);
+        f.type('/panic');
+        f.press();
+        assert.deepEqual(f.frames.map(frame => frame.content), ['/panic'], 'Panic reaches only the in-memory transport immediately');
+        f.type('See the screenshot');
+        clipboard.resolve(new Response(png, { headers: { 'Content-Type': 'image/png' } }));
+        await f.settle();
+        assert.deepEqual([f.frames.length, uploads.length, f.input.value], [1, 0, 'See the screenshot'], 'completion only stages');
+        document.byId.get('chat-send').click();
+        await f.settle();
+        assert.equal(uploads.length, 1);
+        assert.equal(uploads[0].type, 'image/png');
+        assert.deepEqual(Buffer.from(await uploads[0].arrayBuffer()), png);
+        assert.deepEqual(f.frames.map(frame => frame.content), ['/panic', `See the screenshot\n\n[Attached file: ${uploads[0].name}]`]);
+        assert.deepEqual(f.frames[1].attachments, [{ filename: stored, display_name: uploads[0].name, mime: 'image/png' }]);
+    } finally {
+        f.close();
+        for (const [key, descriptor] of globals) {
+            if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+            else delete globalThis[key];
+        }
+    }
+});
 
 test('an accepted Panic during the settings save stops the pending send before it sends', async () => {
     const restoreBus = panicBus();
